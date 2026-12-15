@@ -31,7 +31,19 @@ def arrived(counter, contributors) -> jax.Array:
     arriver merges (CUTLASS's and Triton's split-K semaphores alike)."""
     scalar = plgpu.Layout.WG_SPLAT(())
 
-    def ticket(ctx, ref, count):
+    inline = plgpu.inline_mgpu(arg_types=(plgpu.RefType(), scalar),
+                               return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar))
+    return uniform(inline(Ticket())(counter, jnp.asarray(contributors, jnp.int32)))
+
+
+@dataclasses.dataclass(frozen=True)
+class Ticket:
+    """`arrived`'s body (`plgpu.inline_mgpu`'s): one elected thread's atomic add to the counter `ref`, the
+    count set back to zero by the last of `count` arrivals, and the barrier's reduction of which it is, as
+    every thread of the warpgroup holds it. A form of its own type, so a launch holding it is keyed by it
+    (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, ref, count):
         del ctx
         i32 = ir.IntegerType.get_signless(32)
         mgpu_utils.warpgroup_barrier()
@@ -52,10 +64,6 @@ def arrived(counter, contributors) -> jax.Array:
             thread, mgpu_utils.memref_ptr(ref), before_last, mgpu_utils.warpgroup_barrier_idx(sync=False),
             result_types=i32, has_side_effects=True, convergent=True)
         return mgpu_fragments.FragmentedArray.splat(last, (), is_signed=True)
-
-    inline = plgpu.inline_mgpu(arg_types=(plgpu.RefType(), scalar),
-                               return_type=plgpu.ShapeDtypeStruct((), jnp.dtype(jnp.int32), layout=scalar))
-    return uniform(inline(ticket)(counter, jnp.asarray(contributors, jnp.int32)))
 
 
 def uniform(value) -> jax.Array:

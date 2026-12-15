@@ -476,3 +476,26 @@ def test_a_batched_map_that_keeps_its_rows_groups_alike_at_any_share_count_under
     whole = sorted(group_rows(loader))
     assert whole == [(index, index // 4 * 4) for index in range(24)]
     assert sorted(group_rows(loader, DataPartition(0, 2)) + group_rows(loader, DataPartition(1, 2))) == whole
+
+
+def test_a_loading_workers_group_of_token_lists_crosses_as_a_few_leaves():
+    """A loading worker's group (`handoff._Grouped`) of documents whose token lists don't stack, a packed
+    read's inputs before its pack, crosses Grain's worker queue, which walks it leaf by leaf on both sides,
+    as a few leaves: each such field's values whole (`handoff.Whole`), where a list of 2,000 tokens crossed
+    as 2,000 (row 16800: a packed read's four workers five times slower than reading inline). A field that
+    stacks stays one array, crossing in shared memory, a group of records of different fields crosses whole,
+    and the reading process reads each record as it was."""
+    import jax
+
+    from dew.data.handoff import _Grouped, _Ungrouped
+
+    documents = [{"text": list(range(length)), "id": np.int32(length)} for length in (2000, 1500, 700)]
+    group = _Grouped()(documents)
+    assert len(jax.tree.leaves(group)) <= 3, len(jax.tree.leaves(group))
+    assert isinstance(group.held["id"], np.ndarray), group.held["id"]
+    read = _Ungrouped(max_fan_out=1).flat_map(group)
+    assert [row["text"] for row in read] == [document["text"] for document in documents]
+    assert [int(row["id"]) for row in read] == [2000, 1500, 700]
+    mixed = [{"a": [1, 2, 3]}, {"b": [4]}]
+    group = _Grouped()(mixed)
+    assert len(jax.tree.leaves(group)) <= 2 and _Ungrouped(max_fan_out=1).flat_map(group) == mixed

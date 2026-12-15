@@ -902,11 +902,8 @@ def compile_with_manifest(lowered: jax.stages.Lowered, *args, **kwargs) -> jax.s
 def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
     """Builds the deduplicated atomic `KernelBundle` (multiplicity == 1 per digest) from either an
     authoritative lowering-time manifest (`attach_compiled_manifest` / `compile_with_manifest`) or
-    typed `HloInstructionProto` `custom-call` instructions in `compiled` (zero raw byte scanning,
-    zero `as_text()` scraping).
-
-    Fails loudly if XLA HLO serialization is unavailable (`None`, e.g. >2 GiB protobuf limit) and
-    no authoritative lowering-time manifest was recorded — never silently emits an incomplete bundle.
+    typed per-instruction `HloInstructionProto` `custom-call` instructions in `compiled` (zero raw
+    byte scanning, zero `as_text()` scraping).
     """
     from dew.telemetry import hlo
 
@@ -916,12 +913,6 @@ def bundle_for_compiled(compiled: jax.stages.Compiled) -> bytes | None:
         return export_kernel_bundle(list(attached)) if attached else None
 
     modules = hlo.compiled_modules(compiled)
-    if modules is None:
-        raise RuntimeError(
-            "cannot determine Rime kernel bundle manifest: XLA HLO module is unavailable "
-            "(>2 GiB serialization limit) and no lowering-time manifest was attached; "
-            "compile via dew._rime.compile_with_manifest or call attach_compiled_manifest(compiled, lowered)"
-        )
     if not modules:
         return None
     digests: set[str] = set()

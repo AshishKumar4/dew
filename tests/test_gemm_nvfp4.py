@@ -59,7 +59,7 @@ def nvfp4_bank(seed: int, groups: int, depth: int, width: int) -> tuple[formats.
     `formats.NvFp4` (`[groups, depth, width]`), and its values."""
     matrices = [nvfp4(seed + group, depth, width, scale=2.0 ** -group) for group in range(groups)]
     codes = jnp.stack([matrix.codes() for matrix, _ in matrices])
-    scales = jnp.stack([matrix.scales.T for matrix, _ in matrices])
+    scales = jnp.stack([matrix.block_scales.T for matrix, _ in matrices])
     bank = formats.NvFp4.of(codes, scales,
                             jnp.asarray([2.0 ** -group for group in range(groups)], jnp.float32))
     return bank, np.stack([values for _, values in matrices])
@@ -121,6 +121,20 @@ def test_an_nvfp4_banks_grouped_product_is_its_values_product(generation_name, k
     _held(bank, values, _ints(12, 140 if sum(sizes) else 0, 512), sizes=sizes, gpu=generation_name,
           kernel=kernel)
     faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.mark.parametrize("kernel", ["packed", "xla"])
+@pytest.mark.parametrize("grouped", [False, True])
+def test_an_nvfp4_matrix_of_no_whole_stages_multiplies_as_its_values(kernel, grouped):
+    """`NvFp4.of` holds a depth of no whole stages (here a stage and a block, 272; gpt-oss's 2880) to the
+    next in zero codes under zero scales, its own its `depth` (`shape`, `codes`): its product and the rows'
+    gradient, packed (its rows held to its words' depth) or decoded, a matrix's or a bank's, are its
+    values'. Such a matrix was refused (`formats.unstaged`), a load decoding it dense."""
+    matrix, values = nvfp4_bank(13, 2, 272, 128) if grouped else nvfp4(13, 272, 128, scale=0.5)
+    assert matrix.shape[-2:] == (272, 128) and matrix.codes().shape[-2:] == (272, 128), matrix.shape
+    sizes = (40, 56) if grouped else None
+    rows, cotangent = _ints(14, 96, 272), _ints(15, 96, 128, low=-2, high=3)
+    _held(matrix, values, rows, sizes=sizes, cotangent=cotangent, gpu="sm90", kernel=kernel)
 
 
 def test_an_nvfp4_products_input_gradient_keeps_its_cotangents_precision():
@@ -795,12 +809,13 @@ def _small_integer_projection(seed: int, depth: int = 512) -> tuple:
     return matrix, np.asarray(packed_values(matrix), np.float64), rows, cotangent
 
 
-@pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4)],
-                         ids=["whole groups a device", "groups cut by the devices"])
+@pytest.mark.parametrize("depth, devices", [(768, 3), (256, 4), (272, 2)],
+                         ids=["whole groups a device", "groups cut by the devices", "no whole stages"])
 @pytest.mark.mesh(devices=4)
 def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_mesh(depth, devices):
-    """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device
-    and of half a group: the unsplit matrix's results (row 14097)."""
+    """`gemm.nvfp4_product` and `formats.NvFp4.decoded` under a depth split of whole groups a device, of half
+    a group, and of a depth of no whole stages (272, its words 512 deep, its own 17 blocks no whole number a
+    device: decoded at its words' depth, then its own): the unsplit matrix's results (row 14097)."""
     matrix, values, rows, cotangent = _small_integer_projection(14097, depth)
     mesh = jax.make_mesh((devices,), ("tensor",), axis_types=(AxisType.Explicit,),
                          devices=jax.devices()[:devices])
@@ -814,7 +829,7 @@ def test_a_depth_split_nvfp4_projection_decodes_and_pulls_back_on_an_explicit_me
     with jax.set_mesh(mesh):
         deep = PartitionSpec(None, "tensor")
         placed = formats.NvFp4(jax.device_put(matrix.words, deep), jax.device_put(matrix.scales, deep),
-                               jax.device_put(matrix.scale, PartitionSpec()))
+                               jax.device_put(matrix.scale, PartitionSpec()), depth=matrix.depth)
         decoded, found, out, grad = run(jax.device_put(rows, deep), placed,
                                         jax.device_put(cotangent, PartitionSpec()))
     assert jax.typeof(decoded).sharding.spec[0] == "tensor"

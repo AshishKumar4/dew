@@ -55,14 +55,15 @@ EXPERTS = Mixture(experts=4, top_k=2)
 """The frontier's routed experts, four a layer, two a token."""
 
 
-def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, **shape) -> CausalTransformer:
+def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, kinds: dict = HYBRID,
+             **shape) -> CausalTransformer:
     """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped, its
-    feed-forwards `EXPERTS`' routed experts, `shape` over `SHAPE`."""
+    feed-forwards `EXPERTS`' routed experts, its mixers `kinds`, `shape` over `SHAPE`."""
     layers = 4 * (prelude + block + coda)
     lookup = Engram(layer_ids=(2,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
                     head_dim=8, compressed_vocab_size=VOCAB)
     return CausalTransformer(**{**SHAPE, **shape}, num_layers=layers, layer_types=PERIOD * (layers // 4),
-                             kinds=HYBRID, mixture=EXPERTS, engram=lookup,
+                             kinds=kinds, mixture=EXPERTS, engram=lookup,
                              hyper_connections=HyperConnections(),
                              loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered))
 
@@ -260,6 +261,37 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert "ui16" in keys and "i16" not in keys, keys
     banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
+
+
+def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
+    """The frontier decoder in bf16 at a release's head widths, its training step
+    compiled as a run compiles it before it starts (`compile_ahead`) for eight
+    compile-only sm103 GPUs under fully sharded weights, its loop gathered in a manual region: it compiles,
+    no value made concrete where a compile-only device runs nothing (a fused GEMM's filled operand in a
+    manual region on a compile-only client); and every route takes the kernel its target prefers
+    (`Route.kernel == Route.preferred`), none generic for a refusal no one named. Its experts' exchange and
+    scatter cliffs are the H100 step's, which lowers its dispatch alike
+    (`test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs`)."""
+    from dew.nn.kernels.generation import compile_only_gpus, routes
+    from dew.training import MeshSpec
+    from dew.training.ahead import compile_ahead
+
+    # A release's widths: attention heads 256 wide, a quarter turned, the indexer's 64-wide heads
+    # turned by the layer's own tables over as many dims (`rope.rotate`); the gated delta nets' heads 128
+    # wide, whose short conv's pieces lay whole warpgroups of channels (`short_conv.SUPPORTS`' 'blocks').
+    indexed = {"mixer": {"class": "qsa_attention", "fields": {**QSA, "indexer_head_dim": 64}}}
+    delta = {"mixer": {"class": "gated_delta_net", "fields": {
+        **GATED_DELTA, "linear_key_head_dim": 128, "linear_value_head_dim": 128}}}
+    model = frontier(1, 1, 1, gathered=True, kinds={"linear_attention": delta, "full_attention": indexed},
+                     dtype="bfloat16", head_dim=256, partial_rotary_factor=0.25,
+                     partial_rotary_type="default")
+    trainer = trainer_of(model, MeshSpec(fsdp=8).build(compile_only_gpus("sm103", 8, 2**36)), steps=4)
+    with routes() as taken:
+        ahead = compile_ahead(trainer, token_rows(VOCAB, ROWS, SEQ + 1))
+    assert ahead.starts
+    generic = [(route.site, route.kernel, route.preferred, route.refusal) for route in taken
+               if route.target == "sm103" and route.kernel != route.preferred]
+    assert taken and not generic, generic
 
 
 RUNS = 72

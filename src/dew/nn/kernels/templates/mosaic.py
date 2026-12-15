@@ -492,14 +492,9 @@ class Issuer[Accumulator](abc.ABC):
             taken = group + jnp.clip(rows % period - shift, 0, period - 1)
             return jnp.take_along_axis(tile, taken, axis=0)
 
-        def shifted(ctx, array, by):
-            del ctx
-            [value] = by.registers.flat
-            return array.row_shifted(value, period)
-
         returned = plgpu.ShapeDtypeStruct(tile.shape, tile.dtype, layout=self.layout)
         return plgpu.inline_mgpu(arg_types=(self.layout, plgpu.Layout.WG_SPLAT(())), return_type=returned)(
-            shifted)(tile, jnp.asarray(shift, jnp.int32))
+            RowShifted(period))(tile, jnp.asarray(shift, jnp.int32))
 
     def entry_floor(self, tiles) -> int:
         """The least registers a thread a program issuing products into a consumer's fp32 `tiles` (each
@@ -1375,7 +1370,7 @@ class Issuer[Accumulator](abc.ABC):
         summed: Callable[..., jax.Array] = plgpu.inline_mgpu(
             arg_types=(self.layout, plgpu.RefType()),
             return_type=plgpu.ShapeDtypeStruct((value.shape[1],), jnp.dtype(jnp.float32),
-                                               layout=self.column))(_column_sums)
+                                               layout=self.column))(ColumnSums())
         return summed(value, scratch)
 
     def as_row(self, vector: jax.Array) -> jax.Array:
@@ -1386,6 +1381,29 @@ class Issuer[Accumulator](abc.ABC):
         """`value` `[rows, columns]` in the accumulator's layout, whatever its own (a walk's carry, a TF32
         product's accumulator on mma.sync)."""
         return self.cast(value, self.layout)
+
+
+@dataclasses.dataclass(frozen=True)
+class RowShifted:
+    """`Family.row_shifted`'s body (`plgpu.inline_mgpu`'s): a tile's rows read `by` rows back within their
+    `period`-row groups (`FragmentedArray.row_shifted`). A form of its own type, so a launch holding it is
+    keyed by its fields (`kept_lowerings`), not its identity."""
+
+    period: int
+
+    def __call__(self, ctx, array, by):
+        del ctx
+        [value] = by.registers.flat
+        return array.row_shifted(value, self.period)
+
+
+@dataclasses.dataclass(frozen=True)
+class ColumnSums:
+    """`Family.column_sums`' body (`plgpu.inline_mgpu`'s, `_column_sums`). A form of its own type, so a
+    launch holding it is keyed by it (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, tile, scratch):
+        return _column_sums(ctx, tile, scratch)
 
 
 def _column_sums(ctx, tile, scratch):

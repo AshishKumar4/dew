@@ -470,6 +470,32 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     assert not scattered, scattered
 
 
+TOKENS, WIDTH = 512, 256
+"""An expert layer's tokens and width in its launches' witnesses (`_launched_step`)."""
+
+
+def _launched_step(seed: int) -> list:
+    """The grouped launches an expert layer's step over a device's own slots traces on an H100 (its combined
+    dispatch, eight experts, two routes a token), each launch's bound arguments, as recorded."""
+    from dew.nn.kernels import grouped_matmul
+    from dew.nn.moe import ExpertMLP
+
+    rng = np.random.default_rng(seed)
+    experts = 8
+    layer = ExpertMLP(num_experts=experts, hidden_features=128, out_features=WIDTH, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(TOKENS, WIDTH)), jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(TOKENS)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (TOKENS, 2)), jnp.float32)
+    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
+
+    def loss(params, x, weights):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
+
+    with generation.assumed("sm90"), kernel_choices(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2)), params, x, weights)
+    return [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+
+
 def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_lies():
     """An expert layer's combined dispatch over a device's own slots hands its gate and up projections the
     tokens and each route's token (`moe.Gathered` of no slots, its inverse `by_token`): on an H100 their
@@ -477,26 +503,23 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
     tokens formed ahead of it, its tokens' cotangent each token's routes read at their rows and summed
     (`gemm.gemm`'s `gathered`, no float scatter: `..._scatters_no_float`). The dispatch gathered the routes
     ahead (`moe._routes`), 512 MB a layer at a 2048-wide step's 131072 routes, which the launch read whole."""
-    from dew.nn.kernels import grouped_matmul
-    from dew.nn.moe import ExpertMLP
-
-    rng = np.random.default_rng(1376)
-    tokens, width, experts = 512, 256, 8
-    layer = ExpertMLP(num_experts=experts, hidden_features=128, out_features=width, dtype=jnp.bfloat16)
-    x = jnp.asarray(rng.normal(size=(tokens, width)), jnp.bfloat16)
-    indices = jnp.asarray(np.stack([rng.permutation(experts)[:2] for _ in range(tokens)]), jnp.int32)
-    weights = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, 2)), jnp.float32)
-    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
-
-    def loss(params, x):
-        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
-
-    with generation.assumed("sm90"), kernel_choices(grouped_matmul="mosaic"), tuning.seen() as seen:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1)), params, x)
     # The gate and up projections' launches, of the layer's input rows (no down projection's input gradient,
     # whose rows are the slots' cotangents, read through its matrix transposed).
-    read = [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
-            and not each.arguments.arguments["trans_rhs"]
-            and each.arguments.arguments["tokens"].shape[-1] == width]
-    assert read and all(arguments["tokens"].shape == (tokens, width) and arguments["gather"] is not None
+    read = [arguments for arguments in _launched_step(1376)
+            if not arguments["trans_rhs"] and arguments["tokens"].shape[-1] == WIDTH]
+    assert read and all(arguments["tokens"].shape == (TOKENS, WIDTH) and arguments["gather"] is not None
+                        for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]
+
+
+def test_an_expert_layers_down_projection_reads_each_tokens_cotangent_where_it_lies():
+    """An expert layer's combined dispatch hands its down projection the weighed sum of its rows into their
+    tokens (`combined.Combined`): on an H100 the projection's input gradient reads each slot's token's
+    cotangent where it lies (`gemm.gemm`'s `scatter` read through the slots' tokens), no `[slots, width]`
+    cotangent formed ahead of it (`moe._combined_routes`' reverse wrote each slot's, weighed, 512 MB a layer
+    at a 2048-wide step's 131072 routes, which the launch read whole); its kernel gradient reads them so
+    too."""
+    # The down projection's input gradient: its cotangent through its matrix transposed, `WIDTH` deep.
+    read = [arguments for arguments in _launched_step(1377)
+            if arguments["trans_rhs"] and arguments["tokens"].shape[-1] == WIDTH]
+    assert read and all(arguments["tokens"].shape == (TOKENS, WIDTH) and arguments["gather"] is not None
                         for arguments in read), [(each["tokens"].shape, each["gather"]) for each in read]

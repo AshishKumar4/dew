@@ -1,5 +1,5 @@
 --index-url https://pypi.org/simple
---extra-index-url https://pypi.dewml.dev/staging/0.12.2.post25/3034aad25936e913/simple/
+--extra-index-url https://pypi.dewml.dev/staging/0.12.2.post26/e8098a58bf53f62d/simple/
 --extra-index-url https://pypi.dewml.dev/simple
 
 absl-py==2.5.1 \
@@ -1320,8 +1320,8 @@ jaraco-functools==4.6.0 \
     # via
     #   -c locks/cpu.txt
     #   cheroot
-jax==0.12.2.post25 \
-    --hash=sha256:6fdef0b3f5e5bddccd3d7d535220fc087ca91ce3ecd17a0913b93d73162ca1f1
+jax==0.12.2.post26 \
+    --hash=sha256:b7c3d0c6659eba4c81b48688078d257aabea0987df5de82f37909b1ac6d9a1d8
     # via
     #   -c constraints.txt
     #   -c locks/cpu.txt
@@ -1331,19 +1331,19 @@ jax==0.12.2.post25 \
     #   orbax-checkpoint
     #   qwix
     #   tokamax
-jaxlib==0.12.2.post25 \
-    --hash=sha256:044115580d71d4e482013a8ebabd81678021ec28d81f9245a841a8d4cef2f60e \
-    --hash=sha256:55696ebd45ce24c731e56e83f1237ccf616ac77cfeb0b4960e60e4100d9bdf11 \
-    --hash=sha256:559efbcc2afd08c1e58c2af82342bdb94f7ca7929b8fe2296f1af640514fb3e8 \
-    --hash=sha256:61c513566391b954cbacfc1b09e394d90f31c4625daf047e45f654eb897d32ef \
-    --hash=sha256:6c0ed1c1be56a49d31f60291753374efae1021dee511596b1acdccff86cbb811 \
-    --hash=sha256:88eca1c3d9f0e03465b5cb7118dc0222d150810c67b26efa6bb69eae540589c6 \
-    --hash=sha256:8a52c55db1afe11d98b68fa84c64ecc1f0d4df4bac2777d72f8a8bafd64f5f19 \
-    --hash=sha256:8d7191fb372dfdd28c26737a416f17c4a66b0f456a607228c6d01e60bd2f5d92 \
-    --hash=sha256:9676ee5e8cd2f39146269392c194d8ce63303f6a9f06dfcb29d4f7e9e52dd149 \
-    --hash=sha256:b8e34d3a157ce9b41bac318a091944a668e8e24350ca69e7090551b3526aee43 \
-    --hash=sha256:cb009619a461c204723a70ad69cfe317ebab81a709382690f23cabbfbb29e01c \
-    --hash=sha256:ee7f37b45d6e2f5ce2cd4089c11a8db9a72b79edbd83b3f5bec2f394291d1f6a
+jaxlib==0.12.2.post26 \
+    --hash=sha256:0dd358cd94ad2e4b9f99fd3de136b34d91eb71a50e55124f4b6d7466f3e97afc \
+    --hash=sha256:3e03ce0abddb5c56642b7355f1159658d192fdb0925ebf419a5abd79b95c1317 \
+    --hash=sha256:4ca6bc28c6bc746a9f2f03170c80da3c49ff371abeddce89fc50a809e8cd6b2f \
+    --hash=sha256:5ae3360fc75af719bac4c7a1e230242be8db5c63192fa26474cec727c8ed6fe3 \
+    --hash=sha256:625e7ff0bdac1ff2f4a6ee7496ec941eb1b2d23e459750c82fc3246d09561c27 \
+    --hash=sha256:77ad0115b3a396d081b6e8b729c28772ef2f3609b262fed4c10f2adc33356c15 \
+    --hash=sha256:7ef9246680bf34d7078e6add7fcf47b9c2078667f4d987df56203e09824805c0 \
+    --hash=sha256:7f52c0cf0cbd1153a12760bcab35faec8860f0655951dc2c4a649f46e5b1ddc9 \
+    --hash=sha256:83c61af94514b160e352b5dfaca6d03d6dae92f099c5b74369e535a0a293161e \
+    --hash=sha256:c044c5d4caa0d8442f20dc7f50f7141c9798fb42072187473a233d39dc5b1f54 \
+    --hash=sha256:cb751d5e1131102bd4e392e45e3d38e4ae3f8e8b6c2ae1111b185fa394761a8d \
+    --hash=sha256:dd3213c4dd8b2aaf674737a3e30c9caf0a3d5ea76a3e0f0e206f219eb6e16e55
     # via
     #   -c locks/cpu.txt
     #   dewml (pyproject.toml)

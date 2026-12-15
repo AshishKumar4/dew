@@ -1189,8 +1189,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
             product_of: Callable[..., jax.Array] = plgpu.inline_mgpu(
                 arg_types=(self.layout, self.lhs, *(self.rhs,) * len(rights)),
                 return_type=plgpu.ShapeDtypeStruct(acc.shape, jnp.dtype(jnp.float32), layout=self.layout))(
-                functools.partial(_tiled_product, rows=rows, columns=columns, depth=depth,
-                                  tiles=tuple((m, n, read.index(n)) for m, n in tiles)))
+                TiledProduct(rows, columns, depth, tuple((m, n, read.index(n)) for m, n in tiles)))
             left = (held[:, k * depth:(k + 1) * depth] if held is not None
                     else self._left(lhs.at[:, pl.ds(k * depth, depth)]))
             acc = product_of(plgpu.layout_cast(acc, self.layout), left, *rights)
@@ -1210,6 +1209,22 @@ _MOSAIC_MMA = importlib.import_module("jax.experimental.mosaic.gpu.mma")
 """Mosaic GPU's mma.sync module (the package's `mma` its function): its single-tile product and TF32 rounding,
 which `_tiled_product` issues a tile at a time, the fork's own (private there: a pin renaming them fails
 tests/test_supported_products.py's compile)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class TiledProduct:
+    """`_tiled_product` at its tiles' `rows`, `columns` and `depth` over the `tiles` it issues, as an inlined
+    body of its own type (`plgpu.inline_mgpu`'s), so a launch holding it is keyed by its fields
+    (`kept_lowerings`), not its identity."""
+
+    rows: int
+    columns: int
+    depth: int
+    tiles: tuple
+
+    def __call__(self, ctx, acc, left, *rights):
+        return _tiled_product(ctx, acc, left, *rights, rows=self.rows, columns=self.columns, depth=self.depth,
+                              tiles=self.tiles)
 
 
 def _tiled_product(ctx, acc, left, *rights, rows: int, columns: int, depth: int, tiles: tuple):

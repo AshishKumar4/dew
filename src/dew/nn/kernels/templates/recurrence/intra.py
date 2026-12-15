@@ -624,11 +624,26 @@ def own_loaded(call: Call, own_refs: Sequence, wide, inverse_tiles: tuple, *, ro
     read, written = mosaic.READ, plgpu.RefType()
     kinds = (read, written, *((read, *(written,) * len(inverse_tiles)) if inverse_tiles else ()))
     plgpu.inline_mgpu(arg_types=(*kinds, scalar, scalar), return_type=())(
-        lambda ctx, *args: _own_loaded(
-            args[0], args[1], args[2] if inverse_tiles else None, args[3:-2] if inverse_tiles else (),
-            gathered.splat_value(args[-2]), gathered.splat_value(args[-1]),
-            chunk=chunk, sub=sub, stride=inverted.rows))(
+        OwnLoaded(chunk, sub, inverted.rows, bool(inverse_tiles)))(
         *refs, jnp.asarray(row, jnp.int32), jnp.asarray(col, jnp.int32))
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnLoaded:
+    """`own_loaded`'s body (`plgpu.inline_mgpu`'s, `_own_loaded`) over `(scores, wide, [inverses,
+    *inverse_tiles,] row, col)`, the inverses' where `inverses`. A form of its own type, so a launch holding
+    it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    chunk: int
+    sub: int
+    stride: int
+    inverses: bool
+
+    def __call__(self, ctx, *args) -> None:
+        del ctx
+        _own_loaded(args[0], args[1], args[2] if self.inverses else None, args[3:-2] if self.inverses else (),
+                    gathered.splat_value(args[-2]), gathered.splat_value(args[-1]), chunk=self.chunk,
+                    sub=self.sub, stride=self.stride)
 
 
 def _own_loaded(scores_ref, wide_ref, inv_ref, inv_tile_refs: tuple, row_off, col_off, *, chunk: int,
@@ -659,12 +674,13 @@ def _own_loaded(scores_ref, wide_ref, inv_ref, inv_tile_refs: tuple, row_off, co
 
 
 def inline_by_thread(source, target, row_offset, col_offset, body: Callable) -> None:
-    """Run `body(src, dst, row_off, col_off)` in `inline_mgpu` on unsliced `source` and `target` refs with
-    scalar `(row_offset, col_offset)` splats, leaving no mutable `NDIndexer` in the lowering cache key."""
+    """Run `body(ctx, src, dst, row, col)` in `inline_mgpu` on unsliced `source` and `target` refs with
+    scalar `(row_offset, col_offset)` splats (`gathered.splat_value` reads each), leaving no mutable
+    `NDIndexer` in the lowering cache key: a body a form of its own type (`ThreadCopied`,
+    `own_pairs.Inverted`), so a launch holding it is keyed by its fields (`kept_lowerings`)."""
     scalar = plgpu.Layout.WG_SPLAT(())
     # The source only read (`mosaic.READ`, as a launch's read-only input is declared), the target written.
-    plgpu.inline_mgpu(arg_types=(mosaic.READ, plgpu.RefType(), scalar, scalar), return_type=())(
-        lambda ctx, src, dst, r, c: body(src, dst, gathered.splat_value(r), gathered.splat_value(c)))(
+    plgpu.inline_mgpu(arg_types=(mosaic.READ, plgpu.RefType(), scalar, scalar), return_type=())(body)(
         source, target, jnp.asarray(row_offset, jnp.int32), jnp.asarray(col_offset, jnp.int32))
 
 
@@ -675,8 +691,21 @@ def copied_by_thread(source, target, *, row_offset, col_offset, lead: int | None
     before any target entry is written, so loads wait once: as it is, or, given `scale`, each entry an fp32
     scaled by it and rounded once to `target`'s dtype (the own pairs' scores, `own_pairs.intra_own`).
     Natively alone: a Mosaic GPU program's threads' own words."""
-    inline_by_thread(source, target, row_offset, col_offset,
-                     functools.partial(_thread_copied, lead=lead, scale=scale))
+    inline_by_thread(source, target, row_offset, col_offset, ThreadCopied(lead, scale))
+
+
+@dataclasses.dataclass(frozen=True)
+class ThreadCopied:
+    """`copied_by_thread`'s body (`inline_by_thread`'s, `_thread_copied`), its source's `lead` slice and its
+    `scale` its fields."""
+
+    lead: int | None
+    scale: float | None
+
+    def __call__(self, ctx, source_ref, target_ref, row, col) -> None:
+        del ctx
+        _thread_copied(source_ref, target_ref, gathered.splat_value(row), gathered.splat_value(col),
+                       lead=self.lead, scale=self.scale)
 
 
 def _thread_copied(source_ref, target_ref, row_off, col_off, *, lead: int | None,
