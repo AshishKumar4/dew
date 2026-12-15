@@ -1123,30 +1123,53 @@ def nvfp4_fast_scaled(blocks: jax.Array, axis: int, encode: jax.Array,
                       ) -> tuple[jax.Array, jax.Array]:
     """Transformer Engine's NVFP4 quantization of fp32 `blocks` (each sixteen along `axis`) at the `encode`
     scale (`nvfp4_encode_scale`), short of its codes' rounding: the values its E2M1 conversion rounds
-    (`e2m1_codes`; PTX's `cvt.rn.satfinite.e2m1x2.f32` in a launch) and each block's E4M3 scale. A block's
-    scale is its largest magnitude times the encode scale over six, rounded to E4M3's nearest (`candidate`,
-    as `nvfp4_blocks`', or `fake_quant.fp8_codes`), saturating at 448; its values are times the encode scale
-    over its scale, that quotient IEEE division's once a block. Every operation is correctly rounded, so a
-    launch's bytes are XLA's. The encode scale is held at fp32's largest finite value (a subnormal or zero
-    tensor scale's), so a block's zeros stay zeros. A block of no positive scale (its ratio under E4M3's
-    least) holds zeros; one holding a NaN, at a NaN or negative tensor scale, or a zero one at an encode
-    scale past fp32's, a NaN scale (whatever `candidate` makes of a NaN) and zeros."""
+    (`e2m1_codes`; PTX's `cvt.rn.satfinite.e2m1x2.f32` in a launch) and each block's E4M3 scale, by
+    `nvfp4_fast_block`'s arithmetic on each block's largest magnitude (by its words: a NaN's past every finite
+    one), its E4M3 conversion `candidate` (as `nvfp4_blocks`', or `fake_quant.fp8_codes`). A block of no
+    positive scale holds zeros."""
+    word = jnp.uint32
+    magnitude = jax.lax.bitcast_convert_type(blocks, word) & word(0x7FFFFFFF)
+
+    def converted(ratio):
+        code = fp8_codes(ratio, stored=True) if candidate is None else candidate(ratio)
+        return jax.lax.bitcast_convert_type(code, jnp.uint8).astype(word)
+
+    codes, positive, inverse = nvfp4_fast_block(jnp.max(magnitude, axis=axis), encode, convert=converted,
+                                                decode=_e4m3_values)
+    positive, inverse = (jnp.expand_dims(each, axis) for each in (positive, inverse))
+    values = jnp.where(positive, blocks * inverse, np.float32(0))
+    return values, jax.lax.bitcast_convert_type(codes.astype(jnp.uint8), jnp.float8_e4m3fn)
+
+
+def nvfp4_fast_block(peak: jax.Array, encode: jax.Array, *, convert: Callable[[jax.Array], jax.Array],
+                     decode: Callable[[jax.Array], jax.Array] = scales_decoded,
+                     divide: Callable[[jax.Array, jax.Array], jax.Array] = correctly_rounded_divide
+                     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Transformer Engine's NVFP4 arithmetic for a block of largest magnitude `peak` (its word, uint32) at
+    the `encode` scale (`nvfp4_encode_scale`): its E4M3 scale's code (uint32), whether that scale is
+    positive, and the multiplier its values take; the one rule `nvfp4_fast_scaled` and a GEMM epilogue's
+    quantize take (`quantized._nvfp4_quantize_epilogue`), each with its backend's own operations, every one
+    correctly rounded, so their bytes are one another's: `convert(ratio)`, the E4M3 code of an fp32 ratio
+    rounded to nearest, saturating at 448; `decode(code)`, the code's value; `divide`, IEEE division. The
+    encode scale is held at fp32's largest finite value (a subnormal or zero tensor scale's), so a block's
+    zeros stay zeros; its scale is its peak times that over six; its multiplier that over its scale. A NaN
+    peak, a NaN or negative tensor scale, or a zero peak at an encode scale past fp32's, takes a NaN scale
+    (`nvfp4_blocks`'), whatever `convert` makes of the ratio."""
     word = jnp.uint32
     infinity = word(0x7F800000)
-    magnitude = jax.lax.bitcast_convert_type(blocks, word) & word(0x7FFFFFFF)
-    # A block's largest magnitude by its words: a NaN's past every finite one, an infinity's its own.
-    peak = jnp.max(magnitude, axis=axis)
     stated = jax.lax.bitcast_convert_type(encode, word)
     invalid = (stated > infinity) | (peak > infinity) | ((peak == 0) & (stated == infinity))
     held = jnp.minimum(encode, np.float32(np.finfo(np.float32).max))
     ratio = jax.lax.bitcast_convert_type(peak, jnp.float32) * (held * np.float32(1 / E2M1_MAX))
-    code = fp8_codes(ratio, stored=True) if candidate is None else candidate(ratio)
-    stored = jnp.where(invalid, word(E4M3.nan), jax.lax.bitcast_convert_type(code, jnp.uint8).astype(word))
-    scales = jax.lax.bitcast_convert_type(stored.astype(jnp.uint8), jnp.float8_e4m3fn)
-    each = jnp.expand_dims(scales.astype(jnp.float32), axis)
+    codes = jnp.where(invalid, word(E4M3.nan), convert(ratio))
+    each = decode(codes)
     positive = each > 0
-    inverse = correctly_rounded_divide(held, jnp.where(positive, each, np.float32(1)))
-    return jnp.where(positive, blocks * inverse, np.float32(0)), scales
+    return codes, positive, divide(held, jnp.where(positive, each, np.float32(1)))
+
+
+def _e4m3_values(codes: jax.Array) -> jax.Array:
+    """E4M3 `codes` (uint32 a code) as fp32, by the cast."""
+    return jax.lax.bitcast_convert_type(codes.astype(jnp.uint8), jnp.float8_e4m3fn).astype(jnp.float32)
 
 
 def e2m1_codes(values: jax.Array) -> jax.Array:

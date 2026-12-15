@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from flax.typing import PrecisionLike
 
 from dew.algebra import bits
@@ -167,25 +166,14 @@ def _nvfp4_quantize_epilogue(acc: jax.Array, tensor_scale: jax.Array) -> tuple[j
 
 
 def _nvfp4_fast_epilogue(acc: jax.Array, block_max: jax.Array, ts: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """`_nvfp4_quantize_epilogue` under the fast forms: `bits.nvfp4_fast_scaled`'s arithmetic on the tile,
-    its block's largest magnitude `block_max` and tensor scale `ts` (each broadcast over the tile), each
-    correctly rounded operation the rule's (its quotients `_divided`'s), so the bytes are its."""
-    from dew.nn.fake_quant import E2M1_MAX
-
-    word = jnp.uint32
-    infinity = word(0x7F800000)
-    encode = _divided(jnp.ones_like(acc), ts)
-    stated = jax.lax.bitcast_convert_type(encode, word)
-    peak = jax.lax.bitcast_convert_type(block_max, word)
-    invalid = (stated > infinity) | (peak > infinity) | ((peak == 0) & (stated == infinity))
-    held = jnp.minimum(encode, np.float32(np.finfo(np.float32).max))
-    ratio = block_max * (held * np.float32(1 / E2M1_MAX))
-    scale_u32 = jnp.where(invalid, word(bits.E4M3.nan), encode_tile(ratio, bits.E4M3).astype(word))
-    each = bits.scales_decoded(scale_u32)
-    pos = each > jnp.float32(0.0)
-    inverse = _divided(held, jnp.where(pos, each, jnp.float32(1.0)))
-    scaled = jnp.where(pos, acc * inverse, jnp.float32(0.0))
-    return encode_tile(scaled, bits.E2M1), scale_u32.astype(jnp.uint8)
+    """`_nvfp4_quantize_epilogue` under the fast forms: `bits.nvfp4_fast_block`'s rule on the tile, its
+    block's largest magnitude `block_max` and tensor scale `ts` broadcast over it, by the epilogue's own
+    conversions (`encode_tile`) and quotients (`_divided`), so its bytes are `formats.NvFp4Block`'s."""
+    codes, positive, inverse = bits.nvfp4_fast_block(
+        jax.lax.bitcast_convert_type(block_max, jnp.uint32), _divided(jnp.ones_like(acc), ts),
+        convert=lambda ratio: encode_tile(ratio, bits.E4M3).astype(jnp.uint32), divide=_divided)
+    scaled = jnp.where(positive, acc * inverse, jnp.float32(0.0))
+    return encode_tile(scaled, bits.E2M1), codes.astype(jnp.uint8)
 
 
 def _mxfp8_quantize_epilogue(acc: jax.Array) -> tuple[jax.Array, jax.Array]:
