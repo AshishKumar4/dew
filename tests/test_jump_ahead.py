@@ -117,7 +117,7 @@ def test_a_start_whose_head_the_template_tiles_lays_no_tile_of_that_head_on_its_
         fake = SimpleNamespace(objective=objective, base=None, rung=lambda: "start",
                                lowered={(1, "start"): SimpleNamespace(head_templated=templated)},
                                past_selective=lambda: False, at=lambda rung: rung.put(objective))
-        ladder = FitSearch.ladder(fake, start, True, None, remat_set=False, defaults=(False,))
+        ladder = FitSearch.ladder(fake, start, narrow=True, ns_group=None, remat_set=False, defaults=(False,))
         return {rung.tile and tuple(rung.tile) for rungs in ladder for rung in rungs} - {start.tile}
 
     with generation.assumed("sm90"):
