@@ -373,6 +373,17 @@ def _paired_epilogue(hook: Callable, dtype: jnp.dtype, form: str,
             (dtype, dtype, dtype))
 
 
+def _paired_launch(hook: Callable, dtype: jnp.dtype, form: str,
+                   biases: Sequence[Hook | None]) -> tuple[Hook | None, tuple]:
+    """The paired product's epilogue in `form` (`_paired_form`) as its launch takes it, admitted, priced and
+    run alike (row 16969: a price of the pair's epilogue without its biases' functions and sides): its
+    function (`_paired_epilogue`, the gate's and up's biases added by their hooks' functions) and those
+    biases' sides after it, and its outputs' dtypes; None for a plain unbiased pair."""
+    gate_bias, up_bias = (NO_HOOK if bias is None else bias for bias in biases[:2])
+    epilogue, output_dtypes = _paired_epilogue(hook, dtype, form, (gate_bias.fn, up_bias.fn))
+    return (None if epilogue is None else Hook(epilogue, (*gate_bias.sides, *up_bias.sides))), output_dtypes
+
+
 def _route(case) -> Route:
     """The GEMM selector's route for a grouped product's `case` (`grouped_matmul.grouped_case`), reported
     nowhere (`selection.decided`): the kernel it takes, the one it prefers and why that one refused, and the
@@ -457,13 +468,11 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     hidden = jax.ShapeDtypeStruct((sorted_rows, gate_3d.shape[-1]), dtype)
     first = jax.ShapeDtypeStruct((), jnp.int32) if layered else None
 
-    gate_bias, up_bias = biases[:2]
-    added = (None if gate_bias is None else gate_bias.fn, None if up_bias is None else up_bias.fn)
     form = _paired_form(dense=dense, unclamped_swiglu=unclamped_swiglu,
-                        biased=any(add is not None for add in added))
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, form, added)
-    pair_sides = hook_sides.split(
-        tuple(side for bias in biases[:2] if bias is not None for side in bias.sides), 'epilogue', sizes)
+                        biased=any(bias is not None and bias.fn is not None for bias in biases[:2]))
+    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    epilogue = None if launch is None else launch.fn
+    pair_sides = hook_sides.split(() if launch is None else launch.sides, 'epilogue', sizes)
     down_bias = NO_HOOK if biases[2] is None else biases[2]
     down_sides = hook_sides.split(down_bias.sides, 'epilogue', sizes)
 
@@ -605,13 +614,13 @@ def _price_operands(case: GatedCase) -> tuple | None:
         gathered, rows = rows, case.gather.shape[0]
     groups = case.kernels[0].shape[-3] if case.grouped else None
     precision = precision_values.effective_precision(case.precision)
-    # The epilogue form and outputs the call declares under its remat policy, priced as it runs, its biases
-    # in neither arm (`priced`).
+    # The epilogue form the call declares under its remat policy and the gate's and up's biases (abstract:
+    # their functions and their sides' types), priced as its launch runs them (`_paired_launch`).
+    biases = case.biases[:2]
     executed = _paired_form(dense=not case.grouped, unclamped_swiglu=case.unclamped_swiglu,
-                            biased=any(bias is not None for bias in case.biases[:2]))
-    form = (executed != 'plain', executed == 'retained', 2 if executed == 'plain' else 3)
-    return (case.gated, form, rows, depth, hidden, groups, gathered, case.prologue, case.dtype, precision,
-            pricing_key(gpu_target()))
+                            biased=any(bias is not None and bias.fn is not None for bias in biases))
+    return (case.gated, executed, biases, rows, depth, hidden, groups, gathered, case.prologue, case.dtype,
+            precision, pricing_key(gpu_target()))
 
 
 class _PairedPrice(NamedTuple):
@@ -624,39 +633,42 @@ class _PairedPrice(NamedTuple):
 
 
 @functools.lru_cache(maxsize=256)
-def _paired_price(gated: tuple[str, float | None], form: tuple[bool, bool, int], rows: int, depth: int,
-                  hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
+def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook | None, ...], rows: int,
+                  depth: int, hidden: int, groups: int | None, gathered: int | None, prologue: Hook | None,
                   dtype: jnp.dtype, precision: jax.lax.PrecisionLike, target: GpuTarget) -> _PairedPrice:
     """The paired product of `rows` over pairs of `[depth, hidden]` kernels (one for a dense MLP, `groups`
     None; each of `groups` experts' for a grouped one, its rows gathered from `gathered` tokens where it
-    gathers them, through `prologue` where it scales them) on `target` in its executed `form`: whether its
-    epilogue forms `gated`'s product (the rounded pair's, `activations.rounded_gated`; none where the gated
-    product runs after it), whether that epilogue keeps the pair as residuals (`_RetainedPair`), and how many
-    outputs it writes. Its walks: the fused pair's launch through that epilogue into its outputs and the plain
-    pair's into its two, each at the tile it derives (`fused_gemm.launch_seconds`: a fused pair whose
-    epilogue holds narrower columns walks more of them); and whether the fused one prices below the products
-    apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused where
-    `target` states no tensor rate, the hook untraced."""
+    gathers them, through `prologue` where it scales them) on `target` in its executed `form`
+    (`_paired_form`), its gate's and up's `biases` added in its epilogue (abstract hooks, `GatedCase`'s), its
+    epilogue the launch's (`_paired_launch`): one forming `gated`'s product (the rounded pair's,
+    `activations.rounded_gated`) but in the plain form, whose gated product runs after it. Its walks: the
+    fused pair's launch through that epilogue into its outputs and the plain pair's (its biases added alike)
+    into its two, each at the tile it derives (`fused_gemm.launch_seconds`, reading each epilogue's sides: a
+    fused pair whose epilogue holds narrower columns walks more of them); and whether the fused one prices
+    below the products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked
+    nor fused where `target` states no tensor rate, the hook untraced."""
     from dew.nn.kernels import fused_gemm
     from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
         return _PairedPrice((None, None), fused=False)
-    hooked, retained, outputs = form
-    consumers = epilogue = None
-    if hooked:
-        rounded = activations.rounded_gated(activations.gated_hook(*gated), dtype)
-        epilogue = _RetainedPair(rounded) if retained else rounded
+    hook = activations.gated_hook(*gated)
+    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    plain, plain_dtypes = _paired_launch(hook, dtype, 'plain', biases)
+    consumers = None
+    if form != 'plain':
+        rounded = activations.rounded_gated(hook, dtype)
         paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
         consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
             paired).jaxpr
 
-    def walked(after, count: int) -> float | None:
+    def walked(after: Hook | None, dtypes: tuple) -> float | None:
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
-                                         epilogue=after, out_dtypes=(dtype,) * count, target=target,
+                                         epilogue=after, out_dtypes=dtypes, target=target,
                                          groups=groups, gathered=gathered, prologue=prologue)
 
-    walks = (walked(epilogue, outputs), walked(None, 2))
+    walks = (walked(launch, output_dtypes), walked(plain, plain_dtypes))
+    outputs = len(output_dtypes)
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
         operand_bytes=float((rows + (groups or 1) * 2 * hidden) * depth * dtype.itemsize),
@@ -1048,14 +1060,12 @@ def fused_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arr
     (`_PairBiased`), the down's in its own, each one's gradient its epilogue's (`gemm.gemm`'s)."""
     dtype = rows.dtype
     hook = activations.gated_hook(activation, limit)
-    gate_bias, up_bias, down_bias = (NO_HOOK if bias is None else bias for bias in biases)
-    added = (gate_bias.fn, up_bias.fn)
+    down_bias = NO_HOOK if biases[2] is None else biases[2]
     form = _paired_form(dense=True, unclamped_swiglu=activation == "swiglu" and limit is None,
-                        biased=any(add is not None for add in added))
-    epilogue, output_dtypes = _paired_epilogue(hook, dtype, form, added)
+                        biased=any(bias is not None and bias.fn is not None for bias in biases[:2]))
+    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
     retained = form == 'retained'
-    pair = gemm.gemm(rows, kernels[0], paired=kernels[1], epilogue=Hook(epilogue, (*gate_bias.sides,
-                                                                                    *up_bias.sides)),
+    pair = gemm.gemm(rows, kernels[0], paired=kernels[1], epilogue=NO_HOOK if launch is None else launch,
                      out_dtype=dtype, out_dtypes=output_dtypes,
                      named=names[:2] if retained and names is not None else (), precision=precision,
                      interpret_on_cpu=interpret_on_cpu)

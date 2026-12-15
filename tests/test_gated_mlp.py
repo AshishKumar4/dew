@@ -548,11 +548,14 @@ def _paired_launches(seen, target) -> set:
 
 
 @lowers("sm90")
-def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs():
+@pytest.mark.parametrize("use_bias", [False, True], ids=["unbiased", "biased"])
+def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_product_runs(use_bias):
     """A dense bf16 SwiGLU MLP on an H100 under a remat policy that keeps its gated product (its pair's
-    roundings kept as residuals, `_RetainedPair`): the fused arm its price weighs (`paired_walks`) is a paired
-    launch the fused MLP's training step runs there, at that launch's derived seconds, where the price walked
-    the bare rounded epilogue, a launch the step never runs (row 16772)."""
+    roundings kept as residuals, `_RetainedPair`; a biased pair's never kept, its biases added in its
+    epilogue): the fused arm its price weighs (`paired_walks`) is a paired launch the fused MLP's training
+    step runs there, at that launch's derived seconds, where the price walked the bare rounded epilogue, a
+    launch the step never runs (row 16772), and the pair's epilogue without its biases' functions and sides
+    (row 16969)."""
     from flax import linen as nn
 
     from dew.nn import gated_mlp
@@ -560,7 +563,8 @@ def test_a_dense_mlps_price_walks_the_paired_launch_a_policy_keeping_its_gated_p
     from dew.nn.mlp import GatedMLP
     from dew.nn.residuals import Residual, recomputing
 
-    layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16)
+    layer = GatedMLP(hidden_features=512, out_features=2048, activation="swiglu", dtype=jnp.bfloat16,
+                     use_bias=use_bias)
     x = jax.ShapeDtypeStruct((4096, 2048), jnp.bfloat16)
     params = jax.eval_shape(layer.init, jax.random.key(0), x)
 
