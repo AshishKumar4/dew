@@ -1180,7 +1180,8 @@ def _scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
 def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4 | Layered,
                       group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                       precision: PrecisionLike, bias: jax.Array | None = None,
-                      scatter: jax.Array | None = None, tensor_scale: jax.Array | None = None) -> jax.Array:
+                      scatter: jax.Array | Combined | None = None,
+                      tensor_scale: jax.Array | None = None) -> jax.Array:
     """The grouped matmul of `x`'s expert-sorted rows, `[rows, in]`, through
     each expert's matrix in `kernel`, `[experts, in, out]`, `group_sizes`
     counting each expert's leading rows, under one precision contract for both
@@ -1276,7 +1277,8 @@ def paired_projections(x: jax.Array | Gathered, first: jax.Array | Layered, seco
 def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Array | Layered,
                   down: jax.Array | Layered, group_sizes: jax.Array, dtype: Dtype | None, implementation: str,
                   precision: PrecisionLike, activation: GatedActivation, limit: float | None,
-                  scatter: jax.Array | None = None, scales: tuple[jax.Array | None, ...] | None = None,
+                  scatter: jax.Array | Combined | None = None,
+                  scales: tuple[jax.Array | None, ...] | None = None,
                   noted: Callable[[jax.Array], None] | None = None) -> jax.Array:
     """A gated expert MLP's output (gate, up and down projections of `x`'s expert-sorted rows, the gated
     product of `activation` between them, clamped by `limit`), as `dew.nn.gated_mlp.fused_products` runs a
@@ -1322,6 +1324,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
         # them.
         tokens, rows, prologue = (paired[:3] if paired is not None else
                                   (x.tokens, x.rows, {}) if isinstance(x, Gathered) else (x, None, {}))
+        # A combined call's rows land in their own order (`combined.Combined`): no permutation's stores.
+        permutation = None if isinstance(scatter, Combined) else scatter
         fused = fuses_grouped(
             jax.ShapeDtypeStruct(tokens.shape, compute),
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
@@ -1330,7 +1334,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             paired=paired is not None and down_layer is paired[-1],
             down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, scatter), group_sizes=group_sizes,
-            gather=rows, scatter=scatter, layer=down_layer, prologue=prologue.get('prologue'))
+            gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
         gate_scale, up_scale, down_scale = scales or (None, None, None)
@@ -1356,7 +1360,7 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
                         precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
-                        applied_name=kept_gated_product(explicit=scatter is not None))
+                        applied_name=kept_gated_product(explicit=permutation is not None))
     return _computed(_combined_with(out, scatter) if apart else out, compute)
 
 
@@ -2166,7 +2170,7 @@ class ExpertMLP(nn.Module):
             return tuple(admitted_amax(hidden_rows[0], sizes, dtype) if layer is layers[-1] else read
                          for layer in held)
 
-        def linear(x: jax.Array | Gathered, kernel: jax.Array, scatter: jax.Array | None = None,
+        def linear(x: jax.Array | Gathered, kernel: jax.Array, scatter: jax.Array | Combined | None = None,
                    tensor_scale: jax.Array | None = None) -> jax.Array:
             return jnp.asarray(expert_projection(
                 x, kernel, sizes, dtype, self.implementation, self.precision, scatter=scatter,

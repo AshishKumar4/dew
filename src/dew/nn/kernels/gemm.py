@@ -57,12 +57,11 @@ from dew.algebra import bits
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
-from dew.nn.kernels import generation, selection, targets, xla_products
+from dew.nn.kernels import combined, generation, selection, targets, xla_products
+from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
-from dew.nn.kernels import combined
-from dew.nn.kernels.combined import Combined
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
@@ -381,8 +380,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             # Each slot's token's cotangent through the matrix, wide, then weighed (`combined.pulled`).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
                                         {**options, 'gather': read}, wide_rows=True)[0]
-            rows = (applied if applied is not None else pulled_lhs if prologue is None
-                    else _meaning_of(prologue)(pulled_lhs, *prologue_arrays))
+            rows = (applied if applied is not None else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
+                    if callable(prologue) else pulled_lhs)
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand.astype(tokens.dtype), ()) if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
