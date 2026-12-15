@@ -943,9 +943,7 @@ def batch_rows(candidate: Candidate) -> frozenset[tuple[int, int]]:
     """The (argument, axis) pairs of the batch's rows among `candidate`'s step's arguments (its state's moving
     and frozen trees, its batch, its part, `step_program`): each batch leaf's leading axis, by its flat index
     among them; and the rows a value states of the call it serves (`live_buffers.STATED_ROWS`)."""
-    moving, frozen = apart(candidate.prepared)
-    offset = len(jax.tree.leaves(moving)) + len(jax.tree.leaves(frozen))
-    leaves = len(jax.tree.leaves(candidate.micro))
+    offset, leaves = len(jax.tree.leaves(apart(candidate.prepared))), len(jax.tree.leaves(candidate.micro))
     return frozenset({STATED_ROWS, *((offset + index, 0) for index in range(leaves))})
 
 
