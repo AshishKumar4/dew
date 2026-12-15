@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
 
-from dew.nn.kernels import gemm, generation, tuning
+from dew.nn.kernels import gemm, generation, verdict_store
 from dew.nn.kernels.templates import lowering_workers, report
 
 
@@ -113,7 +113,7 @@ def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trac
 
     kept = _Kept()
     # Certified afresh, past the verdicts an earlier run of this tree kept, which it would read alone.
-    with monkeypatch.context() as shipping, tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
+    with monkeypatch.context() as shipping, verdict_store.verdicts_kept_in(str(tmp_path / "verdicts")):
         shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
         _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
             ((1, 512, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))

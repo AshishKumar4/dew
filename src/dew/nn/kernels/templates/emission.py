@@ -2119,20 +2119,20 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
     """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
-    (`_kept_key`, `tuning.stored_choice`), else counted and kept there where it read no declared fact
+    (`_kept_key`, `verdict_store.stored_choice`), else counted and kept there where it read no declared fact
     (`dew._facts.recording`, which no key states); counted each start where no key states what decides it."""
     from dew import _facts
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
     stored_key, bucket = _kept_key(kernel, key), generation.gpu_target().generation
-    if stored_key is not None and isinstance(found := tuning.stored_choice(bucket, stored_key), tuple):
+    if stored_key is not None and isinstance(found := verdict_store.stored_choice(bucket, stored_key), tuple):
         return Launched(*found)
     with _facts.recording() as reads:
         launched = _launched(kernel, stated, forms, buffers)
     if stored_key is not None and not reads:
         # A count holding a value no JSON states (a NumPy scalar of its own type, a NaN) is kept by none.
         with contextlib.suppress(TypeError, ValueError):
-            tuning.store_choice(bucket, stored_key, tuple(launched))
+            verdict_store.store_choice(bucket, stored_key, tuple(launched))
     return launched
 
 

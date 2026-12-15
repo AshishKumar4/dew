@@ -2363,7 +2363,7 @@ import jax.numpy as jnp
 import test_recurrence_mosaic as gate
 from kernel_compile import _device, lowered_for
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.kernels.templates.recurrence import template
@@ -2400,7 +2400,7 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
     (identity, _), _, refused = found[0]
     where = report.verdict_target(device)
     keys = [report._verdict_key(identity, rung, refused.reverse, refused.provenance, where) for rung in rungs]
-    verdicts = [tuning.stored_verdict(where, key) for key in keys]
+    verdicts = [verdict_store.stored_verdict(where, key) for key in keys]
 print(json.dumps({"stored": [v is not None for v in verdicts],
                   "refused": [v is not None and any(b.refused for _, b in v.values()) for v in verdicts]}))
 """

@@ -313,7 +313,7 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         # `trace_context()` so a fresh process's first rewrite holds a complete snapshot.
         storing = None
         if kernels:
-            from dew.nn.kernels.tuning import storing_choices
+            from dew.nn.kernels.verdict_store import storing_choices
 
             storing = storing_choices
         scope = _scope_for(accurate, saturation, kernels)
