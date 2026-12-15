@@ -715,19 +715,24 @@ def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, run
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target):
-    """A width-256 training backward's two walked launches as the derivation offers them with its dK/dV over a
-    pair of CTAs (`placed.Tcgen05PairedKeys`, its dK and dV in two column shares, its tensor memory allocated
-    over the pair) compile spill-free on a B200 and a B300."""
+@pytest.mark.parametrize("apart", [True, False], ids=["outputs", "columns"])
+def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
+    """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs
+    (`placed.Tcgen05PairedKeys`, its tensor memory allocated over the pair) compile spill-free on a B200 and
+    a B300: as the derivation offers them, its dK/dV apart by output (a pass of dK and one of dV,
+    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
-    tiles = _paired_offer(query, key, lambda: spans, target)
+    offered = _paired_offer(query, key, lambda: spans, target)
+    assert offered.outputs, offered
+    tiles = offered if apart else dataclasses.replace(offered, outputs=False, dkv_columns=2)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-d256", query, key, spans, _abstract_residuals(query.shape), tiles)
+        case = _fast_backward_case(f"paired-d256-{'outputs' if apart else 'columns'}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 

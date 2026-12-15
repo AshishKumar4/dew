@@ -1849,8 +1849,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
         `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
         which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
-        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares. Empty
-        where the device has none or none fits."""
+        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares, a dK/dV
+        launch apart by output before columns (`outputs`). Empty where the device has none or none fits."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
