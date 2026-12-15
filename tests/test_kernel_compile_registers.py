@@ -459,6 +459,39 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
     kc.lowered_for(kernel, (table,), gpu)
 
 
+def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
+    """One kernel's body traced within a map whose axes are manual (a step's `shard_map`, its literal typed
+    under that mesh) and under no mesh (a lowering worker reading a carried literal) keeps one program
+    (`kept_lowerings.hooked_program`, by its values' types but their placements, `terms.unplaced`): a body
+    runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
+    epilogue's kernel apart from its parent's, which lowered it again."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+    operand = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    kernel = plgpu.kernel(body, out_type=operand)
+    spec = jax.sharding.PartitionSpec()
+    mapped = jax.shard_map(kernel, mesh=kc._device("sm90"), in_specs=spec, out_specs=spec, check_vma=False)
+
+    def traced(function):
+        closed = jax.make_jaxpr(function)(operand)
+        native = programs.NATIVE_KERNELS
+        (launch,) = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in native]
+        return launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+
+    alone, within = traced(kernel), traced(mapped)
+    # Keyed apart where their values' placements are stated, as every other structural key states them.
+    assert terms.parameter_key(alone) != terms.parameter_key(within)
+    (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
+    assert portable and also and first == second, (first, second)
+
+
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():
     """A kernel's body splitting a tile's registers into its interleaved runs (`inline_forms.split_groups`: a
     gated product's gate and up columns) has a program every process states, by its runs: each grouped
