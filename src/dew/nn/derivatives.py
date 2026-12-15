@@ -957,11 +957,11 @@ def bound_span[Result](kind: Kind, function: Callable[..., Result], *,
     return _BoundSpan(kind, function, frozenset(static), saving)
 
 
-@dataclasses.dataclass(frozen=True, eq=False, slots=True)
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class _BoundSpan:
     """`bound_span`'s call of `function` as one marked call of `kind`, its `fixed` positions static. Equal to
-    itself alone, as the closure it was; read through as `function` (`__wrapped__`: its signature, its name),
-    as `functools.wraps` stated it."""
+    itself alone and weakly referenced, as the closure it was (JAX's caches hold it so); read through as
+    `function` (`__wrapped__`: its signature), as `functools.wraps` stated it."""
 
     kind: Kind
     function: Callable
@@ -971,10 +971,6 @@ class _BoundSpan:
     @property
     def __wrapped__(self) -> Callable:
         return self.function
-
-    @property
-    def __name__(self) -> str:
-        return getattr(self.function, "__name__", type(self).__name__)
 
     def __call__(self, *args, **kwargs):
         function, fixed, kind = self.function, self.fixed, self.kind
