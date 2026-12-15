@@ -479,9 +479,9 @@ def launched_permuted(x, w, other):
     return jax.lax.reshape(made, (2, 128, 256), dimensions=(1, 0)) + _batched(other)
 
 
-def _stepped(layer, sizes, salt: int):
+def _stepped(layer, sizes, salt: int) -> None:
     """`layer`'s training step (its value and its operands' gradients) under the pass on an H100 naming the
-    template, the program it writes, once the step holds check 1 against it as written, gradients too."""
+    template holds check 1 against it as written, gradients too."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact, with_gradients
 
@@ -496,7 +496,6 @@ def _stepped(layer, sizes, salt: int):
         rewritten = algebra.rewritten(stepped, kernels=True)
         assert_as_exact(jax.jit(rewritten), jax.jit(stepped), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
                         f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
-        return jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes))
 
 
 def momentum_updates(rate, *leaves):
@@ -783,12 +782,13 @@ def test_maps_alike_reading_their_own_scalars_run_as_one_launch():
 @lowers("sm90")
 def test_a_models_launched_projections_take_their_neighbours_forward_and_in_reverse():
     """A model's projections, each a bound launch of the template (row 16710: a training step's pass formed no
-    region around one), take their neighbours on an H100 naming the template: differentiated, each forward's
-    consumers are its launch's epilogue and the sum of the rows' two input gradients one launch's, no sum
-    left to XLA apart; the step holds check 1, its gradients too."""
-    program = _stepped(launched_twice, ((256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)), 16710)
-    # Each sum the step writes (the forward's two, the rows' cotangent) runs in a launch's epilogue.
-    assert not [e for e in program.jaxpr.eqns if str(e.primitive) in ("add", "add_any")], program
+    region around one), take their neighbours on an H100 naming the template: differentiated, each region
+    the pass weighs around a launch is fused into its epilogue, none left to XLA apart; the step holds check
+    1, its gradients too."""
+    with generation.routes() as found:
+        _stepped(launched_twice, ((256, 512), (512, 256), (512, 256), (256, 256), (2, 128, 256)), 16710)
+    epilogues = [route.kernel for route in found if route.choice == "gemm_epilogue"]
+    assert epilogues and set(epilogues) == {"fused"}, found
 
 
 @lowers("sm90")
