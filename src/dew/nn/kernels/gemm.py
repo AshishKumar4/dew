@@ -349,9 +349,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     rhs, paired, beside = _matrices_grouped(own_rhs, own_paired, own_beside)
     # Gathered rows are read where they lie (row 1376), their cotangent summed back into the tokens.
     cotangent, read = combined.read(cotangent, scatter, epilogue=epilogue, first=first)
-    # The named outputs the forward kept (`gemm`'s `named`, an epilogue's) were stored where their rows
-    # landed: read back in the product's row order, as the epilogue's derivative reads its cotangent.
-    saved = tuple(saved if scatter is None else (rows_permuted(value, scatter) for value in saved))
+    # The forward's named outputs (`named`), stored where their rows landed, read in the product's row order.
+    saved = saved if not isinstance(scatter, jax.Array) else tuple(rows_permuted(v, scatter) for v in saved)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
     wanted = set(live)
@@ -373,17 +372,19 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # derivative has it: in `lhs`'s dtype where that holds it exactly (a cotangent no wider, passed
     # through), wide otherwise, each product rounding once.
     d_products, works = _worked(d_accs, narrow, compute)
+    tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
-    if wanted & set(range(3 + len(prologue_arrays))) - {1, 2}:
+    if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[gather]
         if isinstance(scatter, Combined):
-            # Each slot's token's cotangent through the matrix, wide, then weighed (`combined.pulled`).
+            # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
                                         {**options, 'gather': read}, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
-                    if callable(prologue) else pulled_lhs)
+                    if callable(prologue) else tokens if gather is None else tokens[gather])
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
-            d_lhs, d_prologue = ((d_operand.astype(tokens.dtype), ()) if prologue is None else
+            d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
+                                 if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
                                                       group_sizes, d_operand.astype(compute), compute))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))

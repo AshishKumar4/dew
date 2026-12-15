@@ -102,6 +102,12 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     return scaled(product, combined.scales), weights
 
 
+def weighed(scatter, live: set, start: int) -> bool:
+    """Whether a reverse pass differentiates a `Combined` scatter's routes' weights: its leaves from `start`
+    among the operands' (`leaves`' order), those differentiated at `live`."""
+    return isinstance(scatter, Combined) and start + 2 in live
+
+
 def leaves(scatter, weights: jax.Array | None) -> tuple:
     """The cotangents of a product's `scatter`'s leaves: none for a permutation's, nor for a `Combined`'s
     tables and slots' weights (held), its routes' weights' `weights`."""
