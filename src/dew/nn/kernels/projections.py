@@ -900,20 +900,30 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     if group_blocks.shape[0] > 1:
         return _mx_gated_chain_value(x, w_ins, w_down, group_blocks, activation, out_dtype, interpret,
                                      rounded)
-    rows = MxFp8.quantized(x)
     *gate, w_up = w_ins
+    # The rows' and the matrices' scales written in the template's tiles where it takes the first products
+    # (`_mx_quantized_product`'s), the down product's matrix's where it takes that one.
+    taken = mxfp8_takes(MxFp8.laid(x), MxFp8.laid(as_groups(w_up), transpose=True), group_blocks,
+                        out_dtype=out_dtype, whole=launched_whole(x, w_up, group_blocks),
+                        interpret_on_cpu=interpret)
+    hidden_laid = MxFp8.laid(jax.ShapeDtypeStruct((x.shape[0], w_up.shape[-1]), out_dtype))
+    down_taken = mxfp8_takes(hidden_laid, MxFp8.laid(as_groups(w_down), transpose=True), group_blocks,
+                             out_dtype=out_dtype, whole=launched_whole(x, w_down, group_blocks),
+                             interpret_on_cpu=interpret)
+    rows = MxFp8.quantized(x, tiled=taken is not None)
 
-    def banked(matrix):
-        return MxFp8.quantized(as_groups(matrix), transpose=True, rounded_to=rounded)
+    def banked(matrix, taken=taken):
+        return MxFp8.quantized(as_groups(matrix), transpose=True, rounded_to=rounded, tiled=taken is not None)
 
     gated = tuple(mxfp8_product(rows, banked(matrix), group_blocks, out_dtype=out_dtype,
-                                interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, matrix.dtype))
+                                interpret_on_cpu=interpret, decoded=_mx_decoded(x.dtype, matrix.dtype),
+                                taken=taken)
                   for matrix in gate)
     up, decoded = banked(w_up), _mx_decoded(x.dtype, w_up.dtype)
 
     def apart():
         product = mxfp8_product(rows, up, group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
-                                decoded=decoded)
+                                decoded=decoded, taken=taken)
         hidden = MxFp8.quantized(activation(*gated, product).astype(out_dtype))
         return product, *(jax.lax.bitcast_convert_type(each, jnp.uint8)
                           for each in (hidden.codes, hidden.scales.T))
@@ -925,8 +935,9 @@ def _mx_chain_value(x, w_ins, w_down, group_blocks, tensor_scales, activation, o
     # The codes and scales cross the launch as their bytes (`quantized.encode_tile`, row 14235).
     hidden = MxFp8(jax.lax.bitcast_convert_type(codes, jnp.float8_e4m3fn),
                    jax.lax.bitcast_convert_type(scales.T, MX_BLOCKS.scale))
-    out = mxfp8_product(hidden, banked(w_down), group_blocks, out_dtype=out_dtype, interpret_on_cpu=interpret,
-                        decoded=_mx_decoded(out_dtype, w_down.dtype))
+    out = mxfp8_product(hidden, banked(w_down, down_taken), group_blocks, out_dtype=out_dtype,
+                        interpret_on_cpu=interpret, decoded=_mx_decoded(out_dtype, w_down.dtype),
+                        taken=down_taken)
     return out, (*gated, product)
 
 

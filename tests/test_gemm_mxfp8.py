@@ -494,6 +494,29 @@ def test_a_b200s_gated_expert_mx_chain_quantizes_its_hidden_activation_in_one_la
     assert not _wide_concatenations(lowered)
 
 
+def test_a_b200s_dense_mx_chain_lays_out_only_its_hidden_activations_scales():
+    """A B200's dense MX chain (a gated MLP's), lowered: its rows' and its three matrices' scales written in
+    the template's tiles by their quantizations, so the one scale laid out apart is the hidden activation's,
+    which the up product's epilogue stores in rows."""
+    rng = np.random.default_rng(43)
+    rows, gate, up, down = (jnp.asarray(rng.standard_normal(shape) * 0.1, jnp.bfloat16)
+                            for shape in ((512, 256), (256, 512), (256, 512), (512, 256)))
+
+    def step(rows, gate, up, down):
+        return projections.recipe_chain(rows, up, down, lambda g, u: jax.nn.silu(g) * u,
+                                        out_dtype=jnp.bfloat16, gate=gate)
+
+    specs = tuple(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in (rows, gate, up, down))
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+        lowered = jax.jit(step).lower(*specs)
+    assert {r.kernel for r in routes if r.choice == generation.Choice.MXFP8} == {"mosaic"}, routes
+    # Every scale a swizzle moves is one of the hidden activation's 512 x 16, none of the rows' or a matrix's
+    # 4096 (512 x 8, 256 x 16).
+    moved = [int(np.prod(operands[0][0])) for operands in _scale_swizzles(lowered)]
+    assert set(moved) <= {512 * 16}, moved
+
+
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
     """`formats.MxFp8.quantized` and `NvFp4Block.quantized` trace as one stated span
     (`derivative_kinds.Quantized`) whichever route runs, which `quantized.quantize_stage` takes as a
