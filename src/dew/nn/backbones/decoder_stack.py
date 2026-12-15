@@ -947,11 +947,9 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
             if applied is not None:
                 out = unshifted_output(out, applied)
-            if span is not None:
-                out = SpanCarry(out, span.closed(out))
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
-            return out, changes
+            return (out if span is None else SpanCarry(out, span.closed(out))), changes
 
         stepped = (functools.partial(step, row=jax.tree.map(lambda leaf: leaf[0], read_rows))
                    if count == 1 and read_rows is not None else step)
@@ -982,8 +980,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                                      first=first, period=len(run.specs) if periodic else 1)
         elif len(runs) == 1 and _spans_alone(prior_bank, run, periodic=periodic, train=train, decode=decode,
                                              fetching=fetching, store=store, inputs=inputs):
-            # A later pass's sub-blocks, each one's offset held once for the reverse (`spanned.spanned_run`):
-            # the pass's one run, whose stream and state it returns (`SpanCarry`).
+            # The pass's one run, each sub-block's offset held once for the reverse (`spanned.spanned_run`).
             return spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
                                attention_metadata=attention_metadata, first=first, period=len(run.specs))
         else:
@@ -1094,7 +1091,7 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
     return scanning(run, x, (jnp.arange(repeats), read_rows))[0]
 
 
-def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | None, run: nn.Module, *,
+def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, *,
                  periodic: bool, train: bool, decode: bool, fetching: bool, store,
                  inputs) -> TypeIs[SpanReads]:
     """Whether a run reads a later residual-read pass's finished offsets (`SpanReads` of a later evaluation)

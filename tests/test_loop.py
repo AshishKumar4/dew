@@ -1254,6 +1254,8 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
     at every sub-block, n times n of them, and copied the carried offsets at each write (row 16804)."""
     import math
 
+    from jax.core import ShapedArray
+
     from dew.nn.programs import equations
 
     reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
@@ -1276,7 +1278,7 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
         # Each value the scans stack, a sub-block each, read a sub-block at a time.
         stacked = [out.aval for equation in scans for out in equation.outvars]
         return sum(math.prod(aval.shape[1:]) for aval in stacked
-                   if isinstance(aval, jax.core.ShapedArray) and aval.shape[:1] == (blocks,))
+                   if isinstance(aval, ShapedArray) and aval.shape[:1] == (blocks,))
 
     assert kept(4) == kept(6)
 
