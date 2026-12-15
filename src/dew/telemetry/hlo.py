@@ -283,8 +283,8 @@ class Module:
     calls, its entry computation's id and name, each scheduled computation's instructions by id in the order
     XLA's schedule runs them (`schedule`, by computation id: none for a module XLA did not schedule), which
     entry parameters its outputs alias (`input_output_alias`, an `xla.HloInputOutputAliasProto`) and which
-    its caller donates (`buffer_donor`, an `xla.BufferDonorProto`); and the bindings' module it was read from
-    (`native`), whose readers state what no proto does alike (`collective_groups`)."""
+    its caller donates (`buffer_donor`, an `xla.HloBufferDonorProto`); and the bindings' module it was read
+    from (`native`), whose readers state what no proto does alike (`collective_groups`)."""
 
     name: str
     computations: tuple[Computation, ...]
@@ -300,7 +300,7 @@ def walk(module: NativeModule | Module | bytes) -> Module:
     """`module` read (`Module`): a compiled executable's (`compiled_modules`), `module_from_text`'s, or a
     serialization (`_native`); one read already is itself. Each instruction is its own proto, so a module
     past the 2 GiB one protobuf holds (a large program's kernels' configs) reads as any other. An
-    executable's module's schedule is one XLA verified: a sequence for each computation no fusion calls
+    executable's module's schedule is one XLA verified: a sequence for each live computation no fusion calls
     (`make_nonfusion_computations`)."""
     if isinstance(module, Module):
         return module
@@ -315,16 +315,20 @@ def walk(module: NativeModule | Module | bytes) -> Module:
         root_id = next(each.id for each in protos if each.name == root)
         computations.append(Computation(computation.unique_id, computation.name, root_id, tuple(ordered)))
     ids = {each.name: each.id for computation in computations for each in computation.instructions}
+    entry = native.entry_computation()
+    # A computation no instruction calls is dead, which XLA's schedule verifier leaves unscheduled, so it holds
+    # no sequence to read.
+    called = {entry.unique_id, *(number for computation in computations for each in computation.instructions
+                                 for number in each.called_computation_ids)}
     schedule = native.schedule()
     sequences = {} if schedule is None else {
         computation.unique_id: tuple(ids[each.name] for each in schedule.sequence(computation))
-        for computation in native.make_nonfusion_computations()}
-    entry = native.entry_computation()
+        for computation in native.make_nonfusion_computations() if computation.unique_id in called}
     calls = _after_their_own(computations, lambda each: each.id, lambda each: (
-        called for instruction in each.instructions for called in instruction.called_computation_ids))
+        number for instruction in each.instructions for number in instruction.called_computation_ids))
     return Module(native.name, tuple(calls), entry.unique_id, entry.name, sequences,
                   message_class("xla.HloInputOutputAliasProto").FromString(native.input_output_alias_proto()),
-                  message_class("xla.BufferDonorProto").FromString(native.buffer_donor_proto()), native)
+                  message_class("xla.HloBufferDonorProto").FromString(native.buffer_donor_proto()), native)
 
 
 def _native(module: NativeModule | Module | bytes) -> NativeModule:

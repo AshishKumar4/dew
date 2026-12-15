@@ -127,10 +127,12 @@ def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serializat
     assert read(walked.computations) == read(whole.computations)
     assert walked.entry_computation_name == whole.entry_computation_name
     named = {each.id: each.name for computation in whole.computations for each in computation.instructions}
-    assert hlo.scheduled(walked) == {
-        next(each.name for each in whole.computations if each.id == number):
-        tuple(named[each] for each in sequence.instruction_ids)
-        for number, sequence in whole.schedule.sequences.items()}
+    # Its schedule, each live computation's sequence: the whole serialization's holds a dead one's too.
+    ordered = {next(each.name for each in whole.computations if each.id == number):
+               tuple(named[each] for each in sequence.instruction_ids)
+               for number, sequence in whole.schedule.sequences.items()}
+    scheduled = hlo.scheduled(walked)
+    assert walked.entry_computation_name in scheduled and scheduled.items() <= ordered.items(), scheduled
     aliases = [(entry.parameter_number, list(entry.output_shape_index))
                for entry in walked.input_output_alias.entries]
     assert aliases and aliases == [(entry.parameter_number, list(entry.output_shape_index))
