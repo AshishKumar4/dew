@@ -517,28 +517,70 @@ def batch_summed_product(x, y):
 def test_a_product_xla_runs_takes_its_one_readers_batch_sum_and_narrowing(layer, truth, sizes, salt):
     """A product the pass leaves to XLA, its float32 sums of bf16 operands read by one sum over its batch
     dimension and one narrowing to bf16 (each XLA's kernel of its own beside a cuBLAS call, the custom-call
-    boundaries' census), is written as one JAX dot: the batch dimension contracted in it and its result
-    stored in bf16 from its own preset's float32 sums (`programs.own_preset`); it holds check 1 against the
-    program as written."""
+    boundaries' census), is written at the compile point as one JAX dot: the batch dimension contracted in it
+    and its result stored in bf16 from its own preset's float32 sums (`programs.own_preset`); it holds check 1
+    against the program as written."""
     from contract_support import normal_drawn
     from reference_error import assert_as_exact
 
-    from dew.nn.programs import equations
+    program = algebra.rewritten_program(jax.make_jaxpr(layer)(*(
+        jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)))
+    assert _dot_stages(program) == [("dot_general", "bfloat16")], _dot_stages(program)
 
-    shapes = tuple(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)
-    rewritten = algebra.rewritten(layer, kernels=True)
-    program = jax.make_jaxpr(rewritten)(*shapes)
-    stages = [(equation.primitive.name, str(equation.outvars[0].aval.dtype))
-              for equation in equations(program.jaxpr)
-              if equation.primitive in (jax.lax.dot_general_p, jax.lax.reduce_sum_p,
-                                        jax.lax.convert_element_type_p)]
-    assert stages == [("dot_general", "bfloat16")], stages
+    def rewritten(*operands):
+        return jax.core.eval_jaxpr(program.jaxpr, program.consts, *operands)[0]
 
     def wide(*operands):
         return truth(*(each.astype(jnp.float64) for each in operands))
 
     assert_as_exact(jax.jit(rewritten), jax.jit(layer), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
                     f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
+
+
+def _dot_stages(program) -> list[tuple[str, str]]:
+    """Each product, sum and convert `program` runs, with the dtype it makes, in order."""
+    from dew.nn.programs import equations
+
+    return [(equation.primitive.name, str(equation.outvars[0].aval.dtype))
+            for equation in equations(program.jaxpr)
+            if equation.primitive in (jax.lax.dot_general_p, jax.lax.reduce_sum_p,
+                                      jax.lax.convert_element_type_p)]
+
+
+def test_a_narrowed_products_tangent_past_the_pass_rounds_its_sum_once():
+    """A narrowed product rewritten as it traces (`algebra.rewritten`: a JVP outside it differentiates the
+    rewritten program) keeps its float32 sums and their one rounding: its tangent's two products are summed
+    in float32 and rounded once, 1.015625 x 1.046875 - 1.0625 = 3/4096, where each product rounded to bf16
+    first sums to zero."""
+    x, w = (jnp.zeros((2, 2), jnp.bfloat16).at[0, 0].set(value) for value in (1.0, 1.046875))
+    dx, dw = (jnp.zeros((2, 2), jnp.bfloat16).at[0, 0].set(value) for value in (1.015625, -1.0625))
+    _, tangent = jax.jvp(algebra.rewritten(narrowed_product, kernels=True), (x, w), (dx, dw))
+    assert float(tangent[0, 0]) == 3 / 4096, tangent
+
+
+@pytest.mark.parametrize("kept", ["accurate forms", "explicit batch"])
+def test_a_batch_summed_products_sum_is_contracted_by_the_runs_forms_and_placement(kept):
+    """A batch-summed product at the compile point (`algebra.rewritten_program`) keeps its batch sum as
+    written under the accurate forms, which reorder no sums (docs/design/algebra.md §1.4); its batch split on
+    an Explicit mesh's axis on both operands, the batch contracted in its dot lands its sums where the sum
+    placed them (JAX asks a split contraction's placement), its type the program's own."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding
+
+    if kept == "accurate forms":
+        shapes = tuple(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in ((2, 64, 32), (2, 64, 48)))
+        with generation.run_precision(Numerics(forms="accurate")):
+            program = algebra.rewritten_program(jax.make_jaxpr(batch_summed_product)(*shapes))
+        assert ("reduce_sum", "float32") in _dot_stages(program), _dot_stages(program)
+        return
+    mesh = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
+    placed = NamedSharding(mesh, P("data", None, None))
+    shapes = (jax.ShapeDtypeStruct((2, 64, 32), jnp.bfloat16, sharding=placed),
+              jax.ShapeDtypeStruct((2, 64, 48), jnp.bfloat16, sharding=placed))
+    with jax.sharding.use_abstract_mesh(mesh):
+        written = jax.make_jaxpr(batch_summed_product)(*shapes)
+        program = algebra.rewritten_program(written)
+    assert not [stage for stage in _dot_stages(program) if stage[0] == "reduce_sum"], _dot_stages(program)
+    assert program.out_avals == written.out_avals, (program.out_avals, written.out_avals)
 
 
 def momentum_updates(rate, *leaves):

@@ -174,20 +174,26 @@ def _xla_dots(index: Index, held: set[int]) -> list[Written]:
     what reads its result alone written into JAX's own dot (the custom-call boundaries' proposal: XLA folds
     neither into a cuBLAS call, each a kernel of its own and a round trip through memory): a sum over its
     batch dimensions, those dimensions contracted in the dot instead (`_batch_summed`: a transposed batched
-    dot's weight gradients); and a narrowing convert of its float32 sums of 16-bit operands, the dot storing
-    that dtype from its own preset's float32 sums, rounded once as the convert rounded them
-    (`_narrowed_dot`). Each only where the value it absorbs has no other reader; the sums' order within
-    float32 changes (check 1, not bit for bit)."""
+    dot's weight gradients), where the run's forms are the fast ones (`setting.accurate`: a reordering of the
+    sums, which the accurate forms keep as written); and a narrowing convert of its float32 sums of 16-bit
+    operands, the dot storing that dtype from its own preset's float32 sums, rounded once as the convert
+    rounded them (`_narrowed_dot`), where the program lowers as rewritten (`LOWERED_AS_REWRITTEN`: a JVP
+    past it gives each of its tangent's products the narrow type, rounding each before their sum where the
+    program as written rounds their sum once). Each only where the value it absorbs has no other reader; the
+    sums' order within float32 changes (check 1, not bit for bit)."""
+    from dew.algebra import setting
+
+    reorders, narrows = not setting.accurate(), LOWERED_AS_REWRITTEN.get()
     jaxpr, written = index.jaxpr, []
     for place, equation in enumerate(jaxpr.eqns):
         if place in held or equation.primitive is not jax.lax.dot_general_p:
             continue
         params, places, made = dict(equation.params), [place], equation.outvars[0]
-        if (summing := _sole_reader(index, made, held)) is not None and (
+        if reorders and (summing := _sole_reader(index, made, held)) is not None and (
                 summed := _batch_summed(params, jaxpr.eqns[summing])) is not None:
             params, made = summed, jaxpr.eqns[summing].outvars[0]
             places.append(summing)
-        if (converting := _sole_reader(index, made, held)) is not None and (
+        if narrows and (converting := _sole_reader(index, made, held)) is not None and (
                 narrowed := _narrowed_dot(params, equation.invars, jaxpr.eqns[converting])) is not None:
             params, made = narrowed, jaxpr.eqns[converting].outvars[0]
             places.append(converting)
@@ -218,7 +224,11 @@ def _sole_reader(index: Index, var: jcore.Var, held: set[int]) -> int | None:
 def _batch_summed(params: dict, summing: jcore.JaxprEqn) -> dict | None:
     """A dot's `params` with the batch dimensions `summing` sums its result over contracted instead, where it
     is a plain sum of the dot's own dtype over batch dimensions alone (its result's leading ones) and the
-    dot places its result by none (`out_sharding`); None otherwise."""
+    dot places its result by none (`out_sharding`); None otherwise. The dot lands its sums where the sum
+    placed them (`sharding.explicit_placement`): batch dimensions Explicit axes split on both operands,
+    contracted, are a split contraction whose result's placement JAX asks to be told."""
+    from dew.nn.sharding import explicit_placement
+
     if summing.primitive is not jax.lax.reduce_sum_p:
         return None
     (lhs_contract, rhs_contract), (lhs_batch, rhs_batch) = params["dimension_numbers"]
@@ -232,7 +242,8 @@ def _batch_summed(params: dict, summing: jcore.JaxprEqn) -> dict | None:
     return {**params, "dimension_numbers": (
         (tuple(lhs_contract) + tuple(lhs_batch[at] for at in axes),
          tuple(rhs_contract) + tuple(rhs_batch[at] for at in axes)),
-        (tuple(lhs_batch[at] for at in kept), tuple(rhs_batch[at] for at in kept)))}
+        (tuple(lhs_batch[at] for at in kept), tuple(rhs_batch[at] for at in kept))),
+        "out_sharding": explicit_placement(summing.outvars[0].aval)}
 
 
 def _narrowed_dot(params: dict, operands: Sequence, converting: jcore.JaxprEqn) -> dict | None:
