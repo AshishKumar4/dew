@@ -324,16 +324,16 @@ def _summed(region: terms.Region, handle: terms.Term, args: tuple, params: Mappi
              for side, shape, contracted, batch in zip((0, 1), shapes, contracting, batches, strict=True)]
     sizes = {axis: size for operand, shape in zip(named, shapes, strict=True)
              for axis, size in zip(operand, shape, strict=True)}
-    result = ([("batch", place) for place in range(len(batches[0]))]
-              + [axis for operand in named for axis in operand if axis[0] in (0, 1)])
-    order = _sums_order(*named, result)
+    made = ([("batch", place) for place in range(len(batches[0]))]
+            + [axis for operand in named for axis in operand if axis[0] in (0, 1)])
+    order = _sums_order(named[0], named[1], made)
     facts = []
     if order is None:
         # Each operand laid out as batch, free and contracted axes, an order each of them and the result keep.
         laid = [[axis for kind in ("batch", side, "contracted")
                  for axis in sorted(each for each in operand if each[0] == kind)]
                 for side, operand in enumerate(named)]
-        order = [*result, *(axis for axis in laid[0] if axis[0] == "contracted")]
+        order = [*made, *(axis for axis in laid[0] if axis[0] == "contracted")]
         for side, operand in enumerate(laid):
             permutation = tuple(named[side].index(axis) for axis in operand)
             facts += [sets(rules.summed_laid, handle, side,
@@ -355,14 +355,14 @@ def _summed(region: terms.Region, handle: terms.Term, args: tuple, params: Mappi
             sets(rules.summed_axes, handle, to=shape_vec(axes)), sets(rules.summed_sum, handle, to=total)]
 
 
-def _sums_order(left: list, right: list, result: list) -> list | None:
+def _sums_order(left: list, right: list, made: list) -> list | None:
     """An order of every axis a product's sums hold (`_summed`) that keeps the order of each operand's axes
     and of its result's, where one exists: each sequence's succession a precedence, taken in topological
     order, ties to the axis met first; None where they cycle (an operand holding its contracted axis before
     a batch one the other holds after it)."""
-    axes = list(dict.fromkeys([*result, *left, *right]))
+    axes = list(dict.fromkeys([*made, *left, *right]))
     later: dict[tuple, set[tuple]] = {axis: set() for axis in axes}
-    for sequence in (left, right, result):
+    for sequence in (left, right, made):
         for first, then in itertools.pairwise(sequence):
             later[first].add(then)
     waiting = collections.Counter(then for successors in later.values() for then in successors)

@@ -726,11 +726,11 @@ def _summed() -> tuple[RuleFamily, ...]:
     x, y, t = vars_("x y t", Term)
     params, reduced, multiplied, wide, back = vars_("params reduced multiplied wide back", i64)
     extent, axes, made = vars_("extent axes made", Vec[i64])
-    spreads, lays = vars_("left_spread right_spread", i64), vars_("left_lay right_lay", i64)
-    laid_extents = vars_("left_laid right_laid", Vec[i64])
+    spreads, lays = tuple(vars_("left_spread right_spread", i64)), tuple(vars_("left_lay right_lay", i64))
+    laid_extents = tuple(vars_("left_laid right_laid", Vec[i64]))
     written_rules = []
     for laid, narrowing in itertools.product((False, True), repeat=2):
-        facts = [eq(t).to(x.dot(y, params)), eq(made).to(shape(t)),
+        facts: list = [eq(t).to(x.dot(y, params)), eq(made).to(shape(t)),
                  eq(extent).to(summed_extent(t)), eq(axes).to(summed_axes(t)), eq(reduced).to(summed_sum(t)),
                  eq(multiplied).to(stock("mul")), eq(wide).to(stock("convert_float32"))]
         facts += ([eq(back).to(narrowed(t))] if narrowing else [eq(dtype(t)).to(String("float32"))])
