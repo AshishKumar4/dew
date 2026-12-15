@@ -74,8 +74,8 @@ from dew.nn.dense import Dense
 from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
-from .norms import Injected, RMSNorm, unweighted_rmsnorm
-from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul
+from .norms import Injected, RMSNorm
+from .precision import at_least_fp32, float32_dot_general, float32_einsum, float32_matmul, rms_statistics
 from .sharding import RESIDUAL
 
 __all__ = ["HyperConnections"]
@@ -315,13 +315,15 @@ class HyperConnection(nn.Module):
 
 def stream_mixes(streams, fn, norm_eps: float):
     """The learned map `fn` `[mixes, hc * width]` of the streams `[B, S, hc, width]`, flattened per
-    token in at least fp32 and normalized without a weight (`unweighted_rmsnorm`): the mixes a
-    hyper-connection site and its head read (modeling_glm5_next.py's `hc_fn` product)."""
+    token in at least fp32 and normalized without a weight (`unweighted_rmsnorm`'s rows): the mixes a
+    hyper-connection site and its head read (modeling_glm5_next.py's `hc_fn` product). A token's norm is one
+    scale of its row, so it scales the product's `mixes` sums, not the row's `hc * width` entries: the
+    row's inverse deviation of its mean square in fp32 (the 16-bit streams exact there), and no normalized
+    `[B, S, hc * width]` rows, nor their cotangent's terms of the norm, made in fp32."""
     hc = streams.shape[2]
-    flat = unweighted_rmsnorm(
-        streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype)),
-        norm_eps, axes=RESIDUAL)
-    return float32_matmul(flat, fn.T)
+    flat = streams.reshape(*streams.shape[:2], hc * streams.shape[-1]).astype(at_least_fp32(streams.dtype))
+    inverse = rms_statistics(flat, norm_eps)[1]
+    return float32_matmul(flat, fn.T) * inverse
 
 
 def pre_weights(mixes, scale, base, eps: float):
