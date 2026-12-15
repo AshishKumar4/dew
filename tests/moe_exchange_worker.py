@@ -83,10 +83,14 @@ def main() -> None:
                     cotangent = np.asarray(jnp.cos(out_.astype(jnp.float32)).astype(out_.dtype), np.float64)
                 allowed = weights_rounded_bound(rows, cotangent, jnp.finfo(dtype).eps / 2)
             if at == len(compared) - 1 and jnp.finfo(dtype).bits < 32:
-                # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`).
+                # The input's narrow cotangent, its routes rounded on the wire (`routes_rounded_bound`) and
+                # the exchange's rows' cotangents rounded, which the one-process dispatch never forms
+                # (`weighed_rounded_bound`).
                 with jax.default_device(jax.local_devices()[0]):
                     routes = route_cotangents(model, parameters_, x_, weights_, ids_, out_)
-                allowed = routes_rounded_bound(routes, jnp.finfo(dtype).eps / 2)
+                    weighed = weighed_rounded_bound(model, parameters_, x_, weights_, ids_, out_,
+                                                    jnp.finfo(dtype).eps / 2)
+                allowed = routes_rounded_bound(routes, jnp.finfo(dtype).eps / 2) + weighed
             maxima += held_within(ours, whole, allowed)
         errors[f'{jnp.dtype(dtype).name}/{activation}/{skewed}'] = maxima
     output.write_text(json.dumps({'processes': jax.process_count(), 'errors': errors}))
@@ -139,6 +143,25 @@ def weights_rounded_bound(rows: np.ndarray, cotangent: np.ndarray, unit: float) 
     one (`unit` again), beside fp32's sums (`rows`, `[top_k, tokens, width]`; `cotangent`,
     `[tokens, width]`)."""
     return 2 * unit * np.einsum("ktw,tw->tk", np.abs(rows), np.abs(cotangent)) + 3e-5
+
+
+def weighed_rounded_bound(model, parameters, x, weights, ids, out, unit: float) -> np.ndarray:
+    """How far the exchange's input cotangent may move from the one-process dispatch's by its rows'
+    cotangents rounded, entry by entry (`[tokens, depth]`): each route's row's cotangent, its weight times
+    its token's output cotangent, rounded to the rows' dtype (`unit` of each entry) where the exchange forms
+    it, the one-process dispatch weighing its products unrounded (`combined.pulled`); through the magnitude
+    of the route's layer's Jacobian at the rows, and once more for the rounding of the layer's own cotangent
+    either side may land across."""
+    cotangent = np.abs(np.asarray(jnp.cos(out.astype(jnp.float32)).astype(out.dtype), np.float64))
+    ones = jnp.ones((ids.shape[0], 1), jnp.float32)
+    bound = np.zeros(x.shape)
+    for k in range(ids.shape[-1]):
+        jacobian = np.abs(np.asarray(jax.jacobian(
+            lambda rows, k=k: model.apply(parameters, rows, ones, ids[:, k:k + 1]).astype(jnp.float32))(
+                x.astype(jnp.float32)), np.float64))
+        weighed = np.abs(np.asarray(weights[:, k], np.float64))[:, None] * cotangent
+        bound += np.einsum("toti,to->ti", jacobian, weighed)
+    return 2 * unit * bound
 
 
 def routes_rounded_bound(routes: np.ndarray, unit: float) -> np.ndarray:
