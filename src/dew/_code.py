@@ -104,6 +104,7 @@ REVIEWED = {
         "dew._stated:_named:sys.modules", "dew._stated:_stateless:sys.modules",
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
         "dew.data.pipeline:_main_importable:sys.modules", "dew.nn.dense:providing:sys.modules",
+        "dew.nn.kernels.templates.kept_lowerings:_stated_code:sys.modules",
         "dew.quantization:_quantized_array:sys.modules",
         "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),
         "a module this process already imported, a library's, the user's or the one defining a value it "
