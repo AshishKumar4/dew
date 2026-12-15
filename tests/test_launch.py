@@ -309,3 +309,22 @@ def test_a_slurm_allocation_kept_off_gpus_starts_its_tasks_with_srun():
                        sys.executable, "-c", "pass", env=env)
     said = output(started, timeout=120)
     assert started.returncode == 0 and "--ntasks-per-node=4" in said, said
+
+
+def test_dew_and_its_launcher_import_where_the_platform_has_no_posix_only_signals():
+    """`import dew` reads the signal a launched rank writes its stacks on (`dew._pool.STACKS_SIGNAL`), and the
+    launcher the ones that stop its pool (`STOP_SIGNALS`): on Windows, whose `signal` has no SIGUSR2 nor
+    SIGHUP, they import, the stacks' signal none and the pool stopped on SIGINT and SIGTERM alone, where the
+    import raised AttributeError. A process standing in for Windows: its platform named so, its `signal`
+    without them."""
+    probe = ("import signal, sys\n"
+             "sys.platform = 'win32'\n"
+             "del signal.SIGUSR2, signal.SIGHUP\n"
+             "from dew import _faults, _pool\n"
+             "from dew._cli import launch\n"
+             "assert _pool.STACKS_SIGNAL is None, _pool.STACKS_SIGNAL\n"
+             "assert launch.STOP_SIGNALS == (signal.SIGINT, signal.SIGTERM), launch.STOP_SIGNALS\n"
+             "_faults.answers_stacks()\n")
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=300,
+                          env={**os.environ, "JAX_PLATFORMS": "cpu"})
+    assert done.returncode == 0, (done.stdout + done.stderr)[-3000:]
