@@ -113,6 +113,54 @@ def supported(case: dict[str, str]) -> bool:
     return _taken(tuple(case.items()))
 
 
+def per_shard(choice: str, kernel: str) -> dict:
+    """`kernel`'s per-shard cells (`sharded.Shard`, tests/test_per_shard.py): an expert layer's dispatch
+    (`moe.ExpertMLP`, its slots combined) over rows a data axis splits, each device's routes summed where
+    they lie, the dispatch's map holding them whole on each shard (`moe.ROUTED`'s placement), its experts
+    whole and their gradients summed across the rows' devices."""
+    from flax import linen as nn
+    from jax.sharding import PartitionSpec
+    from sharded import Shard
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.moe import ExpertMLP
+
+    del choice, kernel
+    rows, features, hidden, experts, top_k = 16, 64, 32, 4, 2
+    layer = ExpertMLP(experts, hidden, features, dtype=jnp.float32)
+
+    def step(module):
+        def call(params, x, weights, indices, cotangent):
+            out, pull = jax.vjp(lambda params, x, weights: module.apply(params, x, weights, indices),
+                                params, x, weights)
+            return out, pull(cotangent)
+
+        return call
+
+    def draw(seed: int):
+        # Host arrays, which the gate places: a GPU tier part's prepare holds a compile-only default device.
+        rng = np.random.default_rng([16834, seed])
+        x = rng.standard_normal((rows, features)).astype(np.float32)
+        indices = np.stack([rng.choice(experts, top_k, replace=False) for _ in range(rows)]).astype(np.int32)
+        weights = rng.uniform(0.1, 0.9, (rows, top_k)).astype(np.float32)
+        shapes = nn.unbox(jax.eval_shape(layer.init, jax.random.key(0), x, weights, indices))
+        params = jax.tree.map(lambda leaf: (rng.standard_normal(leaf.shape) / 8).astype(np.float32), shapes)
+        return params, x, weights, indices, rng.standard_normal((rows, features)).astype(np.float32)
+
+    def specs(mesh) -> list:
+        del mesh
+        params, *_ = draw(0)
+        split = PartitionSpec("data")
+        return [jax.tree.map(lambda _: PartitionSpec(), params), split, split, split, split]
+
+    def truth(params, x, weights, indices, cotangent):
+        wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), (params, x, weights, cotangent))
+        return step(layer.clone(dtype=jnp.float64))(*wide[:3], indices, wide[3])
+
+    return {"dispatch-data": Shard(step(layer), draw, specs, truth, FEWEST_SEEDS, "data",
+                                   context=lambda: nn.logical_axis_rules(DEFAULT_RULES))}
+
+
 CASES = (
     ('sm90', 'routes', 'bfloat16', '2'),
     ('sm90', 'combine', 'float32', '8'),

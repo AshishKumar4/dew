@@ -330,9 +330,10 @@ def _routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
 
 
 def _interpreted() -> bool:
-    """Whether the rows' launches interpret: where their call is placed off a GPU (a CPU's check of an
-    assumed GPU)."""
-    return generation.placed_platform() != 'gpu'
+    """Whether the rows' launches interpret: where the platform their code is chosen for is no GPU's
+    (`generation.backend`: an interpreted assumption's placed CPU), not where a step traces for an assumed
+    GPU on a CPU, which lowers them for that GPU as every other launch."""
+    return generation.backend() != 'gpu'
 
 
 def _gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
