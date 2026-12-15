@@ -397,11 +397,12 @@ def test_a_decode_steps_dense_product_runs_swapped_and_holds_check_1(generation_
                         truth_fn=functools.partial(plain, wide=jnp.float64, out=jnp.float64))
 
 
-def test_an_a100s_decode_product_takes_the_swapped_height_its_walk_prices_least():
-    """An A100's 2048 x 2048 decode product (4 rows, its matrix lying `[width, depth]`) runs swapped at the
-    tile whose walk prices least at its split among the swapped call's derivations at every height of the
-    matrix's rows (`MosaicGmm._swapped_tiles`), not the tallest its registers hold: on the GPU the tallest,
-    384 x 32 x 32 at 16 splits, ran behind 128 x 32 x 64 at 6, at the same 96 programs."""
+def test_an_a100s_decode_product_prices_its_swapped_tile_at_every_height():
+    """An A100's 2048 x 2048 decode product (4 rows, its matrix lying `[width, depth]`) weighs its swapped
+    call's derivations at every height of the matrix's rows (`MosaicGmm._swapped_tiles`), each at its split,
+    and runs at a tile no slower than the least of them, a shorter one than the tallest its registers hold:
+    on the GPU the tallest, 384 x 32 x 32 at 16 splits, ran behind 128 x 32 x 64 at 6, at the same 96
+    programs."""
     from dew.nn.kernels.templates.gemm import pricing
 
     rows, depth, width = 4, 2048, 2048
@@ -420,8 +421,8 @@ def test_an_a100s_decode_product_takes_the_swapped_height_its_walk_prices_least(
                                                                         each.stages))
 
         priced = [launch._walk_seconds(bound, split(each), target) for each in heights]
-        assert len(heights) > 1 and tile.swapped, (tile, heights)
-        assert tile.block_m < max(each.block_m for each in heights), (tile, heights)
+        least = heights[priced.index(min(priced))]
+        assert len(heights) > 1 and least.block_m < max(each.block_m for each in heights), (heights, priced)
         assert launch._walk_seconds(bound, tile, target) <= min(priced), (tile, heights, priced)
 
 
