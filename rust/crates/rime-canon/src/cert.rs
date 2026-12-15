@@ -633,21 +633,26 @@ pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonEr
 }
 
 /// Iterative Tarjan SCC across all vertices reachable from any root in `roots`, visiting each
-/// reachable vertex and edge at most once (`O(V + E)` total, explicit heap stack only).
+/// reachable vertex and edge at most once (`O(V + E)` total, explicit flat buffers with zero
+/// inner-loop reallocation).
 pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
     let n = g.node_count();
     let mut index: Vec<u32> = vec![u32::MAX; n];
     let mut lowlink: Vec<u32> = vec![0; n];
     let mut on_stack: Vec<bool> = vec![false; n];
-    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
-    let mut scc_offsets: Vec<usize> = Vec::with_capacity(n + 1);
-    scc_offsets.push(0);
-    let mut scc_members: Vec<usize> = Vec::with_capacity(n);
+    let mut tarjan_stack: Vec<usize> = vec![0; n];
+    let mut tarjan_top: usize = 0;
+    let mut scc_offsets: Vec<usize> = vec![0; n + 1];
+    let mut scc_count: usize = 0;
+    let mut scc_members: Vec<usize> = vec![0; n];
+    let mut members_len: usize = 0;
     let mut node_scc: Vec<u32> = vec![u32::MAX; n];
 
     let mut next_index: u32 = 0;
     let mut visited_edges: usize = 0;
-    let mut call_stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut call_node: Vec<usize> = vec![0; n];
+    let mut call_edge: Vec<usize> = vec![0; n];
+    let mut call_top: usize = 0;
     // Every vertex is popped once (<= n steps) and every edge advances edge_pos once (<= E steps).
     let max_dfs_steps = n + g.edges.len();
 
@@ -659,54 +664,60 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
             index[root] = next_index;
             lowlink[root] = next_index;
             next_index += 1;
-            tarjan_stack.push(root);
+            tarjan_stack[tarjan_top] = root;
+            tarjan_top += 1;
             on_stack[root] = true;
-            call_stack.push((root, 0));
+            call_node[call_top] = root;
+            call_edge[call_top] = 0;
+            call_top += 1;
 
             let mut dfs_steps = 0usize;
-            while !call_stack.is_empty() && dfs_steps < max_dfs_steps {
+            while call_top > 0 && dfs_steps < max_dfs_steps {
                 dfs_steps += 1;
-                let top = call_stack.len() - 1;
-                let u_node = call_stack[top].0;
-                let edge_pos = call_stack[top].1;
+                let top = call_top - 1;
+                let u_node = call_node[top];
+                let edge_pos = call_edge[top];
                 let children = g.children_of(u_node);
                 if edge_pos < children.len() {
                     let v = children[edge_pos] as usize;
-                    call_stack[top].1 = edge_pos + 1;
+                    call_edge[top] = edge_pos + 1;
                     visited_edges += 1;
                     if index[v] == u32::MAX {
                         index[v] = next_index;
                         lowlink[v] = next_index;
                         next_index += 1;
-                        tarjan_stack.push(v);
+                        tarjan_stack[tarjan_top] = v;
+                        tarjan_top += 1;
                         on_stack[v] = true;
-                        call_stack.push((v, 0));
+                        call_node[call_top] = v;
+                        call_edge[call_top] = 0;
+                        call_top += 1;
                     } else if on_stack[v] && index[v] < lowlink[u_node] {
                         lowlink[u_node] = index[v];
                     }
                 } else {
-                    call_stack.pop();
+                    call_top -= 1;
                     if lowlink[u_node] == index[u_node] {
-                        let scc_id = (scc_offsets.len() - 1) as u32;
+                        let scc_id = scc_count as u32;
                         let mut popped = 0usize;
                         let mut done = false;
-                        while !done && popped < n {
-                            if let Some(w) = tarjan_stack.pop() {
-                                on_stack[w] = false;
-                                node_scc[w] = scc_id;
-                                scc_members.push(w);
-                                popped += 1;
-                                if w == u_node {
-                                    done = true;
-                                }
-                            } else {
+                        while !done && popped < n && tarjan_top > 0 {
+                            tarjan_top -= 1;
+                            let w = tarjan_stack[tarjan_top];
+                            on_stack[w] = false;
+                            node_scc[w] = scc_id;
+                            scc_members[members_len] = w;
+                            members_len += 1;
+                            popped += 1;
+                            if w == u_node {
                                 done = true;
                             }
                         }
-                        scc_offsets.push(scc_members.len());
+                        scc_count += 1;
+                        scc_offsets[scc_count] = members_len;
                     }
-                    if !call_stack.is_empty() {
-                        let parent = call_stack[call_stack.len() - 1].0;
+                    if call_top > 0 {
+                        let parent = call_node[call_top - 1];
                         if lowlink[u_node] < lowlink[parent] {
                             lowlink[parent] = lowlink[u_node];
                         }
@@ -716,6 +727,8 @@ pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
         }
     }
 
+    scc_offsets.truncate(scc_count + 1);
+    scc_members.truncate(members_len);
     TarjanResult {
         scc_offsets,
         scc_members,
@@ -787,8 +800,9 @@ pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bo
     scc_reaches_cycle
 }
 
-/// Fast-path ordered cyclic document preorder (`O(V_cyc + E_cyc)`, zero `blake3` or sorting)
-/// used whenever no visited vertex is an unordered container.
+/// Fast-path ordered cyclic document preorder (`O(V_cyc + E_cyc)`, zero `blake3`, zero sorting,
+/// zero inner-loop heap allocations) used whenever no visited vertex is an unordered container.
+/// `order_buf` must have length >= cyclic node count; `stack_buf` must have length >= `V + E`.
 #[allow(clippy::too_many_arguments)]
 fn build_ordered_preorder_core(
     g: &GraphView<'_>,
@@ -796,13 +810,13 @@ fn build_ordered_preorder_core(
     node_scc: &[u32],
     scc_reaches_cycle: &[bool],
     local_ord: &mut [u32],
-    order: &mut Vec<usize>,
-    stack: &mut Vec<usize>,
+    order_buf: &mut [usize],
+    stack_buf: &mut [usize],
     work_nodes: &mut usize,
     work_edges: &mut usize,
-) {
-    order.clear();
-    stack.clear();
+) -> usize {
+    let mut order_len = 0usize;
+    let mut stack_top = 0usize;
     let max_pops = g.node_count() + g.edges.len();
     let mut ri = 0usize;
     while ri < roots.len() {
@@ -810,31 +824,35 @@ fn build_ordered_preorder_core(
         ri += 1;
         let root_scc = node_scc[root] as usize;
         if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
-            stack.push(root);
+            stack_buf[stack_top] = root;
+            stack_top += 1;
             let mut pops = 0usize;
-            while pops < max_pops && !stack.is_empty() {
+            while pops < max_pops && stack_top > 0 {
                 pops += 1;
-                if let Some(u) = stack.pop() {
-                    if local_ord[u] == u32::MAX {
-                        local_ord[u] = order.len() as u32;
-                        order.push(u);
-                        *work_nodes += 1;
-                        let children = g.children_of(u);
-                        let mut rev_idx = children.len();
-                        while rev_idx > 0 {
-                            rev_idx -= 1;
-                            *work_edges += 1;
-                            let ci = children[rev_idx] as usize;
-                            let c_scc = node_scc[ci] as usize;
-                            if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
-                                stack.push(ci);
-                            }
+                stack_top -= 1;
+                let u = stack_buf[stack_top];
+                if local_ord[u] == u32::MAX {
+                    local_ord[u] = order_len as u32;
+                    order_buf[order_len] = u;
+                    order_len += 1;
+                    *work_nodes += 1;
+                    let children = g.children_of(u);
+                    let mut rev_idx = children.len();
+                    while rev_idx > 0 {
+                        rev_idx -= 1;
+                        *work_edges += 1;
+                        let ci = children[rev_idx] as usize;
+                        let c_scc = node_scc[ci] as usize;
+                        if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
+                            stack_buf[stack_top] = ci;
+                            stack_top += 1;
                         }
                     }
                 }
             }
         }
     }
+    order_len
 }
 
 /// Assigns deterministic sequential DFS preorder ordinals `0..C-1` across ALL cyclic-reaching
@@ -1030,7 +1048,6 @@ pub fn canonicalize_graph_many(
         let mut local_ord: Vec<u32> = vec![u32::MAX; n];
         let mut order: Vec<usize> = Vec::with_capacity(cyclic_nodes);
         let mut cached_unordered: Vec<Vec<u32>> = Vec::new();
-        let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
         let mut has_unordered = false;
         let mut check_i = 0usize;
         while check_i < n {
@@ -1040,6 +1057,7 @@ pub fn canonicalize_graph_many(
             check_i += 1;
         }
         if has_unordered {
+            let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
             cached_unordered.reserve(cyclic_nodes);
             build_ordered_cyclic_document_preorder(
                 g,
@@ -1060,17 +1078,20 @@ pub fn canonicalize_graph_many(
                 &mut unordered_cyclic_tie,
             );
         } else {
-            build_ordered_preorder_core(
+            order.resize(cyclic_nodes, 0);
+            let mut stack_buf = vec![0usize; n + g.edges.len()];
+            let order_len = build_ordered_preorder_core(
                 g,
                 roots,
                 &tarjan.node_scc,
                 &scc_reaches_cycle,
                 &mut local_ord,
                 &mut order,
-                &mut stack,
+                &mut stack_buf,
                 &mut work_nodes,
                 &mut work_edges,
             );
+            order.truncate(order_len);
         }
 
         // Encode the shared cyclic document ONCE reusing cached unordered child orders.
@@ -1192,22 +1213,22 @@ mod kani_proofs {
         assert!(reaches[tarjan.node_scc[0] as usize]);
         assert!(reaches[tarjan.node_scc[1] as usize]);
         let mut local_ord = [u32::MAX; 2];
-        let mut order = Vec::with_capacity(2);
-        let mut stack = Vec::with_capacity(2);
+        let mut order_buf = [0usize; 2];
+        let mut stack_buf = [0usize; 4];
         let mut work_nodes = 0usize;
         let mut work_edges = 0usize;
-        build_ordered_preorder_core(
+        let order_len = build_ordered_preorder_core(
             &g,
             &[0, 1],
             &tarjan.node_scc,
             &reaches,
             &mut local_ord,
-            &mut order,
-            &mut stack,
+            &mut order_buf,
+            &mut stack_buf,
             &mut work_nodes,
             &mut work_edges,
         );
-        assert_eq!(order.len(), 2);
+        assert_eq!(order_len, 2);
         assert_eq!(work_nodes, 2);
         assert_eq!(work_edges, 2);
         assert!(local_ord[0] < 2 && local_ord[1] < 2);
