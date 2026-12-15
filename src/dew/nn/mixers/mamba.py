@@ -48,7 +48,13 @@ from dew.nn.blocks import normal_kernel
 from dew.nn.dense import Dense
 from dew.nn.flops import conv_flops, projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall, sequence_blocks
-from dew.nn.kernels import chunked_launch, recurrence_algebra, recurrence_forked, recurrence_selective
+from dew.nn.kernels import (
+    chunked_launch,
+    generation,
+    recurrence_algebra,
+    recurrence_forked,
+    recurrence_selective,
+)
 from dew.nn.kv_cache import Opened, compute_dtype
 from dew.nn.linear import (
     DepthwiseConv1d,
@@ -366,11 +372,14 @@ class Mamba(nn.Module):
         valid = tokens.valid
         shards = sequence_split(decode, tokens)
         mixed, gate = jnp.split(self.in_proj(x), 2, axis=-1)
-        # The conv and the scan run in fp32, as the reference's torch path casts them, or in the model's own
-        # dtype where it is wider: the conv's output rounded to a 16-bit layer's dtype under the fast forms,
-        # as mamba_ssm's fast path gives it, held its cotangent past its layer in a trainer's step
-        # (test_step_memory's mamba case, train 1655).
+        # The conv sums its taps and the scan its states in at least fp32 (`wide`), the state held so. Under
+        # the fast forms the conv's output, the scan's input, rounds to the layer's dtype, as mamba_ssm's fast
+        # path (mamba_inner_fn, causal_conv1d's output) gives it, its step fp32 from the softplus; under the
+        # accurate forms every operand stays wide, as the reference's torch path casts them. Held wide under
+        # the fast forms, Mamba-2.8B's step at B8/T2048 planned 2,242 MiB of temporaries on an A100, 1,762
+        # so, its outputs beside them past mamba_ssm's measured peak by a fifth (row 15339).
         wide = at_least_fp32(mixed.dtype)
+        operand = wide if generation.numerics().forms == 'accurate' else mixed.dtype
         taps, bias = self.conv1d()
         if shards > 1:
             # Each shard convolves its slice reading the real tokens before it from the earlier ones
@@ -378,7 +387,7 @@ class Mamba(nn.Module):
             # zero, then from the state the earlier ones leave it (`_sequence_scan`, `sequence_entered`).
             # Each channel its own conv and state, split as heads are (`Heads`); B and C every channel's.
             channels = self.intermediate_size
-            convolved = over_sequence(functools.partial(_sequence_conv, dtype=wide), shards,
+            convolved = over_sequence(functools.partial(_sequence_conv, dtype=operand), shards,
                                       (mixed.astype(wide), tokens.segments, valid), (taps, bias),
                                       heads=Heads(channels, channels, {0: 2, 3: 0, 4: 0}))
             xs, pre, B, C = self._projected(convolved, valid)
@@ -394,7 +403,7 @@ class Mamba(nn.Module):
             out = held_scan(self, mixed, taps, bias, self._scan, (self.intermediate_size, self.state_size),
                             decode=decode, coordinates=tokens,
                             spec=self.cache_spec(admitted.rows if admitted else batch) if decode else None,
-                            state_dtype=wide, conv_dtype=wide, dtype=wide, between=self._projected,
+                            state_dtype=wide, conv_dtype=wide, dtype=operand, between=self._projected,
                             admitted=admitted)
         if valid is not None:
             out = jnp.where(valid[:, :, None], out, 0)
