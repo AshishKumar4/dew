@@ -52,6 +52,7 @@ from dew.nn.programs import (
     control_flow,
     inlined,
     is_inlined_call,
+    least_held,
     live,
     platform_branch,
     with_bodies,
@@ -387,11 +388,19 @@ def rewrite(closed: jcore.Jaxpr, arguments: list, *, accurate: bool, saturation:
             kernels: bool = False) -> list:
     """The outputs of `closed` (a jaxpr and its constants) over `arguments` (flattened), its bodies rewritten
     in place first (`_within`), then its own math (`_windowed`), then, with `kernels`, its regions written as
-    Dew's kernels (`fusion.fused_program`)."""
+    Dew's kernels (`fusion.fused_program`); within a launch's body (`launches.interpreting`: a hook's
+    program, a fused producer's), its Algebra spans open (`_opened`: derivatives written only to restructure
+    algebra, which its kernel lowers as their bodies) and in the order holding the fewest bytes live
+    (`programs.least_held`), which the body is emitted in: a span's results made apart as their readers
+    need them (a linearization's `s (1 - s)` beside its sigmoid, made where the cotangent reads it)."""
+    from dew.nn.kernels import launches
+
     # Even inside a final program rewrite, a hook traced here can still be differentiated by its kernel.
     token = fusion.LOWERED_AS_REWRITTEN.set(False)
     try:
         rewritten = _passed(closed, accurate, saturation, kernels)
+        if launches.interpreting() is not None:
+            rewritten = rewritten.replace(jaxpr=least_held(_opened(rewritten.jaxpr)))
         return eval_jaxpr(rewritten, rewritten.consts, *arguments)
     finally:
         fusion.LOWERED_AS_REWRITTEN.reset(token)

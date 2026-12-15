@@ -40,7 +40,7 @@ from dew.nn.kernels.templates.mosaic_sm100 import (
 
 
 @dataclasses.dataclass(frozen=True)
-class _PlacedSlots:
+class PlacedSlots:
     """A consumer step's place where its family issues its products on a role of their own
     (`Tcgen05Placed.walk`): its ordinal `n` in its walk (its signals' turn), the constant `turn` of the two
     tiles of logits and weights it reads and writes (the walk steps two a trip; a traced turn picks no
@@ -287,7 +287,7 @@ class Tcgen05Placed(Tcgen05Rings):
         count = hi - lo
 
         def placed(index, carry, accumulators, *, turn: int, opening: bool = False):
-            return step(index, _PlacedSlots(index - lo, turn, opening, index + 1 < hi), carry, accumulators)
+            return step(index, PlacedSlots(index - lo, turn, opening, index + 1 < hi), carry, accumulators)
 
         def trip(pair, carry, accumulators):
             carry, accumulators = placed(lo + 1 + 2 * pair, carry, accumulators, turn=1)
@@ -784,7 +784,7 @@ class Tcgen05Walked(Tcgen05Placed):
         # taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last products awaited
         # (`finished`), whose sums the epilogue reads, zeros where the walk has no step. With `repeats`, the
         # segments' steps walked that many times in a loop, each pass's ordinals from where the last's left
-        # (`_PlacedSlots.repeat` its pass): one walk of their steps as the issuer and loader take them.
+        # (`PlacedSlots.repeat` its pass): one walk of their steps as the issuer and loader take them.
         if reads_ahead or deferred or drain is not None:
             raise NotImplementedError(f"{self.name} issues its products on a role: none read early or late")
         del streams, first, in_flight, unrolled, products
@@ -806,7 +806,7 @@ class Tcgen05Walked(Tcgen05Placed):
 
                     def stepped(carry, n=n, turn=turn):
                         # No step's first is a constant here (the walk's trips are its compute warpgroups').
-                        slots = _PlacedSlots(n, turn, first=False, more=n + 1 < count, repeat=repeat)
+                        slots = PlacedSlots(n, turn, first=False, more=n + 1 < count, repeat=repeat)
                         return step(lo + n - shift, slots, carry, accumulators)[0]
 
                     if turn == own:

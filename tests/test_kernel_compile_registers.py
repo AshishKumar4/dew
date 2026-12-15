@@ -133,7 +133,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
     both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
-    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, cap=255)
+    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, moved=(40,), cap=255)
     model = {"shared": 1024, "producer": 40, "moves": True}
     plans = [model]
     mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
@@ -414,6 +414,49 @@ def test_a_kernel_body_mapping_its_warps_keeps_a_program_every_process_states():
     launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
     _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
     assert portable
+
+
+@pytest.mark.parametrize("store, gpu", [pytest.param("scattered rows", "sm90", marks=lowers("sm90")),
+                                        pytest.param("fenced rows", "sm90", marks=lowers("sm90")),
+                                        pytest.param("transposed columns", "sm80", marks=lowers("sm80")),
+                                        pytest.param("swizzled rows", "sm80", marks=lowers("sm80"))])
+def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_program_every_process_states(store,
+                                                                                                    gpu):
+    """A kernel's body storing its rows through an inlined lane-level body (`plgpu.inline_mgpu`: an expert's
+    rows scattered to their tokens on an H100, `gathered.scattered_rows`; TMA's writes fenced before a
+    thread's loads read them, a ring family's `visible`; a SYRK tile's columns drained transposed and a
+    tile's swizzled rows stored on an A100, `syrk._swizzled_columns_out`, `stores.swizzled_rows_out`) has a
+    program every process states, its body a form of its own type keyed by its fields, so a hooked launch
+    holding it is kept; it lowers as before. Its body a function of its own (local to the store's call, or
+    its module's), the launch was keyed by none, lowered again in every process."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import gathered, kept_lowerings, mosaic_sm90, stores, swizzling
+    from dew.nn.kernels.templates.gemm import syrk
+
+    def body(table_ref, o_ref, smem):
+        if store == "scattered rows":
+            gathered.scattered_rows(smem, stores.Scattered(o_ref, table_ref), 0, 0, 64, 0)
+        elif store == "fenced rows":
+            mosaic_sm90.WGMMA.visible(interpret=False)
+            o_ref[...] = smem[...]
+        elif store == "transposed columns":
+            syrk._swizzled_columns_out(smem, o_ref, 0, 0, swizzle=128)
+        else:
+            stores.swizzled_rows_out(smem, o_ref, 0, 0, 64, 0, swizzle=128)
+
+    out = jax.ShapeDtypeStruct((64, 64), jnp.bfloat16)
+    staged = swizzling.swizzle_transforms(jnp.bfloat16, 128) if gpu == "sm80" else ()
+    kernel = plgpu.kernel(body, out_type=out, scratch_types=[plgpu.SMEM((64, 64), jnp.bfloat16,
+                                                                        transforms=staged)])
+    table = jax.ShapeDtypeStruct((64,), jnp.int32)
+    closed = jax.make_jaxpr(kernel)(table)
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS)
+    body_jaxpr = launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+    _, portable = kept_lowerings.hooked_program(body_jaxpr)
+    assert portable
+    kc.lowered_for(kernel, (table,), gpu)
 
 
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():

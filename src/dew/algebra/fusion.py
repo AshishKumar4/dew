@@ -1425,10 +1425,8 @@ def weighed_widths(region: Region) -> Iterator[None]:
 
     wide = any(isinstance(var.aval, ShapedArray) and var.aval.dtype.itemsize == 8
                for var in (*region.inputs, *region.outputs))
-    with _facts.recording(alone=True) as reads, jax.enable_x64(new_val=wide):
+    with _facts.answering(_facts.x64), jax.enable_x64(new_val=wide):
         yield
-    set_here = _facts.of(_facts.x64, reads)
-    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 def decided(index: Index, region: Region, *, _base: tuple[Hashable, Hashable] | None = None

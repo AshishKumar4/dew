@@ -8,16 +8,7 @@ import functools
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from dew.nn.kernels.templates.cost import (
-    Chain,
-    SegmentSteps,
-    Stated,
-    Work,
-    by_buffer,
-    followed,
-    most,
-    repeated,
-)
+from dew._rime.facts import Chain, SegmentSteps, Stated, Work, by_buffer, followed, most, repeated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,7 +288,7 @@ def merged_walk(walks: Sequence[Work]) -> Work:
     if not walks:
         return Work()
     least = by_buffer(min, *(walk.device_reads for walk in walks))
-    return dataclasses.replace(mean(walks), device_reads=least)
+    return mean(walks).replace(device_reads=least)
 
 
 def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
@@ -307,11 +298,11 @@ def mean(walks: Sequence[Work], shares: Sequence[float] | None = None) -> Work:
     its loops (an equal run of them a segment, in order), at its share."""
     if shares is None:
         paths = functools.reduce(followed, (walk.chains for walk in walks))
-        return repeated(dataclasses.replace(sum(walks, Work()), chains=paths), 1 / len(walks))
+        return repeated(sum(walks, Work()).replace(chains=paths), 1 / len(walks))
     each = len(walks) // len(shares)
     taken = [repeated(mean(walks[at * each:(at + 1) * each]), share) for at, share in enumerate(shares)]
     paths = functools.reduce(followed, (step.chains for step in taken))
-    return dataclasses.replace(sum(taken, Work()), chains=paths)
+    return sum(taken, Work()).replace(chains=paths)
 
 
 @dataclasses.dataclass

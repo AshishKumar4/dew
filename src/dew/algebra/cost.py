@@ -17,15 +17,15 @@ import jax.numpy as jnp
 import numpy as np
 from egglog import BaseExpr, DagCostModel, EGraph, String, Vec
 
+from dew._rime import facts as kernel_cost, op_work as operation_work
+from dew._rime.facts import Work
+from dew._rime.op_work import product_mode
 from dew.algebra import _bind
 from dew.algebra.extract import Level
 from dew.algebra.rules import BOUND_AS, CONTRACTED, dtype as dtype_fact, param_dtype, shape
 from dew.algebra.terms import RESCALE, Region, Term, args_of, integer, integers, key, text
 from dew.nn import programs
 from dew.nn.kernels.targets import GpuTarget
-from dew.nn.kernels.templates import cost as kernel_cost, operation_work
-from dew.nn.kernels.templates.cost import Work
-from dew.nn.kernels.templates.product_modes import product_mode
 
 
 @functools.lru_cache
@@ -378,29 +378,20 @@ class Schedule(Protocol):
 
 
 def cheaper(form: Seconds, than: Seconds) -> bool:
-    """Whether `form` is cheaper than `than` on every device its schedule's facts describe: fewer seconds,
-    and no more work at a rate its target states none of (a TPU's vector and transcendental units), which
-    then costs no more whatever that rate is."""
-    pairs = zip(form.schedule.unpriced(form.work), than.schedule.unpriced(than.work), strict=True)
-    return form.value < than.value and all(mine <= theirs for mine, theirs in pairs)
+    """Whether `form` is cheaper than `than` on every device its schedule's facts describe."""
+    return kernel_cost.cheaper_values(
+        form.value, form.schedule.unpriced(form.work), than.value, than.schedule.unpriced(than.work)
+    )
 
 
 @dataclasses.dataclass(frozen=True)
 class Fused:
-    """XLA's schedule (the compile-time pass's): a reduction or a product reads its operands in one pass over
-    device memory and elementwise work fuses into its consumer, costing its units' work, each at the whole
-    device's rate (`templates.cost.rates`), in series, what its kernels keep on chip a TPU's VMEM traffic at
-    its rate (`Work.kept_bytes`, row 7283), and each kernel the part's fixed latency (its launch and first
-    byte, `Measured.fixed`; row 4081: a small fusion's time is that latency, 0.02 of it priced without), or
-    its span at a loop iteration's latency where longer (the work-span model,
-    `templates.cost.spanned`); no tie to break."""
+    """XLA's fusion schedule backed directly by Rust `rime-facts` (`FusedSchedule`)."""
 
     facts: GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
-        fixed = self.facts.fixed_seconds
-        return (sum(kernel_cost.units(done, kernel_cost.rates(self.facts, device=True))[0])
-                + (0.0 if fixed is None else done.kernels * fixed),)
+        return kernel_cost.fused_pieces(done, self.facts)
 
     def spanned(self, done: Work) -> float:
         return kernel_cost.spanned(done, kernel_cost.step_latency(self.facts, device=True))[0]
@@ -413,9 +404,7 @@ class Fused:
         return 0.0
 
     def unpriced(self, done: Work) -> tuple[float, ...]:
-        latency, fixed = kernel_cost.step_latency(self.facts, device=True), self.facts.fixed_seconds
-        return (*kernel_cost.units(done, kernel_cost.rates(self.facts, device=True))[1],
-                kernel_cost.spanned(done, latency)[1], done.kernels if fixed is None else 0.0)
+        return kernel_cost.fused_unpriced(done, self.facts)
 
 
 def fused(facts: GpuTarget) -> Fused:
@@ -425,33 +414,24 @@ def fused(facts: GpuTarget) -> Fused:
 
 @dataclasses.dataclass(frozen=True)
 class Walk:
-    """A template's tile walk (`templates.cost.walked`): a tile's work on its program, its units
-    overlapped, its operands staged; its device bytes the launch's, which no form of its algebra changes.
-    Two forms of one overlapped time are told apart by their units' seconds in series (`tiebreak`): the
-    lighter leaves its units more of the step another form's work would take."""
+    """Template tile-walk schedule backed directly by Rust `rime-facts` (`WalkSchedule`)."""
 
     facts: GpuTarget
 
     def pieces(self, done: Work) -> tuple[float, ...]:
-        # Its units as they issue apart (`templates.cost.grouped`: a TPU core's vector and transcendental
-        # work one sequencer's), so the longest is the walk's price as `walked` takes it.
-        on_units = kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0]
-        return tuple(kernel_cost.grouped(on_units, self.facts))
+        return kernel_cost.walk_pieces(done, self.facts)
 
     def spanned(self, done: Work) -> float:
-        # The walk's longest dependent path, the peak its greedy price reads too (`templates.cost.path`).
         return kernel_cost.path(done, self.facts)
 
     def __call__(self, done: Work) -> float:
         return kernel_cost.walked(done, self.facts)
 
     def tiebreak(self, done: Work) -> float:
-        return sum(kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[0])
+        return kernel_cost.walk_tiebreak(done, self.facts)
 
     def unpriced(self, done: Work) -> tuple[float, ...]:
-        latency = kernel_cost.step_latency(self.facts, device=False)
-        return (*kernel_cost.units(done, kernel_cost.rates(self.facts, device=False))[1],
-                kernel_cost.spanned(done, latency)[1])
+        return kernel_cost.walk_unpriced(done, self.facts)
 
 
 def walk(facts: GpuTarget) -> Walk:

@@ -14,10 +14,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.experimental import pallas as pl
 
+from dew._rime import facts as cost
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
-from dew.nn.kernels.templates import cost, mosaic, operands, product, resources, stores
+from dew.nn.kernels.templates import mosaic, operands, product, resources, stores
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.recurrence import key_backward
 from dew.nn.kernels.templates.recurrence.chunk_forward import ForkedTable, _Run, erased_form, prepared

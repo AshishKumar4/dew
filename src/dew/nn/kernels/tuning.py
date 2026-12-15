@@ -60,6 +60,7 @@ from dew import _cache, _coordination, _records
 from dew._facts import Held
 from dew._files import Publisher, is_uri, publisher, write_atomically, written_once
 from dew._records import JSON
+from dew._rime import facts as _rime_facts
 from dew.algebra.terms import opaque, parameter_key
 from dew.nn import programs
 from dew.nn.kernels import options
@@ -236,6 +237,20 @@ def _enum_member(stored: dict) -> enum.Enum:
     return member
 
 
+def _rime_value(stored: dict) -> Rebuilt:
+    name = _field(_records.text, stored.get("rime"), "rime")
+    cls = _rime_facts.VALUE_TYPES_BY_NAME.get(name)
+    if cls is None:
+        raise Unreadable(f"this checkout has no rime value class {name}")
+    args = decoded(stored.get("args"))
+    if not isinstance(args, tuple):
+        raise Unreadable(f"{name}'s stored args are no tuple: {args!r}")
+    try:
+        return cls(*args)
+    except (TypeError, ValueError) as error:
+        raise Unreadable(f"{name}'s stored args are not this checkout's: {error}") from error
+
+
 def _dataclass(stored: dict) -> Rebuilt:
     cls = _located(_field(_records.text, stored.get("dataclass"), "dataclass"))
     fields = stored.get("fields")
@@ -367,6 +382,9 @@ _KINDS = (
          lambda stored: _located(_field(_records.text, stored.get("class"), "class"))),
     _Kind("function", lambda value: isinstance(value, types.FunctionType), _function_name,
          lambda stored: _located_function(_field(_records.text, stored.get("function"), "function"))),
+    _Kind("rime", lambda value: isinstance(value, _rime_facts.VALUE_TYPES),
+          lambda value: type(value).__name__, _rime_value,
+          beside=lambda value: {"args": encoded(value.__reduce__()[1])}),
     _Kind("dataclass", dataclasses.is_dataclass, lambda value: _named(type(value)), _dataclass,
          beside=lambda value: {"fields": {field.name: encoded(getattr(value, field.name))
                                           for field in dataclasses.fields(value) if field.init}}),
@@ -2043,17 +2061,30 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
 def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
     hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and
-    numerics a kernel is chosen in), `held` kept beside its result while the call lasts so its identity
-    names no other object; outside a call `build()` each time. `key`, hashable, holds everything `build`
-    reads besides `held` and the context: a key missing one replays a build made for another."""
+    numerics a kernel is chosen in), a reference to `held` kept beside its result while the call lasts
+    (`_referenced`), an entry whose referent is no longer `held` stale (its id another object's) and built
+    again; outside a call `build()` each time. `key`, hashable, holds everything `build` reads besides
+    `held` and the context: a key missing one replays a build made for another."""
     call = _CALL_SCOPED.get()
     if call is None:
         return build()
     place = (id(held), key, jax_config.trace_context())
     found = call.get(place)
-    if found is None:
-        found = call[place] = (held, build())
+    if found is None or found[0]() is not held:
+        found = call[place] = (_referenced(held), build())
     return found[1]
+
+
+def _referenced[T](held: T) -> Callable[[], T | None]:
+    """`held` as `once_a_call` keeps it: by a weak reference, so a call's table holds none of an inner trace's
+    values past that trace (a launch's bound arguments, whose arrays are its tracers: a call outlasting the
+    branch of a `lax.switch` it traced held them, which `jax.checking_leaks` reports)."""
+    try:
+        return weakref.ref(held)
+    except TypeError:
+        # A value no weak reference names (a tuple, a dict): held while the call lasts, so its id names no
+        # other object's entry.
+        return lambda: held
 
 
 class Seen(list[Observed]):

@@ -30,6 +30,7 @@ from dew.nn.kernels.targets import (
     architecture,
     capability,
     shared_budget,
+    sku_target,
     tpu,
 )
 
@@ -228,12 +229,10 @@ def chosen(**kernels: str) -> Iterator[None]:
         if (known := SITE_KERNELS.get(Choice(choice))) is not None and kernel not in known:
             raise ValueError(f"{choice} has no kernel {kernel!r}; its kernels are {', '.join(sorted(known))}")
     named = {str(choice): kernel for choice, kernel in kernels.items()}
-    with (_facts.recording(alone=True) as reads,
+    # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
+    with (_facts.answering(kernel_named, own=lambda key: _asked(key) in named),
           _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items())))):
         yield
-    # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
-    set_here = {key for key in _facts.of(kernel_named, reads) if _asked(key) in named}
-    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 @contextlib.contextmanager
@@ -337,6 +336,8 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         return _resolved(device, device_generation(), real)
     if identifier in TARGETS:
         return TARGETS[identifier]
+    if (sku := sku_target(identifier)) is not None:
+        return sku
     for target in TARGETS.values():
         if identifier.lower() in target.aliases:
             return target
@@ -698,7 +699,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         thread_registers=resources and resources.thread_registers,
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
-        dense_peaks=MappingProxyType(dict(target._part(target.dense_peaks) or {})),
+        dense_peaks=MappingProxyType(dict(target.peaks)),
         instruction_families=target.architecture.issuers,
         bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
 

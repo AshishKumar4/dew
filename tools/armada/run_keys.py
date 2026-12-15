@@ -707,30 +707,47 @@ def digest_key(commit: str) -> str:
     return f"{records.CACHE_PREFIX}-digests/{digests.VERSION}/{commit}"
 
 
+def read_tables(token: str, until: float | None = None) -> tuple[str, object] | None:
+    """The table of module units and code digests (digests.py's `table`) kept of this checkout's commit read
+    into digests.py's UNITS and CODES, else its mainline's (records.py's `mainline`: a train's base, most of
+    whose modules it holds unchanged), which a commit's own holds once a task of it kept one. Each entry is
+    read for the text whose digest names it alone, so a table of another commit, kept partly, or by a task
+    that raced another, makes no key wrong, and spares only the digesting of the texts it shares (a plan
+    digested every module afresh, 21 s of a plan's reads). One not read costs only the digesting. The commit
+    whose table was read and the table; None where none was."""
+    for commit in dict.fromkeys(each for each in (head_commit(), records.mainline()) if each):
+        try:
+            found = store(token).get(digest_key(commit), until=until)
+            if found is not None:
+                table = json.loads(found)
+                digests.seeded(table)
+                return commit, table
+        except (OSError, ValueError, records.r2.R2Error) as failure:
+            print(f"run_keys: commit {commit[:12]}'s digest table not read, its units digested again: "
+                  f"{failure!r}", file=sys.stderr)
+    return None
+
+
 def digest_table(token: str, until: float | None = None) -> Callable[[], None]:
-    """This commit's table of module units read into digests.py's UNITS where another of its tasks kept one,
-    and the call that keeps it, grown by what this task's keys digested, once they are made: a commit's
-    every task keys its rows on the same modules' units, which each digested again (2026-12-02: 11.7 s of a
-    task's 24 s outside pytest). Each entry is read for the text whose digest names it alone, so a table
-    kept partly, or by a task that raced another, makes no key wrong; one not read or not written costs only
-    the digesting. Nothing where the checkout names no commit."""
+    """This commit's table of module units and code digests, else its mainline's, read into digests.py's UNITS
+    and CODES (`read_tables`), and the call that keeps this commit's, grown by what this task's keys
+    digested, once they are made: a commit's every task keys its rows on the same modules' units, which each
+    digested again (11.7 s of a task's 24 s outside pytest), and a train's first tasks find none of their own
+    commit's kept yet. One not written costs only the digesting. Nothing where the checkout names no
+    commit."""
     commit = head_commit()
     if commit is None:
         return lambda: None
-    held: set[bytes] = set()
-    try:
-        found = store(token).get(digest_key(commit), until=until)
-        if found is not None:
-            digests.seeded(json.loads(found))
-            held = set(digests.UNITS)
-    except (OSError, ValueError, records.r2.R2Error) as failure:
-        print(f"run_keys: commit {commit[:12]}'s digest table not read, its units digested again: "
-              f"{failure!r}", file=sys.stderr)
+    read = read_tables(token, until)
+    # Kept already is what this commit's own table holds alone: every other entry, its mainline's table's and
+    # what this task's earlier lookups digested (its reused rows', a miss among them) among them, is kept.
+    held = digests.texts(read[1]) if read is not None and read[0] == commit else (set(), set())
 
     def kept() -> None:
-        if set(digests.UNITS) <= held:
+        table = digests.table()
+        if set(table["units"]) <= held[0] and set(table["codes"]) <= held[1]:
             return
-        body = json.dumps(digests.table(), separators=(",", ":")).encode()
+        body = json.dumps(table, separators=(",", ":")).encode()
         if len(body) > records.r2.MAX_BYTES:
             return
         try:

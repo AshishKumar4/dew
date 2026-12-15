@@ -21,7 +21,8 @@ if [ -z "${NVGPU_LEAN_HOME:-}" ]; then
     done
     echo "$sha  $tmp/b.tgz" | sha256sum -c --quiet
     tar xzf "$tmp/b.tgz" -C "$tmp" && rm "$tmp/b.tgz"
-    mv -T "$tmp" "$NVGPU_LEAN_CACHE/bundle-${sha:0:12}"
+    # A task sharing the cache (another machine's) that published it first published it whole: it is kept.
+    mv -T "$tmp" "$NVGPU_LEAN_CACHE/bundle-${sha:0:12}" 2>/dev/null || rm -rf "$tmp"
   fi
 fi
 # This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.

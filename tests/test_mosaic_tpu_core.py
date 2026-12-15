@@ -150,8 +150,8 @@ def test_the_gemms_kernel_bodies_run_on_a_tpu_core(case):
 
 def test_tpu_prices_device_rereads_at_memory_rate():
     """A TPU has no L2 cache: `cost.rates` prices `Work.l2_bytes` rereads at `target.memory_rate`."""
+    from dew._rime import facts as cost
     from dew.nn.kernels import targets
-    from dew.nn.kernels.templates import cost
 
     for name in ("v5e", "v6e"):
         target = targets.TARGETS[name]
@@ -165,8 +165,9 @@ def test_a_tpu_walk_counts_hbm_rereads_and_holds_accumulators():
     """`emission` counts guaranteed `tpu.dma_wait_p` HBM reads into `Work.l2_bytes` across `VmemRings.walk`
     both plain (`held=False`) and with scoped VMEM `held=` refs (`held=True`), keeping exact interpreted sums
     over empty/single/multi-step walks; `VmemRings.atomic_adds` is False."""
+    from dew._rime import facts as cost
     from dew.nn.kernels import targets
-    from dew.nn.kernels.templates import cost, emission, mosaic_sm90, mosaic_tpu, swizzling
+    from dew.nn.kernels.templates import emission, mosaic_sm90, mosaic_tpu, swizzling
 
     family = mosaic_tpu.MXU
     steps, rows, cols, programs = 4, 128, 128, 8
@@ -234,8 +235,8 @@ def test_a_tpu_cores_copies_cost_it_only_where_its_program_waits_on_them():
     one copying a twentieth; a program waiting on a copy with nothing beside it (`Chain.exposed`) costs a TPU
     core that wait the more; and a TPU core's vector and transcendental work add, one sequencer issuing
     both."""
+    from dew._rime import facts as cost
     from dew.nn.kernels import targets
-    from dew.nn.kernels.templates import cost
 
     def priced(target, **work) -> float:
         return cost.launch_seconds(cost.Work(operations=1 << 30, **work), 1, target)
@@ -259,8 +260,9 @@ def test_a_tpu_walk_waits_its_first_blocks_and_its_stores_and_hides_each_block_a
     and its output's, none of the blocks it copies a step ahead. So its walk over twice the keys waits as
     long, and one over twice the key block waits that block's added bytes the longer, at its core's HBM
     rate."""
+    from dew._rime import facts as cost
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import attention as template, attention_mosaic, cost
+    from dew.nn.kernels.templates import attention as template, attention_mosaic
     from dew.nn.kernels.templates.attention_mosaic_derivation import forward_price_work
 
     def exposed(tokens: int, block_k: int) -> float:
@@ -292,9 +294,10 @@ def test_a_tpu_kernels_prologue_copy_and_its_conditional_store_both_wait_on_its_
     from jax import lax
     from jax.experimental.pallas import tpu as pltpu
 
+    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     def kernel(source, out, slots, semaphores):
         pltpu.make_async_copy(source.at[0], slots.at[0], semaphores.at[0]).start()
@@ -332,9 +335,10 @@ def test_a_v5e_grouped_gemms_tiles_wait_their_own_copies_once_a_tile():
     waits on its tile's path (`Role.tiled`), once a tile, never at each of its walk's steps (row 16684: a
     kernel gradient's tile waits at every step of its walk); its store, of a tile it walks or one past its
     program's range, one arm of one conditional, waited once (row 16685: two `when`s, two stores)."""
+    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels import gemm, generation
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     def waited(rows: int, made: str) -> tuple[int, int]:
         # The bytes a tile's path and a walk's step wait on, at the core's HBM rate.
@@ -393,9 +397,9 @@ def test_a_tpu_walks_pieces_are_the_price_its_greedy_and_exact_extractions_both_
     """An algebra walk's pieces on a TPU core (`algebra.cost.Walk.pieces`), whose longest the exact extraction
     and its oracle minimize, are its tile's units as `cost.walked` prices them: its vector and transcendental
     work one piece, which a softmax tile takes both of, so both extractions read the greedy one's price."""
+    from dew._rime import facts as cost
     from dew.algebra import cost as algebra_cost
     from dew.nn.kernels import targets
-    from dew.nn.kernels.templates import cost
 
     work = cost.Work(operations=1 << 24, exponentials=1 << 22)
     for name in ("v5e", "v6e", "sm90"):

@@ -2125,6 +2125,38 @@ def test_a_training_launchs_backward_kernels_carry_its_launch():
     assert len(set(training.values())) == 1 and None not in training.values(), training
 
 
+@lowers('sm90')
+def test_a_kimi_layers_training_kernels_keep_programs_every_process_states():
+    """A bf16 Kimi delta attention layer's training step (its short conv, normalised queries and keys, and
+    its recurrence on the template) lowered for an H100: each of its Mosaic GPU kernels' programs is one
+    every process states (`kept_lowerings.hooked_program`), so a hooked launch of it is kept: each body its
+    kernels inline a form keyed by its fields (the conv's taps split and its sums resized, the own pairs'
+    bands, their blocks loaded, copied and inverted by thread). As functions local to their calls, their
+    launches were keyed by none, lowered again in every process."""
+    from kernel_compile import lowered_for
+
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    layer = KimiDeltaAttention(emb_features=256, num_heads=2, head_dim=128, dtype=jnp.bfloat16)
+    x = jax.ShapeDtypeStruct((1, 256, 256), jnp.bfloat16)
+    params = jax.eval_shape(layer.init, jax.random.key(0), x)
+
+    def trained(params, x):
+        with generation.chosen(gated_delta_rule='mosaic_gpu', short_conv='mosaic_gpu'):
+            return jax.grad(lambda p, v: jnp.sum(jnp.asarray(layer.apply(p, v), jnp.float32)),
+                            argnums=(0, 1))(params, x)
+
+    traces: list = []
+    lowered_for(trained, (params, x), 'sm90', kept=traces)
+    kernels = {str(equation.params.get("name_and_src_info", equation.params.get("name"))):
+               equation.params["jaxprs"][0] if "jaxprs" in equation.params else equation.params["jaxpr"]
+               for equation in programs.equations(traces[0].jaxpr.jaxpr)
+               if equation.primitive in programs.NATIVE_KERNELS}
+    local = [name for name, body in kernels.items() if not kept_lowerings.hooked_program(body)[1]]
+    assert len(kernels) >= 4 and not local, local
+
+
 def _step_certified(target: str, rows: int, *, packed: bool, op=None) -> list:
     """Qwen3.5-4B's gated delta net over `rows` rows of 12,288 tokens (`packed`: 17 documents a row) lowered
     for a compile-only `target` as a training step runs it (its gradient, certified as reverse mode runs it,
@@ -2163,8 +2195,9 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects, its
-    reverse walk on the device's own bundle (`own_reverse`)."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one that spills (its reverse
+    walk's producer at 232 beside two resident programs, raised past their entry share of 128, its consumer
+    left 24), its reverse walk on the device's own bundle (`own_reverse`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
@@ -2311,15 +2344,14 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
     at the floor (its identity, `report.named`), read back from the lowerings a run keeps
     (`kept_lowerings.PallasLowerings`), whose key holds no caller metadata. Named by their launch's whole
-    config, each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects
-    is refused as a spilling one, the template's that holds taken, never the one certification could not
-    read (`report.certified`)."""
+    config, each rung lowered all nine of the launch's kernels again in Python. A rung that spills is
+    refused, never the one kept: the template's that holds taken (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
-    assert 232 in found["refused"] and 232 not in found["raised"] and not found["kept"], found
+    assert 232 in found["refused"] and found["raised"][-1] != 232 and not found["kept"], found
 
 
 SHARED_NAME = """

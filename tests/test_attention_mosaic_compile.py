@@ -272,13 +272,6 @@ def _pinned_fwd(cfg, q, k, v, spans, kept):
         return attention_mosaic.forward(q, k, v, spans, None, residuals=kept)
 
 
-def _pinned_step(cfg, q, k, v, do, spans):
-    with tuning.pinned({attention_mosaic.MosaicBackward: cfg}):
-        _, *saved = attention_mosaic.forward(q, k, v, spans, None, residuals=template.Kept.SPLIT)
-        return attention_mosaic.backward(q, key=k, value=v, spans=spans, hooks=None, dout=do,
-                                         residuals=tuple(saved))
-
-
 def _assert_nonempty(record: dict) -> None:
     _spill_free(record)
     assert record["kernels"], record
@@ -812,14 +805,13 @@ def _runs_and_walked_rows() -> list[Row]:
                                              dkv_columns=2)
                 assert not q_op.legal(q_ba, q_only, target)
 
+            # The launch its certification takes spill-free: at width 128 past the dQ reader budgets it
+            # refuses (`MosaicBackward.rungs`: one consumer's reader of a whole 64 x 128 dQ block spills at
+            # each, its compute warpgroup reading its own), at width 256 at its derived config.
             def judge(record: dict) -> None:
                 _spill_free_binaries(record, certified="MosaicBackward" if width == 256 else None)
 
-            def pinned(q, k, v, do):
-                return _pinned_step(cfg, q, k, v, do, sp)
-
-            return KernelCase(f"4B-step-{width}", lambda: (
-                _training_attention(sp) if width == 256 else pinned, (qw, kw, kw, qw))), judge
+            return KernelCase(f"4B-step-{width}", lambda: (_training_attention(sp), (qw, kw, kw, qw))), judge
 
         found.append(Row(gen, f"4B-step-{width}", walked_4b))
 
@@ -1219,12 +1211,12 @@ def test_row_indexed_training_and_g4_padded_backward_lower(without_deterministic
 def test_derivation_invariants_and_step_live_tiles():
     """sm80 whole-row residency, sm90 stage deepening, target-independent backward derivation, paged table
     bytes (row 11737), and `step_live_tiles` nested subjaxprs (rows 11652, 11993, 11999)."""
+    from dew._rime import facts as cost
     from dew.nn import programs
     from dew.nn.kernels.templates import (
         attention_algebra as algebra,
         attention_decode,
         attention_mosaic_scores,
-        cost,
         emission,
     )
 

@@ -136,9 +136,11 @@ def test_a_start_no_place_fits_asks_the_places_of_least_memory_and_refuses(tmp_p
     assert heads and len(heads) == len(set(heads)) and not any(probe.fits for probe in probes), probes
 
 
-HEAVY_TEXT = {"text": (np.arange(4 * (SEQ + 1)).reshape(4, SEQ + 1) * 7 % 256).astype(np.int32)}
-"""A batch of four rows over a vocabulary of 256: its logits and activations light beside a wide block's
-weights, as a 9B's step's are beside its block (the regime where a jump's place clears little)."""
+HEAVY_TEXT = {"text": (np.arange(8 * (SEQ + 1)).reshape(8, SEQ + 1) * 7 % 256).astype(np.int32)}
+"""A batch of eight rows over a vocabulary of 256: its logits and activations light beside a wide block's
+weights, as a 9B's step's are beside its block (the regime where a jump's place clears little), yet enough
+that a place past 'minimal' clears its block's gathered copy below 'minimal''s own step (at four rows, with
+the kernel gradients' fp32 products formed in their launch, 'minimal' stepped below every gathered one)."""
 
 
 def looped_decoder(limit: int, policy=None, *, heavy: bool = False, gathered: bool = False,

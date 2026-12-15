@@ -22,8 +22,8 @@ from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, func
 from jax.typing import DTypeLike
 
+from dew._rime.facts import Work, most, repeated
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates.cost import Work, most, repeated
 from dew.nn.kernels.templates.provenance import mgpu_layout
 
 LANES = mgpu_utils.WARPGROUP_SIZE
@@ -776,7 +776,7 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
                        for starts in held if starts.size)
                    for shift in shifts)
     field = "pair_reductions" if width <= 8 else "quad_reductions"
-    return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})
+    return Work(device_bytes=moved, control=issued).replace(**{field: float(requests)})
 
 
 def _filled(words: list, shift: int, width: int) -> tuple[int, int]:

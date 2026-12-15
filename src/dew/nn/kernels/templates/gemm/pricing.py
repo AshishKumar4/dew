@@ -6,6 +6,7 @@ wave (`balanced_tail`, `handoff_steps`, `fixes_up`)."""
 
 import contextlib
 import dataclasses
+import fractions
 import functools
 import math
 import operator
@@ -14,16 +15,9 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    fed,
-    mosaic,
-    mosaic_sm90,
-    product as product_of,
-    tail as tail_of,
-)
+from dew.nn.kernels.templates import bundles, fed, mosaic, mosaic_sm90, product as product_of, tail as tail_of
 from dew.nn.kernels.templates.gemm.boundaries import zeroed_atoms
 from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTemplate
 
@@ -49,6 +43,14 @@ def turned(family: mosaic.Family, tiles: "Tiles") -> mosaic.Family | None:
 def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:
     """The output columns a tile's accumulators hold (`cluster_columns` of its shape)."""
     return cluster_columns(tiles.block_n, tiles.cluster, family)
+
+
+def entry_floor(tiles: "Tiles", family: mosaic.Family) -> int:
+    """The registers a thread of a launch at `tiles` launches with at least (`resources.Launch.entry`): its
+    consumers' products into their fp32 accumulators assemble within the program's launch share, whatever a
+    consumer's raise (`Issuer.entry_floor`): an H100's 192 x 256 tile over three consumers, each product 64
+    x 256, took 154 registers of the 128 its four warpgroups launch with, and ptxas refused it (C7602)."""
+    return family.entry_floor([(tiles.share, tile_columns(tiles, family), jnp.float32)])
 
 
 def cluster_columns(block_n: int, cluster: int, family: mosaic.Family) -> int:
@@ -262,7 +264,7 @@ class Decoded(NamedTuple):
 
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
-                 decoded: tuple = (None, None), *, issued) -> float | None:
+                 decoded: tuple = (None, None), *, issued, terms: int = 1) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
@@ -272,7 +274,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     units overlapped, `cost.units`), a step's `step_shared_bytes` of operands of `itemsizes` (the left's
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
-    the pair's columns (`tile_columns`)."""
+    the pair's columns (`tile_columns`). `terms`, the products a step issues (an fp32 product's parts', each
+    pair `product.terms` gives, `mosaic_gpu.formed_count`)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared
@@ -280,7 +283,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
         return None
     family = family_of(tiles, jnp.bfloat16, target)
     columns = tile_columns(tiles, family)
-    products = 2 * tiles.block_m * columns * tiles.block_k / tensor
+    products = terms * 2 * tiles.block_m * columns * tiles.block_k / tensor
     moved = step_shared_bytes(tiles, family, itemsizes, decoded)
     if targets.tpu(target):
         # A TPU core (`multiprocessors == 1`, no inter-SM L2) DMAs each step's operand blocks from HBM into
@@ -660,15 +663,38 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
     return chunk if chunk < native and native % chunk == 0 else native
 
 
+TRACED_HELD = fractions.Fraction(2, 5)
+"""The share of an epilogue's traced fp32 live registers (`hooks.epilogue_live_registers`: Mosaic's program,
+each operation over its whole chunk in turn, the chunk's peak, `READ_OUTS_HELD` of them where it reads side
+tiles) ptxas keeps live at once: its scheduler interleaves the elements' chains. Compiled for a compile-only
+B300 at 64-column chunks, traced past the accumulators a chunk: a mixture's down projection's input
+gradient through its SwiGLU prologue's pullback (the gate's and up's tiles beside it), one CTA's tile of
+one chunk, 384, 320 and 256, held 255 and spilled none, one of two chunks spilled 184 and 156 bytes past
+255 at 384 and 256, the pair's tile of four 224, 308 and 300 at 384, 320 and 256; an NVFP4 block-scaled
+product's tensor scales (row vectors, no side tile), two chunks of 320, held 171; its forward's paired gated
+MLP, 128 (four chunks), held 254; for a B200, a row's partial sums, 128, held 218; the delayed NVFP4 up
+projection's quantizer, 96 at 32 columns, held 186."""
+
+READ_OUTS_HELD = 2
+"""The chunks of a tile's read-out whose traced epilogue ptxas holds at once where the epilogue reads side
+tiles (`TRACED_HELD`): the one its program runs on and the next, its side tiles loaded beside it. A tile of
+one chunk holds its own alone, where two or four held the pullback's past 255 registers at every chunk's
+peak measured; an epilogue of no side tile holds its own chunk's at two."""
+
+
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
                        vectors: int = 0, tiles: tuple = (), has_hook: bool = False,
-                       staging: tuple[int, int] | None = None, hooked: int | None = None) -> int:
+                       staging: tuple[int, int] | None = None, hooked: int | None = None,
+                       traced: int = 0) -> int:
     """Extra consumer-thread registers held across epilogue hook evaluation and staged stores:
     the single owner shared by `_Mosaic._epilogue_registers` and `syrk_registers` (row 11982). `tiles`,
     the dtypes of the `[rows, columns]` tiles beside the accumulator's chunk while its hook runs, each at the
     width its issuer loads it in (`Issuer.side_bytes`, row 12689). A hook's temporaries are a chunk's:
     `hooked` columns where its kernel takes them so (`hook_chunk`), its issuer's read-out (`chunk_columns`)
-    elsewhere, beside the accumulator the mainloop's model holds whole."""
+    elsewhere, beside the accumulator the mainloop's model holds whole. `traced`, the fp32 registers the
+    hook's program holds at once past its accumulators as Mosaic emits it, a chunk's
+    (`hooks.epilogue_live_registers`), a share of which ptxas keeps live (`TRACED_HELD`), two chunks' where
+    `tiles` are read beside them (`READ_OUTS_HELD`): no fewer than the tiles it states."""
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
@@ -685,7 +711,9 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     accumulator = -(-share * chunk // resources.THREADS)
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
     live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
-    hook = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
+    stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
+    read_outs = min(-(-columns // chunk), READ_OUTS_HELD) if tiles else 1
+    hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * read_outs * TRACED_HELD))
     staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])
                   for i, dtype in enumerate(stored)), default=0)
     return max(hook, staged)
@@ -700,16 +728,14 @@ def max_programs(family: mosaic.Family, consumers: int, target=None) -> int:
 
 
 def gemm_consumers(family: mosaic.Family) -> int:
-    """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`, at most `CONSUMERS`), which its
+    """The compute roles a GEMM tile may name a program (`Tiles.warpgroups`), which its
     launch then names: the most its family runs where a launch names them (`Family.shared_consumers`:
     mma.sync's two over one collective cp.async pipeline on an A100), held legal so a tile pinned there runs
     (cuBLAS's 256 x 128 tiles two warpgroups each; one program at one warpgroup ran its tensor pipe far
     less active than two programs'). A derivation picks among its family's own (`Family.consumers`,
     `derivation.derived`), which stays one on an A100 until a receipt times the two (its price ties them,
     every A100 cell's derivation moving to two untimed)."""
-    from dew.nn.kernels.templates.gemm.tiling import CONSUMERS
-
-    return min(family.shared_consumers, CONSUMERS)
+    return family.shared_consumers
 
 
 def granular_tile(family: mosaic.Family, config: "Tiles", dtype, *, target,

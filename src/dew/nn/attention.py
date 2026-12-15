@@ -25,7 +25,7 @@ from jax.extend import core
 from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
-from dew import _cache
+from dew import _cache, _facts
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.hooks import Hook, Side
@@ -1730,7 +1730,7 @@ def forward_differentiable(value, tangent, *arrays, precision: str | None = None
     arrays at `parameters` are the call's parameters (a bias, the sinks), whose gradients reverse mode
     forms with the others' cotangents (`derivatives.with_tangents_formed_at`)."""
     def meaning(*arrays):
-        with contextlib.nullcontext() if precision is None else jax.default_matmul_precision(precision):
+        with contextlib.nullcontext() if precision is None else _facts.at_matmul_precision(precision):
             return tangent(*arrays)
 
     # The live tangents formed with the parameters' (`with_tangents_formed_at`): reverse mode returns the

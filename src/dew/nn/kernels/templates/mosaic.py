@@ -25,6 +25,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache, _records
+from dew._rime.facts import Stated
 from dew.algebra import bits
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels import generation, launches
@@ -44,7 +45,6 @@ from dew.nn.kernels.templates import (
     swizzling,
 )
 from dew.nn.kernels.templates.bodies import role_waited
-from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import CLUSTER, Ref, drain, loaded_once, produced, released_once
 from dew.nn.kernels.templates.stores import Output, column_spans, written
@@ -493,14 +493,9 @@ class Issuer[Accumulator](abc.ABC):
             taken = group + jnp.clip(rows % period - shift, 0, period - 1)
             return jnp.take_along_axis(tile, taken, axis=0)
 
-        def shifted(ctx, array, by):
-            del ctx
-            [value] = by.registers.flat
-            return array.row_shifted(value, period)
-
         returned = plgpu.ShapeDtypeStruct(tile.shape, tile.dtype, layout=self.layout)
         return plgpu.inline_mgpu(arg_types=(self.layout, plgpu.Layout.WG_SPLAT(())), return_type=returned)(
-            shifted)(tile, jnp.asarray(shift, jnp.int32))
+            RowShifted(period))(tile, jnp.asarray(shift, jnp.int32))
 
     def entry_floor(self, tiles) -> int:
         """The least registers a thread a program issuing products into a consumer's fp32 `tiles` (each
@@ -1376,7 +1371,7 @@ class Issuer[Accumulator](abc.ABC):
         summed: Callable[..., jax.Array] = plgpu.inline_mgpu(
             arg_types=(self.layout, plgpu.RefType()),
             return_type=plgpu.ShapeDtypeStruct((value.shape[1],), jnp.dtype(jnp.float32),
-                                               layout=self.column))(_column_sums)
+                                               layout=self.column))(ColumnSums())
         return summed(value, scratch)
 
     def as_row(self, vector: jax.Array) -> jax.Array:
@@ -1387,6 +1382,29 @@ class Issuer[Accumulator](abc.ABC):
         """`value` `[rows, columns]` in the accumulator's layout, whatever its own (a walk's carry, a TF32
         product's accumulator on mma.sync)."""
         return self.cast(value, self.layout)
+
+
+@dataclasses.dataclass(frozen=True)
+class RowShifted:
+    """`Family.row_shifted`'s body (`plgpu.inline_mgpu`'s): a tile's rows read `by` rows back within their
+    `period`-row groups (`FragmentedArray.row_shifted`). A form of its own type, so a launch holding it is
+    keyed by its fields (`kept_lowerings`), not its identity."""
+
+    period: int
+
+    def __call__(self, ctx, array, by):
+        del ctx
+        [value] = by.registers.flat
+        return array.row_shifted(value, self.period)
+
+
+@dataclasses.dataclass(frozen=True)
+class ColumnSums:
+    """`Family.column_sums`' body (`plgpu.inline_mgpu`'s, `_column_sums`). A form of its own type, so a
+    launch holding it is keyed by it (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, tile, scratch):
+        return _column_sums(ctx, tile, scratch)
 
 
 def _column_sums(ctx, tile, scratch):
@@ -1906,14 +1924,15 @@ class Transport[Allocated, Opened](abc.ABC):
         allocation (a GPU's barriers, a TPU's DMA semaphores)."""
         return plgpu.Barrier(num_barriers=count)
 
-    def staging(self, name: str, shaped) -> dict:
+    def staging(self, name: str, shaped, consumers: int) -> dict:
         """The scoped allocations of each consumer's staging of each operand a tile reads whole (`shaped`:
-        its tile's shape and its operand), one for each of up to two consumers, in the memory a program
+        its tile's shape and its operand), one for each of a launch's `consumers`, in the memory a program
         stages in (`staged_memory`), and the completion of its load (`loaded`'s barriers), as
         `{name}_smems` and `{name}_barriers`."""
         shaped = list(shaped)
-        return {f'{name}_smems': [self.staged_memory((2, *shape), gmem.dtype) for shape, gmem in shaped],
-                f'{name}_barriers': [self.load_barriers(2) for _ in shaped]}
+        return {f'{name}_smems': [self.staged_memory((consumers, *shape), gmem.dtype)
+                                  for shape, gmem in shaped],
+                f'{name}_barriers': [self.load_barriers(consumers) for _ in shaped]}
 
     def staged_memory(self, shape: tuple[int, ...], dtype, swizzle: int | None = None):
         """A scoped allocation of `shape` in the memory a program stages tiles in: a GPU's shared memory, its
@@ -2292,13 +2311,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return into
 
     def programs(self, consumers: int, registers: int | None = None, producer: int | None = None,
-                 joined: handoffs.Joined = ()) -> int:
+                 joined: handoffs.Joined = (), moves: bool | None = None) -> int:
         """The most programs of one launch a multiprocessor's registers hold at once, each `consumers`
         consumer roles holding `registers` (None: the family's budget, `registers`) beside a producer
         lowered to `producer`: at warpgroup MMA's budget, one, its consumers raised to the register file's
         share beside its producer (`resources.raised_registers`). Each stages its share of the
-        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many."""
-        return resources.register_programs(self, consumers, registers, producer, joined)
+        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many;
+        `moves` the launch's register moves where it forces them (`resources.register_model`)."""
+        return resources.register_programs(self, consumers, registers, producer, joined, moves)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
                  combine=operator.add, firsts=None, slot=None, exchange=None) -> None:

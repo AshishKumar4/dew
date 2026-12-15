@@ -111,6 +111,7 @@ class Report:
     threads: int | None = None
     decreased: int | None = None
     raised: int | None = None
+    moved: tuple[int, ...] | None = None
     cap: int | None = None
     kind: str = "mosaic_gpu"
     planned: bool = True
@@ -193,7 +194,7 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             binary.launch if triton else launch, sass=tuple(binary.sass or ()), launched=binary.launched,
             binary_registers=binary.registers, binary_spilled=binary.spills,
             binary_losses=tuple(note.code for note in binary.notes if note.code in LOSSES),
-            threads=binary.threads, decreased=binary.decreased, raised=binary.raised,
+            threads=binary.threads, decreased=binary.decreased, raised=binary.raised, moved=binary.moved,
             kind=binary.kind, planned=not triton, index=binary.index if triton else None,
             spilled_in=binary.spilled_in))
     return found
@@ -1337,9 +1338,13 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
         for stated in plans:
             model = stated or case
             if model is not None and model["producer"]:
-                lowered = model["producer"] if model.get("moves", True) else None
-                if kernel.decreased != lowered:
-                    failed.append(f"{where}: producer has {kernel.decreased} registers, expected {lowered}")
+                # Its producer's move one way or the other (`handoffs.Schedule.run`: raised past the entry
+                # share where its warps hold more), or none where its roles move none.
+                moving = model.get("moves", True)
+                if (moving and model["producer"] not in (kernel.moved or ())) or (
+                        not moving and kernel.moved):
+                    failed.append(f"{where}: producer moves to none of {kernel.moved}, expected "
+                                  f"{model['producer'] if moving else None}")
         if check:
             for model in ([case] if case is not None else plans if traced_models else []):
                 shared = None if model is None else model["shared"]
@@ -1444,18 +1449,24 @@ def paired_inputs(mesh, rows: int, depth: int, width: int, groups: int):
 
 
 class Uncounted(grouped_matmul.MosaicGmm):
-    """The grouped forward with a register model that counts nothing, so its derivation takes a tile its
-    registers do not hold: a launch whose model misses. Its first tile is a paired product's widest, 128 x
-    256, two accumulators of 128 registers a thread, which spills in every compile whatever its walk's
-    addresses take (the paired 128 x 128 tile this launch took first spilled 16 bytes in the process's own
-    compile only while its walk held a stage's addresses in registers, and none since the walk forms them
-    where it uses them: `rings.opaque`); a narrower tile comes once a compile has refused a tile of its
-    launch (`report.refused_launches`, the relowering's proposals included)."""
+    """The grouped forward with a register model that counts nothing until a compile has refused `misses` of
+    its configs, so its derivation takes a tile its registers do not hold: a launch whose model misses. Its
+    first tiles are a paired product's widest, 256 columns, two accumulators each a thread's 128 registers
+    or more, which spill in every compile whatever its walk's addresses take (the paired 128 x 128 tile this
+    launch took first spilled 16 bytes in the process's own compile only while its walk held a stage's
+    addresses in registers, and none since the walk forms them where it uses them: `rings.opaque`); past
+    them (`report.refused_launches`, the relowering's proposals included), any tile, its registers counted
+    as the launch's own model counts them, so the tile it steps to holds them (a derivation pricing the
+    uncounted tiles alone took a 128 x 128 tile of four stages there, which spilled too)."""
+
+    misses = 1
+    """The refusals its model misses until."""
 
     def _registers(self, ba, config, *, merging, target):
-        del merging, target
-        return 0
+        if len(report.refused_launches()) < self.misses:
+            return 0
+        return super()._registers(ba, config, merging=merging, target=target)
 
     def candidate(self, ba, config, target):
         return super().candidate(ba, config, target) and (
-            config.block_n == 256 or bool(report.refused_launches()))
+            config.block_n == 256 or len(report.refused_launches()) >= self.misses)

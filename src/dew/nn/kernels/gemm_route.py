@@ -189,7 +189,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
     """Scheduled wave count and per-CTA output area for `tile` on `case`'s `pricing.gmm_walk` grid
     (group boundaries, clusters, splits, and swapped axes)."""
-    from dew.nn.kernels.templates import cost as unit_cost
+    from dew._rime import facts as unit_cost
     from dew.nn.kernels.templates.gemm import pricing
 
     target = case.call.target
@@ -280,7 +280,12 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
 
 def _parts_launched(call: tuple, product, *, whole: bool) -> bool:
     """Whether a launch (the template's, CUTLASS's) takes a call of an fp32 product's bf16 parts (`call`, a
-    part's, and its `product`) as the grouped selector chooses (`selection.selected`, unreported: each part's
-    own call reports its route): where XLA's program would run it instead, the fp32 product runs whole."""
+    part's or the whole product's its launch forms them of, and its `product`) as the grouped selector
+    chooses (`selection.selected`, unreported: each part's own call reports its route): where XLA's program
+    would run it instead, or a chosen kernel refuses it (a B200's, which forms none), the fp32 product runs
+    otherwise."""
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
-    return selection.selected(grouped_matmul.GROUPED, case).name not in ('xla', grouped_matmul.APART.name)
+    try:
+        return selection.selected(grouped_matmul.GROUPED, case).name not in ('xla', grouped_matmul.APART.name)
+    except selection.KernelRefused:
+        return False

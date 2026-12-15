@@ -438,6 +438,55 @@ def test_a_tcgen05_launch_compiles_within_its_resources(case):
     assert found and all(record.get("kernels") for record in found), found
 
 
+PULLBACK_TILES = (dataclasses.replace(PAIRED, stages=3), tiling.Tiles(128, 64, 64, 3, 4, family='tcgen05'),
+                  tiling.Tiles(128, 128, 64, 3, 4, warpgroups=2, family='mma.sync.fed'))
+"""The tiles a mixture's gated pullback launch is weighed at on a B300: the pair's and one CTA's tcgen05 tiles
+the stated tiles' register model took, and mma.sync's two consumers its derivation took beside them."""
+
+
+@COMPILES_ON_CPU
+def test_a_gated_prologues_pullback_compiles_within_its_registers_at_every_tile_its_model_admits():
+    """A mixture's down projection's input gradient through its SwiGLU prologue's pullback, bound as
+    `gemm._prologue_pulled` binds it on a B300 (131072 routed rows over 256 experts of 512 to 2048: the gate's
+    and up's cotangents from theirs, the routed rows' mask beside): each tile of `PULLBACK_TILES` its
+    register model admits (`candidate`, `_holds`) compiles with no register spilled, and one does. The model
+    of the tiles a hook states alone admitted tcgen05's at 208 registers, where ptxas held 255 and spilled 60
+    to 268 bytes (a 40-layer step's launch stepping down, `pricing.TRACED_HELD`)."""
+    from algebra_support import swiglu_pulled
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import assembled
+
+    rows, depth, width, experts = 131072, 512, 2048, 256
+    bf16 = jnp.dtype(jnp.bfloat16)
+    pulled = swiglu_pulled(bf16)
+
+    shaped = functools.partial(jax.ShapeDtypeStruct, dtype=bf16)
+    sides = (shaped((rows, depth)), shaped((rows, depth)), jax.ShapeDtypeStruct((rows,), jnp.int32))
+    op = grouped_matmul.MosaicGmm()
+    with generation.assumed("sm103"):
+        sizes = jax.ShapeDtypeStruct((experts,), jnp.int32)
+        (_, arguments, options), _ = gemm._gemm_call(
+            shaped((rows, width)), shaped((experts, depth, width)), sizes,
+            None, (), (), ColumnLocal(pulled, rows_local=True), sides,
+            (("rows", "columns"), ("rows", "columns"), ("rows",)), (bf16, bf16), several=True,
+            transpose_rhs=True, interpret=False, precision=None, dense=False, paired=None, first=None,
+            gather=None, scatter=None, summed_as=(bf16,))
+        bound = op.bind(*arguments, **options)
+        target = generation.gpu_target()
+        admitted = [tile for tile in PULLBACK_TILES if op.candidate(bound, tile, target)
+                    and op._holds(bound, tile, op.registers(bound, tile), target)]
+        spilled = {}
+        for tile in admitted:
+            launch, operands = op.lowering(bound, tile)
+            executable = lowered_for(launch, operands, "sm103").compile()
+            spilled[tile.family] = [binary.spills for binary, _ in
+                                    assembled.carried_entries(assembled.executable_thunks(executable))]
+        modelled = {tile.family: op.registers(bound, tile) for tile in PULLBACK_TILES}
+    assert admitted, modelled
+    assert all(not any(each) for each in spilled.values()), (spilled, modelled)
+
+
 def the_shared_mainloop_runs_exactly_on_blackwell():
     """`_on_tcgen05` on a B200 or a B300 itself (tests/test_gpu_gemm.py's cell)."""
     _on_tcgen05(interpret=False)

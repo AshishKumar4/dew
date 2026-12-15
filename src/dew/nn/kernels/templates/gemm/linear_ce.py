@@ -16,18 +16,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime import facts as unit_cost
 from dew.nn import categorical
 from dew.nn.kernels import generation, grouped_launch, selection, targets, tuning, xla_products
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    mosaic,
-    mosaic_sm100,
-    outputs,
-    resources,
-    rings,
-    tail as tail_of,
-)
+from dew.nn.kernels.templates import bundles, mosaic, mosaic_sm100, outputs, resources, rings, tail as tail_of
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation, launched_whole
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, typed
@@ -40,6 +32,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
 )
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
+    entry_floor,
     epilogue_registers,
     family_of,
     step_seconds,
@@ -48,7 +41,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.precision import exact_products
 
 LINEAR_CE = "dew_linear_ce"
@@ -87,7 +80,7 @@ def linear_ce_allocations(tiles: Tiles, family: mosaic.Family, *, dtype, transpo
     side_specs = [((tiles.share,), typed(jnp.int32))]
     if has_bias:
         side_specs.append(((columns,), typed(jnp.float32)))
-    sides = family.staging("side", side_specs)
+    sides = family.staging("side", side_specs, tiles.warpgroups)
     stored = (((tiles.share, columns), dtype),) if logits else ()
     return Allocations(blocks, (sides["side_smems"], sides["side_barriers"]), stored,
                        (((tiles.share, columns), jnp.float32),), ("matrix",), (), copied=('rows',))
@@ -136,7 +129,8 @@ def linear_ce_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, *, tra
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = linear_ce_registers(tiles, dtype, has_bias=has_bias, target=target, best=best)
-    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE))
+    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(LINEAR_CE),
+                            entry=entry_floor(tiles, family))
 
 
 def _linear_ce_finish_tile(wg, tile, accs, *, targets_gmem, bias_gmem, side_smems, side_barriers,
@@ -402,7 +396,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
 
     def body(*gmems):
         x_gmem, w_gmem, targets_gmem, *rest = gmems
-        bias_gmem = rest.pop(0) if bias is not None else None
+        bias_gmem = rest.pop(0) if has_bias else None  # the body's: no traced value
         out_m, out_l, out_t, out_r, *out_logits = rest
         out_b = out_logits.pop(0) if best else None
 
@@ -455,7 +449,7 @@ def _linear_ce_mainloop(x: jax.Array, weight: jax.Array, targets: jax.Array, bia
         side_specs = [((tiles.share,), targets_gmem)]
         if bias_gmem is not None:
             side_specs.append(((block_n,), bias_gmem))
-        sides = family.staging("side", side_specs)
+        sides = family.staging("side", side_specs, tiles.warpgroups)
         family.scoped(scope, sides["side_smems"], sides["side_barriers"],
                       streams=family.streams(allocations.blocks, tiles.stages, tiles.sharing,
                                              multicast=multicast(tiles, family, allocations.shared)))
@@ -532,7 +526,7 @@ def derive_linear_ce(shape: tuple[int, int, int], dtype, target, *, transpose_rh
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
-        row_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
+        row_unit = family0.role_rows * family0.consumers * family0.cluster
         col_unit = family0.column_unit(dtype) * (family0.cluster if family0.pairs_product else 1)
         step_unit = family0.depths(dtype)[-1]
         aligned_m = whole(m, row_unit)

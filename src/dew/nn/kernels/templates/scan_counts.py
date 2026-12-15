@@ -62,17 +62,19 @@ def frozen(value) -> Hashable | None:
 
 def _held(count) -> dict:
     """What `count` holds in flight that its next equations' waits read: its products issued, what lands on
-    each barrier and the slots it landed in, its one-slot copies' tails, a TPU core's copies, their seconds
-    and the semaphores it waited before, and its synchronous products, stores and fence."""
-    return {"issued": count.issued, "landing": count.landing, "tails": count.tails, "slots": count.slots,
-            "dmas": count.dmas, "ran": count.ran, "waits": count.waits, "waited_before": count.waited_before,
-            "synchronous": count.synchronous}
+    each barrier and the slots it landed in, its one-slot copies' tails, its TMA stores in flight and the work
+    issued past each (`transfer_work.StoreGroups`), a TPU core's copies, their seconds and the semaphores it
+    waited before, and its synchronous products, stores and fence."""
+    return {"issued": count.issued, "landing": count.landing, "tails": count.tails, "storing": count.storing,
+            "slots": count.slots, "dmas": count.dmas, "ran": count.ran, "waits": count.waits,
+            "waited_before": count.waited_before, "synchronous": count.synchronous}
 
 
 def _copied(held: dict) -> dict:
     """`held` (`_held`'s), each container its own copy, so no two counts share one."""
     return {**held, "issued": list(held["issued"]), "landing": dict(held["landing"]),
-            "tails": dict(held["tails"]), "slots": {at: set(slots) for at, slots in held["slots"].items()},
+            "tails": dict(held["tails"]), "storing": held["storing"].copied(),
+            "slots": {at: set(slots) for at, slots in held["slots"].items()},
             "dmas": dict(held["dmas"]), "waited_before": set(held["waited_before"]),
             "synchronous": held["synchronous"].copied()}
 
@@ -95,6 +97,7 @@ def _in_flight(count, fenced: bool) -> Hashable:
     since its last fence where a scan reads them (`fenced`, `synchronous.Synchronous.state`)."""
     held = _held(count)
     return (tuple(held["issued"]), tuple(held["landing"].items()), tuple(held["tails"].items()),
+            held["storing"].state(),
             tuple((at, frozenset(slots)) for at, slots in held["slots"].items()), tuple(held["dmas"].items()),
             held["ran"], held["waits"], frozenset(held["waited_before"]),
             held["synchronous"].state(stores=fenced), count.ordered)
@@ -147,6 +150,9 @@ class Counted:
         if self.apart:
             held["synchronous"].joined(count.synchronous)
         count.issued, count.landing, count.tails = held["issued"], held["landing"], held["tails"]
+        # Its stores in flight as its count left them: those it issued enqueued, and those before it waited
+        # past its work (`StoreGroups.tailed`).
+        count.storing = held["storing"]
         count.slots, count.dmas = held["slots"], held["dmas"]
         count.ran, count.waits = held["ran"], held["waits"]
         count.waited_before, count.synchronous = held["waited_before"], held["synchronous"]

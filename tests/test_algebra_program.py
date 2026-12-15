@@ -18,10 +18,11 @@ from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
 from dew import algebra
+from dew._rime import facts as kernel_cost
 from dew.algebra import cost, engine, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
-from dew.nn.kernels.templates import cost as kernel_cost, report
+from dew.nn.kernels.templates import report
 
 
 def test_each_contraction_states_its_own_length():
@@ -84,6 +85,70 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     lift = graph.extract(algebra.rules.lifted(Vec[i64](i64(64), i64(16)), i64(0)))
     broadcast = scale.shaped("broadcast_in_dim", lift)
     assert graph.check_bool(eq(algebra.rules.shape(broadcast)).to(Vec[i64](i64(64), i64(16))))
+
+
+def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike():
+    """A marked span reading the axes a run's table boxes one parameter in (`sharding.declared_axes`, a
+    traced fact, `sharding.boxed_at`) is traced once under a table and held under another boxing that
+    parameter alike, whatever else the table boxes (a deeper model's: its key leaves the table out), and
+    traced again, computing by the new axes, under one boxing it otherwise."""
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    path, other = ("params", "layers_0", "mlp", "kernel"), ("params", "layers_1", "mlp", "kernel")
+
+    def scaled(x):
+        keys = tuple(jax.tree_util.DictKey(name) for name in path)
+        return x * (2.0 if sharding.declared_axes(keys, x.ndim) == ("embed", "mlp") else 3.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(table) -> tuple[float, object]:
+        """The span's value under `table` and the held entry its call took, the one it last read."""
+        # Traced afresh at each run, a new function no trace of JAX's holds: the span's held program alone.
+        with sharding.boxed(table):
+            made = jax.jit(lambda value: span(value))(x)
+        return float(made[0, 0]), next(reversed(derivatives._SPANS.held.values()))
+
+    first, made = run({path: ("embed", "mlp")})
+    again, taken = run({path: ("embed", "mlp"), other: ("embed", "mlp")})
+    assert (first, again, taken is made) == (2.0, 2.0, True)
+    otherwise, remade = run({path: ("mlp", "embed")})
+    assert (otherwise, remade is made) == (3.0, False)
+
+
+@pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
+def test_a_marked_span_binding_its_own_table_holds_on_the_table_it_was_called_under(copied):
+    """A marked span reading a parameter's axes under its caller's table, or under a copy of it it binds
+    (`sharding.boxed(sharding.current_boxes())`), and again within two tables of its own (`sharding.boxed`
+    within it) holds on its caller's table, never on its own blocks' answers, the deepest one's table read
+    whole among them: called under a table boxing the parameter as its blocks do, it is traced again and
+    computes by its caller's axes."""
+    import contextlib
+
+    from dew.nn import derivatives, sharding
+    from dew.nn.derivative_kinds import Algebra
+
+    path = ("params", "layers_0", "mlp", "kernel")
+
+    def scaled(x):
+        keys = tuple(jax.tree_util.DictKey(name) for name in path)
+        with sharding.boxed(sharding.current_boxes()) if copied else contextlib.nullcontext():
+            outer = sharding.declared_axes(keys, x.ndim)
+            with sharding.boxed({path: ("mlp", "embed")}), sharding.boxed({path: ("mlp", "embed")}):
+                inner = sharding.declared_axes(keys, x.ndim)
+        return x * (2.0 if outer == ("embed", "mlp") else 3.0) * (5.0 if inner == ("mlp", "embed") else 7.0)
+
+    span = derivatives.marked(Algebra(), scaled)
+    x = jnp.ones((4, 8), jnp.float32)
+
+    def run(table) -> float:
+        # Traced afresh at each run, a new function no trace of JAX's holds: the span's held program alone.
+        with sharding.boxed(table):
+            return float(jax.jit(lambda value: span(value))(x)[0, 0])
+
+    assert (run({path: ("embed", "mlp")}), run({path: ("mlp", "embed")})) == (10.0, 15.0)
 
 
 def test_a_program_the_pass_rewrites_is_traced_once_at_the_compile_point():
@@ -532,7 +597,7 @@ def test_a_rings_stages_hide_a_tile_copy_its_steps_outlast():
     step = kernel_cost.Chain(products=4, columns=4 * 128)
     work = kernel_cost.walked(kernel_cost.Work(chains=(step,)), target)
     hidden = kernel_cost.Chain(products=4, columns=4 * 128, copies=1, stages=4)
-    waited = dataclasses.replace(hidden, stages=2)
+    waited = hidden.replace(stages=2)
     assert kernel_cost.walked(kernel_cost.Work(chains=(hidden,)), target) == work
     waiting = kernel_cost.walked(kernel_cost.Work(chains=(waited,)), target)
     assert_computes_the_oracle(np.float64(waiting), np.float64((1000e-9 + work) / 2),
@@ -898,6 +963,74 @@ def test_a_products_mode_prices_it():
     # An FP8 dot algorithm's products are the 8-bit mode's, as FP8 operands' are.
     eight = jax.lax.DotAlgorithm(jnp.float8_e4m3fn, jnp.float8_e4m3fn, jnp.float32)
     assert product(eight, jnp.float8_e4m3fn).fp8_flops == flops
+
+
+def test_a_launchs_body_runs_its_program_in_the_order_holding_the_fewest_values_live():
+    """A gated MLP's SwiGLU prologue pullback as the transposed down product's epilogue traces it
+    (`gemm._prologue_pulled`'s: the gate's and up's cotangents from the hidden one's, the routed rows' mask
+    beside), rewritten within a launch's body (`launches.tracing_body`), is emitted with its Algebra spans
+    open in the order holding the fewest bytes live (`programs.least_held`), its values its own: the
+    sigmoid's `s (1 - s)` its linearization's span made beside the sigmoid in the forward is made where the
+    up's cotangent reads it, fewer fp32 tiles of a tcgen05 chunk live at once
+    (`attention_mosaic_registers.peak_hook_tiles`, the census a launch's register model reads), five where
+    seven were."""
+    from algebra_support import swiglu_pulled
+    from jax.core import eval_jaxpr
+
+    from dew.nn.kernels import launches
+    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
+
+    rows, columns, bf16 = 128, 64, jnp.dtype(jnp.bfloat16)
+    pulled = swiglu_pulled(bf16)
+
+    shapes = (((rows, columns), jnp.float32), ((rows, columns), bf16), ((rows, columns), bf16),
+              ((rows,), jnp.int32))
+    with generation.assumed("sm103"), launches.tracing_body(interpret=False):
+        written, rewritten = (jax.make_jaxpr(fn)(*(jax.ShapeDtypeStruct(*each) for each in shapes))
+                              for fn in (pulled, algebra.rewritten(pulled)))
+
+    def wide(closed) -> list:
+        return [dtype for _, _, dtype in peak_hook_tiles(closed.jaxpr, (rows, columns), chunk=columns)
+                if jnp.dtype(dtype).itemsize >= 4]
+
+    assert len(wide(rewritten)) <= 5 < len(wide(written)), (wide(written), wide(rewritten))
+    generator = np.random.default_rng(0)
+    drawn = (jnp.asarray(generator.standard_normal(shapes[0][0]), jnp.float32),
+             *(jnp.asarray(generator.standard_normal(shape), dtype) for shape, dtype in shapes[1:3]),
+             jnp.asarray(generator.integers(0, 2, shapes[3][0]), jnp.int32))
+    for made, held in zip(*(eval_jaxpr(closed.jaxpr, closed.consts, *drawn)
+                            for closed in (written, rewritten)), strict=True):
+        np.testing.assert_array_equal(np.asarray(made, np.float32), np.asarray(held, np.float32))
+
+
+def test_a_launchs_body_holds_a_tile_it_captures_live_until_its_reader():
+    """A hook's program reading a tile its enclosing launch made (a value it captures, one of its jaxpr's
+    constants) holds that tile live from the start to its reader (`programs.held_bytes`), so its order
+    (`programs.least_held`) reads it first rather than across the other output's temporaries, which the
+    program as traced makes first; its values its own."""
+    from jax.core import eval_jaxpr
+
+    from dew.nn.programs import held_bytes, least_held
+
+    rows, columns = 128, 64
+    hooks = []
+
+    def launch(tile, acc):
+        def hook(acc):
+            spread = jnp.broadcast_to(acc[:, :1], (rows, columns))
+            return jnp.sum(spread * spread + spread, axis=1), jnp.sum(tile, axis=1)
+
+        hooks.append(jax.make_jaxpr(hook)(acc).jaxpr)
+        return acc
+
+    jax.make_jaxpr(launch)(*[jax.ShapeDtypeStruct((rows, columns), jnp.float32)] * 2)
+    program = hooks[0]
+    placed = least_held(program)
+    assert held_bytes(placed, placed.eqns) < held_bytes(program, program.eqns), placed
+    generator = np.random.default_rng(0)
+    tile, acc = (jnp.asarray(generator.standard_normal((rows, columns)), jnp.float32) for _ in range(2))
+    for made, held in zip(*(eval_jaxpr(each, [tile], acc) for each in (program, placed)), strict=True):
+        np.testing.assert_array_equal(np.asarray(made), np.asarray(held))
 
 
 def _bound(jaxpr) -> list:

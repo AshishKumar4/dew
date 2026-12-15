@@ -293,6 +293,25 @@ def test_a_dot_algorithm_reads_as_its_own_precision_past_the_default():
     assert reference_only(jnp.zeros(BF16_QKV), dtype=None, precision=narrow, force_fp32_for_softmax=True)
 
 
+def test_a_recording_holds_the_matmul_precision_its_caller_read_past_a_block_setting_its_own():
+    """A value made reading JAX's matmul precision (`_facts.matmul_precision`) under its caller's and again
+    within a block setting its own (`precision.configured_precision`, an attention reference's or a fused
+    route's) holds on its caller's precision alone: taken again where the caller's is what it read, never
+    where the caller's is the block's (the block's answer, recorded last, stood for its caller's)."""
+    from dew import _facts
+    from dew.nn.precision import configured_precision
+
+    with jax.default_matmul_precision("bfloat16"):
+        with _facts.recording() as reads:
+            read = [_facts.matmul_precision()]
+            with configured_precision(jax.lax.Precision.HIGHEST):
+                read.append(_facts.matmul_precision())
+        held_here = _facts.still(reads)
+    with jax.default_matmul_precision("highest"):
+        held_at_the_blocks = _facts.still(reads)
+    assert (read, held_here, held_at_the_blocks) == (["bfloat16", "highest"], True, False)
+
+
 def test_a_compensated_running_sum_holds_its_value_rounded_in_its_high_half():
     """Chained `compensated_add`s keep the pair renormalised: after -1 and 63 additions of -2^-25,
     each a quarter of a float32 step of the running sum and so lost from a plain one, the high half

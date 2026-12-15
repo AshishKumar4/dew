@@ -16,13 +16,13 @@ from jax.core import ShapedArray
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     assembled,
     attention_algebra as algebra,
     axes,
     band,
-    cost,
     emission,
     mosaic,
     mosaic_sm80,
@@ -520,6 +520,16 @@ def keys_first_launch(family: mosaic.Family, dtype, keys: int, queries: int, dkv
                     staged_logits=staged), fits):
             return config
     return None
+
+
+def producer_raised(family: mosaic.Family, target: targets.GpuTarget) -> bool:
+    """Whether `family` runs a lowered producer warpgroup donating registers to consumers on `target`."""
+    warpgroups = family.roles(family.consumers).roles
+    if not any(role.weight == 0 and not role.warp for role in warpgroups):
+        return False
+    held = sum(role.count for role in warpgroups if not role.warp)
+    with generation.as_target(target):
+        return family.registers(family.consumers) > resources.entry_registers(held)
 
 
 def one_launch(family: mosaic.Family, dtype, keys: int, queries: int, fed: Sequence[mosaic.Family],

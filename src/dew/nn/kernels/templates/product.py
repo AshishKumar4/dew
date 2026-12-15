@@ -15,10 +15,10 @@ import numpy as np
 from flax.typing import Dtype
 
 from dew import _facts
+from dew._rime.op_work import eight
 from dew.nn import programs
 from dew.nn.float_bits import widened_exactly
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates.product_modes import eight
 from dew.nn.nested import nested
 from dew.nn.precision import accumulated, exact_products, float64_sum, products_dtype
 from dew.nn.precision_values import asks_default_precision, half
@@ -72,7 +72,7 @@ SUMMED_DEPTH = 128
 
 
 def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple = (),
-             operands: tuple = ()) -> Product:
+             operands: tuple = (), formed: bool = False) -> Product:
     """The product a caller asks for with `precision` (explicitly or through
     `jax_default_matmul_precision`), multiplying in `compute` into `outputs`' dtypes from operands (or
     masters) of `operands`' dtypes. The kernels sum in fp32 and offset groups in int32, so x64 is
@@ -80,11 +80,13 @@ def declared(compute: Dtype, precision: jax.lax.PrecisionLike, *, outputs: tuple
     their fp32 products are TF32, which only the default precision asks for. A declared dot algorithm
     whose products are not `compute`'s whole ones (TF32's, bf16 parts of an fp32 product, F64's:
     `precision.exact_products`) is refused too, forward and gradient alike: the kernels multiply
-    `compute` whole and sum in fp32, so a portable route computes it."""
+    `compute` whole and sum in fp32, so a portable route computes it. `formed`, an fp32 product above the
+    default precision a launch multiplies as its operands' bf16 parts (`mosaic_gpu.formed_count`): exact,
+    each step promoted, as those launches tell it from a TF32 product."""
     compute = jnp.dtype(compute)
     above = not asks_default_precision(precision, configured=True, dtype=compute)
-    return Product(compute, eight(compute) or promoted(above=above, outputs=outputs),
-                   _refusal(compute, operands, above, precision))
+    return Product(compute, formed or eight(compute) or promoted(above=above, outputs=outputs),
+                   _refusal(compute, operands, above and not formed, precision))
 
 
 def promoted(*, above: bool, outputs: tuple) -> bool:

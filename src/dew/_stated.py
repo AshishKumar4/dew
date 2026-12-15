@@ -1,13 +1,13 @@
-"""One statement of a user's code and the values it reads, as plain data equal in every process that holds an
-equal value (`stated`): what a rung record's key holds of a model (`dew.training.rungs`), a program's trees as
-its digest states them (`dew.nn.kernels.options.program_digest`) and what holds a data step's own code
-(`dew.data.plan.StepIdentity`), which reads no training module. A function or a class of the user's own code
-(`dew._sources.own_source`) is its name with what it reads, walked through every function, class and module of
-the user's it reaches; anything else by its type and value, or refused (`Unestablished`).
+"""One statement of a user's code and the values it reads, as a canonical versioned digest equal in every
+process that holds an equal value (`stated`): what a rung record's key holds of a model
+(`dew.training.rungs`), a program's trees as its digest states them (`dew.nn.kernels.options.program_digest`)
+and what holds a data step's own code (`dew.data.plan.StepIdentity`), which reads no training module.
 
-This module is the boundary where Dew reads values it has no type for: any object a call names, any module a
-process loaded. Its private readers ask each what Python's object model says of it (its module, its name, its
-file, its slots) and refuse what answers nothing."""
+This module owns the Python reflection and policy boundary (modules, MROs, closures, bytecode reads,
+generated fields, `known`/`installed`/`_ENTRY` contexts, and `Unestablished` refusals) using an explicit
+iterative stack (no host recursion depth limit). Graph interning, SCC decomposition, acyclic Merkle DAG
+hashing, and local-ordinal cyclic topology encoding run in Rime (`dew._rime.CanonSession`) in O(V + E + B).
+"""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import types
 import weakref
 from collections.abc import Callable, Hashable, Mapping
 from pathlib import Path
+from typing import Literal
 
 import jax
 import jax.extend
@@ -34,9 +35,62 @@ from jax.experimental.layout import Format, Layout
 from jaxlib import xla_client
 from jaxlib._jax import PjitFunction
 
-from dew import _hashing, _sources
-from dew._canonical import Graph, Marker, canonical, whole as written_whole
+from dew import _hashing, _rime, _sources
+from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
+from dew._rime import facts as _rime_facts
+
+_RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
+
+# NodeKind tags matching `rust/crates/rime-canon/src/graph.rs`.
+_K_NULL = 0
+_K_BOOL = 1
+_K_INT = 2
+_K_FLOAT_BITS = 3
+_K_COMPLEX_BITS = 4
+_K_STR = 5
+_K_BYTES = 6
+_K_DTYPE = 7
+_K_SCALAR_ARRAY = 8
+_K_ND_ARRAY = 9
+_K_JAX_ARRAY = 10
+_K_SEQUENCE = 11
+_K_SET = 12
+_K_MAP = 13
+_K_MAP_ENTRY = 14
+_K_RECORD = 15
+_K_NAMED_FIELD = 16
+_K_NAMED = 17
+_K_CLASS = 18
+_K_OWN = 19
+_K_CLASS_DEF = 20
+_K_GENERATED_FIELD = 21
+_K_FUNCTION = 22
+_K_FUNCTION_READS = 23
+_K_MODULE = 24
+_K_LOGGER = 25
+_K_PARTIAL = 26
+_K_METHOD = 27
+_K_JIT = 28
+_K_OUTER_PROGRAM = 29
+_K_NATIVE = 30
+_K_STATELESS = 31
+_K_MADE_CLASS = 32
+_K_OBJECT = 33
+_K_FORMAT = 34
+_K_LAYOUT_AUTO = 35
+_K_DEVICE = 36
+_K_DEVICE_SHARDING = 37
+_K_TRACEBACK = 38
+_K_TREE_NODE = 39
+_K_TREE_LEAF = 40
+_K_TREE_NONE = 41
+_K_CONVERTER = 42
+_K_LIBRARY_SENTINEL = 43
+_K_CUSTOM_RULE = 44
+_K_KNOWN_OVERRIDE = 45
+_K_MISSING = 46
+_K_UNSPECIFIED = 47
 
 
 class Unestablished(ValueError):
@@ -44,11 +98,30 @@ class Unestablished(ValueError):
     naming it (`dew.training.ahead.Keeping.refused`), and a handing compiles as without its file."""
 
 
+class _Synthetic:
+    """Internal marker node pushed onto the iterative walk stack to construct compound Rust nodes."""
+
+    __slots__ = ("children", "kind", "payload")
+
+    def __init__(self, kind: int, payload: bytes, children: list):
+        self.kind = kind
+        self.payload = payload
+        self.children = children
+
+
+class _Sentinel:
+    """Internal leaf marker pushed directly into `CanonSession` without re-inspecting as user data."""
+
+    __slots__ = ("kind", "payload")
+
+    def __init__(self, kind: int, payload: bytes):
+        self.kind = kind
+        self.payload = payload
+
+
 def _coded(module: str | None, at: str) -> str:
     """`module`, the module a class or function at `at` is defined in, where its code is a file or a version
-    states it: refused where it has none (a notebook's or a shell's
-    `__main__`), as its code could change with nothing to show it."""
-    # A module with no file of its own is its nearest package's (an extension module's submodule).
+    states it: refused where it has none (a notebook's or a shell's `__main__`)."""
     names = (module or "").split(".")
     for parts in range(len(names), 0, -1):
         found = sys.modules.get(".".join(names[:parts]))
@@ -59,69 +132,28 @@ def _coded(module: str | None, at: str) -> str:
     raise Unestablished(f"{at}: defined in {module!r}, which has no source file")
 
 
-def _library_value(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """A library's value by the form it has: its parts (`_parts`, JAX's own values), its converter's
-    (`_converter`), or, the last fallback, so a value with a form of its own is never stated by its type
-    alone, its type if it holds nothing of its own (`_stateless`); None where it has none of them."""
-    if (parts := _parts(value, at, again)) is not None:
-        return parts
-    if (converted := _converter(value, at, again)) is not None:
-        return converted
-    return _stateless(value, at, again)
-
-
 class _Bare:
-    """A Python class over `object` alone: the layout of an instance holding nothing past its `__dict__`
-    (`_stateless`)."""
+    """A Python class over `object` alone: the layout of an instance holding nothing past its `__dict__`."""
 
 
-def _stateless(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """An instance holding nothing of its own, by its type alone (`again`: a library's by its name, one of
-    the user's own code walked), which is all it computes by: a library's sentinel or descriptor (Flax's
-    unspecified parent, its module classes' parent descriptor, which every Flax module class of the user's
-    holds, so an arm reading one is stated). None for any other: a type of `__main__`, one whose instances
-    hold no `__dict__` (a C type's or a slotted one's, a context variable's, holding state no attribute
-    shows) or more than a bare Python object's (`_Bare`: a Python subclass of a C type keeping its value
-    in the C base, a weak reference's referent among them, row 11772), one defining its own attribute lookup
-    (which reading it would run), a Flax module or a dataclass with fields (whose state an empty `__dict__`
-    would hide), and an instance whose `__dict__` holds anything."""
+def _stateless(value) -> bool:
+    """Whether `value` is an instance holding nothing of its own, computable by its type alone."""
     kind = type(value)
     if (kind.__module__ == "__main__" or kind.__dictoffset__ == 0 or kind.__itemsize__
             or kind.__basicsize__ != _Bare.__basicsize__):
-        return None
+        return False
     if any(name in vars(klass) for klass in kind.__mro__[:-1]
            for name in ("__getattr__", "__getattribute__", "__slots__")):
-        return None
+        return False
     flax_module = sys.modules.get("flax.linen.module")
     if (flax_module is not None and issubclass(kind, flax_module.Module)) or (
             dataclasses.is_dataclass(kind) and dataclasses.fields(kind)):
-        return None
-    # Read as the object holds it, never through its type's lookup.
-    if object.__getattribute__(value, "__dict__"):
-        return None
-    return ["stateless", again(kind, at=f"{at} (its type)")]
+        return False
+    return not object.__getattribute__(value, "__dict__")
 
 
-def _made_class(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """A class one of Dew's functions makes, which carries that function and what its making read
-    (`_dew_made`), as them: the function by its module's name for it and what it read by value, of which it
-    makes one class alike. Such a class carries its model's name and module, which state none of it:
-    `dew.lora`'s adapted model's class, of the model and its adapter's settings (row 15376: refused as a
-    class its module holds under no name of its own, every value closing over an adapted model held no
-    statement), and Qwix's quantized class of a model as `dew.quantization.quantize_with` makes it, of the
-    classes it quantizes and what its methods trace under, its provider's kind and its rules' spec. Read
-    from the class's own members alone: a subclass of one is another class. None for any other value."""
-    if not isinstance(value, type) or "_dew_made" not in vars(value):
-        return None
-    return ["made class", again(vars(value)["_dew_made"], at=f"{at} (what made it)")]
-
-
-def _named(value, at: str) -> list | None:
-    """`value` as the name its module holds it under (a class, a module's function, a library's jitted one,
-    a singleton), where it has one: its definition is its module's code, the process record's. None for a
-    value its module does not hold under its own name (a local function, an instance), and for one of
-    `__main__`, whose code no process record holds: it is stated by what it is instead, as the user's own
-    code is (`_own`)."""
+def _named(value, at: str) -> tuple[str, str] | None:
+    """`(module, qualname)` where `value`'s module holds it under its own name, else None."""
     module, name = getattr(value, "__module__", None), getattr(value, "__qualname__", None)
     if (not isinstance(module, str) or not isinstance(name, str) or module not in sys.modules
             or module == "__main__"):
@@ -131,27 +163,18 @@ def _named(value, at: str) -> list | None:
     for part in name.split("."):
         held = getattr(held, part, None)
     if held is value:
-        return ["named", _coded(module, at), name]
+        return _coded(module, at), name
     if isinstance(value, type) and str(getattr(source, "__file__", "")).endswith(".py"):
-        # A class a Python module holds under no name of its own was made by a function under that name,
-        # one of however many it made (Qwix's quantized class of a model carries its model's: two of them
-        # stated alike handed one served decoder's compiled arm to another's quantization,
-        # test_memory_composition's red; Dew's own are stated by what made them above). `NoneType` and an
-        # extension's classes stay their module's by name.
         raise Unestablished(f"{at}: the class {module}.{name}, which its module holds under no name of its "
                             "own (made by a function)")
     return None
 
 
 _CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyDictionary()
-"""Each code object's digest (`_code`), held while the code lives: a run's statements read the same functions
-again at every program they key (each candidate of a step's fit search states its closures)."""
 
 
 def _code(code: types.CodeType) -> str:
-    """A function's code as its digest: its instructions with the constants, names and nested code they
-    read, so two functions written on one line that differ in a constant are two. Code is immutable, and
-    two code objects Python holds equal hold every field read here alike, so each digest is read once."""
+    """A function's code object digest (cached per immutable CodeType)."""
     if (digest := _CODES.get(code)) is not None:
         return digest
     constants = [_code(constant) if isinstance(constant, types.CodeType)
@@ -160,36 +183,18 @@ def _code(code: types.CodeType) -> str:
     read = (code.co_code.hex(), constants, code.co_names, code.co_varnames, code.co_freevars,
             code.co_cellvars, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
             code.co_flags)
-    digest = _CODES[code] = hashlib.sha256(repr(read).encode()).hexdigest()
+    digest = _CODES[code] = _rime.blake3_domain_bytes("dew.pycode.v1", repr(read).encode())
     return digest
 
 
 _NONE_KNOWN: Mapping[int, JSON] = types.MappingProxyType({})
-"""No value known by its `id` (`stated`'s default)."""
-
-
-_GRAPH: contextvars.ContextVar[Graph | None] = contextvars.ContextVar("graph", default=None)
-_MARKERS: contextvars.ContextVar[list[tuple[int, Marker | None]]] = contextvars.ContextVar("markers")
-"""Each node's value (its `id`) and marker of the statement in the making (`_mark`), by its number in its
-graph."""
-_NODE: contextvars.ContextVar[int] = contextvars.ContextVar("node")
-"""The node whose statement is in the making (`_stated`)."""
-"""The statement in progress's graph (`stated`, `dew._canonical.Graph`), None outside one."""
-
 _INSTALLED = contextvars.ContextVar("installed", default=False)
-"""Whether the statement in progress walks an installed distribution's code as a user's own (`stated`'s
-`installed`)."""
+_EMPTY_ENTRY: tuple[type | None, frozenset[str]] = (None, frozenset())
 
 
 def _walked(name: str | None) -> bool:
-    """Whether the module `name`'s code is stated with what it reads (`_own`, `_members`): a user's own
-    (`dew._sources.own_source`), and under a statement walking installed code (`stated`'s `installed`) an
-    installed distribution's (its top-level package a distribution's) unless every distribution whose
-    installed files hold its file (`_owners`) is one of Dew's own dependencies (`_dependencies`: their
-    versions, which Dew's environment pins, state them). One whose file no distribution's record lists is
-    walked (fail closed: no dependency vouches for it); one whose code no statement reads (an extension's,
-    one of no file) and no dependency vouches for is refused (`Unestablished`). Dew's own (its package
-    digest's) and the interpreter's stay their names."""
+    """Whether module `name`'s code is stated with what it reads (`own_source`, or installed plugin under
+    `installed=True`)."""
     if _sources.own_source(name):
         return True
     if not _INSTALLED.get() or name is None or name not in sys.modules or name.partition(".")[0] == "dew":
@@ -209,10 +214,6 @@ def _walked(name: str | None) -> bool:
 
 @functools.cache
 def _owners(path: Path, candidates: tuple[str, ...]) -> tuple[str, ...]:
-    """The distributions among `candidates` (those sharing a module's top-level package) whose installed
-    files hold its file `path`: a namespace's submodule is the distribution's that installed it (the confirm
-    review: a plugin installed beside a dependency in its namespace was the dependency's); none where no
-    record lists it, which no dependency then vouches for."""
     import importlib.metadata
 
     owners = []
@@ -229,13 +230,6 @@ def _owners(path: Path, candidates: tuple[str, ...]) -> tuple[str, ...]:
 
 @functools.cache
 def _dependencies() -> frozenset[str]:
-    """The distributions Dew depends on, its requirements' and theirs, transitively (normalized names), each
-    requirement's marker evaluated (`packaging`) for the extras its requirer asked of it, none at the root:
-    Dew's metadata's where it is installed (its published distribution, `dewml`), its source tree's
-    `pyproject.toml` (its dependencies, no extra's) where it runs from source; a requirement an inactive
-    extra or another platform's marker holds is no dependency (the confirm review: every marker stripped
-    exempted a plugin an inactive extra named). Unknown, a statement walking installed code is refused
-    rather than walking every installed library's."""
     import importlib.metadata
     import tomllib
 
@@ -275,276 +269,38 @@ def _dependencies() -> frozenset[str]:
 
 
 def _normalized(name: str) -> str:
-    """A distribution's name as the packaging standard compares it (PEP 503)."""
     return "-".join(part for part in name.lower().replace("_", "-").replace(".", "-").split("-") if part)
 
 
-def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
-           whole: bool = False) -> JSON:
-    """`value` as an identity states it: a JSON value equal in every process that holds an equal value.
-
-    A class, a module's function or any object its module holds under its own name is that name (`_named`:
-    its code named by where it is defined), and one of a user's own code with what it reads (`_own`);
-    a function no module holds (a lambda, a local one) is its code (`_code`) with what it reads (`reads`); a
-    dataclass its type and fields; a number its type and bits, an array of NumPy's its dtype, shape and
-    bytes; a mapping's pairs and a set's members in the order it holds them, which a trace may read; a
-    module of the user's everything it holds (`_members`); an enumeration's member,
-    a mesh, a sharding and a partition as the algebra's structural key states them
-    (`dew.algebra.terms.parameter_key`, the one owner of a placement as plain data); JAX's other values of
-    a call's key (an abstract value, a tree's structure node by node, a format, a device) by their parts. A
-    value among `known` (by its `id`) is what its caller says of it.
-
-    An array of JAX's is its values and sharding (`_jax_array`); a function `jax.jit` wraps, what it wraps
-    and its options (`_jitted`); a program Dew's compile point compiles (`dew.jit`'s), its function and its
-    arguments (`_outer_program`). Refused, naming `at` and the value's type, for anything else: an object
-    with no such form could differ between two processes with nothing in the identity to show it.
-
-    With `installed`, an installed distribution's code is walked as a user's own is (`_walked`): its
-    functions' closures and globals, its modules' state, its classes' members, and a dependency no statement
-    holds refused, where a statement names it alone as its version's (a policy plugin whose module data a
-    process set apart, the decoding boundary's, `dew.sampling.text.policy_identity`).
-
-    With `whole`, each part is written wherever it is met, as statements were before they shared their parts
-    (`dew._canonical.whole`): a function met again within itself is itself, a container a reference back up
-    its path (`_mark`), which a position a data plan before 18 saved hashed its step's code by."""
-    graph, markers = Graph(), []
-    token, held, marking = _INSTALLED.set(installed), _GRAPH.set(graph), _MARKERS.set(markers)
-    try:
-        root = _stated(value, at, known)
-        return written_whole(root, graph, markers) if whole else canonical(root, graph)
-    finally:
-        _MARKERS.reset(marking)
-        _GRAPH.reset(held)
-        _INSTALLED.reset(token)
-
-
-def _mark(marker: Marker) -> None:
-    """What the value in the making (`_NODE`) is, written whole (`stated`'s `whole`), where met again on its
-    own path, given how many marked parts stand from it up the path."""
-    markers, node = _MARKERS.get(), _NODE.get()
-    markers[node] = (markers[node][0], marker)
-
-
-def _stated(value, at: str, known: Mapping[int, JSON]) -> JSON:
-    """`stated` within its graph (`_GRAPH`): a value of no parts as itself, any other a node of the graph by
-    its `id` and the entry a method's receiver is walked under (`_ENTRY`), stated once however many paths
-    reach it (a closure every layer reads), one met again within its own statement (a mapping holding
-    itself, a function calling itself) a reference to the node in the making; the graph is written once
-    whole (`dew._canonical.canonical`)."""
-    if id(value) in known:
-        return known[id(value)]
-    if (plain := _data(value, at)) is not None:
-        return plain
-    # A value of exactly Python's own type; a subclass (an enumeration's member) is stated as what it is.
-    if value is None or type(value) in (bool, int, str):
-        return value
-    graph, markers = _GRAPH.get(), _MARKERS.get()
-    assert graph is not None, "a statement's parts are stated within its graph (`stated`)"
-
-    def made() -> JSON:
-        token = _NODE.set(len(markers))
-        markers.append((id(value), None))
-        try:
-            return _statement(value, at, known)
-        finally:
-            _NODE.reset(token)
-
-    return graph.node((id(value), _ENTRY.get()), made)
-
-
-def _statement(value, at: str, known: Mapping[int, JSON]) -> JSON:
-    """`_stated`'s statement of `value`, each part it holds stated in turn (`again`)."""
-    again = functools.partial(_stated, known=known)
-    if (computed := _computed(value, at, again)) is not None:
-        return computed
-    if isinstance(value, types.ModuleType):
-        # A module of the user's is everything it holds: code that names it may read any of it.
-        module = _coded(value.__name__, at)
-        if not _walked(value.__name__):
-            return ["module", module, None]
-        _mark(lambda steps: ["module", module, "itself"])
-        return ["module", module, _members(value, at, known)]
-    if isinstance(value, logging.Logger):
-        return ["logger", value.name]
-    if isinstance(value, (types.FunctionType, type)) and _walked(value.__module__):
-        return _own(value, at, known)
-    if (wrapping := _wrapping(value, at, again) or _made_class(value, at, again)) is not None:
-        return wrapping
-    if (named := _named(value, at)) is not None:
-        return named
-    if isinstance(value, type):
-        # A class its module holds under no name of its own (`NoneType`, an extension's) is still its
-        # module's, by its name; one made inside a function is one of however many that function made.
-        if "<locals>" in value.__qualname__:
-            raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
-                                "function")
-        module = _coded(value.__module__, at)
-        return ["class", module, value.__qualname__]
-    if isinstance(value, (tuple, list, set, frozenset, Mapping, functools.partial, types.MethodType)) or (
-            _sources.generated_instance(value)):
-        # Written whole, a container met again within itself is a reference back up its path (`stated`).
-        kind = f"{type(value).__module__}.{type(value).__qualname__}"
-        _mark(lambda steps: ["again", kind, steps])
-    if isinstance(value, (tuple, list)):
-        # A named tuple's type names its fields, which its parts take in order.
-        return ["sequence", again(type(value), at=at),
-                [again(each, at=f"{at}[{index}]") for index, each in enumerate(value)]]
-    if isinstance(value, (set, frozenset)):
-        # In the order it holds them, as a mapping's: a trace that iterates it reads that order, which
-        # for strings is another in each process unless its hash seed is set.
-        return ["set", again(type(value), at=at), [again(each, at=at) for each in value]]
-    if isinstance(value, Mapping):
-        # In the order it holds them: a trace that iterates it reads that order.
-        return ["map", again(type(value), at=at),
-                [[again(key, at=at), again(each, at=f"{at}[{key!r}]")] for key, each in value.items()]]
-    if isinstance(value, functools.partial):
-        # Its class among it, as a container's: a subclass's own `__call__` computes otherwise (train 1174:
-        # a doubling partial took a plain partial's held program).
-        return ["partial", again(type(value), at=at), again(value.func, at=at), again(value.args, at=at),
-                again(value.keywords, at=at)]
-    if isinstance(value, types.MethodType):
-        # An installed plugin's object entered by this method (`_reached`, its own class's alone), and the
-        # function bound, which a method object may bind apart from its class's (the confirm review); a
-        # user's own whole as before, its class stating every member.
-        function = value.__func__
-        # The class a classmethod binds is its receiver itself, an object's its class (the confirm review).
-        receiver = value.__self__ if isinstance(value.__self__, type) else type(value.__self__)
-        # The bound body seeds an installed plugin's reachable members alone (`_reached`): a user's own
-        # class is stated whole, its methods' bytecode never read for dispatch (the confirm review).
-        walks = (_INSTALLED.get() and not _sources.own_source(receiver.__module__)
-                 and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
-        body = _dispatched(function.__code__)[0] if walks else set()
-        token = _ENTRY.set((receiver, frozenset({value.__name__, *body})))
-        try:
-            held = ["method", again(value.__self__, at=at), value.__name__]
-        finally:
-            _ENTRY.reset(token)
-        if isinstance(function, types.FunctionType) and not _sources.own_source(function.__module__) and (
-                _walked(function.__module__)):
-            held.append(again(function, at=f"{at}.{value.__name__}"))
-        return held
-    if isinstance(value, types.FunctionType):
-        module = _coded(value.__module__, at)
-        _mark(lambda steps: ["itself", value.__qualname__])
-        return ["function", module, value.__qualname__, _code(value.__code__),
-                reads(value, at, known)]
-    if _sources.generated_instance(value):
-        # An instance of a class a generator made (a dataclass's, attrs', its validators' among them) by its
-        # fields: one unset (an attrs field with no init) is None.
-        return ["record", again(type(value), at=at),
-                [[name, again(getattr(value, name, None), at=f"{at}.{name}")]
-                 for name in _sources.field_names(type(value))]]
-    # The algebra read where a value calls for it, never at load: importing any dew.algebra module runs the
-    # package's __init__, which imports cost, program and scan, and they reach dew.nn.kernels, whose compile
-    # point and coordination read this module (`Unestablished`, `stated`), a cycle at load.
-    from dew.algebra import terms
-
-    key = terms.parameter_key(value)
-    if isinstance(key, tuple) and key[0] != "object":
-        return ["native", _plain(key, at)]
-    if (formed := _library_value(value, at, again)) is not None:
-        return formed
-    raise Unestablished(f"{at}: a {type(value).__module__}.{type(value).__qualname__} has no form an "
-                        "identity can state")
-
-
-def _wrapping(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """A callable wrapping one of the user's functions (`_wrapping_users`), its `__wrapped__` read as stored,
-    never through the object's own lookup, which a Flax module's runs its `setup` by (a `__wrapped__` its
-    class declares as a property is that descriptor, no function it wraps); None for any other.
-    Refused for a Flax module bound to its variables (within its model's `init` or `apply`): its identity is
-    its variables' as well as its fields' (train 1169: stating one ran its `setup`, and a second run found
-    its submodules' names in use)."""
+def _wrapping(value, at: str) -> tuple[str, Mapping] | None:
+    """Checks Flax bound-module refusal and user-code wrappers (`custom_rule`)."""
     flax_module = sys.modules.get("flax.linen.module")
     if (flax_module is not None and isinstance(value, flax_module.Module)
             and inspect.getattr_static(value, "scope", None) is not None):
         raise Unestablished(f"{at}: a Flax module bound to its variables, which no statement holds")
     if _sources.hand_written(inspect.getattr_static(value, "__wrapped__", None), _walked):
-        return _wrapping_users(value, at, again)
+        from dew.nn.derivatives import custom_rule
+
+        if (rule := custom_rule(value)) is not None:
+            return rule
+        raise Unestablished(f"{at}: a {type(value).__module__}.{type(value).__qualname__} wrapping a "
+                            "function of the user's own code")
     return None
 
 
-def _wrapping_users(value, at: str, again: Callable[..., JSON]) -> JSON:
-    """A callable that is no function and wraps one of the user's, a jitted one aside (`_computed`): a
-    function with JAX's custom derivative is its function, its rules and the options a trace reads, as the
-    one module naming them reads it (`dew.nn.derivatives.custom_rule`, lint_slop's SLOP026; row 10087: an
-    arm holding a test's own rule ran unprepared). Refused for any other: what it holds beside the function
-    (a cache's entries) is its type's, which nothing here states."""
-    from dew.nn.derivatives import custom_rule
-
-    if (rule := custom_rule(value)) is not None:
-        kind, parts = rule
-        return [kind, [[name, again(part, at=f"{at} (its {name})")] for name, part in parts.items()]]
-    raise Unestablished(f"{at}: a {type(value).__module__}.{type(value).__qualname__} wrapping a "
-                        "function of the user's own code")
-
-
-def _computed(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """One of JAX's values a program computes from or with: an array (`_jax_array`; a trace's value, none an
-    identity states, refused), a function `jax.jit` wraps, by its module's name for it where a library's
-    (`_named`), else by what it wraps (`_jitted`), a program Dew's compile point compiles, by its function and
-    arguments (`_outer_program`); None for any other."""
-    if isinstance(value, Tracer):
-        # A value of a trace in progress (a span's enclosing jit's argument): no value to state, and its
-        # placement raises as it is read (row 11002's review, F3: `ConcretizationTypeError`).
-        raise Unestablished(f"{at}: a value of a trace in progress")
-    if isinstance(value, jax.Array):
-        return _jax_array(value, at, again)
-    if (program := _outer_program(value, at, again)) is not None:
-        return program
-    if isinstance(value, PjitFunction):
-        # A library's jitted function its module names (`jax.nn.silu`) is that name, as the library's code
-        # is its version's; one wrapping the user's code is what it wraps, with its options. One that records
-        # no function it wraps (JAX 0.12.2's jit of a callable that is no function) states nothing: a test's
-        # arm closing over one is its own (main 83c622ee9: test_multimodal_model's trainer step).
-        wrapped = getattr(value, "__wrapped__", None)
-        if wrapped is None:
-            raise Unestablished(f"{at}: a jitted {type(value).__qualname__} recording no function it wraps")
-        if not _sources.hand_written(wrapped, _walked) and (named := _named(value, at)) is not None:
-            return named
-        return _jitted(value, at, again)
-    return None
-
-
-def _outer_program(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """A program Dew's compile point compiles (`dew.nn.kernels.options.OuterProgram`: `dew.jit`'s,
-    `program`'s) by its kind, the function it compiles and the jit arguments it compiles it under (its
-    compiler options among them), each stated as any value is, and refused naming that part where it has no
-    form: never what it holds as it runs (its jit, its executables, their cache and its lock), which a process
-    holds of its own and which two equal programs hold apart. None for any other value."""
-    # The kernels' options read where a value calls for them, never at load (the algebra's account below).
-    from dew.nn.kernels.options import OuterProgram
-
-    if not isinstance(value, OuterProgram):
+def _converter(value) -> tuple | None:
+    """Inspects an `attrs.Converter` if `attr` is loaded."""
+    attr = sys.modules.get("attr")
+    converter_type = None if attr is None else vars(attr).get("Converter")
+    if converter_type is None or not isinstance(value, converter_type):
         return None
-    return ["outer program", again(value.function, at=f"{at} (its function)"),
-            again(value.arguments, at=f"{at} (its arguments)")]
+    return value.converter, bool(value.takes_self), bool(value.takes_field)
 
 
-def _jitted(value, at: str, again: Callable[..., JSON]) -> JSON:
-    """Identify the function and the semantic options JAX used when wrapping it."""
-    options = {name: _jit_option(option, f"{at} (jit option {name})", again)
-               for name, option in sorted(_jit_options(value).items())}
-    return ["jit", again(value.__wrapped__, at=at), options]
-
-
-def _jit_option(value, at: str, again: Callable[..., JSON]) -> JSON:
-    """One option a jit records, a tuple of shardings or layouts entry by entry, JAX's mark of a sharding
-    the call left to JAX (`UNSPECIFIED`) as that."""
-    if value is UNSPECIFIED:
-        return "unspecified"
-    if isinstance(value, tuple):
-        return [_jit_option(each, f"{at}[{index}]", again) for index, each in enumerate(value)]
-    return again(value, at=at)
-
-
-def _jit_options(value) -> dict:
-    """JAX's jit options in the shape saved data positions use. A plain jit has always ignored the
-    resource environment. Only a pjit needs to add that distinction to its identity."""
-    # Convert JAX's public option trees to the format an existing cursor already records.
+def _jit_options(value) -> Mapping:
     options = dict(jax.extend.jit_options(value))
     given = options["in_shardings"]
-    options["user_specified_in_shardings"] = not isinstance(given, (type(None), type(UNSPECIFIED)))
+    options["user_specified_in_shardings"] = given is not None and not isinstance(given, type(UNSPECIFIED))
     options["compiler_options_kvs"] = tuple(options.pop("compiler_options").items())
     for name in ("in_shardings", "out_shardings", "in_layouts", "out_layouts"):
         leaves, tree = jax.tree.flatten(options.pop(name), is_leaf=lambda leaf: leaf is None)
@@ -554,73 +310,50 @@ def _jit_options(value) -> dict:
     return options
 
 
-def _jax_array(value: jax.Array, at: str, again: Callable[..., JSON]) -> JSON:
-    """An array of JAX's by its values, fetched to the host, as a NumPy array's (`_data`: its dtype, shape
-    and bytes; a typed PRNG key's its key type and key data, `terms.held_bits`), its weak type and its
-    sharding: a trace that closes over it bakes all of them into its program, and may branch on its weak
-    type. A typed key's dtype is stated as any value is, by its implementation's parts, which its printed
-    tag alone does not tell apart (two implementations may print one). Refused where this process holds
-    only part of it, whose bytes no one process reads."""
-    if not value.is_fully_addressable:
-        raise Unestablished(f"{at}: an array of JAX's this process holds only part of")
-    # A typed PRNG key's bits are its key data, its dtype the key type, which NumPy cannot read whole.
-    from dew.algebra import terms  # read where called, as `_stated` reads it
-
-    dtype, bits = terms.held_bits(value)
-    return ["jax array", again(dtype, at=f"{at}.dtype"), jax.typeof(value).weak_type, _data(bits, at),
-            again(value.sharding, at=f"{at}.sharding")]
+def _jit_option_wrap(value):
+    if value is UNSPECIFIED:
+        return _Sentinel(_K_UNSPECIFIED, b"")
+    if isinstance(value, tuple):
+        return tuple(_jit_option_wrap(each) for each in value)
+    return value
 
 
-def _data(value, at: str) -> JSON | None:
-    """An array or a scalar of NumPy's, a float, a complex, bytes or a dtype by its type and bits: an
-    array or a NumPy scalar by its kind and its fingerprint (`_hashing.array_fingerprint`: its dtype, shape
-    and bytes), a float by its bits. A scalar and a 0-d array of one value fingerprint alike, and a trace
-    may branch on which it holds, so each keeps its own tag: nested in a record no type field beside it
-    tells them apart. One whose storage holds pointers (an array of objects, a structured scalar with an
-    object field) is refused as that fingerprint refuses it: its bytes stay the same when what it points to
-    changes. None for a value that is none of them."""
-    # NumPy's scalars first: several are subclasses of Python's own (a float64 is a float).
+def _array_leaf(value: np.generic | np.ndarray, at: str) -> tuple[int, bytes]:
+    raw_array = np.asarray(value)
+    if raw_array.dtype.hasobject:
+        raise Unestablished(
+            f"{at}: an array of {raw_array.dtype} holds pointers, whose bytes fingerprint nothing"
+        )
+    digest_hex = _rime.blake3_array_fingerprint(
+        str(raw_array.dtype),
+        [int(dim) for dim in raw_array.shape],
+        np.ascontiguousarray(raw_array).tobytes(),
+    )
+    kind = _K_SCALAR_ARRAY if isinstance(value, np.generic) else _K_ND_ARRAY
+    return kind, digest_hex.encode()
+
+
+def _data_leaf(value, at: str) -> tuple[int, bytes] | None:
     if isinstance(value, np.generic | np.ndarray):
-        hasher = hashlib.sha256()
-        try:
-            _hashing.array_fingerprint(hasher, np.asarray(value))
-        except TypeError as refusal:
-            raise Unestablished(f"{at}: {refusal}") from None
-        return ["scalar" if isinstance(value, np.generic) else "array", hasher.hexdigest()]
+        return _array_leaf(value, at)
     if type(value) is float:
-        return ["float", value.hex()]
+        return _K_FLOAT_BITS, value.hex().encode()
     if type(value) is complex:
-        return ["complex", value.real.hex(), value.imag.hex()]
+        return _K_COMPLEX_BITS, f"{value.real.hex()}|{value.imag.hex()}".encode()
     if type(value) is bytes:
-        return ["bytes", hashlib.sha256(value).hexdigest()]
+        return _K_BYTES, _rime.blake3_domain_bytes("dew.bytes.v1", value).encode()
     if isinstance(value, np.dtype):
-        return ["dtype", str(value)]
+        return _K_DTYPE, str(value).encode()
     return None
 
 
-def _traceback(value) -> JSON | None:
-    """A traceback of JAX's by its frames (`traceback_frames`): a checkified program's error tree holds each
-    check's in its node data, which tells where a check that fails was; None for any other value."""
-    if not isinstance(value, xla_client.Traceback):
-        return None
-    frames: list[JSON] = list(traceback_frames(value))
-    return ["traceback", frames]
-
-
 def traceback_frames(traceback) -> list[str]:
-    """Each frame of a JAX `traceback` as its module, line and function (`dotted.module:12 (function)`), where
-    its code is wherever the run is installed: so two programs whose checks sit on other lines are two, and
-    one of the same code is one across installs. The one statement of a traceback, a program file's too
-    (`dew.training.ahead.HeldTraceback`)."""
+    """Each frame of a JAX `traceback` as `dotted.module:12 (function)` independent of install root."""
     return [f"{_frame_module(frame.file_name)}:{frame.line_num} ({frame.function_name})"
             for frame in traceback.frames]
 
 
 def _frame_module(file: str) -> str:
-    """The module a frame's `file` is, by the longest import path entry it lies under (`a/b.py` under it is
-    `a.b`), each entry as Python reads it (`''` the working directory, as under `-c`, a REPL or a notebook),
-    else its file's name: no directory where the run is installed, and one module however Python was
-    launched."""
     real = os.path.realpath(file)
     roots = [root for entry in sys.path
              if real.startswith(root := os.path.join(os.path.realpath(entry or os.curdir), ""))]
@@ -630,144 +363,46 @@ def _frame_module(file: str) -> str:
     return relative.replace(os.sep, ".").removesuffix(".__init__")
 
 
-def _parts(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """One of JAX's values that a call's key holds and the algebra's key does not state, by its parts
-    (each through `again`, `stated` as its caller walks): a tree's structure, a format,
-    one device's sharding, a device, and any other of JAX's by its attributes where it holds them plainly
-    (an axis environment's sizes and names), the layout XLA chooses (`Layout.AUTO`), a traceback
-    (`_traceback`). None for a value that is none of them."""
-    if (frames := _traceback(value)) is not None:
-        return frames
-    if isinstance(value, type(jax.tree.structure(()))):
-        return tree_shape(value, at, again)
-    if isinstance(value, Format):
-        return ["format", again(value.layout, at=f"{at}.layout"), again(value.sharding, at=f"{at}.sharding")]
-    if value is Layout.AUTO:
-        # The layout XLA chooses, one singleton: what a format asks of the compile, not a layout it holds.
-        return ["layout", "auto"]
-    if isinstance(value, jax.Device):
-        return ["device", value.platform, value.id, value.device_kind]
-    if isinstance(value, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(value):
-        [device] = value.device_set
-        return ["device sharding", again(device, at=at), value.memory_kind]
-    if type(value).__module__.partition(".")[0] not in ("jax", "jaxlib"):
-        return None
-    slots = [slot for held in type(value).__mro__ for slot in getattr(held, "__slots__", ())
-             if slot not in ("__weakref__", "__dict__")]
-    names = [*slots, *vars(value)] if hasattr(value, "__dict__") else slots
-    if not names:
-        return None
-    unset = [name for name in names if not hasattr(value, name)]
-    if unset:
-        # A slot its object leaves unset (a trace's equation context) holds no value to state.
-        raise Unestablished(f"{at}: a {type(value).__module__}.{type(value).__qualname__} leaves "
-                            f"{', '.join(sorted(unset))} unset, which has no form an identity can state")
-    return ["object", again(type(value), at=at),
-            [[name, again(getattr(value, name), at=f"{at}.{name}")] for name in sorted(names)]]
-
-
-def _plain(key: Hashable, at: str) -> JSON:
-    """The algebra's structural key (`terms.parameter_key`) as JSON, refused where it holds an object it
-    keys by itself (its `object` kind), which no other process reads."""
-    if isinstance(key, tuple):
-        if len(key) == 3 and key[0] == "object":
-            raise Unestablished(f"{at}: holds a {key[1]}, which has no form an identity can state")
-        return [_plain(part, at) for part in key]
-    if key is None or isinstance(key, (bool, int, float, str)):
-        return key
-    raise Unestablished(f"{at}: holds a {type(key).__module__}.{type(key).__qualname__}, which has no "
-                        "form an identity can state")
-
-
-def reads(function: types.FunctionType, at: str, known: Mapping[int, JSON] = _NONE_KNOWN) -> JSON:
-    """What `function`'s body reads outside its arguments (`dew._sources.function_reads`), as an identity
-    states it (`stated`): the cells it closed over, its defaults, and each name its code or the code nested
-    in it reads that its globals hold or that is a loaded module of the user's. A trace bakes each such
-    value into its program, so one that differs is another call. A library's function (a local one
-    `_named` cannot name: `jax.checkpoint`'s, `jax.grad`'s) reads its module's globals as its installed
-    version holds them, which its module's record states (`_coded`, as a module's function `_named`
-    names), so they are not walked (`library_function`): its closure and defaults are, a user's function
-    among them (rows 10064 on: a library's caches among its globals, no arm holding Dew's SwiGLU had a
-    statement)."""
-    named = function.__qualname__
-    library = library_function(function)
-    cells, read = _sources.function_reads(function)
-
-    def closed(name: str, value) -> JSON:
-        if library and type(value) is object:
-            # A library's sentinel (`jax.vmap`'s axis name when none is given, its module's `object()`): no
-            # state but its identity, which its module's record and its cell's name state.
-            return ["a library's sentinel", function.__module__, named, name]
-        return _stated(value, f"{at} ({named}'s closure, {name})", known)
-
-    return {"closure": {name: closed(name, value) for name, value in sorted(cells.items())},
-            "globals": {name: _stated(value, f"{at} ({named}'s global {name})", known)
-                        for name, value in sorted(read.items())} if not library else {},
-            "defaults": _stated((function.__defaults__, function.__kwdefaults__),
-                                f"{at} ({named}'s defaults)", known)}
-
-
 def library_function(function: types.FunctionType) -> bool:
-    """Whether `function` is a library's: the module whose globals it was defined in one of the user's own
-    code is not (`own_source`: an installed distribution's, the standard library's). A script's, a
-    notebook's (`__main__` with no file) and one no module holds are the user's. By its globals, not the
-    module it names, which `functools.wraps` copies from the function it wraps (row 10554: a user's function
-    wrapping a library's was stated without the globals it reads), as `_sources.hand_written` decides."""
+    """Whether `function` was defined in a library module rather than user code."""
     module = function.__globals__.get("__name__")
     return module not in (None, "__main__") and not _walked(module)
 
 
-def _own(value, at: str, known: Mapping[int, JSON]) -> JSON:
-    """A function or a class of a user's own code (`dew._sources.own_source`) by its name there, with what
-    it reads: a function's reads (`reads`); a class's data, each attribute its body or other code set on
-    it, and its members' reads (`_members`), its bases' of the user's code among them. Such code reaches
-    the program through a name alone, and what it reads at run time (a module's setting another module
-    assigned) is nothing its source states, so it is walked, through every function, class and module of
-    the user's it names in turn, each once (`_stated`'s graph). A class's
-    classes are its MRO's in order, each whole (`_class`: its members, its dataclass fields with their
-    defaults and factories, a metaclass of the user's; keyed by name alone, a base's members replaced its
-    child's of the same name, the child's edit unseen, the base review of 201a04c58). No file's digest is
-    part of it: its code and its reads state it completely, a script's (`__main__`) as any module's, and a
-    script's other bytes are no step's or program's (an unrelated edit of `__main__` refused a class step's
-    exact resume, the same review; a class stated without its fields' defaults and factories handed a
-    kept program back over an edit of them, train 947's review)."""
-    module = _coded(value.__module__, at)
-    stated_name = ["own", module, value.__qualname__]
-    _mark(lambda steps: [*stated_name, "itself"])
-    if isinstance(value, types.FunctionType):
-        # A function made inside another (`<locals>`) among them: its code and what it reads, its closure's
-        # cells too, are all it is, however many its maker made.
-        return [*stated_name, _code(value.__code__), reads(value, at, known)]
-    if "<locals>" in value.__qualname__:
-        raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
-                            "function")
-    # Every class of its MRO whose code is walked (`_walked`: a user's own, an installed plugin's under
-    # `installed`), what a call of its methods runs, an inherited method's class among them; an installed
-    # plugin's by the members a call reaches alone (`_reached`).
-    classes = [held for held in value.__mro__ if _walked(held.__module__)]
-    if _sources.own_source(value.__module__):
-        return [*stated_name, [_class(held, at, known) for held in classes]]
-    kept = _reached(value)
-    return [*stated_name, [_class(held, at, known, kept.get(held, frozenset())) for held in classes]]
+def _lexical_class(function: types.FunctionType) -> type | None:
+    names = function.__code__.co_freevars
+    if "__class__" not in names or function.__closure__ is None:
+        return None
+    held = function.__closure__[names.index("__class__")].cell_contents
+    return held if isinstance(held, type) else None
 
 
-_ENTRY: contextvars.ContextVar[tuple[type | None, frozenset[str]]] = contextvars.ContextVar(
-    "entry", default=(None, frozenset()))
-"""The class a bound method's object is and the names its statement enters it by (`_reached`): the method's
-name and every name the bound function's own body reads (an installed function bound to an object of no
-such member reaching `self.helper`), beside the methods Python calls by name; that object's class's alone,
-never a class another object it holds is."""
+def _dispatched(code: types.CodeType) -> tuple[set[str], set[str]]:
+    plain: set[str] = set()
+    above: set[str] = set()
+    stack = [code]
+    while stack:
+        current = stack.pop()
+        supers = attributes = 0
+        for instruction in dis.get_instructions(current):
+            if instruction.opname == "LOAD_SUPER_ATTR":
+                if instruction.arg is not None and instruction.arg & 2:
+                    raise Unestablished(f"a two-argument super() reading {instruction.argval} in "
+                                        f"{current.co_qualname}, whose dispatch no statement reads")
+                above.add(str(instruction.argval))
+                attributes += 1
+            elif instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME") and instruction.argval == "super":
+                supers += 1
+            elif instruction.opcode in dis.hasname and isinstance(instruction.argval, str):
+                plain.add(instruction.argval)
+        if supers != attributes:
+            raise Unestablished(f"a super() in {current.co_qualname} held or passed on rather than read at "
+                                "once, whose dispatch no statement reads")
+        stack.extend(constant for constant in current.co_consts if isinstance(constant, types.CodeType))
+    return plain, above
 
 
-def _reached(kind: type) -> dict[type, frozenset[str]]:
-    """The members of each class of an installed plugin's `kind`'s MRO a call reaches, as Python dispatches
-    it: from the methods Python calls by name (`__call__`, `__post_init__`, any its author wrote) and the
-    names a bound method's own body reads on the object it binds (`_ENTRY`), each name a reached
-    definition's code reads (`_dispatched`: `self.helper`'s `helper` among them) at its first definition
-    in the MRO, a name read through `super()` at its first definition past the reading one's class;
-    a class no statement walks (a dependency's) holds its slot, its version stating it. A method no call
-    reaches (one reading an opaque sentinel), an override's shadowed base among them, is no part of what
-    the plugin computes (the confirm review)."""
+def _reached(kind: type, entry: tuple[type | None, frozenset[str]]) -> dict[type, frozenset[str]]:
     order = kind.__mro__
     defined: dict[str, list[tuple[int, object]]] = {}
     for position, owner in enumerate(order):
@@ -780,7 +415,7 @@ def _reached(kind: type) -> dict[type, frozenset[str]]:
         return next(((position, member) for position, member in defined.get(name, ())
                      if position >= start), None)
 
-    receiver, entered = _ENTRY.get()
+    receiver, entered = entry
     seeds = [name for name in defined if name.startswith("__") and name.endswith("__")]
     seeds += list(entered) if receiver is kind else []
     pending = [(name, 0) for name in seeds]
@@ -800,8 +435,6 @@ def _reached(kind: type) -> dict[type, frozenset[str]]:
             plain, above = _dispatched(member.__code__)
             pending.extend((each, 0) for each in plain)
             if above:
-                # A zero-argument super() dispatches past the class its function was written in (its
-                # `__class__` cell), whatever slot it was found in (the confirm review).
                 lexical = _lexical_class(member)
                 if lexical not in order:
                     raise Unestablished(f"{member.__qualname__}'s super(), whose class no closure states "
@@ -810,106 +443,856 @@ def _reached(kind: type) -> dict[type, frozenset[str]]:
     return {owner: frozenset(names) for owner, names in kept.items()}
 
 
-def _lexical_class(function: types.FunctionType) -> type | None:
-    """The class `function` was written in, which a zero-argument `super()` reads (its `__class__` closure
-    cell); None where it holds none."""
-    names = function.__code__.co_freevars
-    if "__class__" not in names or function.__closure__ is None:
-        return None
-    held = function.__closure__[names.index("__class__")].cell_contents
-    return held if isinstance(held, type) else None
+def _plain_check(key: Hashable, at: str) -> bytes:
+    """Validates `terms.parameter_key` output iteratively, refusing `'object'` entries."""
+    parts: list[str] = []
+    stack: list = [key]
+    while stack:
+        entry = stack.pop()
+        if isinstance(entry, tuple):
+            if len(entry) == 3 and entry[0] == "object":
+                raise Unestablished(f"{at}: holds a {entry[1]}, which has no form an identity can state")
+            parts.append(f"T{len(entry)}:")
+            stack.extend(reversed(entry))
+        elif entry is None:
+            parts.append("N")
+        elif type(entry) is bool:
+            parts.append("B1" if entry else "B0")
+        elif isinstance(entry, int):
+            parts.append(f"I{entry}")
+        elif isinstance(entry, float):
+            parts.append(f"F{entry.hex()}")
+        elif isinstance(entry, str):
+            parts.append(f"S{len(entry)}:{entry}")
+        else:
+            kind = type(entry)
+            raise Unestablished(
+                f"{at}: holds a {kind.__module__}.{kind.__qualname__}, which has "
+                "no form an identity can state"
+            )
+    return "\0".join(parts).encode()
 
 
-def _dispatched(code: types.CodeType) -> tuple[set[str], set[str]]:
-    """The names `code` (and the code nested in it) reads by an object's own dispatch, and those it reads
-    through a zero-argument `super()` (`LOAD_SUPER_ATTR`), each access by its own receiver (the confirm
-    review: one `super()` sent a method's every name past its class). A `super` whose receiver no
-    instruction states (two arguments, or one held or passed on rather than read at once) is refused."""
-    plain: set[str] = set()
-    above: set[str] = set()
-    supers = attributes = 0
-    for instruction in dis.get_instructions(code):
-        if instruction.opname == "LOAD_SUPER_ATTR":
-            if instruction.arg is not None and instruction.arg & 2:
-                raise Unestablished(f"a two-argument super() reading {instruction.argval} in "
-                                    f"{code.co_qualname}, whose dispatch no statement reads")
-            above.add(str(instruction.argval))
-            attributes += 1
-        elif instruction.opname in ("LOAD_GLOBAL", "LOAD_NAME") and instruction.argval == "super":
-            supers += 1
-        elif instruction.opcode in dis.hasname and isinstance(instruction.argval, str):
-            plain.add(instruction.argval)
-    if supers != attributes:
-        raise Unestablished(f"a super() in {code.co_qualname} held or passed on rather than read at once, "
-                            "whose dispatch no statement reads")
-    for constant in code.co_consts:
-        if isinstance(constant, types.CodeType):
-            nested_plain, nested_above = _dispatched(constant)
-            plain |= nested_plain
-            above |= nested_above
-    return plain, above
+def _named_field(tag: bytes, child, child_at: str, entry: tuple[type | None, frozenset[str]],
+                 outer_at: str) -> tuple:
+    return (_Synthetic(_K_NAMED_FIELD, tag, [(child, child_at, entry)]), outer_at, entry)
 
 
-def _class(held: type, at: str, known: Mapping[int, JSON], kept: frozenset[str] | None = None) -> JSON:
-    """One class of a user's own class's MRO, completely: its module and name, its members (`_members`), its
-    generated fields (`_field`: a dataclass's or an attrs class's), and its
-    metaclass where that is the user's own code too (which runs as the class is made and may set what it
-    holds)."""
-    fields: list[JSON] = [_field(held, field, at, known)
-                          for field in _sources.generated_fields(held)]
+def _reads_synthetic(
+    function: types.FunctionType, at: str, entry: tuple[type | None, frozenset[str]]
+) -> _Synthetic:
+    named = function.__qualname__
+    library = library_function(function)
+    cells, read = _sources.function_reads(function)
+    children: list = []
+    for name, cell_val in sorted(cells.items()):
+        if library and type(cell_val) is object:
+            sentinel_tag = f"{function.__module__}\0{named}\0{name}".encode()
+            node_val = _Sentinel(_K_LIBRARY_SENTINEL, sentinel_tag)
+        else:
+            node_val = cell_val
+        children.append(
+            _named_field(f"c:{name}".encode(), node_val, f"{at} ({named}'s closure, {name})", entry, at)
+        )
+    if not library:
+        for name, glob_val in sorted(read.items()):
+            children.append(
+                _named_field(f"g:{name}".encode(), glob_val, f"{at} ({named}'s global {name})", entry, at)
+            )
+    children.append(((function.__defaults__, function.__kwdefaults__), f"{at} ({named}'s defaults)", entry))
+    return _Synthetic(_K_FUNCTION_READS, b"", children)
+
+
+def _class_def_synthetic(
+    held: type, at: str, entry: tuple[type | None, frozenset[str]], kept: frozenset[str] | None
+) -> _Synthetic:
+    children: list = []
+    for name, member in _sources.members(held, _walked):
+        if kept is None or name in kept:
+            children.append(
+                _named_field(f"m:{name}".encode(), member, f"{at} ({held.__name__}.{name})", entry, at)
+            )
+    for field in _sources.generated_fields(held):
+        fchildren: list = [
+            (_Sentinel(_K_MISSING, b"") if field.default is _sources.MISSING else field.default,
+             f"{at} ({held.__name__}.{field.name})", entry),
+            (_Sentinel(_K_MISSING, b"") if field.factory is _sources.MISSING else field.factory,
+             f"{at} ({held.__name__}.{field.name} factory)", entry),
+        ]
+        for part_name, part_val in field.parts:
+            part_at = f"{at} ({held.__name__}.{field.name} {part_name})"
+            fchildren.append(_named_field(f"p:{part_name}".encode(), part_val, part_at, entry, at))
+        children.append((_Synthetic(_K_GENERATED_FIELD, field.name.encode(), fchildren), at, entry))
     maker = type(held)
-    made = (_stated(maker, f"{at} ({held.__name__}'s metaclass)", known)
-            if _walked(maker.__module__) else None)
-    entry: list[JSON] = [_coded(held.__module__, at), held.__qualname__,
-                         _members(held, at, known, kept), fields, made]
-    # How its generator made it, as it records its options (`generation_options`).
+    if _walked(maker.__module__):
+        children.append(
+            _named_field(b"meta", maker, f"{at} ({held.__name__}'s metaclass)", entry, at)
+        )
     options = _sources.generation_options(held)
-    return [*entry, dict(options)] if options else entry
+    opt_payload = "\0".join(f"{k}={v!r}" for k, v in options)
+    payload = f"{_coded(held.__module__, at)}\0{held.__qualname__}\0{opt_payload}".encode()
+    return _Synthetic(_K_CLASS_DEF, payload, children)
 
 
-def _converter(value, at: str, again: Callable[..., JSON]) -> JSON | None:
-    """An `attrs.Converter` (attrs 24.1 and later) by its converter and how it is called, wherever the walk
-    meets one: a field's own, or one nested in `attrs.converters.pipe` or `optional`'s closure; None for any
-    other value. Unwrapped in a field's own slot alone, a nested one left its step inexact (train 957's
-    review)."""
-    attr = sys.modules.get("attr")
-    converter_type = None if attr is None else vars(attr).get("Converter")
-    if converter_type is None or not isinstance(value, converter_type):
+def _pytreedef_synthetic(tree, at: str, entry: tuple[type | None, frozenset[str]]) -> _Synthetic:
+    node = tree.node_data()
+    if node is None:
+        return _Synthetic(_K_TREE_LEAF if tree.num_leaves else _K_TREE_NONE, b"", [])
+    kind, held = node
+    children: list = [
+        (kind, at, entry),
+        (held, f"{at} (a {kind.__qualname__}'s node data)", entry),
+        *((child, at, entry) for child in tree.children()),
+    ]
+    return _Synthetic(_K_TREE_NODE, b"", children)
+
+
+class _CanonWalker:
+    """Iterative reflection walker feeding Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
+
+    def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
+        from dew.nn.kernels.options import OuterProgram
+
+        self.known = known
+        self.installed = installed
+        self.outer_program_type = OuterProgram
+        self.pytreedef_type = type(jax.tree.structure(()))
+        self.session = _rime.CanonSession()
+        self.pinned: list = []
+        self.ctx_ids: dict[tuple[bool, int, frozenset[str]], int] = {}
+        self.stack: list[tuple] = []
+
+    def _ctx_id(self, entry: tuple[type | None, frozenset[str]], *, use_known: bool) -> int:
+        key = (use_known, 0 if entry[0] is None else id(entry[0]), entry[1])
+        cid = self.ctx_ids.get(key)
+        if cid is None:
+            cid = len(self.ctx_ids) + 1
+            self.ctx_ids[key] = cid
+        return cid
+
+    def _push_children(self, node_id: int, children: list, *, use_known: bool) -> None:
+        if not children:
+            return
+        slots = [0] * len(children)
+        self.stack.append(("finish", node_id, slots))
+        for pos in range(len(children) - 1, -1, -1):
+            c_val, c_at, c_entry = children[pos]
+            self.stack.append(("visit", c_val, c_at, c_entry, use_known, slots, pos))
+
+    def _intern(
+        self,
+        cur,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+        kind: int,
+        payload: bytes,
+    ) -> tuple[int, bool]:
+        cid = self._ctx_id(entry, use_known=use_known)
+        nid, inserted = self.session.intern_or_alloc(id(cur), cid, kind, payload)
+        if inserted:
+            self.pinned.append(cur)
+        return nid, inserted
+
+    def _visit_scalar_or_array(
+        self,
+        cur,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int | None:
+        if isinstance(cur, _Sentinel):
+            return self.session.alloc_node(cur.kind, cur.payload)
+        if isinstance(cur, _Synthetic):
+            nid = self.session.alloc_node(cur.kind, cur.payload)
+            self._push_children(nid, cur.children, use_known=use_known)
+            return nid
+        if use_known and id(cur) in self.known:
+            nid = self.session.alloc_node(_K_KNOWN_OVERRIDE, b"")
+            self._push_children(nid, [(self.known[id(cur)], cur_at, entry)], use_known=False)
+            return nid
+        if (leaf := _data_leaf(cur, cur_at)) is not None:
+            return self.session.alloc_node(leaf[0], leaf[1])
+        if cur is None:
+            return self.session.alloc_node(_K_NULL, b"")
+        t_cur = type(cur)
+        if t_cur is bool:
+            return self.session.alloc_node(_K_BOOL, b"\x01" if cur else b"\x00")
+        if t_cur is int:
+            return self.session.alloc_node(_K_INT, str(cur).encode())
+        if t_cur is str:
+            return self.session.alloc_node(_K_STR, cur.encode())
+        if isinstance(cur, Tracer):
+            raise Unestablished(f"{cur_at}: a value of a trace in progress")
+        if isinstance(cur, jax.Array):
+            if not cur.is_fully_addressable:
+                raise Unestablished(f"{cur_at}: an array of JAX's this process holds only part of")
+            from dew.algebra import terms
+
+            dtype, bits = terms.held_bits(cur)
+            bits_kind, bits_payload = _array_leaf(bits, cur_at)
+            nid = self.session.alloc_node(_K_JAX_ARRAY, b"\x01" if jax.typeof(cur).weak_type else b"\x00")
+            self._push_children(nid, [
+                (dtype, f"{cur_at}.dtype", entry),
+                (_Sentinel(bits_kind, bits_payload), cur_at, entry),
+                (cur.sharding, f"{cur_at}.sharding", entry),
+            ], use_known=use_known)
+            return nid
         return None
-    return ["converter", again(value.converter, at=f"{at}'s converter"), value.takes_self, value.takes_field]
+
+    def _visit_program_or_code(
+        self,
+        cur,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int | None:
+        if isinstance(cur, self.outer_program_type):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OUTER_PROGRAM, payload=b"")
+            if inserted:
+                self._push_children(nid, [
+                    (cur.function, f"{cur_at} (its function)", entry),
+                    (cur.arguments, f"{cur_at} (its arguments)", entry),
+                ], use_known=use_known)
+            return nid
+        if isinstance(cur, PjitFunction):
+            wrapped_fn = getattr(cur, "__wrapped__", None)
+            if wrapped_fn is None:
+                raise Unestablished(
+                    f"{cur_at}: a jitted {type(cur).__qualname__} recording no function it wraps"
+                )
+            if not _sources.hand_written(wrapped_fn, _walked) and (named := _named(cur, cur_at)) is not None:
+                return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_JIT, payload=b"")
+            if inserted:
+                opts = _jit_options(cur)
+                jchildren: list = [
+                    (wrapped_fn, cur_at, entry),
+                    *(_named_field(f"opt:{k}".encode(), _jit_option_wrap(v),
+                                   f"{cur_at} (jit option {k})", entry, cur_at)
+                      for k, v in sorted(opts.items())),
+                ]
+                self._push_children(nid, jchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, types.ModuleType):
+            mod_name = _coded(cur.__name__, cur_at)
+            if not _walked(cur.__name__):
+                return self.session.alloc_node(_K_MODULE, f"{mod_name}\0unwalked".encode())
+            nid, inserted = self._intern(
+                cur, entry, use_known=use_known, kind=_K_MODULE, payload=f"{mod_name}\0walked".encode()
+            )
+            if inserted:
+                mchildren = [
+                    _named_field(f"m:{mname}".encode(), member,
+                                 f"{cur_at} ({cur.__name__}.{mname})", entry, cur_at)
+                    for mname, member in _sources.members(cur, _walked)
+                ]
+                self._push_children(nid, mchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, logging.Logger):
+            return self.session.alloc_node(_K_LOGGER, cur.name.encode())
+        if isinstance(cur, types.FunctionType | type) and _walked(cur.__module__):
+            return self._visit_walked_code(cur, cur_at, entry, use_known=use_known)
+        if (wrapped_rule := _wrapping(cur, cur_at)) is not None:
+            rule_kind, rule_parts = wrapped_rule
+            nid, inserted = self._intern(
+                cur, entry, use_known=use_known, kind=_K_CUSTOM_RULE, payload=rule_kind.encode()
+            )
+            if inserted:
+                rchildren = [
+                    _named_field(pname.encode(), pval, f"{cur_at} (its {pname})", entry, cur_at)
+                    for pname, pval in rule_parts.items()
+                ]
+                self._push_children(nid, rchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, type) and "_dew_made" in vars(cur):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MADE_CLASS, payload=b"")
+            if inserted:
+                made_child = (vars(cur)["_dew_made"], f"{cur_at} (what made it)", entry)
+                self._push_children(nid, [made_child], use_known=use_known)
+            return nid
+        if (named := _named(cur, cur_at)) is not None:
+            return self.session.alloc_node(_K_NAMED, f"{named[0]}\0{named[1]}".encode())
+        if isinstance(cur, type):
+            if "<locals>" in cur.__qualname__:
+                raise Unestablished(
+                    f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
+                )
+            cls_tag = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}".encode()
+            return self.session.alloc_node(_K_CLASS, cls_tag)
+        return None
+
+    def _visit_walked_code(
+        self,
+        cur: types.FunctionType | type,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int:
+        mod_name = _coded(cur.__module__, cur_at)
+        if isinstance(cur, types.FunctionType):
+            payload = f"fn\0{mod_name}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OWN, payload=payload)
+            if inserted:
+                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
+                                    use_known=use_known)
+            return nid
+        if "<locals>" in cur.__qualname__:
+            raise Unestablished(
+                f"{cur_at}: the class {cur.__module__}.{cur.__qualname__}, made inside a function"
+            )
+        payload = f"cls\0{mod_name}\0{cur.__qualname__}".encode()
+        nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OWN, payload=payload)
+        if inserted:
+            classes = [held for held in cur.__mro__ if _walked(held.__module__)]
+            if _sources.own_source(cur.__module__):
+                cdefs = [(_class_def_synthetic(held, cur_at, entry, None), cur_at, entry)
+                         for held in classes]
+            else:
+                kept_map = _reached(cur, entry)
+                cdefs = [
+                    (_class_def_synthetic(held, cur_at, entry, kept_map.get(held, frozenset())),
+                     cur_at, entry)
+                    for held in classes
+                ]
+            self._push_children(nid, cdefs, use_known=use_known)
+        return nid
+
+    def _visit_container_or_callable(
+        self,
+        cur,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int | None:
+        t_cur = type(cur)
+        if isinstance(cur, tuple | list):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SEQUENCE, payload=b"")
+            if inserted:
+                self._push_children(nid, [
+                    (t_cur, cur_at, entry),
+                    *((each, f"{cur_at}[{pos}]", entry) for pos, each in enumerate(cur)),
+                ], use_known=use_known)
+            return nid
+        if isinstance(cur, set | frozenset):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_SET, payload=b"")
+            if inserted:
+                schildren = [(t_cur, cur_at, entry), *((each, cur_at, entry) for each in cur)]
+                self._push_children(nid, schildren, use_known=use_known)
+            return nid
+        if isinstance(cur, Mapping):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_MAP, payload=b"")
+            if inserted:
+                mchildren = [
+                    (t_cur, cur_at, entry),
+                    *((_Synthetic(_K_MAP_ENTRY, b"",
+                                  [(k, cur_at, entry), (v, f"{cur_at}[{k!r}]", entry)]),
+                       cur_at, entry)
+                      for k, v in cur.items()),
+                ]
+                self._push_children(nid, mchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, functools.partial):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_PARTIAL, payload=b"")
+            if inserted:
+                self._push_children(nid, [
+                    (t_cur, cur_at, entry),
+                    (cur.func, cur_at, entry),
+                    (cur.args, cur_at, entry),
+                    (cur.keywords, cur_at, entry),
+                ], use_known=use_known)
+            return nid
+        if isinstance(cur, types.MethodType):
+            nid, inserted = self._intern(
+                cur, entry, use_known=use_known, kind=_K_METHOD, payload=cur.__name__.encode()
+            )
+            if inserted:
+                function = cur.__func__
+                receiver = cur.__self__ if isinstance(cur.__self__, type) else type(cur.__self__)
+                walks = (self.installed and not _sources.own_source(receiver.__module__)
+                         and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
+                body_names = _dispatched(function.__code__)[0] if walks else set()
+                child_entry = (receiver, frozenset({cur.__name__, *body_names}))
+                mchildren: list = [(cur.__self__, cur_at, child_entry)]
+                if (isinstance(function, types.FunctionType)
+                        and not _sources.own_source(function.__module__)
+                        and _walked(function.__module__)):
+                    mchildren.append((function, f"{cur_at}.{cur.__name__}", entry))
+                self._push_children(nid, mchildren, use_known=use_known)
+            return nid
+        if isinstance(cur, types.FunctionType):
+            payload = f"{_coded(cur.__module__, cur_at)}\0{cur.__qualname__}\0{_code(cur.__code__)}".encode()
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_FUNCTION, payload=payload)
+            if inserted:
+                self._push_children(nid, [(_reads_synthetic(cur, cur_at, entry), cur_at, entry)],
+                                    use_known=use_known)
+            return nid
+        if isinstance(cur, _RIME_VALUE_TYPES):
+            payload = f"{type(cur).__module__}.{type(cur).__qualname__}\0{cur!r}".encode()
+            return self.session.alloc_node(_K_NATIVE, payload)
+        if _sources.generated_instance(cur):
+            nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_RECORD, payload=b"")
+            if inserted:
+                rchildren = [
+                    (t_cur, cur_at, entry),
+                    *(_named_field(fname.encode(), getattr(cur, fname, None),
+                                   f"{cur_at}.{fname}", entry, cur_at)
+                      for fname in _sources.field_names(t_cur)),
+                ]
+                self._push_children(nid, rchildren, use_known=use_known)
+            return nid
+        return None
+
+    def _visit_library_value(
+        self,
+        cur,
+        cur_at: str,
+        entry: tuple[type | None, frozenset[str]],
+        *,
+        use_known: bool,
+    ) -> int:
+        from dew.algebra import terms
+
+        key = terms.parameter_key(cur)
+        if isinstance(key, tuple) and key[0] != "object":
+            return self.session.alloc_node(_K_NATIVE, _plain_check(key, cur_at))
+        if isinstance(cur, xla_client.Traceback):
+            return self.session.alloc_node(_K_TRACEBACK, "\n".join(traceback_frames(cur)).encode())
+        if isinstance(cur, self.pytreedef_type):
+            syn = _pytreedef_synthetic(cur, cur_at, entry)
+            nid = self.session.alloc_node(syn.kind, syn.payload)
+            self._push_children(nid, syn.children, use_known=use_known)
+            return nid
+        if isinstance(cur, Format):
+            nid = self.session.alloc_node(_K_FORMAT, b"")
+            self._push_children(nid, [(cur.layout, f"{cur_at}.layout", entry),
+                                      (cur.sharding, f"{cur_at}.sharding", entry)], use_known=use_known)
+            return nid
+        if cur is Layout.AUTO:
+            return self.session.alloc_node(_K_LAYOUT_AUTO, b"")
+        if isinstance(cur, jax.Device):
+            return self.session.alloc_node(_K_DEVICE, f"{cur.platform}\0{cur.id}\0{cur.device_kind}".encode())
+        if isinstance(cur, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(cur):
+            [device] = cur.device_set
+            nid = self.session.alloc_node(_K_DEVICE_SHARDING, str(cur.memory_kind).encode())
+            self._push_children(nid, [(device, cur_at, entry)], use_known=use_known)
+            return nid
+        t_cur = type(cur)
+        if t_cur.__module__.partition(".")[0] in ("jax", "jaxlib"):
+            slots = [slot for held in t_cur.__mro__ for slot in getattr(held, "__slots__", ())
+                     if slot not in ("__weakref__", "__dict__")]
+            names = [*slots, *vars(cur)] if hasattr(cur, "__dict__") else slots
+            if names:
+                unset = [name for name in names if not hasattr(cur, name)]
+                if unset:
+                    raise Unestablished(
+                        f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} leaves "
+                        f"{', '.join(sorted(unset))} unset, which has no form an identity can state"
+                    )
+                nid, inserted = self._intern(cur, entry, use_known=use_known, kind=_K_OBJECT, payload=b"")
+                if inserted:
+                    ochildren = [
+                        (t_cur, cur_at, entry),
+                        *(_named_field(oname.encode(), getattr(cur, oname),
+                                       f"{cur_at}.{oname}", entry, cur_at)
+                          for oname in sorted(names)),
+                    ]
+                    self._push_children(nid, ochildren, use_known=use_known)
+                return nid
+        if (conv := _converter(cur)) is not None:
+            conv_fn, takes_self, takes_field = conv
+            nid = self.session.alloc_node(_K_CONVERTER, bytes([int(takes_self), int(takes_field)]))
+            self._push_children(nid, [(conv_fn, f"{cur_at}'s converter", entry)], use_known=use_known)
+            return nid
+        if _stateless(cur):
+            nid = self.session.alloc_node(_K_STATELESS, b"")
+            self._push_children(nid, [(t_cur, f"{cur_at} (its type)", entry)], use_known=use_known)
+            return nid
+        raise Unestablished(
+            f"{cur_at}: a {t_cur.__module__}.{t_cur.__qualname__} has no form an identity can state"
+        )
+
+    def walk(self, value, at: str) -> tuple[str, dict[str, int]]:
+        root_slot = [0]
+        self.stack = [("visit", value, at, _EMPTY_ENTRY, True, root_slot, 0)]
+        while self.stack:
+            frame = self.stack.pop()
+            if frame[0] == "finish":
+                _, node_id, slots = frame
+                self.session.set_children(node_id, slots)
+                continue
+            _, cur, cur_at, entry, use_known, target_list, slot_idx = frame
+            nid = self._visit_scalar_or_array(cur, cur_at, entry, use_known=use_known)
+            if nid is None:
+                nid = self._visit_program_or_code(cur, cur_at, entry, use_known=use_known)
+            if nid is None:
+                nid = self._visit_container_or_callable(cur, cur_at, entry, use_known=use_known)
+            if nid is None:
+                nid = self._visit_library_value(cur, cur_at, entry, use_known=use_known)
+            target_list[slot_idx] = nid
+        return self.session.finalize(root_slot[0])
 
 
-def _field(held: type, field: _sources.GeneratedField, at: str, known: Mapping[int, JSON]) -> JSON:
-    """A generated field (`dew._sources.generated_fields`) as an identity states it: its name, default and
-    default factory, and every other part its generator recorded of it, each by its part's name."""
-    stated: list[JSON] = [field.name,
-                          _field_part(field.default, f"{at} ({held.__name__}.{field.name})", known),
-                          _field_part(field.factory, f"{at} ({held.__name__}.{field.name} factory)", known)]
-    if field.parts:
-        stated.append({part: _stated(value, f"{at} ({held.__name__}.{field.name} {part})", known)
-                       for part, value in field.parts})
-    return stated
+_LEGACY_CODES: weakref.WeakKeyDictionary[types.CodeType, str] = weakref.WeakKeyDictionary()
 
 
-def _field_part(value, at: str, known: Mapping[int, JSON]) -> JSON:
-    """A generated field's default or default factory as an identity states it, `"missing"` where it has
-    none (`dew._sources.MISSING`)."""
-    return "missing" if value is _sources.MISSING else _stated(value, at, known)
+def _legacy_code(code: types.CodeType) -> str:
+    """SHA-256 code-object digest preserved for pre-plan-19 `stated(..., legacy=...)` resumption."""
+    if (digest := _LEGACY_CODES.get(code)) is not None:
+        return digest
+    constants = [_legacy_code(constant) if isinstance(constant, types.CodeType)
+                 else sorted(map(repr, constant)) if isinstance(constant, frozenset) else repr(constant)
+                 for constant in code.co_consts]
+    read = (code.co_code.hex(), constants, code.co_names, code.co_varnames, code.co_freevars,
+            code.co_cellvars, code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount,
+            code.co_flags)
+    digest = _LEGACY_CODES[code] = hashlib.sha256(repr(read).encode()).hexdigest()
+    return digest
 
 
-def _members(held, at: str, known: Mapping[int, JSON], kept: frozenset[str] | None = None) -> JSON:
-    """What a class or a module of the user's holds, each under its name (`dew._sources.members`), as an
-    identity states it (`stated`): a method by the function its descriptor wraps, anything else by its
-    value, a partial or a bound method whole; those `kept` names alone where given (`_reached`)."""
-    return {name: _stated(member, f"{at} ({held.__name__}.{name})", known)
-            for name, member in _sources.members(held, _walked) if kept is None or name in kept}
+def _legacy_data(value, at: str) -> JSON | None:
+    if isinstance(value, np.generic | np.ndarray):
+        hasher = hashlib.sha256()
+        try:
+            _hashing.array_fingerprint(hasher, np.asarray(value))
+        except TypeError as refusal:
+            raise Unestablished(f"{at}: {refusal}") from None
+        return ["scalar" if isinstance(value, np.generic) else "array", hasher.hexdigest()]
+    if type(value) is float:
+        return ["float", value.hex()]
+    if type(value) is complex:
+        return ["complex", value.real.hex(), value.imag.hex()]
+    if type(value) is bytes:
+        return ["bytes", hashlib.sha256(value).hexdigest()]
+    if isinstance(value, np.dtype):
+        return ["dtype", str(value)]
+    return None
+
+
+def _legacy_plain(key: Hashable, at: str) -> JSON:
+    if isinstance(key, tuple):
+        if len(key) == 3 and key[0] == "object":
+            raise Unestablished(f"{at}: holds a {key[1]}, which has no form an identity can state")
+        return [_legacy_plain(part, at) for part in key]
+    if key is None or isinstance(key, bool | int | float | str):
+        return key
+    raise Unestablished(f"{at}: holds a {type(key).__module__}.{type(key).__qualname__}, which has no "
+                        "form an identity can state")
+
+
+class _WholeWalker:
+    """Legacy JSON walker preserved for pre-plan-19 (`whole` / `shared`) data position resumption."""
+
+    def __init__(self, known: Mapping[int, JSON], installed: bool) -> None:
+        from dew.nn.kernels.options import OuterProgram
+
+        self.known = known
+        self.installed = installed
+        self.outer_program_type = OuterProgram
+        self.pytreedef_type = type(jax.tree.structure(()))
+        self.graph = Graph()
+        self.markers: list[tuple[int, Marker | None]] = []
+        self.current_node = -1
+
+    def _mark(self, marker: Marker) -> None:
+        self.markers[self.current_node] = (self.markers[self.current_node][0], marker)
+
+    def visit(self, value, at: str, entry: tuple[type | None, frozenset[str]] = _EMPTY_ENTRY) -> JSON:
+        if id(value) in self.known:
+            return self.known[id(value)]
+        if (plain := _legacy_data(value, at)) is not None:
+            return plain
+        if value is None or type(value) in (bool, int, str):
+            return value
+
+        def made() -> JSON:
+            previous = self.current_node
+            self.current_node = len(self.markers)
+            self.markers.append((id(value), None))
+            try:
+                return self._statement(value, at, entry)
+            finally:
+                self.current_node = previous
+
+        return self.graph.node((id(value), entry), made)
+
+    def _jit_option(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        if value is UNSPECIFIED:
+            return "unspecified"
+        if isinstance(value, tuple):
+            return [self._jit_option(each, f"{at}[{index}]", entry) for index, each in enumerate(value)]
+        return self.visit(value, at, entry)
+
+    def _computed(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON | None:
+        if isinstance(value, Tracer):
+            raise Unestablished(f"{at}: a value of a trace in progress")
+        if isinstance(value, jax.Array):
+            if not value.is_fully_addressable:
+                raise Unestablished(f"{at}: an array of JAX's this process holds only part of")
+            from dew.algebra import terms
+
+            dtype, bits = terms.held_bits(value)
+            return ["jax array", self.visit(dtype, f"{at}.dtype", entry), jax.typeof(value).weak_type,
+                    _legacy_data(bits, at), self.visit(value.sharding, f"{at}.sharding", entry)]
+        if isinstance(value, self.outer_program_type):
+            return ["outer program", self.visit(value.function, f"{at} (its function)", entry),
+                    self.visit(value.arguments, f"{at} (its arguments)", entry)]
+        if isinstance(value, PjitFunction):
+            wrapped = getattr(value, "__wrapped__", None)
+            if wrapped is None:
+                raise Unestablished(
+                    f"{at}: a jitted {type(value).__qualname__} recording no function it wraps"
+                )
+            if not _sources.hand_written(wrapped, _walked) and (named := _named(value, at)) is not None:
+                return ["named", named[0], named[1]]
+            options = {k: self._jit_option(v, f"{at} (jit option {k})", entry)
+                       for k, v in sorted(_jit_options(value).items())}
+            return ["jit", self.visit(wrapped, at, entry), options]
+        return None
+
+    def _reads(self, fn: types.FunctionType, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        named = fn.__qualname__
+        library = library_function(fn)
+        cells, read = _sources.function_reads(fn)
+
+        def closed(name: str, bound) -> JSON:
+            if library and type(bound) is object:
+                return ["a library's sentinel", fn.__module__, named, name]
+            return self.visit(bound, f"{at} ({named}'s closure, {name})", entry)
+
+        return {
+            "closure": {name: closed(name, bound) for name, bound in sorted(cells.items())},
+            "globals": {name: self.visit(bound, f"{at} ({named}'s global {name})", entry)
+                        for name, bound in sorted(read.items())} if not library else {},
+            "defaults": self.visit((fn.__defaults__, fn.__kwdefaults__), f"{at} ({named}'s defaults)", entry),
+        }
+
+    def _members(self, held, at: str, entry: tuple[type | None, frozenset[str]],
+                 kept: frozenset[str] | None = None) -> JSON:
+        return {name: self.visit(member, f"{at} ({held.__name__}.{name})", entry)
+                for name, member in _sources.members(held, _walked) if kept is None or name in kept}
+
+    def _class(self, held: type, at: str, entry: tuple[type | None, frozenset[str]],
+               kept: frozenset[str] | None = None) -> JSON:
+        fields: list[JSON] = []
+        for field in _sources.generated_fields(held):
+            row: list[JSON] = [
+                field.name,
+                "missing" if field.default is _sources.MISSING else self.visit(
+                    field.default, f"{at} ({held.__name__}.{field.name})", entry),
+                "missing" if field.factory is _sources.MISSING else self.visit(
+                    field.factory, f"{at} ({held.__name__}.{field.name} factory)", entry),
+            ]
+            if field.parts:
+                row.append({part: self.visit(part_value, f"{at} ({held.__name__}.{field.name} {part})", entry)
+                            for part, part_value in field.parts})
+            fields.append(row)
+        maker = type(held)
+        made = (self.visit(maker, f"{at} ({held.__name__}'s metaclass)", entry)
+                if _walked(maker.__module__) else None)
+        out: list[JSON] = [_coded(held.__module__, at), held.__qualname__,
+                           self._members(held, at, entry, kept), fields, made]
+        options = _sources.generation_options(held)
+        return [*out, dict(options)] if options else out
+
+    def _own(self, value: types.FunctionType | type, at: str,
+             entry: tuple[type | None, frozenset[str]]) -> JSON:
+        module = _coded(value.__module__, at)
+        stated_name = ["own", module, value.__qualname__]
+        self._mark(lambda steps: [*stated_name, "itself"])
+        if isinstance(value, types.FunctionType):
+            return [*stated_name, _legacy_code(value.__code__), self._reads(value, at, entry)]
+        if "<locals>" in value.__qualname__:
+            raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
+                                "function")
+        classes = [held for held in value.__mro__ if _walked(held.__module__)]
+        if _sources.own_source(value.__module__):
+            return [*stated_name, [self._class(held, at, entry) for held in classes]]
+        kept = _reached(value, entry)
+        return [*stated_name, [self._class(held, at, entry, kept.get(held, frozenset())) for held in classes]]
+
+    def _container(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON | None:
+        container_types = (tuple, list, set, frozenset, Mapping, functools.partial, types.MethodType)
+        if isinstance(value, container_types) or _sources.generated_instance(value):
+            kind = f"{type(value).__module__}.{type(value).__qualname__}"
+            self._mark(lambda steps: ["again", kind, steps])
+        if isinstance(value, tuple | list):
+            return ["sequence", self.visit(type(value), at, entry),
+                    [self.visit(each, f"{at}[{index}]", entry) for index, each in enumerate(value)]]
+        if isinstance(value, set | frozenset):
+            return [
+                "set",
+                self.visit(type(value), at, entry),
+                [self.visit(each, at, entry) for each in value],
+            ]
+        if isinstance(value, Mapping):
+            return [
+                "map",
+                self.visit(type(value), at, entry),
+                [[self.visit(k, at, entry), self.visit(v, f"{at}[{k!r}]", entry)]
+                 for k, v in value.items()],
+            ]
+        if isinstance(value, functools.partial):
+            return ["partial", self.visit(type(value), at, entry), self.visit(value.func, at, entry),
+                    self.visit(value.args, at, entry), self.visit(value.keywords, at, entry)]
+        if isinstance(value, types.MethodType):
+            function = value.__func__
+            receiver = value.__self__ if isinstance(value.__self__, type) else type(value.__self__)
+            walks = (self.installed and not _sources.own_source(receiver.__module__)
+                     and _walked(receiver.__module__) and isinstance(function, types.FunctionType))
+            body = _dispatched(function.__code__)[0] if walks else set()
+            child_entry = (receiver, frozenset({value.__name__, *body}))
+            held: list[JSON] = ["method", self.visit(value.__self__, at, child_entry), value.__name__]
+            if isinstance(function, types.FunctionType) and not _sources.own_source(function.__module__) and (
+                    _walked(function.__module__)):
+                held.append(self.visit(function, f"{at}.{value.__name__}", entry))
+            return held
+        if isinstance(value, types.FunctionType):
+            module = _coded(value.__module__, at)
+            self._mark(lambda steps: ["itself", value.__qualname__])
+            return ["function", module, value.__qualname__, _legacy_code(value.__code__),
+                    self._reads(value, at, entry)]
+        if _sources.generated_instance(value):
+            return ["record", self.visit(type(value), at, entry),
+                    [[name, self.visit(getattr(value, name, None), f"{at}.{name}", entry)]
+                     for name in _sources.field_names(type(value))]]
+        return None
+
+    def _library(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        from dew.algebra import terms
+
+        key = terms.parameter_key(value)
+        if isinstance(key, tuple) and key[0] != "object":
+            return ["native", _legacy_plain(key, at)]
+        if isinstance(value, xla_client.Traceback):
+            return ["traceback", list(traceback_frames(value))]
+        if isinstance(value, self.pytreedef_type):
+            return tree_shape(value, at, lambda child, at: self.visit(child, at, entry))
+        if isinstance(value, Format):
+            return ["format", self.visit(value.layout, f"{at}.layout", entry),
+                    self.visit(value.sharding, f"{at}.sharding", entry)]
+        if value is Layout.AUTO:
+            return ["layout", "auto"]
+        if isinstance(value, jax.Device):
+            return ["device", value.platform, value.id, value.device_kind]
+        if isinstance(value, jax.sharding.Sharding) and jax.sharding.is_single_device_sharding(value):
+            [device] = value.device_set
+            return ["device sharding", self.visit(device, at, entry), value.memory_kind]
+        t_val = type(value)
+        if t_val.__module__.partition(".")[0] in ("jax", "jaxlib"):
+            slots = [slot for held in t_val.__mro__ for slot in getattr(held, "__slots__", ())
+                     if slot not in ("__weakref__", "__dict__")]
+            names = [*slots, *vars(value)] if hasattr(value, "__dict__") else slots
+            if names:
+                unset = [name for name in names if not hasattr(value, name)]
+                if unset:
+                    missing = ", ".join(sorted(unset))
+                    raise Unestablished(
+                        f"{at}: a {t_val.__module__}.{t_val.__qualname__} leaves {missing} unset, "
+                        "which has no form an identity can state"
+                    )
+                return [
+                    "object",
+                    self.visit(t_val, at, entry),
+                    [[name, self.visit(getattr(value, name), f"{at}.{name}", entry)]
+                     for name in sorted(names)],
+                ]
+        if (conv := _converter(value)) is not None:
+            conv_fn, takes_self, takes_field = conv
+            return ["converter", self.visit(conv_fn, f"{at}'s converter", entry), takes_self, takes_field]
+        if _stateless(value):
+            return ["stateless", self.visit(t_val, f"{at} (its type)", entry)]
+        raise Unestablished(
+            f"{at}: a {t_val.__module__}.{t_val.__qualname__} has no form an identity can state"
+        )
+
+    def _statement(self, value, at: str, entry: tuple[type | None, frozenset[str]]) -> JSON:
+        if (computed := self._computed(value, at, entry)) is not None:
+            return computed
+        if isinstance(value, types.ModuleType):
+            module = _coded(value.__name__, at)
+            if not _walked(value.__name__):
+                return ["module", module, None]
+            self._mark(lambda steps: ["module", module, "itself"])
+            return ["module", module, self._members(value, at, entry)]
+        if isinstance(value, logging.Logger):
+            return ["logger", value.name]
+        if isinstance(value, types.FunctionType | type) and _walked(value.__module__):
+            return self._own(value, at, entry)
+        if (rule := _wrapping(value, at)) is not None:
+            kind, parts = rule
+            return [
+                kind,
+                [[name, self.visit(part, f"{at} (its {name})", entry)] for name, part in parts.items()],
+            ]
+        if isinstance(value, type) and "_dew_made" in vars(value):
+            return ["made class", self.visit(vars(value)["_dew_made"], f"{at} (what made it)", entry)]
+        if (named := _named(value, at)) is not None:
+            return ["named", named[0], named[1]]
+        if isinstance(value, type):
+            if "<locals>" in value.__qualname__:
+                raise Unestablished(f"{at}: the class {value.__module__}.{value.__qualname__}, made inside a "
+                                    "function")
+            return ["class", _coded(value.__module__, at), value.__qualname__]
+        if (container := self._container(value, at, entry)) is not None:
+            return container
+        return self._library(value, at, entry)
+
+
+def _canon_walk(
+    value, at: str, known: Mapping[int, JSON], *, installed: bool
+) -> tuple[str, dict[str, int]]:
+    """Iteratively reflects `value` into Rust `CanonSession` in `O(V + E + B)` with zero recursion."""
+    return _CanonWalker(known, installed).walk(value, at)
+
+
+def stated_with_stats(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *,
+                      installed: bool = False) -> tuple[str, dict[str, int]]:
+    """Canonicalizes `value` in Rust `CanonSession` (`O(V + E + B)`) and returns
+    `(versioned_digest, stats)` without materializing an expanded JSON tree."""
+    token = _INSTALLED.set(installed)
+    try:
+        return _canon_walk(value, at, known, installed=installed)
+    finally:
+        _INSTALLED.reset(token)
+
+
+def stated(value, at: str, known: Mapping[int, JSON] = _NONE_KNOWN, *, installed: bool = False,
+           whole: bool = False, legacy: Literal["whole", "shared"] | None = None) -> JSON:
+    """`value` as a canonical versioned identity string (`canon:v4:<blake3>`) equal in every process that
+    holds an equal value, computed in `O(V + E + B)` via Rime (`dew._rime.CanonSession`).
+
+    With `whole` (or `legacy="whole"`), writes the legacy expanded JSON form (`dew._canonical.whole`) for
+    pre-plan-18 data position resumption; with `legacy="shared"`, writes the plan-18 shared canonical JSON
+    form (`dew._canonical.canonical`) for plan-18 data position resumption (`dew.data.plan`)."""
+    mode = "whole" if whole else legacy
+    if mode is not None:
+        if mode not in ("whole", "shared"):
+            raise ValueError(f"unknown legacy stated mode: {mode!r}")
+        token = _INSTALLED.set(installed)
+        try:
+            walker = _WholeWalker(known, installed)
+            root = walker.visit(value, at)
+            return (written_whole(root, walker.graph, walker.markers)
+                    if mode == "whole" else legacy_canonical(root, walker.graph))
+        finally:
+            _INSTALLED.reset(token)
+    digest, _ = stated_with_stats(value, at, known, installed=installed)
+    return digest
+
+
+def met_again(value, walking: tuple[int, ...]) -> JSON:
+    """A container met again on `walking` (retained for `dew.data.plan` until its walker migrates)."""
+    return ["again", f"{type(value).__module__}.{type(value).__qualname__}",
+            len(walking) - walking.index(id(value))]
 
 
 def tree_shape(tree, at: str, again: Callable[..., JSON]) -> JSON:
-    """A tree's structure node by node: a leaf, or a node's type, the data it holds beside its children (a
-    mapping's keys, a custom node's static fields) and its children, each type and datum as `again` states
-    it (`stated`'s, or a kept draw's key's, `dew.objectives.drawn.held_signature`). Never as JAX prints it,
-    which holds a node's data by its printed form."""
+    """A tree's structure node by node (retained for `dew.objectives.drawn.held_signature`)."""
     node = tree.node_data()
     if node is None:
         return "leaf" if tree.num_leaves else "none"

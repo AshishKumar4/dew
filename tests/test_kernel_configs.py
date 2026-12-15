@@ -346,11 +346,21 @@ def test_an_h100s_one_consumer_gated_kernel_gradient_model_holds_its_whole_step(
     _check_registers("sm90", form, tile, held)
 
 
+COOPERATIVE = 2
+"""The consumers every launch form holds a tile at beside one (CUTLASS's sm90 cooperative kernel's two): a
+family's third holds where its registers do, which an H100's gated kernel gradient's at 192 rows spill."""
+
+
+def _contract_consumers(family) -> set[int]:
+    """The consumer counts a form's contract holds at on `family`: one, and the cooperative count it runs."""
+    return {1, min(family.consumers, COOPERATIVE)}
+
+
 def _consumer_tiles(launch, ba, tile, target):
     """Keep the derived step and residency where legal. Try half the columns first with
     multiple consumers, since the wide step can exhaust their registers (row 14297)."""
     family = pricing.family_of(tile, jnp.bfloat16)
-    for consumers in sorted({1, min(family.consumers, tiling.CONSUMERS)}):
+    for consumers in sorted(_contract_consumers(family)):
         widths = tile.block_n, tile.block_n // 2
         heights = dict.fromkeys((tile.block_m // tile.warpgroups * consumers, tile.block_m))
         proposals = itertools.product(widths[::-1] if consumers > 1 else widths, heights,
@@ -1028,7 +1038,7 @@ def _contract_cases(generation_name: str, form: str | None = None) -> dict:
                     label = f"{name} x{consumers} {legal}"
                     found[name, consumers] = legal, _pinned(label, launch, ba, legal)
             family = pricing.family_of(tile, jnp.bfloat16)
-            if all((name, n) in found for n in {1, min(family.consumers, tiling.CONSUMERS)}):
+            if all((name, n) in found for n in _contract_consumers(family)):
                 pending.remove(name)
     return found
 
@@ -1043,11 +1053,11 @@ def _family_forms(generation_name: str) -> set[str]:
 def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_name):
     """The whole contract a Mosaic GPU Family bundle offers its templates is present: every launch form it
     emits (`_emitted_forms`: plain and transposed right operands, 16-bit and fp32 stores, fixed and streamed
-    side vectors and tiles, several outputs, the running sum) at one consumer and at the family's most
-    (`_contract_cases`), each form among those the compile gate compiles for the generation, where its
-    contract compiles beside its picks. A form's most consumers are those of the family its launch derives
-    on (a B200's GEMM forms tcgen05's, one consumer, where its contract bundle, mma.sync's fed rings, takes
-    two)."""
+    side vectors and tiles, several outputs, the running sum) at one consumer and at the cooperative count
+    its family runs (`_contract_consumers`, `_contract_cases`), each form among those the compile gate
+    compiles for the generation, where its contract compiles beside its picks. A form's consumers are those
+    of the family its launch derives on (a B200's GEMM forms tcgen05's, one consumer, where its contract
+    bundle, mma.sync's fed rings, takes two)."""
     family = bundles.of(generation_name, jnp.bfloat16)
     assert family is not None
     # Every contract form is compiled beside the gate's picks (`test_each_gemm_mainloop_compiles_...`).
@@ -1058,7 +1068,7 @@ def test_each_family_emits_every_launch_form_at_each_consumer_count(generation_n
     launched = {name: pricing.family_of(tile, jnp.bfloat16) for (name, _), (tile, _) in cases.items()}
     assert set(launched) == _emitted_forms(family), sorted(_emitted_forms(family) ^ set(launched))
     expected = {(form, count) for form, emitting in launched.items()
-                for count in {1, min(emitting.consumers, tiling.CONSUMERS)}}
+                for count in _contract_consumers(emitting)}
     got = set(cases)
     assert got == expected, (sorted(expected - got), sorted(got - expected))
 
@@ -1413,7 +1423,8 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
     every column tile a wave reaches (its one row tile spanned, `resources.band`: 64 column tiles a band at
     q/o and down, 128 of up's 224), as the parent of row 5874 did where the balanced band of 8 measured
     slower; at 1 and 16 rows, its swapped call's derived tile (`_swapped_tile`: warpgroup MMA's fed ring)
-    keeps its outputs unrestaged, which measured slower restaged to four stages at (32, 1)."""
+    keeps its outputs unrestaged at every height (`_swapped_tiles`), which measured slower restaged to four
+    stages at (32, 1)."""
     product, operands = _nvfp4_projected(rows, None, depth, width)
     with generation.assumed("sm90"):
         target = generation.gpu_target()
@@ -1424,13 +1435,13 @@ def test_a_hoppers_nvfp4_decode_tile_bands_its_columns_and_stages_unrestaged(dep
         assert packed, launches
         for op, config, ba in packed:
             assert isinstance(config, tiling.Tiles), config
-            swapped = op._swapped_tile(ba, target)
+            swapped = op._swapped_tiles(ba, target)
             if rows == 64:
                 columns = width // config.block_n
-                assert swapped is None and not config.swapped, config
+                assert not swapped and not config.swapped, config
                 assert config.grid_block_n == 1 << (min(columns, 132).bit_length() - 1), config
             else:
-                assert swapped is not None and swapped.staging is None, swapped
+                assert swapped and all(tile.staging is None for tile in swapped), swapped
 
 
 @pytest.mark.parametrize(("generation_name", "family", "cluster", "searched", "walked", "width", "band"), [
@@ -1567,8 +1578,9 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
     from kernel_compile import _device, compiling_for
     from reference_error import assert_within_roundings
 
+    from dew._rime import facts as cost
     from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     with compiling_for(platform, _device(platform)):
         rates = cost.rates(generation.gpu_target(), device=False)
@@ -1790,8 +1802,7 @@ def _watcher_ended():
 def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
     """Hold `jax.stages.Lowered.compile` until `until` fires, recording each wait outcome."""
     waited: list[bool] = []
-    # A compile's result is the lowering it stands in for: an object a compile's record keeps as it keeps an
-    # executable (`compiling._CONVOLVING`), the outcome its waits recorded beside it.
+    # A compile's result is the lowering it stands in for, the outcome its waits recorded beside it.
     monkeypatch.setattr(jax.stages.Lowered, "compile",
                         lambda lowered, *a, **kw: (waited.append(until.wait(30)), lowered)[1])
     return waited

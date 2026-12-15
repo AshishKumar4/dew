@@ -16,21 +16,20 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from kernel_compile import lowered_for, triton_kernel
 from reference_error import ahead_arm
 
+from dew._rime import facts as cost, op_work as operation_work
+from dew._rime.facts import Chain, Stated, Work
 from dew.nn import division, programs
 from dew.nn.division_primitive import correctly_rounded_divide_p
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import (
-    cost,
     emission,
     emitted,
     mosaic,
     mosaic_sm80,
-    operation_work,
     scan_counts,
     swizzling,
     synchronous,
 )
-from dew.nn.kernels.templates.cost import Chain, Stated, Work
 from dew.nn.nested import nested
 
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -530,6 +529,41 @@ def test_a_replayed_scans_landings_join_what_was_left_since_its_count():
     assert any(chain.whole_copy_bytes == 64 * 64 * 4 for chain in role.fixed.chains), role.fixed.chains
 
 
+def _storing_stages(o_ref, tile):
+    """A walk of four stages, each storing a tile by TMA and then running the same two-trip scan whose trips
+    add to it and store it again, and draining every store (`plgpu.wait_smem_to_gmem(0)`): its stores in
+    flight before each scan wait past the scan's work, and those it issues are drained after it."""
+    def stage(index, carried):
+        plgpu.copy_smem_to_gmem(tile, o_ref)
+
+        def step(_, inner):
+            tile[...] = tile[...] + 1.0
+            plgpu.copy_smem_to_gmem(tile, o_ref)
+            return inner
+
+        carried = lax.fori_loop(0, 2, step, carried)
+        plgpu.wait_smem_to_gmem(0)
+        return carried
+
+    lax.fori_loop(0, 4, stage, 0)
+
+
+def test_a_replayed_scans_tma_stores_wait_as_its_trips_counted_them():
+    """An H100's walk storing a tile by TMA before each stage's scan, the scan storing it again each trip, and
+    every store drained after: a replay of the scan's count leaves its stores in flight (`StoreGroups`) as
+    its count left them, the store before it waiting past its work and its own enqueued, so the drain waits
+    as counting every trip afresh does. Its replay left the stores in flight as they stood before it (row
+    16937)."""
+    tile = plgpu.SMEM((64, 64), jnp.float32)
+    with generation.assumed("sm90"):
+        with scan_counts.replays() as replayed:
+            counted = _kernel_counted(_storing_stages, tile, out_type=_TILE)
+        with scan_counts.afresh():
+            trip_by_trip = _kernel_counted(_storing_stages, tile, out_type=_TILE)
+    assert replayed
+    assert counted == trip_by_trip
+
+
 def test_a_short_convs_backward_count_replays_its_stages_scans_as_its_trips_count_them():
     """Qwen3.5-4B's short conv's backward (its query, key and value pieces, 2,048, 2,048 and 4,096 channels
     of four taps, the first two l2-normalised) over a row of 1,024 tokens on an H100: its count replays its
@@ -801,7 +835,7 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     """A serial launch prices two resident programs below twice one only on a die that measured their overlap
     (`Clocked.copy`, an A100's): a Hopper's WGMMA forward at two programs priced at half its floor,
     unmeasured."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
 
     target = generation.gpu_target(part)
     programs = 2 * target.multiprocessors
@@ -809,6 +843,19 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     one, two = (cost.launch_seconds(work, programs, target, resident=resident, serial=cost.Serial())
                 for resident in (1, 2))
     assert (two < one, two == one) == (overlapped, not overlapped)
+
+
+def test_a_launch_its_multiprocessors_take_unevenly_streams_at_its_busiest_ones_share_of_the_device():
+    """A B200's memory-bound launch of 192 programs, two on some of its 148 multiprocessors and one on the
+    rest: its busiest multiprocessor streams its two programs' bytes at its share of the device's rate, a
+    half again past the whole launch's bytes at the device's rate, where 296 programs, two on every one, take
+    the device's (a decode step at 3 slices, 192 programs, ran 200 us where 4, 256, ran 164, priced alike at
+    the device bound)."""
+    target = generation.gpu_target("NVIDIA B200")
+    traffic = Work(device_bytes=1e9)
+    whole = cost.seconds(traffic, target)
+    uneven, even = (cost.launch_seconds(traffic, programs, target) for programs in (192, 296))
+    assert uneven > 1.5 * whole and whole <= even < 1.05 * whole, (uneven, even, whole)
 
 
 def test_an_h100_launchs_device_traffic_and_its_reductions_into_l2_take_their_sum():
@@ -852,7 +899,7 @@ def test_an_a100s_resident_programs_hide_a_sixth_of_each_others_issue_intervals(
     """Two programs on an A100 multiprocessor hide part of each other's issue intervals at their calibrated
     share (`Multiprocessor.resident_issue_share`): less than twice one, where none was hidden, and more than
     an H100's, which, unmeasured, hide them whole."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
 
     def held_over_alone(part: str) -> float:
         target = generation.gpu_target(part)
@@ -1208,7 +1255,7 @@ kept = {"counted": list(counted), "estimates": estimates}
 import tempfile
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import triton as plgpu_triton
-from dew.nn.kernels.templates.cost import Stated
+from dew._rime.facts import Stated
 
 row = jax.ShapeDtypeStruct((128,), jnp.float32)
 def doubled(x_ref, o_ref):

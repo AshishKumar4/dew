@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping
 from typing import NamedTuple, Protocol, runtime_checkable
 
 import jax
+import jax.extend.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax.ad_checkpoint import checkpoint_name
@@ -316,6 +317,37 @@ class ColumnLocal:
         return self.hook(*tiles)
 
 
+@dataclasses.dataclass(frozen=True)
+class PulledPrologue:
+    """`gemm._prologue_pulled`'s epilogue: the accumulator (plus a paired product's prior, the first tile,
+    where `prior`) pulled back through the prologue's `meaning` at its tiles of the rows and the sides,
+    rounded to `dtype`, one output each, and the operand it formed where `emit_operand`; a grouped call's
+    unrouted rows (`grouped`: its last tile, each row's mask) zeros, since no prologue formed them even where
+    their sides hold NaN. A value, not a closure: a lowering keyed by it holds, and a worker process takes it
+    (`tuning.lowered_once`, `dew-certify`)."""
+
+    meaning: Callable
+    dtype: jnp.dtype
+    prior: bool
+    grouped: bool
+    emit_operand: bool
+
+    def _formed(self, x, *sides):
+        return self.meaning(x.astype(self.dtype), *sides).astype(self.dtype)
+
+    def __call__(self, acc, *tiles):
+        if self.prior:
+            acc, tiles = acc + tiles[0], tiles[1:]
+        live = None
+        if self.grouped:
+            *tiles, active = tiles
+            live = active[:, None] != 0
+        operand, pull = jax.vjp(self._formed, *tiles)
+        gradients = pull(acc.astype(self.dtype))
+        outputs = (*gradients, operand) if self.emit_operand else gradients
+        return outputs if live is None else tuple(jnp.where(live, each, 0) for each in outputs)
+
+
 def column_local(hook) -> bool:
     """Whether `hook` is declared column-local (`ColumnLocal`) as a launch holds it: through the form every
     launch takes it in (`tuning.Prepared`'s source; the algebra's rewrite computes its function) and its side
@@ -376,15 +408,19 @@ def read_out(family, part: tuple[int, int], dtypes: tuple, forms: tuple, staging
                                                 local=column_local(epilogue)))
 
 
-def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
-    """Mosaic's shared scratch for the epilogue in this consumer's finish. Trace its actual chunk,
-    not the square tile used to check admission. The fork's estimator handles nested programs and
-    takes the peak of sequential operations, not one allocation per reduction or per consumer.
-    """
-    if hooks.epilogue is None or not family.reduction_scratch:
-        return 0
-    from jax._src.pallas.mosaic_gpu import lowering
+class TracedEpilogue(NamedTuple):
+    """An epilogue as its consumer's finish traces it (`traced_epilogue`)."""
 
+    jaxpr: jax_core.Jaxpr
+    arguments: tuple
+    """Its accumulators' fp32 chunks and its side tiles of the chunk's shape, as `ShapeDtypeStruct`s."""
+
+
+def traced_epilogue(hooks: Hooks, family, tile, dtypes: tuple, target) -> TracedEpilogue:
+    """`hooks`' epilogue traced at the chunk its consumer's finish reads out at `tile` (`read_out`: a share's
+    rows by the chunk's columns), its accumulators in fp32 and its side tiles of that chunk's shape, in its
+    family's layout, once a kernel call (`tuning.once_a_call`): what its shared scratch (`epilogue_scratch`)
+    and its live registers (`epilogue_live_registers`) read, never the square tile its admission checks."""
     from dew.nn.kernels import launches, tuning
     from dew.nn.kernels.templates.gemm import pricing, quantized
 
@@ -401,19 +437,76 @@ def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
                   for axes, dtype in zip(hooks.epilogue_axes, hooks.epilogue_dtypes[1:], strict=True))
     arguments = (acc,) * hooks.accumulators + sides
     layout = family.layout
-    params = family.compiled_with(approx_math=False)
-    def scratch() -> int:
+
+    def traced() -> TracedEpilogue:
         with (launches.tracing_body(interpret=False), quantized.epilogue_layout(layout)):
-            program = jax.make_jaxpr(epilogue)(*arguments)
+            return TracedEpilogue(jax.make_jaxpr(epilogue)(*arguments).jaxpr, arguments)
+
+    with generation.assumed(target):
+        return tuning.once_a_call(hooks.epilogue, ("traced_epilogue", arguments, hooks.epilogue_broadcast,
+                                                   layout), traced)
+
+
+def epilogue_scratch(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
+    """Mosaic's shared scratch for the epilogue in this consumer's finish, of its traced chunk
+    (`traced_epilogue`). The fork's estimator handles nested programs and takes the peak of sequential
+    operations, not one allocation per reduction or per consumer."""
+    if hooks.epilogue is None or not family.reduction_scratch:
+        return 0
+    from jax._src.pallas.mosaic_gpu import lowering
+
+    from dew.nn.kernels import tuning
+
+    traced = traced_epilogue(hooks, family, tile, dtypes, target)
+    params = family.compiled_with(approx_math=False)
+
+    def scratch() -> int:
         ctx = lowering.ResourceEstimatorContext(reduction_scratch_bytes=family.reduction_scratch,
                                                lowering_semantics=params.lowering_semantics,
                                                axis_names=lowering._AxisNames(("programs",), wg="wg"))
-        return lowering._estimate_resources(ctx, program.jaxpr).smem_scratch_bytes
+        return lowering._estimate_resources(ctx, traced.jaxpr).smem_scratch_bytes
 
     with generation.assumed(target):
-        key = ("epilogue_scratch", arguments, hooks.epilogue_broadcast, layout,
+        key = ("epilogue_scratch", traced.arguments, hooks.epilogue_broadcast, family.layout,
                params.lowering_semantics, family.reduction_scratch)
         return tuning.once_a_call(hooks.epilogue, key, scratch)
+
+
+def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -> int:
+    """The registers a consumer thread's epilogue program holds at once in fp32 (or wider floats) past its
+    accumulators, as Mosaic emits it (each operation over the whole chunk in turn): its traced chunk's
+    (`traced_epilogue`) live tiles at their widest point (`attention_mosaic_registers.peak_hook_tiles`), its
+    accumulators' fp32 chunks taken off (the mainloop's model holds them). Its narrower and integer tiles are
+    not counted: a quantizer's bit chains (seven int32 tiles live in an NVFP4 epilogue's trace, which ptxas
+    held in 186 registers) live an element at a time, where a pullback's fp32 values (a gate's sigmoid, read
+    by both its cotangents) live across the program. What `pricing.epilogue_registers` reads of a hook's own
+    work beside the tiles it states, on a family reading its accumulators out of tensor memory a chunk at a
+    time (tcgen05's), whose compiles measure the share ptxas holds (`pricing.TRACED_HELD`); none elsewhere,
+    its stated tiles' model alone."""
+    from dew.nn.kernels import tuning
+    from dew.nn.kernels.templates import resources
+    from dew.nn.kernels.templates.attention_mosaic_registers import peak_hook_tiles
+    from dew.nn.kernels.templates.gemm import pricing
+
+    if not family.tensor_columns(pricing.tile_columns(tile, family), 1):
+        return 0
+    traced = traced_epilogue(hooks, family, tile, dtypes, target)
+    rows, columns = traced.arguments[0].shape
+
+    def live() -> int:
+        wide = _wide_bits(peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
+        held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
+        return max(0, -(-held // (32 * resources.THREADS)))
+
+    with generation.assumed(target):
+        key = ("epilogue_live", traced.arguments, hooks.epilogue_broadcast, family.layout)
+        return tuning.once_a_call(hooks.epilogue, key, live)
+
+
+def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:
+    """The bits of `tiles` (`(rows, columns, dtype)` each) in floats of 32 bits or wider."""
+    return sum(rows * columns * jax.dtypes.itemsize_bits(dtype) for rows, columns, dtype in tiles
+               if jnp.issubdtype(dtype, jnp.floating) and jax.dtypes.itemsize_bits(dtype) >= 32)
 
 
 def hook_lowers(hook, tiles: tuple, target) -> bool:

@@ -24,7 +24,7 @@ from jax.extend.mlir.dialects import arith, memref, scf
 
 from dew.algebra import scan as prefix_scan
 from dew.nn.kernels import recurrence_algebra as algebra
-from dew.nn.kernels.templates import mosaic, native, product, resources, scan, swizzling
+from dew.nn.kernels.templates import gathered, mosaic, native, product, resources, scan, swizzling
 from dew.nn.kernels.templates.recurrence import anchored
 from dew.nn.kernels.templates.recurrence.intra import (
     _named,
@@ -158,8 +158,22 @@ def own_bands(queries, staged: tuple, betas, bands, *, products: tuple[str, ...]
     refs = tuple(ref for ref in (queries, keyed, decayed, betas, reads, bands) if ref is not None)
     # Every operand only read (`mosaic.READ`, as a launch's read-only input is declared), the bands written.
     plgpu.inline_mgpu(arg_types=(mosaic.READ,) * (len(refs) - 1) + (plgpu.RefType(),), return_type=())(
-        lambda ctx, *refs: _own_bands(*refs, products=products, unit_pairs=unit_pairs,
-                                      reads=reads is not None))(*refs)
+        OwnBands(tuple(products), unit_pairs, reads is not None))(*refs)
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnBands:
+    """`own_bands`' body (`plgpu.inline_mgpu`'s, `_own_bands`), its outputs (`products`), whether its keys
+    are unit pairs and whether it reads reads of their own its fields. A form of its own type, so a launch
+    holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    products: tuple[str, ...]
+    unit_pairs: bool
+    reads: bool
+
+    def __call__(self, ctx, *refs) -> None:
+        del ctx
+        _own_bands(*refs, products=self.products, unit_pairs=self.unit_pairs, reads=self.reads)
 
 
 def _own_bands(*refs, products: tuple[str, ...], unit_pairs: bool, reads: bool = False) -> None:
@@ -477,8 +491,22 @@ def _inverses_written(source, output: int, target, row, col, *, parts: int, stri
     its sub-chunk's diagonal block's) inverted, `(I + D)^-1` of its strict block `D` by forward substitution,
     and written to `target` at `(row, col)` across `parts` stacked `stride` rows apart: a thread a column of
     a block (`_inverted`)."""
-    inline_by_thread(source, target, row, col,
-                     functools.partial(_inverted, output=output, parts=parts, stride=stride))
+    inline_by_thread(source, target, row, col, Inverted(output, parts, stride))
+
+
+@dataclasses.dataclass(frozen=True)
+class Inverted:
+    """`_inverses_written`'s body (`intra.inline_by_thread`'s, `_inverted`), its output, parts and their
+    stride its fields."""
+
+    output: int
+    parts: int
+    stride: int
+
+    def __call__(self, ctx, source_ref, target_ref, row, col) -> None:
+        del ctx
+        _inverted(source_ref, target_ref, gathered.splat_value(row), gathered.splat_value(col),
+                  output=self.output, parts=self.parts, stride=self.stride)
 
 
 def _inverted(source_ref, target_ref, row_off, col_off, *, output: int, parts: int, stride: int) -> None:

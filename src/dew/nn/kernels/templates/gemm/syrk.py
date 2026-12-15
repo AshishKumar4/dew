@@ -26,23 +26,16 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir as mgpu_ir
 from jax.extend.mlir.dialects import arith as mgpu_arith, vector as mgpu_vector
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, grouped_launch, targets, tuning
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    mosaic,
-    outputs,
-    resources,
-    rings,
-    stores,
-    swizzling,
-)
+from dew.nn.kernels.templates import bundles, mosaic, outputs, resources, rings, stores, swizzling
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.gemm import derivation
 from dew.nn.kernels.templates.gemm.allocations import Allocations, multicast, operand_streams
 from dew.nn.kernels.templates.gemm.mosaic_gpu import APPROX_MATH, MOVES
 from dew.nn.kernels.templates.gemm.pricing import (
     TilesTemplate,
+    entry_floor,
     epilogue_registers,
     family_of,
     tile_columns,
@@ -50,7 +43,7 @@ from dew.nn.kernels.templates.gemm.pricing import (
     tiled_walk,
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, row_unit
-from dew.nn.kernels.templates.gemm.tiling import CONSUMERS, Tiles
+from dew.nn.kernels.templates.gemm.tiling import Tiles
 
 SYRK = "dew_syrk"
 """The name of a symmetric Gram/polynomial kernel (`syrk`), its producer's registers keyed by it."""
@@ -129,18 +122,26 @@ def _swizzled_columns_out(smem, dest, row_start, col_start, *, swizzle: int) -> 
     """Drain already-staged swizzled SMEM `[rows, cols]` transposed into `dest[col_start + c, row_start + r]`
     on `mma.sync` (`sm80`/`sm86`/`sm89`/`sm120`) with 0 bank conflicts and coalesced 128B global stores."""
     scalar = plgpu.Layout.WG_SPLAT(())
+    transforms = ((plgpu.PlainTransform(),) if swizzle == swizzling.UNSWIZZLED
+                  else swizzling.swizzle_transforms(smem.dtype, swizzle))
+    starts = jnp.asarray(row_start, jnp.int32), jnp.asarray(col_start, jnp.int32)
+    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar))(
+        TransposedPieces(swizzle))(smem, dest, *starts)
 
-    def emit(ctx, smem_ref, dest_ref, r_start_val, c_start_val):
+
+@dataclasses.dataclass(frozen=True)
+class TransposedPieces:
+    """`_swizzled_columns_out`'s body (`plgpu.inline_mgpu`'s, `_emit_transposed_pieces` at `swizzle`): a form
+    of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    swizzle: int
+
+    def __call__(self, ctx, smem, dest, row_start, col_start) -> None:
         del ctx
         from dew.nn.kernels.templates import gathered
 
-        _emit_transposed_pieces(smem_ref, dest_ref, gathered.splat_value(r_start_val),
-                                gathered.splat_value(c_start_val), swizzle=swizzle)
-
-    transforms = ((plgpu.PlainTransform(),) if swizzle == swizzling.UNSWIZZLED
-                  else swizzling.swizzle_transforms(smem.dtype, swizzle))
-    plgpu.inline_mgpu(arg_types=(plgpu.RefType(transforms), plgpu.RefType(), scalar, scalar))(emit)(
-        smem, dest, jnp.asarray(row_start, jnp.int32), jnp.asarray(col_start, jnp.int32))
+        _emit_transposed_pieces(smem, dest, gathered.splat_value(row_start), gathered.splat_value(col_start),
+                                swizzle=self.swizzle)
 
 
 def _store_transposed_vec4(base, element, row_stride: int, col_stride: int, dest_row, dest_col, words,
@@ -543,7 +544,8 @@ def syrk_launch_of(tiles: Tiles, shape: tuple[int, int, int], dtype, out_dtype, 
     most = min(shared // ((tiles.block_m + tiles.block_n) * tiles.block_k), max(2, steps))
     most = family.ring_slots or most
     regs = syrk_registers(tiles, dtype, out_dtype, transpose=transpose, polynomial=polynomial, target=target)
-    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK))
+    return resources.Launch(scope, tiles.warpgroups, regs, most=most, producer=tiles.producers.of(SYRK),
+                            entry=entry_floor(tiles, family))
 
 
 def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transpose: bool = False,
@@ -565,7 +567,7 @@ def derive_syrk(shape: tuple[int, int, int], dtype, out_dtype, target, *, transp
     multiprocessors = target.multiprocessors or 1
     for tried in (tried for layouts in groups for tried in derivation.paired_first(layouts, m)):
         family0 = tried[0]
-        super_unit = family0.role_rows * min(family0.consumers, CONSUMERS) * family0.cluster
+        super_unit = family0.role_rows * family0.consumers * family0.cluster
         base_unit = math.lcm(family0.role_rows, family0.column_unit(dtype))
         align = min(super_unit, max(base_unit, 1 << max(0, m - 1).bit_length()))
         align = whole(align, base_unit)

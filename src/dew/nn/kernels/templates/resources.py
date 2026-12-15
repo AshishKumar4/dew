@@ -10,6 +10,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Hashable, Mapping, Sequence
+from fractions import Fraction
 from typing import TYPE_CHECKING, NamedTuple, Protocol, Self
 
 import jax
@@ -18,11 +19,10 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime.facts import Multiprocessor, itemsize_bits, stored_bytes
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.cost import itemsize_bits, stored_bytes
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget
@@ -485,8 +485,13 @@ def raised_registers(consumers: int, programs: int = 1, producer: int | None = N
     lowers to `producer` a thread (`producer_floor`, a model's own where it states another,
     `RegisterModel.cap`) and the `joined` roles: `role_registers` of the consumers' equal weights beside
     theirs (one consumer's 248 at one program and 232 at two; two consumers' 240 at one)."""
-    weights = (1,) * consumers + tuple(weight for weight, count in joined for _ in range(count))
-    return role_registers((*weights, 0), programs, floor=producer)[0]
+    return role_registers(_raised_weights(consumers, joined), programs, floor=producer)[0]
+
+
+def _raised_weights(consumers: int, joined: JoinedShares) -> tuple[float, ...]:
+    """The weights of a program of `consumers` consumer warpgroups beside the `joined` roles and its producer
+    (`raised_registers`'s split)."""
+    return (*(1,) * consumers, *(weight for weight, count in joined for _ in range(count)), 0)
 
 
 def joined_warpgroups(joined: JoinedShares) -> int:
@@ -496,15 +501,25 @@ def joined_warpgroups(joined: JoinedShares) -> int:
 
 def role_registers(weights: tuple[float, ...], programs: int = 1,
                    floor: int | None = None) -> tuple[int, ...]:
-    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_registers`
+    """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg: `_role_split`
     on the multiprocessor the launches derive for (`facts`), the floor a producer lowers to `producer_floor`
-    where none is given."""
-    return _role_registers(weights, programs, producer_floor() if floor is None else floor, facts())
+    where none is given; refused where no split holds."""
+    floor = producer_floor() if floor is None else floor
+    if (split := _role_split(weights, programs, floor, facts())) is None:
+        raise ValueError(f"warpgroups of weights {weights} at floor {floor} split past setmaxnreg's range or "
+                         f"the {entry_registers(len(weights), programs)} registers a thread launches with")
+    return split
+
+
+def role_split_holds(weights: tuple[float, ...], programs: int = 1, floor: int | None = None) -> bool:
+    """Whether a program's warpgroups of `weights` split its registers at `programs` a multiprocessor
+    (`role_registers`, which refuses a split that does not)."""
+    return _role_split(weights, programs, producer_floor() if floor is None else floor, facts()) is not None
 
 
 @functools.lru_cache(maxsize=1024)
-def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
-                    multiprocessor: Multiprocessor) -> tuple[int, ...]:
+def _role_split(weights: tuple[float, ...], programs: int, floor: int,
+                multiprocessor: Multiprocessor) -> tuple[int, ...] | None:
     """The registers a thread of each of a program's warpgroups is moved to by setmaxnreg
     (`handoffs.Schedule`'s roles), `programs` programs held by a multiprocessor at once: a warpgroup of weight
     0 lowers to `floor` (`producer_floor`), and the rest of the program's launch pool is shared among the
@@ -513,12 +528,19 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
     between a program's warps and never past ("The total number of registers allocated to all warps in the CTA
     cannot exceed the initial CTA launch", NVIDIA forums 302068): four consumers' 640 threads launch at 96 a
     thread, so they hold 104, where the multiprocessor's share would ask 112 and wait for registers no warp
-    gives back."""
+    gives back. Each warpgroup moves one way from the entry share to its own budget (`handoffs.Schedule.run`:
+    setmaxnreg.inc to one at or above it, .dec to one below, PTX ISA 9.7.21.5), a lowered warpgroup's
+    `floor` too, above the entry share where its warps hold more; None where no split holds: a share off
+    setmaxnreg's steps or outside its range, or the budgets past the pool."""
     # The facts `role_registers` keys this call on are the context's (`facts`), which `raise_ceiling` and
     # `entry_registers` read.
-    step, ceiling = multiprocessor.raises().step, raise_ceiling()
-    pool = (entry_registers(len(weights), programs) * len(weights) - floor * weights.count(0)) * THREADS
-    raised = {index: weight for index, weight in enumerate(weights) if weight}
+    steps, ceiling, entry = multiprocessor.raises(), raise_ceiling(), entry_registers(len(weights), programs)
+    step = steps.step
+    pool = (entry * len(weights) - floor * weights.count(0)) * THREADS
+    # Each weight as the ratio of small counts it states (a dQ reader's 64 of a consumer's 144), so a share
+    # its budget derives exactly is not floored a step short by a float's last place.
+    raised = {index: Fraction(weight).limit_denominator(1 << 16)
+              for index, weight in enumerate(weights) if weight}
     held = {}
     while raised:
         share = pool // (sum(raised.values()) * THREADS)
@@ -530,7 +552,11 @@ def _role_registers(weights: tuple[float, ...], programs: int, floor: int,
             held[index] = ceiling
             pool -= ceiling * THREADS
             del raised[index]
-    return tuple(held.get(index, floor) for index in range(len(weights)))
+    budgets = tuple(held.get(index, floor) for index in range(len(weights)))
+    if (sum(budgets) > entry * len(weights)
+            or any(budget % step or not steps.lowest <= budget <= steps.highest for budget in budgets)):
+        return None
+    return budgets
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,7 +695,7 @@ def _producer_registers(groups: int, raised: int, producer: int | None) -> int:
 
 
 def register_programs(family: "Family", consumers: int, registers: int | None = None,
-                      producer: int | None = None, joined: tuple = ()) -> int:
+                      producer: int | None = None, joined: tuple = (), moves: bool | None = None) -> int:
     """Bound residency by thread slots and rounded allocation before pricing role transfers.
     A configuration still has to fit the hardware cap at that residency, including joined roles."""
     if not family.budgets_registers:
@@ -682,8 +708,22 @@ def register_programs(family: "Family", consumers: int, registers: int | None = 
     most = resident_warpgroups() // groups
     if held:
         most = min(most, facts().registers // held)
-    return next((n for n in range(most, 0, -1)
-                 if need <= family.registers(consumers, n, producer, joined=joined)), 0)
+    needs = [*(role.registers for role, _ in joined if role.registers is not None), floor]
+
+    def holds(n: int) -> bool:
+        # A residency whose entry share holds every role's need runs every warpgroup there, moving none
+        # (`moves_registers`), whatever a split would give, and a launch forcing none takes no other; one past
+        # it moves registers, which only a split of its roles that holds (`role_split_holds`: a producer's
+        # floor past what its pool leaves the consumers, a joined role's share below setmaxnreg's least hold
+        # none) can, as a launch forcing moves does; a program with no producer splits nothing.
+        entry = entry_registers(groups, n)
+        unmoved = need <= entry and all(held <= entry for held in needs)
+        if moves is False or (moves is None and floor and unmoved):
+            return unmoved
+        return ((not floor or role_split_holds(_raised_weights(consumers, shares), n, producer))
+                and need <= family.registers(consumers, n, producer, joined=joined))
+
+    return next((n for n in range(most, 0, -1) if holds(n)), 0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -766,17 +806,20 @@ def stated_producer(registers: int | None, warpgroups: int, consumers: int, prog
     return None
 
 
-def moves_registers(registers: int | None, warpgroups: int, consumers: int, programs: int = 1) -> bool:
-    """Whether a program of `warpgroups` warpgroups, `consumers` of them its compute roles and `programs` of
-    it a multiprocessor at once, moves registers from its producer to its consumers (setmaxnreg,
-    `handoffs.Schedule.run`): where it has a producer and its consumer thread's `registers` pass the
-    program's entry share (`entry_registers`), or are unstated. A move that buys nothing holds the values
+def moves_registers(registers: int | None, warpgroups: int, consumers: int, programs: int = 1,
+                    needs: Collection[int] = ()) -> bool:
+    """Whether a program of `warpgroups` warpgroups, `consumers` of them its raised roles and `programs` of
+    it a multiprocessor at once, moves registers between its roles (setmaxnreg, `handoffs.Schedule.run`):
+    where it has a producer and its consumer thread's `registers` pass the program's entry share
+    (`entry_registers`), or are unstated, or a joined role's own `needs` pass it (a dQ reader holding its
+    block of dQ twice, `handoffs.Role.registers`). A move that buys nothing holds the values
     formed both sides of the producer's drop across it: a B200's d256 forward over two rows, its consumers
     needing 154 of the 168 a thread launches with, spilled its row's 64-bit offset at the drop under ptxas
     12.9 and held it with no register moved."""
     if warpgroups <= consumers:
         return False
-    return registers is None or registers > entry_registers(warpgroups, programs)
+    entry = entry_registers(warpgroups, programs)
+    return registers is None or registers > entry or any(need > entry for need in needs)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -805,7 +848,7 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
         groups = family.warpgroups(consumers, joined=joined)
         shares = family.joined_shares(joined)
         raised = consumers + joined_warpgroups(shares)
-        most = family.programs(consumers, live, producer, joined=joined)
+        most = family.programs(consumers, live, producer, joined=joined, moves=moves)
         if shared is not None:
             most = shared_programs(most, shared, targets.shared_budget(target))
         if tmem:
@@ -816,7 +859,11 @@ def register_model(family: "Family", consumers: int, registers: StatedRegisters,
         if not family.issues_in_consumers and entry_registers(groups, programs) >= raise_ceiling():
             moves = False
         elif moves is None:
-            moves = moves_registers(live, groups, raised, programs)
+            # The joined roles' needs where they state them, and the lowered warpgroup's floor, which a
+            # move raises past the entry share where its warps hold more (a fused pair's issuer).
+            needs = [role.registers for role, _ in joined if role.registers is not None]
+            moves = moves_registers(live, groups, raised, programs,
+                                    needs=[*needs, producer] if producer is not None else needs)
         floor = _producer_registers(groups, raised, producer)
         budget = family.registers(consumers, producer=producer, joined=joined)
         return RegisterModel(live, budget, consumers, most, family.register_step, floor, shared, family,

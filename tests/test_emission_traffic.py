@@ -14,10 +14,10 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime.facts import Stated
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import emission, mosaic
-from dew.nn.kernels.templates.cost import Stated
 
 
 def _row_kernel(body, dtype=jnp.float32, elements: int = 128):
