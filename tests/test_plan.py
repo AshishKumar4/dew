@@ -68,6 +68,29 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
         assert FitSearch.freed(search, "with", "without") is drop
 
 
+def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_bank():
+    """Dropping a step's narrow copies frees the casts its update makes them by (`COPIES_SCOPE`) alone: the
+    step reads each master through a cast held whole in the bank's place (`NARROW_READ`), so a miss short of
+    more than those casts is one the release cannot clear (`FitSearch.copies_short`), however large the bank
+    beside them; one the casts cover the release may clear."""
+    from types import SimpleNamespace
+
+    from dew.nn.protocols import COPIES_SCOPE
+    from dew.training.memory import LiveSet
+    from dew.training.planning import FitSearch
+
+    def short(miss: int) -> bool:
+        probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
+        search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
+        return FitSearch.copies_short(search, "start")
+
+    assert short(100), "an 800-byte bank beside 30 bytes of casts clears no 100-byte miss"
+    assert not short(20)
+
+
 def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_them():
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
