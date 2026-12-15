@@ -15,6 +15,7 @@ import kernel_compile as kc
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from process_support import fresh
 
 from dew.nn.kernels import gemm, generation, tuning
 from dew.nn.kernels.templates import lowering_workers, report
@@ -200,6 +201,26 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu(tm
     sent was lowered again."""
     told = _told_by_fresh_workers(tmp_path, 1024, assumed=False)
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+
+
+_PRICED_AFTER = """
+import json, sys
+if sys.argv[1] == "pallas first":
+    from jax.experimental import pallas
+import dew._cache
+from jax.experimental import pallas
+from dew.nn.kernels import options
+print(json.dumps(repr(options.price_context())))
+"""
+
+
+def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_imported_first():
+    """The context a kernel is named in (`options.price_states`) in a process that imported Pallas before
+    Dew, whose states JAX placed before Dew's contexts, and in one that imported it after, as a lowering
+    worker does: one context. Each state read by its place, every kernel a worker lowered for a parent that
+    imported Pallas first was named apart from its parent's and lowered again (a cold MLA step's 42)."""
+    first, after = (fresh(_PRICED_AFTER, order) for order in ("pallas first", "dew first"))
+    assert first == after != "None"
 
 
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():

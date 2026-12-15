@@ -533,28 +533,37 @@ UNPRICED_STATES: set[int] = set()
 `priced`): a model's placement, remat and projection roles, which its code reads as it chooses its launches
 and no launch's body reads, so a kernel launched alike under two of them is one kernel."""
 
+STATE_LABELS: dict[int, str] = {}
+"""Each of Dew's contexts (`_CONTEXTS`) by its place in JAX's trace context, as a price states it
+(`dew.nn.kernels.options.price_states`): by its order among them, the same in every process. JAX names every
+user context alike ("user_context"), and places each state at its registration, so a process that imported
+Pallas before Dew placed its states before Dew's contexts and a lowering worker after them: named by place,
+every kernel a worker lowered was named apart from its parent's and lowered again."""
+
 
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
-    registered, so the contexts a trace reads are carried whole to a trace in another thread (`carried`):
-    each holds per thread, which a copied context does not carry. One not `priced` is left out of a price's
-    and a kernel's name's context (`UNPRICED_STATES`), found at its place by a value of its own."""
+    registered (`_registered`)."""
     context = jax.make_user_context(default_value)
-    _CONTEXTS.append(context)
-    if not priced:
-        _unpriced(context)
+    _registered(context, priced=priced)
     return context
 
 
-def _unpriced(context) -> None:
-    """`context`, a JAX user context, left out of a price's and a kernel's name's context
-    (`UNPRICED_STATES`), found at its place in JAX's trace context by a value of its own."""
+def _registered(context, *, priced: bool) -> None:
+    """`context`, a JAX user context of Dew's or of a library Dew carries, carried whole to a trace in
+    another thread (`_CONTEXTS`, `carried`: each holds per thread, which a copied context does not carry) and
+    labeled at its place in JAX's trace context (`STATE_LABELS`), found there by a value of its own. One not
+    `priced` is left out of a price's and a kernel's name's context (`UNPRICED_STATES`)."""
     from jax._src import config as jax_config
 
     marker = object()
     with context(marker):
         states = jax_config.trace_context()
-    UNPRICED_STATES.add(next(at for at, value in enumerate(states) if value is marker))
+    at = next(at for at, value in enumerate(states) if value is marker)
+    STATE_LABELS[at] = f"dew context {len(_CONTEXTS)}"
+    _CONTEXTS.append(context)
+    if not priced:
+        UNPRICED_STATES.add(at)
 
 
 KERNEL_TUNES = _context(0, priced=False)
@@ -933,9 +942,7 @@ def _tokamax_contexts() -> None:
     # An assumed GPU lifts tokamax's host check. Carry its JAX context into compiler threads,
     # including the default sentinel where no target is assumed. No kernel's body reads it, so no price or
     # kernel's name states it: a GPU's own unassumed lowering and an assumption of it name kernels alike.
-    cross_compile = importlib.import_module("tokamax._src.config").cross_compile.config
-    _CONTEXTS.append(cross_compile)
-    _unpriced(cross_compile)
+    _registered(importlib.import_module("tokamax._src.config").cross_compile.config, priced=False)
     importlib.import_module("tokamax._src.contexts")
 
 
