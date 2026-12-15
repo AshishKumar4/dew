@@ -283,8 +283,8 @@ def _inverted(order: jax.Array) -> jax.Array:
 
 @dataclasses.dataclass(frozen=True)
 class RoutedCase:
-    """A routed sum as its selector reads it (`ROUTED`): whether Pallas lowers the rows' launches for the
-    target (`placed`), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a
+    """A routed sum as its selector reads it (`ROUTED`): whether the target is a CUDA GPU the rows' launches
+    lower for (`placed`), whether every device reads the routes whole (`whole`: no mesh axis splits them, as a
     token's table reads its rows across one), and the rows' dtype."""
 
     placed: bool
@@ -295,9 +295,9 @@ class RoutedCase:
 ROUTED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
 """The rows the routed sums' launches read (`rows.gather_sum`, `rows.gather_dot`)."""
 
-ROUTED_SUPPORTS = (
+ROUTED_SUPPORTS: tuple[Requirement[RoutedCase], ...] = (
     Requirement('capability', lambda case: case.placed,
-                "the rows' launches need a GPU Pallas lowers for (`generation.triton_runs`)", row=INHERENT),
+                "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
     Requirement('placement', lambda case: case.whole,
                 "a mesh axis splits the routes, across which a token's table reads its rows", row=INHERENT),
     Requirement('dtype', lambda case: case.dtype in ROUTED_DTYPES,
@@ -318,7 +318,7 @@ routes' reverse (`_routes_pulled`), the combine (`_combined_value`) and its weig
 def _routed_launch(rows: jax.Array, *operands: jax.Array) -> bool:
     """Whether a routed sum over `rows` (and its table and weights, `operands`) runs on the rows' launch, as
     its selector decides (`ROUTED`), its route reported."""
-    case = RoutedCase(generation.triton_runs(), launched_whole(rows, *operands), jnp.dtype(rows.dtype))
+    case = RoutedCase(generation.cuda_at_least(8, 0), launched_whole(rows, *operands), jnp.dtype(rows.dtype))
     return select(ROUTED, case).kernel == 'pallas'
 
 
