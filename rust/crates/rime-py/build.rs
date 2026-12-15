@@ -182,6 +182,19 @@ fn push_file(root: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+fn collect_crate(root: &Path, crate_name: &str, out: &mut Vec<(String, PathBuf)>) {
+    let src_dir = root.join("crates").join(crate_name).join("src");
+    if !src_dir.is_dir() {
+        return;
+    }
+    push_file(root, &format!("crates/{crate_name}/Cargo.toml"), out);
+    collect_files(root, &src_dir, out);
+    let data_dir = root.join("crates").join(crate_name).join("data");
+    if data_dir.is_dir() {
+        collect_files(root, &data_dir, out);
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let rust_root = manifest_dir
@@ -194,44 +207,14 @@ fn main() {
     push_file(&rust_root, "Cargo.toml", &mut algebra_files);
     push_file(&rust_root, "Cargo.lock", &mut algebra_files);
     for crate_name in ["rime-algebra", "rime-facts", "rime-canon"] {
-        push_file(
-            &rust_root,
-            &format!("crates/{crate_name}/Cargo.toml"),
-            &mut algebra_files,
-        );
-        collect_files(
-            &rust_root,
-            &rust_root.join("crates").join(crate_name).join("src"),
-            &mut algebra_files,
-        );
-        let data_dir = rust_root.join("crates").join(crate_name).join("data");
-        if data_dir.is_dir() {
-            collect_files(&rust_root, &data_dir, &mut algebra_files);
-        }
+        collect_crate(&rust_root, crate_name, &mut algebra_files);
     }
-    push_file(
-        &rust_root,
-        "crates/rime-py/src/algebra_py.rs",
-        &mut algebra_files,
-    );
-    push_file(
-        &rust_root,
-        "crates/rime-py/src/facts_py.rs",
-        &mut algebra_files,
-    );
+    push_file(&rust_root, "crates/rime-py/src/algebra_py.rs", &mut algebra_files);
+    push_file(&rust_root, "crates/rime-py/src/facts_py.rs", &mut algebra_files);
 
     let mut all_files = algebra_files.clone();
     for crate_name in ["rime-ptx", "rime-ffi"] {
-        push_file(
-            &rust_root,
-            &format!("crates/{crate_name}/Cargo.toml"),
-            &mut all_files,
-        );
-        collect_files(
-            &rust_root,
-            &rust_root.join("crates").join(crate_name).join("src"),
-            &mut all_files,
-        );
+        collect_crate(&rust_root, crate_name, &mut all_files);
     }
     push_file(&rust_root, "crates/rime-py/Cargo.toml", &mut all_files);
     push_file(&rust_root, "crates/rime-py/build.rs", &mut all_files);

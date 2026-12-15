@@ -35,6 +35,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import overload
 
+import _rime
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import SeededModule, Walk
@@ -202,6 +203,7 @@ def whole_digest() -> str:
                 digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
     except _Untied as untied:
         return _untied_digest(str(untied))
+    digest.update(f"_rime\0{_rime_source_digest()}\0".encode())
     return digest.hexdigest()
 
 
@@ -213,12 +215,28 @@ def _untied_digest(why: str) -> str:
     return hashlib.sha256(b"untied\0" + os.urandom(16)).hexdigest()
 
 
+def _rime_source_digest() -> str:
+    """Content-derived SHA-256 digest of the compiled Rust sources baked into `_rime`."""
+    return _rime.RIME_SOURCE_DIGEST
+
+
 def _digest(modules: Collection[str]) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
-    (`_contents`): the files of `modules` alone are read."""
+    (`_contents`): the files of `modules` alone are read, plus `_rime`'s build-time Rust source
+    digest whenever the closure reaches `dew._rime` or imports `_rime`."""
     digest = hashlib.sha256()
+    uses_rime = False
     for module in sorted(modules):
-        digest.update(f"{_TREE[module]}\0{_contents(module)}\0".encode())
+        relative = _TREE[module]
+        digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
+        if not uses_rime and (
+            module == "dew._rime"
+            or module.startswith("dew._rime.")
+            or b"import _rime" in _read(relative)
+        ):
+            uses_rime = True
+    if uses_rime:
+        digest.update(f"_rime\0{_rime_source_digest()}\0".encode())
     return digest.hexdigest()
 
 

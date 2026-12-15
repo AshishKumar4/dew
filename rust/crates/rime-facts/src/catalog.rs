@@ -262,11 +262,15 @@ impl TargetSpec {
         architecture_for(&self.generation).unwrap_or_else(Architecture::empty)
     }
 
+    pub fn part_key<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a str> {
+        map.keys()
+            .filter(|prefix| self.device_kind.starts_with(prefix.as_str()))
+            .max_by_key(|prefix| prefix.len())
+            .map(String::as_str)
+    }
+
     pub fn part_lookup<'a, T>(&self, map: &'a BTreeMap<String, T>) -> Option<&'a T> {
-        map.iter()
-            .filter(|(prefix, _)| self.device_kind.starts_with(prefix.as_str()))
-            .max_by_key(|(prefix, _)| prefix.len())
-            .map(|(_, val)| val)
+        self.part_key(map).and_then(|key| map.get(key))
     }
 
     pub fn peaks(&self) -> Option<&BTreeMap<String, f64>> {
@@ -384,9 +388,14 @@ impl TargetSpec {
         if self.is_tpu()
             && let Some(scoped) = arch.legality.scoped_vmem
         {
-            return self.kernel_vmem().unwrap_or(scoped);
+            return self
+                .kernel_vmem()
+                .filter(|&v| v != 0)
+                .unwrap_or(scoped);
         }
-        self.shared_limit.unwrap_or(SHARED_BUDGET as i64)
+        self.shared_limit
+            .filter(|&v| v != 0)
+            .unwrap_or(SHARED_BUDGET as i64)
     }
 
     pub fn tensor_rate(&self, mode: &str) -> Option<f64> {

@@ -463,3 +463,46 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         counted = emission.emitted(body, 1, "wg", forms=op_work.APPROXIMATE_FORMS)
         assert counted.fixed.unpriced_operations == 0.0
         assert counted.tiled.unpriced_operations == 0.0
+
+
+def test_rime_source_digest_in_code_digest_and_target_handle_single_owner(monkeypatch) -> None:
+    """`dew._code.code_digest` includes `_rime`'s content-derived Rust source digest, and
+    `GpuTarget` delegates `part`/`memory_rate`/`tensor_rate`/`shared_budget` to one Rust owner."""
+    import _rime
+    from dew import _code
+    from dew.algebra.stored import DERIVING
+
+    assert len(_rime.RIME_SOURCE_DIGEST) == 64
+    int(_rime.RIME_SOURCE_DIGEST, 16)
+    assert len(_rime.RIME_ALGEBRA_SOURCE_DIGEST) == 64
+
+    before_targets = _code.code_digest("dew.nn.kernels.targets")
+    before_stored = _code.code_digest("dew.algebra.derive", within=DERIVING)
+    before_whole = _code.whole_digest()
+    before_pure = _code.code_digest("dew._records")
+
+    _code._closure_digest.cache_clear()
+    _code.code_digest.cache_clear()
+    _code.whole_digest.cache_clear()
+    monkeypatch.setattr(_code, "_rime_source_digest", lambda: "0" * 64)
+    try:
+        assert _code.code_digest("dew.nn.kernels.targets") != before_targets
+        assert _code.code_digest("dew.algebra.derive", within=DERIVING) != before_stored
+        assert _code.whole_digest() != before_whole
+        assert _code.code_digest("dew._records") == before_pure
+    finally:
+        _code._closure_digest.cache_clear()
+        _code.code_digest.cache_clear()
+        _code.whole_digest.cache_clear()
+
+    h100 = targets.TARGETS["sm90"]
+    handle = h100._rime_handle
+    assert h100.memory_rate == handle.memory_rate()
+    assert h100.loaded_clock_hz == handle.loaded_clock_hz()
+    assert h100.tensor_rate("16bit") == handle.tensor_rate("16bit")
+    assert targets.shared_budget(h100) == handle.shared_budget()
+    zero_limit = dataclasses.replace(h100, shared_limit=0)
+    assert targets.shared_budget(zero_limit) == targets.SHARED_BUDGET
+    assert zero_limit._rime_handle.shared_budget() == targets.SHARED_BUDGET
+    assert not hasattr(targets.GpuTarget, "_part")
+    assert not hasattr(targets.GpuTarget, "_measured_or")

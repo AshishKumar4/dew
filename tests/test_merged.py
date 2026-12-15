@@ -596,8 +596,8 @@ def test_a_mosaic_merge_reuses_inline_bodies_and_matches_two_role_pricing():
         return [eq.params["mgpu_fn"] for eq in programs.equations(body) if eq.primitive.name == "inline_mgpu"]
 
     def emitted_fields(work: cost.Work, template_work: cost.Work) -> cost.Work:
-        return dataclasses.replace(
-            work, device_bytes=template_work.device_bytes, l2_bytes=template_work.l2_bytes,
+        return work.replace(
+            device_bytes=template_work.device_bytes, l2_bytes=template_work.l2_bytes,
             kernels=template_work.kernels, span=template_work.span, chains=work.chains[:-1])
 
     first, second = inline_fns(), inline_fns()

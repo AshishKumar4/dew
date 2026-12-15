@@ -1401,6 +1401,70 @@ impl PyTargetHandle {
         }
     }
 
+    fn measured_key(&self) -> Option<&str> {
+        self.spec.part_key(&self.spec.measured)
+    }
+
+    fn clocked_key(&self) -> Option<&str> {
+        self.spec.part_key(&self.spec.clocked)
+    }
+
+    fn peaks_key(&self) -> Option<&str> {
+        self.spec.part_key(&self.spec.dense_peaks)
+    }
+
+    fn host_link_rate(&self) -> Option<f64> {
+        self.spec.host_link_rate()
+    }
+
+    fn memory_rate(&self) -> Option<f64> {
+        self.spec.memory_rate()
+    }
+
+    fn loaded_clock_hz(&self) -> Option<f64> {
+        self.spec.loaded_clock_hz()
+    }
+
+    fn l2_rate(&self) -> Option<f64> {
+        self.spec.l2_rate()
+    }
+
+    fn copy_latency(&self) -> Option<(f64, f64)> {
+        self.spec.copy_latency()
+    }
+
+    fn fixed_seconds(&self) -> Option<f64> {
+        self.spec.fixed_seconds()
+    }
+
+    fn launch_seconds(&self) -> Option<f64> {
+        self.spec.launch_seconds()
+    }
+
+    fn summed_walks(&self) -> bool {
+        self.spec.summed_walks()
+    }
+
+    fn handoff_seconds(&self) -> Option<f64> {
+        self.spec.handoff_seconds()
+    }
+
+    fn reference_workspace(&self) -> Option<i64> {
+        self.spec.reference_workspace()
+    }
+
+    fn accurate_exp(&self) -> bool {
+        self.spec.accurate_exp()
+    }
+
+    fn shared_budget(&self) -> i64 {
+        self.spec.shared_budget()
+    }
+
+    fn tensor_rate(&self, mode: &str) -> Option<f64> {
+        self.spec.tensor_rate(mode)
+    }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self.spec)
     }
