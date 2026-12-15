@@ -487,16 +487,18 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
         np.testing.assert_array_equal(np.asarray(got), np.sum([leaves[index] for leaves in alone], axis=0))
 
 
+@pytest.mark.parametrize("widths", [(128, 256), (576, 576)], ids=["whole tiles", "padded tiles"])
 @pytest.mark.parametrize("transpose", [True, False], ids=["along rows", "along width"])
 @pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
-def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled, transpose):
+def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled, transpose, widths):
     """`MxFp8.concatenated`: matrices' quantizations (each block its own) joined, transposed along their rows,
     else along their depth (a rows' gradient's product's), bitwise the quantization of the matrices side by
     side, scales in rows or in their tiles, one master fp32 beside a bf16 one, both rounded to bf16; refused
-    where their scales lie unalike."""
+    where their scales lie unalike. Two 576-wide matrices' tiles pad the axis they join on (576 rows to
+    640, eighteen scales a row to twenty), which no joined tile holds (row 17014)."""
     rng = np.random.default_rng(41)
-    gate = jnp.asarray(rng.standard_normal((2, 256, 128)), jnp.float32)
-    up = jnp.asarray(rng.standard_normal((2, 256, 256)), jnp.bfloat16)
+    gate = jnp.asarray(rng.standard_normal((2, 256, widths[0])), jnp.float32)
+    up = jnp.asarray(rng.standard_normal((2, 256, widths[1])), jnp.bfloat16)
 
     def quantized(x, *, tiled=tiled):
         return formats.MxFp8.quantized(x, transpose=transpose, rounded_to=jnp.bfloat16, tiled=tiled)

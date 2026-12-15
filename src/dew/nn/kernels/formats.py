@@ -576,21 +576,25 @@ class MxFp8:
         their depths (one count of rows): each block's codes and scale its own, so a quantization of several
         sources joined is their quantizations' (matrices side by side along their columns, quantized
         transposed or along their width), joined after quantizing rather than before. Tiled scales joined
-        at their tiles (`tiled`), every part's but the last whole along the joined axis."""
+        at their tiles (`tiled`) where every part's but the last is whole tiles along the joined axis; else
+        in rows, each part's tiles' padding dropped (`scales_in_rows`), and laid in tiles again (row 17014:
+        two 576-row operands, the first's scale rows padded to 640, are 1152 rows of whole tiles)."""
         if len({part.tiled for part in parts}) != 1:
             raise ValueError("operands joined lay their scales alike (`MxFp8.tiled`)")
         if len(parts) == 1:
             return parts[0]
         tiled = parts[0].tiled
-        # Every part but the last whole tiles along the joined axis: a padded tile there would lie inside the
-        # joined operand; the other axis's padding, common to them all, the decoder drops.
         axis = 1 if depth else 0
-        extents = [scale_extents(part) for part in parts]
-        if tiled and any(_tiled_extents(*each)[axis] != each[axis] for each in extents[:-1]):
-            raise ValueError(f"operands of scales {extents} pad their tiles along the axis they join on")
         codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
-        return cls(jnp.concatenate([part.codes for part in parts], axis=codes),
-                   jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
+        joined = jnp.concatenate([part.codes for part in parts], axis=codes)
+        extents = [scale_extents(part) for part in parts]
+        # A part's tile padding along the joined axis would lie inside the joined operand: such scales are
+        # joined in rows and tiled again. The other axis's padding, common to every part, joins at the
+        # tiles, and the decoder drops it.
+        if tiled and any(_tiled_extents(*each)[axis] != each[axis] for each in extents[:-1]):
+            rows = [scales_in_rows(part.scales, each) for part, each in zip(parts, extents, strict=True)]
+            return cls(joined, scales_in_tiles(jnp.concatenate(rows, axis=codes)), tiled)
+        return cls(joined, jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
 
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
