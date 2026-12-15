@@ -518,15 +518,17 @@ def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
-def test_a_gated_experts_pullback_is_a_blackwell_down_projections_epilogue():
+def test_a_gated_experts_pullback_runs_apart_from_a_down_projection_whose_tile_its_registers_cannot_hold():
     """`gemm._prologue_pulled` (row 16796): a gated experts layer's down projection's input gradient (a step's
-    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue on
-    a B200 and a B300, its side tiles staged a read-out chunk at a time (`allocations.side_columns`), its
-    tile the plain product's; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile
-    falls to 128 x 128 and the pullback runs apart."""
+    196608 routed rows over 256 experts of 2048 to 512) takes its gated product's pullback as its epilogue
+    only at the plain product's tile, where its register model holds it (`pricing.READ_OUTS_HELD`): on a
+    B200 and a B300 that tile is the pair's, whose CTA reads four chunks out, ptxas holding two at once, and
+    the pullback there spilled 224 to 308 bytes past 255 registers at five to seven live tiles a chunk, so it
+    runs apart; on an H100, whose sides it stages whole beside its walk, the 128 x 256 tile falls to
+    128 x 128 and the pullback runs apart."""
     pulled = {target: [call["hooks"].epilogue is not None for call in _down_input_gradients(target)]
               for target in ("sm90", "sm100", "sm103")}
-    assert pulled == {"sm90": [False], "sm100": [True], "sm103": [True]}, pulled
+    assert pulled == {"sm90": [False], "sm100": [False], "sm103": [False]}, pulled
 
 
 def test_cutlass_eligibility_reads_the_wheels_dispatch_for_a_gpu_no_target_names():

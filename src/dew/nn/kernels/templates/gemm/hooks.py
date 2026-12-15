@@ -465,14 +465,14 @@ def epilogue_live_registers(hooks: Hooks, family, tile, dtypes: tuple, target) -
     def live() -> int:
         wide = _wide_bits(peak_hook_tiles(traced.jaxpr, (rows, columns), chunk=columns))
         held = wide - hooks.accumulators * rows * columns * jax.dtypes.itemsize_bits(jnp.float32)
-        # A tile's chunks read out in turn, ptxas interleaving them: its chunk's traced values held across the
-        # tile's columns (`pricing.tile_columns`: a pair's CTA all the pair's columns of its rows).
-        held *= pricing.tile_columns(tile, family) // columns
         return max(0, -(-held // (32 * resources.THREADS)))
 
     with generation.assumed(target):
         key = ("epilogue_live", traced.arguments, hooks.epilogue_broadcast, family.layout)
-        return tuning.once_a_call(hooks.epilogue, key, live)
+        chunk = tuning.once_a_call(hooks.epilogue, key, live)
+    # The tile's chunks read out in turn, the next beside the one its program runs on (`pricing.tile_columns`:
+    # a pair's CTA's all the pair's columns of its rows).
+    return chunk * min(pricing.tile_columns(tile, family) // columns, pricing.READ_OUTS_HELD)
 
 
 def _wide_bits(tiles: tuple[tuple[int, int, jnp.dtype], ...]) -> int:

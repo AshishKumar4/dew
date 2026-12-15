@@ -6,6 +6,7 @@ wave (`balanced_tail`, `handoff_steps`, `fixes_up`)."""
 
 import contextlib
 import dataclasses
+import fractions
 import functools
 import math
 import operator
@@ -669,16 +670,20 @@ def hook_chunk(family: mosaic.Family, share: int, columns: int, dtypes: tuple = 
     return chunk if chunk < native and native % chunk == 0 else native
 
 
-TRACED_HELD = 3
-"""The share of an epilogue's traced fp32 live registers across its tile's chunks
-(`hooks.epilogue_live_registers`: Mosaic's program, each operation over its whole chunk in turn, the chunk's
-peak times the tile's chunks) ptxas keeps live at once, as its divisor: its scheduler interleaves the
-chunks' elements' chains. Compiled for a compile-only B300 at 64-column chunks, traced past the accumulators
-(a chunk's, the tile's, modelled): a mixture's down projection's input gradient through its SwiGLU
-prologue's pullback at one CTA's 64 columns, 384 (384, 208) and 320 (320, 187), held 255 and spilled none;
-at the pair's 256, 384 (1536, 592) and 320 (1280, 507), spilled 232 and 308 bytes past 255; a chunk's 128
-traced, the paired gated MLP's forward held 254; for a B200, a row's partial sums held 218; the delayed
-NVFP4 up projection's quantizer, 96 at 32 columns, held 186."""
+TRACED_HELD = fractions.Fraction(2, 5)
+"""The share of an epilogue's traced fp32 live registers (`hooks.epilogue_live_registers`: Mosaic's program,
+each operation over its whole chunk in turn, the chunk's peak at most `READ_OUTS_HELD` times) ptxas keeps
+live at once: its scheduler interleaves the elements' chains. Compiled for a compile-only B300 at 64-column
+chunks, traced past the accumulators a chunk: a mixture's down projection's input gradient through its
+SwiGLU prologue's pullback, one CTA's tile of one chunk, 384, 320 and 256, held 255 and spilled none, one of
+two chunks spilled 184 and 156 bytes past 255 at 384 and 256, the pair's tile of four 224, 308 and 300 at
+384, 320 and 256; its forward's paired gated MLP, 128 (four chunks), held 254; for a B200, a row's partial
+sums, 128, held 218; the delayed NVFP4 up projection's quantizer, 96 at 32 columns, held 186."""
+
+READ_OUTS_HELD = 2
+"""The chunks of a tile's read-out whose traced epilogue ptxas holds at once (`TRACED_HELD`): the one its
+program runs on and the next, read out of tensor memory beside it. A tile of one chunk holds its own alone,
+where two or four held the same tiles past 255 registers at every chunk's peak measured."""
 
 
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
@@ -710,7 +715,7 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
     live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
     stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
-    hook = max(stated, resources.CONTROL_REGISTERS - scalar + -(-traced // TRACED_HELD))
+    hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * TRACED_HELD))
     staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])
                   for i, dtype in enumerate(stored)), default=0)
     return max(hook, staged)
