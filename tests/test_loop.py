@@ -1865,6 +1865,11 @@ read the block's parameters through their gradient taps (`pass_rules.gradient_ta
 pass, whose rows of change a pass weighs (`Loop.router_deltas`); and a loss scoring its first pass's exit
 beside its last, its gradient cut to a window of two passes, its routers changing by pass."""
 
+GATHERED_SEEDS = 32
+"""Check 1's declared seeds for a gathered loop's step against one device's: under routers changing by pass
+its attention's norms' few scales leave their gradients' ratio undecided at `LAYOUT_SEEDS` (its interval
+over 40 draws across the bound)."""
+
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("case", "count"), [("a count of passes given per call", 2),
@@ -1921,7 +1926,7 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
             return step(put(tree), ids, cotangent, passes)
 
     draw = with_logit_cotangent(drawn(model(False), *COUNTED_TOKENS), VOCAB, 0x7C3)
-    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1))
+    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1), seeds=GATHERED_SEEDS)
     assert model(False).gathered_span() == (1, 3)
     window = GATHERED[case].get("backprop_steps")
     if window is None or count is None:
