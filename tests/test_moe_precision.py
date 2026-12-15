@@ -23,7 +23,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from reference_error import FEWEST_SEEDS, as_given, assert_as_exact, with_gradients
 from tuned import each_config
 
-from dew.nn.kernels import tuning
+from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.generation import chosen as kernel_choices
 from dew.nn.moe import expert_projection
 from dew.training import MeshSpec
@@ -433,20 +433,24 @@ def test_an_expert_layer_over_no_tokens_steps_to_no_rows():
     assert value == 0 and all(not np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(grads))
 
 
-def test_an_expert_layers_step_over_its_own_slots_scatters_no_float():
+@pytest.mark.parametrize("recipe", [None, "nvfp4"])
+def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     """An expert layer's training step over a device's own slots (one device's dispatch) gathers each
     token's routes in the experts' order, projects them as they lie and sums each token's slots where they
     lie, forward and back: no scatter of a float anywhere in its program, where each route's gather was
     transposed into an atomic add of its row into its token and the down projection wrote each row at its
-    slot (row 16705)."""
+    slot (row 16705); under a low-precision recipe too, whose projections read the rows gathered whole."""
+    import contextlib
+
     from jax.core import ShapedArray
 
     from dew.nn import programs
     from dew.nn.moe import ExpertMLP
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
 
     rng = np.random.default_rng(16705)
-    layer = ExpertMLP(num_experts=4, hidden_features=16, out_features=8, dtype=jnp.bfloat16)
-    x = jnp.asarray(rng.normal(size=(12, 8)), jnp.bfloat16)
+    layer = ExpertMLP(num_experts=4, hidden_features=32, out_features=32, dtype=jnp.bfloat16)
+    x = jnp.asarray(rng.normal(size=(12, 32)), jnp.bfloat16)
     indices = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(12)]), jnp.int32)
     weights = jnp.asarray(rng.uniform(0.1, 1.0, (12, 2)), jnp.float32)
     params = layer.init(jax.random.key(0), x, weights, indices)["params"]
@@ -454,7 +458,10 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float():
     def loss(params, x, weights):
         return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
 
-    closed = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(params, x, weights)
+    precision = (contextlib.nullcontext() if recipe is None else generation.run_precision(Numerics(
+        DTYPE_PRESETS["bf16-mixed"], low_precision=LowPrecision(recipe=recipe, roles=("experts",)))))
+    with precision:
+        closed = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1, 2)))(params, x, weights)
     scattered = [equation.primitive.name for equation in programs.equations(closed.jaxpr)
                  if equation.primitive.name.startswith("scatter")
                  and isinstance(made := equation.outvars[0].aval, ShapedArray)
@@ -469,7 +476,7 @@ def test_an_expert_layers_gate_and_up_launch_reads_each_routes_token_where_it_li
     tokens formed ahead of it, its tokens' cotangent each token's routes read at their rows and summed
     (`gemm.gemm`'s `gathered`, no float scatter: `..._scatters_no_float`). The dispatch gathered the routes
     ahead (`moe._routes`), 512 MB a layer at a 2048-wide step's 131072 routes, which the launch read whole."""
-    from dew.nn.kernels import generation, grouped_matmul
+    from dew.nn.kernels import grouped_matmul
     from dew.nn.moe import ExpertMLP
 
     rng = np.random.default_rng(1376)
