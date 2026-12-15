@@ -73,23 +73,27 @@ def _site(case: dict[str, str], kernel: str):
 
 
 def _drawn(case: dict[str, str]):
-    """A draw of `case`'s site by seed: its rows in the case's dtype (a token's, or each route's in the
-    experts' order), the routes' weights where it combines them, each token's `top_k` distinct experts
-    sorted into the experts' order and its inverse, and its output's cotangent."""
+    """A draw of `case`'s site by seed, host arrays, which the gate places (a GPU tier part's prepare holds a
+    compile-only default device, which runs nothing): its rows in the case's dtype (a token's, or each
+    route's in the experts' order), the routes' weights where it combines them, each token's `top_k` distinct
+    experts sorted stably into the experts' order (`moe.expert_order`'s) and its inverse, and its output's
+    cotangent."""
     top_k, dtype = int(case["top_k"]), jnp.dtype(case["dtype"])
 
     def draw(seed: int):
         rng = np.random.default_rng([16852, seed])
-        chosen = np.stack([rng.choice(EXPERTS, top_k, replace=False) for _ in range(TOKENS)]).astype(np.int32)
-        order = moe.expert_order(jnp.asarray(chosen.ravel()), EXPERTS)
-        inverse = jnp.argsort(order).astype(jnp.int32)
+        chosen = np.stack([rng.choice(EXPERTS, top_k, replace=False) for _ in range(TOKENS)])
+        order = np.argsort(chosen.ravel(), kind="stable").astype(np.int32)
+        inverse = np.argsort(order, kind="stable").astype(np.int32)
         slots = TOKENS * top_k
+
+        def rows(count: int) -> np.ndarray:
+            return rng.standard_normal((count, FEATURES)).astype(dtype)
+
         if case["site"] == "routes":
-            return (jnp.asarray(rng.standard_normal((TOKENS, FEATURES)), dtype), order, inverse,
-                    jnp.asarray(rng.standard_normal((slots, FEATURES)), dtype))
+            return rows(TOKENS), order, inverse, rows(slots)
         weights = rng.uniform(0.1, 0.9, (TOKENS, top_k)).astype(np.float32)
-        return (jnp.asarray(rng.standard_normal((slots, FEATURES)), dtype), jnp.asarray(weights), order,
-                inverse, jnp.asarray(rng.standard_normal((TOKENS, FEATURES)), dtype))
+        return rows(slots), weights, order, inverse, rows(TOKENS)
 
     return draw
 
