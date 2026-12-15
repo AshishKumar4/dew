@@ -521,27 +521,29 @@ def test_a_product_xla_runs_takes_its_one_readers_batch_sum_and_narrowing(layer,
     and its result stored in bf16 from its own preset's float32 sums (`programs.own_preset`); it holds check 1
     against the program as written."""
     from contract_support import normal_drawn
+    from jax.extend.core import jaxpr_as_fun
     from reference_error import assert_as_exact
 
     program = algebra.rewritten_program(jax.make_jaxpr(layer)(*(
         jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)))
     assert _dot_stages(program) == [("dot_general", "bfloat16")], _dot_stages(program)
 
-    def rewritten(*operands):
-        return jax.core.eval_jaxpr(program.jaxpr, program.consts, *operands)[0]
+    rewritten = jaxpr_as_fun(program)
 
     def wide(*operands):
         return truth(*(each.astype(jnp.float64) for each in operands))
 
-    assert_as_exact(jax.jit(rewritten), jax.jit(layer), normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
+    assert_as_exact(jax.jit(lambda *operands: rewritten(*operands)[0]), jax.jit(layer),
+                    normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
                     f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
 
 
 def _dot_stages(program) -> list[tuple[str, str]]:
     """Each product, sum and convert `program` runs, with the dtype it makes, in order."""
+    from dew.algebra.forms import aval
     from dew.nn.programs import equations
 
-    return [(equation.primitive.name, str(equation.outvars[0].aval.dtype))
+    return [(equation.primitive.name, str(aval(equation.outvars[0]).dtype))
             for equation in equations(program.jaxpr)
             if equation.primitive in (jax.lax.dot_general_p, jax.lax.reduce_sum_p,
                                       jax.lax.convert_element_type_p)]
