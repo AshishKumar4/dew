@@ -94,7 +94,7 @@ pub fn declare_term_language() -> String {
 (function swap_of (i64) i64 :merge old)
 
 ; Non-extractable named root anchors (supports multi-root carry/derive/recognize queries).
-(function rime_root (String) Term)
+(function rime_root (String) Term :merge old)
 "#,
     );
     out
