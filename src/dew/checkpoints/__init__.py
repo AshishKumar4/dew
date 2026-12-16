@@ -77,6 +77,7 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 from etils import epath
+from orbax.checkpoint._src.handlers.pytree_checkpoint_handler import DEFAULT_CONCURRENT_GB
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
 from orbax.checkpoint.checkpoint_manager import AsyncOptions, MultiprocessingOptions
 from orbax.checkpoint.checkpoint_managers import preservation_policy as preservation
@@ -245,7 +246,8 @@ its plane takes few bytes: measured over trained GPT-2 small masters and AdamW a
 BF16 weights and BF16 moments 28.4-38.2% where zstd saves 19.9-26.2%; cross-array or dictionary-coded zstd
 saved no more than 0.4 points over zstd per array. A checkpoint written under another codec reads as it was
 written: each array's zarr metadata names its own. Orbax 0.12.13 states its compression specs in
-`orbax.checkpoint._src.serialization.types` alone, which its handlers take (`_handler`)."""
+`orbax.checkpoint._src.serialization.types` alone, which its handlers take (`_handler`), and its default
+bytes in flight in its PyTree handler's module alone."""
 
 
 def _handler(codec: CompressionSpec = CODEC, **options) -> ocp.PyTreeCheckpointHandler:
@@ -257,8 +259,11 @@ def _handler(codec: CompressionSpec = CODEC, **options) -> ocp.PyTreeCheckpointH
     refused under a steady state's transfer guard (tests/steady_state.py), which Dew's JAX build holds
     a CPU array's reads to as a GPU's. Its types are Dew's (`_types`) where `options` name none."""
     options = {"enable_pinned_host_transfer": True, "type_handler_registry": _types(), **options}
-    return ocp.PyTreeCheckpointHandler(
-        **options, handler_impl=ocp.BasePyTreeCheckpointHandler(compression_spec=codec, **options))
+    # The bytes in flight Orbax's own handler gives the implementation it builds, which one handed to it is
+    # given too: the implementation alone leaves them unbounded.
+    budget = DEFAULT_CONCURRENT_GB * 10**9
+    return ocp.PyTreeCheckpointHandler(**options, handler_impl=ocp.BasePyTreeCheckpointHandler(
+        compression_spec=codec, save_concurrent_bytes=budget, restore_concurrent_bytes=budget, **options))
 
 
 ORDERED_DIRECTORIES = AsyncOptions(create_directories_asynchronously=False)
