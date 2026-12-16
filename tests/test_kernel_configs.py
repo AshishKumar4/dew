@@ -2091,7 +2091,7 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradien
     are bound by: each range is a gathered stream of its own (`allocations.gathered_streams`, the launch's
     `mosaic_gpu.GatheredRange` rings; `allocations.gathered_rings`, a kernel gradient's), so its step issues
     four streams' four-row gathers where the one range's call issues one's, its walk at a tile priced by
-    them all."""
+    them all (the gather fact a microsecond an instruction, so the walk is the gathers')."""
     from test_gemm_parted import stream_sum
 
     from dew.nn.kernels.templates.gemm import Gather
@@ -2120,11 +2120,12 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradien
         with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
             jax.eval_shape(projected, *operands)
         [launch] = [each for each in seen if type(each.op) is kind]
-        return launch
+        return launch.arguments
 
+    tile = tiling.Tiles(128, 128, 64, 4, 8, family="tcgen05")
     one, four = launched(1), launched(4)
     with generation.assumed("sm100"):
-        walks = [each.op._walk_seconds(each.arguments, one.config, stated) for each in (one, four)]
+        walks = [kind()._walk_seconds(arguments, tile, stated) for arguments in (one, four)]
     assert walks[1] > 3 * walks[0], walks
 
 

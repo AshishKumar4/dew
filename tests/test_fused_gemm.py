@@ -515,9 +515,9 @@ def test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_r
         return gemm.gemm(x, w, sizes, gather=gather, gathered=table if form == "read at its routes" else None,
                          compute=compute, precision=highest, out_dtype=out_dtype, interpret_on_cpu=True)
 
-    def program(x, w, dtype):
-        # Each expert's rows of the tokens as the forward casts them, multiplied in `dtype`.
-        taken = x.astype(compute).astype(dtype)[gather]
+    def program(x, w, dtype, read=True):
+        # Each expert's rows of the tokens as the forward casts them (`read`), multiplied in `dtype`.
+        taken = (x.astype(compute) if read else x).astype(dtype)[gather]
         products = (jnp.matmul(taken[:64], w[0].astype(dtype), precision=jax.lax.Precision.HIGHEST),
                     jnp.matmul(taken[64:], w[1].astype(dtype), precision=jax.lax.Precision.HIGHEST))
         return jnp.concatenate(products)
@@ -533,7 +533,11 @@ def test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_r
             return arm(ours)(x, w, dy)
 
     def truth(x, w, dy):
-        out, pull = jax.vjp(lambda x, w: program(x, w, jnp.float64), x.astype(jnp.float64),
+        # The tokens' values as the forward casts them, each cast's derivative the identity (as JAX's): no
+        # rounding of the truth's cotangents, which a cast within it would round at its dtype.
+        wide = x.astype(jnp.float64)
+        cast = x.astype(compute).astype(jnp.float64) - wide
+        out, pull = jax.vjp(lambda x, w: program(x + cast, w, jnp.float64, read=False), wide,
                             w.astype(jnp.float64))
         return out, *pull(dy.astype(jnp.float64))
 

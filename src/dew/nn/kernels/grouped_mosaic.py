@@ -772,8 +772,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         streams = ((len(allocations.gathered_rings(taken, ranges)) - taken[1], int(taken[1]))
                    if self.STAGED_ROWS else (len(allocations.gathered_streams(taken[0], ranges)), 0))
         operands = (ba.arguments['tokens'], ba.arguments['cotangent' if self.STAGED_ROWS else 'kernel'])
-        return tuple((jnp.dtype(operand.dtype),) * count for operand, count in zip(operands, streams,
-                                                                                   strict=True))
+        left, right = ((jnp.dtype(operand.dtype),) * count
+                       for operand, count in zip(operands, streams, strict=True))
+        return left, right
 
     def _gathered(self, ba) -> derivation.Gathered | None:
         """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
