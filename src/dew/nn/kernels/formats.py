@@ -553,7 +553,7 @@ class MxFp8:
         if launched is not None:
             codes, scales, *values = launched
             coded = cls(codes, _laid(scales, tiled, whole), tiled=tiled)
-            return (coded, *values) if kept else coded
+            return (coded, values[0]) if kept else coded
         # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2
         hidden = activation(*(each.astype(out_dtype) for each in (joined[..., :width], joined[..., width:])))
