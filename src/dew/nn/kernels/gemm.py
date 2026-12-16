@@ -1936,9 +1936,10 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
 
 def _worked(d_accs: tuple, narrow: tuple, compute) -> tuple[tuple, tuple]:
     """Dew: each accumulator's cotangent (`_cotangents`' `d_accs`) as the products read it, and the dtype it
-    works in: `compute`'s where that holds it exactly (`narrow`: a cotangent no wider, passed through), at
-    least fp32 otherwise, each product rounding once (None for an output no reverse pass reaches)."""
-    works = tuple(None if d is None else compute if each else at_least_fp32(d.dtype)
+    works in: `compute`'s where that holds it exactly (`narrow`: a cotangent no wider, passed through), else
+    the floor of both (an fp64 cotangent of a complex64 product's complex128, its matrix's imaginary part
+    kept), each product rounding once (None for an output no reverse pass reaches)."""
+    works = tuple(None if d is None else compute if each else at_least_fp32(d.dtype, compute)
                   for d, each in zip(d_accs, narrow, strict=True))
     return tuple(None if d is None else d.astype(work) for d, work in zip(d_accs, works, strict=True)), works
 
