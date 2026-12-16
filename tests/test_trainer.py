@@ -109,7 +109,8 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     tracker = RecordingTracker()
     trainer = make_trainer(tmp_path if saved else None, tracker=tracker,
                            advanced=dataclasses.replace(LOOSE, tune_kernels=True))
-    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3, checkpoint_every=1)
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3,
+                checkpoint_every=1 if saved else None)
     names = {name for _, scalars in tracker.scalars for name in scalars}
     assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
     assert any(name.startswith("val/") for name in names), sorted(names)
