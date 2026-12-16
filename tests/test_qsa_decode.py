@@ -171,3 +171,46 @@ def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(
     assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
                                                                                                   split)
     assert not read, read
+
+
+@COMPILES_ON_CPU
+def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_rows():
+    """A decode step's window writes (`cached_windows`) and kept keys (`decode_slots`) over four rows an
+    Explicit fsdp axis splits beside two Auto data replicas, lowered for B300s: each of their maps over rows
+    (`row_shards`, the top-k mask's own) places its rows on fsdp, each device's two rows its own, and the
+    step's selection lowers with no row of another device read."""
+    from flax import linen as nn
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+    from kernel_compile import compiling_for
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    spec, capacity, rows = QSA(2, 16, 8, 2), 64, 4
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+    windows = capacity // spec.indexer_compress_ratio
+
+    def turn(blocks, first):
+        return blocks
+
+    def step(module, blocks, firsts, keys, documents, slots, query):
+        starts = document_starts(documents)
+        at = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
+        blocks, firsts = cached_windows(spec, blocks, firsts, keys, slots, at, turn, module)
+        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], module)
+
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
+                                                    method=lambda module, x: module.pooled(module(x)[1])))
+    shapes = (((rows, windows, 16), jnp.bfloat16), ((rows, windows), jnp.int32),
+              ((rows, capacity, 16), jnp.bfloat16), ((rows, capacity), jnp.int32), ((rows, 1), jnp.int32),
+              ((rows, 1, 2, 16), jnp.bfloat16))
+    devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
+    mixed = Mesh(devices, ("data", "fsdp"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    with nn.logical_axis_rules(DEFAULT_RULES), compiling_for("sm103", mixed), jax.set_mesh(mixed):
+        placed = NamedSharding(mixed, PartitionSpec("fsdp"))
+        traced = jax.jit(lambda *args: indexer.apply(variables, *args, method=step)).trace(*(
+            jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes))
+        traced.lower()
+    maps = [eq.params["in_specs"][0][0] for eq in programs.equations(traced.jaxpr.jaxpr)
+            if eq.primitive.name == "shard_map"]
+    assert maps and all(axes in ("fsdp", ("data", "fsdp")) for axes in maps), maps
