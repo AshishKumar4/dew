@@ -140,7 +140,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, wait
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -594,7 +594,7 @@ class Scorer(Protocol):
     def shares_prefixes(self, train: bool = False) -> bool: ...
 
 
-def reads_reference(objective: Scorer | Objective[Any, Any]) -> bool:
+def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
     holds: a reward that pays its reward-side reference penalty where it states one
     (`GRPOObjective.reward_kl`). The one rule a collection's rows (`_trained_by`, `penalized`) and a
