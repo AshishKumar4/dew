@@ -207,11 +207,12 @@ def warpgroups(target, mosaic: bool) -> bool:
 
 
 def block_shape(block: int) -> tuple[int, int]:
-    """Fit whole scale groups on either axis. A tile has a contiguous row per warp."""
+    """Fit whole scale groups on either axis, the tile its two live fp32 vectors' register budget holds
+    (`_capacity`): a warp's rows (at least a warpgroup's threads a row), its columns the budget's rest."""
     target = _target()
-    warp = target.multiprocessor.warp_threads
-    width = max(block, scan.THREADS)
-    return max(block, min(warp, _capacity(target, 2) // width)), width
+    capacity = _capacity(target, 2)
+    height = max(block, min(target.multiprocessor.warp_threads, capacity // max(block, scan.THREADS)))
+    return height, max(block, capacity // height)
 
 
 @overload
