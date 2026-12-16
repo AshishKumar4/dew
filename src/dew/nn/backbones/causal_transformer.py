@@ -1507,13 +1507,14 @@ class CausalTransformer(LinearProducts):
             attention_metadata=attention_metadata,
             passes=loop_passes,
             # A `looped` override that drives its own passes takes a query or a piece only where a call gives
-            # one.
+            # one; a count's final norm and head read the taps a first exit run apart hands on (row 17134).
             **({} if loop_refining is None else {"refining": loop_refining}),
             **({} if loop_piece is None else {"piece": loop_piece}),
+            **({} if loop_passes is None else {"exiting": type(self)._exited}),
         )
         if loop_piece is not None and loop_piece.kind != "closed":
             return residual, None
-        return self._exited(residual)
+        return residual if loop_passes is not None else self._exited(residual)
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,

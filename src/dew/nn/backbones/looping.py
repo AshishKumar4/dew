@@ -806,14 +806,14 @@ def _part(model, x, *, decode: bool, **stack):
 
 
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
-             refining=None, piece: LoopPiece | None = None, **inputs):
-    """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass
-    count selects iterations of one program, shared by all devices. Inference may
-    instead run one piece at a time so the caller can stop individual rows.
-
-    The walk publishes intermediate exits when requested. A refinement time
-    known in advance asks the last pass to publish its field estimate too.
-    Queries that depend on the scored exits read the same matrices later. Each part runs as `_part`."""
+             refining=None, piece: LoopPiece | None = None, exiting: Callable | None = None, **inputs):
+    """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass count selects iterations of
+    one program, shared by all devices. Inference may instead run one piece at a time so the caller can stop
+    individual rows. The walk publishes intermediate exits when requested. A refinement time known in
+    advance asks the last pass to publish its field estimate too. Queries that depend on the scored exits
+    read the same matrices later. Each part runs as `_part`; after a counted first exit (`_first_exit`) the
+    coda, the last gate and `exiting`, the caller's final norm and head where given, read its taps (row
+    17134)."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -844,7 +844,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
     # its part's and every part after it.
-    left, end = {} if model.provides else None, 0
+    left, end, taps = {} if model.provides else None, 0, None
     exited, stopped = [], None
     for index, (first, following) in enumerate(loop.schedule(layers)):
         if end < first:
@@ -865,14 +865,15 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         if first_exit is not None:
             # The first pass's exit, outside the passes and their region (`first_exit_apart`).
             state, published = first_exit
-            _first_exit(model, state, left if published is None else published, passes=passes, train=train,
-                        **inputs)
+            taps = _first_exit(model, state, left if published is None else published, passes=passes,
+                               train=train, **inputs)
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
+    gated = taps_read(lambda module, x: _final_gate(module, module.exit_states(x), valid), taps)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
-        _final_gate(model, model.exit_states(x), valid)
+        gated(model, x)
     # A collecting call runs every pass, whatever its threshold.
     threshold = None if model.is_mutable_collection(EXITS) else loop.exit_threshold
 
@@ -890,13 +891,13 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if handing and at_block:
         x = handed_on(x)
     if end < layers:
-        x = _part(model, x, span=(end, layers), train=train, decode=decode,
-                  kv_store=None if left is None else dict(left), **inputs)
+        coda = functools.partial(_part, span=(end, layers), train=train, decode=decode,
+                                 kv_store=None if left is None else dict(left), **inputs)
+        x = taps_read(coda, taps)(model, x)
     if loop.exit_gate and loop.exit_at == "coda":
-        _final_gate(model, model.exit_states(x), valid)
-    if not handing or at_block:
-        return x
-    return handed_on(x)
+        gated(model, x)
+    x = handed_on(x) if handing and not at_block else x
+    return x if exiting is None else taps_read(exiting, taps)(model, x)
 
 
 class PassCarry(NamedTuple):
@@ -1057,12 +1058,13 @@ def _exits_inside(loop: Loop) -> bool:
     return loop.exiting and not first_exit_apart(loop)
 
 
-def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
+def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> dict | None:
     """The first pass's exit run once after the passes (`first_exit_apart`) from its state `x` over the
     publications `store`, its coda in its own collections, sown as `_Passes.sown` sows an exit: stopped where
     the cut stops it (`counted_branch`). Under a count given per call (`passes`) it runs where a later pass
     ran (`ran`, sown beside it), switched as a counted pass is (`_Passes.counted_step`): a skipped branch
-    hands its carry on, its state and sows zero, the exit's parameters read through taps (`gradient_taps`)."""
+    hands its carry on, its state and sows zero, the exit's parameters read through taps (`gradient_taps`),
+    which it returns for what reads them after it (`run_loop`); None without a count."""
     loop, layers = model.loop, model.num_layers
     ran, count = (None, loop.steps) if passes is None else (passes > 1, passes)
     x = _stopped(x, loop.backprop_steps is not None and count > loop.backprop_steps)
@@ -1071,7 +1073,7 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
         return module.exit_states(_exit_state(module, x, 0, train=train, decode=False, store=store, **inputs))
 
     if ran is None:
-        output = exited(model, x)
+        output, taps = exited(model, x), None
     else:
         end = loop.span(layers)[1]
         taps = gradient_taps(model, (PassView(exit_offset(loop, layers, 0), end, layers - end),))
@@ -1085,11 +1087,12 @@ def _first_exit(model, x, store, *, passes, train: bool, **inputs) -> None:
             return sown_switch(jnp.asarray(ran, jnp.int32), (lambda module, carry: (carry[0], None, carry[1]),
                                                              run), module, carry)
 
-        output = taps_stopped(switched, taps)(model, (x, taps))[1]
+        _, output, taps = taps_stopped(switched, taps)(model, (x, taps))
     if not model.is_initializing():
         model.sow(EXITS, 'states', model.head_states(output))
         if ran is not None:
             model.sow(EXITS, 'ran', ran)
+    return taps
 
 
 def gathered_span(loop: Loop, num_layers: int) -> tuple[int, int]:
