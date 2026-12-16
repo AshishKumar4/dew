@@ -25,14 +25,13 @@ from typing import TYPE_CHECKING, Generic, Literal, Unpack
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import optax
 from flax.training import dynamic_scale as dynamic_scale_lib
 from jax._src import core as jax_core
 from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
 from typing_extensions import TypeVar as DefaultTypeVar
 
-from dew import _cache, _faults, _position
+from dew import _cache, _faults
 from dew._cleanup import attempted
 from dew._coordination import agree_process_phase, agreed, agreed_same, broadcast_from_process_zero
 from dew._records import JSON
@@ -47,13 +46,13 @@ from dew.checkpoints._step_records import (
 )
 from dew.data.dataset import (
     Checkpointable,
-    Closeable,
     DataPartition,
     Loader,
     PhasedStream,
     Position,
     ReadsInProcess,
     StepPhases,
+    closed,
     rows_of,
     stream_identity,
 )
@@ -71,7 +70,6 @@ from dew.distributed.batches import (
     shard_batch,
     split_fields,
 )
-from dew.distributed.host import released, snapshot
 from dew.distributed.placement import Layout, MeshSpec, Placement, Validation, device_mesh, placed_shapes
 from dew.held_updates import holds_back, waiting
 from dew.inputs import Field, InputSpec
@@ -98,30 +96,14 @@ from dew.objectives.base import (
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
-from dew.optim_schedules import (
-    ScheduleBase,
-    held_rates,
-    scaled_rates,
-    schedule_states,
-    settable_rates,
-    with_rates,
-)
+from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import (
-    MODEL_STATE,
-    TrainState,
-    apart,
-    drawn_in,
-    occupied,
-    refuse_unreplayed,
-    rolled_back,
-    together,
-)
+from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unreplayed, rolled_back
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
-from dew.training import streaming
+from dew.training import _cooling as cooling, streaming
 from dew.training._candidates import RunShape, Stepping, StepSettings, as_placed, prepared_for
 from dew.training._fit import (
     Emptied,
@@ -162,7 +144,7 @@ from dew.training._written import read_taken, reported_outcome, saved_checkpoint
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held, planned_over
-from dew.training.cooldown import Cooldowns, Pending, check_branches, decay, resolved, schedule_ended
+from dew.training.cooldown import Cooldowns, check_branches
 from dew.training.diloco import DiLoCo, dropped, grouped, rated, rates_set
 from dew.training.display import TRAINER_SHOWN, TrainingDisplay
 from dew.training.distributed import (
@@ -201,7 +183,7 @@ from dew.training.policy import FitPolicy, Remat, UpdateBatch
 from dew.training.profiling import ProfileWindow, owned_capture, pgle_runs, waited_export
 from dew.training.reading import UNTIMED, reopenable, retimed
 from dew.training.restoring import admit_checkpoint, array_read, cursor, refuse_lost_waiting, restoring
-from dew.training.rollout import Rollout, _branched, _reported, _rollout_metrics
+from dew.training.rollout import Rollout, _reported, _rollout_metrics
 from dew.training.runtime import Preempted, PreemptionNotice, ready_process, signal_wake
 from dew.training.selection import Best, rankings
 from dew.training.stages import StageLocal
@@ -223,17 +205,6 @@ Loss = DefaultTypeVar("Loss", default=Ratio | jax.Array | float)
 Effects = DefaultTypeVar("Effects", default=None)
 
 _DEFAULT_MESH = MeshSpec()
-
-
-def _closer(stream: Iterator[Batch]) -> Callable[[], None] | None:
-    """`stream`'s close, where it states one."""
-    return stream.close if isinstance(stream, Closeable) else None
-
-
-def _closed(stream: Iterator[Batch]) -> None:
-    """Close `stream`, where it states a close."""
-    if (close := _closer(stream)) is not None:
-        close()
 
 
 def signature_digest(signature: Hashable) -> str:
@@ -1413,7 +1384,7 @@ class Trainer(Generic[Loss, Effects]):
         seen = 0
         run.notice = PreemptionNotice()
         run.clock = TokenClock(*interval.clocked(state.pending_tokens))
-        cut, state, _ = self._branch_resumed(plan, run, interval, state, shardings, position)
+        cut, state, _ = cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if cut:
             return self._wind_down(plan, run, interval, state, shardings, position, profiler)
         run.replayable()
@@ -1537,8 +1508,7 @@ class Trainer(Generic[Loss, Effects]):
         profile, checkpoints = self.profile, self.checkpoints
         if run.notice is not None:
             run.notice.close()
-        close = (run.train.close if run.train is not None else
-                 run.source.close if isinstance(run.source, Closeable) else None)
+        close = run.train.close if run.train is not None else functools.partial(closed, run.source)
         stop_trace = None
         if run.tracing and profile is not None:
             run.tracing = False
@@ -1550,7 +1520,7 @@ class Trainer(Generic[Loss, Effects]):
         unread = functools.partial(read_taken, self, run, agree=False)
         exported = waited_export(profile, profiler, run)
         primed, run.primed = run.primed, None
-        unopened = None if primed is None else _closer(primed[1])
+        unopened = None if primed is None else functools.partial(closed, primed[1])
         cleanups = (("Evaluation compilation", run.startup.warm.finish),
                     ("Training log", unread), ("Log writer", run.writer.close), ("Training iterator", close),
                     ("Primed stream", unopened),
@@ -1676,10 +1646,10 @@ class Trainer(Generic[Loss, Effects]):
             run.startup.host_read(began, time.perf_counter())
             position = stream.get_state() if isinstance(stream, Checkpointable) else None
         except BaseException:
-            _closed(stream)
+            closed(stream)
             raise
         if batch is None:
-            _closed(stream)
+            closed(stream)
             return first_batch(dataset, partition)
         run.primed = (partition, stream, batch, position, saved)
         return batch
@@ -1921,7 +1891,7 @@ class Trainer(Generic[Loss, Effects]):
         if mine and primed is not None:
             return primed[1], (primed[2], primed[3])
         if primed is not None:
-            _closed(primed[1])
+            closed(primed[1])
         return plan.dataset.train(partition), None
 
     def _prefetched(self, plan: FitPlan, run: FitRun, source: Iterator[Batch], position: bytes | None,
@@ -2014,7 +1984,7 @@ class Trainer(Generic[Loss, Effects]):
         record, aux = taken_record(aux)
         aux = {name: value for name, value in aux.items() if name not in (TRAINING_FLOPS, TOKENS)}
         if run.replaying(current, lambda: interval.replayed(current, loss, aux, accepted, copied(state))):
-            return self._branch_resumed(plan, run, interval, state, shardings, position)
+            return cooling.branch_resumed(self, plan, run, interval, state, shardings, position)
         if record is not None:
             self.records.append(record)
         run.training = {'train/loss': loss, **{f'train/{name}': value for name, value in aux.items()}}
@@ -2072,8 +2042,8 @@ class Trainer(Generic[Loss, Effects]):
         if ending:
             run.cooling, branch = branch, None
         with contextlib.nullcontext() if branch is None else run.outside_window():
-            state, cut = (state, False) if branch is None else self._cooled(plan, run, interval, state,
-                                                                             shardings, position, branch)
+            state, cut = (state, False) if branch is None else cooling.cooled(
+                self, plan, run, interval, state, shardings, position, branch)
         # Asked at every step on every process, as JAX's agreement needs, before the step's save, so a stop's
         # save is its one save, whole; the last step ends the run. A pause falls on the same step on every
         # process, so where it is reached none asks. A notice reached inside an update window stops the run
@@ -2102,106 +2072,6 @@ class Trainer(Generic[Loss, Effects]):
                 run.preempted = current
             return True, state, position
         return False, state, position
-
-    def _branch_resumed(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                        shardings: Placement[TrainState], position) -> tuple[bool, TrainState, Position]:
-        """The cooldown branch a preemption cut short (`FitRun.cooling`), run again where the run stands on
-        its step: at its start, or where a resume's replay (`FitRun.replaying`) reached the step a save
-        inside an update holds, from the state and data position it rebuilt (row 16688); at the run's last
-        step after its final save (`_wind_down`). Whether a preemption cut it short again, and the place."""
-        if run.cooling is None or run.replays_to is not None or plan.ended(run.current, run.clock.read,
-                                                                            interval.consumed):
-            return False, state, position
-        with run.outside_window():
-            state, cut = self._cooled(plan, run, interval, state, shardings, position, run.cooling)
-        run.preempted = run.current if cut else run.preempted
-        return cut, state, position
-
-    def _cooled(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                shardings: Placement[TrainState], position: _position.Place,
-                pending: Pending) -> tuple[TrainState, bool]:
-        """Train the cooldown branch `pending` from `state`, on the run's batches from its data `position`,
-        by the run's own compiled steps at the rates its state holds times the branch's decay
-        (`scaled_rates`); score every suite on it as `cooldown/<split>` at the run's step, and discard
-        it. The run's moving state waits on the host and its stream is closed meanwhile, so the devices
-        hold one state and one prefetcher, as the run's plan sized them (`Trials`). Returns the run's
-        state, and whether a preemption cut the branch short: then it stays pending beside the
-        checkpoints (`Checkpoints.cooldown`), and a resume from this step runs it first."""
-        run.wait_for_evaluation(interval)
-        (steps, shape), checkpoints = resolved(pending, self.accumulation), self.checkpoints
-        # Its bytes, which the branch's stream and the run's again reopen from (`_position.stored`).
-        if (position := _position.stored(position)) is None:
-            raise ValueError("a cooldown branch reads on from the run's data position, and this stream "
-                             "keeps none")
-        assert run.partition is not None and run.notice is not None
-        began, at, held = time.perf_counter(), state.step, held_rates(rated(state))
-        self._display.note(f"Cooldown branch from step {run.current}: {steps} steps")
-        if checkpoints is not None:
-            checkpoints.cooling(pending)
-        moving, frozen = apart(state)
-        restore, step_at = snapshot(moving), jax.device_put(np.asarray(int(at), at.dtype), at.sharding)
-        reading, run.ahead = run.train is not None, None
-        if run.train is not None:
-            run.train.close()
-        branched = FitRun(run.started, run.startup, current=run.current, partition=run.partition,
-                          reads=run.reads, compiled=run.compiled, programs=run.programs, marked=run.marked)
-        # The branch's own clock of committed tokens, from the run's (`_scheduled`, `FitPlan.committed`).
-        counted = interval.branched()
-        branched.clock = TokenClock(*counted.clocked(state.pending_tokens))
-        starts = self._shape.stage_starts
-        cooled, done, cut = state, 0, False
-        # A rollout run's branch draws from its own states named by its step (`rollout._branched`).
-        with _branched(self.rollout, f"cooldown-{run.current}"):
-            branched.train = self._prefetched(plan, branched, plan.dataset.train(run.partition), position)
-            try:
-                ends = plan.dataset.token_ends
-                while done < steps:
-                    # Only a schedule's stages and its end read the branch's committed tokens (`_scheduled`).
-                    if ends is not None:
-                        plan.committed(counted, branched.clock, cooled)
-                    if schedule_ended(ends, lambda: branched.clock.read) or (cut := run.notice.reached()):
-                        break
-                    self._scheduled(plan, branched)
-                    read = read_batch(branched, counted, cooled, self.rollout, self.device_mesh, run.marked,
-                                      self._shape.examples, agree=branched.agrees(first=not done),
-                                      phase="cooldown read", branch=True, objective=self._step_objective)
-                    if read is None:
-                        break
-                    (batch, device, _), read = read, None
-                    self.phase_passes.at(batch)
-                    step, _, cooled = self._compiled_for(run.compiled, cooled, device, branched, counted,
-                                                         reported=run.current)
-                    factor = decay(shape, done // self.accumulation, steps // self.accumulation)
-                    cooled, loss, aux, finite, _, committed = step(
-                        rates_set(cooled, functools.partial(scaled_rates, held=held, factor=factor)), device)
-                    counted_step(counted, branched, self.objective.row_tokens, batch, device, None, loss,
-                                 finite, committed, aux)
-                    done, branched.current = done + 1, branched.current + 1
-            finally:
-                self._shape = dataclasses.replace(self._shape, stage_starts=starts)
-                if branched.train is not None:
-                    branched.train.close()
-                if branched.source is not None:  # a stage's stream not yet handed on (`_scheduled`)
-                    _closed(branched.source)
-        run.cooling = pending if cut else None
-        if cut:
-            self._display.note(f"Preempted inside the cooldown from step {run.current}, which a resume runs")
-        elif done < steps:
-            self._display.note(f"The training data ran out {done} steps into the cooldown from step "
-                               f"{run.current}, which records no score")
-        else:
-            cooled = self._evaluator().cooled(run, dataclasses.replace(plan, summaries=()),
-                                              dataclasses.replace(cooled, step=step_at), shardings,
-                                              self._compiler.links(self.device_mesh),
-                                              examples=self._consumed(interval, counted))
-        if checkpoints is not None and not cut:
-            checkpoints.cooling(None)
-        released(apart(cooled)[0])
-        restored = together(restore(), frozen)
-        if reading:
-            run.train = self._prefetched(plan, run, plan.dataset.train(run.partition), position)
-        run.other += time.perf_counter() - began
-        return restored, cut
 
     def _best_model(self, final: TrainState, run: FitRun) -> TrainState:
         """`final` with the model state of the step the run ranked best (`MODEL_STATE`): read from
@@ -2341,7 +2211,7 @@ class Trainer(Generic[Loss, Effects]):
         if run.cooling is not None and run.preempted is None and run.paused is None:
             # The last step's branch, its main model scored and saved first, which a resume from the
             # step runs again where a preemption cuts it short.
-            state, cut = self._cooled(plan, run, interval, state, shardings, position, run.cooling)
+            state, cut = cooling.cooled(self, plan, run, interval, state, shardings, position, run.cooling)
             if cut and checkpoints is not None and interval.resumable != current:
                 # Whatever the final-save policy, the step the branch resumes from is written whole.
                 run.other += saved_checkpoint(self, checkpoints, current, state, position, interval,
