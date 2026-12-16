@@ -400,6 +400,69 @@ def test_a_training_hooked_or_sunk_forward_on_tcgen05s_rows_holds_check_1_interp
 
 
 @INTERPRETS
+def _turned_quarter(x, positions, weight, cos, sin):
+    """QSA's heads' prologue: normed, a quarter of each turned by its rows' angles, the rest as normed."""
+    from test_attention_prologues import normed
+
+    wide = normed(x, positions, weight).astype(jnp.promote_types(x.dtype, jnp.float32))
+    quarter = x.shape[-1] // 4
+    half = quarter // 2
+    first, second, rest = wide[:, :half], wide[:, half:quarter], wide[:, quarter:]
+    cos, sin = cos[:, :half].astype(wide.dtype), sin[:, :half].astype(wide.dtype)
+    return jnp.concatenate([first * cos - second * sin, second * cos + first * sin, rest],
+                           axis=-1).astype(x.dtype)
+
+
+@INTERPRETS
+def test_a_forward_on_tcgen05s_rows_forms_its_query_prologue_before_its_issuer_reads_it_interpreted():
+    """A query prologue on `tcgen05.rows`, its consumer's to form in place 64 rows at a time before its issuer
+    reads the query (`_prologued`, `_query_ready`): a normed rotation (QK-norm and RoPE), a weighing by
+    position, and QSA's quarter turned by its rows' angles (`Kind.OUTPUT` sides), on one consumer and two, an
+    inference walk and a training walk keeping its output rows, each launch taking the prologue in its kernel
+    (`_forward_call`), hold Check 1 against the reference under the interpreter."""
+    from test_attention_prologues import _angles, drawing, frequencies, rotated, weighed
+
+    tokens, width = 256, 64
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    cos, sin = _angles(width, tokens)
+    launches = (("rotated", ROWS_TILES, template.Kept.NONE), ("weighed", ROWS_TILES, template.Kept.NONE),
+                ("turned", ROWS_TILES, template.Kept.OUTPUT), ("turned", ROWS_PAIR_TILES, template.Kept.NONE))
+
+    def prologues(qw):
+        weight, turns = Side(qw, template.Kind.WIDTH), Side(frequencies(width), template.Kind.WIDTH)
+        return {"rotated": template.Hooks(query=Hook(rotated, (weight, turns))),
+                "weighed": template.Hooks(query=Hook(weighed, (weight, turns))),
+                "turned": template.Hooks(query=Hook(_turned_quarter, (weight, cos, sin)))}
+
+    def named(name, tiles, kept) -> str:
+        return f"{name}-c{tiles.consumers}-{kept.name.lower()}"
+
+    def ours(q, k, v, qw):
+        hooks, found = prologues(qw), {}
+        for name, tiles, kept in launches:
+            with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+                out = attention_mosaic.forward(q, k, v, spans, hooks[name], residuals=kept, interpret=True)
+            found[named(name, tiles, kept)] = out if kept is template.Kept.NONE else out[0]
+        return found
+
+    def reference(q, k, v, qw):
+        hooks = prologues(qw)
+        return {named(name, tiles, kept): template.reference(q, k, v, spans, hooks[name])
+                for name, tiles, kept in launches}
+
+    def draw(seed: int):
+        return drawing(jnp.bfloat16, width, tokens)(seed)[:4]
+
+    q, k, v, qw = draw(0)
+    for name, tiles, kept in launches:
+        with generation.assumed("sm100"), tuning.pinned({attention_mosaic.MosaicForward: tiles}):
+            op, _ = attention_mosaic.bind_forward(q, k, v, spans, prologues(qw)[name], scale=None,
+                                                  natural=attention_mosaic.NATURAL, residuals=kept,
+                                                  in_key=False)
+        assert op.query_mod is not None, named(name, tiles, kept)
+    assert_as_exact(jax.jit(ours), jax.jit(reference), draw, "tcgen05.rows query prologues", seeds=SEEDS)
+
+
 def test_a_ragged_training_walk_on_tcgen05s_rows_finds_a_maximum_in_its_last_keys_interpreted():
     """A capped anchored training walk on `tcgen05.rows` over 192 keys, its walk on 64-key tiles and its peaks
     on a 128-key relaunch tile (a completed config's own, kept), finds each row's maximum in its last 64 keys:

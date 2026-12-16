@@ -11,7 +11,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import ClassVar, Self
+from typing import ClassVar, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -53,6 +53,17 @@ ACCUMULATOR_COLUMNS = 8
 """The columns an MMA accumulator's register fragment holds together (mma.sync's n8, a warpgroup MMA's
 8-column tiles): a slice of the accumulator takes whole fragments (`Issuer.sliced_columns`), so an fp32
 staged chunk of 4 columns, whole TMA stores, is still none (`gemm.tiling.Tiles.staging_refusal`)."""
+
+
+class RegisterHome(NamedTuple):
+    """The register layouts a tile formed outside its products' accumulators lives in
+    (`Issuer.prologue_home`): its tile's, its rows' and its columns', the rows it forms at once (None: its
+    tile's whole) and the columns a slice of it takes whole (`Issuer.sliced_columns`)."""
+    layout: plgpu_core.SomeLayout
+    row: plgpu_core.SomeLayout
+    column: plgpu_core.SomeLayout
+    rows: int | None
+    sliced_columns: int
 
 
 _COMMITTED = _cache.untraced(contextvars.ContextVar("committed", default=0))
@@ -552,6 +563,14 @@ class Issuer[Accumulator](abc.ABC):
     def column(self) -> plgpu_core.SomeLayout:
         """A column vector's layout: the accumulator's reduced over its rows."""
 
+    @property
+    def prologue_home(self) -> "RegisterHome":
+        """Where a tile formed before its walk's products lives in registers (a forward's staged query
+        prologue, `attention_mosaic_forward._prologued`): its accumulator's layouts, a tile whole. A home
+        whose accumulators live in tensor memory forms it in a register layout of its own
+        (`placed.Tcgen05Placed`'s)."""
+        return RegisterHome(self.layout, self.row, self.column, None, self.sliced_columns)
+
     def right_swizzle(self, dtype, columns: int) -> int:
         """The widest swizzle, in bytes, a product's right operand of `columns` columns of `dtype` may be
         staged at: the one its rows fill (`resources.widest_swizzle`)."""
@@ -1049,9 +1068,10 @@ class Issuer[Accumulator](abc.ABC):
         """A row vector read from `ref` (`[rows]`) in a row's layout, or `layout` where given."""
         return plgpu.load(ref, layout=self.row if layout is None else layout, optimized=False)
 
-    def columns_of(self, ref) -> jax.Array:
-        """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys')."""
-        return plgpu.load(ref, layout=self.column, optimized=False)
+    def columns_of(self, ref, layout=None) -> jax.Array:
+        """A column vector read from `ref` (`[columns]`) in a column's layout (a tile's keys'), or `layout`
+        where given."""
+        return plgpu.load(ref, layout=self.column if layout is None else layout, optimized=False)
 
     def tile_of(self, ref, layout=None) -> jax.Array:
         """A tile read from `ref` (`[rows, columns]`) in the accumulator's layout, or `layout` where given."""

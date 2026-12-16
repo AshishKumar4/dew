@@ -23,7 +23,7 @@ from jax.core import ShapedArray
 from dew import _cache
 from dew._facts import Held
 from dew.nn.kernels import targets, tuning
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import mosaic, report
 from dew.nn.kernels.templates.attention import Kept, Kind, Side
 from dew.nn.kernels.templates.attention_mosaic_program import Tiles, _Identity, _width, bundle_of
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, derivation_contexts
@@ -118,6 +118,13 @@ def prologue_out_widths(kinds: tuple[Kind, ...], widths: tuple[int, ...]) -> tup
     """Column width of each `Kind.OUTPUT` query-prologue side (0 for other kinds)."""
     return tuple(columns if kind is Kind.OUTPUT else 0
                  for kind, columns in zip(kinds, widths, strict=True))
+
+
+def prologue_rows(family: mosaic.Family, block_q: int) -> int:
+    """The rows a query prologue of a `block_q`-row tile forms at once (`Issuer.prologue_home`): the rows
+    its staged program (`staged_prologue_for`), its register price and its trigonometric proof take."""
+    rows = family.prologue_home.rows
+    return block_q if rows is None else min(rows, block_q)
 
 
 def _rewritable_trig(equation: jax_core.JaxprEqn) -> bool:
@@ -395,8 +402,9 @@ def launch_geometries(
         staged_width = _width(width, main_family, dtype)
         for walk in ((cfg.main_walk(),) if unrewalked else (cfg.main_walk(), cfg.relaunch)):
             walk_family = bundle_of(walk, dtype, target=target)
-            geometries.add((walk.block_q, staged_width, out_widths))
-            geometries.add((walk.block_q, _width(width, walk_family, dtype), out_widths))
+            geometries.add((prologue_rows(main_family, walk.block_q), staged_width, out_widths))
+            geometries.add((prologue_rows(walk_family, walk.block_q), _width(width, walk_family, dtype),
+                            out_widths))
     return geometries
 
 

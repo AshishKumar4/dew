@@ -161,7 +161,7 @@ from dew.nn.kernels.templates.attention_mosaic_scores import (
     step_live_tiles,
     uses_anchor_key,
 )
-from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths
+from dew.nn.kernels.templates.attention_mosaic_trig import holds_prologue, prologue_out_widths, prologue_rows
 from dew.nn.kernels.templates.attention_program import forward_options, score_options
 from dew.nn.kernels.templates.base import DERIVATIONS_HELD, Template, derivation_contexts
 from dew.nn.kernels.templates.hooks import NO_HOOK, TRACED_TILE, Hook, Side
@@ -776,14 +776,14 @@ class MosaicForward(_Mainloop[Tiles]):
                 and family.takes_right(config.block_k, val_columns)):
             return False
         # Staged query prologues (`attention_mosaic_forward._prologued`) lay out every tile in the family's
-        # accumulator layout, requiring every tile width to be a multiple of `Family.sliced_columns`.
+        # register home, requiring every tile width to be a multiple of its `sliced_columns`.
         if self.query_mod is not None:
-            geom = (self.parts * config.block_q, width,
+            geom = (prologue_rows(family, self.parts * config.block_q), width,
                     prologue_out_widths(self.query_kinds, self.query_widths))
             columns = prologue_columns(geom[0], width, self.query_dtype, self.query_mod, self.query_kinds,
                                        self.query_dtypes, self.query_widths,
                                        rewrite_trig=geom in self.query_trig)
-            if columns is None or any(col % family.sliced_columns for col in columns):
+            if columns is None or any(col % family.prologue_home.sliced_columns for col in columns):
                 return False
         # wgmma's P·V depth (`block_k`) must be a multiple of V's swizzle tile (`swizzle_for(val_columns)`):
         # 64 for >=64-column V blocks, 32 for 32-column V blocks.
@@ -1279,8 +1279,8 @@ class MosaicForward(_Mainloop[Tiles]):
         def build() -> tuple[resources.Scope, int]:
             allocations = _forward_allocations(family, config, width, value_width, dtype, training,
                                                stages, out_dtype=plan.out_dtype, page=page, codes=codes,
-                                               parts=self.parts, params=self.score_types,
-                                               in_key=in_key, decides=deciding)
+                                               parts=self.parts, params=self.score_types, in_key=in_key,
+                                               decides=deciding, prologue=self.query_mod is not None)
             if tpu_spec is None:
                 tpu_values, tpu_held = None, ()
             else:
@@ -1459,18 +1459,19 @@ class MosaicForward(_Mainloop[Tiles]):
         weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
         scaled, bounded or rounded one) or splits its keys, and its sums start empty in tensor memory, so no
         initial state holding values (sinks' valueless one its walk starts from); a score hook, an output hook
-        (entry by entry, its launch's legality), kept output rows, an anchored training walk (its peaks
-        another family's, `peaks_tiles`) and an fp32 output its own."""
+        (entry by entry, its launch's legality), a query prologue (its consumer's, formed in place before its
+        issuer reads the query, `_prologued`), kept output rows, an anchored training walk (its peaks another
+        family's, `peaks_tiles`) and an fp32 output its own."""
         arguments = ba.arguments
         value, initial = arguments["value"], arguments.get("initial")
         given = (None if initial is None or initial.valueless else initial, hooks.drop,
-                 arguments.get("table"), arguments.get("sources"), arguments.get("scales"), self.query_mod)
+                 arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
         walked = (self.scaled or self.bounded or self.masked or self.subtracted or self.splits > 1
                   or self.rounds is not None)
         if any(each is not None for each in given) or walked or self.parts > 1:
             return Refusal('hooks', f"{family.name}'s consumer gives its issuer a step's weights alone, its "
-                           "sums in tensor memory: no initial state holding values, query prologue, dropout, "
-                           "cache, scaled, bounded, rounded or key-split walk")
+                           "sums in tensor memory: no initial state holding values, dropout, cache, scaled, "
+                           "bounded, rounded or key-split walk")
         if not family.keeps_sums(value.shape[3]):
             return Refusal('dtype', f"{family.name} keeps the sums whole in tensor memory")
         return None
