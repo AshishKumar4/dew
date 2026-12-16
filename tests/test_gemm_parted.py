@@ -401,8 +401,8 @@ def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     ranged = _ranged(compiled, gathered=True)
     assert ranged == {(grouped_matmul.MosaicGmm, 4), (grouped_matmul.MosaicTgmm, 4)}, ranged
-    copies = {tuple(var.aval.shape) for equation in equations(program) for var in equation.outvars
-              if getattr(var.aval, "shape", ())[-1:] == (4 * 1024,) and var.aval.shape[0] > 4096}
+    copies = {shape for equation in equations(program) for var in equation.outvars
+              if (shape := tuple(getattr(var.aval, "shape", ())))[-1:] == (4 * 1024,) and shape[0] > 4096}
     assert not copies, copies
 
 
