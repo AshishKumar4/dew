@@ -14,6 +14,7 @@ import numpy as np
 from jax import lax
 from jax._src import core as jax_core
 from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lax import control_flow
 from jax._src.pallas import mpmd, primitives as pallas
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.state import indexing, primitives as state
@@ -59,6 +60,52 @@ def mgpu_layout(kind):
     conversion builds and canonicalizes its tiled layouts each time (an mma.sync operand's, `MMALayouts`),
     and a count meets each layout as it walks."""
     return kind.to_mgpu()
+
+
+def thread_extents(layout, shape: tuple[int, ...]) -> tuple[int, ...] | None:
+    """How many distinct indices along each dimension of an array of `shape` one thread holds in `layout`: a
+    tiled layout's (`fragments.TiledLayout`) the product of its tiled dimensions of that dimension that no
+    warp or lane splits (its registers' and its vector's), a splat's one along each; None for any other
+    layout, or none. A thread of an mma.sync accumulator's `[64, 64]` holds 2 rows of 16 columns each."""
+    if isinstance(layout, fragments.WGSplatFragLayout):
+        return (1,) * len(shape)
+    if not isinstance(layout, fragments.TiledLayout) or not shape:
+        return None
+    # Each tile splits the trailing dimensions it spans into their tiles' count and the tile's own extent,
+    # each of the same dimension of the array as the one it splits (`fragments.Tiling.tile_shape`).
+    sizes, labels = list(shape), list(range(len(shape)))
+    for tile in layout.tiling.tiles:
+        spanned = len(tile)
+        tiled = sizes[-spanned:] if spanned <= len(sizes) else ()
+        if len(tiled) != spanned or any(size % each for size, each in zip(tiled, tile, strict=True)):
+            return None
+        counts = [size // each for size, each in zip(tiled, tile, strict=True)]
+        sizes, labels = [*sizes[:-spanned], *counts, *tile], [*labels, *labels[-spanned:]]
+    split = {dim % len(sizes) for dim in (*layout.warp_dims, *layout.lane_dims) if isinstance(dim, int)}
+    return tuple(math.prod(size for at, (size, label) in enumerate(zip(sizes, labels, strict=True))
+                           if label == dim and at not in split) for dim in range(len(shape)))
+
+
+def varying(equation, operands: Sequence[frozenset[int] | None], elementwise: frozenset
+            ) -> frozenset[int] | None:
+    """The dimensions a static equation's output varies along, its `operands`' (None where unknown): an iota's
+    its own dimension, a broadcast's its operand's where they land, an elementwise operation's any of its
+    operands' (a scalar's none; `elementwise` the counting's); None for any other or any operand unknown, its
+    every element its own."""
+    primitive, params = equation.primitive, equation.params
+    if primitive is lax.iota_p:
+        return frozenset({params["dimension"]})
+    if primitive is control_flow.platform_index_p:
+        return frozenset()
+    if any(each is None for each in operands):
+        return None
+    if primitive is lax.broadcast_in_dim_p:
+        landed = params["broadcast_dimensions"]
+        return frozenset(landed[dim] for dim in operands[0] or ())
+    if primitive in elementwise or primitive in (lax.select_n_p, gpu_core.layout_cast_p,
+                                                  pallas.multiple_of_p):
+        return frozenset().union(*(each for each in operands if each is not None))
+    return None
 
 
 @functools.cache
