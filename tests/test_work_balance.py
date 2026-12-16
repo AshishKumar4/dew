@@ -77,8 +77,8 @@ def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_bo
             state = saving.get_state()
         with contextlib.closing(data.train(DataPartition())) as resumed:
             resumed.set_state(state)
-            rest = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, len(whole) - at)]
-            assert rest == whole[at:], at
+            rest = itertools.islice(resumed, len(whole) - at)
+            assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
 
 
 @pytest.mark.parametrize("read", ["memory", "streamed"])
