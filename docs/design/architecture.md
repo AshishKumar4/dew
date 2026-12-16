@@ -135,7 +135,7 @@ The bundles are `templates/bundles.py`'s, each naming the roles, the loads and t
 
 Each template is a `Template`, Dew's launch protocol: its `derived(call, target)` returns the one config for the call from the device's facts, or None, and None refuses the call with its reason. What is legal, where the facts come from and how a compiled kernel is held to its derived config are [kernel-templates.md](kernel-templates.md)'s.
 
-*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Issuer`, `Transport`, `Family`, `kernel`, `dependent`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `templates/cost.py`, `attention_algebra.py`, `attention_mosaic.py`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
+*Where it lives: `templates/base.py` (`Template`), `templates/mosaic.py` (`Transport`, `Family`, `kernel`, `dependent`), `templates/issuer.py` (`Issuer`, `Product`), `mosaic_sm80.py`, `mosaic_sm90.py`, `mosaic_sm100.py`, `bundles.py`, `resources.py`, `templates/cost.py`, `attention_algebra.py`, `attention_mosaic.py`, `templates/recurrence/`, `templates/gemm/`, `generation.py` (`GpuTarget`, `Architecture`).*
 
 ## Derived forms
 

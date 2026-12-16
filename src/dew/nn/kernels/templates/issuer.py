@@ -1,8 +1,8 @@
-"""How a family's products issue (design §6): the instruction issuer a `mosaic.Family` composes with its
-transport (`mosaic.Transport`), the products it issues (`Product`), their operands' layouts, columns and
-registers, and the accounting of the tensor-core commits and predicated groups its issue leaves pending
-(`committed`, `sure_commits`, `committed_here`, `predicated`), a product's issue refused while a
-family's staged tiles are unpublished (`issuing`, `STAGING`)."""
+"""How a family's products issue: the instruction issuer a `mosaic.Family` composes with its transport
+(`mosaic.Transport`), the products it issues (`Product`), their operands' layouts, columns and registers, and
+the accounting of the tensor-core commits and predicated groups its issue leaves pending (`committed`,
+`sure_commits`, `committed_here`, `predicated`), a product's issue refused while a family's staged tiles are
+unpublished (`issuing`, `STAGING`)."""
 
 import abc
 import contextlib
