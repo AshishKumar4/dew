@@ -2192,7 +2192,7 @@ class _Build:
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
              ) -> pygrain.IterDataset:
         """This share's batches through the stages after the batch as datasets, none started: what a reader
-        restoring a position reads the windows its order draws of (`_Build.windows`) before it starts."""
+        restoring a position reads the windows its order draws of (`_Build.noted`) before it starts."""
         stream, after = self.batched(pipeline, partition, offset, fill=fill)
         return self.after_batch(stream, after, pipeline, partition)
 
