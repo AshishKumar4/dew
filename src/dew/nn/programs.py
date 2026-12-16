@@ -1679,6 +1679,22 @@ def _extended(value) -> bool:
 
 
 @contextlib.contextmanager
+def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[None]:
+    """The context a manual mesh's body is traced in (`jax.shard_map`'s staging, jax/_src/shard_map.py): its
+    `manual` axes of `mesh` bound, its abstract mesh with them manual, and its variance checked as the map
+    checks it (`check_vma`). The one convention by which a program a map holds is traced again in it: a
+    body the algebra rewrites in place (`dew.algebra.program`), a launch's identity a lowering reads before
+    wrapping the launch in its map (`templates.report.lowered_launch`)."""
+    from jax._src import shard_map
+
+    newly = frozenset(manual)
+    with (shard_map._extend_axis_env(mesh, newly),
+          jax.sharding.use_abstract_mesh(shard_map._as_manual_mesh(mesh, newly)),
+          jax_config._check_vma(check_vma)):
+        yield
+
+
+@contextlib.contextmanager
 def meshless(mesh: jax.sharding.Mesh | None = None) -> Iterator[None]:
     """No mesh in context, abstract or concrete, but `mesh` where given, nor its axes bound or checked, under
     a trace too: a program begun within another's trace (a shard_map's body, whose mesh JAX refuses to

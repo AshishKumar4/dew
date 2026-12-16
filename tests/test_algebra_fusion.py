@@ -1290,6 +1290,48 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         assert rows_read == {128}, launches
 
 
+def exact_products_over_a_scalar(x, scale, *matrices):
+    """Float32 projections at the highest precision of bf16 rows widened before them (routers' logits,
+    `moe.Router.logits`), each dividing its product by a step's traced scalar (a temperature)."""
+    wide = x.astype(jnp.float32)
+    return [jnp.einsum("bsk,kn->bsn", wide, w, precision=jax.lax.Precision.HIGHEST) / scale
+            for w in matrices]
+
+
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
+    """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
+    (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
+    compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
+    run's start certifies them afresh: each the template's on the map's rows as its operands' bf16 parts,
+    a launch a term (`gemm._in_parts`: a matrix too narrow for a joined walk to pay), its epilogue in the
+    last's. Each launch past a block's first few ships to a lowering worker
+    (`templates.lowering_workers`), whose identity of it traces the epilogue at its sides' types, the
+    scalar typed on the map's manual mesh: within the map's context, as the call's own trace took it
+    (`programs.within_map`), never under the step's own, so no worker raises on it and leaves its launch
+    to the process's own thread, and the process reads each kernel a worker lowered under its own key."""
+    from jax.sharding import NamedSharding
+    from kernel_compile import certifying_aside_afresh, compiling_for
+
+    import dew
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
+    whole = NamedSharding(mesh, P())
+    typed = (jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
+             jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
+             *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
+    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`): each launch certified on
+    # the mesh its program's call runs on.
+    with (compiling_for("sm103", mesh), jax.set_mesh(mesh),
+          certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
+          generation.routes() as found):
+        dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
+                              out_specs=P("fsdp"))).lower(*typed)
+    assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+    assert told["workers/shipped"] and not told["workers/failed"] and not told["lowerings/unshared"], told
+
+
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])
 def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook(gate):
     """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two compile-only

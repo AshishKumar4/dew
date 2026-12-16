@@ -2093,9 +2093,8 @@ class _Laid(NamedTuple):
                                                if isinstance(aval, ShapedArray)))
 
         # Under the map's own mesh where the region runs on each device's rows, the replay's values each
-        # device's (`stages_bound`'s tiles alike).
-        mesh = jax.sharding.get_abstract_mesh() if self.local is not None else None
-        return bound(equation, operands, with_bodies(params, retraced), mesh=mesh)
+        # device's (`programs.bound`'s: the context's manual mesh where it holds one).
+        return bound(equation, operands, with_bodies(params, retraced))
 
 
 def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _Laid | None:
