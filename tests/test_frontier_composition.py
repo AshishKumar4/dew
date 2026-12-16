@@ -9,7 +9,6 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 (`test_a_frontier_step_lowered_...`, `test_a_qsa_decoder_...`), and every mixer, expert dispatch and
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
-import collections
 import contextlib
 
 import jax
@@ -144,7 +143,10 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
     (`spanned.spanned_run`): its routers' rows of change by pass (`Loop.router_deltas`) among them, which a
-    reverse recomputing its sub-blocks outside the pass's router weights left at zero."""
+    reverse recomputing its sub-blocks outside the pass's router weights left at zero. The objective is the
+    one such a loop trains under: its prediction and its refinement term, whose query at each row's drawn
+    time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among them), where the walk
+    alone reads those at its backpropagated passes' times."""
     from flax.traverse_util import flatten_dict
     from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -152,10 +154,12 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
+    from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec
 
     model = frontier(1, 1, 1)
-    objective, batch = LMObjective(model, SEQ), token_rows(VOCAB, ROWS, SEQ + 1)
+    objective = LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
+    batch = token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
     mesh = MeshSpec(fsdp=8).build()
     whole = NamedSharding(mesh, P())
@@ -171,15 +175,14 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1))):
         gradients = flatten_dict(jax.device_get(jax.jit(jax.grad(loss))(variables["params"])))
-    # Each leaf by its name below its layer, counted over the layers holding it.
+    # Each leaf by its name below its layer.
     # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
     # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
-    unmoved = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
-                                  if not np.any(leaf) and "indexer" not in path)
-    infinite = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
-                                   if not np.isfinite(leaf).all())
+    unmoved = sorted({"/".join(path[1:]) for path, leaf in gradients.items()
+                      if not np.any(leaf) and "indexer" not in path})
+    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
     assert any(path[-1] == "pass_delta" for path in gradients), sorted(gradients)
-    assert not unmoved and not infinite, (unmoved, infinite)
+    assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
 @pytest.mark.mesh(devices=8)
