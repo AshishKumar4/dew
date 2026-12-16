@@ -6,7 +6,7 @@ dew is imported inside the modes, as `multiprocess_worker`'s are, so the pool st
 
 from __future__ import annotations
 
-from multiprocess_worker import token_data, token_trainer
+from multiprocess_worker import SHARDED, VOCAB, token_data, token_trainer
 from process_support import serve_mode, worker_parser
 
 
@@ -53,7 +53,43 @@ def survived_validation(args) -> dict:
     return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
 
 
-MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation}
+def evicted_validation(args) -> dict:
+    """The step this rank's fit ends at, keeping its average in the host's memory: its first evaluation fails
+    on rank 1 alone as the average comes to the devices in the live weights' place, after every rank freed
+    them (`Evaluator.evicted`); every rank puts its live weights back (`Evaluator.restored`) and trains on,
+    its next steps reading them."""
+    import dataclasses
+
+    import jax
+    import optax
+
+    from dew.data.dataset import Loading
+    from dew.objectives.lm import LMObjective
+    from dew.registry import models
+    from dew.training import MeshSpec, Trainer, evaluation
+
+    fetched, failed = evaluation.fetched, []
+
+    def unfetched(tree, placement):
+        # Fetched on every rank, as every rank's transfer of its own shards is, then refused on one.
+        held = fetched(tree, placement)
+        if jax.process_index() == 1 and not failed:
+            failed.append("fetched")
+            raise RuntimeError("an average this rank cannot hold on its devices")
+        return held
+
+    evaluation.fetched = unfetched
+    model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=4,
+                         num_kv_heads=2, mlp_features=64, max_seq_len=args.seq_len)
+    hosted = dataclasses.replace(SHARDED, layout=dataclasses.replace(SHARDED.layout, host=("ema",)))
+    trainer = Trainer(LMObjective(model, args.seq_len, ema_decay=0.5), optax.sgd(0.1), key=jax.random.key(0),
+                      mesh=MeshSpec(fsdp=1), advanced=hosted)
+    data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
+    return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
+
+
+MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
+         "evicted_validation": evicted_validation}
 
 
 def main(argv=None) -> None:

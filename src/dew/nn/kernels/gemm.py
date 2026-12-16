@@ -204,14 +204,14 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
               applied, beside, gathered, epilogue=after, dtypes=dtypes):
         del gathered  # the rows' cotangent's statement alone (`_pulled`)
         rhs, paired, beside = _matrices_grouped(rhs, paired, beside)
+        shared = {'several': several, 'paired': paired, 'first': first, 'scatter': scatter,
+                  'summed_as': summed_as, 'visible_epilogue': not dense and epilogue is not None, **plain}
         if applied is not None:
             return _gemm(applied, rhs, held(group_sizes), None, (), (), epilogue, epilogue_arrays,
-                         epilogue_axes, dtypes, several=several, paired=paired, first=first, scatter=scatter,
-                         summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
+                         epilogue_axes, dtypes, **shared)
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
-                     epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
-                     first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
+                     epilogue, epilogue_arrays, epilogue_axes, dtypes, gather=gather, beside=beside,
+                     selected=selected, rows_dtype=lhs.dtype, **shared)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside, gathered):
@@ -1736,8 +1736,10 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
-          selected: generation.Route | None = None, visible_epilogue: bool = False):
-    """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
+          selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None):
+    """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
+    widening, its fp32 product's bf16 parts counted from it (`_arrived`); `summed_as`, the outputs of the
+    product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's
     exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads
     (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs' rows they land at
@@ -1768,7 +1770,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
+        counts = part_counts(_arrived(rows_dtype, lhs.dtype), rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         own = functools.partial(
@@ -2217,6 +2219,14 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
                    dtypes)
+
+
+def _arrived(dtype, widened) -> jnp.dtype:
+    """The dtype an fp32 product's rows' bf16 parts are counted from (`part_counts`): the float `dtype` their
+    values arrived in where their `widened` dtype holds it (a bf16 row one part, its product three terms, no
+    zero parts stored), else `widened`."""
+    held = dtype is not None and jnp.issubdtype(dtype, jnp.floating)
+    return jnp.dtype(dtype if held and jnp.promote_types(dtype, widened) == jnp.dtype(widened) else widened)
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:

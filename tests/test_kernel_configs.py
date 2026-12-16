@@ -2068,6 +2068,22 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
         assert passes(swizzling.UNSWIZZLED) > phases
 
 
+def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_issues():
+    """A B200 stating a gather fact prices a tcgen05 step's gathered rows at the four-row gathers its ring
+    issues (row 17069), each a piece of a row at the slot's own swizzle (`gathered.swizzled`): a kernel
+    gradient's bf16 cotangent 96 columns wide, 192 bytes a row, in three 64-byte pieces; 128 wide in two of
+    128 bytes; 64 wide in one."""
+    b200 = targets.TARGETS["sm100"]
+    per = 1e-6  # an instruction's seconds past any step's products or shared bytes
+    clocks = dataclasses.replace(b200.clocks, gather=(0.0, per))
+    stated = dataclasses.replace(b200, clocked={**b200.clocked, b200.device_kind: clocks})
+    for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
+        tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
+        step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
+                                    gathered_dtypes=(None, jnp.dtype(jnp.bfloat16)), gathered_steps=True)
+        assert step == 64 / pricing.GATHER_ROWS * pieces * per, block_n
+
+
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
     """A decoder's q/k/v input gradient arms on a GH200 (apart, joined, side by side chained through fp32),
     priced as the walk prices each launch with its stores' bytes: side by side cheaper than joined where it
