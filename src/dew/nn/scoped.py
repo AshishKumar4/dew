@@ -17,11 +17,12 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[[Callable], Value]
                             writes: bool = True) -> Value:
     """`body(apply)` under one lifted transform of `module` (`flax.core.lift.pack`), `apply(variables, rngs,
     *args, **kwargs)` calling `module` over `variables` (`{"params": ..., ...}`) and the streams `rngs`
-    (`row_streams`' row: `{"dropout": key}`, none for none) in place of those it holds, at the module's own
-    path, where every interceptor, watch and stored path meets its layers as the module's (row 17115: a
-    layer applied as a model of its own met them at paths no caller named): its output, and the collections
-    but `params` the call wrote. Without `writes`, every collection is read-only and a call writes none. The
-    module's own collections are left as they were; it runs at its one scope, sharing no other module's.
+    (`row_streams`' row: a key of each stream it holds, none for none) in place of those it holds, at the
+    module's own path, where every interceptor, watch and stored path meets its layers as the module's (row
+    17115: a layer applied as a model of its own met them at paths no caller named): its output, and the
+    collections but `params` the call wrote. Without `writes`, every collection is read-only and a call
+    writes none. The module's own collections are left as they were; it runs at its one scope, sharing no
+    other module's.
 
     Each call draws from its streams as a call of its own does, its counters from zero (`Scope.rewound`):
     `lift.pack`'s scopes share one tree of counters, so a call applied again, the program a reverse
@@ -53,10 +54,10 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[[Callable], Value]
 
 def row_streams(module: nn.Module, count: int) -> dict[str, jax.Array]:
     """The streams each of `count` rows a scan applies `module` over draws from (`applied_in_scope`), a row
-    each: its dropout key split a row each, none where it holds no dropout stream."""
-    if not module.has_rng("dropout"):
-        return {}
-    return {"dropout": jax.random.split(module.make_rng("dropout"), count)}
+    each: every stream it holds but its parameters' (its dropout's, a quantizer's stochastic rounding's), a
+    key of each split a row each; none where it holds none."""
+    held = () if module.scope is None else sorted(name for name in module.scope.rngs if name != "params")
+    return {name: jax.random.split(module.make_rng(name), count) for name in held}
 
 
 def _called(module: nn.Module, *args, **kwargs):

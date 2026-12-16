@@ -1078,36 +1078,54 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
 
 
 @attending("reference")
-def test_a_recomputed_loop_quantized_by_qwix_alone_takes_its_quantized_forwards_gradient():
-    """A float64 loop whose passes are recomputed (`Loop.remat`), each pass's run one span
-    (`spanned.spanned_run`), quantized to int8 by Qwix's QAT provider directly (`qwix.quantize_model`, which
-    sets none of Dew's own quantization contexts and installs its hooks for the model's call alone): its
-    reverse recomputes each sub-block by the program its forward staged, quantized (`spanned._staged`), so
-    every gradient is that of the same loop keeping its forward's residuals within a float32 rounding, the two
-    computing alike in float64 (row 17115's review: the reverse, run after the call returned, recomputed its
-    sub-blocks' products unquantized, a percent off)."""
+@pytest.mark.parametrize("wrapper", ["qwix", "dew"], ids=["Qwix alone", "Dew's quantization"])
+def test_a_recomputed_loop_quantized_takes_its_quantized_forwards_gradient_through_its_spans(wrapper):
+    """A float64 loop whose passes are recomputed (`Loop.remat`), quantized to int8, by Qwix's QAT provider
+    directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and installs its hooks
+    for the model's call alone) or through Dew's own (`Quantization.apply`, under its interceptor and
+    quantized trace): each pass's run one span (`spanned.spanned_run`, its endpoints named in the step's
+    program), its reverse recomputing each sub-block by the program its forward staged, quantized
+    (`spanned._staged`), so every gradient is that of the same loop keeping its forward's residuals within a
+    float32 rounding, the two computing alike in float64 (row 17115's review: the reverse, run after the call
+    returned, recomputed its sub-blocks' products unquantized, a percent off; and a run under Dew's
+    quantization took no span, keeping every sub-block's offsets whole)."""
     qwix = pytest.importorskip("qwix")
     from arm_arithmetic import on_float64_device
     from reference_error import assert_within_roundings
     from test_loop import VOCAB, drawn, tiny
 
+    from dew.nn import programs
+    from dew.nn.backbones.spanned import SPANNED_ENDPOINTS
+    from dew.quantization import Quantization
+
     kept = tiny(num_layers=6, dtype="float64", loop=Loop(3, layers=(0, 6), step_norm=False))
-    rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+
+    def quantized(model):
+        if wrapper == "qwix":
+            rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
+            return qwix.quantize_model(model, qwix.QtProvider(rules))
+        return Quantization(dtype="int8", patterns=(".*_proj",)).apply(model)
 
     def gradients(model, variables, ids, cotangent):
-        quantized = qwix.quantize_model(model, qwix.QtProvider(rules))
+        applied = quantized(model)
 
         def loss(params):
-            return jnp.sum(quantized.apply({**variables, "params": params}, ids, train=True) * cotangent)
-        return jax.jit(jax.grad(loss))(variables["params"])
+            return jnp.sum(applied.apply({**variables, "params": params}, ids, train=True) * cotangent)
+        return jax.jit(jax.grad(loss)), jax.grad(loss)
+
+    def named(jaxpr) -> list[str]:
+        held = [str(each.params.get("name")) for each in jaxpr.eqns if each.primitive.name == "name"]
+        return held + [name for each in jaxpr.eqns for body in programs.bodies(each) for name in named(body)]
 
     with jax.enable_x64(new_val=True), on_float64_device():
         variables, ids = drawn(kept, 16, 8)(0)
         variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
         cotangent = jnp.asarray(np.random.default_rng(17115).normal(size=(*ids.shape, VOCAB)), jnp.float64)
-        want = gradients(kept, variables, ids, cotangent)
+        want = gradients(kept, variables, ids, cotangent)[0](variables["params"])
         recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
-        got = gradients(recomputed, variables, ids, cotangent)
+        compiled, traced = gradients(recomputed, variables, ids, cotangent)
+        got = compiled(variables["params"])
+        assert SPANNED_ENDPOINTS in named(jax.make_jaxpr(traced)(variables["params"]).jaxpr)
     for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(want), jax.tree.leaves(got),
                                    strict=True):
         truth, ours = np.asarray(leaf), np.asarray(other)

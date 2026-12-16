@@ -1109,14 +1109,14 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
     training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
     layers' parameters stacked as its scan reads them (made: no initialization's),
-    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), under no
-    interceptor (an adapter's, a quantizer's), in no quantized trace and under no capture of its modules'
-    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied
-    on its own would leave."""
+    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), and under
+    no capture of its modules' outputs (an `intermediates` collection open: a caller's `capture_layers`),
+    whose scope a layer applied on its own would leave. An interceptor's or a quantizer's run spans too: its
+    sub-blocks' program is staged where the forward runs them, under its hooks (`spanned._staged`), drawing
+    each stream they draw a row each (`scoped.row_streams`, row 17115's review)."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
-            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
             and not run.is_mutable_collection('intermediates'))
 
 

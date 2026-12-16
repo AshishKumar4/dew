@@ -1737,6 +1737,18 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
                           products(None))
     assert local == none < alone, (alone, local, none)
 
+    def checkpoints(rung) -> int:
+        # The checkpoints a training forward's program holds: the passes' and, inside each span's sub-block
+        # program, its layers' under their rung.
+        params, loss = _spanned_step(rung, reads=reads, remat=True)
+        program = jax.make_jaxpr(loss)(params).jaxpr
+        return sum(eqn.primitive.name == "checkpoint" for eqn in equations(program))
+
+    # The forward keeps its layers' checkpoint under a local list as under the list alone; only the reverse's
+    # recomputation steps outside it (row 17115's review: the span's one program, staged outside it for the
+    # reverse, ran the forward outside it too).
+    assert checkpoints(dataclasses.replace(listed, spanned_local=True)) == checkpoints(listed)
+
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
 def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed(explicit):
