@@ -481,13 +481,15 @@ def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpret
 @INTERPRETS
 @pytest.mark.parametrize(("hooks", "width"), [("softcap", 128), ("softcap", 256), ("alibi", 128),
                                               ("key-bias", 128), ("temperature", 128),
-                                              ("softcap-sinks-alibi", 128)])
+                                              ("softcap-sinks-alibi", 128), ("tile-bias", 128),
+                                              ("band-bias", 128)])
 def test_a_blackwell_hooked_training_backward_walks_tcgen05_and_holds_check_1_interpreted(hooks, width):
     """A B200's hooked training backward (a softcap, Gemma 2's and Inkling's; ALiBi's head slopes, BLOOM's; a
-    key's bias; a query's temperature) derives tcgen05's role-placed walks, its dQ queries first and its dK
-    and dV keys first, each reading its hook's parameters a part at a time and summing their slopes, not
-    mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two query heads a
-    key head."""
+    key's bias; a query's temperature; a bias over every score, a tile's, and one over a band of them, T5's
+    and Swin's) derives tcgen05's role-placed walks, its dQ queries first and its dK and dV keys first, each
+    reading its hook's parameters a part at a time, summing their slopes and storing a tile's gradient a part
+    at a time, not mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two
+    query heads a key head."""
     from test_attention_mosaic_compile import _gated_backward
     from test_attention_triton import SCORE_HOOKS
 
@@ -953,15 +955,16 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("width", "hooks"), [
     *((width, hooks) for width in (64, 128)
-      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi")])
+      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi"),
+    (128, "tile-bias"), (128, "band-bias")])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
     """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
-    head slopes (BLOOM's), a key's bias, a query's temperature or, at width 64, a softcap, sinks and ALiBi at
-    once (4 query heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook
-    applied and its parameters read a part at a time, lower and compile with no launch refused and every
-    kernel unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572
-    bytes, its launch stepping down at its first compile.)
+    head slopes (BLOOM's), a key's bias, a query's temperature, at width 64 a softcap, sinks and ALiBi at
+    once, or at width 128 a tile's or a band's bias (4 query heads over 2, 4096 causal tokens) on a B200 and a
+    B300: its backward's tcgen05 walks, a hook applied and its parameters read a part at a time, lower and
+    compile with no launch refused and every kernel unspilled. (At width 128 the three at once spilled at
+    every placed dQ walk on a B200, 64 to 572 bytes, its launch stepping down at its first compile.)
     Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
     tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
     width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ

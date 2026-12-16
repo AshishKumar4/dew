@@ -153,8 +153,11 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     if family.pairs_product:
         blocks = _paired_blocks(blocks, family.cluster, columns)
     if tiled:
+        # A tile's or a band's gradient its walk stores a step at a time, a placed walk's a part of its step
+        # at a time (`placed_part`), as its consumer forms it.
         query_first = _query_first_grad(family, tuple(kind for kind, _ in params))
-        dims = (rows, block_k) if query_first else (block_k, rows)
+        stored = placed_part(family, block_q) if family.places_on_role else rows
+        dims = (stored, block_k) if query_first else (block_k, stored)
         scoped.append(family.staged_memory((consumers, *dims), jnp.float32))
     scoped += _relay_tiles(family, consumers, block_k, rows, dtype)
     # Keys first, the logits' and dP's products read their queries (the stream of them by the power where it
@@ -556,20 +559,28 @@ def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
                  or (product.into == placed.COTANGENTS and placed.DK in kept))
 
 
-def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, index, slots, carry, accumulators,
-                 *, keyed: bool, masked: bool = True, tile: Callable | None = None):
+def placed_part(family: mosaic.Family, block_q: int) -> int:
+    """The queries a placed keys-first walk's consumer reads of its turns at once (`_placed_step`): a pass of
+    dK alone half a slice (at `PART` a width-256 pair's, 16 query heads over 4, 12288 tokens in two
+    documents, held 8 to 60 bytes past its consumers' 168 registers, which its walk of both at the same
+    tiles fits), a walk staging its lefts its turn whole, in its collective layout
+    (`placed.Tcgen05PairedKeys64`), else `PART`; a tile parameter's gradient stored that part at a time."""
+    walked = placed.walked(family)
+    keys, values = (name in kept_outputs(walked) for name in (placed.DK, placed.DV))
+    return block_q if walked.staged_lefts else PART // 2 if keys and not values else PART
+
+
+def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, store_tiles, index, slots, carry,
+                 accumulators, *, keyed: bool, masked: bool = True, tile: Callable | None = None):
     """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices, its
     hook's parameters read a slice's queries at a time (`_score_params`), a key parameter's slopes summed in
-    `carry` (`_dkv_step`'s) where its column share holds them (`keyed`, the first's)."""
+    `carry` (`_dkv_step`'s) and a tile's or a band's gradient stored a slice at a time (`store_tiles`) where
+    its column share holds them (`keyed`, the first's)."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
     # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
     keys, values = (name in kept_outputs(family) for name in (placed.DK, placed.DV))
-    # A pass of dK alone reads its turns half a slice at a time: at `PART` a width-256 pair's (16 query heads
-    # over 4, 12288 tokens in two documents) held 8 to 60 bytes past its consumers' 168 registers, which its
-    # walk of both at the same tiles fits.
-    # A walk staging its lefts reads a turn whole, in its collective layout (`placed.Tcgen05PairedKeys64`).
-    part = tiles.block_q if family.staged_lefts else PART // 2 if keys and not values else PART
+    part = placed_part(family, tiles.block_q)
     q_first = _query_tile(tile, index) * tiles.block_q
     scores, cotangents = family.awaited(slots)
     weights = family.turn_of(placed.SCORES, slots.turn, narrowed=True)
@@ -593,6 +604,8 @@ def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, index
             carry = tuple(total + piece for total, piece in zip(
                 carry, (piece for kind, piece in zip(walk.kinds, pieces, strict=True) if kind is Kind.KEY),
                 strict=True))
+            tiled = [(kind, piece) for kind, piece in zip(walk.kinds, pieces, strict=True) if kind in TILED]
+            store_tiles(q_first + first, tiled)
         if values:
             family.write_left(weights, mosaic.unscaled_part(narrowed), first=first)
         (cotangent,) = algebra.formed_parts(logits * walk.grad_scale, pulled.dtype, accurate=False, rows=True)
@@ -1566,15 +1579,15 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
         _score_params, family, score_refs, walk.kinds, row, head, k_first=k_first, keys_first=True,
         held=held_params(family, score_refs, walk.kinds, row, head, k_first, block_k, along="queries"),
         streamed=riding(family, walk.kinds, "queries"), at=(0, part[0]))
+    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
+                                    query_first=query_first)
     if family.places_on_role:
         coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                       draw=None)
         added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
-        # Its first column share's the key's gradients, as `_dkv_step`'s (`_graded`).
-        return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added,
+        # Its first column share's the key's and the tiles' gradients, as `_dkv_step`'s (`_graded`).
+        return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added, store_tiles,
                                  keyed=shares[0][0] == 0, tile=tile)
-    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
-                                    query_first=query_first)
     coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                   draw=None if drop_of is None else drop_of.draw(row, head))
     def _adds(part, q_first):

@@ -607,6 +607,9 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         keyed = any(kind is Kind.KEY for kind, _ in params)
         hook_tiles += ([(held, block_k, jnp.float32)] * 3 if dq and params else
                        [(held, block_q, jnp.float32)] * 2 if not dq and keyed else [])
+        # A dK/dV step's tile's or band's gradient, a part's, formed beside its parameter's and stored
+        # (`attention_mosaic_dkv._placed_step`'s `store_tiles`).
+        hook_tiles += [] if dq else [(part, held, jnp.float32) for kind, _ in params if kind in TILED]
         return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hook_tiles)
                 + ided + vectors)
     logits = (block_q, block_k, jnp.float32)
