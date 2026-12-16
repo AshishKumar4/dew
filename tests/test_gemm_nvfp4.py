@@ -323,6 +323,64 @@ def test_a_packed_products_formed_rows_take_their_prologues_derivative_at_the_co
 
 
 @INTERPRETS
+def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_their_initial():
+    """Row 16680: a grouped gated expert MLP over an NVFP4 down bank whose rows a combine weighs and sums into
+    their tokens after an initial addend (`Combined`: a mixture's routes onto its shared experts' output).
+    Fused, its down projection takes no combine in its packed call: its rows are summed after it as an
+    unfused down projection's are (`moe._combined_with`), on the routed sums' launch where its selector takes
+    it (`routed.ROUTED`), never as the portable gather of the routed rows; apart, the same. Each arm's
+    output and its gradients of the rows, gate, up and initial hold check 1 beside the other, from float64
+    truth over the bank's values: the initial its sum's first term in both."""
+    from dew.nn import moe
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k = 34, 4
+    bank, values = nvfp4_bank(16680, 4, 256, 128)
+    sizes = jnp.asarray([40, 24, 48, 24], jnp.int32)
+    rng = np.random.default_rng(16680)
+    order = jnp.asarray(rng.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, top_k)), jnp.float32)
+    combined = functools.partial(Combined, order, table, weights, weights.ravel()[order])
+
+    def draw(seed):
+        rng = np.random.default_rng([16681, seed])
+        return (jnp.asarray(rng.normal(size=(tokens * top_k, 128)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(4, 128, 256)) / 8, jnp.bfloat16) for _ in range(2)),
+                *(jnp.asarray(rng.normal(size=(tokens, 128)), jnp.bfloat16) for _ in range(2)))
+
+    def gated(x, gate, up, initial):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None,
+                                 scatter=combined(initial))
+
+    def arm(kernel):
+        def run(*operands):
+            grouped = "mosaic" if kernel == "fused" else "xla"
+            with generation.chosen(gated_mlp=kernel, grouped_matmul=grouped), generation.routes() as routes:
+                out = with_gradients(gated)(*operands)
+            taken = {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP}
+            assert taken == {kernel}, taken
+            assert any(route.choice == generation.Choice.ROUTED_SUM for route in routes), routes
+            return out
+        return run
+
+    def truth(x, gate, up, initial):
+        def grouped(rows, stacks):
+            return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
+                itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
+        x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(grouped(x, gate), grouped(x, up), None))
+        rows = grouped(hidden, jnp.asarray(values, jnp.float64))
+        routes = jnp.einsum("tk,tkw->tw", weights.astype(jnp.float64), rows[table])
+        return initial.astype(jnp.float64) + routes
+
+    with generation.assumed("sm90", interpreted=True):
+        for first, second in (("fused", "apart"), ("apart", "fused")):
+            assert_as_exact(as_given(arm(first)), dew_path(arm(second)), draw,
+                            f"gated experts' combine over an NVFP4 down bank, {first}", seeds=8,
+                            truth_fn=with_gradients(truth))
+
+
 def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apart():
     """Row 16680: a grouped gated expert MLP of bf16 gate and up stacks over an NVFP4 down bank runs fused on
     an H100's routes (interpreted here): the pair one launch, its epilogue forming the gated product, and

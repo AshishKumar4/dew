@@ -72,7 +72,7 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.combined import Combined, weighted, weighted_slots
+from .kernels.combined import Combined, summed as combined_sum, weighted, weighted_slots
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
@@ -339,7 +339,10 @@ def _sums_after(scatter, refused: bool) -> bool:
 
 def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
     """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`):
-    a down projection's that takes no `combined.Combined` in its own call."""
+    a down projection's that takes no `combined.Combined` in its own call. One holding an initial addend (a
+    mixture's shared experts' output) sums it first in the one wide sum (`combined.summed`)."""
+    if combine.initial is not None:
+        return combined_sum(projected, combine)
     return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel())
 
 
@@ -1366,7 +1369,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
-        apart = _sums_after(scatter, down_layer is not None)
+        # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
+        apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, formats.NvFp4))
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
                         precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,

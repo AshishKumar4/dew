@@ -1142,10 +1142,18 @@ def _traced(producer, values) -> _Traced:
 
 def _matrix(fusion):
     """A product's matrix from its fusion: its producer's base read at its own dtype where the producer only
-    widens it (`_widening`: a bf16 matrix cast to fp32, its parts then its own one), else as made."""
+    widens it (a bf16 matrix cast to fp32, its parts then its own one), else as made. A cast-only chain
+    opens no call and states no derivative of its own, so the producer as the fuser staged it is matched
+    alone (`_cast_from`, one trace of it); one reading no value of its own shape at another dtype (a weight
+    as given) is not traced at all."""
     producer, values, prefetch = fuser.get_fusion_values(fusion)
-    widened = None if prefetch else _widening(*_traced(producer, values)[:3])
-    return fusion() if widened is None else widened.base
+    leaves, treedef = jax.tree.flatten(values)
+    made = fusion.type
+    if prefetch or not any(leaf.shape == made.shape and leaf.dtype != made.dtype for leaf in leaves):
+        return fusion()
+    staged = jax.make_jaxpr(lambda *leaves: producer(jax.tree.unflatten(treedef, list(leaves))))(*leaves)
+    index = _cast_from(staged.jaxpr)
+    return fusion() if index is None else leaves[index]
 
 
 def _split(producer, values):
