@@ -16,7 +16,9 @@ import contextvars
 import dataclasses
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
+
+from jax._src import source_info_util
 
 from dew import _cache
 
@@ -223,3 +225,55 @@ def proposing[Into: Recorded](proposal: Into) -> Iterator[Into]:
 def commit(proposal: Recorded) -> None:
     """A kept proposal's rewrites and passes (`proposing`'s) recorded as the kept program's."""
     _add(rewritten=proposal.rewritten, passes=proposal.passes)
+
+
+class SourceLineage(NamedTuple):
+    """A source information the pass made of an equation's (`derived_source`): `made` itself, held so its
+    identity keys it, the `parent` it was made of, and the call it was made at (`via`: a span's call its
+    body's equation was inlined at, one occurrence of a body every occurrence of which holds the same
+    equation), None where `parent` is that occurrence's own."""
+
+    made: source_info_util.SourceInfo
+    parent: source_info_util.SourceInfo
+    via: source_info_util.SourceInfo | None
+
+
+type DerivedSources = dict[int, SourceLineage]
+"""Source information the pass derived (`derived_source`), by the made object's identity."""
+
+_DERIVED_SOURCES: contextvars.ContextVar[DerivedSources | None] = contextvars.ContextVar("derived_sources",
+                                                                                       default=None)
+"""Within `sources_derived`, each source information the pass made of an equation's (`derived_source`)."""
+
+
+def derived_source(made: source_info_util.SourceInfo, parent: source_info_util.SourceInfo, *,
+                   via: source_info_util.SourceInfo | None = None) -> source_info_util.SourceInfo:
+    """`made`, the source information the pass gives an equation it makes of the one `parent` states (a
+    launch's meaning opened in its scope, `fusion._opened`; a declined region renamed,
+    `region_names.declined`; a span's body inlined at its call `via`, `program._opened`): `parent`'s name
+    stack its prefix, its traceback `parent`'s or the made equation's own. Noted where a body's rewrite
+    collects them (`sources_derived`), so its twin's (`program._Stamps`) states it of the twin's own
+    equation at the twin's own occurrence, whichever scope another equation or occurrence of the body
+    shares."""
+    if (held := _DERIVED_SOURCES.get()) is not None:
+        held[id(made)] = SourceLineage(made, parent, via)
+    return made
+
+
+@contextlib.contextmanager
+def sources_derived() -> Iterator[DerivedSources]:
+    """Within the block, each source information the pass derives (`derived_source`), and each a body taken
+    within it derived (`noted_sources`)."""
+    held: DerivedSources = {}
+    token = _DERIVED_SOURCES.set(held)
+    try:
+        yield held
+    finally:
+        _DERIVED_SOURCES.reset(token)
+
+
+def noted_sources(derived: DerivedSources) -> None:
+    """`derived`, a rewritten body's derived source information (`sources_derived`), noted where an enclosing
+    body's rewrite collects them: a body taken within it, held or made, is among its equations."""
+    if derived and (held := _DERIVED_SOURCES.get()) is not None:
+        held.update(derived)

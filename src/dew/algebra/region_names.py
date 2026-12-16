@@ -12,6 +12,7 @@ from jax.extend import core as jcore
 
 from dew._cache import NAMED_DECISIONS
 from dew.algebra.fusion import Index, Region, RegionDecision, decided
+from dew.algebra.records import derived_source
 
 
 @contextlib.contextmanager
@@ -40,7 +41,7 @@ def declined(index: Index, products: Sequence[Region], held: Collection[int],
         for place in left:
             equation = index.jaxpr.eqns[place]
             source = equation.source_info
-            renamed = source.replace(name_stack=source.name_stack.extend(scope))
+            renamed = derived_source(source.replace(name_stack=source.name_stack.extend(scope)), source)
             named[place] = equation.replace(source_info=renamed)
     return named
 

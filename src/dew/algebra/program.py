@@ -1203,6 +1203,10 @@ def _opened(jaxpr: jcore.Jaxpr, spans: list[_Span] | None = None) -> jcore.Jaxpr
             equations.append(equation)
             continue
         made, returned = inlined(_opened(body), equation.invars)
+        # Each at this call its own (`records.derived_source`): one body's equations inlined at every call.
+        made = [each.replace(source_info=records.derived_source(
+            source_info_util.SourceInfo(each.source_info.traceback, each.source_info.name_stack),
+            each.source_info, via=equation.source_info)) for each in made]
         equations += made
         computed.update(zip(equation.outvars, returned, strict=True))
         if spans is not None:
@@ -1235,93 +1239,184 @@ class _Provenance(NamedTuple):
 @dataclasses.dataclass(frozen=True)
 class _Body:
     """A body's rewrite as `_closed` holds it: its program (None where nothing changed), what its rewrite
-    reported (`fusion.Recorded`), replayed where it is written again, its regions' rewrites, and the
-    provenance it was made at (`terms.provenance_key`, `_Provenance`), against which a twin's own is
-    stamped on it (`stamped`)."""
+    reported (`fusion.Recorded`), replayed where it is written again, its regions' rewrites, the provenance
+    it was made at (`terms.provenance_key`, `_Provenance`) and the source information its rewrite derived
+    of its equations' (`records.sources_derived`), against which a twin's own is stamped on it (`stamped`);
+    and its twins' stamps, each held while its twin's rewrite is, none outliving this rewrite."""
 
     made: jcore.Jaxpr | None
     record: fusion.Recorded | None
     rewrites: tuple
     provenance: str | None = None
     source: _Provenance | None = None
+    lineage: records.DerivedSources = dataclasses.field(default_factory=dict, compare=False, repr=False)
+    twins: weakref.WeakValueDictionary[str, _Body] = dataclasses.field(
+        default_factory=weakref.WeakValueDictionary, compare=False, repr=False)
 
     def stamped(self, closed: jcore.Jaxpr, provenance: str) -> _Body:
         """This rewrite as one of `closed`, a twin of the body it was made of (`terms.body_key` alike) of
         another provenance: every equation the rewrite kept, or made of one, and every body it holds, at any
         depth, with `closed`'s own provenance (`_Stamps`), as a rewrite of `closed` itself would state it
-        (row 13020); itself where nothing changed."""
+        (row 13020); itself where nothing changed. Raises `_Unstamped` where an equation it made states the
+        body's provenance no one way of the twin's. A rewrite made again (a fact its making read answering
+        otherwise, `_cache.holding`) holds no stamp of this one's."""
         if self.made is None or self.source is None:
             return self
-        return dataclasses.replace(self, made=_Stamps(self.source, closed).applied(self.made),
-                                   provenance=provenance, source=_Provenance.of(closed))
+        if (twin := self.twins.get(provenance)) is None:
+            lineage: records.DerivedSources = {}
+            made = _Stamps(self.source, self.lineage, closed, lineage).applied(self.made)
+            twin = self.twins[provenance] = dataclasses.replace(
+                self, made=made, provenance=provenance, source=_Provenance.of(closed), lineage=lineage,
+                twins=weakref.WeakValueDictionary())
+        return twin
+
+
+type _Sourced = tuple[source_info_util.SourceInfo, source_info_util.SourceInfo]
+"""An equation's source information and another's it is stated by: a twin's, or the one it was made of."""
+
+
+def _held_origin(made: source_info_util.SourceInfo, held: Sequence[_Sourced]) -> source_info_util.SourceInfo:
+    """Of the body's equations holding `made`'s traceback (`held`, one equation's and those a transformation
+    traced of it under it, each with its twin's), the one whose name stack leads `made`'s longest: its
+    origin, where every one of that stack states its twin alike."""
+    stack = made.name_stack.stack
+    leading = [pair for pair in held if stack[:len(pair[0].name_stack.stack)] == pair[0].name_stack.stack]
+    if not leading:
+        raise _Unstamped
+    longest = max(len(mine.name_stack.stack) for mine, _ in leading)
+    origins = [(mine, theirs) for mine, theirs in leading if len(mine.name_stack.stack) == longest]
+    if len({(id(theirs.traceback), theirs.name_stack) for _, theirs in origins}) != 1:
+        raise _Unstamped
+    return origins[0][0]
+
+
+class _Unstamped(Exception):
+    """An equation a rewrite made holds its body's provenance by no one equation's: a traceback and name
+    stack two of the body's equations share whose twins state them apart, two occurrences of one body
+    inlined with no call to tell them by, or a name stack its origin's does not lead."""
 
 
 class _Stamps:
-    """The provenance of a body (its `_Provenance`) as its twin states it (`terms.body_key` alike: one
-    structure, equation for equation at every depth): each equation, its source information, its traceback,
-    its name stack where the two differ, each nested body and each body's debug information, by the body's
-    objects; which `applied` puts on a rewrite of the body in place of its own. An equation the rewrite
-    kept is the twin's (its parameters, a call's body or a span's kind, and its source information); one
-    it made of one of the body's (a launch's meaning opened in its scope, a declined region renamed) holds
-    that one's traceback or its name stack as a prefix of its own: each read as the twin's."""
+    """One occurrence of a body (its `_Provenance`, a program's or one call's of a body within it) as its
+    twin's occurrence states it (`terms.body_key` alike: one structure, equation for equation), which
+    `applied` puts on the body's rewrite in place of its own: each equation the rewrite kept the twin's
+    (its parameters, a call's body or a span's kind, and its source information); one it made of one of
+    the body's that one's twin's, its origin the equation the rewrite derived its source information of
+    (`records.derived_source`: a launch's meaning opened in its scope, a declined region renamed, a span's
+    body inlined at its call), else the one whose traceback it holds (a transformation's), that one's name
+    stack its prefix and that one's traceback its own; each body a call of the body holds its occurrence's
+    own (`calls`: a body two calls share stamped twice, by each call's twin, slot for slot), so one rewrite
+    of a body every call shares takes each twin's call's provenance, one object a twin body's calls share
+    (`stamped`, by the body, the twin and the rewrite). The source information it states derived as
+    its rewrite's was (`lineage`, the stamped rewrite's)."""
 
-    def __init__(self, source: _Provenance, twin: jcore.Jaxpr):
+    def __init__(self, source: _Provenance, derived: records.DerivedSources, twin: jcore.Jaxpr,
+                 lineage: records.DerivedSources, body: int | None = None,
+                 stamped: dict[tuple[int | None, int, int], tuple[jcore.Jaxpr, jcore.Jaxpr, jcore.Jaxpr]]
+                 | None = None):
+        self.derived, self.twin, self.body, self.lineage = derived, twin, body, lineage
+        self.stamped = {} if stamped is None else stamped
+        self.debug = source.debug
         self.equations: dict[int, jcore.JaxprEqn] = {}
-        self.infos: dict[int, source_info_util.SourceInfo] = {}
-        self.tracebacks: dict[int, source_info_util.SourceInfo] = {}
-        self.stacks: list[tuple[tuple, source_info_util.NameStack]] = []
-        self.bodies: dict[int, jcore.Jaxpr] = {}
-        self.debug: dict[int, jcore.DebugInfo] = {}
-        self.made: dict[int, jcore.Jaxpr] = {}
-        self._aligned(source, twin)
-        # The longest prefix first: a launch's scope within a layer's.
-        self.stacks.sort(key=lambda pair: -len(pair[0]))
-
-    def _aligned(self, source: _Provenance, twin: jcore.Jaxpr) -> None:
-        self.debug[id(source.debug)] = twin.debug_info
+        self.infos: dict[int, source_info_util.SourceInfo | None] = {}
+        self.tracebacks: dict[int, list[_Sourced]] = {}
+        self.calls: dict[int, list[_Stamps]] = {}
+        self.stated: dict[int, _Sourced] = {}
         for equation, mine, nested, theirs in zip(source.equations, source.infos, source.nested, twin.eqns,
                                                   strict=True):
             stated = theirs.source_info
             self.equations[equation] = theirs
-            self.infos[id(mine)] = stated
+            # One source information two of the body's equations hold, stated apart by their twins: none.
+            self.infos[id(mine)] = (stated if self.infos.get(id(mine), stated) is stated else None)
             if mine.traceback is not None:
-                self.tracebacks[id(mine.traceback)] = stated
-            if mine.name_stack != stated.name_stack:
-                self.stacks.append((mine.name_stack.stack, stated.name_stack))
-            for (body, inner), other in zip(nested, jcore.jaxprs_in_params(theirs.params), strict=True):
-                self.bodies[body] = other
-                self._aligned(inner, other)
+                self.tracebacks.setdefault(id(mine.traceback), []).append((mine, stated))
+            self.calls[id(mine)] = [
+                _Stamps(inner, derived, other, lineage, kept, self.stamped)
+                for (kept, inner), other in zip(nested, jcore.jaxprs_in_params(theirs.params), strict=True)]
 
     def applied(self, made: jcore.Jaxpr) -> jcore.Jaxpr:
-        """`made`, a rewrite of the body or a body within one, with the twin's provenance: a body of the
-        source's the rewrite kept, the twin's own."""
-        if (kept := self.bodies.get(id(made))) is not None:
-            return kept
-        if (done := self.made.get(id(made))) is None:
+        """`made`, a rewrite of this occurrence's body, with the twin's provenance: the body itself where the
+        rewrite kept it, the twin's own."""
+        if self.body is not None and id(made) == self.body:
+            return self.twin
+        # One stamp a (body, twin, rewrite) triple across the stamp's occurrences (`stamped`): two calls of
+        # one twin body sharing the rewrite of one body take one object, which JAX lowers once.
+        key = (self.body, id(self.twin), id(made))
+        if (done := self.stamped.get(key)) is None:
             equations = [equation.replace(source_info=theirs.source_info, params=theirs.params)
                          if (theirs := self.equations.get(id(equation))) is not None else
                          equation.replace(source_info=self._stated(equation.source_info),
-                                          params=with_bodies(equation.params, self.applied))
+                                          params=self._bodies(equation))
                          for equation in made.eqns]
-            done = self.made[id(made)] = made.replace(
-                eqns=equations, debug_info=self.debug.get(id(made.debug_info), made.debug_info))
-        return done
+            done = self.stamped[key] = (made, self.twin, made.replace(
+                eqns=equations, debug_info=self.twin.debug_info if made.debug_info is self.debug
+                else made.debug_info))
+        return done[2]
+
+    def _bodies(self, equation: jcore.JaxprEqn) -> dict:
+        """`equation`'s parameters with each body it holds at the twin's occurrence of the call it rewrites
+        (the body's equation whose source information it holds, `calls`), slot for slot in the order
+        `with_bodies` reads them (one body two slots hold, a branch's, stamped by each slot's own, as
+        `_entered` enters them); as they are where it rewrites none."""
+        bodies, call = list(jcore.jaxprs_in_params(equation.params)), equation.source_info
+        while id(call) not in self.calls and (derived := self.derived.get(id(call))) is not None:
+            call = derived.parent
+        calls = self.calls.get(id(call), [])
+        if not bodies or len(calls) != len(bodies):
+            return equation.params
+        slots = iter(calls)
+        return with_bodies(equation.params, lambda body: next(slots).applied(body))
 
     def _stated(self, made: source_info_util.SourceInfo) -> source_info_util.SourceInfo:
-        """The twin's source information for `made`, an equation's of the rewrite: one of the body's, its
-        twin's; one made of one, its traceback and its name stack's prefix the twin's."""
-        if (stated := self.infos.get(id(made))) is not None:
+        """The twin's source information for `made`, an equation's of the rewrite (`_found`); `made` itself
+        where it holds none of the body's provenance."""
+        found = self._found(made)
+        return made if found is None else found
+
+    def _found(self, made: source_info_util.SourceInfo) -> source_info_util.SourceInfo | None:
+        """The twin's source information for `made`: one of this occurrence's equations', its twin's; one made
+        of one (its origin), its name stack past its origin's and its traceback where its origin's is not,
+        on its origin's twin's (at the twin's call `via` names); one of an occurrence's of a body within,
+        that occurrence's; None for one of none."""
+        if id(made) in self.infos:
+            if (stated := self.infos[id(made)]) is None:
+                raise _Unstamped
             return stated
-        at = self.tracebacks.get(id(made.traceback))
-        traceback = made.traceback if at is None else at.traceback
-        stack = made.name_stack
-        for prefix, theirs in self.stacks:
-            if stack.stack[:len(prefix)] == prefix:
-                stack = dataclasses.replace(theirs, stack=theirs.stack + stack.stack[len(prefix):])
-                break
-        if traceback is made.traceback and stack is made.name_stack:
-            return made
-        return made.replace(traceback=traceback, name_stack=stack)
+        if (done := self.stated.get(id(made))) is not None:
+            return done[1]
+        if (derived := self.derived.get(id(made))) is not None:
+            origin = derived.parent
+            if derived.via is not None and id(derived.via) in self.calls:
+                theirs = self._within(origin, self.calls[id(derived.via)])
+            else:
+                theirs = self._found(origin)
+        elif made.traceback is not None and (held := self.tracebacks.get(id(made.traceback))):
+            origin = _held_origin(made, held)
+            theirs = self._found(origin)
+        else:
+            return self._within(made, [stamps for calls in self.calls.values() for stamps in calls])
+        if theirs is None or theirs is origin:
+            return None
+        led, stack = origin.name_stack.stack, made.name_stack.stack
+        if stack[:len(led)] != led:
+            raise _Unstamped
+        stated = made.replace(
+            traceback=theirs.traceback if made.traceback is origin.traceback else made.traceback,
+            name_stack=dataclasses.replace(theirs.name_stack,
+                                           stack=theirs.name_stack.stack + stack[len(led):]))
+        self.stated[id(made)] = (made, stated)
+        self.lineage[id(stated)] = records.SourceLineage(stated, theirs, None)
+        return stated
+
+    @staticmethod
+    def _within(made: source_info_util.SourceInfo, occurrences: Sequence[_Stamps]
+                ) -> source_info_util.SourceInfo | None:
+        """The twin's source information for `made`, one of a body's within (an inlined span's equation):
+        the one of `occurrences` that holds it, each that does alike; None where none does."""
+        found = {id(each): each for stamps in occurrences if (each := stamps._found(made)) is not None}
+        if len(found) > 1:
+            raise _Unstamped
+        return next(iter(found.values()), None)
 
 
 _AS_WRITTEN = _Body(None, None, ())
@@ -1370,13 +1465,13 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     def rewrite() -> _Body:
         nonlocal fresh
         fresh = True
-        with records.recording(records.Recorded()) as regions:
+        with records.recording(records.Recorded()) as regions, records.sources_derived() as derived:
             made, record = fusion.recorded(
                 lambda: _rewritten(closed, accurate, saturation, kernels, _cleaned=_cleaned, _scope=scope))
         if made is closed:
             return _Body(None, record, tuple(regions.rewritten))
         return _Body(made, record, tuple(regions.rewritten), terms.provenance_key(closed),
-                     _Provenance.of(closed))
+                     _Provenance.of(closed), derived)
 
     def resolve() -> _Body:
         if not scope.structural_safe:
@@ -1405,9 +1500,12 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         if hit.provenance == prov:
             return hit
         # A twin of another provenance (a layer's body in another's scope, a retrace from another site):
-        # the rewrite with its own provenance stamped on it, never another rewrite (row 13020).
-        return _cache.holding(_STRUCTURAL_CLOSED, (struct_key, prov), lambda: hit.stamped(closed, prov),
-                              STRUCTURAL_HELD)
+        # the rewrite held now with its own provenance stamped on it (row 13020), rewritten itself where
+        # none states it one way.
+        try:
+            return hit.stamped(closed, prov)
+        except _Unstamped:
+            return rewrite()
     # Held with the facts its rewrite read while each answers alike (`_cache.holding`).
     body = _cache.holding(rewrites, key, resolve, fusion.DECISIONS_HELD)
     reused = not fresh
@@ -1416,6 +1514,7 @@ def _closed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
     # region's).
     if body.record is not None:
         body.record.replay()
+    records.noted_sources(body.lineage)
     if reused:
         for made_report in body.rewrites:
             records.record_rewrite(dataclasses.replace(made_report, reused=True))

@@ -65,7 +65,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms, shards, step_ab
+from dew.algebra import forms, records, shards, step_ab
 from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
@@ -477,9 +477,9 @@ def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
             continue
         meaning, operands = found
         inner, opened = inlined(meaning, [read(atom) for atom in operands])
-        scope = equation.source_info.name_stack
-        inner = [each.replace(source_info=each.source_info.replace(
-            name_stack=scope + each.source_info.name_stack)) for each in inner]
+        stated = equation.source_info
+        inner = [each.replace(source_info=records.derived_source(each.source_info.replace(
+            name_stack=stated.name_stack + each.source_info.name_stack), stated)) for each in inner]
         made[place] = range(len(written), len(written) + len(inner))
         written.extend(inner)
         renamed.update(zip(equation.outvars, opened, strict=True))

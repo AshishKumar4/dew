@@ -990,7 +990,7 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
                                                                   seen=active),
             active, reject_device=reject_device, opaques=opaques)) is not None:
         return boxed
-    if callable(value) and not isinstance(value, (type, np.dtype, jax.sharding.Mesh)):
+    if callable(value) and not isinstance(value, (type, np.dtype, jax.sharding.Mesh, enum.Enum)):
         if reject_device:
             raise _Unshareable
         if kind.__eq__ is object.__eq__:

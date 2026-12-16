@@ -4,7 +4,9 @@ the bodies of nested programs, scans, loops, conditionals and checkpoints are re
 (`dot_general`) are terms the rules read; and each rewrite is recorded in the one kernel report."""
 
 import dataclasses
+import enum
 import json
+import operator
 import os
 import subprocess
 import sys
@@ -14,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from egglog import EGraph
+from jax.extend import core as jcore
 from reference_error import assert_as_exact, assert_computes_the_oracle
 from test_algebra import cheaper_spliced, rows, two_sums
 
@@ -567,12 +570,26 @@ def _fused_norm(x):
     return jax.checkpoint(lambda y: layer(y))(x) + jax.checkpoint(lambda y: layer(y))(x * 2.0)
 
 
+class _Laid(enum.Enum):
+    """A layout family as Mosaic GPU's `Layout` is one: each member called states a parametrized layout."""
+
+    TILED = "tiled"
+
+    def __call__(self, *dims: int) -> tuple:
+        return self, dims
+
+
+_laid_p = jcore.Primitive("laid")
+_laid_p.def_abstract_eval(lambda x, *, layout: x)
+
+
 BODIES = {
     "protected span": _protected_span,
     "host constant": lambda x: x + np.arange(8, dtype=np.float32),
     "custom jvp": lambda x: jax.nn.relu(x) * 2.0,
     "fused norm": _fused_norm,
     "hi primitive": lambda x: jnp.searchsorted(jnp.sort(x[0]), x[1]),
+    "layout family": lambda x: _laid_p.bind(x, layout=_Laid.TILED) * 2.0,
 }
 
 
@@ -583,10 +600,9 @@ def test_like_bodies_key_alike_across_traces(body):
     captured by its value (one of another value keys apart), a custom JVP's rule as unread (a thunk JAX
     makes afresh at each trace, which no transformation past the rewrite reads), a fused norm's statement
     by its portable closure's code and cells (two layers' alike in one trace too), a HiJAX primitive by its
-    types and parameters. None refused for a key it holds, an identity, a constant or a thunk: each later
-    trace of a step's bodies rewrote them afresh."""
-    from jax.extend import core as jcore
-
+    types and parameters, a layout family's member by its name (callable, as Mosaic GPU's `Layout` is, a
+    kernel's `layout_cast` reads it). None refused for a key it holds, an identity, a constant or a thunk:
+    each later trace of a step's bodies rewrote them afresh."""
     from dew.algebra import fusion
     from dew.nn.derivative_kinds import marked_call_p
 
@@ -626,11 +642,23 @@ def _scoped(scope: str):
 
 def test_a_twin_body_of_another_provenance_takes_the_rewrite_with_its_own_provenance():
     """A body traced apart from a first of its structure (`terms.body_key` alike) at another provenance (its
-    name scopes, its nested body's, its tracebacks) takes the first's rewrite, reported reused, never walked
-    again, with its own provenance at every depth (row 13020): each equation kept or made of one names its
-    own scopes, none the first's, each kept equation holding its own traceback; and it computes as traced."""
+    name scopes, its nested body's, its tracebacks) takes the first's rewrite, never rewritten again (its
+    program's values the first rewrite's own), with its own provenance at every depth (row 13020): each
+    equation kept or made of one names its own scopes, none the first's, each kept equation holding its own
+    traceback; and it computes as traced. The first's rewrite made again (a fact its making read answering
+    otherwise, `_cache.holding`), the twin takes that one: no stamp of the rewrite it replaced."""
     from jax._src import source_info_util
     from jax.extend.core import jaxpr_as_fun
+
+    def rewritten(closed):
+        return program._closed(closed, accurate=False, saturation=engine.SATURATION, kernels=False)
+
+    def values(closed):
+        # Each value its jitted body's equations make, which the rules rewrite.
+        return [var for equation in closed.jaxpr.eqns[0].params["jaxpr"].eqns for var in equation.outvars]
+
+    def same(mine, theirs):
+        return len(mine) == len(theirs) and all(map(operator.is_, mine, theirs))
 
     x, y, a = rows(13020, (8, 64), (8, 64), (8, 64))
     left, right = jax.make_jaxpr(_scoped("left"))(x, y, a), jax.make_jaxpr(_scoped("right"))(x, y, a)
@@ -638,25 +666,160 @@ def test_a_twin_body_of_another_provenance_takes_the_rewrite_with_its_own_proven
     assert terms.provenance_key(left) != terms.provenance_key(right)
     program._STRUCTURAL_CLOSED.clear()
     with report.refusals():
-        program._closed(left, accurate=False, saturation=engine.SATURATION, kernels=False)
-        walked, derived = len(report.rewrites()), dict(report.stored())
-        rewritten = program._closed(right, accurate=False, saturation=engine.SATURATION, kernels=False)
-        reused, read = report.rewrites()[walked:], dict(report.stored())
-    # Nothing derived or read from the derivation store again: the first's rewrite, reported reused.
-    assert walked and reused and all(each.reused for each in reused), reused
+        first = rewritten(left)
+        derived = dict(report.stored())
+        twin = rewritten(right)
+        read = dict(report.stored())
     assert read == derived, (derived, read)
-    assert rewritten is not right
-    named = [str(equation.source_info.name_stack) for equation in programs.equations(rewritten.jaxpr)]
+    assert twin is not right and same(values(twin), values(first))
+    named = [str(equation.source_info.name_stack) for equation in programs.equations(twin.jaxpr)]
     assert any("inner_right" in name for name in named) and not any("left" in name for name in named), named
     own = {id(equation.source_info.traceback) for equation in programs.equations(right.jaxpr)}
-    first = {id(equation.source_info.traceback) for equation in programs.equations(left.jaxpr)}
-    held = {id(equation.source_info.traceback) for equation in programs.equations(rewritten.jaxpr)}
-    assert held & own and not held & first, (len(held & own), len(held & first))
-    kept = [equation for equation in programs.equations(rewritten.jaxpr)
+    held = {id(equation.source_info.traceback) for equation in programs.equations(twin.jaxpr)}
+    assert held & own and not held & {id(equation.source_info.traceback)
+                                      for equation in programs.equations(left.jaxpr)}
+    kept = [equation for equation in programs.equations(twin.jaxpr)
             if id(equation.source_info.traceback) in own]
     assert all(source_info_util.user_frame(equation.source_info.traceback) is not None for equation in kept)
-    np.testing.assert_array_equal(np.asarray(jaxpr_as_fun(rewritten)(x, y, a)[0]),
+    np.testing.assert_array_equal(np.asarray(jaxpr_as_fun(twin)(x, y, a)[0]),
                                   np.asarray(jaxpr_as_fun(right)(x, y, a)[0]))
+    firsts = {terms.provenance_key(body) for body in (left, left.jaxpr.eqns[0].params["jaxpr"])}
+    for place in [key for key, (body, _) in program._STRUCTURAL_CLOSED.items() if body.provenance in firsts]:
+        del program._STRUCTURAL_CLOSED[place]
+    program._REWRITTEN.clear()
+    again, retwin = rewritten(left), rewritten(right)
+    assert again is not first and retwin is not twin and same(values(retwin), values(again))
+
+
+def _normed_layer(scope: str):
+    """A layer jitted alone (one body every call of it shares, JAX's trace cache), its rows' fused norm launch
+    (`norms.rms_normalized`'s kernel) projected within `scope`: a launch the pass opens into its meaning
+    where the projection's prologue takes its normalization (`fusion._opened`)."""
+    from dew.nn.norms import rms_normalized
+
+    def layer(x, w):
+        with jax.named_scope(scope):
+            return rms_normalized(x, w[:, 0], 1e-6, x.dtype, scale_offset=False, scale_after_cast=False,
+                                  fp32_statistics=True, implementation="pallas") @ w
+
+    return jax.jit(layer)
+
+
+def test_a_twins_calls_of_one_body_take_each_its_own_calls_provenance():
+    """A step calling one jitted layer twice (one body both calls share), its fused norm launch opened into
+    its projection's prologue (`fusion._opened`, `records.derived_source`), and its twin calling two layers
+    traced apart in scopes of their own, each through its compile point (`dew.jit`): the twin takes the
+    step's rewrite (`program._Stamps`), each call's body its own call's, its opened equations named in its
+    own layer's scope, none in the other's or the step's, and its equations holding its own trace's
+    tracebacks, none of the other call's trace or the step's."""
+    import dew
+
+    shared, apart = _normed_layer("proj"), (_normed_layer("gate"), _normed_layer("up"))
+    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+
+    def bodies(closed):
+        return [each.params["jaxpr"] for each in closed.eqns if "jaxpr" in each.params]
+
+    def scopes(body):
+        return {str(each.source_info.name_stack) for each in body.eqns} - {""}
+
+    def tracebacks(body):
+        return {id(each.source_info.traceback) for each in body.eqns}
+
+    def step(x, w, v):
+        return shared(x, w) + shared(x, v)
+
+    def twin(x, w, v):
+        return apart[0](x, w) + apart[1](x, v)
+
+    program._STRUCTURAL_CLOSED.clear()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        (once, twice), written = bodies(jax.make_jaxpr(step)(x, w, w)), bodies(jax.make_jaxpr(twin)(x, w, w))
+        first = dew.jit(step).trace(x, w, w).jaxpr
+        stamped = dew.jit(twin).trace(x, w, w).jaxpr
+    made, calls = bodies(first), bodies(stamped)
+    assert once is twice
+    assert [scopes(body) for body in made] == [{"proj"}, {"proj"}], made
+    assert all(map(operator.is_, stamped.jaxpr.outvars, first.jaxpr.outvars))
+    for body, own, other, name in zip(calls, written, written[::-1], ("gate", "up"), strict=True):
+        assert scopes(body) == {name}, scopes(body)
+        assert tracebacks(body) & tracebacks(own)
+        assert not tracebacks(body) & (tracebacks(other) | tracebacks(once))
+
+
+def test_a_twins_branches_of_one_body_take_each_its_own_branchs_provenance():
+    """A step choosing between two branches that call one jitted layer (one branch body both slots of its
+    `cond` hold, JAX's branch trace cache), its fused norm launch opened into its projection's prologue, and
+    its twin choosing between two layers traced apart, each through its compile point (`dew.jit`): each
+    branch slot of the twin takes its own branch's provenance (`program._Stamps._bodies`, slot for slot), its
+    call's equations named in its own layer's scope."""
+    import dew
+
+    shared, apart = _normed_layer("proj"), (_normed_layer("gate"), _normed_layer("up"))
+    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    chosen = jax.ShapeDtypeStruct((), jnp.bool_)
+
+    def branches(closed):
+        (choice,) = [each for each in closed.eqns if "branches" in each.params]
+        return choice.params["branches"]
+
+    def scopes(branch):
+        (call,) = [each for each in branch.eqns if "jaxpr" in each.params]
+        return {str(each.source_info.name_stack) for each in call.params["jaxpr"].eqns} - {""}
+
+    def step(chosen, x, w):
+        return jax.lax.cond(chosen, shared, shared, x, w)
+
+    def twin(chosen, x, w):
+        return jax.lax.cond(chosen, *apart, x, w)
+
+    program._STRUCTURAL_CLOSED.clear()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        traced = branches(jax.make_jaxpr(step)(chosen, x, w))
+        written = [scopes(branch) for branch in branches(jax.make_jaxpr(twin)(chosen, x, w))]
+        first = dew.jit(step).trace(chosen, x, w).jaxpr
+        stamped = dew.jit(twin).trace(chosen, x, w).jaxpr
+    assert traced[0] is traced[1]
+    assert sorted(map(sorted, written)) == [["gate"], ["up"]], written
+    assert [scopes(branch) for branch in branches(first)] == [{"proj"}, {"proj"}]
+    assert [scopes(branch) for branch in branches(stamped)] == written
+
+
+def _projected_layer(scope: str):
+    """A layer jitted alone, its product's epilogue (a tanh narrowed to the rows' dtype) the template's
+    within `scope`: a body the pass rewrites, every call of it sharing one rewrite."""
+    def layer(x, w):
+        with jax.named_scope(scope):
+            return jnp.tanh(jnp.dot(x, w, preferred_element_type=jnp.float32)).astype(x.dtype)
+
+    return jax.jit(layer)
+
+
+def test_a_twins_calls_of_one_twin_body_hold_one_stamped_body():
+    """A step calling one jitted layer twice, its product's epilogue fused (one rewrite both calls share),
+    and its twin calling another layer twice, traced apart in a scope of its own, each through its compile
+    point (`dew.jit`): the twin's two calls hold one stamped body (`program._Stamps.stamped`), which JAX
+    lowers once: the step's rewrite stamped, neither the step's own object nor the body as the twin wrote
+    it."""
+    import dew
+
+    proj, gate = _projected_layer("proj"), _projected_layer("gate")
+    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+
+    def bodies(closed):
+        return [each.params["jaxpr"] for each in closed.eqns if "jaxpr" in each.params]
+
+    def twin(x, w, v):
+        return gate(x, w) + gate(x, v)
+
+    program._STRUCTURAL_CLOSED.clear()
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"):
+        (written, _) = bodies(jax.make_jaxpr(twin)(x, w, w))
+        first = dew.jit(lambda x, w, v: proj(x, w) + proj(x, v)).trace(x, w, w).jaxpr
+        stamped = dew.jit(twin).trace(x, w, w).jaxpr
+    (made, again), (once, twice) = bodies(first), bodies(stamped)
+    assert made is again
+    assert once is twice and once is not written and once is not made
 
 
 @jax.jit
