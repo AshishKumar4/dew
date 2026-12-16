@@ -4538,9 +4538,9 @@ optuna==5.0.0 \
     --hash=sha256:358bb878b7b1e20e90dc944ac4261796dd3d5c2b7860aa960a08fc10e0b5beff \
     --hash=sha256:5fff892ae6baf4948c810c5b8635ec67e08efb0709b41cb73b14e30391d44720
     # via dewml (pyproject.toml)
-orbax-checkpoint==0.12.9 \
-    --hash=sha256:96acaecc0a4c1fb8b187ff3fcceb894d0fd6bbec8134a625bfc5dd4a585970a0 \
-    --hash=sha256:be2359210cd1d6582ff2b0ed2c261fcd7cce790ee23f9efe2d235a3c2abbc58f
+orbax-checkpoint==0.12.13 \
+    --hash=sha256:4be4c377fe5849bb6ac15101d63e0dfe16675604d607a6efb491713ede5d3f22 \
+    --hash=sha256:82cb943f0ccf900baa6cdd5c9d4bcdb5734ee8bc8da8c853df9e815b86cde81b
     # via
     #   -c constraints.txt
     #   dewml (pyproject.toml)
