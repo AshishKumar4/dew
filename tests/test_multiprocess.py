@@ -196,6 +196,9 @@ def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survi
                        seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
     assert sorted(report["stopped"] for report in reports) == sorted([stop, "PeerFailure"])
+    if mode == "interrupted_validation":
+        # The rollback's failure rides the interrupt, the failure the run ends with.
+        assert all(report["noted"] for report in reports), reports
 
 
 def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_path):

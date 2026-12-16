@@ -145,12 +145,13 @@ def scored_fit(args, steps: int = 3) -> int:
 
 
 def stopped(fit: Callable[[], int]) -> dict:
-    """What stopped this rank's `fit`, by its type; None where it trained to its end."""
+    """What stopped this rank's `fit`, by its type, and whether a note rides it (a cleanup's failure on top
+    of it); None where it trained to its end."""
     try:
         fit()
     except (Exception, KeyboardInterrupt) as stop:  # the stop itself is the report
-        return {"stopped": type(stop).__name__}
-    return {"stopped": None}
+        return {"stopped": type(stop).__name__, "noted": bool(getattr(stop, "__notes__", ()))}
+    return {"stopped": None, "noted": False}
 
 
 def interrupted_validation(args) -> dict:
@@ -175,9 +176,21 @@ def unrestored_validation(args) -> dict:
     """What stopped this rank's fit, keeping its average in the host's memory, rank 1 alone failing to put
     its live weights back on its devices after its first evaluation (`Evaluator.restored`): every rank
     agrees the weights are back before any trains on, so every rank stops there, rank 1 on its failure and
-    its peer on the failure it names, none training into a step its peer left."""
+    its peer on the failure it names, none training into a step its peer left; rank 1's fit called inside a
+    handler of its caller's own failure, which no cleanup takes for the evaluation's (row 17321)."""
+    import jax
+
     unrestoring()
-    return stopped(lambda: hosted_fit(args))
+
+    def fit() -> int:
+        if jax.process_index() != 1:
+            return hosted_fit(args)
+        try:
+            raise LookupError("a failure this rank's caller is handling")
+        except LookupError:
+            return hosted_fit(args)
+
+    return stopped(fit)
 
 
 def unrestoring() -> None:
