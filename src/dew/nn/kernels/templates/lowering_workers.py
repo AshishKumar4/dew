@@ -100,6 +100,18 @@ class Placement:
                    tuple(int(at) for at in mesh.device_ids.flat), tuple(mesh.devices.shape),
                    tuple(mesh.axis_names), tuple(mesh.axis_types), frozenset(manual))
 
+    @classmethod
+    def mapped(cls, device, held: jax.sharding.AbstractMesh) -> "Placement":
+        """A map's placement on `device`'s GPU where it was staged on no concrete mesh (`jax.shard_map`
+        under a compile point with no `jax.set_mesh` around it, `report._certifying_placement`): its
+        abstract mesh `held`'s axes and sizes, each of its own type but those it holds manual, which the
+        call's map makes so, over compile-only devices of `device`'s kind and multiprocessors."""
+        manual = jax.sharding.AxisType.Manual
+        return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
+                   tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
+                   tuple(jax.sharding.AxisType.Auto if kind == manual else kind for kind in held.axis_types),
+                   frozenset(held.manual_axes))
+
     def mesh(self) -> jax.sharding.Mesh:
         """Its mesh over compile-only devices of its GPU, each by its own device id."""
         devices = {device.id: device for device in generation.compile_only_gpus(

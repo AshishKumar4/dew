@@ -19,6 +19,7 @@ import threading
 import types
 import weakref
 from collections.abc import Callable, Hashable, Iterator, Mapping
+from typing import NamedTuple
 
 import jax
 from jax.core import ShapedArray
@@ -104,6 +105,40 @@ def received(made: "tuple[Made, ...]") -> None:
     one it lowered (`PallasLowerings.kept`), so this process asking it by the same key reads it."""
     for each in made:
         _INSTALLED[0].kept(each.key, each.artifact)
+    _noted(lambda ledger: ledger.made.extend(each.key for each in made))
+
+
+class Ledger(NamedTuple):
+    """While a block watches (`watched`): each kernel lowering workers made for this process, by its key, and
+    each key this process read a kernel under, so which worker kernels it took is read by key, never by
+    counts of requests and kernels alike (a certification's check of its workers)."""
+
+    made: list[str]
+    read: set[str]
+
+
+_LEDGERS: list[Ledger] = []
+_WATCHING = threading.Lock()
+
+
+@contextlib.contextmanager
+def watched() -> Iterator[Ledger]:
+    """Within the block, each kernel a worker made and each key read (`Ledger`), on every thread."""
+    ledger = Ledger([], set())
+    with _WATCHING:
+        _LEDGERS.append(ledger)
+    try:
+        yield ledger
+    finally:
+        with _WATCHING:
+            _LEDGERS.remove(ledger)
+
+
+def _noted(note: Callable[[Ledger], object]) -> None:
+    """`note` of each ledger a block watches with (`watched`)."""
+    with _WATCHING:
+        for ledger in _LEDGERS:
+            note(ledger)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -465,12 +500,11 @@ class PallasLowerings:
         if (key := lowering_key(request, self.identity(request.name))) is None:
             jax.monitoring.record_event(events + "unkeyed")
             return None
-        if (artifact := self._asked(key)) is not None:
-            jax.monitoring.record_event(events + "hit")
-            return artifact
-        if (artifact := self._read(key)) is not None:
+        if (artifact := self._asked(key)) is None and (artifact := self._read(key)) is not None:
             self._hold(key, artifact)
+        if artifact is not None:
             jax.monitoring.record_event(events + "hit")
+            _noted(lambda ledger: ledger.read.add(key))
             return artifact
         jax.monitoring.record_event(events + "miss")
         self._said("missed", request)

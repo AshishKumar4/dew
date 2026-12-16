@@ -1299,7 +1299,7 @@ def exact_products_over_a_scalar(x, scale, *matrices):
 
 
 @pytest.mark.parametrize("placed", ["set mesh", "map alone"])
-def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed, monkeypatch):
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
     compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
@@ -1319,23 +1319,6 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     from dew.nn.kernels.templates import kept_lowerings
     from dew.training import MeshSpec
 
-    # Each kernel a lowering worker made, by its key, and each key this process read a kernel under.
-    made: list[str] = []
-    read: set[str] = set()
-    received, lookup = kept_lowerings.received, kept_lowerings.PallasLowerings.lookup
-
-    def receiving(kernels):
-        made.extend(each.key for each in kernels)
-        return received(kernels)
-
-    def looking(self, request):
-        artifact = lookup(self, request)
-        if artifact is not None:
-            read.add(kept_lowerings.lowering_key(request, self.identity(request.name)))
-        return artifact
-
-    monkeypatch.setattr(kept_lowerings, "received", receiving)
-    monkeypatch.setattr(kept_lowerings.PallasLowerings, "lookup", looking)
 
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
     whole = NamedSharding(mesh, P())
@@ -1349,7 +1332,7 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     around = jax.set_mesh(mesh) if placed == "set mesh" else contextlib.nullcontext()
     with (compiling_for("sm103", mesh), around,
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as found):
+          generation.routes() as found, kept_lowerings.watched() as ledger):
         dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
                               out_specs=P("fsdp"))).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
@@ -1358,7 +1341,7 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     # kernel's own key: none raised, none unkeyed, none fell back to the process's own thread.
     assert told["workers/shipped"] and not told["workers/unshipped"] and not told["workers/failed"], told
     assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
-    assert made and set(made) <= read, (made, read)
+    assert ledger.made and set(ledger.made) <= ledger.read, ledger
 
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])

@@ -1952,11 +1952,9 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no concrete mesh
-    (`jax.shard_map` under a compile point with no `jax.set_mesh` around it) holding every such axis
-    manual, its abstract mesh over compile-only GPUs of `device`'s own kind and multiprocessors as a
-    lowering worker stands for them (`lowering_workers.Placement`), each axis of its own type but those
-    the map holds manual, which the call's map makes so; else a mesh of its own on `device`."""
+    lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no concrete mesh holding
+    every such axis manual, its abstract mesh on `device`'s GPU (`lowering_workers.Placement.mapped`);
+    else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
@@ -1969,12 +1967,7 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
             and all(size == 1 or name in manual for name, size in held.shape.items())):
         from dew.nn.kernels.templates.lowering_workers import Placement
 
-        stood = Placement.of((jax.sharding.Mesh([device], ("launch",)), frozenset()))
-        types = tuple(jax.sharding.AxisType.Auto if kind == jax.sharding.AxisType.Manual else kind
-                      for kind in held.axis_types)
-        return dataclasses.replace(stood, ids=tuple(range(held.size)), shape=tuple(held.axis_sizes),
-                                   axis_names=tuple(held.axis_names), axis_types=types,
-                                   manual=manual).mesh(), manual
+        return Placement.mapped(device, held).mesh(), manual
     return jax.sharding.Mesh([device], ("launch",)), frozenset()
 
 
