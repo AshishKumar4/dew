@@ -77,7 +77,6 @@ import jax.numpy as jnp
 import numpy as np
 import orbax.checkpoint as ocp
 from etils import epath
-# Orbax 0.12.13 states its compression specs in this module alone (its handlers take them, `_handler`).
 from orbax.checkpoint._src.serialization.types import BloscCompression, BloscShuffle, CompressionSpec
 from orbax.checkpoint.checkpoint_manager import AsyncOptions, MultiprocessingOptions
 from orbax.checkpoint.checkpoint_managers import preservation_policy as preservation
@@ -245,7 +244,8 @@ its plane takes few bytes: measured over trained GPT-2 small masters and AdamW a
 12.1-18.1% of their bytes saved where zstd over the values saves 6.8-9.3%, and over SmolLM2-135M's trained
 BF16 weights and BF16 moments 28.4-38.2% where zstd saves 19.9-26.2%; cross-array or dictionary-coded zstd
 saved no more than 0.4 points over zstd per array. A checkpoint written under another codec reads as it was
-written: each array's zarr metadata names its own."""
+written: each array's zarr metadata names its own. Orbax 0.12.13 states its compression specs in
+`orbax.checkpoint._src.serialization.types` alone, which its handlers take (`_handler`)."""
 
 
 def _handler(codec: CompressionSpec = CODEC, **options) -> ocp.PyTreeCheckpointHandler:
