@@ -93,24 +93,27 @@ def scratch():
 
 
 def ranked_scratch(bits: int):
-    """The shared memory `ranked`'s warps exchange their counts through: each of a decision's `2^bits - 1`
-    candidates' count a warp, two decisions' apart (`Ranked.parity`), so one barrier a decision orders its
-    writes before its reads and the next decision's writes after them."""
-    return plgpu.SMEM((2, (1 << bits) - 1, THREADS // WARP), jnp.int32)
+    """The shared memory `ranked`'s warps exchange their counts through: a decision's `2^bits - 1`
+    candidates' counts two to a word (`_count_words`) a warp, two decisions' apart (`Ranked.parity`), so one
+    barrier a decision orders its writes before its reads and the next decision's writes after them."""
+    return plgpu.SMEM((2, _count_words(bits), THREADS // WARP), jnp.int32)
+
+
+def _count_words(bits: int) -> int:
+    """The 32-bit words a decision's `2^bits - 1` candidates' counts take, two 16-bit counts a word."""
+    return (1 << bits) // 2
 
 
 @dataclasses.dataclass(frozen=True)
 class Ranked:
     """One decision of a row's rank search (`ranked`): `bits` bits of a bound from bit `shift`, its `2^bits -
     1` candidates `base ^ (v << shift)` (v from 1, each bit not yet decided a zero of `base`, so the xor sets
-    it) counted together. Of keys at or above a candidate where `ties` is False (the row's k-th largest key,
-    `base` its threshold so far), else of entries tied at `threshold` whose index is below one (the last tie
-    taken, `base` its index so far). `parity` the scratch row it exchanges through (`ranked_scratch`), the
-    decisions' alternately. A form of its own type, keyed by its fields (`kept_lowerings`)."""
+    it) counted together, of keys at or above each (the row's k-th largest key, `base` its threshold so
+    far). `parity` the scratch row it exchanges through (`ranked_scratch`), the decisions' alternately. A
+    form of its own type, keyed by its fields (`kept_lowerings`)."""
 
     shift: int
     bits: int
-    ties: bool
     parity: int
 
     @property
@@ -119,79 +122,85 @@ class Ranked:
         return tuple(int(np.array(v << self.shift, np.uint32).view(np.int32))
                      for v in range(1, 1 << self.bits))
 
-    def __call__(self, ctx, held, threshold, base, bound, exchanged):
+    def __call__(self, ctx, held, base, bound, exchanged):
         del ctx
-        return _ranked(held, threshold, base, bound, exchanged, self)
+        return _ranked(held, base, bound, exchanged, self)
 
 
-def ranked(held: jax.Array, threshold: jax.Array, base: jax.Array, bound: jax.Array, exchanged,
-           decision: Ranked, *, interpret: bool = False) -> jax.Array:
-    """How many of `decision`'s candidates meet `bound` (the row's count of keys at or above one reaching it;
-    of ties below one falling short of it), int32 `[T]` in `blocked(T)`'s layout, every position the same:
-    `held` the row's int32 keys, `threshold`, `base` and `bound` each a value every position holds. Each
-    thread counts its own positions against every candidate in its registers, its warp's by butterfly
-    shuffles, and the four warps' through `exchanged` (`ranked_scratch`) across one barrier: a decision of
-    `bits` bits, against a barrier and an exchange each bit (`summed`'s)."""
+def ranked(held: jax.Array, base: jax.Array, bound: jax.Array, exchanged, decision: Ranked, *,
+           interpret: bool = False) -> jax.Array:
+    """How many of `decision`'s candidates meet `bound` (the row's count of keys at or above one reaching
+    it), int32 `[T]` in `blocked(T)`'s layout, every position the same: `held` the row's int32 keys, `base`
+    and `bound` each a value every position holds. Each thread counts its own positions against every
+    candidate in its registers, its warp's by butterfly shuffles, and the four warps' through `exchanged`
+    (`ranked_scratch`) across one barrier: a decision of `bits` bits, against a barrier and an exchange each
+    bit (`summed`'s)."""
     if interpret:
-        candidates = [base ^ offset for offset in decision.offsets]
-        if decision.ties:
-            at = lax.broadcasted_iota(jnp.int32, held.shape, 0)
-            met = [jnp.sum((held == threshold) & (at < c)) < bound[0] for c in candidates]
-        else:
-            met = [jnp.sum(held >= c) >= bound[0] for c in candidates]
+        met = [jnp.sum(held >= base ^ offset) >= bound[0] for offset in decision.offsets]
         return jnp.full(held.shape, sum(m.astype(jnp.int32) for m in met), jnp.int32)
     layout = blocked(held.shape[0])
     found: Callable[..., jax.Array] = plgpu.inline_mgpu(
-        arg_types=(layout, layout, layout, layout, plgpu.RefType()),
+        arg_types=(layout, layout, layout, plgpu.RefType()),
         return_type=plgpu.ShapeDtypeStruct(held.shape, jnp.dtype(jnp.int32), layout=layout),
     )(decision)
-    return found(held, threshold, base, bound, exchanged)
+    return found(held, base, bound, exchanged)
 
 
-def _ranked(held: fa.FragmentedArray, threshold: fa.FragmentedArray, base: fa.FragmentedArray,
-            bound: fa.FragmentedArray, exchanged, decision: Ranked):
-    """`ranked` in Mosaic GPU's terms."""
-    i32 = ir.IntegerType.get_signless(32)
+def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.FragmentedArray, exchanged,
+            decision: Ranked):
+    """`ranked` in Mosaic GPU's terms. A candidate `base ^ (v << shift)` is `base + (v << shift)`, its bits
+    below `shift + bits` `base`'s zeros: a key at or above `base` meets it where `(key - base) >> shift`,
+    unsigned (past `2^bits - 1` where its bits above are past `base`'s), is `v` or more. Each thread adds
+    each of its keys' candidates met, a byte a candidate, as one 64-bit thermometer (`v` bytes of ones from
+    the lowest); its warp sums the bytes two to a word by butterfly shuffles, and the four warps' through
+    `exchanged` (`ranked_scratch`) across one barrier. Its keys compared signed: their difference is their
+    offset order's (the sign bit flipped), so no flipped copy of the row's keys is held across decisions."""
+    i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     [keys] = held.registers.flat
     vec = ir.VectorType(keys.type)
     count = vec.shape[0]
+    candidates = (1 << decision.bits) - 1
+    # A thread's count of a candidate's keys a byte of its thermometers' sum.
+    assert count < 256 and candidates < 8, (count, decision.bits)
 
     def first(array: fa.FragmentedArray) -> ir.Value:
         return vector.extract(array.registers.flat[0], [], [0])
 
-    def splat(value: int | ir.Value) -> ir.Value:
-        return vector.broadcast(vec, native.i32(value))
+    limit, origin = first(bound), first(base)
+    ones = arith.constant(i64, sum(1 << (8 * at) for at in range(candidates)))
+    summed = arith.constant(i64, 0)
+    for i in range(count):
+        key = vector.extract(keys, [], [i])
+        met = arith.minui(arith.shrui(arith.subi(key, origin), native.i32(decision.shift)),
+                          native.i32(candidates))
+        met = arith.select(arith.cmpi(arith.CmpIPredicate.sge, key, origin), met, native.i32(0))
+        # `met` bytes of ones: the thermometer of `candidates` ones less its top `candidates - met` bytes.
+        unmet = arith.extui(i64, arith.shli(arith.subi(native.i32(candidates), met), native.i32(3)))
+        summed = arith.addi(summed, arith.shrui(ones, unmet))
 
-    limit, start, one, zero = first(bound), first(base), splat(1), splat(0)
-    thread = native.warpgroup_thread()
-    if decision.ties:
-        positions = ir.DenseElementsAttr.get(np.arange(count, dtype=np.int32), type=vec)
-        at = arith.addi(splat(arith.muli(thread, native.i32(count))), arith.constant(vec, positions))
-        tied = arith.cmpi(arith.CmpIPredicate.eq, keys, splat(first(threshold)))
+    # Its candidates' counts two to a word, 16 bits each: a warpgroup's 128 threads' bytes sum within them.
+    def byte(at: int) -> ir.Value:
+        shifted = arith.shrui(summed, arith.constant(i64, 8 * at))
+        return arith.trunci(i32, arith.andi(shifted, arith.constant(i64, 0xFF)))
 
-        def hit_of(candidate: ir.Value) -> ir.Value:
-            return arith.andi(tied, arith.cmpi(arith.CmpIPredicate.slt, at, candidate))
-    else:
-        def hit_of(candidate: ir.Value) -> ir.Value:
-            return arith.cmpi(arith.CmpIPredicate.sge, keys, candidate)
-    warp = arith.divui(thread, native.i32(WARP))
-    for slot, offset in enumerate(decision.offsets):
-        ones = arith.select(hit_of(splat(arith.xori(start, native.i32(offset)))), one, zero)
-        own = vector.extract(ones, [], [0])
-        for i in range(1, count):
-            own = arith.addi(own, vector.extract(ones, [], [i]))
-        total = utils.warp_tree_reduce(own, arith.addi, WARP)
+    words = [arith.ori(byte(2 * word), arith.shli(byte(2 * word + 1), native.i32(16)))
+             for word in range(_count_words(decision.bits))]
+    warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
+    for slot, word in enumerate(words):
+        total = utils.warp_tree_reduce(word, arith.addi, WARP)
         # Every lane of a warp holds its total; each writes it, the same word.
         memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
     utils.warpgroup_barrier()
     met = native.i32(0)
-    for slot in range(len(decision.offsets)):
+    for slot in range(len(words)):
         total = memref.load(exchanged, native.indexed(decision.parity, slot, 0))
         for other in range(1, THREADS // WARP):
             total = arith.addi(total, memref.load(exchanged, native.indexed(decision.parity, slot, other)))
-        reached = arith.cmpi(arith.CmpIPredicate.slt if decision.ties else arith.CmpIPredicate.sge, total,
-                             limit)
-        met = arith.addi(met, arith.extui(i32, reached))
+        for half in range(2):
+            v = 2 * slot + half + 1
+            if v <= candidates:
+                reaching = arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF))
+                met = arith.addi(met, arith.extui(i32, arith.cmpi(arith.CmpIPredicate.sge, reaching, limit)))
     spread = vector.broadcast(vec, met)
     return fa.FragmentedArray(_registers=np.array([spread], dtype=object).reshape(held.registers.shape),
                               _layout=held.layout, _is_signed=True)

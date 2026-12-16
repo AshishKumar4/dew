@@ -135,10 +135,19 @@ class Row:
         """Reduce with the same lane layout and scratch as a warpgroup scan."""
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
-    def ranked(self, held, threshold, base, bound, decision: "scan.Ranked"):
+    def ranked(self, held, base, bound, decision: "scan.Ranked"):
         """How many of a rank decision's candidates meet `bound` (`scan.ranked`), every position the same,
         through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
-        return scan.ranked(held, threshold, base, bound, self.exchanged, decision, interpret=self.interpret)
+        return scan.ranked(held, base, bound, self.exchanged, decision, interpret=self.interpret)
+
+    def counted_before(self, mask):
+        """Each position's count of `mask`'s positions before it, fp32: a warpgroup scan of their indicators
+        (`scan.linear_scan`, exclusive, every decay one) through the scan's own shared memory."""
+        indicators = jnp.where(mask, 1.0, 0.0).astype(jnp.float32)
+        states, _ = scan.linear_scan(self.full(mask.size, 1.0, jnp.float32), indicators,
+                                     jnp.zeros((), jnp.float32), self.held, exclusive=True,
+                                     interpret=self.interpret)
+        return states
 
 
 def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
@@ -173,8 +182,9 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
             gpu.store(dest, value, optimized=False)
 
     scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    # A row's operands beside its own are spent forming it, none held past it.
     return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width,
-                            vectors=len(given) + len(declared), interpret=interpret, scratch=scratch))
+                            vectors=1 + len(declared), interpret=interpret, scratch=scratch))
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
