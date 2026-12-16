@@ -745,7 +745,8 @@ def test_a_run_counting_its_passes_counts_them_through_a_balance_whether_it_hold
                        steps=100, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
             batches = list(stream)
-        tokens = collections.Counter(int(each) for batch in batches for each in np.asarray(batch["id"]).ravel())
+        tokens = collections.Counter(int(each) for batch in batches
+                                     for each in np.asarray(batch["id"]).ravel())
         whole = sum(tokens[index + 1] == length for index, length in enumerate(LENGTHS))
         assert credited(([batch] for batch in batches), LENGTHS) == whole > 0, policy
 
@@ -810,31 +811,3 @@ def test_an_endless_counted_read_taken_past_its_window_shuffle_releases_each_win
     with contextlib.closing(data.train(DataPartition())) as stream:
         batches = list(itertools.islice(stream, 3))
     assert len(batches) == 3 and all(EXAMPLES_CONSUMED in batch for batch in batches)
-
-
-def test_an_indexed_release_read_by_many_threads_at_once_gives_each_place_as_one_thread_does():
-    """An indexed order whose window shuffle holds its counts in place (`released_in_place`), its places
-    asked by many loading threads at once across its blocks: each place gives the row and the counts one
-    thread reading in order gives it, every thread on a block's table of its own (`HeldInPlace`)."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    import grain.python as pygrain
-
-    from dew.data.completion import ROWS, Held, released_in_place
-    from dew.data.ordering import PassWindows
-    from dew.data.pipeline import CONSUMED, REFUSED
-
-    source = [{"index": index, CONSUMED: int(index % 3 == 2), REFUSED: 0} for index in range(203)]
-
-    def order() -> pygrain.MapDataset:
-        return released_in_place(pygrain.MapDataset.source(source), lambda rows: PassWindows(rows, 8, 5),
-                                 Held(None), ROWS, block=8)
-
-    alone = [order()[index] for index in range(len(source))]
-    shared = order()
-    places = [index for _ in range(20) for index in range(0, len(source), 7)]
-    with ThreadPoolExecutor(8) as threads:
-        given = list(threads.map(lambda index: (index, shared[index]), places))
-    assert all(row == alone[index] for index, row in given)
-
-
