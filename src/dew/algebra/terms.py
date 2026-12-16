@@ -51,6 +51,9 @@ from egglog.declarations import (
 )
 from egglog.runtime import RuntimeClass, RuntimeFunction
 from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
+from jax._src.custom_batching import custom_vmap_p
+from jax._src.custom_derivatives import custom_jvp_call_p, custom_vjp_call_p
+from jax._src.hijax import HiPrim
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
@@ -791,7 +794,8 @@ def _subkeys_equal(left: _SubKey, right: _SubKey) -> bool:
 _JAXPR_DIGESTS: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[str, tuple[Hashable, ...]]] = (
     weakref.WeakKeyDictionary())
 _IN_PROCESS_DIGESTS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey] = weakref.WeakKeyDictionary()
-_BODY_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey | None] = weakref.WeakKeyDictionary()
+_BODY_KEYS: dict[bool, weakref.WeakKeyDictionary[jcore.Jaxpr, _SubKey | None]] = {
+    setting: weakref.WeakKeyDictionary() for setting in (False, True)}
 _PROVENANCE_KEYS: weakref.WeakKeyDictionary[jcore.Jaxpr, str] = weakref.WeakKeyDictionary()
 
 
@@ -851,52 +855,56 @@ def fit_body_owner(jaxpr: jcore.Jaxpr) -> jcore.Jaxpr:
     return jaxpr if scope is None else scope.owner(jaxpr)
 
 
-def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
+def _owned(jaxpr: jcore.Jaxpr) -> tuple[jcore.Jaxpr, jcore.Jaxpr | None]:
+    """`jaxpr`'s structure as its digests read it (its open program or its reboxing's owner) and the object
+    caches hold it by (the owner, else `jaxpr`); none within `unsized` or `unplaced`, whose keys read less."""
     inner = jaxpr.jaxpr
-    # A const-free body already keyed for whole-body reuse has the same structural digest. Only that
-    # direction of reuse is safe: the permissive key can hold device buffers or identity-only parameters.
-    cached = _BODY_KEYS.get(inner) or _IN_PROCESS_DIGESTS.get(inner)
-    if cached is not None:
-        return cached
     owner = fit_body_owner(inner)
-    if owner is not inner and (cached := _BODY_KEYS.get(owner) or _IN_PROCESS_DIGESTS.get(owner)) is not None:
-        return cached
-    inner = owner
-    sub = _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
-    _IN_PROCESS_DIGESTS[inner] = sub
-    return sub
+    return owner, (jaxpr if owner is inner else owner) if _SIZED.get() and _PLACED.get() else None
+
+
+def _in_process_digest(jaxpr: jcore.Jaxpr) -> _SubKey:
+    inner, held = _owned(jaxpr)
+    if held is None:
+        return _SubKey(*_body_digest(inner, in_process=True, reject_device=False))
+    # A body's whole-body key reading every parameter is this digest; not the reverse (device buffers).
+    if (cached := _BODY_KEYS[False].get(held) or _IN_PROCESS_DIGESTS.get(held)) is None:
+        digest = _body_digest(inner, in_process=True, reject_device=False)
+        cached = _IN_PROCESS_DIGESTS[held] = _SubKey(*digest)
+    return cached
 
 
 def _body_key_of(jaxpr: jcore.Jaxpr, *, cached_only: bool = False) -> _SubKey | None:
-    if jaxpr.consts or jaxpr.constvars:
+    """`body_key`'s: the body's structure (`_body_digest`, a key by setting of `_rules_unread`) and each
+    constant it holds by value where it lies on the host (`TypedNdArray`); None where one lies on a device."""
+    if any(isinstance(const, jax.Array) for const in jaxpr.consts):
         return None
-    original = jaxpr.jaxpr
-    inner = fit_body_owner(original)
-    if inner in _BODY_KEYS:
-        return _BODY_KEYS[inner]
-    if inner is not original and original in _BODY_KEYS:
-        known = _BODY_KEYS[original]
-        _BODY_KEYS[inner] = known
-        return known
-    if cached_only:
+    inner, held = _owned(jaxpr)
+    keys = _BODY_KEYS[_rules_unread()]
+    if held is not None and held in keys:
+        made = keys[held]
+    elif cached_only:
         return None
-    try:
-        made: _SubKey | None = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
-    except _Unshareable:
-        made = None
-    _BODY_KEYS[inner] = made
-    return made
+    else:
+        try:
+            made = _SubKey(*_body_digest(inner, in_process=True, reject_device=True))
+        except _Unshareable:
+            made = None
+        if held is not None:
+            keys[held] = made
+    if made is None or not jaxpr.consts:
+        return made
+    constants = tuple(parameter_key(const) for const in jaxpr.consts)
+    return _SubKey(hashlib.blake2b(repr((made.digest, constants)).encode()).hexdigest(), made.opaques)
 
 
 def _dataclass_param_key(value, kind: type, seen: set[int], recurse: Callable[..., Hashable], *,
                          opaques: list[Hashable] | None = None, reject_device: bool = False,
                          in_process: bool = False) -> Hashable:
     """A dataclass's structural key: its class (by name, or itself `in_process`) and each field's key
-    (`recurse`), a field left unset (`init=False`, never assigned) keyed as such, never read; cycle-safe
-    (`_cycle_guard`). In process, by the equality it states where it compares by one of its own
-    (`_compared_as_stated`: a span's kind, `derivative_kinds.Protected.key`, whatever key it holds of it);
-    by identity where it compares by identity, and in process also where it holds an attribute no field
-    states, which its fields' key would not read; refused there under `reject_device`."""
+    (`recurse`), a field left unset (`init=False`, never assigned) keyed as such; cycle-safe. In process,
+    by the equality it states where it writes its own (`_compared_as_stated`); by identity where it compares
+    by identity or holds an attribute no field states; refused there under `reject_device`."""
     if in_process and _compared_as_stated(kind, value):
         return _opaque_parameter(_named(kind), value, opaques)
     fields = dataclasses.fields(value)
@@ -919,8 +927,7 @@ def _dataclass_param_key(value, kind: type, seen: set[int], recurse: Callable[..
 
 def _compared_as_stated(kind: type, value) -> bool:
     """Whether a dataclass `value` compares by an equality its class writes itself (`eq=False`, its own
-    `__eq__`, hashing): a key it reads of its fields, which it may hold on itself once read (a span's kind,
-    `dew.nn.derivative_kinds.Protected.key`), every value equal by it alike to JAX's equations."""
+    `__eq__`, hashing; a span's kind, `derivative_kinds.Protected.key`, held on it once read)."""
     if kind.__dataclass_params__.eq or kind.__eq__ is object.__eq__:
         return False
     try:
@@ -957,9 +964,20 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
         if reject_device:
             raise _Unshareable
         return _opaque_parameter(_named(kind), _Identity(value), opaques)
-    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
+    if reject_device and isinstance(value, jax_core.Tracer):
+        # A traced value (a closure's cell over a trace's own) is its trace's alone.
+        raise _Unshareable
+    if isinstance(value, types.BuiltinFunctionType):
         return _opaque_parameter(_named(kind), value, opaques)
     active = set() if seen is None else seen
+    if isinstance(value, types.FunctionType):
+        # Whole-body reuse keys a closure by what it computes; every other key by its identity.
+        return (_function_key(value, opaques, active) if reject_device
+                else _opaque_parameter(_named(kind), value, opaques))
+    if isinstance(value, HiPrim):  # Its class, the types it reads and makes and its parameters: all it reads.
+        return ("hi primitive", _opaque_parameter("class", kind, opaques), *(
+            _in_process_param_key(part, opaques, reject_device=reject_device, seen=active)
+            for part in (value.in_avals, value.out_aval, value.params)))
     if isinstance(value, _rime_facts.VALUE_TYPES):
         return "rime", _named(kind), value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -984,6 +1002,27 @@ def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_devic
         return _opaque_parameter(_named(kind), value, opaques)
     key = _parameter_key_other(value, kind, active)
     return key if opaques is None else _collect_opaque(key, opaques)
+
+
+def _function_key(value: types.FunctionType, opaques: list[Hashable] | None, seen: set[int]) -> Hashable:
+    """A Python function's whole-body reuse key (`body_key`): its code and each value it closes over and
+    defaults to (a closure a call makes afresh at each trace, `norm_swiglu._Stored`'s, keys alike where it
+    holds alike); by its identity where a value refuses it (a traced value, a device array, a cycle, a cell
+    not yet bound: ValueError). Its module's globals are not read."""
+    slots = len(opaques or ())
+    try:
+        cells = tuple(cell.cell_contents for cell in value.__closure__ or ())
+    except ValueError:
+        return _opaque_parameter(_named(type(value)), value, opaques)
+    try:
+        return _cycle_guard(value, type(value), seen, reject_device=True, opaques=opaques, build=lambda: (
+            "function", _opaque_parameter("code", value.__code__, opaques), *(
+                _in_process_param_key(part, opaques, reject_device=True, seen=seen)
+                for part in (cells, value.__defaults__, value.__kwdefaults__))))
+    except _Unshareable:
+        if opaques is not None:
+            del opaques[slots:]
+        return _opaque_parameter(_named(type(value)), value, opaques)
 
 
 def _opaque_parameter(name: str, value: Hashable, opaques: list[Hashable] | None) -> Hashable:
@@ -1014,6 +1053,21 @@ def _collect_opaque(key, opaques: list[Hashable]) -> Hashable:
     return key if rebuilt is None else tuple(rebuilt)
 
 
+_TRANSFORMATION_RULES: dict[jcore.Primitive, frozenset[str]] = {
+    custom_jvp_call_p: frozenset({"jvp", "jvp_jaxpr_fun"}), custom_vmap_p: frozenset({"rule"}),
+    custom_vjp_call_p: frozenset({"fwd", "fwd_jaxpr_thunk", "bwd", "out_trees"})}
+"""Each JAX primitive's parameters only a transformation of its equation reads (a derivative's rule, a
+batching rule; a custom JVP's thunk JAX makes afresh at each trace): it lowers by its others alone."""
+
+
+def _rules_unread() -> bool:
+    """Whether no transformation follows a body's rewrite (`fusion.LOWERED_AS_REWRITTEN`): its
+    `_TRANSFORMATION_RULES` keyed as unread, its whole-body key one of its own (`_BODY_KEYS`)."""
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN  # fusion imports this module
+
+    return LOWERED_AS_REWRITTEN.get()
+
+
 def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
                        in_process: bool, reject_device: bool) -> Hashable:
     params = equation.params
@@ -1021,7 +1075,10 @@ def _digest_parameters(equation: jcore.JaxprEqn, opaques: list[Hashable],
         return _collect_opaque(parameters_key(equation.primitive, params)[1], opaques)
     parameters_by_name = params.items()
     ordered = sorted(parameters_by_name) if len(params) > 1 else parameters_by_name
-    return tuple((name, _in_process_param_key(part, opaques, reject_device=reject_device))
+    rules = _TRANSFORMATION_RULES.get(equation.primitive)
+    unread = rules if rules is not None and _rules_unread() else frozenset()
+    return tuple((name, ("rule", "unread") if name in unread else
+                  _in_process_param_key(part, opaques, reject_device=reject_device))
                  for name, part in ordered)
 
 
@@ -1240,23 +1297,24 @@ def jaxpr_digest(jaxpr: jcore.Jaxpr, *, in_process: bool = False) -> tuple[str, 
         sub = _in_process_digest(jaxpr)
         return sub.digest, (sub,)
     inner = jaxpr.jaxpr
+    # Each cache holds the body by its own object: its open program JAX makes anew at each read.
     if (unsized_digests := _UNSIZED_DIGESTS.get()) is not None and not _SIZED.get():
         # Its meshes by their axes' names and types (`unsized`): kept apart from the sized digests, each
         # program's once within the block (a body two equations share).
-        if (cached := unsized_digests.get(inner)) is None:
-            cached = unsized_digests[inner] = _body_digest(inner, in_process=False, reject_device=False)
+        if (cached := unsized_digests.get(jaxpr)) is None:
+            cached = unsized_digests[jaxpr] = _body_digest(inner, in_process=False, reject_device=False)
         return cached
-    if (cached := _JAXPR_DIGESTS.get(inner)) is not None:
+    if (cached := _JAXPR_DIGESTS.get(jaxpr)) is not None:
         return cached
-    digest = _body_digest(inner, in_process=False, reject_device=False)
-    _JAXPR_DIGESTS[inner] = digest
+    digest = _JAXPR_DIGESTS[jaxpr] = _body_digest(inner, in_process=False, reject_device=False)
     return digest
 
 
 def body_key(closed: jcore.Jaxpr, *, cached_only: bool = False) -> Hashable | None:
-    """Exact DAG-memoized structural key for whole-body reuse. Bodies holding constants or concrete
-    device buffers (even in a nested call) are not shared. With `cached_only`, read a key already admitted
-    by the owning rewrite; do not digest the body again for recognition."""
+    """Exact DAG-memoized structural key for whole-body reuse. Bodies holding concrete device buffers or
+    traced values (even in a nested call) are not shared; a constant on the host is keyed by its value.
+    With `cached_only`, read a key already admitted by the owning rewrite; do not digest the body again for
+    recognition."""
     return _body_key_of(closed, cached_only=cached_only)
 
 
@@ -1264,25 +1322,18 @@ def _walk_sub_provenance(value, out: list[str], seen: set[int]) -> None:
     """Collect recursive provenance digests for any nested `jcore.Jaxpr` inside equation parameters."""
     if isinstance(value, jcore.Jaxpr):
         out.append(provenance_key(value))
-        return
-    if isinstance(value, (tuple, list)):
-        for part in value:
+    elif isinstance(value, (tuple, list, Mapping)):
+        parts = value if not isinstance(value, Mapping) else (
+            part for _, part in sorted(value.items(), key=lambda entry: repr(entry[0])))
+        for part in parts:
             _walk_sub_provenance(part, out, seen)
-        return
-    if isinstance(value, Mapping):
-        for _, part in sorted(value.items(), key=lambda entry: repr(entry[0])):
-            _walk_sub_provenance(part, out, seen)
-        return
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        ident = id(value)
-        if ident in seen:
-            return
-        seen.add(ident)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type) and id(value) not in seen:
+        seen.add(id(value))
         try:
             for field in dataclasses.fields(value):
                 _walk_sub_provenance(getattr(value, field.name), out, seen)
         finally:
-            seen.discard(ident)
+            seen.discard(id(value))
 
 
 def provenance_key(closed: jcore.Jaxpr) -> str:
@@ -1290,7 +1341,8 @@ def provenance_key(closed: jcore.Jaxpr) -> str:
     (`name_stack` and raw traceback frames), used by `program._STRUCTURAL_CLOSED` so a modified body is never
     substituted across differing equation or nested-body provenance (row 13020)."""
     inner = closed.jaxpr
-    if (cached := _PROVENANCE_KEYS.get(inner)) is not None:
+    # Held by the body's own object: its open program JAX makes anew at each read.
+    if (cached := _PROVENANCE_KEYS.get(closed)) is not None:
         return cached
     stream = _Stream()
 
@@ -1324,7 +1376,7 @@ def provenance_key(closed: jcore.Jaxpr) -> str:
             if nested:
                 feed(("nested", tuple(nested)))
     digest = stream.hexdigest()
-    _PROVENANCE_KEYS[inner] = digest
+    _PROVENANCE_KEYS[closed] = digest
     return digest
 
 

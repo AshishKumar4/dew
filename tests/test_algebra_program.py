@@ -442,6 +442,8 @@ def test_a_programs_whole_pass_is_recorded_by_either_entry():
     x, y, a = rows(3, (8, 64), (8, 64), (8, 64))
     for run in (lambda: options.program(lambda x, y, a: two_sums(x, y, a)).compiled(x, y, a),
                 lambda: algebra.rewritten(two_sums)(x, y, a)):
+        # Each entry's own derivation, not the other's rewrite of its twin body reused.
+        program._STRUCTURAL_CLOSED.clear()
         with report.refusals():
             run()
             passes, [made] = report.passes(), report.rewrites()
@@ -489,6 +491,8 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
 
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
     x = rows(4, (6, 8))[0]
+    # No twin's rewrite held from an earlier program: each body walked here, kept in this store.
+    program._STRUCTURAL_CLOSED.clear()
     total = records.stored(process=True).get("miss", 0)
     with report.refusals():
         before = jax.make_jaxpr(_scanned)(x)
@@ -540,22 +544,119 @@ def test_like_bodies_reading_and_writing_refs_key_alike():
     assert (digest, opaques) == (other, other_opaques)
 
 
-def test_like_bodies_holding_a_compared_protected_span_key_alike():
-    """Two traces of one body holding Dew's logistic (`activations.logistic`: a protected span stating its
-    statement, `derivative_kinds.Protected`), its kind compared as a step's trace compares it (its key then
-    held on it), key alike: the whole-body reuse key reads a span's kind by the equality it states, never
-    refuses the body for the key it holds (each later trace of a step's bodies rewrote them afresh)."""
+def _protected_span(x):
+    """Dew's logistic in a checkpoint: a protected span stating its statement (`derivative_kinds.Protected`),
+    its kind compared as a step's trace compares it, its key then held on it."""
     from dew.nn.activations import logistic
+
+    return jax.checkpoint(lambda y: logistic(y) * 2.0)(x) + x
+
+
+def _fused_norm(x):
+    """Two layers, each a checkpoint of its own over a fused RMS norm's launch on an H100
+    (`norm_swiglu._Stored`, its statement, holding the closure of its portable arithmetic
+    `norms.stream_rms_normalized` makes at each call)."""
+    from dew.nn import norms
+
+    def layer(y):
+        with generation.assumed("sm90"):
+            return norms.rms_normalized(y.astype(jnp.bfloat16), jnp.ones((8,), jnp.float32), 1e-6,
+                                        jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                                        fp32_statistics=True, implementation="pallas")
+
+    return jax.checkpoint(lambda y: layer(y))(x) + jax.checkpoint(lambda y: layer(y))(x * 2.0)
+
+
+BODIES = {
+    "protected span": _protected_span,
+    "host constant": lambda x: x + np.arange(8, dtype=np.float32),
+    "custom jvp": lambda x: jax.nn.relu(x) * 2.0,
+    "fused norm": _fused_norm,
+    "hi primitive": lambda x: jnp.searchsorted(jnp.sort(x[0]), x[1]),
+}
+
+
+@pytest.mark.parametrize("body", list(BODIES))
+def test_like_bodies_key_alike_across_traces(body):
+    """Two traces of one body key alike, where the pass lowers its rewrite (`fusion.LOWERED_AS_REWRITTEN`,
+    every program a compile point rewrites): a span's kind by the equality it states, a constant the trace
+    captured by its value (one of another value keys apart), a custom JVP's rule as unread (a thunk JAX
+    makes afresh at each trace, which no transformation past the rewrite reads), a fused norm's statement
+    by its portable closure's code and cells (two layers' alike in one trace too), a HiJAX primitive by its
+    types and parameters. None refused for a key it holds, an identity, a constant or a thunk: each later
+    trace of a step's bodies rewrote them afresh."""
+    from jax.extend import core as jcore
+
+    from dew.algebra import fusion
     from dew.nn.derivative_kinds import marked_call_p
 
-    def traced():
-        return jax.make_jaxpr(lambda x: jax.checkpoint(lambda y: logistic(y) * 2.0)(x) + x)(jnp.ones((4, 8)))
+    function = BODIES[body]
+    x = jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8)
+    token = fusion.LOWERED_AS_REWRITTEN.set(True)
+    try:
+        first, second = jax.make_jaxpr(function)(x), jax.make_jaxpr(function)(x)
+        assert terms.body_key(first) == terms.body_key(second) is not None
+        if body == "fused norm":
+            layers = [inner for each in first.eqns for inner in jcore.jaxprs_in_params(each.params)
+                      if any(made.primitive is marked_call_p for made in programs.equations(inner))]
+            assert len(layers) == 2 and terms.body_key(layers[0]) == terms.body_key(layers[1]) is not None
+        if body == "host constant":
+            assert first.consts, first
+            other = jax.make_jaxpr(lambda x: x + np.arange(1, 9, dtype=np.float32))(x)
+            assert terms.body_key(other) not in (None, terms.body_key(first))
+    finally:
+        fusion.LOWERED_AS_REWRITTEN.reset(token)
 
-    first, second = traced(), traced()
-    kinds = [equation.params["kind"] for made in (first, second)
-             for equation in programs.equations(made.jaxpr) if equation.primitive is marked_call_p]
-    assert kinds and all(kind == kinds[0] for kind in kinds), kinds
-    assert terms.body_key(first) == terms.body_key(second) is not None
+
+def _scoped(scope: str):
+    """Two exact counts summed (`two_sums`, which the rules rewrite) in a jitted body named alike at every
+    scope, within a name scope of its own inside it and `scope` around its call."""
+    def body(x, y, a):
+        with jax.named_scope(f"inner_{scope}"):
+            return two_sums(x, y, a)
+
+    inner = jax.jit(body)
+
+    def outer(x, y, a):
+        with jax.named_scope(scope):
+            return inner(x, y, a) * 2.0
+
+    return outer
+
+
+def test_a_twin_body_of_another_provenance_takes_the_rewrite_with_its_own_provenance():
+    """A body traced apart from a first of its structure (`terms.body_key` alike) at another provenance (its
+    name scopes, its nested body's, its tracebacks) takes the first's rewrite, reported reused, never walked
+    again, with its own provenance at every depth (row 13020): each equation kept or made of one names its
+    own scopes, none the first's, each kept equation holding its own traceback; and it computes as traced."""
+    from jax._src import source_info_util
+    from jax.extend.core import jaxpr_as_fun
+
+    x, y, a = rows(13020, (8, 64), (8, 64), (8, 64))
+    left, right = jax.make_jaxpr(_scoped("left"))(x, y, a), jax.make_jaxpr(_scoped("right"))(x, y, a)
+    assert terms.body_key(left) == terms.body_key(right) is not None
+    assert terms.provenance_key(left) != terms.provenance_key(right)
+    program._STRUCTURAL_CLOSED.clear()
+    with report.refusals():
+        program._closed(left, accurate=False, saturation=engine.SATURATION, kernels=False)
+        walked, derived = len(report.rewrites()), dict(report.stored())
+        rewritten = program._closed(right, accurate=False, saturation=engine.SATURATION, kernels=False)
+        reused, read = report.rewrites()[walked:], dict(report.stored())
+    # Nothing derived or read from the derivation store again: the first's rewrite, reported reused.
+    assert walked and reused and all(each.reused for each in reused), reused
+    assert read == derived, (derived, read)
+    assert rewritten is not right
+    named = [str(equation.source_info.name_stack) for equation in programs.equations(rewritten.jaxpr)]
+    assert any("inner_right" in name for name in named) and not any("left" in name for name in named), named
+    own = {id(equation.source_info.traceback) for equation in programs.equations(right.jaxpr)}
+    first = {id(equation.source_info.traceback) for equation in programs.equations(left.jaxpr)}
+    held = {id(equation.source_info.traceback) for equation in programs.equations(rewritten.jaxpr)}
+    assert held & own and not held & first, (len(held & own), len(held & first))
+    kept = [equation for equation in programs.equations(rewritten.jaxpr)
+            if id(equation.source_info.traceback) in own]
+    assert all(source_info_util.user_frame(equation.source_info.traceback) is not None for equation in kept)
+    np.testing.assert_array_equal(np.asarray(jaxpr_as_fun(rewritten)(x, y, a)[0]),
+                                  np.asarray(jaxpr_as_fun(right)(x, y, a)[0]))
 
 
 @jax.jit
@@ -796,7 +897,9 @@ def _scanned(x, step=lambda carry, row: (jnp.tanh(carry + row), carry * 2.0)):
 
 def _stored_by(function, x) -> tuple[int, int]:
     """The derivation store's hits and misses (`records.stored`) as `function` is traced over `x` rewritten,
-    its kernels taken (`algebra.rewritten`)."""
+    its kernels taken (`algebra.rewritten`), no twin's rewrite held from before
+    (`program._STRUCTURAL_CLOSED`)."""
+    program._STRUCTURAL_CLOSED.clear()
     before = records.stored(process=True)
     jax.make_jaxpr(algebra.rewritten(function, kernels=True))(x)
     after = records.stored(process=True)
