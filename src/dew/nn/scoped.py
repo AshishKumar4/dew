@@ -38,7 +38,8 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[[Callable], Value]
 
             def apply(variables: Mapping, rngs: Mapping[str, jax.Array], *args, **kwargs):
                 own = scope_fn(((dict(variables),),), ((dict(rngs),),), mutable_filter=writes)
-                own = own.rewound(rewind_rngs=True)
+                # Its one scope (a list of the lifted scopes), its counters from zero.
+                own = jax.tree.map(lambda scope: scope.rewound(rewind_rngs=True), own)
                 out = call(own, *args, **kwargs)
                 ((written,),) = repack_fn(own)
                 return out, {name: tree for name, tree in written.items() if name != "params"}
