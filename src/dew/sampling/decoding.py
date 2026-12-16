@@ -370,23 +370,42 @@ def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> j
     kept = values >= top[:, -1:]
     wide, cutoff = values.astype(jnp.float32), top[:, -1:].astype(jnp.float32)
     tied = kept & (wide == cutoff)
-    here = jnp.sum(tied, axis=1, dtype=jnp.int32)
-    if vocab is None:
-        ties, before = here, jnp.zeros_like(here)
-    else:
-        counts = lax.all_gather(here, vocab, axis=1)
-        ties = jnp.sum(counts, axis=1)
-        before = jnp.sum(jnp.where(jnp.arange(counts.shape[1]) < shard, counts, 0), axis=1)
+    ties = jnp.sum(tied, axis=1, dtype=jnp.int32)
+    ties = ties if vocab is None else lax.psum(ties, vocab)
     lifted = top.astype(jnp.float32)
-    ascending, order = lax.sort((jnp.where(lifted > cutoff, lifted, -jnp.inf), at), dimension=1, num_keys=2)
+    keys = jnp.where(lifted > cutoff, lifted, -jnp.inf)
+    ascending, order = lax.sort((keys, at), dimension=1, num_keys=2)
     tail, shed = nucleus_tail(ascending, excluded_mass, (ties, cutoff[:, 0]))
-    # Back to the entries: a tied one by its rank among the tied (by place), one above by its own place.
-    dropped = tied & (before[:, None] + jnp.cumsum(tied, axis=1) - 1 < shed[:, None])
+    # Back to the entries: one above the cutoff by its own place, the tied by their places, the lowest out.
+    rows, width_here = jnp.arange(values.shape[0])[:, None], values.shape[-1]
     local = order - offset
-    inside = (local >= 0) & (local < values.shape[-1]) & (ascending > -jnp.inf)
-    rows = jnp.arange(values.shape[0])[:, None]
-    above = jnp.zeros(values.shape, bool).at[rows, jnp.where(inside, local, values.shape[-1])].set(
-        tail & inside, mode="drop")
+    inside = (local >= 0) & (local < width_here)
+
+    def marked(chosen: jax.Array) -> jax.Array:
+        return jnp.zeros(values.shape, bool).at[rows, jnp.where(chosen & inside, local, width_here)].set(
+            True, mode="drop")
+
+    def among_candidates() -> jax.Array:
+        # Every tied score left out is a candidate (`lax.top_k` takes the lowest places first): the first.
+        return marked(jnp.arange(order.shape[1])[None, :] < shed[:, None])
+
+    def by_place() -> jax.Array:
+        # The tied scores of places below the least place under which `shed` of them lie, found by halving.
+        places = offset + jnp.arange(width_here)
+
+        def halve(_, bounds):
+            low, high = bounds
+            middle = (low + high) // 2
+            below = jnp.sum(tied & (places[None, :] < middle[:, None]), axis=1, dtype=jnp.int32)
+            enough = (below if vocab is None else lax.psum(below, vocab)) >= shed
+            return jnp.where(enough, low, middle + 1), jnp.where(enough, middle, high)
+
+        bounds = (jnp.zeros_like(shed), jnp.full_like(shed, width))
+        return tied & (places[None, :] < lax.fori_loop(0, width.bit_length() + 1, halve, bounds)[1][:, None])
+
+    held = jnp.sum(ascending == -jnp.inf, axis=1, dtype=jnp.int32)
+    dropped = lax.cond(jnp.any(shed > held), by_place, among_candidates)
+    above = marked(tail & (ascending > -jnp.inf))
     return jnp.where(~kept | dropped | above, FILTER, wide)
 
 
