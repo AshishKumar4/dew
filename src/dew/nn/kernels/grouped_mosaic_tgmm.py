@@ -20,6 +20,7 @@ from .grouped_mosaic import (
     _multiprocessors,
     _PaddedArgument,
     _ranged_dims,
+    _rows_bytes,
     _side_dims,
     _width,
 )
@@ -288,9 +289,8 @@ class MosaicTgmm(_Mosaic):
         tail = self._planned_tail(ba, tile, target)
         ba = self._aligned(ba, target, config=tile)
         depth, _, width = self._generated_extents(ba)
-        # Rows in column ranges (`Hooks.ranges`) read each range's an element of the gradient's depth.
-        itemsizes = (ba.arguments['tokens'].dtype.itemsize * ba.arguments['hooks'].ranges,
-                     ba.arguments['cotangent'].dtype.itemsize)
+        # The rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's ranges).
+        itemsizes = (_rows_bytes(ba), ba.arguments['cotangent'].dtype.itemsize)
         step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)))
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)

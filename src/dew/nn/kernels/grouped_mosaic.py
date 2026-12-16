@@ -90,6 +90,40 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     return cost.repeated(work, 1 / (rows * columns))
 
 
+def _held_tiles(hooks: Hooks) -> int | None:
+    """The most tiles a launch's prologue holds at once (`hooks.held_tiles`: each side tile read at its first
+    use, `hooks.lazily_called`), traced at the tile its launch's key traces it at (`TRACED_TILE`), once a
+    kernel call's making; None where no tile calls it (`locality.tile_callable`)."""
+    from dew.nn import programs
+
+    from .grouped_launch import hook_operands
+    from .templates.gemm.hooks import held_tiles
+    from .templates.gemm.locality import tile_callable
+    from .templates.hooks import TRACED_TILE
+
+    if hooks.prologue is None or not tile_callable(hooks.prologue):
+        return None
+
+    def counted() -> int:
+        hook = hooks.before()
+        with programs.meshless():
+            return held_tiles(hook, hook_operands(hook, hooks.prologue_axes, hooks.prologue_dtypes, 1,
+                                                  TRACED_TILE))
+
+    return tuning.once_a_call(hooks, ('held tiles',), counted)
+
+
+def _rows_bytes(ba) -> int:
+    """The bytes an element of a call's rows moves from device memory: its tokens' and each of its
+    prologue's side tiles' along its rows and depth (a parted prologue's further ranges, a gated one's other
+    half), loaded beside them a step at a time; a side vector's a share of a row's, priced none."""
+    from .templates.axes import held as held_axes
+
+    sides = zip(ba.arguments.get('prologue_operands', ()), ba.arguments['hooks'].prologue_axes, strict=True)
+    return jnp.dtype(ba.arguments['tokens'].dtype).itemsize + sum(
+        jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
+
+
 def _stored_bytes(ba, rows: int, width: int) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and its epilogue
@@ -427,21 +461,27 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates import resources
         from .templates.axes import held as held_axes
         from .templates.gemm import pricing
+        from .templates.gemm.locality import effective_hooks
 
         hooks, formed = ba.arguments['hooks'], self._formed(ba)
         if hooks.prologue is None and formed is None:
             return 0
-        tiles = sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
+        # Its tile and side tiles, as many as its program holds at once where fewer (`_held_tiles`: a sum of
+        # many ranges, each read at its first use).
+        tiles = 1 + sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
+        tiles = min(tiles, _held_tiles(effective_hooks(ba)) or tiles)
         stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         rewritten = self._prologue_rewritten(ba, family)
-        share = (family.rewriting.role_rows if rewritten else config.share) * config.block_k
+        # A role's rows of the stage at a time: a product's `[rows, depth]`, a gradient's `[rows, width]`.
+        share = (family.rewriting.role_rows * (config.block_m if self.STAGED_ROWS else config.block_k)
+                 if rewritten else config.share * config.block_k)
         in_flight = 0 if self.STAGED_ROWS or rewritten or formed is not None else family.in_flight
         # A family whose products read registers casts the result into its left operand's fragments
         # (`MmaIssuer._left`) beside the result itself: a cast forward on sm80 at 64 x 128 x 64 spilled under
         # a cap its model, without the cast's copy, held enough.
         copies = 1 + in_flight + (family.operands_in_registers and not self.STAGED_ROWS)
-        return -(-share * ((1 + tiles) * 4 + copies * stored) // (4 * resources.THREADS))
+        return -(-share * (tiles * 4 + copies * stored) // (4 * resources.THREADS))
 
     def _epilogue_registers(self, ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
         """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
@@ -1023,12 +1063,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or self._prologue_rewritten(ba, family))
 
     def _prologue_rewritten(self, ba, family: mosaic.Family) -> bool:
-        """Whether a product's prologue rewrites its rows stage in `family`'s own role
-        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup); a kernel gradient's prologue, whose
-        consumers prepare their halves of each step's rows (`STAGED_ROWS`), never."""
+        """Whether the launch's prologue rewrites its rows stage in `family`'s own role: a product's
+        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup), a kernel gradient's where that role
+        rewrites its stage (`mosaic_gpu.rewrites`, `mosaic_tgmm._role_prologue`), its consumers preparing
+        their halves of each step's rows elsewhere."""
         from .templates.gemm import mosaic_gpu
 
-        return not self.STAGED_ROWS and mosaic_gpu.prologue_rewritten(family, ba.arguments['hooks'].prologue)
+        prologue = ba.arguments['hooks'].prologue
+        if self.STAGED_ROWS:
+            return prologue is not None and mosaic_gpu.rewrites(family, self.K_MAJOR, self.unstaged(ba))
+        return mosaic_gpu.prologue_rewritten(family, prologue)
 
     def unstaged(self, ba) -> bool:
         """Whether a kernel gradient's rows stage is read as loaded (`mosaic_tgmm.rows_unstaged`): a dense
@@ -1058,8 +1102,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         stored = _stored_dtypes(ba)
         read = read_out(family, (config.share, width), stored, quantized.forms_of(hooks.out_forms, stored),
                         config.staging, hooks.after()).columns or family.chunk_columns(width)
-        role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
-        before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
+        rewritten = self._prologue_rewritten(ba, family)
+        role_rows = family.rewriting.role_rows if rewritten else config.share
+        # The tile a prologue sees: a consumer's depth half of a kernel gradient's stage, or its role's rows.
+        before = (((role_rows, config.block_m) if rewritten else (config.block_k, config.share))
+                  if self.STAGED_ROWS else (role_rows, config.block_k))
         return dense_fits(hooks, before, (config.share, read))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
@@ -1830,13 +1877,11 @@ class MosaicGmm(_Mosaic):
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         """The bytes an element of the products' left and right operands moves from device memory at `tile`
         (swapped, the matrix the left) and each one's decode (`pricing.step_shared_bytes`): none, but an fp32
-        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed. Rows in
-        column ranges (`Hooks.ranges`) read each range's an element of the product's depth."""
+        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed. The
+        rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's further ranges)."""
         from .templates.gemm import pricing
 
-        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        rows = jnp.dtype(tokens.dtype).itemsize * ba.arguments['hooks'].ranges
-        matrix = jnp.dtype(kernel.dtype).itemsize
+        rows, matrix = _rows_bytes(ba), jnp.dtype(ba.arguments['kernel'].dtype).itemsize
         if (count := self._formed(ba)) is not None:
             return (rows, 2 * count), (pricing.Decoded(0, 1), None)
         return ((matrix, rows) if tile.swapped else (rows, matrix)), (None, None)

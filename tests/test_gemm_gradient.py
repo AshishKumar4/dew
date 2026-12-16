@@ -11,9 +11,12 @@ import numpy as np
 import pytest
 from generation_support import INTERPRETS
 from jax.sharding import Mesh
+from reference_error import assert_as_exact
+from test_gemm_template import normed
 
-from dew.nn.kernels import generation, grouped_launch, grouped_matmul
+from dew.nn.kernels import gemm, generation, grouped_launch, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm import allocations, mosaic_tgmm, pricing, tiling
+from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
 
@@ -175,3 +178,43 @@ def test_a_kernel_gradients_prologue_forms_its_rows_once(width, prologued):
         kept = _prologue_keeps_launch(gate, cotangent, None, gated, (up,), (('rows', 'depth'),),
                                       jnp.bfloat16, options)
     assert kept == prologued
+
+
+@INTERPRETS
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_blackwells_kernel_gradient_forms_its_normed_rows_in_its_rewriting_role_holds_check_1(grouped):
+    """`gemm.gemm_t` of rows through an RMS norm's apply (a `[rows]` mean square, a `[depth]` weight) on an
+    sm100's launch interpreted, dense and grouped: tcgen05's rewriting role forms each step's rows
+    (`mosaic_tgmm._role_prologue`: the weight loaded once a tile, the mean squares read at each step's
+    rows), the gradient on par with the normed rows' (check 1) against float64."""
+    sizes_of = (0, 70, 1, 129, 56, 0) if grouped else (256,)
+    sizes = jnp.asarray(sizes_of, jnp.int32) if grouped else None
+    rows, depth, width = sum(sizes_of), 128, 128
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(rows, depth)), jnp.bfloat16),
+                jnp.asarray(rng.uniform(0.5, 2.0, size=(rows,)), jnp.float32),
+                jnp.asarray(rng.normal(size=(depth,)), jnp.float32),
+                jnp.asarray(rng.normal(size=(rows, width)), jnp.bfloat16))
+
+    def dew(x, mean_square, weight, cotangent):
+        prologue = Hook(normed, (Side(mean_square, ("rows",)), Side(weight, ("depth",))))
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
+                               interpret_on_cpu=True)
+
+    def plain(x, mean_square, weight, cotangent, wide=jnp.float32):
+        formed = (x.astype(wide) * jax.lax.rsqrt(mean_square.astype(wide))[:, None]
+                  * weight.astype(wide)[None, :]).astype(x.dtype).astype(wide)
+        ends = np.cumsum(sizes_of)
+        return jnp.stack([formed[end - size:end].T @ cotangent[end - size:end].astype(wide)
+                          for size, end in zip(sizes_of, ends, strict=True)])
+
+    with generation.assumed("sm100"):
+        with tuning.seen() as launched:
+            jax.eval_shape(dew, *draw(0))
+        assert any(isinstance(each.op, grouped_matmul.MosaicTgmm)
+                   and each.arguments.arguments["hooks"].prologue is not None for each in launched), launched
+        assert_as_exact(dew, jax.jit(plain), draw, "an sm100's normed kernel gradient", seeds=8,
+                        truth_fn=functools.partial(plain, wide=jnp.float64))
