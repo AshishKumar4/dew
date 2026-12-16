@@ -382,7 +382,8 @@ class Loop:
     (a router's fp32 kernel, which its gate reads in fp32), a quantized stored kernel's as it is stored. A
     table a layer looks rows up in stays where it lies (`sharding.looked_up`). The decoder's own parameters
     the passes read (its step and reinjection norms) are gathered with the block's, and under `exiting`,
-    where every pass runs the coda, the final norm and the head, theirs too; the prelude, and the coda,
+    where every pass runs the coda, the final norm and the head, theirs too, but for a first pass's exit
+    scored alone, which runs once after the passes (`looping.first_exit_apart`); the prelude, and the coda,
     final norm and head the last pass alone runs, keep their placement. A decode (a server's step) and a
     store banked by run read the block where it lies, as without it. Every operation of the passes is typed
     on the mesh, so one with no rule for it fails as it traces. The block's like layers run as the run's

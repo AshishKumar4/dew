@@ -14,7 +14,8 @@ from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.inputs.spec import Condition, encode_conditions, token_widths
-from dew.nn.backbones.looping import LoopPiece, PassCarry, never_exiting
+from dew.nn.backbones.loop_stopping import never_exiting
+from dew.nn.backbones.looping import LoopPiece, PassCarry
 from dew.nn.cross_attention import ContextEncoder, encode_context
 from dew.nn.dense import NVFP4_AMAX
 from dew.nn.inputs import CONTEXT, CONTEXT_LENGTHS, CONTEXT_SEGMENTS, ModelInputs

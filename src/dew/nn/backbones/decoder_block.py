@@ -95,6 +95,7 @@ from ..protocols import (
     routed_children,
 )
 from ..residuals import (
+    ATTENTION_CONTEXT_RESIDUALS,
     ATTENTION_RESIDUALS,
     MLP_RESIDUALS,
     QKV_RESIDUALS,
@@ -626,9 +627,9 @@ REMAT_POLICIES: Mapping[str, RematPolicy] = {
                                                      *MLP_RESIDUALS)),
     'minimal_with_conv': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONV, *MLP_RESIDUALS)),
     'minimal': RematPolicy(save=ATTENTION_RESIDUALS + MLP_RESIDUALS),
-    'minimal_with_context': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONTEXT, *MLP_RESIDUALS)),
+    'minimal_with_context': RematPolicy(save=(*ATTENTION_CONTEXT_RESIDUALS, *MLP_RESIDUALS)),
     'save_dot_except_mlp': RematPolicy(save=ATTENTION_RESIDUALS),
-    'save_dot_with_context_except_mlp': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.CONTEXT)),
+    'save_dot_with_context_except_mlp': RematPolicy(save=ATTENTION_CONTEXT_RESIDUALS),
     'save_dot_except_mlpwi': RematPolicy(save=(*ATTENTION_RESIDUALS, Residual.DOWN_PROJ)),
     'save_qkv_proj': RematPolicy(save=QKV_RESIDUALS),
     'save_out_proj': RematPolicy(save=(Residual.O_PROJ,)),
@@ -648,7 +649,10 @@ gated delta net's projections' outputs beside `minimal_with_scan_and_conv`'s,
 and `minimal_with_scan_and_conv` and `minimal_with_conv`, which keep a
 recurrence's scan output and its conv, or the conv alone, beside `minimal`'s.
 The context recipes keep a mixer's output of either kind, attention's context
-or a recurrence's scan. `full` keeps nothing but the block's inputs."""
+or a recurrence's scan, and beside an attention's context what its kernel route
+kept for its backward (`ATTENTION_CONTEXT_RESIDUALS`), which would otherwise
+replay the attention's whole forward to recover it. `full` keeps nothing but
+the block's inputs."""
 
 
 def recomputed_inside(remat: RematPolicy | None) -> tuple[str, ...]:

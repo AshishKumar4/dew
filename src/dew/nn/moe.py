@@ -483,6 +483,14 @@ def pass_weights() -> jax.Array | None:
     return _PASS_WEIGHTS.get()
 
 
+def pass_weighed(path: tuple[str, ...]) -> bool:
+    """Whether a looped router's parameter at `path` (its names below its decoder's params) is one a plain
+    loop's later pass reads with the pass's own row weights and no operand of its tokens (`pass_change`'s
+    weights of one row, `Router.logits`): a router's rows of change (`Router.pass_delta`, GPT OSS's
+    `router_pass_delta`), and the kernel a pass's change adds to (an MoE layer's router, `gate`)."""
+    return path[-1:] == ("router_pass_delta",) or path[-2:] in (("gate", "kernel"), ("gate", "pass_delta"))
+
+
 def pass_change(wide: jax.Array, delta: jax.Array, weights: jax.Array, *,
                 precision: PrecisionLike = None) -> jax.Array:
     """A router's change of its logits over `wide` (its tokens in at least fp32) on a loop's later pass: its
