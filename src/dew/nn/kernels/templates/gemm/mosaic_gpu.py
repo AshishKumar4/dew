@@ -241,8 +241,8 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
-    prologue, prologue_operands = _sector_read(fam, prologue, sides_extended(prologue_operands, prologue_axes,
-                                                                             held), prologue_axes, 'depth')
+    prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
+        prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
     can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     matrix_bytes = rhs.dtype.itemsize * (1 + len(formed or ()))
@@ -664,6 +664,15 @@ def ranged_refused(lhs, unit: int, ranges: int, *parts) -> None:
                         or any(part is not None for part in parts)):
         raise ValueError(f"rows {lhs.shape} in {ranges} column ranges are a prologue's, read as they lie, "
                          f"unscaled, ungathered and unsplit, each range whole {unit}s")
+
+
+def _ranged_sides(sides: tuple, axes_of: tuple, held: int, ranges: int, *, gathered: bool) -> tuple:
+    """Dew: `gmm`'s prologue side operands as its launch reads them, each extended to the rows it walks
+    (`sides_extended`, `held` of them), but a gathered call's further column ranges (its first `ranges - 1`
+    sides): its rows' source, read at the table's entries where they lie (`GatheredRange`), at its own
+    extent, never the routed rows' (a top-8 routing's eight times its tokens)."""
+    further = ranges - 1 if gathered else 0
+    return (*sides[:further], *sides_extended(sides[further:], axes_of[further:], held))
 
 
 class GatheredRange(NamedTuple):

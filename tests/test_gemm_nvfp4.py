@@ -292,6 +292,36 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
 
 
+def test_a_packed_products_formed_rows_take_their_prologues_derivative_at_the_compute_dtype():
+    """`gemm.gemm` of a packed matrix over a formed prologue's rows (`applied`, row 16680), its fp32 rows
+    computed in bfloat16: the rows' and the side's gradients are the prologue's at the rows rounded to the
+    compute dtype, as a product of the rows its prologue forms there (`gemm_xla.xla_mainloop`'s), bit for
+    bit."""
+    matrix, _ = nvfp4(16680, 256, 128, scale=0.5)
+    rng = np.random.default_rng(16680)
+    x, side = (jnp.asarray(rng.standard_normal((64, 256)), jnp.float32) for _ in range(2))
+
+    def prologue(rows, side):
+        return jax.nn.silu(rows) * side
+
+    def formed(x, side):
+        return prologue(x.astype(jnp.bfloat16), side).astype(jnp.bfloat16)
+
+    def packed(x, side):
+        out = gemm.gemm(x, matrix, compute=jnp.bfloat16, out_dtype=jnp.float32,
+                        prologue=Hook(prologue, (Side(side, ("rows", "depth")),)),
+                        applied=jax.lax.stop_gradient(formed(x, side)))
+        return jnp.sum(out * out)
+
+    def reference(x, side):
+        out = gemm.nvfp4_product(formed(x, side), matrix, out_dtype=jnp.float32)
+        return jnp.sum(out * out)
+
+    got, want = (jax.grad(fn, argnums=(0, 1))(x, side) for fn in (packed, reference))
+    for mine, theirs in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
 @INTERPRETS
 def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apart():
     """Row 16680: a grouped gated expert MLP of bf16 gate and up stacks over an NVFP4 down bank runs fused on

@@ -97,7 +97,6 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
 from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
-from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -496,10 +495,12 @@ def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tu
 
 
 def _prologue_rows(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array:
-    """A prologue `fn`'s rows of `lhs` beside its side operands' rows `sides`, in `dtype`: the value its
-    producer formed (`applied`, unread) as `_FORMED_ROWS` differentiates it."""
+    """A prologue `fn`'s rows of `lhs` rounded to `dtype`, the product's (`applied`'s), beside its side
+    operands' rows `sides`, rounded to it: the value its producer formed (`applied`, unread) as
+    `_FORMED_ROWS` differentiates it, as a portable product's prologue reads its rows
+    (`gemm_xla.xla_mainloop`)."""
     del applied
-    [rows] = _tupled(fn, lhs, *sides)
+    [rows] = _tupled(fn, lhs.astype(dtype), *sides)
     return rows.astype(dtype)
 
 
@@ -741,7 +742,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
     `epilogue` where given."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, part_counts
+    from dew.nn.kernels.gemm_route import _parts_launched, part_counts, product_dtype
 
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
@@ -892,7 +893,7 @@ def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, *, out_dtype, precision:
     read once, a gated MLP's gate and up kernel gradients), else each its own (`_gemm_t`), the meaning it is
     bound by (`derivatives.bind`), which a vmapped call and every reverse order run."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _mosaic_route, part_counts
+    from dew.nn.kernels.gemm_route import _mosaic_route, part_counts, product_dtype
 
     first, dense = cotangents[0], group_sizes is None
     sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(jnp.int32)
@@ -1792,7 +1793,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched
+    from dew.nn.kernels.gemm_route import _parts_counted, _parts_launched, product_dtype
 
     held = _held(group_sizes)
 
@@ -2264,29 +2265,6 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
                    dtypes)
-
-
-def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
-    """The dtype a product of `lhs_dtype` and `rhs_dtype` values computes in: the one whose values hold the
-    other's every value (`dtype_lossless_in`: bf16 or an 8-bit float into fp32), else JAX's promotion of the
-    two, which promotes no 8-bit float implicitly and is asked of none it holds."""
-    lhs_dtype, rhs_dtype = jnp.dtype(lhs_dtype), jnp.dtype(rhs_dtype)
-    if dtype_lossless_in(rhs_dtype, lhs_dtype):
-        return lhs_dtype
-    return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
-
-
-def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
-    """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
-    as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
-    count then the float dtype's their values `arrived` in where the widened rows hold it (a bf16 row one
-    part: with a bf16 matrix one bf16 product, with an fp32 one three; no zero parts stored)."""
-    from dew.nn.kernels.gemm_route import part_counts
-
-    counts = part_counts(lhs_dtype, rhs_dtype, precision)
-    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
-        return counts
-    return bf16_part_count(arrived), counts[1]
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:

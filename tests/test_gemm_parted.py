@@ -389,13 +389,21 @@ def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_
     order (`Combined.rows`), into eight banks of 1024, and its kernel gradient by a 128-wide cotangent,
     compiled for a compile-only `name`: no compile refuses either (a spill, `report.refused`: a producer
     gathering the rows and their three further ranges, `allocations.gathered_streams`), each reading every
-    range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart."""
+    range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart, nor the tokens copied
+    to the routed rows' extent (eight times theirs) for their further ranges' reads."""
+    from dew.nn.programs import equations
+
     cases = [_gathered_case(4096, 8, 1024, 1024, 8), _gathered_case(4096, 8, 1024, 128, 8, gradient=True)]
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
         records = compile_mosaic_kernels(cases, name)
+        projected, operands = cases[0].call()
+        program = jax.make_jaxpr(projected)(*operands).jaxpr
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     ranged = _ranged(compiled, gathered=True)
     assert ranged == {(grouped_matmul.MosaicGmm, 4), (grouped_matmul.MosaicTgmm, 4)}, ranged
+    copies = {tuple(var.aval.shape) for equation in equations(program) for var in equation.outvars
+              if getattr(var.aval, "shape", ())[-1:] == (4 * 1024,) and var.aval.shape[0] > 4096}
+    assert not copies, copies
 
 
 @pytest.mark.parametrize(("name", "cases", "expected"), [

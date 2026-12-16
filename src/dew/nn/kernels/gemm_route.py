@@ -15,12 +15,12 @@ import jax.numpy as jnp
 
 from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import _gemm_call, product_dtype
+from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
-from dew.nn.precision_values import asks_default_precision
+from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
 
 
 def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
@@ -263,6 +263,27 @@ def _formed_once(case, kernel: str, width: int) -> bool:
         except tuning.Unpinnable:
             return False
     return isinstance(tile, Tiles) and width <= tile.block_n
+
+
+def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
+    """The dtype a product of `lhs_dtype` and `rhs_dtype` values computes in: the one whose values hold the
+    other's every value (`dtype_lossless_in`: bf16 or an 8-bit float into fp32), else JAX's promotion of the
+    two, which promotes no 8-bit float implicitly and is asked of none it holds."""
+    lhs_dtype, rhs_dtype = jnp.dtype(lhs_dtype), jnp.dtype(rhs_dtype)
+    if dtype_lossless_in(rhs_dtype, lhs_dtype):
+        return lhs_dtype
+    return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
+
+
+def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
+    """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
+    as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
+    count then the float dtype's their values `arrived` in where the widened rows hold it (a bf16 row one
+    part: with a bf16 matrix one bf16 product, with an fp32 one three; no zero parts stored)."""
+    counts = part_counts(lhs_dtype, rhs_dtype, precision)
+    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
+        return counts
+    return bf16_part_count(arrived), counts[1]
 
 
 def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
