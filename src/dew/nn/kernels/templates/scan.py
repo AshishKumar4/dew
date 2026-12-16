@@ -132,9 +132,9 @@ def ranked(held: jax.Array, base: jax.Array, bound: jax.Array, exchanged, decisi
     """How many of `decision`'s candidates meet `bound` (the row's count of keys at or above one reaching
     it), int32 `[T]` in `blocked(T)`'s layout, every position the same: `held` the row's int32 keys, `base`
     and `bound` each a value every position holds. Each thread counts its own positions against every
-    candidate in its registers, its warp's by butterfly shuffles, and the four warps' through `exchanged`
-    (`ranked_scratch`) across one barrier: a decision of `bits` bits, against a barrier and an exchange each
-    bit (`summed`'s)."""
+    candidate in its registers, its warp's by its hardware reduction (`redux.sync`), and the four warps'
+    through `exchanged` (`ranked_scratch`) across one barrier: a decision of `bits` bits, against a barrier
+    and an exchange each bit (`summed`'s)."""
     if interpret:
         met = [jnp.sum(held >= base ^ offset) >= bound[0] for offset in decision.offsets]
         return jnp.full(held.shape, sum(m.astype(jnp.int32) for m in met), jnp.int32)
@@ -152,8 +152,9 @@ def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.Fragme
     below `shift + bits` `base`'s zeros: a key at or above `base` meets it where `(key - base) >> shift`,
     unsigned (past `2^bits - 1` where its bits above are past `base`'s), is `v` or more. Each thread adds
     each of its keys' candidates met, a byte a candidate, as one 64-bit thermometer (`v` bytes of ones from
-    the lowest); its warp sums the bytes two to a word by butterfly shuffles, and the four warps' through
-    `exchanged` (`ranked_scratch`) across one barrier. Its keys compared signed: their difference is their
+    the lowest); its warp sums the bytes two to a word by its hardware reduction (`redux.sync`, one
+    instruction a word where a butterfly shuffles five times), and the four warps' through `exchanged`
+    (`ranked_scratch`) across one barrier. Its keys compared signed: their difference is their
     offset order's (the sign bit flipped), so no flipped copy of the row's keys is held across decisions."""
     i32, i64 = ir.IntegerType.get_signless(32), ir.IntegerType.get_signless(64)
     [keys] = held.registers.flat
@@ -187,7 +188,7 @@ def _ranked(held: fa.FragmentedArray, base: fa.FragmentedArray, bound: fa.Fragme
              for word in range(_count_words(decision.bits))]
     warp = arith.divui(native.warpgroup_thread(), native.i32(WARP))
     for slot, word in enumerate(words):
-        total = utils.warp_tree_reduce(word, arith.addi, WARP)
+        total = utils.redux(word, native.i32(-1), fa.ReductionKind.ADD)
         # Every lane of a warp holds its total; each writes it, the same word.
         memref.store(total, exchanged, native.indexed(decision.parity, slot, warp))
     utils.warpgroup_barrier()
