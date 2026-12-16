@@ -4,6 +4,7 @@ what it does as written, gradients too."""
 
 import contextlib
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -1372,36 +1373,39 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
     assert told["workers/shipped"] and not told["workers/failed"] and not told["lowerings/unshared"], told
 
 
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])
 def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook(gate):
-    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two compile-only
-    B200s splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated through its
-    compile point (`dew.jit`): its streams' cotangent's consumers (widened, the residual streams' cotangent
-    added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's hook
-    (`hooked.written`), the residual cotangent and the gate each a side of it; a gate a reshape lays onto
-    the streams transposed (`lax.reshape`'s `dimensions`) is handed as that reshape made it, which the
-    step reads the array through alone, never as the array it transposed."""
+    """A hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`, interpreted as an H100 runs it) on
+    two devices splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated through
+    its compile point (`dew.jit`): its streams' cotangent's consumers (widened, the residual streams'
+    cotangent added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's
+    hook (`hooked.written`), the residual cotangent and the gate each a side of it, and compute the step as
+    written (`jax.jit`: the reverse, then its consumers), bit for bit. A gate a reshape lays onto the
+    streams transposed (`lax.reshape`'s `dimensions`), each token's and stream's its own, is read as that
+    reshape made it: as many tokens as streams, a gate read as the array it transposed is of the streams'
+    shape and moves the outputs."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
-    from kernel_compile import compiling_for
 
     import dew
     from dew.mesh import DEFAULT_RULES
     from dew.nn import norms
     from dew.nn.kernels import norm_swiglu, tuning
-    from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.sharding import RESIDUAL
     from dew.training import MeshSpec
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def step(streams, pre, scale, residual, weights):
-        def read(streams):
-            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, scale_offset=True,
-                                                  scale_after_cast=False, fp32_statistics=True,
-                                                  implementation="pallas", axes=RESIDUAL)
+    def read(streams, pre, scale):
+        return norm_swiglu.collapsed_rms_norm(
+            streams, pre, scale, 1e-6, bf16, offset=True, after_cast=False, axes=RESIDUAL,
+            portable=lambda *operands: norms.collapsed_rms_normalized(
+                *operands, 1e-6, bf16, scale_offset=True, scale_after_cast=False, fp32_statistics=True,
+                implementation="xla"))
 
-        outputs, pull = jax.vjp(read, streams)
+    def step(streams, pre, scale, residual, weights):
+        outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
         (dstreams,) = pull(outputs)
         # Each token's gate a stream, spread over the features as written (a broadcast of it laid onto the
         # streams with a unit axis), or laid by a reshape that transposes the tokens and streams first.
@@ -1410,21 +1414,26 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
         laid = jnp.broadcast_to(unit, dstreams.shape)
         return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
 
-    streamed, gated = (2, 8, 4, 256), (2, 8, 4)
-    shapes = ((streamed, bf16), (gated, f32), ((256,), f32), (streamed, bf16), (gated, f32))
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm100", 2))
-    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
-                  for shape, dtype in shapes)
-    with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
-        rewritten = dew.jit(step).trace(*typed).jaxpr
+    streamed = (2, 4, 4, 256)
+    keys = jax.random.split(jax.random.key(17191), 4)
+    mesh = MeshSpec(fsdp=2).build(jax.devices()[:2])
+    whole = NamedSharding(mesh, P())
+    # Each token's and stream's gate its own, 1 to 4.875 in eighths.
+    operands = tuple(jax.device_put(each, whole) for each in (
+        jax.random.normal(keys[0], streamed).astype(bf16),
+        jax.nn.sigmoid(jax.random.normal(keys[1], streamed[:3])),
+        0.7 + 0.2 * jax.random.normal(keys[2], streamed[3:]),
+        jax.random.normal(keys[3], streamed).astype(bf16),
+        1 + jnp.arange(math.prod(streamed[:3]), dtype=f32).reshape(streamed[:3]) / 8))
+    with (generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh),
+          nn.logical_axis_rules(DEFAULT_RULES)):
+        with tuning.seen() as launches:
+            hooked = dew.jit(step)(*operands)
+        written = jax.jit(step)(*operands)
     sides = {each.arguments.arguments["side_parts"] for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
     assert {len(roles) for roles in sides} == {2}, sides
-    # The transposed gate reaches the launch through its reshape alone: the step's weights are read by it
-    # and by nothing else, never handed to the launch past it.
-    weights = rewritten.jaxpr.invars[-1]
-    readers = [each.primitive.name for each in rewritten.jaxpr.eqns if weights in each.invars]
-    assert gate == "per stream" or readers == ["reshape"], readers
+    assert_equal(hooked, written)
 
 
 def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
