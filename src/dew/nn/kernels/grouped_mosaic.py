@@ -402,7 +402,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         rewritten = self._prologue_rewritten(ba, family)
-        share = (family.rewriting.role_rows if rewritten else config.share) * config.block_k
+        # A role's rows of the stage at a time: a product's `[rows, depth]`, a gradient's `[rows, width]`.
+        share = (family.rewriting.role_rows * (config.block_m if self.STAGED_ROWS else config.block_k)
+                 if rewritten else config.share * config.block_k)
         in_flight = 0 if self.STAGED_ROWS or rewritten or formed is not None else family.in_flight
         # A family whose products read registers casts the result into its left operand's fragments
         # (`MmaIssuer._left`) beside the result itself: a cast forward on sm80 at 64 x 128 x 64 spilled under
@@ -990,12 +992,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or self._prologue_rewritten(ba, family))
 
     def _prologue_rewritten(self, ba, family: mosaic.Family) -> bool:
-        """Whether a product's prologue rewrites its rows stage in `family`'s own role
-        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup); a kernel gradient's prologue, whose
-        consumers prepare their halves of each step's rows (`STAGED_ROWS`), never."""
+        """Whether the launch's prologue rewrites its rows stage in `family`'s own role: a product's
+        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup), a kernel gradient's where that role
+        rewrites its stage (`mosaic_gpu.rewrites`, `mosaic_tgmm._role_prologue`), its consumers preparing
+        their halves of each step's rows elsewhere."""
         from .templates.gemm import mosaic_gpu
 
-        return not self.STAGED_ROWS and mosaic_gpu.prologue_rewritten(family, ba.arguments['hooks'].prologue)
+        prologue = ba.arguments['hooks'].prologue
+        if self.STAGED_ROWS:
+            return prologue is not None and mosaic_gpu.rewrites(family, self.K_MAJOR, self.unstaged(ba))
+        return mosaic_gpu.prologue_rewritten(family, prologue)
 
     def unstaged(self, ba) -> bool:
         """Whether a kernel gradient's rows stage is read as loaded (`mosaic_tgmm.rows_unstaged`): a dense
@@ -1025,8 +1031,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         stored = _stored_dtypes(ba)
         read = read_out(family, (config.share, width), stored, quantized.forms_of(hooks.out_forms, stored),
                         config.staging, hooks.after()).columns or family.chunk_columns(width)
-        role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
-        before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
+        rewritten = self._prologue_rewritten(ba, family)
+        role_rows = family.rewriting.role_rows if rewritten else config.share
+        # The tile a prologue sees: a consumer's depth half of a kernel gradient's stage, or its role's rows.
+        before = (((role_rows, config.block_m) if rewritten else (config.block_k, config.share))
+                  if self.STAGED_ROWS else (role_rows, config.block_k))
         return dense_fits(hooks, before, (config.share, read))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:

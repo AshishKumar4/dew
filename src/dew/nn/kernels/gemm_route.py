@@ -216,9 +216,9 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     """Whether a kernel gradient with `prologue` on its rows runs on the launch its plain product runs on
     (`grouped_matmul.GROUPED`'s choice, read without reporting it: `selection.selected`), each the call
     `_gemm_t` makes of it (`grouped_matmul.tgmm_call`), and forms them once there: its tile one column tile
-    of the gradient (`_formed_once`). Elsewhere (tcgen05's kernel gradient takes no prologue; a gradient wider
-    than its tile) the rows are formed by XLA and the product is the plain one's (`_kernel_gradient`), never
-    XLA's program of the whole product."""
+    of the gradient (`_formed_once`). Elsewhere (a launch taking no prologue on its kernel gradient; a
+    gradient wider than its tile) the rows are formed by XLA and the product is the plain one's
+    (`_kernel_gradient`), never XLA's program of the whole product."""
     interpret = xla_products.interpreted(options['interpret_on_cpu'])
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)

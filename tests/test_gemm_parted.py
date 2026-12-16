@@ -140,12 +140,14 @@ def test_sixteen_streams_summed_into_a_product_hold_check_1():
 
 
 @INTERPRETS
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, True)])
-def test_a_parted_kernel_gradient_holds_check_1(kernel, grouped, parts, weighted):
+def test_a_parted_kernel_gradient_holds_check_1(gpu, kernel, grouped, parts, weighted):
     """`gemm.gemm_t` of rows `[rows, parts * depth]` whose prologue sums its ranges (weighted or not) by a
-    cotangent, dense and grouped, on an sm90's launches interpreted and on XLA's program, on par with each
+    cotangent, dense and grouped, on an sm90's and an sm100's launches interpreted (the consumers' prologue,
+    and tcgen05's rewriting role's, `mosaic_tgmm._role_prologue`) and on XLA's program, on par with each
     group's summed rows transposed times its cotangent (check 1) against float64; on the launches one
     kernel gradient of `parts` ranges, each read where it lies."""
     sizes = jnp.asarray(SIZES, jnp.int32) if grouped else None
@@ -169,7 +171,7 @@ def test_a_parted_kernel_gradient_holds_check_1(kernel, grouped, parts, weighted
         return jnp.stack([rows[end - size:end].T @ cotangent[end - size:end].astype(wide)
                           for size, end in zip(SIZES if grouped else (ROWS,), ends, strict=True)])
 
-    with generation.assumed("sm90"):
+    with generation.assumed(gpu):
         with tuning.seen() as launched:
             jax.eval_shape(dew, *draw(0))
         expected = {(grouped_matmul.MosaicTgmm, parts)} if kernel == "mosaic" else set()
@@ -293,14 +295,16 @@ def _kernel_gradient_case(rows: int, streams: int, depth: int, width: int) -> Ke
 @pytest.mark.parametrize(("name", "cases", "expected"), [
     pytest.param("sm90", (_step_case(8192, 4, 1024, 1024), _kernel_gradient_case(8192, 4, 1024, 128)),
                  {grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm}, marks=lowers("sm90")),
-    pytest.param("sm100", (_step_case(8192, 4, 1024, 1024),), {grouped_matmul.MosaicGmm},
-                 marks=lowers("sm100"))])
+    pytest.param("sm100", (_step_case(8192, 4, 1024, 1024), _kernel_gradient_case(8192, 4, 1024, 128)),
+                 {grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm}, marks=lowers("sm100")),
+    pytest.param("sm103", (_kernel_gradient_case(8192, 4, 1024, 128),), {grouped_matmul.MosaicTgmm},
+                 marks=lowers("sm103"))])
 def test_a_parted_projections_launches_lower_reading_each_range_where_it_lies(name, cases, expected):
     """A step of a projection of four weighted streams of 1024 summed (8192 rows, 1024 columns), and a kernel
     gradient of four streams by 128 columns, compiled for a compile-only `name`: no compile refuses a launch
-    of ranges (a spill, `report.refused`), each such launch the forward's and, on sm90, the kernel
-    gradient's (tcgen05's kernel gradient takes no prologue: XLA forms its rows once,
-    `gemm_route._prologue_keeps_launch`) reading its four ranges where they lie."""
+    of ranges (a spill, `report.refused`), the forward's and the kernel gradient's each reading its four
+    ranges where they lie (on sm100 and sm103 the kernel gradient's prologue its rewriting role's,
+    `mosaic_tgmm._role_prologue`)."""
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
         records = compile_mosaic_kernels(list(cases), name)
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
