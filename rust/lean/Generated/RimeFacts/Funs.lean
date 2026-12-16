@@ -341,7 +341,7 @@ def TargetSm.supports_tma (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1109:0-1111:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1118:0-1120:1 -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -357,7 +357,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1115:0-1121:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1124:0-1130:1
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -375,7 +375,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1125:0-1129:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1134:0-1138:1
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -397,68 +397,119 @@ def work.spread
                  else ok whole
   ok (IScalar.cast .I64 whole1)
 
+/-- [rime_facts::work::DIGIT]
+    Source: 'crates/rime-facts/src/work.rs', lines 1141:0-1141:41 -/
+@[global_simps, irreducible]
+def work.DIGIT : Result Std.U128 := do
+  let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
+  i + 1#u128
+
+/-- [rime_facts::work::wide_product]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1145:0-1148:1 -/
+def work.wide_product
+  (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
+  let i ← work.DIGIT
+  let i1 ← a % i
+  let i2 ← lift (UScalar.cast .U128 b)
+  let low ← i1 * i2
+  let i3 ← a / i
+  let i4 ← lift (UScalar.cast .U128 b)
+  let i5 ← i3 * i4
+  let i6 ← low / i
+  let i7 ← i5 + i6
+  let i8 ← low % i
+  let i9 ← lift (UScalar.cast .U64 i8)
+  ok (i7, i9)
+
+/-- [rime_facts::work::ceil_quotient]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1151:0-1153:1 -/
+def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
+  let i ← x / d
+  let i1 ← x % d
+  let i2 ← lift (UScalar.cast_fromBool .U128 (i1 != 0#u128))
+  i + i2
+
+/-- [rime_facts::work::cheaper]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1156:0-1158:1 -/
+def work.cheaper
+  (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
+  let (i, i1) := a
+  let (i2, i3) := b
+  if i < i2
+  then ok true
+  else if i = i2
+       then ok (i1 < i3)
+       else ok false
+
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1133:0-1136:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1162:0-1166:1 -/
 def work.spans_price
-  (blocks : Std.I64) (programs : Std.I64)
+  (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner)
   (count : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner) :
-  Result Std.I64
+  Result (Std.U128 × Std.U64)
   := do
   let i ←
     core.num.nonzero.NonZero.get
       U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner count
-  let split ← lift (UScalar.hcast .I64 i)
-  let i1 ← core.num.I64.saturating_mul programs split
-  let i2 ← work.spread i1 wave_size
-  let i3 ← work.spread blocks count
-  core.num.I64.saturating_mul i2 i3
+  let split ← lift (UScalar.cast .U128 i)
+  let i1 ← lift (UScalar.cast .U128 programs)
+  let i2 ← i1 * split
+  let i3 ←
+    core.num.nonzero.NonZero.get
+      U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner wave_size
+  let i4 ← lift (UScalar.cast .U128 i3)
+  let waves ← work.ceil_quotient i2 i4
+  let i5 ← lift (UScalar.cast .U128 blocks)
+  let i6 ← work.ceil_quotient i5 split
+  let i7 ← lift (UScalar.cast .U64 i6)
+  work.wide_product waves i7
 
 /-- [rime_facts::work::waved_spans]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1143:4-1150:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1173:4-1180:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_loop.body
-  (blocks : Std.I64) (programs : Std.I64)
+  (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner)
   (count : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner)
   (best_count : core.num.nonzero.NonZero Std.U64
-  core.num.niche_types.NonZeroU64Inner) (best_price : Std.I64) :
+  core.num.niche_types.NonZeroU64Inner) (best_price : (Std.U128 × Std.U64)) :
   Result (ControlFlow ((core.num.nonzero.NonZero Std.U64
     core.num.niche_types.NonZeroU64Inner) × (core.num.nonzero.NonZero Std.U64
-    core.num.niche_types.NonZeroU64Inner) × Std.I64) (core.num.nonzero.NonZero
-    Std.U64 core.num.niche_types.NonZeroU64Inner))
+    core.num.niche_types.NonZeroU64Inner) × (Std.U128 × Std.U64))
+    (core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner))
   := do
   let i ←
     core.num.nonzero.NonZero.get
       U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner count
-  let i1 ← lift (UScalar.hcast .I64 i)
-  if i1 < blocks
+  if i < blocks
   then
     let count1 ←
       core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add count 1#u64
     let price ← work.spans_price blocks programs wave_size count1
-    if price < best_price
+    let b ← work.cheaper price best_price
+    if b
     then ok (cont (count1, count1, price))
     else ok (cont (count1, best_count, best_price))
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1143:4-1150:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1173:4-1180:5
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_loop
-  (blocks : Std.I64) (programs : Std.I64)
+  (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner)
   (count : core.num.nonzero.NonZero Std.U64
   core.num.niche_types.NonZeroU64Inner)
   (best_count : core.num.nonzero.NonZero Std.U64
-  core.num.niche_types.NonZeroU64Inner) (best_price : Std.I64) :
+  core.num.niche_types.NonZeroU64Inner) (best_price : (Std.U128 × Std.U64)) :
   Result (core.num.nonzero.NonZero Std.U64
     core.num.niche_types.NonZeroU64Inner)
   := do
@@ -468,25 +519,23 @@ def work.waved_spans_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1139:0-1152:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1169:0-1182:1
     Visibility: public -/
 def work.waved_spans
-  (blocks : Std.I64) (programs : Std.I64)
+  (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
-  core.num.niche_types.NonZeroU64Inner) (fewest : Std.I64) :
-  Result Std.I64
+  core.num.niche_types.NonZeroU64Inner) (fewest : Std.U64) :
+  Result (core.num.nonzero.NonZero Std.U64
+    core.num.niche_types.NonZeroU64Inner)
   := do
-  let count ← work.at_least_one fewest
+  let i ← lift (core.num.U64.saturating_sub fewest 1#u64)
+  let nz ← core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN
+  let count ← core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
   let best_price ← work.spans_price blocks programs wave_size count
-  let best_count ←
-    work.waved_spans_loop blocks programs wave_size count count best_price
-  let i ←
-    core.num.nonzero.NonZero.get
-      U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner best_count
-  ok (UScalar.hcast .I64 i)
+  work.waved_spans_loop blocks programs wave_size count count best_price
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1163:0-1171:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1193:0-1201:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)

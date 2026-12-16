@@ -236,19 +236,28 @@ pub fn kept_chains(chains: &[Chain]) -> Vec<Chain> {
     while c < chains.len() {
         let chain = chains[c];
         if !outlasted(&kept, &chain) {
-            let mut next = Vec::with_capacity(kept.len() + 1);
-            let mut i = 0;
-            while i < kept.len() {
-                if !chain.outlasts(&kept[i]) {
-                    next.push(kept[i]);
-                }
-                i += 1;
-            }
-            next.push(chain);
-            kept = next;
+            kept = without_outlasted(kept, &chain);
+            kept.push(chain);
         }
         c += 1;
     }
+    kept
+}
+
+/// `kept` without the chains `chain` outlasts, its survivors moved down in place (`Vec::retain`'s
+/// compaction, as a loop).
+fn without_outlasted(mut kept: Vec<Chain>, chain: &Chain) -> Vec<Chain> {
+    let mut held = 0;
+    let mut i = 0;
+    while i < kept.len() {
+        let survivor = kept[i];
+        if !chain.outlasts(&survivor) {
+            kept[held] = survivor;
+            held += 1;
+        }
+        i += 1;
+    }
+    kept.truncate(held);
     kept
 }
 
@@ -1128,27 +1137,48 @@ pub const fn spread(programs: i64, over: NonZeroU64) -> i64 {
     (if rest > 0 { whole + 1 } else { whole }) as i64
 }
 
-/// The waves `count` splits of `programs` take, times each split's blocks: the price
-/// `waved_spans` minimises, saturating at `i64::MAX`.
-fn spans_price(blocks: i64, programs: i64, wave_size: NonZeroU64, count: NonZeroU64) -> i64 {
-    let split = count.get() as i64;
-    spread(programs.saturating_mul(split), wave_size).saturating_mul(spread(blocks, count))
+/// The base of `wide_product`'s low digit.
+const DIGIT: u128 = u64::MAX as u128 + 1;
+
+/// `a · b` exactly, as `(high, low)` with `a · b = high · 2^64 + low` and `low < 2^64`: the product
+/// of a `u128` and a `u64` needs 192 bits, and each partial product, and `high`, stays below 2^128.
+const fn wide_product(a: u128, b: u64) -> (u128, u64) {
+    let low = (a % DIGIT) * b as u128;
+    ((a / DIGIT) * b as u128 + low / DIGIT, (low % DIGIT) as u64)
+}
+
+/// `⌈x / d⌉`, for a nonzero `d`.
+const fn ceil_quotient(x: u128, d: u128) -> u128 {
+    x / d + (x % d != 0) as u128
+}
+
+/// Whether the wide price `a` is below `b`.
+const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// The waves `count` splits of `programs` take, times each split's blocks, exactly: the price
+/// `waved_spans` minimises, `⌈programs · count / wave_size⌉ · ⌈blocks / count⌉` (`wide_product`).
+fn spans_price(blocks: u64, programs: u64, wave_size: NonZeroU64, count: NonZeroU64) -> (u128, u64) {
+    let split = count.get() as u128;
+    let waves = ceil_quotient(programs as u128 * split, wave_size.get() as u128);
+    wide_product(waves, ceil_quotient(blocks as u128, split) as u64)
 }
 
 /// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
-pub fn waved_spans(blocks: i64, programs: i64, wave_size: NonZeroU64, fewest: i64) -> i64 {
-    let mut count = at_least_one(fewest);
+pub fn waved_spans(blocks: u64, programs: u64, wave_size: NonZeroU64, fewest: u64) -> NonZeroU64 {
+    let mut count = NonZeroU64::MIN.saturating_add(fewest.saturating_sub(1));
     let mut best_count = count;
     let mut best_price = spans_price(blocks, programs, wave_size, count);
-    while (count.get() as i64) < blocks {
+    while count.get() < blocks {
         count = count.saturating_add(1);
         let price = spans_price(blocks, programs, wave_size, count);
-        if price < best_price {
+        if cheaper(price, best_price) {
             best_price = price;
             best_count = count;
         }
     }
-    best_count.get() as i64
+    best_count
 }
 
 pub fn sharing(programs: i64, resident: i64, target: &TargetSpec) -> i64 {
@@ -1301,7 +1331,7 @@ pub fn launch_seconds(
     let chunk = resident.min(per_sm).max(1);
     let full = per_sm / chunk;
     let left = per_sm % chunk;
-    let busiest = (full as f64) * one_wave.seconds(resident.min(per_sm))
+    let busiest = (full as f64) * one_wave.seconds(chunk)
         + if left > 0 { one_wave.seconds(left) } else { 0.0 };
     let wave_secs = busiest
         .max((waves as f64) * walked)
@@ -1742,8 +1772,11 @@ mod tests {
         };
         assert!(ws.price(&tpu_w) > 0.0);
         let wave_296 = NonZeroU64::new(296).unwrap();
-        assert_eq!(waved_spans(192, 32, wave_296, 1), 64);
-        assert_eq!(waved_spans(192, 32, wave_296, 65), 192);
+        assert_eq!(waved_spans(192, 32, wave_296, 1).get(), 64);
+        assert_eq!(waved_spans(192, 32, wave_296, 65).get(), 192);
+        // Both splits of 2^62 + 2 programs cost 2^62 + 2 exactly: the first is the fewest.
+        let two = NonZeroU64::new(2).unwrap();
+        assert_eq!(waved_spans(2, (1 << 62) + 2, two, 1).get(), 1);
 
         let store_w = Work {
             chains: vec![Chain {

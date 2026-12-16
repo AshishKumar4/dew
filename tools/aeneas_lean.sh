@@ -1,10 +1,13 @@
 #!/bin/sh
 # Rime's Lean 4 proofs, checked against the Rust that ships. Charon and Aeneas extract each crate's pinned
 # chain (rust/lean/Generated/<Crate>/charon-args: the items Charon starts from and keeps opaque, one argument a
-# line) into Lean, which must match the extraction checked in under rust/lean/Generated; Lake then builds every proof, and Rime.Audit fails the
-# build where a guarantee's theorem rests on anything but Lean's own axioms or the extraction holds an axiom:
+# line) into Lean, which must match the extraction checked in under rust/lean/Generated file for file; Lake then
+# builds every proof, and Rime.Audit fails the build where a guarantee's theorem rests on anything but Lean's own
+# axioms, where the extraction holds an axiom, and where a function reaches external models its guarantee does
+# not trust:
 #   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
-#   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated (pinning lake-manifest.json), then build
+#   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
+#                                     # pinning lake-manifest.json), then build
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
 # and its nightly from the Aeneas release pinned here (tools/rust_toolchain.sh's rustup); Aeneas built from that
 # release's commit with rust/lean/aeneas-ieee754.patch (Rust floats as rust/lean/Rime/Float/Model.lean's IEEE
@@ -54,7 +57,8 @@ fetch() {
 }
 
 release=$home/aeneas-$aeneas_tag
-build=$home/aeneas-build-$(cat "$patch" | sha256sum | cut -c1-16)
+# The patched Aeneas is cached under every input it is built from: the commit, the patch, opam and OCaml.
+build=$home/aeneas-build-$({ echo "$aeneas_rev $opam_version $ocaml_version"; cat "$patch"; } | sha256sum | cut -c1-16)
 export OPAMROOT="$home/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
 export ELAN_HOME="$home/elan"
 (
@@ -101,12 +105,30 @@ export ELAN_HOME="$home/elan"
   fi
 ) 9>"$home/.lock"
 
-# Extract every pinned chain, then compare it with (or write it over) the extraction checked in.
+# Extract every pinned chain, then compare it with (or write it over) the extraction checked in. A module's
+# directory holds its chain (charon-args), the handwritten models of what the chain calls but Aeneas does not
+# translate (<Name>External.lean, one for each <Name>External template Aeneas emits) and what Aeneas emits
+# (Types.lean, Funs.lean, the templates as <Name>.template), and nothing else: a file the extraction no longer
+# accounts for is stale, and --write deletes it, as it does a module directory with no chain.
 export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust_home/cargo/bin:$ELAN_HOME/bin:$PATH"
 staged=$(mktemp -d "$home/extract.XXXXXX")
 trap 'rm -rf "$staged"' EXIT
 stale=false
+# retire PATH: PATH is not what the extraction accounts for.
+retire() {
+  if $write; then
+    rm -rf "$1"
+  else
+    echo "aeneas_lean.sh: $1 is not what the extraction accounts for" >&2
+    stale=true
+  fi
+}
+for dir in "$lean"/Generated/*/; do
+  dir=${dir%/}
+  [ -f "$dir/charon-args" ] || retire "$dir"
+done
 for chain in "$lean"/Generated/*/charon-args; do
+  [ -f "$chain" ] || continue
   dir=$(dirname "$chain")
   module=$(basename "$dir")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
@@ -123,18 +145,33 @@ for chain in "$lean"/Generated/*/charon-args; do
     echo "$said" >&2
     exit 1
   fi
+  accounted="charon-args"
   for made in "$staged/$module"/*.lean; do
-    kept=$dir/$(basename "$made")
-    case "$made" in
-      *_Template.lean) kept=$dir/$(basename "$made" _Template.lean).template ;;
+    kept=$(basename "$made")
+    case "$kept" in
+      *_Template.lean)
+        model=$(basename "$kept" _Template.lean)
+        kept=$model.template
+        accounted="$accounted $model.lean"
+        if [ ! -f "$dir/$model.lean" ]; then
+          echo "aeneas_lean.sh: $dir/$model.lean, the models of $kept's declarations, is missing" >&2
+          stale=true
+        fi ;;
     esac
+    accounted="$accounted $kept"
     if $write; then
-      cp "$made" "$kept"
-    elif ! cmp -s "$made" "$kept"; then
-      echo "aeneas_lean.sh: $kept is not what Aeneas extracts from the crate:" >&2
-      diff -u "$kept" "$made" >&2 || true
+      cp "$made" "$dir/$kept"
+    elif ! cmp -s "$made" "$dir/$kept"; then
+      echo "aeneas_lean.sh: $dir/$kept is not what Aeneas extracts from the crate:" >&2
+      diff -u "$dir/$kept" "$made" >&2 || true
       stale=true
     fi
+  done
+  for file in "$dir"/*; do
+    case " $accounted " in
+      *" $(basename "$file") "*) ;;
+      *) retire "$file" ;;
+    esac
   done
 done
 if $stale; then
