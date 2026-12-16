@@ -93,6 +93,13 @@ class MapDataset(Generic[T]):
     def _parent(self) -> MapDataset[T]: ...
     @property
     def parents(self) -> Sequence[MapDataset[Any]]: ...
+    def _getitems(self, indices: Sequence[int]) -> Sequence[T | None]:
+        """The elements at `indices`, read at once, None for one absent: a batched read, which a dataset
+        that reorders its parent's elements hands on to its parent's."""
+    @property
+    def _element_spec(self) -> Any:
+        """The spec of the elements it gives, a tree of their shapes and dtypes, made without reading any
+        (`grain.experimental.get_element_spec`)."""
     def seed(self, seed: int) -> MapDataset[T]: ...
     def apply(
         self, transformations: Transformation | Sequence[Transformation]

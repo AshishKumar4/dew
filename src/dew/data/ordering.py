@@ -44,7 +44,7 @@ class Placed[Row](IndexedRows[Row]):
         return self.parents[0]._getitems([self.placed(index) for index in indices])
 
     @property
-    def _element_spec(self) -> object:
+    def _element_spec(self):
         return gx.get_element_spec(self.parents[0])
 
 
