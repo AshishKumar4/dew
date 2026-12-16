@@ -95,6 +95,7 @@ from dew.nn.protocols import (
     CountedPredictionTraining,
     CrossAttending,
     DecoderTraining,
+    ExitPasses,
     ForkedCalls,
     Generating,
     Lacks,
@@ -1073,21 +1074,17 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         weights them from its scores (`dew.nn.protocols.Routes`); the stack slices
         the record by layer however it runs.
 
-        `z_loss` asks for the weighted sums alone (`Scores.total`, PaLM's
-        z-loss at that weight included, and each depth's), the caller's loss
-        being linear in the per-token cross entropies: a head the model holds
-        as a table and tiles (`head_tile`, where its whole logits do not fit)
-        then takes them with their gradient in its forward
-        (`chunked.fused_head_loss`, while `head_fused`), a tile's tokens at
-        most a chunk, and the per-token results carry none. A chunk scores
-        the whole vocabulary, which the tiled head bounds to a tile, so the
-        fit ladder moves a fused head that does not fit to the tiled head
-        (`LMObjective.unfuse_head`) before it recomputes more: at an 8B's
-        head on an A100 (4096 wide, vocabulary 128256, 4096 tokens in one
-        chunk) the fused head took 58.4 ms against the tiled head's 64.9.
-        Where the whole logits fit, they are kept: three products either way,
-        and on an H100 the whole head ran Qwen3.5-0.8B's 4 x 3072 step at
-        36.1% MFU against the fused head's 34.6%.
+        `z_loss` asks for the weighted sums alone (`Scores.total`, PaLM's z-loss at that weight included, and
+        each depth's), the caller's loss being linear in the per-token cross entropies: a head the model holds
+        as a table and tiles (`head_tile`, where its whole logits do not fit) then takes them with their
+        gradient in its forward (`chunked.fused_head_loss`, while `head_fused`), a tile's tokens at most a
+        chunk, and the per-token results carry none. With `exits` each pass's sum is at its pass weight, the
+        z-loss the last pass's (`_exit_scores`). A chunk scores the whole vocabulary, which the tiled head
+        bounds to a tile, so the fit ladder moves a fused head that does not fit to the tiled head
+        (`unfuse_head`) before it recomputes more: at an 8B's head on an A100 (4096 wide,
+        vocabulary 128256, 4096 tokens in one chunk) the fused head took 58.4 ms against the tiled head's
+        64.9. Where the whole logits fit, they are kept: three products either way, and on an H100 the whole
+        head ran Qwen3.5-0.8B's 4 x 3072 step at 36.1% MFU against the fused head's 34.6%.
 
         `logits` scores the losses from the whole `[B, seq_len, vocab]`
         logits and returns them (`Scores.logits`), for a caller that reads
@@ -1135,8 +1132,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         predict = self.token_accuracy if predict is None else predict
         table = self.fused_head(params) if z_loss is not None else None
         weights = self._target_weights(prepared, roles, at_least_fp32(hidden.dtype), rows)
+        exited, shares = self._exited(gathered, table, weights.dtype) if exits else (None, None)
         total, (losses, predicted, log_z), whole, moved = self._head_scores(
-            params, hidden, targets, weights, prepared, table, predict=predict, z_loss=z_loss, logits=logits)
+            params, hidden, targets, weights, prepared, table, predict=predict, z_loss=z_loss, logits=logits,
+            share=None if shares is None else shares[-1])
         weights = weights.astype(losses.dtype)
         correct = None if predicted is None else (predicted == targets).astype(losses.dtype)
         depth_scores = []
@@ -1150,7 +1149,8 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         sown = gathered.get(ROUTER_COLLECTION, {}) if routing else None
         kls = gathered.get(INDEXER_COLLECTION) if indexer else None
         walked = gathered.get(REFINEMENT, {}) if refinement else None
-        passes = self._exit_scores(params, gathered, targets, (losses, correct), before) if exits else None
+        passes, total = (None, total) if exited is None else self._exit_scores(
+            params, exited, targets, (losses, correct, total), before, table, weights, shares)
         return Scores(losses, weights, log_z, correct, hidden, kept, sown, depth_scores, qk, kls, total,
                       whole, inspected, moved, passes, recorded, walked)
 
@@ -1163,24 +1163,46 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
                              "forks and a tail of finals do not lay out; lay the rows whole")
         return before
 
-    def _exit_scores(self, params, gathered, targets, last, before=None):
-        """A looped decoder's per-pass losses, each earlier pass's states as its forward gathered them
-        (`Looped.exit_passes`) through the head as the last pass's go (`_head_scores`), each target's from
-        its predecessor's state where forks give them (`before`), the last pass's from `last` (its losses
-        and whether it was right); every pass's exit-gate logit; and, where the last pass's correctness is
-        asked for, each pass's."""
+    def _exited(self, gathered, table, dtype) -> tuple[ExitPasses, Sequence[float | jax.Array] | None]:
+        """A looped decoder's exits as its forward gathered them (`Looped.exit_passes`), and each pass's share
+        of a loss a fused head (`table`) sums over them, its pass weights on an earlier pass (`pass_weights`,
+        `_exit_scores`), in `dtype`; no shares where no fused head sums them, or the exits are read beside the
+        last pass's sum alone (no pass weights, or the exit objective's gate)."""
         exited = self._looped().exit_passes(gathered)
+        weighed = table is not None and self.exit_entropy is None and self._reads_exits(self.model)
+        count = len(exited.states) + 1
+        return exited, self._weights_over(self.model, count, exited.ran, dtype) if weighed else None
+
+    def _exit_scores(self, params, exited: ExitPasses, targets, last, before=None, table=None,
+                     weights=None, shares=None):
+        """A looped decoder's per-pass losses, each earlier pass's states as its forward gathered them
+        (`exited`, `Looped.exit_passes`) through the head as the last pass's go (`_head_scores`), each
+        target's from its predecessor's state where forks give them (`before`), the last pass's from `last`
+        (its losses, whether it was right and its head's sum); every pass's exit-gate logit; and, where the
+        last pass's correctness is asked for, each pass's. Beside them the loss's sum: where a fused head
+        sums the passes (`table`, a loss linear in them, `fuses_head`), each earlier pass's cross entropy
+        at its share of the loss (`shares`, `pass_weights`) through it, a chunk at a time as the last's,
+        added to the last pass's, which `_head_scores` took at its own share beside the z-loss whole (the
+        z-loss stays the last pass's); the last pass's sum as it is otherwise."""
         states, logits, ran = exited.states, exited.logits, exited.ran
         if before is not None:
             states = tuple(_predicted(state, before) for state in states)
-        losses, correct = last
+        losses, correct, total = last
         predict = correct is not None
-        earlier = [self.head_terms(self.model, params, state, targets, predict=predict) for state in states]
+        if total is None or table is None or shares is None:
+            earlier = [self.head_terms(self.model, params, state, targets, predict=predict)
+                       for state in states]
+        else:
+            summed = [fused_head_loss(state, table, targets, weights * share, tile=self.head_tile,
+                                      predict=predict)
+                      for state, share in zip(states, shares[:-1], strict=True)]
+            earlier = [terms for _, terms in summed]
+            total = sum((each for each, _ in summed), total)
         right = None if not predict else (
             *((predicted == targets).astype(losses.dtype) for _, predicted, _ in earlier), correct)
         # A pass the call's count left unrun exits at no chance (`never_exiting`; row 11951's design: one
         # program at the loop's cap).
-        return (*(terms[0] for terms in earlier), losses), never_exiting(logits, ran), right, ran
+        return ((*(terms[0] for terms in earlier), losses), never_exiting(logits, ran), right, ran), total
 
     def _looped(self) -> Looped:
         """The model as the looped decoder the exit objective weighs (`Looped`)."""
@@ -1236,10 +1258,11 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         return scores, gathered
 
     def _head_scores(self, params, hidden, targets, weights, prepared, table, *, predict: bool,
-                     z_loss: float | None, logits: bool):
+                     z_loss: float | None, logits: bool, share: jax.Array | float | None = None):
         """The head's scores of `targets` from final states `hidden`: the weighted sum where a fused
-        head took it (`table`), each target's loss, top-1 column and log partition, and the whole
-        logits where asked; through the continuum level stepped in context (`adaptation`), the
+        head took it (`table`), its cross entropy at its `share` of a loss over a looped decoder's passes
+        beside its z-loss whole (`_exit_scores`), each target's loss, top-1 column and log partition, and
+        the whole logits where asked; through the continuum level stepped in context (`adaptation`), the
         whole logits, the fused head or the tiled head; how far a carried level moved (`Adapted.moved`)."""
         if self.adaptation is not None:
             # The level steps window by window over these targets, weighted as the loss weighs them.
@@ -1251,8 +1274,10 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
             whole = model_logits(self.model, params, hidden)
             return None, logits_cross_entropy(whole, targets, predict=predict), whole, None
         if table is not None:
-            total, scores = fused_head_loss(hidden, table, targets, weights, z_loss=float(z_loss or 0.0),
-                                            tile=self.head_tile, predict=predict)
+            total, scores = fused_head_loss(
+                hidden, table, targets, weights if share is None else weights * share,
+                z_loss=float(z_loss or 0.0), z_weights=None if share is None else weights,
+                tile=self.head_tile, predict=predict)
             return total, scores, None, None
         return None, self.head_terms(self.model, params, hidden, targets, predict=predict), None, None
 
@@ -1802,9 +1827,10 @@ class LMObjective(TokenScorer):
 
     def fuses_head(self) -> bool:
         """The training loss takes a tiled head's gradient in its forward (`token_scores`' `z_loss`),
-        outside an indexer's warm-up, which scores no head, and where it reads no looped decoder's passes
-        apart (`_reads_exits`: their per-token terms the unfused head's), as `loss` decides it."""
-        return not self._warmup and not self._reads_exits(self.model)
+        outside an indexer's warm-up, which scores no head, and the exit objective (`exit_entropy`), whose
+        loss weighs each pass's per-token terms by the gate's own trained chances: a loss linear in its
+        passes' terms (`pass_weights`) sums each exit's at its pass weight (`_exit_scores`)."""
+        return not self._warmup and (self.exit_entropy is None or not self._reads_exits(self.model))
 
     def scored_units(self, variables: Variables, batch: Batch,
                      step: Step) -> tuple[Ratio | RoutedStatistics, jax.Array] | None:
@@ -1878,7 +1904,7 @@ class LMObjective(TokenScorer):
             depths=self.mtp_weight is not None, roles=self._batch_roles(batch),
             qk_stats=step.qk_stats, indexer=self.indexer is not None, layers=layers,
             watched=step.watched is not None,
-            z_loss=self.z_loss if summed and not exits else None, logits=logits,
+            z_loss=self.z_loss if summed and self.fuses_head() else None, logits=logits,
             predict=predict, rows=rows, exits=exits, loop_passes=loop_passes_given(batch), amax=step.amax,
             refinement=refining, refined_at=refined_at)
         losses, weights, log_z, correct, _, _, routing, depths, qk, kls, sums, _, _, _, passes, _, _ = scores
