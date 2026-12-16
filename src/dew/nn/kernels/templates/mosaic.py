@@ -1311,13 +1311,10 @@ class Issuer[Accumulator](abc.ABC):
         return plgpu.load(ref, layout=self.layout if layout is None else layout, optimized=False)
 
     def fragment_swizzle(self, shape: tuple[int, int], dtype) -> int:
-        """The swizzle a `[rows, columns]` tile of `dtype` stages at where its threads write and read it in
-        the accumulator's layout (`written`, `tile_of`: an output's staging, a walk's sums in shared memory):
-        the one its fragments pass the banks fewest times at (`swizzling.fragment_swizzle`), every GPU
-        issuer's read-out layout holding the same 8 x 8 fragments; a TPU core's VMEM takes none
-        (`Transport.staged_memory`)."""
-        rows, columns = shape
-        return swizzling.fragment_swizzle(rows, columns, jnp.dtype(dtype).itemsize)
+        """The swizzle a `[rows, columns]` tile of `dtype` written and read in the accumulator's layout stages
+        at (`written`, `tile_of`): its 8 x 8 fragments' fewest bank passes (`swizzling.fragment_swizzle`),
+        every GPU issuer's read-out alike; a TPU core's VMEM takes none (`Transport.staged_memory`)."""
+        return swizzling.fragment_swizzle(*shape, jnp.dtype(dtype).itemsize)
 
     def strided(self, shape: tuple[int, ...], vec_size: int) -> plgpu_core.SomeLayout | None:
         """A row-major layout over `shape` (a scratch tile's rows, a vector's lanes): on a GPU each thread's
