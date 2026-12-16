@@ -1848,7 +1848,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
                                      precision=precision, dense=dense, first=first, gather=read), scatter)
         if launch is None and isinstance(prologue, Parted) and gather is not None:
-            # Ranges of gathered rows no launch reads where they lie: formed apart (`_formed_rows`, row 17035).
+            # Gathered ranges no launch reads where they lie: formed apart (`_formed_rows`, row 17035).
             formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
             return _gemm(formed, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
                          dtypes, several=several, transpose_rhs=transpose_rhs, precision=precision,
