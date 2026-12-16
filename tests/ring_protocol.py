@@ -771,12 +771,14 @@ def _scale_slots(params, scales, leaves) -> tuple:
 
 
 def _tmem_located(ref, treedef, leaves) -> "tuple | frozenset[tuple]":
-    """A tensor-memory ref's location through one indexer: the ref and the first axis a partial contiguous
-    range of it selects, with the range's start (`(axis, start)`: a block-scale ring step's columns, or its
-    tiles of rows, `mosaic_sm100.ScaleRing._scales`, each step's range alike), so two steps' ranges are
-    apart; else as `_slot` locates it (the ref whole)."""
+    """A tensor-memory ref's location through its first indexer: the ref and the first axis a partial
+    contiguous range of it selects, with the range's start (`(axis, start)`: a block-scale ring step's
+    columns, or its tiles of rows, `mosaic_sm100.ScaleRing._scales`, each step's range alike), so two steps'
+    ranges are apart, an indexer past it narrowing within the step's range (a spanned slot's tile of rows
+    copied apart, `Tcgen05Issuer.scaled_products`), located there no finer; else as `_slot` locates it (the
+    ref whole)."""
     transforms = [] if treedef is None else list(jax.tree_util.tree_unflatten(treedef, list(leaves)))
-    if len(transforms) == 1 and getattr(transforms[0], "shape", None) is not None:
+    if transforms and getattr(transforms[0], "shape", None) is not None:
         for axis, (index, extent) in enumerate(zip(transforms[0].indices, transforms[0].shape, strict=True)):
             if not hasattr(index, "start") or index.start is None or getattr(index, "stride", 1) != 1:
                 break

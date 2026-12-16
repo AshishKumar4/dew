@@ -275,7 +275,8 @@ def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span, width):
     w = jnp.asarray(rng.integers(-3, 4, (1, depth, width)) * exponent[:, None], jnp.float32)
     rows_q, matrices = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w, transpose=True)
     blocks = jnp.asarray([rows // 128], jnp.int32)
-    tile = tiling.Tiles(128, width, 128, 3, 1, family="tcgen05", scale_span=span)
+    # A 256-column tile's ring two stages deep, its fp32 outputs' staging beside three past a B200's memory.
+    tile = tiling.Tiles(128, width, 128, 3 if width == 128 else 2, 1, family="tcgen05", scale_span=span)
 
     def product(kernel):
         with (generation.assumed("sm100"), generation.chosen(mxfp8=kernel),

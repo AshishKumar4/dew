@@ -765,7 +765,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                 # Its tile visit marked (`persistent.tile_index`), so a count takes what a tile waits once a
                 # tile, not at each of its walk's steps (row 16684).
                 index = _unravel(program + persistent.tile_index(turn) * programs, tiles)
-                active, steps, views, tile, once_views = persistent.Scheduled(*schedule(index))
+                scheduled = persistent.Scheduled(*schedule(index))
+                active, steps, views, tile, once_views = (scheduled.active, scheduled.steps, scheduled.views,
+                                                          scheduled.tile, scheduled.once)
                 opened, _, _ = self.walked_once(streams, views, once, once_views)
                 coming = Ahead.read(ahead, functools.partial(
                     _following, self, streams, schedule, ahead, tiles, program + (turn + 1) * programs,
