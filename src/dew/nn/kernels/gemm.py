@@ -2200,9 +2200,11 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     names a product's matrix's depth and its bytes pay, one walk of its terms joined along it (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
     pairs = terms(*counts)
-    # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
+    # Joined, a part is written and read once a term takes it, past the parts a split writes anyway (a lone
+    # part the operand itself, written by none: a bf16 row's); a launch a term writes its `outputs` entries'
     # fp32 sums and reads them back but the first's (256 deep into 2048 columns: the output six times over).
-    repeated = 2 * ((len(pairs) - counts[0]) * lhs.size + (len(pairs) - counts[1]) * rhs.size)
+    split = [0 if count == 1 else count for count in counts]
+    repeated = 2 * ((len(pairs) - split[0]) * lhs.size + (len(pairs) - split[1]) * rhs.size)
     if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
         return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                        jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),

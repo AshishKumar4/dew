@@ -41,7 +41,7 @@ import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -886,6 +886,9 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
     producer, values, prefetch = fuser.get_fusion_values(fusion)
     split = (Refusal('scalar_prefetch', "the producer reads scalar prefetch") if prefetch
              else _split(producer, values))
+    if isinstance(split, Widened):
+        # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`).
+        return split.base, {'compute': split.dtype}, None
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
         split = Refusal('gathered', "a gathered product's producer runs in its tokens' order, its derivative "
                                     "the tokens' routes summed")
@@ -923,7 +926,7 @@ def stated_prologue(producer, values: tuple) -> tuple:
 
     def staged(*leaves):
         split = _split(producer, jax.tree.unflatten(treedef, list(leaves)))
-        if isinstance(split, Refusal):
+        if isinstance(split, (Refusal, Widened)):
             raise ValueError(f"{producer} stages no prologue: {split}")
         _, _, _, axes, _, formed = split
         stated.append(prologue_form(formed.stage, axes))
@@ -1062,10 +1065,37 @@ def _named(consumer, values, acc, traced: tuple | None = None):
     return renamed, tuple(names)
 
 
+class Widened(NamedTuple):
+    """A producer that only widens its base losslessly (`_widens`: a bf16 norm's output read as fp32), no
+    stage of its own: the product reads `base` at its own dtype and computes in `dtype` (`gemm`'s
+    `compute`), its rows' bf16 parts its base's (`gemm._parts_counted`: one where two all-zero parts were
+    split off and stored)."""
+
+    base: jax.Array
+    dtype: jnp.dtype
+
+
+def _widens(jaxpr, base, out) -> bool:
+    """Whether `jaxpr` computes `out` from `base` by casts alone, each a float its result holds whole (bf16 or
+    fp16 into fp32): the value unchanged, only its dtype wider."""
+    made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
+    var = out
+    while var is not base:
+        eqn = made.get(var)
+        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p:
+            return False
+        source, result = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
+        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, result) != result:
+            return False
+        var = eqn.invars[0]
+    return True
+
+
 def _split(producer, values):
     """`producer(values)`'s kernel stage and what it reads (`_prologue`): the base array, the prologue on its
     tile and the side arrays' tiles, the side arrays, the launch axes each follows, the prologue's derivative
-    as `gemm.gemm` takes it, and its pricing; the refusal where the kernels cannot take it.
+    as `gemm.gemm` takes it, and its pricing; the refusal where the kernels cannot take it; its base and the
+    widened dtype where it only widens it losslessly (`Widened`), its product computing in that dtype.
 
     The prologue's derivative is the whole producer's, the side arrays it computes (a row's statistics)
     taking none of their own, so every path from an input joins where the producer joins it, at its
@@ -1095,6 +1125,8 @@ def _split(producer, values):
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
     if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
+        if _widens(jaxpr, base, out):
+            return Widened(leaves[jaxpr.invars.index(base)], jnp.dtype(made))
         return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
                                         "kernels would multiply in")
     sides = [var for var in inputs if var is not base]

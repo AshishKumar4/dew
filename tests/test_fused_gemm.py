@@ -444,6 +444,33 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
                         f"fused_gemm {recipe} quantizing epilogue", truth_fn=truth, seeds=8)
 
 
+def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
+    """A region's product of bf16 rows its program widens first (`x.astype(fp32) @ w`, a router's or an
+    attention projection's at the highest precision) reads the rows at their own dtype, the product
+    computing in fp32 (`fused_gemm.Widened`): the rows one bf16 part, none of their all-zero parts split off
+    and stored, its terms the matrix's three, where the widened rows' six took a B300's joined walk through
+    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085)."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rng = np.random.default_rng(17085)
+    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
+
+    def region(x, w):
+        return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
+                                  precision=jax.lax.Precision.HIGHEST)
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+    rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+            for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert rows == [(3 * 128, jnp.bfloat16)], rows
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
+    np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
+                                  np.asarray(jax.jit(region)(x, w)).view(np.uint32))
+
+
 def test_a_quantizing_stage_sums_its_product_as_the_region_declares():
     """A quantizing epilogue's launch sums the product as the region declares it, whatever its stores
     (`gemm`'s `summed_as`, the product's own): an fp32 product above the default precision read only
