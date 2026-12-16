@@ -14,6 +14,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
+from dew.nn.programs import on_first_read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -119,28 +120,12 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple, gather=None) -> t
 
 def lazily_called(fn, first, loads: tuple):
     """`fn(first, *values)`, each of `loads` (`(aval, load)`: a value's abstract type and the call reading it)
-    read where `fn`'s program first uses it, not before the call: a prologue's side tiles each loaded from
-    shared memory at its first use, so a sum of many ranges holds a few of them at once (`held_tiles`)."""
+    read where `fn`'s program first uses it, not before the call (`on_first_read`): a prologue's side
+    tiles each loaded from shared memory at its first use, so a sum of many ranges holds a few of them at
+    once (`held_tiles`)."""
     closed = jax.make_jaxpr(fn)(first, *(aval for aval, _ in loads))
-    jaxpr = closed.jaxpr
-    env = dict(zip(jaxpr.constvars, closed.consts, strict=True)) | {jaxpr.invars[0]: first}
-    pending = {var: load for var, (_, load) in zip(jaxpr.invars[1:], loads, strict=True)}
-
-    def read(var):
-        if isinstance(var, jax_core.Literal):
-            return var.val
-        if var in pending:
-            env[var] = pending.pop(var)()
-        return env[var]
-
-    for eqn in jaxpr.eqns:
-        # As `jax.core.eval_jaxpr` binds an equation.
-        params = eqn.primitive.get_bind_params(eqn.params)
-        with eqn.ctx.manager:
-            out = eqn.primitive.bind(*map(read, eqn.invars), **params)
-        env.update(zip(eqn.outvars, out if eqn.primitive.multiple_results else (out,), strict=True))
-    (result,) = map(read, jaxpr.outvars)
-    return result
+    (formed,) = on_first_read(closed.jaxpr, closed.consts, (first,), [load for _, load in loads])
+    return formed
 
 
 def held_tiles(fn, operands: tuple) -> int:

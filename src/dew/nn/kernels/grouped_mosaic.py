@@ -427,8 +427,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         and holds none past it; an fp32 product's rows' parts (`_formed`) as its value, past its step none."""
         from .templates import resources
         from .templates.axes import held as held_axes
-        from .templates.gemm.locality import effective_hooks
         from .templates.gemm import pricing
+        from .templates.gemm.locality import effective_hooks
 
         hooks, formed = ba.arguments['hooks'], self._formed(ba)
         if hooks.prologue is None and formed is None:
