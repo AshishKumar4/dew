@@ -1082,7 +1082,7 @@ def _widens(jaxpr, base, out) -> bool:
     """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`gemm.widens_exactly`: bf16 or
     fp16 into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an
     8-bit float's products scaled launches of their own take)."""
-    if programs.dtype_of(base).itemsize < 2:
+    if (stored := programs.dtype_of(base)) is None or stored.itemsize < 2:
         return False
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
     var = out
