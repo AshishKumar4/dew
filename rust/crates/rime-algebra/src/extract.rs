@@ -1523,48 +1523,69 @@ impl FlatGraphCosts {
     }
 }
 
-fn sift_down_nodes(slice: &mut [usize], mut root: usize, end: usize, flat: &FlatGraphCosts) {
-    while root * 2 + 1 < end {
-        let left = root * 2 + 1;
-        let mut swap = root;
-        if flat.cmp_nodes(slice[swap], slice[left]) == Ordering::Less {
+fn sift_down_nodes(
+    nodes: &mut [usize],
+    start: usize,
+    mut root_rel: usize,
+    end_rel: usize,
+    flat: &FlatGraphCosts,
+) {
+    while root_rel * 2 + 1 < end_rel {
+        let left = root_rel * 2 + 1;
+        let mut swap = root_rel;
+        if flat.cmp_nodes(nodes[start + swap], nodes[start + left]) == Ordering::Less {
             swap = left;
         }
         let right = left + 1;
-        if right < end && flat.cmp_nodes(slice[swap], slice[right]) == Ordering::Less {
+        if right < end_rel
+            && flat.cmp_nodes(nodes[start + swap], nodes[start + right]) == Ordering::Less
+        {
             swap = right;
         }
-        if swap == root {
+        if swap == root_rel {
             return;
         }
-        slice.swap(root, swap);
-        root = swap;
+        let tmp = nodes[start + root_rel];
+        nodes[start + root_rel] = nodes[start + swap];
+        nodes[start + swap] = tmp;
+        root_rel = swap;
     }
 }
 
-/// Deterministic in-place `O(k log k)` heapsort for e-class candidate ordering (zero heap
-/// allocations, zero `driftsort` pointer code, Aeneas/Kani-clean).
-fn heapsort_nodes(slice: &mut [usize], flat: &FlatGraphCosts) {
-    let n = slice.len();
-    if n <= 1 {
+/// Deterministic in-place `O(k log k)` heapsort for e-class candidate ordering over
+/// `nodes[start..end]` with known upper bound `max_len >= end - start` (zero heap
+/// allocations, zero `driftsort`/`slice::swap` pointer intrinsics, Aeneas/Kani-clean).
+fn heapsort_nodes(
+    nodes: &mut [usize],
+    start: usize,
+    end: usize,
+    max_len: usize,
+    flat: &FlatGraphCosts,
+) {
+    let n = end - start;
+    if max_len <= 1 || n <= 1 {
         return;
     }
-    if n == 2 {
-        if flat.cmp_nodes(slice[0], slice[1]) == Ordering::Greater {
-            slice.swap(0, 1);
+    if max_len == 2 || n == 2 {
+        if n == 2 && flat.cmp_nodes(nodes[start], nodes[start + 1]) == Ordering::Greater {
+            let tmp = nodes[start];
+            nodes[start] = nodes[start + 1];
+            nodes[start + 1] = tmp;
         }
         return;
     }
-    let mut start = n / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down_nodes(slice, start, n, flat);
+    let mut heap_start = n / 2;
+    while heap_start > 0 {
+        heap_start -= 1;
+        sift_down_nodes(nodes, start, heap_start, n, flat);
     }
-    let mut end = n;
-    while end > 1 {
-        end -= 1;
-        slice.swap(0, end);
-        sift_down_nodes(slice, 0, end, flat);
+    let mut heap_end = n;
+    while heap_end > 1 {
+        heap_end -= 1;
+        let tmp = nodes[start];
+        nodes[start] = nodes[start + heap_end];
+        nodes[start + heap_end] = tmp;
+        sift_down_nodes(nodes, start, 0, heap_end, flat);
     }
 }
 
@@ -1612,7 +1633,7 @@ where
         }
         let start = class_offsets[cls_i];
         let end = sorted_nodes.len();
-        heapsort_nodes(&mut sorted_nodes[start..end], flat);
+        heapsort_nodes(&mut sorted_nodes, start, end, members.len(), flat);
         cls_i += 1;
     }
     class_offsets[num_classes] = sorted_nodes.len();
@@ -1785,8 +1806,16 @@ where
                 price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
             }
             if cmp_vals_slice(&cur_vals, &best_vals) == Ordering::Less {
-                best_vals.copy_from_slice(&cur_vals);
-                best_choices.copy_from_slice(&chosen);
+                let mut vi = 0usize;
+                while vi < val_levels {
+                    best_vals[vi] = cur_vals[vi];
+                    vi += 1;
+                }
+                let mut ci = 0usize;
+                while ci < num_classes {
+                    best_choices[ci] = chosen[ci];
+                    ci += 1;
+                }
                 improved = true;
             }
             let mut i = prev_needed_len;
@@ -2376,7 +2405,7 @@ mod kani_proofs {
         let c_dd = (d1 as u16) + (d2 as u16);
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        let max_nodes = g.nodes.len();
+        let max_nodes = g.num_classes;
         let (_, exact_vals, _) = extract_exact_dag_dense_core(
             &g,
             &flat,
@@ -2548,7 +2577,7 @@ mod kani_proofs {
         let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        let max_nodes = g.nodes.len();
+        let max_nodes = g.num_classes;
         let mut seed_vals = vec![0.0f64; 2];
         flat.price_vals_into(&[n_root, n_d1, n_d2], max_nodes, &mut scratch, &mut seed_vals);
 
