@@ -637,7 +637,6 @@ def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_
     so one an earlier dealing saved is refused; with no stage moving them, its read and positions are as
     they were, naming none (the review of 17112/17113: a repeat credited its row's example, and an elastic
     ramp's rows passed through the delivery's batches with no stage to move them)."""
-    from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
     from dew.data.ramp import ramped
