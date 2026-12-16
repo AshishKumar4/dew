@@ -92,7 +92,7 @@ from flax.core import lift
 from flax.linen.transforms import lift_direct_transform
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import Coordinates, prefix_sum, valid_order
+from dew.layout import Coordinates, prefix_sum, valid_order
 from dew.newton_schulz import NEWTON_SCHULZ, newton_schulz
 from dew.nn import linear
 from dew.nn.activations import logistic

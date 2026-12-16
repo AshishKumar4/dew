@@ -23,12 +23,13 @@ from typing import TYPE_CHECKING, ClassVar
 import grain.python as pygrain
 import numpy as np
 
-from dew.batch import Batch, token_fields, token_layout
+from dew.batch import Batch
 from dew.data.analysis import _written
 from dew.data.completion import Completed, Numbered, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
+from dew.layout import token_fields, token_layout
 
 if TYPE_CHECKING:
     from dew.data.lowering import _Build
@@ -52,7 +53,7 @@ def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
 
 def row_work(row: Batch, field: str) -> int:
     """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
-    through its token layout as the decoder reads it (`dew.batch.token_layout`: the row's `Coordinates`, a
+    through its token layout as the decoder reads it (`dew.layout.token_layout`: the row's `Coordinates`, a
     laid row's, else its flat validity and segment ids), segment 0 and invalid slots no document's; its real
     tokens squared where it names no documents, every slot real where nothing marks one invalid."""
     valid, segments = token_layout(token_fields(row, field), xp=np)

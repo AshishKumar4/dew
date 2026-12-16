@@ -1788,7 +1788,7 @@ def mode_mixed_validity(args) -> dict:
     before it assembles the batch, or the two processes hand the same step two
     different pytrees.
     """
-    from dew.batch import token_validity
+    from dew.layout import token_validity
     from dew.nn.inputs import agreed_validity
     from dew.sampling import Sampling, generate
 

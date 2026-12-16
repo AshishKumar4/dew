@@ -148,7 +148,7 @@ def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its
 def laid(row: dict) -> dict:
     """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
     (`text_coordinates`, a row of them), its flat segment ids gone."""
-    from dew.batch import coordinates
+    from dew.layout import coordinates
 
     segments = np.asarray(row["text_segment_ids"])[None]
     positions = np.where(segments > 0, np.arange(segments.shape[1]), 0).astype(np.int32)
@@ -161,7 +161,7 @@ def laid(row: dict) -> dict:
 def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
     """Rows laid out as a coordinated batch holds them (`text_coordinates`, as a prepared packed read's are
     rebatched) are balanced by the work their documents hold, as the same rows with flat segment ids are
-    (`row_work` through `dew.batch.token_layout`): one order, each row once over whole balance windows, and
+    (`row_work` through `dew.layout.token_layout`): one order, each row once over whole balance windows, and
     a laid read saved part way resumes into the rest of it."""
     flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
 

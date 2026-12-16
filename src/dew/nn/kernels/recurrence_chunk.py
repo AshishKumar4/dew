@@ -145,7 +145,7 @@ class Chunk(recurrence.Gated):
     epilogue's, `rate` `[Hv]` a rated decay's, at most zero (`recurrence.Hooks.rated`). `state`
     `[B, Hv, Dk, Dv]` is the memory entering, zero where None, and `starts` `[B, S]` marks packed
     documents' first tokens, each from a zero memory, `firsts` their rows' documents' first slots as the
-    batch built them (`dew.batch.Coordinates.firsts`; the kernels sort them from `starts` where None).
+    batch built them (`dew.layout.Coordinates.firsts`; the kernels sort them from `starts` where None).
     Under `Hooks.substeps` (DeltaProduct's) `key`, `value` and `beta` hold a token's `m` updates in turn,
     `[B, S m, ...]`, and every other operand its `S` tokens.
     Under Oja's rule (`recurrence.Hooks.erase` 'values') `log_decay` is `[B, S, Hv, Dv]`, a decay along the
@@ -155,9 +155,9 @@ class Chunk(recurrence.Gated):
     (`Hooks.value_decay`); under Oja's rule (`Hooks.erase` 'values') `log_decay` is `[B, S, Hv, Dv]`, a
     decay along the values.
 
-    A forked call (`dew.batch.Forks`, `dew.nn.linear.forked_scan`) gives `loads` and `stores` `[B, D]` int,
+    A forked call (`dew.layout.Forks`, `dew.nn.linear.forked_scan`) gives `loads` and `stores` `[B, D]` int,
     each of a row's documents in the order of their first slots (`firsts`, else `starts`'s,
-    `dew.batch.document_firsts`), and `held`, the most of a row's documents another enters: the walk keeps
+    `dew.layout.document_firsts`), and `held`, the most of a row's documents another enters: the walk keeps
     a table of memories, `state`'s `[B, S', Hv, Dk, Dv]` given ones first (a row's start, a cache), then
     `held` it stores, and a document enters table slot `loads[d]` (one-based; zero, a zero memory) and, where
     `stores[d]` is past zero, leaves its final memory in stored slot `stores[d]` (the table's `S' +

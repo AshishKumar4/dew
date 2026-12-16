@@ -31,9 +31,10 @@ from dew._coordination import (
     broadcast_from_process_zero,
 )
 from dew._records import JSON, integer, integers, text
-from dew.batch import Variables, token_id, token_validity
+from dew.batch import Variables, token_id
 from dew.data.dataset import DataPartition
 from dew.inference.rollouts import Draw
+from dew.layout import token_validity
 from dew.nn.inputs import ModelInputs, mesh_of, pad_token_rows
 from dew.nn.progress import Progress
 from dew.registry import to_record

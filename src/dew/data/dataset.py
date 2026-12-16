@@ -1247,7 +1247,7 @@ class Unstacked(ValueError):
 def _stacked(value) -> bool:
     """Whether Grain stacks `value` into one array: numbers of any dtype JAX counts as one (bfloat16 and
     the float8s among them, which NumPy kinds as voids), booleans, strings and bytes, and mappings of
-    them, and a record a registered pytree holds of them (a laid row's `dew.batch.Coordinates`), which
+    them, and a record a registered pytree holds of them (a laid row's `dew.layout.Coordinates`), which
     Grain stacks leaf by leaf; not lists, object arrays, structured records or other records."""
     if isinstance(value, Mapping):
         return bool(value) and all(_stacked(field) for field in value.values())

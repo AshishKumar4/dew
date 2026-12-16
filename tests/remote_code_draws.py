@@ -216,7 +216,7 @@ def _dew_packed(model, variables, source):
     """The logits over a packed row, each document's positions from 0."""
     import jax
 
-    from dew.batch import coordinates
+    from dew.layout import coordinates
 
     segments = np.concatenate([np.full(length, index + 1) for index, length in enumerate(DOCUMENTS)])
     placed = coordinates(segments=segments[None].astype(np.int32), positions=positions(),

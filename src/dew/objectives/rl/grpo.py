@@ -22,9 +22,10 @@ import jax
 import jax.numpy as jnp
 
 from dew.artifacts import TokenScores
-from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, real_slots, thaw
+from dew.batch import SEGMENTS_FIELD, Variables, loop_passes_given, thaw
 from dew.data.prompts import LENGTH_KEY, PROMPT_KEY
 from dew.inputs import Field, InputSpec
+from dew.layout import real_slots
 from dew.nn.inputs import rotate_rows
 from dew.nn.precision import at_least_fp32, fp32_sum, weighted_total
 from dew.nn.progress import END, Progress

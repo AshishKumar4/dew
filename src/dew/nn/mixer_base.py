@@ -271,7 +271,7 @@ class MixerBase:
     packed_cache = False
     """Whether the mixer this kind builds reads a packed row's documents apart over its cache: its keys by
     the documents the cache keeps (`dew.nn.kv_cache.DOCUMENTS`), or its state reset at each document's start
-    (`dew.batch.Coordinates.starts`), so a cached call of several documents a row reads each its own."""
+    (`dew.layout.Coordinates.starts`), so a cached call of several documents a row reads each its own."""
 
     def packed_cache_refusal(self) -> str | None:
         """Why the mixer this kind builds would read a packed row's documents together over its cache, or
@@ -291,7 +291,7 @@ class MixerBase:
         return None
 
     reads_forks: ClassVar[bool] = False
-    """Whether the mixer this kind builds reads a call's forks (`dew.batch.Forks`, the `forks` of its
+    """Whether the mixer this kind builds reads a call's forks (`dew.layout.Forks`, the `forks` of its
     `MIXING` fields): each document over its ancestors' keys or the state they leave. A kind that reads
     no other token's input reads them by not reading other tokens at all (`TOKENWISE`)."""
 
