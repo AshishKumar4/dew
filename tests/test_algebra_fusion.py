@@ -1326,7 +1326,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     sides = {each.arguments.arguments["side_parts"] for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
     assert {len(roles) for roles in sides} == {2}, sides
-    reshapes = [equation for equation in equations(rewritten.jaxpr) if equation.primitive is jax.lax.reshape_p]
+    reshapes = [each for each in equations(rewritten.jaxpr) if each.primitive is jax.lax.reshape_p]
     transposed = [equation for equation in reshapes if not ordered_reshape(equation)]
     assert bool(transposed) == (gate == "permuted"), transposed
 
