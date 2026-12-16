@@ -11,9 +11,10 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
+from jax._src import core as jax_core
 from jax._src.interpreters import partial_eval
 from jax.extend.core import create_call_primitive
 
@@ -120,6 +121,16 @@ class KernelGlue:
     hooked: Callable | None = dataclasses.field(default=None, compare=False)
     """A launch's pullback span's call with a hook on its first result before its store
     (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
+
+    def given(self, types: Sequence) -> tuple[int, ...] | None:
+        """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:
+        those it still reads (`read`); None where they are other types (a transformed span's: a batch's, a
+        linearization's), whose call states nothing of its statement."""
+        places = tuple(range(len(self.operands))) if self.read is None else self.read
+        if len(places) != len(types) or not all(jax_core.typematch(own, self.operands[place])
+                                                for own, place in zip(types, places, strict=True)):
+            return None
+        return places
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:

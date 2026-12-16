@@ -14,7 +14,6 @@ from collections.abc import Sequence
 from typing import NamedTuple
 
 import jax
-from jax._src import core as jax_core
 from jax.extend import core as jcore
 
 from dew.algebra import forms
@@ -97,10 +96,8 @@ def _pullback(equation: jcore.JaxprEqn) -> _Pullback | None:
     if not isinstance(kind, KernelGlue) or kind.hooked is None or kind.layout is None:
         return None
     variables = tuple(var for var in operands if isinstance(var, jcore.Var))
-    given = tuple(range(len(kind.operands))) if kind.read is None else kind.read
-    if (len(given) != len(operands) or len(variables) != len(operands)
-            or not all(jax_core.typematch(forms.aval(var), kind.operands[place])
-                       for var, place in zip(variables, given, strict=True))):
+    given = kind.given([forms.aval(var) for var in variables])
+    if len(variables) != len(operands) or given is None:
         return None
     if LIVE not in dict(kind.statics):
         raise ValueError("a hooked pullback's live leaves are its span's static argument (nondiff_argnums "

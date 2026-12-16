@@ -336,9 +336,10 @@ def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] |
     (beyond its results, a forward's saved values follow its value), or where it holds constants of its
     own."""
     kind = span.params["kind"]
+    # Its statement reads every array its span was bound over, which a pruned span hands it no longer.
     if (kind.layout is None or kind.declared is None or kind.declared.meaning is None
-            or len(kind.operands) != len(span.invars) or not all(map(_variable, span.invars))
-            or not all(map(jax_core.typematch, (forms.aval(var) for var in span.invars), kind.operands))):
+            or not all(map(_variable, span.invars)) or kind.given([forms.aval(var) for var in span.invars])
+            != tuple(range(len(kind.operands)))):
         return None
     held = _STATED.setdefault(span.params["call_jaxpr"].jaxpr, {})
     key = tuple(forms.aval(var) for var in span.invars)
