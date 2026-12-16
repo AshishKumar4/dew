@@ -1518,7 +1518,7 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
 
 def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp_path, monkeypatch):
     """The SASS rules read machine code through the newest nvdisasm installed (`dew._devices.nvdisasm`, found
-    without JAX), a CUDA toolkit's the environment names over a host's older one on the PATH (row 16549: an
+    without JAX), the CUDA toolkit Mosaic GPU's root names over a host's older one on the PATH (row 16549: an
     older host nvdisasm failed a Blackwell Ultra compile); where the only one predates a kernel's
     architecture (CUDA 12.8's of an sm_103a cubin) its failure raises, as one stating no release does and a
     cubin no nvdisasm reads (no ELF): every lock installs a release that reads every architecture Dew compiles
@@ -1543,12 +1543,12 @@ def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp
         with monkeypatch.context() as hidden:
             hidden.setenv("PATH", str(older.parent))
             hidden.setattr(importlib.util, "find_spec", lambda name: None)
-            for name in _devices.CUDA_ROOTS:
+            for name in (*_devices.CUDA_ROOTS, "PYTHON_RUNFILES"):
                 hidden.delenv(name, raising=False)
-            hidden.setenv("CUDA_HOME", str(newer.parent.parent))
+            hidden.setenv("MOSAIC_GPU_CUDA_ROOT", str(newer.parent.parent))
             _devices.nvdisasm.cache_clear()
             assert _devices.nvdisasm() == newer.resolve()
-            hidden.delenv("CUDA_HOME")
+            hidden.delenv("MOSAIC_GPU_CUDA_ROOT")
             _devices.nvdisasm.cache_clear()
             with pytest.raises(subprocess.CalledProcessError):
                 sass.sass_listing(elf)

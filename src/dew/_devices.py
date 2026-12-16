@@ -450,8 +450,10 @@ def cuda_plugin() -> bool:
 
 _RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
 
-CUDA_ROOTS = ("CUDA_HOME", "CUDA_ROOT", "CUDA_PATH")
-"""The environment variables naming a CUDA toolkit's root, as JAX's CUDA directory reads them."""
+CUDA_ROOTS = ("MOSAIC_GPU_CUDA_ROOT", "CUDA_ROOT", "CUDA_HOME", "CUDA_PATH")
+"""The environment variables naming a CUDA toolkit's root: the one Mosaic GPU and XLA share and JAX's own
+(`jax._src.lib.cuda_path`: a `MOSAIC_GPU_CUDA_ROOT` its user set, then `CUDA_ROOT`), and a toolkit's usual
+two."""
 
 
 @functools.cache
@@ -459,14 +461,18 @@ def nvdisasm() -> Path | None:
     """NVIDIA's nvdisasm, which the SASS rules (`dew.nn.kernels.templates.sass`) and Rime's qualification
     read a kernel's machine code through, found without JAX: the newest release among the NVIDIA wheels'
     (`nvidia/*/bin`: the cu13 wheel's, `nvidia-cuda-nvdisasm`'s under cuda12, which the `ci` extra installs
-    in every lock the suite runs on), a CUDA toolkit's the environment names (`CUDA_ROOTS`) and the
-    PATH's, which reads every architecture an older one does (a host's older toolkit on the PATH reads no
-    Blackwell Ultra cubin), passing over one that states no release (logged); None where none is installed.
-    Where every one installed fails to state its release, the first's failure is raised."""
+    in every lock the suite runs on), a CUDA toolkit's the environment names (`CUDA_ROOTS`), Bazel's
+    runfiles' (`PYTHON_RUNFILES`) and the PATH's, which reads every architecture an older one does (a host's
+    older toolkit on the PATH reads no Blackwell Ultra cubin), passing over one that states no release
+    (logged); None where none is installed. Where every one installed fails to state its release, the first's
+    failure is raised."""
     spec = importlib.util.find_spec("nvidia")
     roots = [Path(root) for root in (spec.submodule_search_locations or ())] if spec else []
+    # Bazel's runfiles' CUDA packages too, as JAX's CUDA directory reads them.
+    runfiles = [Path(found) for found in (os.environ.get("PYTHON_RUNFILES"),) if found]
     found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
              *(Path(os.environ[name]) / "bin" / "nvdisasm" for name in CUDA_ROOTS if os.environ.get(name)),
+             *(tool for root in runfiles for tool in sorted(root.glob("*cuda_nvcc*/bin/nvdisasm"))),
              *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
     released: dict[Path, tuple[int, ...]] = {}
     failed: list[Exception] = []
