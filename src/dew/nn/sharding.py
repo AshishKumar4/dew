@@ -606,20 +606,54 @@ def _summed_over(spec: jax.sharding.PartitionSpec, axes: frozenset[str]) -> jax.
 def placed_for_map[Operands](specs, operands: Operands, manual: Collection[str]) -> Operands:
     """`operands` placed as a map holding the `manual` axes takes them under `specs` (a spec, or None, at
     each operand's node; `manual_map`'s, `dew.nn.moe`'s dispatch's): where an axis it holds manual is
-    Explicit, JAX's map takes an operand only where its type places it on the mesh's Explicit axes as its
-    spec does, its cotangent leaving the map placed so, so each is resharded to its spec's partitions over
-    the mesh's axes but its Auto ones (`resharded_as`), as the partitioner places an Auto operand, its
-    cotangent returning placed as its type is (the reshard's transpose; a mixed mesh's operand given whole
-    beside a split one took a split cotangent against its replicated type). Where none is, each as it is."""
+    Explicit, JAX's map takes an operand only where its type places it on those axes as its spec does, its
+    cotangent leaving the map placed so, so each is resharded to its spec's partitions over the manual
+    axes but the Auto ones (`resharded_as`), as the partitioner places an Auto operand, its cotangent
+    returning placed as its type is (the reshard's transpose; a mixed mesh's operand given whole beside a
+    split one took a split cotangent against its replicated type), and kept where its type places it on
+    every Explicit axis the map leaves alone (`_for_map`: an expert bank's tensor split under an expert
+    map, which the spec names none of, gathered before every dispatch otherwise). Where none is Explicit,
+    each as it is."""
     mesh = jax.sharding.get_abstract_mesh()
-    if not set(manual) & set(mesh.explicit_axes):
+    held = frozenset(manual)
+    if not held & set(mesh.explicit_axes):
         return operands
     auto = frozenset(mesh.auto_axes)
 
     def placed(spec: jax.sharding.PartitionSpec | None, operand):
-        return resharded_as(None if spec is None else kept_axes(spec, lambda axis: axis not in auto), operand)
+        if spec is None:
+            return operand
+        own = kept_axes(spec, lambda axis: axis not in auto)
+        return jax.tree.map(lambda leaf: resharded_as(_for_map(own, leaf, held), leaf), operand)
 
     return jax.tree.map(placed, specs, operands, is_leaf=_is_spec)
+
+
+def _for_map(spec: jax.sharding.PartitionSpec, leaf, manual: frozenset[str]) -> jax.sharding.PartitionSpec:
+    """Where a map holding the `manual` axes takes `leaf` under `spec` (its partitions over those axes,
+    `placed_for_map`'s): each dimension on the spec's manual axes and the leaf's own others, its type's whole
+    placement there where its manual part is the spec's already; its sums over the axes the map leaves alone
+    its type's."""
+    placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+    if placed is None:
+        return spec
+    def padded(each: jax.sharding.PartitionSpec) -> jax.sharding.PartitionSpec:
+        return each.update(partitions=(*each.partitions, *(None,) * (leaf.ndim - len(each.partitions))))
+
+    given, own = padded(placed.spec), padded(spec)
+
+    def entry(mine, theirs):
+        if mine is jax.sharding.PartitionSpec.UNCONSTRAINED:
+            return mine
+        held = mesh_axes(theirs)
+        if tuple(axis for axis in held if axis in manual) == mesh_axes(mine):
+            return held or None
+        return (*mesh_axes(mine), *(axis for axis in held if axis not in manual)) or None
+
+    unreduced = own.unreduced | (given.unreduced - manual)
+    return own.update(partitions=tuple(map(entry, own.partitions, given.partitions)),
+                      reduced=own.reduced | (given.reduced - manual), unreduced=unreduced,
+                      unreduced_kind=(own.unreduced_kind or given.unreduced_kind) if unreduced else None)
 
 
 def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):

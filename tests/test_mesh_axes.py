@@ -238,6 +238,33 @@ def test_a_per_shard_maps_side_operand_given_whole_takes_its_cotangent_whole_on_
     np.testing.assert_array_equal(np.asarray(d_x), np.asarray(side))
 
 
+@pytest.mark.mesh(devices=8)
+def test_a_map_over_the_expert_axis_keeps_a_banks_tensor_split_it_leaves_alone():
+    """On a mesh of an Auto data axis beside Explicit expert and tensor ones, the operands a map holding the
+    data and expert axes manual takes under its spec `P(expert)` (`sharding.placed_for_map`, an expert
+    dispatch's): a bank at `P(expert, None, tensor)` keeps its tensor split, which the map leaves alone, and
+    a whole one takes the map's expert split alone, each holding its values (row 17176's review: the spec's
+    partitions replaced the bank's whole placement, gathering it across tensor before every dispatch)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DATA_AXIS, EXPERT_AXIS
+    from dew.nn.sharding import placed_for_map
+
+    mesh = jax.make_mesh((2, 2, 2), (DATA_AXIS, EXPERT_AXIS, TENSOR_AXIS),
+                         axis_types=(AxisType.Auto, AxisType.Explicit, AxisType.Explicit),
+                         devices=jax.devices()[:8])
+    bank = jnp.arange(4 * 8 * 8, dtype=jnp.float32).reshape(4, 8, 8)
+    with jax.set_mesh(mesh):
+        split = jax.device_put(bank, NamedSharding(mesh, P(EXPERT_AXIS, None, TENSOR_AXIS)))
+        whole = jax.device_put(bank, NamedSharding(mesh, P()))
+        placed = jax.jit(lambda split, whole: placed_for_map(
+            (P(EXPERT_AXIS), P(EXPERT_AXIS)), (split, whole), {DATA_AXIS, EXPERT_AXIS}))(split, whole)
+    assert placed[0].sharding.shard_shape(bank.shape) == (2, 8, 4), placed[0].sharding
+    assert placed[1].sharding.shard_shape(bank.shape) == (2, 8, 8), placed[1].sharding
+    for each in placed:
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(bank))
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cotangent_whole():
     """On a mesh of an Auto data axis beside an Explicit expert one, a combined expert dispatch over the
