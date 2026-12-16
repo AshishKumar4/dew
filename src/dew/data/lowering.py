@@ -1175,9 +1175,8 @@ class _Build:
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
-    """The rules this build and its copies took making a read's datasets (`dew.data.plan.LOWERED`), each read
-    its own (`made`), which its reader names and compares as it restores a position: a window shuffle's
-    (`reordered`), a hold's (`holding`)."""
+    """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
+    reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -2186,17 +2185,9 @@ class _Build:
                             members=self.counted_members(pipeline))
         return rows
 
-    def batches(
-        self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
-    ) -> pygrain.DatasetIterator[Batch]:
-        """This share's batches, through the stages after the batch."""
-        return iter(self.made(pipeline, partition, offset, fill=fill).read)
-
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
              ) -> Lowered:
-        """This share's batches through the stages after the batch as datasets, none started, with the rules
-        its lowering took making them, noted afresh (`noted`): what a reader restoring a position compares
-        before it changes, and names once it reads them."""
+        """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
         making = dataclasses.replace(self, noted={})
         stream, after = making.batched(pipeline, partition, offset, fill=fill)
         return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
