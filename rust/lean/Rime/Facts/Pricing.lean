@@ -1010,14 +1010,20 @@ theorem fused_spanned_spec (f : work.FusedSchedule) (w : work.Work) :
   flow
 
 @[step]
-theorem fused_price_loop_spec (pieces : alloc.vec.Vec F64) (price : F64) (i : Std.Usize) :
-    work.FusedSchedule.price_loop pieces price i ⦃ _ => True ⦄ := by
-  unfold work.FusedSchedule.price_loop
-  apply loop.spec_decr_nat (fun (s : F64 × Std.Usize) => pieces.length - s.2.val) (fun _ => True)
-  · rintro ⟨price', i'⟩ -
-    unfold work.FusedSchedule.price_loop.body
+theorem largest_of_loop_spec (rest : Slice F64) (largest : F64) (i : Std.Usize) :
+    work.largest_of_loop rest largest i ⦃ _ => True ⦄ := by
+  unfold work.largest_of_loop
+  apply loop.spec_decr_nat (fun (s : F64 × Std.Usize) => rest.length - s.2.val) (fun _ => True)
+  · rintro ⟨largest', i'⟩ -
+    unfold work.largest_of_loop.body
     step*
   · trivial
+
+@[step]
+theorem largest_of_spec (first : F64) (rest : Slice F64) :
+    work.largest_of first rest ⦃ _ => True ⦄ := by
+  unfold work.largest_of
+  step*
 
 /-- `FusedSchedule::price(done)`, for every schedule of a prepared target and every work. -/
 theorem fused_price_spec [Division] [LawfulDivision] (f : work.FusedSchedule) (w : work.Work)

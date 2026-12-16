@@ -1852,13 +1852,24 @@ fn streamed_busiest(
     }
 }
 
-/// XLA fusion schedule (`dew.algebra.cost.Fused`).
-#[derive(Debug, Clone)]
-pub struct FusedSchedule {
-    pub facts: PricedTarget,
+/// The largest of `first` and every piece of `rest` (`Settled::larger`).
+fn largest_of(first: f64, rest: &[f64]) -> f64 {
+    let mut largest = first;
+    let mut i = 0;
+    while i < rest.len() {
+        largest = largest.larger(rest[i]);
+        i += 1;
+    }
+    largest
 }
 
-impl FusedSchedule {
+/// XLA fusion schedule (`dew.algebra.cost.Fused`).
+#[derive(Debug, Clone, Copy)]
+pub struct FusedSchedule<'a> {
+    pub facts: &'a PricedTarget,
+}
+
+impl FusedSchedule<'_> {
     pub fn pieces(&self, done: &Work) -> Vec<f64> {
         let fixed = self.facts.spec().fixed_seconds().unwrap_or(0.0);
         vec![units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed]
@@ -1869,14 +1880,7 @@ impl FusedSchedule {
     }
 
     pub fn price(&self, done: &Work) -> f64 {
-        let pieces = self.pieces(done);
-        let mut price = self.spanned(done);
-        let mut i = 0;
-        while i < pieces.len() {
-            price = price.larger(pieces[i]);
-            i += 1;
-        }
-        price
+        largest_of(self.spanned(done), &self.pieces(done))
     }
 
     pub fn tiebreak(&self, _done: &Work) -> f64 {
@@ -1896,12 +1900,12 @@ impl FusedSchedule {
 }
 
 /// Template tile-walk schedule (`dew.algebra.cost.Walk`).
-#[derive(Debug, Clone)]
-pub struct WalkSchedule {
-    pub facts: PricedTarget,
+#[derive(Debug, Clone, Copy)]
+pub struct WalkSchedule<'a> {
+    pub facts: &'a PricedTarget,
 }
 
-impl WalkSchedule {
+impl WalkSchedule<'_> {
     pub fn pieces(&self, done: &Work) -> Vec<f64> {
         let on_units = units(done, self.facts.rates(false)).0;
         grouped(on_units, self.facts.spec()).as_array().to_vec()
@@ -1912,7 +1916,7 @@ impl WalkSchedule {
     }
 
     pub fn price(&self, done: &Work) -> f64 {
-        walked(done, &self.facts)
+        walked(done, self.facts)
     }
 
     pub fn tiebreak(&self, done: &Work) -> f64 {
@@ -2337,9 +2341,8 @@ mod tests {
         assert!(s > 0.0);
 
         let v5e = target_by_generation("v5e").unwrap();
-        let ws = WalkSchedule {
-            facts: PricedTarget::new(v5e).unwrap(),
-        };
+        let v5e = PricedTarget::new(v5e).unwrap();
+        let ws = WalkSchedule { facts: &v5e };
         let tpu_w = Work {
             flops: 131072.0 * 10.0,
             operations: 1000.0,

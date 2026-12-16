@@ -121,6 +121,8 @@ pub enum AlgebraError {
     GreedyDearerThanExact { greedy: f64, exact: f64 },
     #[error(transparent)]
     Facts(#[from] FactsError),
+    #[error("product pricing failed: {0}")]
+    Product(String),
 }
 
 impl Saturation {
@@ -1033,7 +1035,7 @@ impl MilpSession {
             .iter()
             .all(|lvl| lvl.valued() == 0.0);
         if let Some(ref spec) = self.region_spec {
-            let mut evaluator = RegionRawWorkEvaluator::new(spec, &self.region_works)?;
+            let mut evaluator = RegionRawWorkEvaluator::new(spec, &self.region_works);
             if evaluator.can_prune() && all_zero {
                 return Ok(true);
             }
@@ -1072,7 +1074,7 @@ impl MilpSession {
                 &self.extract_graph,
                 cspec,
                 &self.chunk_works,
-            )?;
+            );
             if evaluator.can_prune() && all_zero {
                 return Ok(true);
             }
@@ -1986,7 +1988,7 @@ pub fn extract_from_serialized(
         let greedy_seed = greedy_seed.ok_or_else(|| {
             AlgebraError::ExtractionFailed("greedy seed extraction returned None".into())
         })?;
-        let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works)?;
+        let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works);
         let can_prune = eval.can_prune();
         let solved = extract_exact_dag_monotone_slice(
             &extract_graph,
@@ -2054,7 +2056,7 @@ pub fn extract_from_serialized(
         if checked {
             // Pass the ACTUAL checked greedy candidate into the zero-allocation monotone B&B
             // evaluator so both B&B and any external MILP compare against and retain THIS candidate.
-            let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works)?;
+            let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works);
             let can_prune = eval.can_prune();
             let solved = extract_exact_dag_monotone_slice(
                 &extract_graph,
@@ -2590,7 +2592,7 @@ pub fn derive_scan_chunk(
             AlgebraError::ExtractionFailed("Chunk greedy extraction returned None".into())
         })?;
         if checked {
-            let mut ceval = ChunkCriticalPathEvaluator::new(&graph, price_spec, &node_works)?;
+            let mut ceval = ChunkCriticalPathEvaluator::new(&graph, price_spec, &node_works);
             let can_prune = ceval.can_prune();
             let solved = extract_exact_dag_monotone_slice(
                 &graph,
@@ -3787,7 +3789,7 @@ mod tests {
         assert_eq!(greedy.chosen_by_class.get(&0), Some(&n_single));
 
         // 2. Zero-allocation B&B (`ChunkCriticalPathEvaluator`) MUST agree and pick `n_single`.
-        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
+        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
         let ExactExtraction::Solved(exact_res) = extract_exact_dag_monotone_slice(
             &g,
             0,
@@ -4348,7 +4350,7 @@ mod tests {
         assert_eq!(cost_ab.cmp_exact(&cost_c), std::cmp::Ordering::Less);
 
         // RegionRawWorkEvaluator disables subset pruning and evaluates canonical `A + B == 2.0`.
-        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works).unwrap();
+        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works);
         assert!(!reg_eval.can_prune());
         let seed_c = ExtractionResult {
             chosen_by_class: BTreeMap::from([(0, n_c)]),
@@ -4457,7 +4459,7 @@ mod tests {
             (work_a, 0.0),
             (work_b, 0.0),
         ];
-        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
+        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
         assert!(!chunk_eval.can_prune());
         let solved_chunk = extract_exact_dag_monotone_slice(
             &g,
@@ -4590,7 +4592,7 @@ mod tests {
                 ];
 
                 // B&B stays prunable and finds the exact optimum (`n_fast`).
-                let mut eval = RegionRawWorkEvaluator::new(&spec, &node_works).unwrap();
+                let mut eval = RegionRawWorkEvaluator::new(&spec, &node_works);
                 assert!(eval.can_prune());
                 let cost_slow = spec.sum_nodes_to_cost(&node_works, &[n_slow]).unwrap();
                 let seed_slow = ExtractionResult {
@@ -4691,7 +4693,7 @@ mod tests {
                 let n_fast = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_fast, 0.0));
                 let _n_slow = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_slow, 0.0));
                 let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
-                let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
+                let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
                 assert!(ceval.can_prune());
                 let opt_cost = cspec
                     .price_dag_work_and_cost(&g, &cworks, &BTreeMap::from([(0, n_fast)]), 0)

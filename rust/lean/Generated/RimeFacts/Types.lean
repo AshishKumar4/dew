@@ -503,19 +503,19 @@ structure work.ResidentWave where
   lone : F64
 
 /-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1857:0-1859:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1868:0-1870:1
     Visibility: public -/
 structure work.FusedSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1900:0-1902:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1904:0-1906:1
     Visibility: public -/
 structure work.WalkSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::KernelFormsKind]
-    Source: 'crates/rime-facts/src/work.rs', lines 1950:0-1954:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1954:0-1958:1
     Visibility: public -/
 @[discriminant isize]
 inductive work.KernelFormsKind where

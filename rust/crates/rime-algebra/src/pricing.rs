@@ -15,11 +15,12 @@ use rime_facts::op_work::{
 };
 use rime_facts::FactsError;
 use rime_facts::work::{
-    Chain, PricedTarget, Rate, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chain_room,
+    Chain, PricedTarget, Rate, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add,
     chained, grouped_for_flags, multiplied, parallel_chains, path, spanned, step_latency,
     units_seconds_scalars,
 };
 
+use crate::engine::AlgebraError;
 use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
 use crate::rules::{CONTRACTED_MUL, bound_as};
 
@@ -538,11 +539,16 @@ pub fn schedule_certifiability<'a>(
 pub struct PricingFailure(std::cell::Cell<Option<FactsError>>);
 
 impl PricingFailure {
-    /// `cost`, or an unpayable one where pricing failed (the first failure recorded).
+    /// Records `e`, unless an earlier failure is recorded.
+    pub fn record(&self, e: FactsError) {
+        let first = self.0.take().unwrap_or(e);
+        self.0.set(Some(first));
+    }
+
+    /// `cost`, or an unpayable one where pricing failed (the failure recorded).
     pub fn cost(&self, cost: Result<MultiLevelCost, FactsError>) -> MultiLevelCost {
         cost.unwrap_or_else(|e| {
-            let first = self.0.take().unwrap_or(e);
-            self.0.set(Some(first));
+            self.record(e);
             MultiLevelCost::unpayable()
         })
     }
@@ -551,16 +557,6 @@ impl PricingFailure {
     pub fn checked(&self) -> Result<(), FactsError> {
         self.0.take().map_or(Ok(()), Err)
     }
-}
-
-/// Room for every chain of `works` at once (`chain_room`): every list a solve merges from them
-/// is no longer (`kept_chains` never grows one), so none of its merges can fail.
-fn room_for_chains<'a>(works: impl IntoIterator<Item = &'a Work>) -> Result<(), FactsError> {
-    let mut count = Some(0usize);
-    for w in works {
-        count = count.and_then(|c| c.checked_add(w.chains.len()));
-    }
-    chain_room(count).map(|_| ())
 }
 
 /// Zero-allocation production B&B objective evaluator for `Region` e-graphs (`Fused`, `Walk`,
@@ -577,17 +573,13 @@ pub struct RegionRawWorkEvaluator<'a> {
     can_prune: bool,
     main_acc: ExactWorkAcc,
     seq_acc: ExactWorkAcc,
-    failure: Option<FactsError>,
+    failed: PricingFailure,
 }
 
 impl<'a> RegionRawWorkEvaluator<'a> {
-    /// The evaluator of `node_works` under `spec`: `UnrepresentableChains` where their chains
-    /// together are no list.
-    pub fn new(
-        spec: &RegionPriceSpec,
-        node_works: &'a [(Work, bool, f64)],
-    ) -> Result<Self, FactsError> {
-        room_for_chains(node_works.iter().map(|(w, _, _)| w))?;
+    /// The evaluator of `node_works` under `spec`. A candidate whose chains merge into no list
+    /// prices at +∞, its failure kept for `failure`.
+    pub fn new(spec: &RegionPriceSpec, node_works: &'a [(Work, bool, f64)]) -> Self {
         let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
         let is_walk = spec.schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
@@ -607,7 +599,7 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         } else {
             0
         };
-        Ok(Self {
+        Self {
             prepared,
             node_works,
             node_chain_secs,
@@ -622,13 +614,13 @@ impl<'a> RegionRawWorkEvaluator<'a> {
             } else {
                 ExactWorkAcc::default()
             },
-            failure: None,
-        })
+            failed: PricingFailure::default(),
+        }
     }
 
     /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
-    pub fn failure(&mut self) -> Result<(), FactsError> {
-        self.failure.take().map_or(Ok(()), Err)
+    pub fn failure(&self) -> Result<(), FactsError> {
+        self.failed.checked()
     }
 
     pub const fn can_prune(&self) -> bool {
@@ -697,7 +689,7 @@ impl<'a> RegionRawWorkEvaluator<'a> {
                     match merged {
                         Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
                         Err(e) => {
-                            self.failure.get_or_insert(e);
+                            self.failed.record(e);
                             f64::INFINITY
                         }
                     }
@@ -754,18 +746,17 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     dfs_cls: Vec<usize>,
     dfs_child_idx: Vec<usize>,
     dfs_max_child: Vec<f64>,
-    failure: Option<FactsError>,
+    failed: PricingFailure,
 }
 
 impl<'a> ChunkCriticalPathEvaluator<'a> {
-    /// The evaluator of `node_works` under `spec`: `UnrepresentableChains` where their chains
-    /// together are no list.
+    /// The evaluator of `node_works` under `spec`. A candidate whose chains merge into no list
+    /// prices at +∞, its failure kept for `failure`.
     pub fn new(
         graph: &'a ExtractGraph,
         spec: &ChunkPriceSpec,
         node_works: &'a [(Work, f64)],
-    ) -> Result<Self, FactsError> {
-        room_for_chains(node_works.iter().map(|(w, _)| w))?;
+    ) -> Self {
         let eff_schedule = spec.effective_schedule();
         let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
         let is_walk = eff_schedule == PriceSchedule::Walk;
@@ -787,7 +778,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             0
         };
         let n_cls = graph.num_classes;
-        Ok(Self {
+        Self {
             graph,
             prepared,
             node_works,
@@ -804,8 +795,8 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             dfs_cls: vec![0usize; n_cls],
             dfs_child_idx: vec![0usize; n_cls],
             dfs_max_child: vec![0.0f64; n_cls],
-            failure: None,
-        })
+            failed: PricingFailure::default(),
+        }
     }
 
     pub const fn can_prune(&self) -> bool {
@@ -813,8 +804,8 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
     }
 
     /// The first merge of chains an evaluation could not make (that candidate priced at +∞).
-    pub fn failure(&mut self) -> Result<(), FactsError> {
-        self.failure.take().map_or(Ok(()), Err)
+    pub fn failure(&self) -> Result<(), FactsError> {
+        self.failed.checked()
     }
 
     /// Computes exact partial longest-chain `span(root_cls)` over `chosen_by_cls` (with unchosen
@@ -939,7 +930,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             match merged {
                 Ok(()) => eval_canonical_chains_secs(target, &mut self.chains_scratch),
                 Err(e) => {
-                    self.failure.get_or_insert(e);
+                    self.failed.record(e);
                     f64::INFINITY
                 }
             }
@@ -2865,7 +2856,13 @@ impl ChunkPriceSpec {
         }
     }
 
-    fn chunk_product(&self, rows: usize, depth: usize, cols: usize, count: usize) -> Work {
+    fn chunk_product(
+        &self,
+        rows: usize,
+        depth: usize,
+        cols: usize,
+        count: usize,
+    ) -> Result<Work, AlgebraError> {
         let prec_refs: Vec<&str> = self.precision_names.iter().map(String::as_str).collect();
         product_work(
             rows,
@@ -2879,7 +2876,7 @@ impl ChunkPriceSpec {
             self.dot_tpu_preset.as_deref(),
             self.target.spec(),
         )
-        .unwrap_or_default()
+        .map_err(AlgebraError::Product)
     }
     /// Single canonical dependency-aware Chunk DAG pricer shared across greedy selection, exact
     /// B&B, MILP verification, and reported `critical_work`: sums non-span `Work` + `extra` via
@@ -2905,7 +2902,7 @@ pub fn chunk_node_work_and_extra(
     node: &egraph_serialize::Node,
     spec: &ChunkPriceSpec,
     tables: &EGraphFactTables,
-) -> Result<(Work, f64), FactsError> {
+) -> Result<(Work, f64), AlgebraError> {
     let ch_shape = |idx: usize| -> (usize, usize) {
         let Some(nid) = node.children.get(idx) else {
             return (0, 0);
@@ -3031,7 +3028,7 @@ pub fn chunk_node_work_and_extra(
             let (rows, _) = ch_shape(0);
             let (cols, _) = ch_shape(1);
             if spec.decay_keys == 1 {
-                let prod = spec.chunk_product(rows, spec.keys, cols, 1);
+                let prod = spec.chunk_product(rows, spec.keys, cols, 1)?;
                 let extra_ops = Work {
                     operations: 2.0 * (rows as f64) * (cols as f64),
                     ..Work::default()
@@ -3050,9 +3047,9 @@ pub fn chunk_node_work_and_extra(
             }
         }
         "ChunkSpread" => {
-            let reads = spec.chunk_product(spec.tokens, spec.values, spec.tokens, 1);
+            let reads = spec.chunk_product(spec.tokens, spec.values, spec.tokens, 1)?;
             let rest = if spec.decay_keys == 1 {
-                spec.chunk_product(spec.tokens, spec.tokens, spec.keys, 1)
+                spec.chunk_product(spec.tokens, spec.tokens, spec.keys, 1)?
             } else {
                 Work {
                     operations: 3.0 * c * c * k,
@@ -3063,7 +3060,7 @@ pub fn chunk_node_work_and_extra(
             };
             (reads.add_parallel(&rest)?, 0.0)
         }
-        "ChunkApplied" => (spec.chunk_product(spec.tokens, spec.values, spec.keys, 1), 0.0),
+        "ChunkApplied" => (spec.chunk_product(spec.tokens, spec.values, spec.keys, 1)?, 0.0),
         "ChunkWeighed" => (
             Work {
                 operations: 3.0 * c * c * v,
@@ -3082,7 +3079,7 @@ pub fn chunk_node_work_and_extra(
         ),
         "ChunkDoubled" => {
             let levels = ((spec.tokens.max(2) as f64).log2().ceil() as usize).max(1);
-            let prod = spec.chunk_product(spec.tokens, spec.tokens, spec.tokens, 2 * levels);
+            let prod = spec.chunk_product(spec.tokens, spec.tokens, spec.tokens, 2 * levels)?;
             let extra_ops = Work {
                 operations: (levels as f64) * c * c,
                 ..Work::default()
@@ -3092,10 +3089,10 @@ pub fn chunk_node_work_and_extra(
         "ChunkMatmul" => {
             let (l_rows, l_cols) = ch_shape(0);
             let (_, r_cols) = ch_shape(1);
-            (spec.chunk_product(l_rows, l_cols, r_cols, 1), 0.0)
+            (spec.chunk_product(l_rows, l_cols, r_cols, 1)?, 0.0)
         }
         "ChunkWritten" => {
-            let prod = spec.chunk_product(spec.keys, spec.tokens, spec.values, 1);
+            let prod = spec.chunk_product(spec.keys, spec.tokens, spec.values, 1)?;
             let extra_ops = Work {
                 operations: c * k,
                 ..Work::default()
@@ -3346,7 +3343,7 @@ mod tests {
                 leaves: BTreeMap::new(),
                 params: Vec::new(),
             };
-            let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works).unwrap();
+            let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
             assert!(eval.can_prune());
             let mut out = vec![0.0; spec.num_levels()];
             for subset in [&[0usize][..], &[1usize][..], &[0, 1][..], &[1, 0][..]] {
@@ -3394,7 +3391,7 @@ mod tests {
         let n_sub = g.add_node(1, "ChunkSubstituted", vec![], MultiLevelCost::zero(2));
         let cworks = vec![(w_plain, 0.0), (w_sub, 0.0)];
 
-        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
+        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
         assert!(ceval.can_prune());
         // Partial DAG (only root chosen) must be <= full DAG (subset monotonicity).
         let mut partial_vals = [0.0; 2];

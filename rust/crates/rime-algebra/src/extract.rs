@@ -626,9 +626,7 @@ impl MultiLevelCost {
     /// Builds the 2-level `Fused` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
     pub fn from_fused(work: &Work, target: &PricedTarget, extra: f64) -> Self {
-        let sched = FusedSchedule {
-            facts: target.clone(),
-        };
+        let sched = FusedSchedule { facts: target };
         let pieces = sched.pieces(work);
         let peak = sched.spanned(work);
         let tie = sched.tiebreak(work);
@@ -643,9 +641,7 @@ impl MultiLevelCost {
     /// Builds the 2-level `Walk` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
     pub fn from_walk(work: &Work, target: &PricedTarget, extra: f64) -> Self {
-        let sched = WalkSchedule {
-            facts: target.clone(),
-        };
+        let sched = WalkSchedule { facts: target };
         let pieces = sched.pieces(work);
         let peak = sched.spanned(work);
         let tie = sched.tiebreak(work);

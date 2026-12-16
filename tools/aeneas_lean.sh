@@ -26,11 +26,39 @@ esac
 tools=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$tools")
 lean=$root/rust/lean
-# The Aeneas revision is Lake's: the one rust/lean/lakefile.toml requires, which lake-manifest.json must
-# resolve to (--write updates it). The extractor is that revision's release, each archive's SHA-256 pinned
-# here a revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
-aeneas_rev=$(awk '/^\[\[require\]\]/ {req = 0} /^name = "aeneas"$/ {req = 1}
-  req && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$lean/lakefile.toml")
+# The Aeneas revision is Lake's: the one rust/lean/lakefile.toml's `aeneas` requirement names, which
+# lake-manifest.json's `aeneas` package must resolve to, from the same repository and directory (--write
+# updates the manifest). The extractor is that revision's release, each archive's SHA-256 pinned here a
+# revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+aeneas_rev=$(python3 - "$lean" "$write" <<'EOF'
+import json
+import sys
+import tomllib
+
+lean, write = sys.argv[1], sys.argv[2] == "true"
+
+
+def aeneas(entries, where):
+    named = [entry for entry in entries if entry.get("name") == "aeneas"]
+    if len(named) != 1:
+        sys.exit(f"aeneas_lean.sh: {where} names aeneas {len(named)} times, not once")
+    return named[0]
+
+
+with open(f"{lean}/lakefile.toml", "rb") as f:
+    required = aeneas(tomllib.load(f).get("require", []), "lakefile.toml's [[require]]")
+source = required.get("git", {})
+pinned = {"url": source.get("url"), "subDir": source.get("subDir"), "rev": required.get("rev")}
+if not write:
+    with open(f"{lean}/lake-manifest.json") as f:
+        locked = aeneas(json.load(f).get("packages", []), "lake-manifest.json's packages")
+    resolved = {key: locked.get(key) for key in pinned}
+    if resolved != pinned:
+        sys.exit(f"aeneas_lean.sh: lake-manifest.json resolves aeneas to {resolved}, not lakefile.toml's "
+                 f"{pinned} (run --write)")
+print(pinned["rev"])
+EOF
+)
 case $aeneas_rev in
   b89ab1eb38812ae8d668fae9974bbb92ca3eb37f)
     aeneas_tag=nightly-2026.12.15-b89ab1e
@@ -42,11 +70,6 @@ case $aeneas_tag in
   *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
   *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
 esac
-if ! $write && ! grep -A6 '"url": "https://github.com/AeneasVerif/aeneas"' "$lean/lake-manifest.json" \
-    | grep -q "\"rev\": \"$aeneas_rev\""; then
-  echo "aeneas_lean.sh: lake-manifest.json does not resolve Aeneas to $aeneas_rev (run --write)" >&2
-  exit 2
-fi
 case $(uname -m) in
   x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
     aeneas_sha=$aeneas_sha_x86_64

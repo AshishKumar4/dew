@@ -1945,7 +1945,7 @@ fn facts_fused_pieces<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
-        facts: handle.priced.clone(),
+        facts: &handle.priced,
     };
     PyTuple::new(py, sched.pieces(&w.inner))
 }
@@ -1958,7 +1958,7 @@ fn facts_fused_unpriced<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
-        facts: handle.priced.clone(),
+        facts: &handle.priced,
     };
     PyTuple::new(py, sched.unpriced(&w.inner))
 }
@@ -1971,7 +1971,7 @@ fn facts_walk_pieces<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.priced.clone(),
+        facts: &handle.priced,
     };
     PyTuple::new(py, sched.pieces(&w.inner))
 }
@@ -1984,7 +1984,7 @@ fn facts_walk_unpriced<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.priced.clone(),
+        facts: &handle.priced,
     };
     PyTuple::new(py, sched.unpriced(&w.inner))
 }
@@ -1993,7 +1993,7 @@ fn facts_walk_unpriced<'py>(
 fn facts_walk_tiebreak(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.priced.clone(),
+        facts: &handle.priced,
     };
     Ok(sched.tiebreak(&w.inner))
 }
