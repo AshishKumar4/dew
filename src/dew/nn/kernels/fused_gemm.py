@@ -1084,8 +1084,8 @@ def _widens(jaxpr, base, out) -> bool:
         eqn = made.get(var)
         if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p:
             return False
-        source, result = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
-        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, result) != result:
+        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
+        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, cast) != cast:
             return False
         var = eqn.invars[0]
     return True
