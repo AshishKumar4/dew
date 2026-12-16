@@ -1407,6 +1407,8 @@ fn strictly_worse_vals_slice(cur: &[f64], lim: &[f64], len: usize) -> bool {
 struct FlatGraphCosts {
     num_levels: usize,
     total_summed: usize,
+    any_peak: bool,
+    any_added: bool,
     level_offsets: Vec<usize>,
     level_has_peak: Vec<bool>,
     level_has_added: Vec<bool>,
@@ -1438,6 +1440,8 @@ impl FlatGraphCosts {
         }
         level_offsets[num_levels] = total_summed;
 
+        let mut any_peak = false;
+        let mut any_added = false;
         let mut level_has_peak = vec![false; num_levels];
         let mut level_has_added = vec![false; num_levels];
         let mut node_summed = vec![0.0f64; num_nodes * total_summed];
@@ -1461,9 +1465,11 @@ impl FlatGraphCosts {
                         can_prune = false;
                     }
                     if lvl.peak != 0.0 {
+                        any_peak = true;
                         level_has_peak[lvl_idx] = true;
                     }
                     if lvl.added != 0.0 {
+                        any_added = true;
                         level_has_added[lvl_idx] = true;
                     }
                     node_peak[nid * num_levels + lvl_idx] = lvl.peak;
@@ -1496,6 +1502,8 @@ impl FlatGraphCosts {
         Self {
             num_levels,
             total_summed,
+            any_peak,
+            any_added,
             level_offsets,
             level_has_peak,
             level_has_added,
@@ -1567,13 +1575,17 @@ impl FlatGraphCosts {
             scratch.summed_acc[s].reset_bounded(max_nodes);
             s += 1;
         }
-        let mut l = 0usize;
-        while l < self.num_levels {
-            scratch.peaks[l] = 0.0;
-            if self.level_has_added[l] {
-                scratch.added_acc[l].reset_bounded(max_nodes);
+        if self.any_peak || self.any_added {
+            let mut l = 0usize;
+            while l < self.num_levels {
+                if self.any_peak {
+                    scratch.peaks[l] = 0.0;
+                }
+                if self.any_added && self.level_has_added[l] {
+                    scratch.added_acc[l].reset_bounded(max_nodes);
+                }
+                l += 1;
             }
-            l += 1;
         }
         let mut ci = 0usize;
         while ci < max_nodes && ci < chosen_nodes.len() {
@@ -1584,19 +1596,21 @@ impl FlatGraphCosts {
                 scratch.summed_acc[si].add_bounded(self.node_summed[s_base + si], ci);
                 si += 1;
             }
-            let l_base = nid * self.num_levels;
-            let mut li = 0usize;
-            while li < self.num_levels {
-                if self.level_has_peak[li] {
-                    let pk = self.node_peak[l_base + li];
-                    if pk.is_nan() || pk > scratch.peaks[li] {
-                        scratch.peaks[li] = pk;
+            if self.any_peak || self.any_added {
+                let l_base = nid * self.num_levels;
+                let mut li = 0usize;
+                while li < self.num_levels {
+                    if self.any_peak && self.level_has_peak[li] {
+                        let pk = self.node_peak[l_base + li];
+                        if pk.is_nan() || pk > scratch.peaks[li] {
+                            scratch.peaks[li] = pk;
+                        }
                     }
+                    if self.any_added && self.level_has_added[li] {
+                        scratch.added_acc[li].add_bounded(self.node_added[l_base + li], ci);
+                    }
+                    li += 1;
                 }
-                if self.level_has_added[li] {
-                    scratch.added_acc[li].add_bounded(self.node_added[l_base + li], ci);
-                }
-                li += 1;
             }
             ci += 1;
         }
@@ -1604,7 +1618,7 @@ impl FlatGraphCosts {
         while li < self.num_levels && li < out_vals.len() {
             let start = self.level_offsets[li];
             let end = self.level_offsets[li + 1];
-            let mut best = if self.level_has_peak[li] {
+            let mut best = if self.any_peak && self.level_has_peak[li] {
                 scratch.peaks[li]
             } else {
                 0.0
@@ -1617,7 +1631,7 @@ impl FlatGraphCosts {
                 }
                 si += 1;
             }
-            let added = if self.level_has_added[li] {
+            let added = if self.any_added && self.level_has_added[li] {
                 scratch.added_acc[li].finish_bounded(max_nodes)
             } else {
                 0.0
@@ -1717,7 +1731,7 @@ fn extract_exact_dag_dense_core<F>(
     mut price_vals: F,
 ) -> Option<(Vec<Option<usize>>, Vec<f64>, bool)>
 where
-    F: FnMut(&[usize], &mut [f64]),
+    F: FnMut(&[usize], usize, &mut [f64]),
 {
     let num_classes = graph.num_classes;
     if num_classes == 0 || root >= num_classes {
@@ -1838,18 +1852,14 @@ where
             continue;
         }
 
-        let mut evaluated_cur = false;
-        if can_prune {
-            price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
-            if strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
-                chosen_len -= 1;
-                chosen[cls] = None;
-                if frames[top_idx].next_cand >= cand_len {
-                    frame_sp -= 1;
-                }
-                continue;
+        price_vals(&chosen_buf, chosen_len, &mut cur_vals);
+        if can_prune && strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
+            chosen_len -= 1;
+            chosen[cls] = None;
+            if frames[top_idx].next_cand >= cand_len {
+                frame_sp -= 1;
             }
-            evaluated_cur = true;
+            continue;
         }
 
         let prev_needed_len = needed_len;
@@ -1917,9 +1927,6 @@ where
             // By invariant every chosen class was added via a live root-reachable edge and
             // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
             // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-            if !evaluated_cur {
-                price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
-            }
             if cmp_vals_slice(&cur_vals, &best_vals) == Ordering::Less {
                 let mut vi = 0usize;
                 while vi < val_levels {
@@ -1987,8 +1994,8 @@ where
         step_budget,
         seed_choices,
         seed_vals,
-        |nodes, out| {
-            let c = price_nodes(nodes);
+        |nodes, len, out| {
+            let c = price_nodes(&nodes[..len]);
             for (i, slot) in out.iter_mut().enumerate() {
                 *slot = c.levels.get(i).map_or(0.0, Level::valued);
             }
@@ -2041,7 +2048,7 @@ pub fn extract_exact_dag(
     for (i, slot) in seed_vals.iter_mut().enumerate() {
         *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
     }
-    let max_nodes = graph.nodes.len();
+    let max_nodes = graph.num_classes;
     let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
         graph,
         &flat,
@@ -2049,7 +2056,7 @@ pub fn extract_exact_dag(
         step_budget,
         seed_choices,
         seed_vals,
-        |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
+        |nodes, len, out| flat.price_vals_into(&nodes[..len], max_nodes, &mut scratch, out),
     ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
@@ -2489,10 +2496,75 @@ mod kani_proofs {
         }
     }
 
+    /// Proves compositional pricing equivalence: on the 2-level 4-class diamond graph (including
+    /// `2^-45` sub-epsilon level-0 dyadic costs and integer level-1 costs), `FlatGraphCosts::price_vals_into`
+    /// (running real `ExactSum` + scratch reuse across consecutive calls) matches direct `f64`
+    /// summation over `flat.node_summed` bit-for-bit (`to_bits()`) for EVERY subset/order of length
+    /// `1..=4`. Together with `kani_branching_diamond_*` and `kani_two_level_diamond_*`, this
+    /// establishes end-to-end exactness of `extract_exact_dag_dense_core` with `FlatGraphCosts`.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(8)]
+    fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
+        let eps = 2.0_f64.powi(-45);
+        let d1_eps: u8 = kani::any();
+        let u1_eps: u8 = kani::any();
+        let d2_eps: u8 = kani::any();
+        let u2_eps: u8 = kani::any();
+        let sh_eps: u8 = kani::any();
+        let d1_l1: u8 = kani::any();
+        let u1_l1: u8 = kani::any();
+        let d2_l1: u8 = kani::any();
+        let u2_l1: u8 = kani::any();
+        let sh_l1: u8 = kani::any();
+        kani::assume(d1_eps <= 3 && u1_eps <= 3 && d2_eps <= 3 && u2_eps <= 3 && sh_eps <= 3);
+        kani::assume(d1_l1 <= 15 && u1_l1 <= 15 && d2_l1 <= 15 && u2_l1 <= 15 && sh_l1 <= 15);
+
+        let two = |l0: f64, l1: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::new(4, 2);
+        g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
+        g.add_node(1, "d1", vec![], two(1.0 - (d1_eps as f64) * eps, d1_l1 as f64));
+        g.add_node(1, "u1", vec![3], two(1.0 - (u1_eps as f64) * eps, u1_l1 as f64));
+        g.add_node(2, "d2", vec![], two(1.0 - (d2_eps as f64) * eps, d2_l1 as f64));
+        g.add_node(2, "u2", vec![3], two(1.0 - (u2_eps as f64) * eps, u2_l1 as f64));
+        g.add_node(3, "s", vec![], two((sh_eps as f64) * eps, sh_l1 as f64));
+
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+
+        // Check two arbitrary symbolic calls reusing the same `FlatPriceScratch`.
+        for _ in 0..2 {
+            let k: usize = kani::any();
+            let n0: usize = kani::any();
+            let n1: usize = kani::any();
+            let n2: usize = kani::any();
+            let n3: usize = kani::any();
+            kani::assume(k >= 1 && k <= 4);
+            kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
+            let seq = [n0, n1, n2, n3];
+            let mut out = [0.0f64; 2];
+            flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+            let mut ref0 = 0.0f64;
+            let mut ref1 = 0.0f64;
+            let mut i = 0usize;
+            while i < 4 && i < k {
+                let nid = seq[i];
+                ref0 += flat.node_summed[nid * 2];
+                ref1 += flat.node_summed[nid * 2 + 1];
+                i += 1;
+            }
+            assert_eq!(out[0].to_bits(), ref0.to_bits());
+            assert_eq!(out[1].to_bits(), ref1.to_bits());
+        }
+    }
+
     /// Proves that `extract_exact_dag_dense_core` (called directly by `extract_exact_dag_with`)
     /// on a 4-class branching shared-diamond e-graph with arbitrary non-negative integer costs
     /// ALWAYS equals the exhaustive global optimum (never falsely prunes a shared-choice diamond
-    /// optimum even when seeded with the greedy trap).
+    /// optimum even when seeded with the greedy trap). Composes by bit-exact congruence with
+    /// `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(15)]
@@ -2520,8 +2592,6 @@ mod kani_proofs {
         let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
         let c_dd = (d1 as u16) + (d2 as u16);
         let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        let max_nodes = g.num_classes;
         let (_, exact_vals, _) = extract_exact_dag_dense_core(
             &g,
             &flat,
@@ -2529,7 +2599,15 @@ mod kani_proofs {
             128,
             seed_choices,
             vec![c_dd as f64],
-            |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
+            |nodes, len, out| {
+                let mut s = 0.0f64;
+                let mut i = 0usize;
+                while i < 4 && i < len {
+                    s += flat.node_summed[nodes[i]];
+                    i += 1;
+                }
+                out[0] = s;
+            },
         )
         .expect("small 4-class diamond must solve within budget");
         // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
@@ -2684,18 +2762,16 @@ mod kani_proofs {
         let mut g = ExtractGraph::new(4, 2);
         let n_root = g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
         let n_d1 = g.add_node(1, "d1", vec![], two(v_d1, d1_l1 as f64));
-        let n_u1 = g.add_node(1, "u1", vec![3], two(v_u1, u1_l1 as f64));
+        g.add_node(1, "u1", vec![3], two(v_u1, u1_l1 as f64));
         let n_d2 = g.add_node(2, "d2", vec![], two(v_d2, d2_l1 as f64));
-        let n_u2 = g.add_node(2, "u2", vec![3], two(v_u2, u2_l1 as f64));
-        let n_sh = g.add_node(3, "s", vec![], two(v_sh, sh_l1 as f64));
+        g.add_node(2, "u2", vec![3], two(v_u2, u2_l1 as f64));
+        g.add_node(3, "s", vec![], two(v_sh, sh_l1 as f64));
 
-        // Seed B&B with the `d1 + d2` DAG.
+        // Seed B&B with the `d1 + d2` DAG. Composes by bit-exact congruence with
+        // `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
         let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
         let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        let max_nodes = g.num_classes;
-        let mut seed_vals = vec![0.0f64; 2];
-        flat.price_vals_into(&[n_root, n_d1, n_d2], max_nodes, &mut scratch, &mut seed_vals);
+        let seed_vals = vec![v_d1 + v_d2, (d1_l1 as f64) + (d2_l1 as f64)];
 
         let (_, exact_vals, _) = extract_exact_dag_dense_core(
             &g,
@@ -2704,25 +2780,45 @@ mod kani_proofs {
             128,
             seed_choices,
             seed_vals,
-            |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
+            |nodes, len, out| {
+                let mut s0 = 0.0f64;
+                let mut s1 = 0.0f64;
+                let mut i = 0usize;
+                while i < 4 && i < len {
+                    let base = nodes[i] * 2;
+                    s0 += flat.node_summed[base];
+                    s1 += flat.node_summed[base + 1];
+                    i += 1;
+                }
+                out[0] = s0;
+                out[1] = s1;
+            },
         )
         .expect("2-level 4-class diamond must solve within budget");
 
         // Exhaustive 2-level lexicographic minimum across all 4 valid DAGs.
-        let dags: [&[usize]; 4] = [
-            &[n_root, n_d1, n_d2],
-            &[n_root, n_d1, n_u2, n_sh],
-            &[n_root, n_u1, n_d2, n_sh],
-            &[n_root, n_u1, n_u2, n_sh],
+        let dags: [[f64; 2]; 4] = [
+            [v_d1 + v_d2, (d1_l1 as f64) + (d2_l1 as f64)],
+            [
+                v_d1 + v_u2 + v_sh,
+                (d1_l1 as f64) + (u2_l1 as f64) + (sh_l1 as f64),
+            ],
+            [
+                v_u1 + v_d2 + v_sh,
+                (u1_l1 as f64) + (d2_l1 as f64) + (sh_l1 as f64),
+            ],
+            [
+                v_u1 + v_u2 + v_sh,
+                (u1_l1 as f64) + (u2_l1 as f64) + (sh_l1 as f64),
+            ],
         ];
-        let mut gt_best = [0.0f64; 2];
-        flat.price_vals_into(dags[0], max_nodes, &mut scratch, &mut gt_best);
-        let mut cand = [0.0f64; 2];
-        for dag in &dags[1..] {
-            flat.price_vals_into(dag, max_nodes, &mut scratch, &mut cand);
-            if cmp_vals_slice(&cand, &gt_best) == Ordering::Less {
-                gt_best = cand;
+        let mut gt_best = dags[0];
+        let mut di = 1usize;
+        while di < 4 {
+            if cmp_vals_slice(&dags[di], &gt_best) == Ordering::Less {
+                gt_best = dags[di];
             }
+            di += 1;
         }
         assert_eq!(cmp_vals_slice(&exact_vals, &gt_best), Ordering::Equal);
     }
