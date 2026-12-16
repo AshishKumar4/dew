@@ -1048,14 +1048,14 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
     Requirement('launch', lambda case: case.call is not None and case.call.eligible('mosaic_gpu'),
                 "the recurrence template's launches take no call of these dtypes or widths, or no config "
                 "fits this device or holds in its compiles (each spilling, the start's misses name them), "
-                "or no Mosaic bundle claims its instruction family", row=INHERENT),
+                "or no Mosaic bundle claims its instruction family", row='ledger 17163'),
     Requirement('backward', lambda case: case.product != 'training' or _trains(case.call),
                 "a gradient the template's fast backward leaves to the portable math, no recording holding "
                 "its form (`mainloop_backward.fast_backward_form`): an fp32 decay a key dimension in three "
                 "bf16 parts, an fp16 call without the delta rule, a decay a key dimension without it (but "
                 "RWKV6's, `chunk_forward.erased`), or a bf16 unrounded call with a wide fp32 output; or "
                 "launches past the device's registers or shared memory at its tiles "
-                "(`template.backward_holds`)", row=INHERENT),
+                "(`template.backward_holds`)", row='ledger 17164'),
     Requirement('precision', lambda case: exact_products(None, case.dtype),
                 "a dot algorithm the run declares that narrows the operands' products (TF32's, bf16 parts of "
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
@@ -1077,19 +1077,22 @@ def _unrated(case: PortCase) -> bool:
 
 MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION, _varying(),
-    # On a TPU the Pallas scan keeps the unrated scans it takes, each of its requirements read (its chunk's
-    # too, row 16596): the template on a TPU core is timed against the portable math on the gated delta rule,
-    # not against the scan.
-    Requirement('tpu scan', lambda case: TPU_PORT.refused(case) is not None,
-                "an unrated scalar-decay scan on a TPU (Mamba-3's) the TPU's Pallas scan takes (`TPU_PORT`): "
-                "the template on a TPU core is unmeasured against it", row='ledger 7940', kind='measured'),
+    # On a TPU the Pallas scan keeps the unrated scans' forwards it takes, each of its requirements read (its
+    # chunk's too, row 16596), and the template trains them: a v5e forwarded Mamba-3's SISO layer (mamba_ssm's
+    # defaults, 64 heads of 64, state 128, 2048 tokens) on the scan in 6.33 ms against the template's 6.46,
+    # and trained it on the template in 19.17 ms against the scan's 101.85, whose gradient is the portable
+    # math's (REC-tputheme-v5e1-081dcb1f, row 17160).
+    Requirement('tpu scan', lambda case: case.product == 'training' or TPU_PORT.refused(case) is not None,
+                "an unrated scalar-decay scan's forward on a TPU (Mamba-3's) the TPU's Pallas scan takes "
+                "(`TPU_PORT`): it forwarded Mamba-3's SISO layer on a v5e in 6.33 ms against the template's "
+                "6.46", row='ledger 7940', kind='measured'),
     *TEMPLATE_SUPPORTS)
 """What the recurrence template needs of a delta rule's call: the port's placement (a Pallas call's results),
 and `TEMPLATE_SUPPORTS`, a forked call's (`Chunk.loads`) as another's, its walk keeping the call's table, in
 every form its mainloop implements, the delta rule with a decay or without one and the forms without the
-delta rule alike (row 1963: the port's 'gated' form was the template's too), but on a TPU an unrated scan
-the TPU's Pallas scan takes. A declared port cell runs the port first where the port takes the call
-(`PORT_CELLS`, `GATED_DELTA`'s declared cells)."""
+delta rule alike (row 1963: the port's 'gated' form was the template's too), but on a TPU the forward of an
+unrated scan the TPU's Pallas scan takes, whose training it takes. A declared port cell runs the port first
+where the port takes the call (`PORT_CELLS`, `GATED_DELTA`'s declared cells)."""
 
 MOSAIC = Kernel('mosaic_gpu', MOSAIC_SUPPORTS)
 
@@ -1130,8 +1133,9 @@ GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
 """The delta rule's selector: on a declared port cell (`PORT_CELLS`) the port where it takes the call;
 otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
 recurrence template at its derived tiles, on a GPU or a TPU core (`_template_device`), else the port on any
-GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
-calls on TPU, row 7940, which the template leaves it there), else the template's plain-JAX mainloop
+GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls' forwards (Mamba-3
+turned calls on TPU, row 7940, which the template leaves it there, training them itself: row 17160), else
+the template's plain-JAX mainloop
 (`xla_mainloop`), the forms derived from the token update."""
 
 RESET = "first"
