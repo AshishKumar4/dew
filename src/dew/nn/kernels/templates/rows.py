@@ -218,16 +218,16 @@ def block_shape(block: int) -> tuple[int, int]:
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool = False, parts: int = 1) -> jax.Array: ...
+               tiled: bool = False, parts: int = 1, kept=None) -> jax.Array: ...
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
                tile: tuple[int, int] | None = None, warps: int | None = None,
-               tiled: bool = False, parts: int = 1) -> tuple[jax.Array, jax.Array]: ...
+               tiled: bool = False, parts: int = 1, kept=None) -> tuple[jax.Array, ...]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
                tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
-               parts: int = 1):
+               parts: int = 1, kept=None):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
     which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
@@ -236,7 +236,9 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
     matrix's rows of the laid orientation whole 128s and its scales a row whole 4s. `parts`: the source
     `[..., rows, parts * depth]` its `parts` equal column ranges side by side (a joined product's gate and
     up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
-    one part's wide, `depth`, in either orientation; none decoded."""
+    one part's wide, `depth`, in either orientation; none decoded. `kept`, a dtype: the hook returns the
+    values it coded too, stored in `kept` in the source's layout one part wide (`[..., rows, depth]`, a gated
+    MLP's hidden activation kept beside its codes), a third output; none decoded."""
     from dew.nn.kernels.templates import mosaic_sm100
 
     height, width = block_shape(block) if tile is None else tile
@@ -244,6 +246,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
     if tiled and decoded:
         raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
+    if kept is not None and decoded:
+        raise ValueError("a decoded map's values are its one output: none kept beside codes")
     if parts < 1 or (parts > 1 and decoded) or x.shape[-1] % parts:
         raise ValueError(f"a map of {parts} column ranges reads whole ranges of a source {x.shape} "
                          f"(decoded={decoded}): its codes and scales stored, one range wide, no values "
@@ -270,7 +274,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         lane = mosaic_sm100.SCALE_TILE[1]
         laid = (across, scales) if tiles is None else (across * scales // lane, lane)
         out_type = (jax.ShapeDtypeStruct((across, along // pack), code_dtype),
-                   jax.ShapeDtypeStruct(laid, jnp.uint8))
+                   jax.ShapeDtypeStruct(laid, jnp.uint8),
+                   *(() if kept is None else (jax.ShapeDtypeStruct((total, depth), kept),)))
 
     def entry(src, *refs):
         ends, refs = refs[:len(bound)], refs[len(bound):]
@@ -288,7 +293,10 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         if decoded:
             triton.store(outputs_[0].at[at], value.T if transpose else value, mask=inside)
             return
-        for dest, array, stride, placed in zip(outputs_, value, (pack, block), (False, tiles is not None),
+        if kept is not None:
+            *value, coded = value
+            triton.store(outputs_[2].at[at], (coded.T if transpose else coded).astype(kept), mask=inside)
+        for dest, array, stride, placed in zip(outputs_[:2], value, (pack, block), (False, tiles is not None),
                                                strict=True):
             if transpose:
                 starts = r + stride * jnp.arange(height // stride)
@@ -308,9 +316,10 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    codes, scale_bytes = mapped
+    codes, scale_bytes, *values = mapped
     return (codes.reshape(*shape[:-1], along // pack),
-            scale_bytes.reshape(*shape[:-1], scales) if tiles is None else scale_bytes.reshape(tiles))
+            scale_bytes.reshape(*shape[:-1], scales) if tiles is None else scale_bytes.reshape(tiles),
+            *(each.reshape(*x.shape[:-1], depth) for each in values))
 
 
 def _scale_tiles(shape: tuple[int, ...], scales: int) -> tuple[int, ...]:
