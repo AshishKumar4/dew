@@ -2254,7 +2254,7 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        persistent = interval.last_saved != current and (
+        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
             run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
         # A step resumed from its local copy alone saved persistently writes that copy again as one save with
         # it, the scores published for it either tier's.

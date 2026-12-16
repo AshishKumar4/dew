@@ -293,6 +293,17 @@ On a CPU with performance and efficiency cores, such as Intel's hybrid parts, XL
 
 The grace period has to cover one step and one checkpoint write. When `dew launch` is told to stop a pool, it waits 300 seconds before it kills the ranks, and a second signal kills them at once ([Training on several nodes](multi-node.md)).
 
+## A full disk
+
+A save fails for lack of room when its error, or an error behind it, is an `OSError` with `ENOSPC` or `EDQUOT`. It also counts as one when the save fails in any other way, such as a TensorStore error that wraps the write, and the directory's `os.statvfs` free bytes are below the bytes the save writes plus 64 MiB, or the filesystem has no inodes left. The bytes a save writes are its arrays and any frozen collection it stores for the first time; a frozen base already in the frozen store is not counted again. Every process agrees on whether any process's save failed this way, so the whole pool recovers together.
+
+With `Checkpoints(directory, faults="continue")`, the default, the save removes its partial write (`*.orbax-checkpoint-tmp*`). It then deletes committed steps older than the last step a resume can read, oldest first, until `statvfs` shows room for the save, and tries once more. A quota failure that `statvfs` cannot see (it already shows room) deletes nothing. That last step, newer steps and the frozen store the steps share are never deleted. If the retry is also short of room:
+
+- A save in the middle of the run is skipped. The run keeps training, the tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it. A save that was still being written when the disk filled is skipped the same way when the run next waits for it.
+- The run's last save waits up to `wait` seconds (3600 by default) for room. It tries again with waits that double from 15 seconds up to 10 minutes. In a pool, process 0 keeps the clock and every process tries again or stops when it does. A wait ends early when `statvfs` shows more free bytes than at the last failed attempt, when process 0 receives SIGUSR1 (`kill -USR1 <pid>`, which the message prints), or when you press Enter at its terminal. With `wait=0` the save raises at once.
+
+`faults="raise"` ends the run at the first save that is short of room and deletes nothing.
+
 ## A run that outlives its Colab runtime
 
 A Colab runtime's disk goes with the runtime. Mounted Google Drive is a directory like any other to Dew, so a run that should resume on the next runtime keeps there what it cannot make again cheaply, and keeps the rest on the runtime's disk:
