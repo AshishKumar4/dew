@@ -15,6 +15,7 @@ import weakref
 from collections.abc import Callable, Hashable, Iterator, Sequence
 
 import jax
+from jax.tree_util import Partial
 import optax
 from jax._src import config as jax_config
 
@@ -229,6 +230,21 @@ class Weakly[Owner]:
 
     def __hash__(self) -> int:
         return hash((self._identity, self._function))
+
+
+_OWNERS: weakref.WeakKeyDictionary[Partial, object] = weakref.WeakKeyDictionary()
+"""Each bound draw's owner (`bound_draw`), alive while the value is: its structure holds it weakly."""
+
+
+def bound_draw(owner: object, function: Callable, **keywords) -> Partial:
+    """`function` bound to `owner` as one value a JIT takes (a `Partial` over `keywords`, its children, its
+    arguments): its structure holds `owner` weakly (`Weakly`), so a cache keyed by the structure past a fit
+    keeps none alive; the value keeps `owner` alive as the bound method did (`_OWNERS`), so a caller holding
+    the value alone (an initializer a factory returned, `Trainer.initial_state`'s given one) calls it
+    whatever else let `owner` go (row 17117)."""
+    bound = Partial(Weakly(owner, function), **keywords)
+    _OWNERS[bound] = owner
+    return bound
 
 
 def _held_in(key: Hashable | None) -> Iterator[Held]:

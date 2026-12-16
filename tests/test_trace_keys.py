@@ -345,6 +345,36 @@ def test_a_fit_lets_go_its_objective_and_the_executables_its_programs_compiled()
     assert (gone(), {name: after[name] - before[name] for name in names}) == (None, dict.fromkeys(names, 0))
 
 
+def test_an_initializer_kept_alone_keeps_its_objective_and_draws_what_the_objective_draws():
+    """An objective's initializer is a value its caller may keep alone, a factory's returned one: it keeps
+    its objective alive past the objective's other references, so it draws, and a trainer's start drawn from
+    it is, what an equal objective's own draws (row 17117), while its structure holds the objective weakly
+    (a fit's release, the test above)."""
+    import gc
+    import weakref
+
+    import optax
+
+    from dew.training import Trainer
+
+    def made():
+        objective = LMObjective(tiny(max_seq_len=16), 16)
+        return objective.initializer, weakref.ref(objective)
+
+    initializer, kept = made()
+    gc.collect()
+    assert kept() is not None
+    key = jax.random.key(0)
+    equal = LMObjective(tiny(max_seq_len=16), 16)
+    jax.tree.map(np.testing.assert_array_equal, initializer(key), equal.initializer(key))
+    trainer = Trainer(equal, optax.sgd(0.0), key=key)
+    jax.tree.map(np.testing.assert_array_equal, trainer.initial_state(initializer=initializer).variables,
+                 trainer.initial_state().variables)
+    del initializer
+    gc.collect()
+    assert kept() is None
+
+
 @pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
 def test_a_program_calls_the_host_wherever_a_branch_of_it_does(branch):
     """A program calls the host (`dew.nn.programs.calls_the_host`, which keeps a step's trace from being
