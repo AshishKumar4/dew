@@ -526,8 +526,16 @@ class Ring:
     full: jax.Ref
     consumed: jax.Ref
 
+    span = 1
+    """The steps a slot holds: one (a spanned ring's several, `mosaic_sm100.ScaleRing`)."""
+
     @property
     def stages(self) -> int:
+        """The walk's turns of the ring a rotation: its slots, a step's each."""
+        return self.slots
+
+    @property
+    def slots(self) -> int:
         """The ring's slots: its allocation's leading dimension."""
         return int(self.smem.shape[0])
 
@@ -724,8 +732,14 @@ def drain(rings: Iterable[Ring], end) -> None:
     `rings` it filled last, so no slot is freed (or reallocated) while a consumer still reads it, and every
     release is seen: the rings of a depth drained together (`drained`)."""
     rings = tuple(_lead(group) for group in held_together(_keyed(rings)))
-    for stages in sorted({ring.stages for ring in rings}):
-        drained(tuple(ring.consumed for ring in rings if ring.stages == stages), end, stages)
+    stepped = tuple(ring for ring in rings if ring.span == 1)
+    for stages in sorted({ring.stages for ring in stepped}):
+        drained(tuple(ring.consumed for ring in stepped if ring.stages == stages), end, stages)
+    # A spanned ring's slots turn once its `span` steps (`mosaic_sm100.ScaleRing`); no negation, which a
+    # warp's Mosaic lowering lacks.
+    for ring in rings:
+        if ring.span > 1:
+            drained((ring.consumed,), (end + ring.span - 1) // ring.span, ring.slots)
 
 
 def drained(barriers: Sequence, end, stages: int) -> None:

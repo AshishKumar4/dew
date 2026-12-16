@@ -1117,6 +1117,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """It taking `turns` accumulator turns (a tile's `turns`): itself at its own, else None."""
         return self if turns == self.turns else None
 
+    def spanned(self, span: int) -> "Family | None":
+        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`):
+        itself at one, a step's, else None."""
+        return self if span == 1 else None
+
     @property
     def register_step(self) -> int:
         """The allocator's registers per thread in one step (`multiprocessor.Multiprocessor.register_step`,

@@ -76,6 +76,7 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     ranged_refs,
     ranged_refused,
     rewrites,
+    spanned_refused,
     tgmm_prefetches,
 )
 from dew.nn.kernels.templates.gemm.pricing import Walk, alike, family_of, tgmm_walk, tile_columns, tile_rows
@@ -242,6 +243,7 @@ def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prolo
                    *scales, beside or None, tiles.splits > 1 or None)
     _mx_refused(mx_scales, tiles, family, transpose_rhs=k_major, plain=not exact_sums and not beside
                 and all(part is None for part in (prologue, step_scales, gather)))
+    spanned_refused(tiles, 0, None)  # its groups' steps are their rows': no span is a tile's
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,

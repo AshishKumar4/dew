@@ -254,6 +254,31 @@ def test_an_mxfp8_projection_on_a_b200_derives_the_pairs_256_column_tile_at_one_
     assert (pricing.tile_columns(config, family), config.turns) == (256, 1), config
 
 
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(generation_name):
+    """Row 16429: the 4B's MXFP8 up projection (2560 deep, twenty 128-deep steps) derives a tile whose rows'
+    scale ring holds a span of steps a slot (`Tiles.scale_span`, `MosaicMxGmm._spanned`: one copy a span
+    where a step's was two a step beside the operands'), a span of its steps at the ring's depth as derived
+    at a step a slot, the launch legal at it."""
+    from dew.nn.kernels import grouped_quantized
+    from dew.nn.kernels.templates import resources
+    from dew.nn.kernels.templates.gemm import pricing
+
+    product, shapes = _mxfp8_pair()
+    with generation.assumed(generation_name), tuning.seen() as launched:
+        jax.make_jaxpr(product)(*shapes)
+        [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
+                                     if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
+        target = generation.gpu_target()
+        assert config.scale_span > 1 and 2560 // config.block_k % config.scale_span == 0, config
+        assert op.legal(arguments, config, target), config
+        stepped = dataclasses.replace(config, scale_span=1)
+        [planned] = resources.plan([op.launch_of(arguments, stepped, target)],
+                                   pricing.family_of(stepped, jnp.float8_e4m3fn), target,
+                                   programs=stepped.programs)
+        assert planned.stages <= config.stages, (planned, config)
+
+
 def _exactly_summed():
     """The 4B's up projection (12,288 rows of 2560 into 9216) summed exactly: an fp32 output above the default
     precision (`product.declared`'s exact sums, each depth step's partial promoted apart, a running sum

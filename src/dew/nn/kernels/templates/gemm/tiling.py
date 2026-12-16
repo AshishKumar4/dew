@@ -55,7 +55,9 @@ class Tiles:
     (`mosaic_gpu.launched`); and the accumulator turns its launch holds where fewer than its family's
     (`turns`, `mosaic.Family.turned`: tcgen05's one, a tile's epilogue reading the turn the next tile's
     products then wait for, where tensor memory holds the tile's columns at one turn alone, as CUTLASS's
-    block-scaled 256-wide tiles take one accumulator stage; None, its family's)."""
+    block-scaled 256-wide tiles take one accumulator stage; None, its family's); and the steps a block-scaled
+    product's scale ring holds a slot of (`scale_span`, `mosaic.Family.spanned`: its rows' and matrix's scale
+    tiles of that many steps loaded by one copy each, row 16429; one, a step's)."""
     block_m: int
     block_n: int
     block_k: int
@@ -72,6 +74,7 @@ class Tiles:
     producers: resources.Producers = dataclasses.field(default_factory=resources.Producers)
     staging: tuple[int, int] | None = None
     turns: int | None = None
+    scale_span: int = 1
 
     @property
     def sharing(self) -> int:
@@ -103,6 +106,8 @@ class Tiles:
         if self.turns is not None and (self.turns >= family.turns or family.turned(self.turns) is None):
             raise ValueError(f"{self}: fewer accumulator turns than its bundle's, at a count it takes "
                              "(`mosaic.Family.turned`)")
+        if family.spanned(self.scale_span) is None:
+            raise ValueError(f"{self}: a scale span its bundle takes (`mosaic.Family.spanned`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
         if self.warpgroups > 1 and (self.share % family.role_rows or wide):
             # Each consumer's share of the rows is whole roles, and its columns at most one product's

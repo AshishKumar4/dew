@@ -24,20 +24,23 @@ from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTe
 
 def family_of(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> mosaic.Family:
     """The bundle a tile runs on: the one it names (`Tiles.family`, `bundles.named`) for `target` (the active
-    GPU `generation.gpu_target()` where None), at the accumulator turns the tile holds (`Tiles.turns`,
-    `mosaic.Family.turned`), specialized for a consumer's share of the tile's rows and the columns its
-    accumulators hold (`tile_columns`, `mosaic.Issuer.specialized`, rows 11885, 12011)."""
+    GPU `generation.gpu_target()` where None), at the accumulator turns and scale span the tile holds
+    (`turned`), specialized for a consumer's share of the tile's rows and the columns its accumulators hold
+    (`tile_columns`, `mosaic.Issuer.specialized`, rows 11885, 12011)."""
     family = turned(bundles.named(tiles.family, dtype, generation.gpu_target() if target is None else target),
                     tiles)
     if family is None:
-        raise ValueError(f"{tiles}: its bundle holds no {tiles.turns} accumulator turns")
+        raise ValueError(f"{tiles}: its bundle holds no {tiles.turns} accumulator turns or scale span "
+                         f"{tiles.scale_span}")
     return family.specialized(tiles.share, tile_columns(tiles, family))
 
 
 def turned(family: mosaic.Family, tiles: "Tiles") -> mosaic.Family | None:
-    """`family`, a tile's bundle, at the accumulator turns the tile holds (`Tiles.turns`,
-    `mosaic.Family.turned`): itself where the tile states none; None where it takes no such count."""
-    return family if tiles.turns is None else family.turned(tiles.turns)
+    """`family`, a tile's bundle, at the accumulator turns (`Tiles.turns`, `mosaic.Family.turned`) and the
+    scale span (`Tiles.scale_span`, `mosaic.Family.spanned`) the tile holds: itself where the tile states
+    neither; None where it takes no such count."""
+    turned = family if tiles.turns is None else family.turned(tiles.turns)
+    return None if turned is None else turned.spanned(tiles.scale_span)
 
 
 def tile_columns(tiles: "Tiles", family: mosaic.Family) -> int:
@@ -422,9 +425,11 @@ def merges(tiles: "Tiles", dtype, *, dense: bool, target: targets.GpuTarget | No
     partial (`tail.balanced`), where its registers hold the merge (`grouped_matmul._Mosaic.balanced`): a dense
     call of one product (`dense`), its products on one CTA (`not family.pairs_product`: Hopper's 2-CTA
     multicast cluster pairs two independent tiles and balances across cluster pairs), and its depth unsplit,
-    on a family that fixes a tile up across programs (`fixes_up`)."""
+    its steps no span of a scale ring's slots parts (`Tiles.scale_span` one), on a family that fixes a tile up
+    across programs (`fixes_up`)."""
     family = family_of(tiles, dtype, target)
-    return dense and tiles.splits == 1 and not family.pairs_product and fixes_up(tiles, dtype, target)
+    return (dense and tiles.splits == 1 and tiles.scale_span == 1 and not family.pairs_product
+            and fixes_up(tiles, dtype, target))
 
 
 def fixes_up(tiles: "Tiles", dtype, target: targets.GpuTarget | None = None) -> bool:

@@ -21,7 +21,7 @@ from ring_protocol import Event, Violation, _Splat, explore, programs
 from test_mosaic_toolkit import _multiplying
 
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import mosaic, mosaic_sm90, rings, swizzling
+from dew.nn.kernels.templates import mosaic, mosaic_sm90, mosaic_sm100, rings, swizzling
 
 BLOCK = (64, 64)
 
@@ -495,6 +495,108 @@ def test_the_gathered_programs_are_the_load_warps_own_gathers():
     [products] = [program for program in threads if any(event.kind == "product" for event in program)]
     assert [event.argument for event in products if event.kind == "product"] == [
         ((plain, step % 2), (gathered, step % 2)) for step in range(steps)]
+
+
+SCALED = ((128, 128), jnp.float8_e4m3fn)
+"""A block-scaled step's operand block: 128 rows (or K-major columns) of 128 depths, FP8."""
+
+
+SCALE_BLOCK = ((1, 1, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
+"""A block-scaled step's scales of 128 rows: one tile (`mosaic_sm100.scale_tiles`)."""
+
+
+@functools.cache
+def scaled_walk(stages: int, span: int, tiles: tuple):
+    """The tcgen05 family's persistent walk at `span` steps a scale ring's slot (`Tcgen05Rings.spanned`,
+    `mosaic_sm100.ScaleRing`): FP8 rows' and matrix's rings beside their scales' rings, each step's
+    block-scaled product (`Tcgen05Issuer.scaled_products`: its scale tiles copied to tensor memory, then the
+    product reading them) into one accumulator, the products' commit giving back each slot, its tiles' steps
+    `tiles` (each whole spans); each program, the epilogue warpgroup's and each of the issuing warpgroup's
+    warps', and the barriers' arrivals."""
+    family = mosaic_sm100.RINGS.spanned(span)
+    starts = [sum(tiles[:index]) for index in range(len(tiles))]
+    blocks = {"rows": SCALED, "matrix": SCALED, "a_scales": SCALE_BLOCK, "b_scales": SCALE_BLOCK}
+    accumulator = SCALED[0]
+
+    def body(rows_gmem, matrix_gmem, a_gmem, b_gmem, out):
+        del out
+
+        def scope(*, streams):
+            def schedule(index):
+                tile = index[0]
+                steps, start = tile_value(tile, tiles), tile_value(tile, starts)
+                views = {"rows": (rows_gmem, lambda step: (0, start + step)),
+                         "matrix": (matrix_gmem, lambda step: (0, start + step)),
+                         **mosaic_sm100.block_scale_views(a_gmem, b_gmem, lambda step: start + step,
+                                          span=span)}
+                return steps > 0, steps, views, tile
+
+            def issue(wg, tile, walk, *, active):
+                del wg, tile, active
+
+                def step(at, slots, carry, accumulators):
+                    del at
+                    (acc,) = accumulators
+                    return carry, (family.scaled_products(
+                        acc, slots["rows"], slots["matrix"].transpose((1, 0)),
+                        (slots["a_scales"], slots["b_scales"])),)
+
+                walk(step, None, (accumulator,))
+
+            family.persist(streams, (len(tiles),), schedule, issue, lambda *_, **__: None, consumers=1,
+                           axis="programs", outputs=(), interpret=False, accumulators=(accumulator,))
+
+        family.scoped(scope, streams=family.streams(blocks, stages, 1))
+
+    steps = max(sum(tiles), 1)
+    with generation.assumed("sm100"):
+        kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
+                               grid_names=("programs",), consumers=1, interpret=False, name="scaled_model")
+        # Spanned, each step its own axis (`mosaic_sm100.spanned_scales`).
+        split = (steps,) if span == 1 else (steps, 1)
+        operands = (*(jax.ShapeDtypeStruct((128, steps * 128), jnp.float8_e4m3fn) for _ in range(2)),
+                    *(jax.ShapeDtypeStruct((1, *split, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
+                      for _ in range(2)))
+        return programs(kernel, *operands, threads=2)
+
+
+SCALED_CASES = [(2, 1, (2,)), (2, 2, (2, 2)), (3, 2, (4,)), (2, 4, (4,)), (4, 4, (4, 0, 4))]
+"""A block-scaled walk's operand slots, its scale rings' steps a slot, and each persistent tile's steps (each
+whole spans, an empty tile among them)."""
+
+
+@pytest.mark.parametrize(("stages", "span", "tiles"), SCALED_CASES, ids=[
+    f"stages{stages}-span{span}-tiles{'-'.join(map(str, tiles))}" for stages, span, tiles in SCALED_CASES])
+def test_a_block_scaled_walk_of_spanned_scale_rings_holds_every_property_in_every_interleaving(stages, span,
+                                                                                               tiles):
+    """Row 16429: the tcgen05 family's block-scaled walk as the toolkit builds it, its scale rings holding
+    `span` steps a slot (`mosaic_sm100.ScaleRing`): each slot's scale tiles one copy a stream at its first
+    step, awaited there, each step's tiles copied into the step's tensor memory and read by its product, the
+    slot given back by the commit after its last step's product; every interleaving explored, each property
+    held: no copy into a slot (or a step's tensor memory) a product or scale copy still reads, no early or
+    missing arrival, every slot's last release seen by the producer's drain. Each slot is one copy of its
+    span's steps."""
+    threads, arrivals = scaled_walk(stages, span, tiles)
+    steps = sum(tiles)
+    loads = sum(event.kind == "load" for program in threads for event in program)
+    assert loads == 2 * steps + 2 * steps // span
+    assert explore(threads, arrivals) > 0
+
+
+def test_a_spanned_scale_slot_given_back_before_its_last_steps_copy_is_caught(monkeypatch):
+    """A block-scaled walk whose one scale slot of two steps (`mosaic_sm100.spanned_slots` held to one) is
+    given back at its span's first step, not its last: the producer's next span lands in the slot while the
+    span's second step's scale copy still reads it, which the checker catches (a copy unordered with the
+    read)."""
+    def early(self, turn):
+        commit, held = super(mosaic_sm100.ScaleRing, self).release, self._held(turn)
+        self._at(turn, 0, lambda: commit(held))
+
+    monkeypatch.setattr(mosaic_sm100, "spanned_slots", lambda stages, span: 1)
+    monkeypatch.setattr(mosaic_sm100.ScaleRing, "release", early)
+    threads, arrivals = scaled_walk.__wrapped__(4, 2, (4,))
+    with pytest.raises(Violation, match="unordered with product"):
+        explore(threads, arrivals)
 
 
 @pytest.mark.parametrize("early", [True, False], ids=["early-commit", "early-write"])

@@ -123,7 +123,13 @@ from dew.nn.kernels.templates.gemm.pricing import (
 )
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS, output_rows, row_unit
 from dew.nn.kernels.templates.gemm.tiling import GMM, GUARDED_GMM, Tiles
-from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, formed as formed_of, terms
+from dew.nn.kernels.templates.product import (
+    SCALE_DEPTH,
+    bf16_part_count,
+    block_format,
+    formed as formed_of,
+    terms,
+)
 
 APPROX_MATH = False
 """Whether a GEMM launch compiles its special functions in the hardware's approximate forms
@@ -235,6 +241,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     _gmm_forms_refused(tiles, family_of(tiles, dtype), k, n, mx_scales, step_scales,
                        parts=(prologue, epilogue, paired, scales), transpose_rhs=transpose_rhs,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
+    mx_scales = _spanned(tiles, k, mx_scales, dtype, block_n)
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
@@ -243,7 +250,9 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
-    can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
+    # A balanced tail splits a tile's steps between programs, which a spanned scale ring's slots never part.
+    can_balance = (dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
+                   and tiles.scale_span == 1)
     matrix_bytes = rhs.dtype.itemsize * (1 + len(formed or ()))
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, matrix_bytes), multiprocessors,
                        balanced=can_balance and balanced, stored=quantized.stored_bytes(dtypes, forms),
@@ -1259,6 +1268,31 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
                          f"({family.name}'s do not, or its call or {tiles} is not one it takes)")
 
 
+def spanned_refused(tiles: Tiles, depth: int, mx_scales) -> None:
+    """Dew: `gmm`'s and `tgmm`'s refusal of a tile whose block-scale rings hold several steps a slot
+    (`Tiles.scale_span`, `mosaic_sm100.ScaleRing`): but a block-scaled product's (`mx_scales`), unsplit, every
+    tile's steps of `depth` whole spans, so each slot's steps are one tile's, in order; a kernel gradient's
+    walk, whose groups' steps are their rows', none."""
+    span = tiles.scale_span
+    if span > 1 and (mx_scales is None or tiles.splits != 1 or depth % tiles.block_k
+                     or depth // tiles.block_k % span):
+        raise ValueError(f"{tiles}: a scale span of {span} steps a slot is a block-scaled product's, "
+                         f"unsplit, its {depth}-deep tiles' whole steps whole spans")
+
+
+def _spanned(tiles: Tiles, depth: int, mx_scales, dtype, columns: int):
+    """Dew: `gmm`'s block scales as its scale rings read them at the tile's span (`spanned_refused`): each
+    spanned stream's split into its steps (`mosaic_sm100.spanned_scales`), the rows' a CTA's tile of rows a
+    step, the matrix's its tiles of the `columns` the CTA's products hold."""
+    spanned_refused(tiles, depth, mx_scales)
+    if mx_scales is None or tiles.scale_span == 1:
+        return mx_scales
+    _, per = block_format(dtype)
+    rows = mosaic_sm100.SCALE_ROWS
+    return mosaic_sm100.spanned_scales(mx_scales, tiles.scale_span, (tiles.block_m // rows, columns // rows),
+                                       tiles.block_k // per // mosaic_sm100.SCALES_A_ROW)
+
+
 def _body_reads(tables: tuple, when, into, flagged: bool) -> tuple[tuple, tuple[bool, bool, bool]]:
     """Dew: what a `gmm` kernel's body reads of its scales', MX scales', gather and scatter tables and its
     matrix's formed parts (`tables`) and of a guarded walk's operands (`when`, `into`; `flagged`): their types
@@ -1670,7 +1704,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         scale_views = {} if mx_gmems is None else mosaic_sm100.block_scale_views(
             mx_gmems[0].at[pl.ds(group.block_start // 128, pair_rows.size // 128)],
             mx_gmems[1].at[group.matrix, pl.ds(column_tile * (columns // 128), columns // 128)],
-            lambda j: first + j, paired=True)
+            lambda j: first + j, paired=True, span=tiles.scale_span)
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
@@ -1731,7 +1765,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         matrices |= mosaic_sm100.block_scale_views(
             row_scales.at[pl.ds(row_start // 128, tiles.block_m // 128)],
             matrix_scales.at[group.matrix, pl.ds(column_tile * (tiles.block_n // 128), tiles.block_n // 128)],
-            lambda j: first + j)
+            lambda j: first + j, span=tiles.scale_span)
     # A side operand by group at the tile's group (`axes.at_group`), its groups' axis indexed away; a
     # gathered range's rows the rows' (`GatheredRange`).
     return {**rows_views, **matrices,

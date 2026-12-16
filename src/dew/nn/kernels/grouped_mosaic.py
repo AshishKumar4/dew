@@ -649,8 +649,36 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             if not self._admits(ba, staged, target):
                 return None
             tile = staged
+        if self.BLOCK_SCALED:
+            tile = self._spanned(ba, tile, target)
         with generation.as_target(target):
             return producers.settled(self, ba, tile, target)
+
+    def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
+        """`tile` at the widest scale span its walk takes for nothing (`Tiles.scale_span`, row 16429): a span
+        of its tiles' steps (`mosaic_gpu.spanned_refused`) whose launch plans as deep a ring
+        (`resources.plan`) and the call takes (`_admits`), where it balances no tail (`_balancing`, which a
+        span forgoes: `pricing.merges`). Each of its block-scale rings then copies a slot of the span's
+        steps at once, at the same depth and producer lead (`mosaic_sm100.spanned_slots`): fewer copies a
+        step, never more of anything, its saving the copies' fact (`Work.tma_copies`)."""
+        from .templates import resources
+        from .templates.gemm import pricing
+        from .templates.mosaic_sm100 import SCALE_SPANS
+
+        _, depth, _ = self._generated_extents(self._aligned(ba, target, config=None))
+        if depth is None or depth % tile.block_k or self._balancing(ba, tile, target) is not None:
+            return tile
+        steps = depth // tile.block_k
+        for span in sorted((span for span in SCALE_SPANS if span > 1 and steps % span == 0), reverse=True):
+            spanned = dataclasses.replace(tile, scale_span=span)
+            if not self._admits(ba, spanned, target):
+                continue
+            family = pricing.family_of(spanned, self._operand_dtype(ba), target)
+            planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
+                                     programs=spanned.programs)
+            if planned is not None and planned[0].stages >= tile.stages:
+                return spanned
+        return tile
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook
