@@ -1626,7 +1626,7 @@ def _compile_phases(
         """What the phases before `index`, ending at `ends`, trained: each its order's records from where a
         restart opened it (`shifts`), stepping by `ramp`'s stages there; the last onto the rest's once."""
         last, before = index - 1, ends[:index - 1]
-        begun = (before[-1] if before else 0) + (shifts[last] if last < len(shifts) else 0)
+        begun = (before[-1] if before else 0) + (shifts[last] if 0 <= last < len(shifts) else 0)
         return {} if not index else _consumed_by(
             resolved(last, before, ramp, shifts[:last]), source.pipelines[last], ends[last] - begun, ordered,
             trained_before(last, before, ramp, shifts[:last]), ramp=stages_from(ramp, begun))

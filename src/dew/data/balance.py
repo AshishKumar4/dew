@@ -21,7 +21,7 @@ import dataclasses
 import functools
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -243,8 +243,12 @@ class Delivered[Item](IndexedRows[Item]):
         length = len(self._rows)
         if length == sys.maxsize or not length % self._size:
             return None
-        return Ranges(tuple(min(self._size, length - int(self._order[slot]) * self._size)
+        return Ranges(tuple(min(self._size, length - self._batch(slot) * self._size)
                             for slot in range(len(self._order))))
+
+    def _batch(self, slot: int) -> int:
+        """The place among the rows' batches of the batch delivered `slot`th."""
+        return int(cast(int, self._order[slot]))
 
     def __len__(self) -> int:
         if self._slots is not None:
@@ -254,7 +258,7 @@ class Delivered[Item](IndexedRows[Item]):
     def record(self, index: int) -> Item | None:
         slots = self._slots
         slot, place = divmod(index, self._size) if slots is None else slots.locate(index)
-        return self._rows[int(self._order[slot]) * self._size + place]
+        return self._rows[self._batch(slot) * self._size + place]
 
 
 def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: int) -> pygrain.MapDataset:
@@ -307,14 +311,14 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
     """An elastic read's whole order of `rows` as `delivered`'s, a stream: chunks of `size` rows, which the
     stages after the batch that place its batches deliver as they would its batches, each chunk's rows again,
     each rows' counts held a row at a time where the stage holds a batch's (`Completed`)."""
-    from dew.data.lowering import _UNPLACED
+    from dew.data.lowering import _UNPLACED, _as_iter
 
     for at in (at for at in pipeline.after_batch if not isinstance(pipeline.stages[at], _UNPLACED)):
         stage = pipeline.stages[at]
         hold = build.held(pipeline, at) if isinstance(stage, Shuffle) else None
         units = rows if hold is None else Numbered(rows, reach=hold.reach)
         placed = build.stage(units.batch(size, batch_fn=list), stage, pipeline, over, at, counted=False)
-        rows = gx.FlatMapIterDataset(placed, _Rows(size))
+        rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))
         rows = rows if hold is None else Completed(rows, ROWS)
     return rows
 
@@ -334,7 +338,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
     dealing = Dealing(balance.steps, batch, () if over is None else over.ramp)
-    if dealing.ramp:
+    if over is not None and over.ramp:
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
         return WorkBalanced(rows, balance, dealing, field, shares=shares, shards=shards)
