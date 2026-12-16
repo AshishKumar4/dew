@@ -427,6 +427,17 @@ def _rows_of(array) -> P:
                for each, logical, size in zip(stated, laid, array.shape[:lead], strict=True)))
 
 
+def rows_mapped[R](local: Callable[..., R], *operands) -> R:
+    """`local(*operands)`, a map of a call's rows each to a row of its own (every operand's leading axis and
+    its results' its rows), on each shard of the rows as they lie on Explicit and Auto axes alike
+    (`_rows_of` of the first operand, the one boundary the top-k mask's and the packing's maps read), so
+    each device's call holds its own rows alone; on the Explicit axes alone (`row_shards`) where no
+    automatic axis is active."""
+    if not automatic_axes():
+        return row_shards(local, *operands)
+    return on_shards(local, P(_rows_of(operands[0])[0]), operands)
+
+
 def _packed_on_shards(chosen, groups, own, documents):
     """`packed_bits` of a selection (`selected_bits`' operands) on each shard of its rows where a mesh's
     automatic axes are active, its batch and queries split as they lie on Explicit and Auto axes alike

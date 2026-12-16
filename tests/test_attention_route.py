@@ -1095,3 +1095,20 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
     assert_as_exact(jax.jit(pulled("template", case)), jax.jit(pulled("reference", case)), draw,
                     f"template route causal {length} {jnp.dtype(dtype).name}", seeds=SEEDS,
                     truth_fn=_causal_truth(length), terms=_causal_terms(length))
+
+
+def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():
+    """A multi-token cached call naming no documents continues its row's last (row 17325): over a row whose
+    cache holds three documents (slots 0-2, 3-5, 6-9, the call's own keys at 8 and 9, two slots unfilled),
+    its documents (`cached_documents`) keep the cache's ascending ids with its padding last, as a packed
+    sequences' kernel reads them, so each of its queries sees its own document's keys up to its own slot
+    and none of the earlier documents' (`cross_document_mask`), where its earlier documents' keys read as
+    padding ahead of its own."""
+    from dew.nn.documents import cross_document_mask
+    from dew.nn.mixers.attention import cached_documents
+
+    kept = jnp.asarray([[1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 0, 0]])
+    held, slots = jnp.arange(12)[None] < 10, jnp.asarray([[8, 9]])
+    seen = cross_document_mask(cached_documents(slots, kept, held), causal=True, sliding_window=None)[:, 0]
+    expected = (kept[:, None, :] == 3) & (jnp.arange(12)[None, None, :] <= slots[:, :, None])
+    np.testing.assert_array_equal(seen, expected)
