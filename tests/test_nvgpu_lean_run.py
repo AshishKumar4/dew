@@ -54,9 +54,10 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
              distributions: tuple[str, ...] = ("jax-cuda12-plugin",)) -> tuple[Path, dict[str, str]]:
     """A checkout holding tools/nvgpu_lean_run.sh and cuda12 and cuda13 locks whose cuDNN is `version`, and
     the environment it runs in: an interpreter of its own whose packages are `distributions` alone (the CPU
-    lock's CUDA 12 plugin by default), this machine's cache under `tmp_path`, and a stand-in uv on the PATH
-    that lays out the wheel it is asked for (its libraries under nvidia/cudnn/lib, recorded) and logs each
-    call (uv.log) with its requirements (uv-<n>.txt)."""
+    lock's CUDA 12 plugin by default), the user's cache unwritable (a file where it goes: a launch writes in
+    its own caches alone, row 17205), and a stand-in uv on the PATH that lays out the wheel it is asked for
+    (its libraries under nvidia/cudnn/lib, recorded) and logs each call (uv.log) with its requirements
+    (uv-<n>.txt)."""
     tools, locks, bin_, env = tmp_path / "tools", tmp_path / "locks", tmp_path / "bin", tmp_path / "env"
     for made in (tools, locks, bin_):
         made.mkdir(exist_ok=True)
@@ -85,8 +86,9 @@ printf 'Metadata-Version: 2.1\\nName: %s\\nVersion: %s\\n' "$name" "${{spec#*==}
 echo 'nvidia/cudnn/lib/libcudnn.so.9,,' > "$info/RECORD"
 """)
     (bin_ / "uv").chmod(0o755)
+    (tmp_path / "user-cache").write_text("")
     environ = {**os.environ, "PATH": f"{bin_}:{env / 'bin'}:{os.environ['PATH']}",
-               "XDG_CACHE_HOME": str(tmp_path / "home"), "NVGPU_LEAN_TOOLS": str(tmp_path / "cuda")}
+               "XDG_CACHE_HOME": str(tmp_path / "user-cache"), "NVGPU_LEAN_TOOLS": str(tmp_path / "cuda")}
     for name in ("NVGPU_LEAN_HOME", "PYTHONPATH", "VIRTUAL_ENV"):
         environ.pop(name, None)
     return tools / "nvgpu_lean_run.sh", environ
@@ -116,7 +118,7 @@ mkdir {tmp_path}/other && tar xzf {tmp_path}/b.tgz -C {tmp_path}/other && mv -T 
                          env=environ, capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr
     assert ran.stdout.split() == ["first", "first"]
-    assert sorted(path.name for path in cache.iterdir()) == [published.name]
+    assert sorted(path.name for path in cache.iterdir() if "bundle" in path.name) == [published.name]
 
 
 def test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library_path_and_anew_for_a_new_pin(
@@ -148,7 +150,7 @@ def test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library
     assert first == again and first.endswith(":/elsewhere") and bumped != first
     for path in (first, bumped):
         lib = Path(path.split(":")[0])
-        assert lib.is_relative_to(tmp_path / "home") and (lib / "libcudnn.so.9").is_file(), path
+        assert lib.is_relative_to(tmp_path / "cache") and (lib / "libcudnn.so.9").is_file(), path
 
 
 LIB, ENGINES = "nvidia/cudnn/lib/libcudnn.so.9", "nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9"
@@ -215,7 +217,7 @@ def given_its_own(tmp_path: Path, path: str, preload: Path, major: int) -> None:
     """The runner installed the plugin's cuDNN (the CUDA `major` lock's entry) into this machine's cache and
     put it first on both paths: the plugin preloads the very directory the library path finds first."""
     assert path.endswith(":/elsewhere") and Path(path.split(":")[0]) == preload
-    assert preload.is_relative_to(tmp_path / "home") and (preload / "libcudnn.so.9").is_file()
+    assert preload.is_relative_to(tmp_path / "cache") and (preload / "libcudnn.so.9").is_file()
     assert f"nvidia-cudnn-cu{major}==9.27.0.42" in (tmp_path / "uv-1.txt").read_text()
 
 
@@ -313,7 +315,7 @@ def test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries(tmp_path, 
     installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
     dist, = importlib.metadata.distributions(path=[str(site)])
     read, hashed = [], cudnn.sha256
-    monkeypatch.setattr(cudnn, "STAMPS", tmp_path / "stamps")
+    monkeypatch.setenv("NVGPU_LEAN_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr(cudnn, "sha256", lambda path: read.append(path.name) or hashed(path))
     lib = site / "nvidia/cudnn/lib"
     assert cudnn.owns(dist, lib) and sorted(read) == sorted(Path(file).name for file in (LIB, ENGINES))
