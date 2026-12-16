@@ -220,6 +220,8 @@ pub struct Clocked {
     pub fence: Option<(f64, f64)>,
     pub store: Option<(f64, f64)>,
     pub store_reduce: Option<(f64, f64)>,
+    /// A TMA `gather4`'s fixed seconds and seconds a row; None where unmeasured.
+    pub gather: Option<(f64, f64)>,
 }
 
 /// Named provenance entry recording origin and subject SKU for a target fact.
@@ -330,6 +332,10 @@ impl TargetSpec {
 
     pub fn store_reduce_latency(&self) -> Option<(f64, f64)> {
         self.clocks().store_reduce
+    }
+
+    pub fn gather_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().gather
     }
 
     pub fn fence_latency(&self) -> Option<(f64, f64)> {
@@ -895,6 +901,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -916,6 +923,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1007,6 +1015,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         fence: Some((47e-9, 5.2e-12)),
                         store: Some((32.5e-9, 15.8e-12)),
                         store_reduce: Some((36.7e-9, 19.74e-12)),
+                        gather: None,
                     },
                 ),
                 (
@@ -1021,6 +1030,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         fence: None,
                         store: None,
                         store_reduce: None,
+                        gather: None,
                     },
                 ),
             ]);
@@ -1103,6 +1113,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1141,6 +1152,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: Some((82.3e-9, 9.50e-12)),
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1167,6 +1179,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: Some((82.3e-9 * B200_CLOCKS, 9.50e-12 * B200_CLOCKS)),
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1211,6 +1224,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }

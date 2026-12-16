@@ -137,6 +137,9 @@ class TargetCatalogRow(TypedDict):
             tuple[float, float] | None,
             tuple[float, float] | None,
             tuple[float, float] | None,
+            tuple[float, float] | None,
+            tuple[float, float] | None,
+            tuple[float, float] | None,
         ],
     ]
     int8_triton_gemm: bool
