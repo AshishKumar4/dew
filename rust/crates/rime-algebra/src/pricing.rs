@@ -14,6 +14,7 @@ use rime_facts::op_work::{
     product_mode_rules,
 };
 use rime_facts::FactsError;
+use rime_facts::exact::ExactSum;
 use rime_facts::work::{
     Chain, PricedTarget, Rate, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add,
     chained, grouped_for_flags, multiplied, parallel_chains, path, spanned, step_latency,
@@ -21,10 +22,10 @@ use rime_facts::work::{
 };
 
 use crate::engine::AlgebraError;
-use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
+use crate::extract::{ExtractGraph, MultiLevelCost, UNCHOSEN};
 use crate::rules::{CONTRACTED_MUL, bound_as};
 
-/// Order-independent exact `Work` + `extra` accumulator built on `ExactSum` (Shewchuk 1997).
+/// Order-independent exact `Work` + `extra` accumulator built on `ExactSum`.
 ///
 /// Guarantees exact summation of arbitrary integer or floating counts across chosen DAG nodes
 /// regardless of traversal order, and strict subset monotonicity (`A ⊆ B => work(A) <= work(B)`)
@@ -169,47 +170,11 @@ struct ExactWorkAcc {
     bulk_reductions: ExactSum,
     control: ExactSum,
     extra: ExactSum,
-    finish_scratch: ExactSum,
     span: f64,
     max_chain_secs: f64,
 }
 
 impl ExactWorkAcc {
-    /// Pre-reserves Shewchuk overflow capacity once per evaluator so repeated candidate
-    /// evaluations remain strictly allocation-free even beyond 8-limb expansions.
-    fn with_overflow_cap(cap: usize) -> Self {
-        let mut acc = Self::default();
-        if cap > 0 {
-            acc.flops.reserve_overflow(cap);
-            acc.operations.reserve_overflow(cap);
-            acc.exponentials.reserve_overflow(cap);
-            acc.conversions.reserve_overflow(cap);
-            acc.device_bytes.reserve_overflow(cap);
-            acc.l2_bytes.reserve_overflow(cap);
-            acc.shared_bytes.reserve_overflow(cap);
-            acc.tf32_flops.reserve_overflow(cap);
-            acc.fp8_flops.reserve_overflow(cap);
-            acc.nvfp4_flops.reserve_overflow(cap);
-            acc.nvfp4_k96_flops.reserve_overflow(cap);
-            acc.kernels.reserve_overflow(cap);
-            acc.kept_bytes.reserve_overflow(cap);
-            acc.integer_operations.reserve_overflow(cap);
-            acc.integer_multiply_adds.reserve_overflow(cap);
-            acc.fused_multiply_adds.reserve_overflow(cap);
-            acc.issue_excess.reserve_overflow(cap);
-            acc.shuffles.reserve_overflow(cap);
-            acc.global_reductions.reserve_overflow(cap);
-            acc.partial_reductions.reserve_overflow(cap);
-            acc.whole_reductions.reserve_overflow(cap);
-            acc.pair_reductions.reserve_overflow(cap);
-            acc.bulk_reductions.reserve_overflow(cap);
-            acc.control.reserve_overflow(cap);
-            acc.extra.reserve_overflow(cap);
-            acc.finish_scratch.reserve_overflow(cap);
-        }
-        acc
-    }
-
     #[inline]
     fn reset(&mut self) {
         self.flops.reset();
@@ -281,34 +246,33 @@ impl ExactWorkAcc {
 
     #[inline]
     fn finish_scalars(&mut self) -> (ScalarWork, f64, f64, f64) {
-        let scratch = &mut self.finish_scratch;
         let sw = ScalarWork {
-            flops: self.flops.finish_with_scratch(scratch),
-            operations: self.operations.finish_with_scratch(scratch),
-            exponentials: self.exponentials.finish_with_scratch(scratch),
-            conversions: self.conversions.finish_with_scratch(scratch),
-            device_bytes: self.device_bytes.finish_with_scratch(scratch),
-            l2_bytes: self.l2_bytes.finish_with_scratch(scratch),
-            shared_bytes: self.shared_bytes.finish_with_scratch(scratch),
-            tf32_flops: self.tf32_flops.finish_with_scratch(scratch),
-            fp8_flops: self.fp8_flops.finish_with_scratch(scratch),
-            nvfp4_flops: self.nvfp4_flops.finish_with_scratch(scratch),
-            nvfp4_k96_flops: self.nvfp4_k96_flops.finish_with_scratch(scratch),
-            kernels: self.kernels.finish_with_scratch(scratch),
-            kept_bytes: self.kept_bytes.finish_with_scratch(scratch),
-            integer_operations: self.integer_operations.finish_with_scratch(scratch),
-            integer_multiply_adds: self.integer_multiply_adds.finish_with_scratch(scratch),
-            fused_multiply_adds: self.fused_multiply_adds.finish_with_scratch(scratch),
-            issue_excess: self.issue_excess.finish_with_scratch(scratch),
-            shuffles: self.shuffles.finish_with_scratch(scratch),
-            global_reductions: self.global_reductions.finish_with_scratch(scratch),
-            partial_reductions: self.partial_reductions.finish_with_scratch(scratch),
-            whole_reductions: self.whole_reductions.finish_with_scratch(scratch),
-            pair_reductions: self.pair_reductions.finish_with_scratch(scratch),
-            bulk_reductions: self.bulk_reductions.finish_with_scratch(scratch),
-            control: self.control.finish_with_scratch(scratch),
+            flops: self.flops.finish(),
+            operations: self.operations.finish(),
+            exponentials: self.exponentials.finish(),
+            conversions: self.conversions.finish(),
+            device_bytes: self.device_bytes.finish(),
+            l2_bytes: self.l2_bytes.finish(),
+            shared_bytes: self.shared_bytes.finish(),
+            tf32_flops: self.tf32_flops.finish(),
+            fp8_flops: self.fp8_flops.finish(),
+            nvfp4_flops: self.nvfp4_flops.finish(),
+            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
+            kernels: self.kernels.finish(),
+            kept_bytes: self.kept_bytes.finish(),
+            integer_operations: self.integer_operations.finish(),
+            integer_multiply_adds: self.integer_multiply_adds.finish(),
+            fused_multiply_adds: self.fused_multiply_adds.finish(),
+            issue_excess: self.issue_excess.finish(),
+            shuffles: self.shuffles.finish(),
+            global_reductions: self.global_reductions.finish(),
+            partial_reductions: self.partial_reductions.finish(),
+            whole_reductions: self.whole_reductions.finish(),
+            pair_reductions: self.pair_reductions.finish(),
+            bulk_reductions: self.bulk_reductions.finish(),
+            control: self.control.finish(),
         };
-        let extra = self.extra.finish_with_scratch(scratch);
+        let extra = self.extra.finish();
         (sw, self.span, self.max_chain_secs, extra)
     }
 }
@@ -594,11 +558,6 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         } else {
             None
         };
-        let overflow_cap = if node_works.len() > 8 {
-            node_works.len().min(64)
-        } else {
-            0
-        };
         Self {
             prepared,
             node_works,
@@ -608,12 +567,8 @@ impl<'a> RegionRawWorkEvaluator<'a> {
             chains_scratch: Vec::new(),
             sorted_nodes_scratch: Vec::new(),
             can_prune: cert.monotone_and_certifiable,
-            main_acc: ExactWorkAcc::with_overflow_cap(overflow_cap),
-            seq_acc: if spec.schedule == PriceSchedule::Carry {
-                ExactWorkAcc::with_overflow_cap(overflow_cap)
-            } else {
-                ExactWorkAcc::default()
-            },
+            main_acc: ExactWorkAcc::default(),
+            seq_acc: ExactWorkAcc::default(),
             failed: PricingFailure::default(),
         }
     }
@@ -772,11 +727,6 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         } else {
             None
         };
-        let overflow_cap = if node_works.len() > 8 {
-            node_works.len().min(64)
-        } else {
-            0
-        };
         let n_cls = graph.num_classes;
         Self {
             graph,
@@ -788,7 +738,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             chains_scratch: Vec::new(),
             sorted_nodes_scratch: Vec::new(),
             can_prune: cert.monotone_and_certifiable,
-            acc: ExactWorkAcc::with_overflow_cap(overflow_cap),
+            acc: ExactWorkAcc::default(),
             span_dp: vec![0.0; n_cls],
             seen_epoch: vec![0u32; n_cls],
             epoch: 0,
@@ -1427,8 +1377,8 @@ impl RegionPriceSpec {
         Ok(())
     }
 
-    /// Sums exact `Work` over unique `chosen_nodes` using `ExactWorkSum` (order-independent
-    /// Shewchuk expansion) and divides by hardware rates ONCE.
+    /// Sums exact `Work` over unique `chosen_nodes` using `ExactWorkSum` (order-independent and
+    /// exact) and divides by hardware rates ONCE.
     pub fn sum_nodes_to_cost(
         &self,
         node_works: &[(Work, bool, f64)],

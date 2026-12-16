@@ -89,6 +89,13 @@ axiom core.f64.F64.INFINITY : Result F64
 @[rust_const "core::f64::{f64}::NEG_INFINITY"]
 axiom core.f64.F64.NEG_INFINITY : Result F64
 
+/-- [core::f64::{f64}::to_bits]:
+    Source: '/rustc/library/core/src/num/f64.rs', lines 1099:4-1099:37
+    Name pattern: [core::f64::{f64}::to_bits]
+    Visibility: public -/
+@[rust_fun "core::f64::{f64}::to_bits"]
+axiom core.f64.F64.to_bits : F64 → Result Std.U64
+
 /-- [core::num::{i64}::saturating_mul]:
     Source: '/rustc/library/core/src/num/int_macros.rs', lines 2224:8-2224:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 462:4-481:5
     Name pattern: [core::num::{i64}::saturating_mul]

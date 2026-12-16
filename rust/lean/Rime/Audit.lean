@@ -3,6 +3,7 @@ import Rime.Facts.Wave
 import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
+import Rime.Facts.Exact
 import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
@@ -228,6 +229,28 @@ def guarantees : List Guarantee := [
     domain := "every code: u16" },
   { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
     domain := "every TargetSm" },
+  -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
+  { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
+    domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
+  { entry := `rime_facts.exact.ExactSum.reset, proof := `Rime.Facts.exact_reset_spec
+    domain := "every sum: back to the empty one" },
+  { entry := `rime_facts.exact.ExactSum.add, proof := `Rime.Facts.exact_add_spec
+    domain := "every sum and x: f64: a finite x's exact count of 2^-1074 added to the limbs modulo \
+      2^2176; any other x added in IEEE arithmetic to the non-finite sum"
+    trusts := [`core.f64.F64.to_bits] },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_finish_spec
+    domain := "every sum: the limbs' two's-complement count of 2^-1074 rounded once to nearest, \
+      ties to even (overflowing to an infinity), an exact zero to +0; the non-finite sum where it \
+      is not finite" },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_spec
+    domain := "fewer than 2^77 summands added in order from new(): the nearest f64, ties to \
+      even, to their exact sum, +0 for an exact zero; the IEEE sum of the summands that are not \
+      finite where there are any" },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_perm
+    domain := "fewer than 2^77 summands from new(): any permutation of them finishes the same" },
+  { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_le
+    domain := "fewer than 2^77 finite non-negative summands from new(): a sub-multiset of them, \
+      in any order, finishes no larger" },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"

@@ -18,7 +18,7 @@ use thiserror::Error;
 
 use crate::ast::RulesetSpec;
 use crate::extract::{
-    ExactExtraction, ExactSum, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK,
+    ExactExtraction, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK,
     Level, MultiLevelCost, SparseMilpBase, extract_exact_dag_monotone_slice, extract_greedy_dag,
     extract_greedy_dag_with, extract_greedy_dag_with_choices, extract_multiple_with,
     prune_and_check_acyclic, reconstruct_term_dag,
@@ -37,6 +37,7 @@ use crate::scan_rules::{
     declare_token_language, token_affine_ruleset,
 };
 use rime_facts::FactsError;
+use rime_facts::exact::ExactSum;
 use rime_facts::work::{Work, step_latency};
 
 /// Canonical immutable built-in `RulesetSpec` catalogue initialized once per process (zero per-call
