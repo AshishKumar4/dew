@@ -427,6 +427,44 @@ def answered(identity):
     yield Answered()
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("declared", [True, False], ids=["scheduler", "custom"])
+@pytest.mark.parametrize("reward_kl", [0.0, 0.5])
+def test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_reference(reward_kl, declared):
+    """A GRPO run whose state its step's device does not hold (on another device, as a host run keeps it on
+    its CPU companion): its rollout copies onto that device, and admits beside what it holds, the variables
+    always and the average (`TrainState.ema`, the frozen reference) where it reads it: the scheduler's where
+    its reward pays the reward-side reference penalty (`RolloutScheduler.reads_reference`, `reward_kl` > 0),
+    a rollout of the run's own stating nothing always, as before; an average no rollout reads stays where the
+    run keeps it (row 17180: every rollout copied and charged it)."""
+    from dew.training.rollout import on_devices, referenced
+
+    model = decoder()
+    # A loss-side KL (`beta`) keeps the average whether or not the reward reads it.
+    objective = GRPOObjective(model, seq_len=7, beta=0.1, reward_kl=reward_kl)
+    if declared:
+        params = nn.unbox(objective.init(jax.random.key(0)))
+        rollout = RolloutScheduler.episodes(
+            TextGeneration(model, params), answered, lambda episode: 1.0, objective=objective,
+            max_prompt_tokens=4, max_new_tokens=4, max_turns=1, groups=2,
+            sampling=Sampling(temperature=1.2, eos_token_ids=(3, 7), pad_token_id=12))
+    else:
+        def rollout(state, batch, key, **options):
+            return batch
+    state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
+    device, apart = jax.devices()[:2]
+    state = jax.device_put(state, jax.sharding.SingleDeviceSharding(apart))
+    assert state.ema is not None
+    mesh = jax.sharding.Mesh(np.array([device]), ("data",))
+    policy, _, held = on_devices(state, jax.random.key(0), mesh, reference=referenced(rollout, objective))
+    variables, ema = (sum(leaf.nbytes for leaf in jax.tree.leaves(tree)) for tree in (state.variables,
+                                                                                    state.ema))
+    copied = reward_kl > 0 or not declared
+    assert held[device][0] == variables + (ema if copied else 0), (held, variables, ema)
+    assert jax.tree.leaves(policy.variables)[0].sharding.device_set == {device}
+    assert jax.tree.leaves(policy.ema)[0].sharding.device_set == ({device} if copied else {apart})
+
+
 def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does():
     """A native episodes rollout (`RolloutScheduler.episodes`) trains a GRPO objective as a sampled one
     does (one policy, `_trained_by`): reading its ratio at `sampling_temperature` 0.7, its packed proximal

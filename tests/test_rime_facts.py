@@ -364,7 +364,8 @@ def test_native_work_pricing_schedules_and_persistence_seams() -> None:
 
 def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
     """Zero-cost primitive classification is owned exclusively by Rust (no Python FREE table).
-    Verifies all 50 formerly-FREE primitive objects (including `gpu.async_load_tmem_p` -> `"async_load"`)
+    Verifies all 50 formerly-FREE primitive objects and a TPU core's rotation (`roll`, an XLU rearrangement as
+    a transpose is) (including `gpu.async_load_tmem_p` -> `"async_load"`)
     and qualifies a real traced Blackwell SM100 accumulator read through `emission.emitted`."""
     h100 = generation.gpu_target("NVIDIA H100 80GB HBM3")
     f32_arr = jax.ShapeDtypeStruct((128,), jnp.float32)
@@ -403,6 +404,7 @@ def test_rust_free_primitives_and_traced_sm100_tmem_load() -> None:
         pallas_prims.program_id_p,
         pallas_prims.get_global_p,
         tpu_prims.dma_wait_p,
+        tpu_prims.roll_p,
         state_prims.get_p,
         state_prims.swap_p,
         gpu_core_prims.layout_cast_p,

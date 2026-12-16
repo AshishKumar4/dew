@@ -1385,12 +1385,12 @@ def test_a_compile_refusing_the_joined_tiles_steps_the_derivation_down(kernel):
         assert trained[0] == trained[1], (first, stepped)
 
 
-def own_reverse(tiles: mainloop.Tiles, bound, target) -> mainloop.Tiles:
-    """`tiles` with their training call's reverse walk on the device's own bundle (`template.bundle`),
-    whatever issuer its derivation priced it at (`Mosaic._issued`): a ladder stepping its producer, which
-    the walk moves on a producer-fed issuer alone (a B200's reverse walk priced on mma.sync moves none)."""
-    own = template.bundle(target, template._dtype(bound)).name
-    return template._issuing(tiles, mainloop.Issuers((("recurrence_reverse", own),)), training=True)
+def own_walks(op, bound, target) -> mainloop.Tiles:
+    """The call's tiles derived with its walks on the device's own bundle (`Mosaic._derived_on`'s candidate
+    of `template.bundle`), its other launches issued as `Mosaic._issued` prices them: a ladder stepping a
+    walk's producer, which a walk takes on a producer-fed issuer alone (a B200's walks derived on mma.sync
+    move none)."""
+    return op._issued(bound, op._derived_on(bound, target, mainloop.Issuers(), {}), target)
 
 
 def refused_ladder(identity: str, bound, tiles: mainloop.Tiles, kernels) -> list[mainloop.Tiles]:
@@ -1436,7 +1436,7 @@ def test_a_launch_spilling_at_every_rung_refuses_the_tiles_that_plan_it_alike(ta
         # A shorter chunk can start with a deeper states ring. Each shallower ring can fit more
         # states programs, changing their producers' caps. The reverse walk has no ring and must
         # retain the same plan and starting cap through all the depths the tuner offers.
-        tiles = own_reverse(template.MOSAIC.derived(bound, target), bound, target)
+        tiles = own_walks(template.MOSAIC, bound, target)
         while tiles.stages != 2:
             step = tiles.stages - 1 if tiles.stages > 2 else 2
             wanted = dataclasses.replace(template._base(tiles), stages=step)
@@ -2214,17 +2214,21 @@ def _reverse_walk_certified(op=None) -> list:
     return _step_certified('sm100', 1, packed=False, op=op)
 
 
-class PastItsTop(type(template.MOSAIC)):
+class OwnWalks(type(template.MOSAIC)):
+    """The template with its walks derived on the device's own bundle (`own_walks`): a B200's reverse walk on
+    tcgen05, its producer's ladder the one a certification walks."""
+
+    def derived(self, ba, target):
+        return own_walks(self, ba, target)
+
+
+class PastItsTop(OwnWalks):
     """The template unstarted (no `Mosaic._started`), its ladders' first rung one that spills (its reverse
     walk's producer at 232 beside two resident programs, raised past their entry share of 128, its consumer
-    left 24), its reverse walk on the device's own bundle (`own_reverse`)."""
+    left 24), its walks on the device's own bundle (`OwnWalks`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
-
-    def derived(self, ba, target):
-        tiles = super().derived(ba, target)
-        return None if tiles is None else own_reverse(tiles, ba, target)
 
     def rungs(self, ba, config):
         from dew.nn.kernels.templates import resources
@@ -2254,12 +2258,15 @@ def assert_a_start_certifies_each_kernel_at_most_twice(certified: list) -> None:
 
 
 @lowers('sm100')
-def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice():
-    """The 4B training step on a compile-only B200 (`_reverse_walk_certified`): every kernel certified at most
-    twice, none kept spilled: its reverse walk, spilling at its least, starts at its consumers' statement's
-    share (`Mosaic._started`) and holds there, its ladder's foot far below."""
-    certified = _reverse_walk_certified()[0]
-    assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
+@pytest.mark.parametrize('walks', ['derived', 'tcgen05'])
+def test_a_b200_training_steps_start_certifies_each_kernel_at_most_twice(walks):
+    """The 4B training step on a compile-only B200 (`_reverse_walk_certified`), its walks where its
+    derivation takes them (`Mosaic.derived`) and on tcgen05 (`OwnWalks`): every kernel certified at most
+    twice, none kept spilled; on tcgen05 its reverse walk, spilling at its least, starts at its consumers'
+    statement's share (`Mosaic._started`) and holds there, its ladder's foot far below."""
+    certified = _reverse_walk_certified(OwnWalks() if walks == 'tcgen05' else None)[0]
+    if walks == 'tcgen05':
+        assert certified[0].config.producers.of('recurrence_reverse') is not None, certified[0].config
     assert_a_start_certifies_each_kernel_at_most_twice(certified)
 
 

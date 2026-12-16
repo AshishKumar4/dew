@@ -1219,6 +1219,13 @@ def projected_over_a_scalar(x, w, scale):
     return (product * jax.jit(lambda scale: 0.5 / scale)(scale)).astype(jnp.bfloat16)
 
 
+def projected_from_widened_rows(x, w, term):
+    """A float32 projection at the highest precision of bf16 rows widened before it (a router's logits), its
+    product bare, the third operand unread."""
+    del term
+    return jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+
+
 def projected_with_its_matrix(x, w, term):
     """`projected_with_a_float32_term` whose term is its own matrix laid onto the rows, the third operand
     unread."""
@@ -1230,7 +1237,8 @@ def projected_with_its_matrix(x, w, term):
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
-                                                 ("Auto", "column bias"), ("Auto", "scalar")])
+                                                 ("Auto", "column bias"), ("Auto", "scalar"),
+                                                 ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
 def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
     """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
     leaves to the partitioner or places Explicit (a step-level product under fully sharded data
@@ -1240,11 +1248,13 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
-    region mapped; and an epilogue scaling by a traced scalar's reciprocal formed in a call, which the
-    launch's analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped. Rewritten
-    as it traces, which a derivative may follow, it is not mapped: its
-    transpose would round the matrix's gradient on each device before pooling them, and its gradients are
-    the program's as written."""
+    region mapped; an epilogue scaling by a traced scalar's reciprocal formed in a call, which the launch's
+    analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped; and a B300's bare
+    fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening
+    the launch's prologue, `fused_gemm.Analysis.widened`, its selector deciding it alone), the region
+    mapped. Rewritten
+    as it traces, which a derivative may follow, it is not mapped: its transpose would round the matrix's
+    gradient on each device before pooling them, and its gradients are the program's as written."""
     from flax import linen as nn
     from jax.extend.core import jaxpr_as_fun
     from jax.sharding import AxisType, NamedSharding
@@ -1258,8 +1268,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     x, w, _, drawn = draw()
     rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
     layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
-             "scalar": projected_over_a_scalar,
-             "column bias": projected_with_a_column_bias}.get(term, projected_with_a_float32_term)
+             "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
+             "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows
+             }.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
     if term in ("rows", "flat"):
         added = added.reshape(-1 if term == "flat" else (2, 128, 256))
@@ -1269,8 +1280,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         w, added = w[:, :128], added[0, :128]
     if term == "scalar":
         added = jnp.float32(4.0)
+    if term.startswith("widened"):
+        w = w.astype(jnp.float32)
+    if term == "widened 8-bit rows":
+        x = x.astype(jnp.float8_e5m2)
     operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
-    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
+    # Widened rows on a B300, whose launches multiply an fp32 product as its operands' bf16 parts.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.assumed("sm103" if term.startswith("widened") else "sm90"),
           generation.chosen(grouped_matmul="mosaic")):
         closed = jax.make_jaxpr(layer)(*operands)
         with generation.routes() as found, tuning.seen() as launches:
@@ -1281,7 +1298,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
-    if term in ("rows", "flat", "column bias", "scalar"):
+    if term.startswith("widened"):
+        # Each device's launches count its bf16 or 8-bit rows one part, computed in fp32: their terms walk
+        # the rows once for each of the matrix's three parts, never against a widened copy's three parts.
+        tokens = [observed.arguments.arguments["tokens"].shape for observed in launches
+                  if "tokens" in observed.arguments.arguments]
+        assert {rows for rows, _ in tokens} == {128}, tokens
+        assert sum(depth for _, depth in tokens) == 3 * x.shape[-1], tokens
+    if term in ("rows", "flat", "column bias", "scalar", "widened rows", "widened 8-bit rows"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
     if term in ("rows", "column bias"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
@@ -1298,7 +1322,15 @@ def exact_products_over_a_scalar(x, scale, *matrices):
             for w in matrices]
 
 
-def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
+def narrow_products_over_a_scalar(x, scale, *matrices):
+    """Projections of bf16 rows by bf16 matrices into float32, each dividing its product by a step's traced
+    scalar: the rows read by the product as its map holds them, no operation between."""
+    return [jnp.einsum("sk,kn->sn", x, w, preferred_element_type=jnp.float32) / scale for w in matrices]
+
+
+@pytest.mark.parametrize("placed", ["set mesh", "map alone", "map alone on fewer SMs", "unchecked map",
+                                    "nested map"])
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
     compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
@@ -1307,29 +1339,64 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
     last's. Each launch past a block's first few ships to a lowering worker
     (`templates.lowering_workers`), whose identity of it traces the epilogue at its sides' types, the
     scalar typed on the map's manual mesh: within the map's context, as the call's own trace took it
-    (`programs.within_map`), never under the step's own, so no worker raises on it and leaves its launch
-    to the process's own thread, and the process reads each kernel a worker lowered under its own key."""
+    (`programs.within_map`), never under the step's own, each operand varying as the call's
+    (`replay.as_mapped`): each shipped launch's recipe pickled, no raise, no fallback to the process's own
+    thread; each kernel a worker lowered read back by the process under that kernel's own key, and each the
+    process kept already read by the worker under the process's key. On the mesh set as JAX's concrete one,
+    or the map alone (on B300s of fewer multiprocessors than the canonical one's too, which the captured
+    launches' replay and the workers both lower over, never the generation's canonical GPU), or a map
+    checking no variance (`check_vma=False`, which certification replays as its
+    call's trace recorded it), or one checking none within the fsdp map's check (bf16 projections reading the
+    rows as the outer map holds them, varying over fsdp still, which certification seeds at its map's
+    boundary, the launch traced under the call's own check), each of rows of its own (which one process
+    names apart from another's), named in the context its call's were."""
     from jax.sharding import NamedSharding
     from kernel_compile import certifying_aside_afresh, compiling_for
 
     import dew
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import kept_lowerings
     from dew.training import MeshSpec
 
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
+    fewer = {"multiprocessors": 144} if placed == "map alone on fewer SMs" else {}
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2, **fewer))
     whole = NamedSharding(mesh, P())
-    typed = (jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
+    rows = {"set mesh": 128, "map alone": 192, "map alone on fewer SMs": 384, "unchecked map": 256,
+            "nested map": 320}[placed]
+    nested = placed == "nested map"
+    typed = (jax.ShapeDtypeStruct((2 * rows, 512) if nested else (2, rows, 512), jnp.bfloat16,
+                                  sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
-             *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
-    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`): each launch certified on
-    # the mesh its program's call runs on.
-    with (compiling_for("sm103", mesh), jax.set_mesh(mesh),
+             *(jax.ShapeDtypeStruct((512, width), jnp.bfloat16 if nested else jnp.float32, sharding=whole)
+               for width in (32, 48, 64)))
+    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
+    # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
+    # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
+    # (`report._certifying_placement`). `jax.set_mesh` sets the mesh as it is made: made within the block,
+    # after `compiling_for`, whose exit would restore it past the block if made first.
+    around = (contextlib.nullcontext if placed.startswith("map alone")
+              else functools.partial(jax.set_mesh, mesh))
+    with (compiling_for("sm103", mesh), around(),
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as found):
-        dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
-                              out_specs=P("fsdp"))).lower(*typed)
+          generation.routes() as found, kept_lowerings.watched() as ledger):
+        mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
+                                   out_specs=P("fsdp"))
+        if nested:
+            within = jax.shard_map(narrow_products_over_a_scalar, in_specs=P(), out_specs=P(),
+                                   axis_names={"tensor"}, check_vma=False)
+            program = mapped(within, axis_names={"fsdp"})
+        else:
+            program = mapped(exact_products_over_a_scalar, check_vma=placed != "unchecked map")
+        dew.jit(program).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
-    assert told["workers/shipped"] and not told["workers/failed"] and not told["lowerings/unshared"], told
+    # Each launch past the block's first few (a later region's scalar epilogue's among them) shipped, its
+    # recipe pickled, lowered by a worker: none raised, none unkeyed, none fell back to the process's own
+    # thread. Each kernel a worker made read back by the process under that kernel's own key; each it read
+    # where the process's directory held it one the process lowered or read under that key itself.
+    assert told["workers/shipped"] and not told["workers/unshipped"] and not told["workers/failed"], told
+    assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
+    assert ledger.made | ledger.taken, (told, ledger)
+    assert ledger.made <= ledger.read and ledger.taken <= ledger.read | ledger.kept, (told, ledger)
 
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])

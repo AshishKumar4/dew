@@ -90,6 +90,7 @@ from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
+from dew.checkpoints._legacy import inverse, legacy_renames, rekeyed_fields
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -121,7 +122,7 @@ from dew.checkpoints._published import (
     swept,
 )
 from dew.checkpoints._replicas import Grid, _covered, _from_replicas, _zeros
-from dew.checkpoints._room import Room, need, settled, written
+from dew.checkpoints._room import Room, landed, need, written
 from dew.checkpoints._state_trees import (
     TreePath,
     _at,
@@ -954,6 +955,10 @@ class Checkpoints:
         self.skipped: list[int] = []
         self.needed: dict[int, int] = {}
         self._said = 0
+        # The steps whose saves last settled skipped for room: the one outcome every wait, recovery and
+        # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
+        # where `skipped` is the history a run reports.
+        self._lacking: set[int] = set()
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
@@ -1430,6 +1435,9 @@ class Checkpoints:
         else:
             snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
         persistent = self._open()
+        # The save in flight before it settled first (`_room.landed`), as Orbax's own save would raise its
+        # failure where it waits for it.
+        landed(self)
         self._project()
         if isinstance(state, Mapping):
             profiles, state_tree, frozen, deltas = None, snapshot.tree, {}, {}
@@ -1469,6 +1477,7 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending, self._unlanded = step, (step, self._writing)
+        self._lacking.discard(step)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         with self._storage():
@@ -1533,7 +1542,7 @@ class Checkpoints:
         # is taken, so the run's next wait or close still cuts to it.
         self._deleted()
         plan, self._plan = self._plan, None
-        persistent.wait_until_finished()
+        landed(self)
         newest, roles = plan
         cuts: dict[str, list[str]] = {}
         doomed: list[epath.Path] = []
@@ -2173,10 +2182,16 @@ class Checkpoints:
         typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
         held: dict[str, dict] | None = None
+        renames: dict[tuple[str, ...], dict[str, str]] = {}
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
+            # Each leaf an earlier Dew wrote under another name asked, placed, read and decoded under the name
+            # the step holds it by (an average's byte planes among them), the whole read handed back under the
+            # template's names once (row 17119).
             state_tree = _state_tree(template, stored)
+            renames = legacy_renames(state_tree, metadata)
+            state_tree = rekeyed_fields(state_tree, renames)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2232,7 +2247,7 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = self._with_frozen(dict(restored), frozen, held)
+        restored = rekeyed_fields(self._with_frozen(dict(restored), frozen, held), inverse(renames))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:
@@ -2398,9 +2413,13 @@ class Checkpoints:
         attempted(self._closing(), primary=raised)
 
     def _closing(self) -> list[tuple[str, Callable[[], None]]]:
-        """The steps that close the open managers, which this forgets: each one's wait, then each
-        one's close."""
+        """The steps that close the open managers, which this forgets: each one's wait, the persistent save
+        in flight settled as every wait on it is (`_room.landed`), the local writer's failure raised; then
+        each one's close."""
         opened = [writer for writer in (self._manager, self._local_manager) if writer is not None]
+        local = self._local_manager
+        waits = [*([("Checkpoint wait", lambda: landed(self))] if self._manager is not None else []),
+                 *([("Checkpoint wait", local.wait_until_finished)] if local is not None else [])]
 
         def detached():
             self._manager, self._local_manager, self._pending, self._unlanded = None, None, None, None
@@ -2410,8 +2429,7 @@ class Checkpoints:
         # The projection reads the run's steps through its own manager (`_complete`), so it runs attached.
         cut = ([] if self._manager is None else [("Checkpoint projection", self._project)])
         cut.append(("Checkpoint deletion", self._deleted))
-        return [*(("Checkpoint wait", writer.wait_until_finished) for writer in opened),
-                ("Checkpoint compiles ahead", ahead_done), *cut,
+        return [*waits, ("Checkpoint compiles ahead", ahead_done), *cut,
                 ("Checkpoint detach", detached), *(("Checkpoint close", writer.close) for writer in opened)]
 
     def wait(self) -> None:
@@ -2422,19 +2440,13 @@ class Checkpoints:
         """
         with region("checkpoint.wait"):
             # The persistent save in flight settled by its own writer's failure alone: one short of room is
-            # skipped, every process alike (`_room.settled`); the local writer's and the compiles' raised.
-            landing = None
-            if self._manager is not None:
-                try:
-                    self._manager.wait_until_finished()
-                except Exception as failure:
-                    landing = failure
+            # skipped, every process alike (`_room.landed`); the local writer's and the compiles' raised.
             local = self._local_manager
             try:
                 attempted([*([("Checkpoint wait", local.wait_until_finished)] if local is not None else []),
                            ("Checkpoint compiles ahead", ahead_done)])
             finally:
-                settled(self, landing)
+                landed(self)
             self._pending = None
             self._project()
 
@@ -2452,8 +2464,9 @@ class Checkpoints:
         return unsaid
 
     def lost(self, step: int) -> bool:
-        """Whether step `step`'s save was skipped for room (`skipped`), a save of it in flight landed first,
-        every process alike: a run's last step, saved before the run knew it was its last, saved again."""
+        """Whether step `step`'s save, as it last settled, was skipped for room (`_lacking`), a save of it in
+        flight landed first, every process alike: a run's last step, saved before the run knew it was its
+        last, saved again."""
         if self._unlanded is not None and self._unlanded[0] == step:
             self.wait()
-        return step in self.skipped
+        return step in self._lacking

@@ -1467,7 +1467,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
         field = work_field(stage.balance, pipeline)
         places = WorkBalancedRows(places, rows, stage.balance, stage.size, field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
-                           pipeline.after_batch)
+                           pipeline.after_batch, counted=False)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
@@ -1807,7 +1807,7 @@ def _training_reader(
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             build.batch,
             named,
             build.loading,
@@ -1817,7 +1817,7 @@ def _training_reader(
         )
     else:
         opened = _PerShare(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             named,
             resume,
             stop_seconds=build.loading.stop_seconds,
