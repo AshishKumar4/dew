@@ -19,6 +19,7 @@ import errno
 import logging
 import os
 import select
+import shutil
 import signal
 import sys
 import threading
@@ -43,15 +44,22 @@ MARGIN = 64 << 20
 
 FULL = (errno.ENOSPC, errno.EDQUOT)
 
+POSIX = os.name == "posix"
+"""Whether this platform states a directory's inodes (`os.statvfs`), has SIGUSR1 and selects on a terminal's
+input (`waking`)."""
+
 
 class Room:
-    """The room a directory holds, as `os.statvfs` states it: the bytes an unprivileged writer may take
-    (`f_bavail * f_frsize`), the inodes it may take (`f_favail`) and the inodes the filesystem has
-    (`f_files`); None for a directory no local filesystem holds (a bucket's). A test passes a double."""
+    """The room a directory holds: the bytes an unprivileged writer may take (`shutil.disk_usage`'s free,
+    `statvfs`'s `f_bavail * f_frsize` on POSIX), and on POSIX the inodes it may take (`f_favail`) and the
+    inodes the filesystem has (`f_files`), 0 of both elsewhere (none stated, none short); None for a
+    directory no local filesystem holds (a bucket's). A test passes a double."""
 
     def held(self, directory: str) -> tuple[int, int, int] | None:
         if "://" in directory:
             return None
+        if not POSIX:
+            return shutil.disk_usage(directory).free, 0, 0
         stat = os.statvfs(directory)
         return stat.f_bavail * stat.f_frsize, stat.f_favail, stat.f_files
 
@@ -61,20 +69,30 @@ def need(tree) -> int:
     return sum(leaf.nbytes for leaf in jax.tree.leaves(tree) if isinstance(leaf, (jax.Array, np.ndarray)))
 
 
-def short(error: BaseException | None, room: tuple[int, int, int] | None, size: int) -> bool:
-    """Whether a save of `size` bytes failed (`error`) for room: no space or quota among its causes, or its
-    directory's `room` short of the save beside `MARGIN`, or of inodes."""
+STORAGE = (ValueError, RuntimeError, OSError)
+"""What a storage write's failure is raised as where it names no errno: TensorStore's and Orbax's wrapping
+of a write's status (`ValueError`, `RuntimeError`), or an `OSError` stating none."""
+
+
+def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] | None], size: int) -> bool:
+    """Whether a save of `size` bytes still to write failed (`error`) for room: an errno among its causes
+    says, no space or quota alone (any other, a permission or a read-only filesystem, is no want of room);
+    where none names one, a storage write's failure (`STORAGE`) of a save that had begun writing (`size`)
+    with its directory's `room` short of the save beside `MARGIN`, or of inodes. Any other failure (a
+    `TypeError` serializing, a save refused before its first write) is none."""
     if error is None:
         return False
-    seen, cause = set(), error
+    seen, cause, named = set(), error, []
     while cause is not None and id(cause) not in seen:
         seen.add(id(cause))
-        if isinstance(cause, OSError) and cause.errno in FULL:
-            return True
+        if isinstance(cause, OSError) and cause.errno is not None:
+            named.append(cause.errno)
         cause = cause.__cause__ or cause.__context__
-    if room is None:
+    if named:
+        return any(code in FULL for code in named)
+    if not isinstance(error, STORAGE) or size <= 0 or (held := room()) is None:
         return False
-    free, inodes, files = room
+    free, inodes, files = held
     return free < size + MARGIN or (files > 0 and inodes == 0)
 
 
@@ -82,7 +100,7 @@ def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: in
     """The failure of a save of `size` bytes where any process's failed for room (`short`), every process
     told alike: this process's own, or where it saved, a peer's said; None where every process saved. An
     error of any other kind, this process's or a peer's, is raised."""
-    verdict = "room" if short(error, checkpoints.room.held(checkpoints.directory), size) else (
+    verdict = "room" if short(error, lambda: checkpoints.room.held(checkpoints.directory), size) else (
         "other" if error is not None else None)
     verdicts = from_every_process(verdict)
     if "other" in verdicts:
@@ -222,7 +240,8 @@ def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
             if jax.process_index() == 0:
                 say(f"The run's last checkpoint, step {step}, finds {checkpoints.directory} full "
                     f"({_free(checkpoints)} bytes free of the {checkpoints._writing} it writes): tried again "
-                    f"in {min(delay, left):.0f} s, at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter")
+                    f"in {min(delay, left):.0f} s"
+                    + (f", at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter" if POSIX else ""))
                 waiting(min(delay, left))
             # Every process meets process 0 here, past its wait, before Orbax's save meets them at barriers
             # of a shorter patience than a wait's.
@@ -246,13 +265,13 @@ def holds(checkpoints: Checkpoints, size: int) -> bool:
 def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
     """A wait of a run's last save for room (`waited`): what process 0 calls with the seconds to wait, which
     ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1,
-    or on Enter where the process's input is a terminal. Every process takes SIGUSR1's handler while it
-    waits, so a signal sent to any process ends no process; the main thread alone may take one, which it
-    gives back."""
+    or on Enter where the process's input is a terminal, both on POSIX (`POSIX`: no other platform has the
+    signal, nor selects on its input). Every process takes SIGUSR1's handler while it waits, so a signal
+    sent to any process ends no process; the main thread alone may take one, which it gives back."""
     asked = threading.Event()
-    main = threading.current_thread() is threading.main_thread()
+    main = POSIX and threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
-    terminal = sys.stdin is not None and sys.stdin.isatty()
+    terminal = POSIX and sys.stdin is not None and sys.stdin.isatty()
 
     def wait(seconds: float) -> None:
         held = _bytes(checkpoints)

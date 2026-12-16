@@ -155,6 +155,23 @@ def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write
     assert skip.needed > base, (skip.needed, base)
 
 
+@pytest.mark.parametrize("failure", [
+    lambda step: PermissionError(errno.EACCES, f"Permission denied writing step {step}"),
+    lambda step: OSError(errno.EROFS, f"Read-only file system writing step {step}"),
+    lambda step: TypeError(f"step {step}'s state holds a leaf no handler serializes")])
+def test_a_save_failing_for_no_want_of_room_on_a_full_disk_ends_the_run_untouched(tmp_path, failure):
+    """A save that fails for a permission, a read-only filesystem or a leaf it cannot serialize, on a disk
+    stating no room at all, is no full disk (`_room.short`: an errno says what failed, and a failure no
+    storage write raises names no room): the run ends with its own error, no step deleted or skipped."""
+    directory = str(tmp_path / "run")
+    checkpoints = Quoted(directory, scheduled({3: 1}), failure, room=Stated(0), keep=10)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    with pytest.raises((OSError, TypeError)) as raised:
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+    assert type(raised.value) is type(failure(3))
+    assert checkpoints.refused == [3] and checkpoints.skipped == [] and checkpoints.committed() == [1, 2]
+
+
 def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tmp_path):
     """A run's last save refused for its quota (EDQUOT) while its filesystem states room to spare, as a
     quota leaves it: its wait for room is not ended by the stated room, which never grew, so within a
