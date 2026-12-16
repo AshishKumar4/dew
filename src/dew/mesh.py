@@ -221,8 +221,10 @@ def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
     """Return the spec that `rules` give, on `mesh`, an array of `shape` whose dimensions `axes` names.
 
     `rules` and `mesh` default to the ones in context. A mesh axis of size 1
-    shards nothing, and a manual axis belongs to the `shard_map` in context,
-    so both are dropped from the rules before they are read. Such an axis
+    shards nothing, a manual axis belongs to the `shard_map` in context, and
+    the sequence axis splits no sequence of a run kept whole
+    (`dew.nn.sharding.whole`, whose `sequence_shards` read 1), so each is
+    dropped from the rules before they are read. Such an axis
     claims no dimension, and a name whose rule named only such axes takes
     its next rule. With no tensor axis, 'mlp' passes its tensor rule to
     fsdp. A rule whose axes do not divide its dimension evenly cannot split
@@ -235,10 +237,14 @@ def logical_spec(axes: LogicalAxes, shape: tuple[int, ...], *,
     """
     rules = axis_rules() if rules is None else rules
     mesh = jax.sharding.get_abstract_mesh() if mesh is None else mesh
+    # A run kept whole places no operand over the sequence axis (an attention map's queries, keys and
+    # values among them), as its attention exchanges no sequence (row 17061).
+    whole = _cache.WHOLE.value
 
     def splitting(assignment: MeshAxes) -> tuple[str, ...]:
         return tuple(axis for axis in mesh_axes(assignment)
-                     if axis not in mesh.manual_axes and mesh.shape.get(axis, 1) > 1)
+                     if axis not in mesh.manual_axes and mesh.shape.get(axis, 1) > 1
+                     and not (whole and axis == SEQUENCE_AXIS))
 
     # A rule of None keeps its name whole and stands; one whose axes all
     # split nothing is dropped. `stored` names those whose first rule left
