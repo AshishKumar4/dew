@@ -12,7 +12,7 @@ import pytest
 from arm_arithmetic import drawn_on_the_host
 from jax.sharding import Mesh
 from memory_blend_matrix import portable as blend_portable
-from reference_error import assert_as_exact, equations, with_gradients
+from reference_error import assert_as_exact, assert_fp32_reduction_bound, equations, with_gradients
 from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
@@ -168,7 +168,7 @@ SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24
          "composed": 32, "gates": 8, (25, 9000): 8, "module": 8, "per shard": 8, "c53 rms_norm": 8,
          "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 5": 32, "blend 64": 32, "blend 1000": 32,
          "injected 31": 64, "injected 1000": 32, "collapsed 4 x 31": 64, "collapsed 4 x 1000": 32,
-         "collapsed 4 x 4": 64, "collapsed 1 x 31": 64}
+         "collapsed 4 x 4": 64, "collapsed 1 x 31": 64, "collapsed staged": 8}
 """Each shape's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`: the fewest for which
 XLA compared with itself resolves the factor in every output and gradient (on armada)."""
 
@@ -512,12 +512,15 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
             ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
 
 
-def test_a_collapsed_norm_refuses_a_mesh_that_splits_its_streams_or_features():
-    """The read's norm takes each row's mean square over its whole features from every stream: a mesh
-    splitting the streams' features would hand each shard part of each row, whose own mean squares no shard
-    sums, and one splitting the streams themselves part of each read, so either is refused before any
-    launch; a split of the tokens alone runs."""
+def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():
+    """The read's norm takes each row's mean square over its whole features from every stream (row 17025):
+    a mesh splitting the streams' features or the streams themselves moves the split onto the tokens, each
+    shard normalizing whole rows, and places the read and its norm back as XLA's read is placed, its tokens
+    and features as the streams' were; a split of the tokens runs as placed, as does a split of the
+    features beside an Auto axis."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
 
     mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
 
@@ -531,11 +534,73 @@ def test_a_collapsed_norm_refuses_a_mesh_that_splits_its_streams_or_features():
         with jax.sharding.use_abstract_mesh(mesh):
             return jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16), *operands)
 
-    for split in (PartitionSpec(None, None, "tp"), PartitionSpec(None, "tp", None)):
-        with pytest.raises(ValueError):
-            run(split)
-    read, normed = run(PartitionSpec("tp", None, None))
-    assert read.shape == normed.shape == (8, 256), (read, normed)
+    for split, placed in ((PartitionSpec(None, None, "tp"), PartitionSpec(None, "tp")),
+                          (PartitionSpec(None, "tp", None), PartitionSpec(None, None)),
+                          (PartitionSpec("tp", None, None), PartitionSpec("tp", None))):
+        read, normed = run(split)
+        assert read.shape == normed.shape == (8, 256), (split, read, normed)
+        assert read.sharding.spec == normed.sharding.spec == placed, (split, read.sharding, normed.sharding)
+    # An Explicit split of the features beside an Auto batch axis the read's logical axes name: the map
+    # places the weights as the rows, no reshard naming the Auto axis.
+    mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    features = NamedSharding(mixed, PartitionSpec(None, None, None, "tensor"))
+    operands = (jax.ShapeDtypeStruct((8, 16, 4, 256), jnp.bfloat16, sharding=features),
+                jax.ShapeDtypeStruct((8, 16, 4), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())),
+                jax.ShapeDtypeStruct((256,), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(mixed):
+        read, normed = jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL), *operands)
+    assert read.shape == normed.shape == (8, 16, 256), (read, normed)
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_collapsed_norm_split_along_its_features_computes_as_on_one_device():
+    """The read and its norm, and every gradient, on two devices whose Explicit mesh splits the streams'
+    features: what one device computes, each row normalized by its whole mean square (row 17025), bitwise
+    but the weight's gradient, whose rows' terms the two devices sum in another order."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    (streams, pre, scale), seed = collapsed_operands((1, 8, 4, 256), jnp.bfloat16)
+    fused = joined(fused_collapsed(1e-6, jnp.bfloat16))
+
+    def step(streams, pre, scale):
+        out, pull = jax.vjp(fused, streams, pre, scale)
+        return out, pull(seed)
+
+    alone = jax.jit(step)(streams, pre, scale)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+    with jax.set_mesh(mesh):
+        split = jax.jit(step)(
+            jax.device_put(streams, NamedSharding(mesh, PartitionSpec(None, None, None, "tp"))),
+            jax.device_put(pre, NamedSharding(mesh, PartitionSpec())),
+            jax.device_put(scale, NamedSharding(mesh, PartitionSpec())))
+    (out, (dstreams, dpre, dscale)), (out_alone, (dstreams_alone, dpre_alone, dscale_alone)) = split, alone
+    for got, want in ((out, out_alone), (dstreams, dstreams_alone), (dpre, dpre_alone)):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    # Each row's term summed on its device, then across the two: fp32 sums of eight rows' terms, each the
+    # norm's cotangent times its normalized read, reassociated.
+    read = np.asarray(out_alone[..., :256], np.float64).reshape(-1, 256)
+    normalized = read / np.sqrt(np.mean(read ** 2, axis=-1, keepdims=True) + 1e-6)
+    terms = np.asarray(seed[..., 256:], np.float64).reshape(-1, 256) * normalized
+    assert_fp32_reduction_bound(dscale, dscale_alone, np.sum(np.abs(terms), axis=0), terms=len(terms))
+
+
+def test_a_collapsed_norms_wide_rows_are_read_once_staged():
+    """A hyper-connected 8192-wide model's read and its norm at the four-warp row config, lowered for an
+    H100 (row 17026): its forward stages each row's four streams, side by side as they lie (`1 x 4 * 8192`
+    bf16, 64 KiB), as its sum reads them, so its map reads them back from shared memory, not from device
+    memory a second time; interpreted on a CPU, the staged launch is on par with XLA's collapse then norm."""
+    specs = (jax.ShapeDtypeStruct((1, 256, 4, 8192), jnp.bfloat16),
+             jax.ShapeDtypeStruct((1, 256, 4), jnp.float32), jax.ShapeDtypeStruct((8192,), jnp.float32))
+    with generation.assumed("sm90"), tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 4)}):
+        found = traced(fused_collapsed(1e-6, jnp.bfloat16), *specs)
+    stages = {getattr(var.aval, "shape", None) for equation in found for var in equation.invars}
+    assert (1, 4 * 8192) in stages, sorted(shape for shape in stages if shape and len(shape) == 2)
+    with generation.assumed("sm90", interpreted=True), tuning.pinned(
+            {norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 4)}):
+        compare((joined(collapsed_read(1e-5, jnp.bfloat16)), joined(fused_collapsed(1e-5, jnp.bfloat16)),
+                 joined(collapsed_read(1e-5, jnp.float64))),
+                functools.partial(collapsed_operands, (1, 2, 4, 8192), jnp.bfloat16),
+                ("read", "streams", "pre", "scale"), SEEDS["collapsed staged"], site=" staged")
 
 
 @pytest.mark.parametrize("name", ["sm90", "sm100"])

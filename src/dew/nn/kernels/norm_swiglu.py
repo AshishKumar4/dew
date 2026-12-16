@@ -75,7 +75,15 @@ from ..precision import (
     rounded_to,
     twice_scaled,
 )
-from ..sharding import automatic_axes, excess_axes, explicit_spec, manual_map, on_shards, summed_to
+from ..sharding import (
+    automatic_axes,
+    excess_axes,
+    explicit_spec,
+    manual_map,
+    on_shards,
+    summed_to,
+    whole_along,
+)
 from . import generation, tuning
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement, select
@@ -355,8 +363,7 @@ def _shard_spec(axes, first) -> jax.sharding.PartitionSpec | None:
 
 
 def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.sharding.PartitionSpec] | None:
-    """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`), a collapsed norm's streams
-    alike (`collapsed_rms_norm`, `[..., parts, H]` -> `[..., H]`), on a split mesh from
+    """`(in_spec, out_spec)` for `packed_swiglu` (`[..., 2, H]` -> `[..., H]`) on a split mesh from
     `gate_up`'s explicit sharding or logical `axes` (`_shard_spec`), or None if unplaced, rank < 2, or an
     Explicit axis splits the pair axis `-2` (row 822): a caller of the kernel's own whose pair a mesh axis
     splits, as the gated product makes it whole before either product reads it
@@ -1277,8 +1284,8 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
     its arithmetic in XLA. The forward reads each stream once and writes the read beside its norm, no pass of
     the read's own; the reverse takes the read's own cotangent into the norm's pass and forms the streams'
     (each its weight times the read's) and `pre`'s (each stream times the read's, summed over the features)
-    in that launch. `axes` the read's logical axes; a mesh splitting the streams' own axis is refused, as the
-    packed product's pair is (`_packed_specs`). Differentiated as `stream_rms_norm` is."""
+    in that launch. `axes` the read's logical axes; a mesh splitting the streams or their features runs each
+    shard on whole rows (`_on_whole_rows`). Differentiated as `stream_rms_norm` is."""
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
                                                                      epilogue=epilogue)
 
@@ -1297,15 +1304,34 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
                  _realized(forward, _typed(backward, parameters=1)))
     if not automatic_axes():
         return local(streams, pre, scale)
-    specs = _packed_specs(axes, streams)
-    # Each shard's rows whole along the streams and their features, whose mean squares the norm takes.
-    entries = (*specs[0], *(None,) * streams.ndim)[:streams.ndim] if specs is not None else ()
-    if specs is None or any(entry is not None for entry in entries[-2:]):
-        raise ValueError(f"a mesh splits a collapsed norm's streams {streams.shape} along their own axis or "
-                         f"features (placed {None if specs is None else specs[0]}), or no named logical axes "
-                         f"or explicit placement states them: its rows' mean squares are each row's whole")
-    in_spec, out_spec = specs
-    return on_shards(local, in_spec, (streams, pre, _widened(scale)), {2}, out_specs=(out_spec, out_spec))
+    return _on_whole_rows(local, streams, pre, scale, axes)
+
+
+def _on_whole_rows(local, streams, pre, scale, axes):
+    """`local(streams, pre, scale)` on each shard of whole rows (`collapsed_rms_norm`'s): each token's streams
+    and their features whole on one device, as a row's mean square reads them. An Explicit split of either
+    moves onto the tokens' last axis (a sequence's) where it divides it, else gathers (`whole_along`), the
+    weights placed as the rows, each output placed back as XLA's read places it, the streams' tokens and
+    features as they were; an automatic one, named by the read's logical `axes`, gathers them where the map
+    reads them."""
+    lead, placed = streams.ndim - 2, explicit_spec(streams)
+    if placed is not None:
+        onto = lead - 1 if lead else None
+        streams = whole_along(whole_along(streams, lead + 1, onto=onto), lead, onto=onto)
+    spec = _shard_spec(None if not axes else (*axes[:-1], None, axes[-1]), streams)
+    if spec is None:
+        raise ValueError(f"a mesh splits a collapsed norm's streams {streams.shape} that no named logical "
+                         f"axes or explicit placement states")
+    # The map places the weights as the rows (`manual_map` reshards an operand its Explicit axes place
+    # otherwise), never a reshard of the call's own: an Auto axis beside them takes none.
+    entries = (*spec, *(None,) * streams.ndim)[:lead]
+    rows, out = jax.sharding.PartitionSpec(*entries, None, None), jax.sharding.PartitionSpec(*entries, None)
+    outputs = on_shards(local, rows, (streams, pre, _widened(scale)), {2}, out_specs=(out, out))
+    if placed is None:
+        return outputs
+    given = (*placed.spec, *(None,) * streams.ndim)[:streams.ndim]
+    back = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*given[:lead], given[-1]))
+    return tuple(jax.sharding.reshard(each, back) for each in outputs)
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,

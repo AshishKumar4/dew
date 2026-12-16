@@ -762,8 +762,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     size, width = x.shape[0], x.shape[1] // parts
     spread = tuple(_spread(array, size, width, role, parts)
                    for array, role in zip(arrays, roles, strict=True))
-    # The operands a row's tiles read, whose rows a program stages; a value a row is read alone.
-    rowed = [array for array, (_, scalar, _) in zip(arrays, spread, strict=True)
+    # The operands a row's tiles read, whose rows a program stages (a parted one's parts side by side); a
+    # value a row is read alone.
+    rowed = [(array, parts if parted else 1)
+             for array, (_, scalar, parted) in zip(arrays, spread, strict=True)
              if array is not None and not scalar]
     reverse = statistics is not None
     partial = reverse and weight is not None
@@ -806,10 +808,10 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
                 *(outputs.output(jnp.float32, m) for _ in range(along)), side)
 
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,
-    # its map reading them back, where they fit beside the reduction's scratch.
-    # A parted row's sources are read again where its row takes several tiles: none staged.
-    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct and parts == 1 else None
-    staged = tuple(staged_row(width, a.dtype) for a in rowed) if family is not None else ()
+    # its map reading them back, where they fit beside the reduction's scratch; a parted source's row its
+    # parts' columns side by side, as it lies.
+    family = bundles.of(target.generation, jnp.bfloat16, scoped=True) if direct else None
+    staged = tuple(staged_row(width * n, a.dtype) for a, n in rowed) if family is not None else ()
     staging = family is not None and width > columns and _fits(family, target, staged)
     # A forward row too wide for one CTA's shared memory split over a pair where the GPU runs pairs, each
     # CTA staging its half and the pair's total handed between them (`across.total_across_pair`, QuACK's
@@ -818,7 +820,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     scratch = staged if staging else ()
     if (family is not None and not staging and not interpret and statistics is None and not along
             and width % (2 * columns) == 0 and target.architecture.cluster >= 2):
-        halves = (*(staged_row(width // 2, a.dtype) for a in rowed),
+        halves = (*(staged_row(width // 2 * n, a.dtype) for a, n in rowed),
                   *across.pair_totaling(PAIRED_TILE).values())
         scratch = halves if _fits(family, target, halves) else ()
     paired = bool(scratch) and not staging
@@ -937,13 +939,24 @@ class _Reduction:
             mask = (at[0] < self.size) & (at[1] < self.width)
             statistic = None if saved is None else triton.load(saved.at[row], mask=row < self.size, other=1)
 
+        def loaded(ref, place, stage, column: int | jax.Array):
+            # A warpgroup's tile of `ref` at `place`, staged at `column` of `stage` where it is given: each
+            # thread writes its own elements and reads them back, no barrier between them.
+            layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
+            held = None if stage is None else stage.at[pl.ds(0, 1), pl.ds(column, self.columns)]
+            value = gpu.load(ref.at[place] if held is None or staging else held, layout=layout,
+                             optimized=False)
+            if held is not None and staging:
+                gpu.store(held, value, optimized=False)
+            return value
+
         def read(ref, stage, spread):
             if ref is None:
                 return None
             rows, scalar, parted = spread
             if parted:
                 # Each part's own value a row, or its own columns, read as a source's are.
-                return tuple(read_part(ref, rows, scalar, part) for part in range(self.parts))
+                return tuple(read_part(ref, stage, rows, scalar, part) for part in range(self.parts))
             if scalar:
                 # One value a row, read as the row's statistic is and spread along its tile.
                 value = (ref[row // rows][None] if self.direct
@@ -953,19 +966,12 @@ class _Reduction:
             place = (at if rows == 1 else (pl.ds(row // rows, 1), at[1]) if self.direct
                      else (at[0] // rows, at[1]))
             if self.direct:
-                layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
-                held = (None if stage is None
-                        else stage.at[pl.ds(0, 1), pl.ds(start - held_from, self.columns)])
-                # Each thread writes its own elements and reads them back: no barrier between them.
-                value = gpu.load(ref.at[place] if held is None or staging else held, layout=layout,
-                                 optimized=False)
-                if held is not None and staging:
-                    gpu.store(held, value, optimized=False)
+                value = loaded(ref, place, stage, start - held_from)
             else:
                 value = triton.load(ref.at[place], mask=mask, other=0)
             return value.astype(jnp.float32)
 
-        def read_part(ref, rows, scalar, part):
+        def read_part(ref, stage, rows, scalar, part):
             if scalar:
                 value = (ref[row // rows, part][None] if self.direct
                          else triton.load(ref.at[row // rows, part], mask=row < self.size, other=0))
@@ -973,8 +979,9 @@ class _Reduction:
             shift = part * self.width
             if self.direct:
                 place = (pl.ds(row // rows, 1), pl.ds(start + shift, self.columns))
-                layout = gpu.Layout.WG_STRIDED((1, self.columns), vec_size=self.columns // scan.THREADS)
-                return gpu.load(ref.at[place], layout=layout, optimized=False).astype(jnp.float32)
+                # Its stage the row's parts side by side, each the columns its program walks.
+                walked = 0 if stage is None else stage.shape[1] // self.parts
+                return loaded(ref, place, stage, part * walked + start - held_from).astype(jnp.float32)
             shifted = (start + shift + jnp.arange(self.columns))[None, :]
             return triton.load(ref.at[row[:, None] // rows, shifted], mask=mask, other=0).astype(jnp.float32)
 
