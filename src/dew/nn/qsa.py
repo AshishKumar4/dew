@@ -173,8 +173,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
-    return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words,
-                   documented=True, bounded=True)
+    # Its keys' bits against `kept`, not the word past them `bits_words` appends (no key's): a call whose
+    # layer input holds its bits to the byte (32768 tokens at width 2048 in bf16, 128 MiB each) kept none,
+    # its backward ranking again.
+    held = batch * -(-length // 32) * length * words.dtype.itemsize
+    return KeyBits(checkpoint_name(words, SELECTION) if held <= kept else words, documented=True,
+                   bounded=True)
 
 
 def _tail_starts(windows, ends, docs) -> jax.Array:
