@@ -60,7 +60,6 @@ from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegister
 from dew.nn.precision import scalar_power2
 
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
-PART = 16
 
 
 def column_launches(columns: int, widths: tuple[int, ...], name: str,
@@ -139,7 +138,7 @@ class _Backward:
     def registers(self, *, dq: bool) -> int | None:
         if self.registered is None or not self.program.family.budgets_registers:
             return None
-        return self.registered.at(self.program.tiles, dq=dq)
+        return self.registered.at(self.program.tiles, dq=dq, family=self.program.family)
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, issued: int, asymmetric: bool = False, group: int = 1,

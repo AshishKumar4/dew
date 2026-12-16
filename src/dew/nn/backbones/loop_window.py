@@ -153,20 +153,19 @@ def held_exits(looped, entering, cut, buffers: tuple) -> tuple[tuple, dict]:
 def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits: bool):
     """The last `backprop_steps` later passes, from `cut` on, under one scan of that many steps: at the cut
     its entering state and the exit of the pass before it stopped, as the cut stops them (`counted_branch`). A
-    step before the first later pass (a count within the window) runs no pass where the passes read their
-    block gathered and the window holds several: a switch hands its carry on, the parameters' gradients
+    step before the first later pass (a count within the window) runs no pass where the window holds
+    several, its block read gathered or where it lies: a switch hands its carry on, the parameters' gradients
     riding their taps (`pass_rules.gradient_taps`), as a count's skipped pass does
-    (`looping._Passes.counted_step`), whose transpose the region's partial sums leave no reduction to hold
-    inside the scan (`looping._Passes.gathered`). Elsewhere it runs under no branch and is dropped, its state
-    and exit row those it was handed: an ungathered window's switch would keep each pass's reduction in its
-    backward's loop (row 16817), and a window of one pass runs one such step, at a count of one pass. Its
-    sows unpublished either way (`_published`). Where the loop recomputes its passes (`Loop.remat`), the pass
+    (`looping._Passes.counted_step`), whose skipped branch's transpose is then the identity (row 17108: a
+    window read where its block lies ran every step at every count). A window of one pass runs its one step
+    under no branch, dropped at a count of one pass, its state and exit row those it was handed. Its sows
+    unpublished either way (`_published`). Where the loop recomputes its passes (`Loop.remat`), the pass
     is checkpointed, not the step whose switch runs it, so its spans' endpoints are kept
     (`spanned.recomputed_pass`). Its state, bank and exits as `cut_window` leaves them, and its sows, a row a
     window step."""
     window = looped.loop.backprop_steps
     steps = cut + jnp.arange(window, dtype=jnp.int32)
-    skips = window > 1 and looped.gathered
+    skips = window > 1
     taps = (gradient_taps(looped.model, looped.pass_stack(range(1, window + 1), stacked=True)[0].views)
             if skips else None)
 
@@ -225,9 +224,11 @@ def _published(looped, length: int, cut, held, window) -> None:
     """The later passes' sows appended to the call's collections a pass at a time in pass order, as one scan
     of every pass appends them (`looping.PassStack.outside`): `held`'s rows (a row a later pass, a pass
     the held scan skipped zero) with the window's (`window`, a row a window step) at their passes' rows,
-    a window step before the first later pass dropped."""
+    a window step before the first later pass dropped; a pass past the window's last, which the count did
+    not reach, sows in place of no held report (`sows_appended`'s `ran`, row 17129)."""
     rows = cut - 1 + jnp.arange(looped.loop.backprop_steps)
     at = jnp.where(rows >= 0, rows, length)
+    ran = jnp.arange(length) <= rows[-1]
 
     def placed(base, own):
         if base is None:
@@ -245,7 +246,8 @@ def _published(looped, length: int, cut, held, window) -> None:
         for collection, tree in stitched.items():
             kept = out.get(collection, {})
             for index in range(length):
-                kept = sows_appended(kept, jax.tree.map(lambda leaf, index=index: leaf[index], tree))
+                row = jax.tree.map(lambda leaf, index=index: leaf[index], tree)
+                kept = sows_appended(kept, row, ran[index])
             out[collection] = kept
         return out
 

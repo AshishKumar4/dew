@@ -77,7 +77,6 @@ from dew.data.bounds import (
 )
 from dew.data.compilation import compiling, within
 from dew.data.dataset import (
-    Closeable,
     DataPartition,
     Ends,
     GlobalReader,
@@ -88,6 +87,7 @@ from dew.data.dataset import (
     Reader,
     Stage as RampStage,
     StepPhases,
+    closed,
 )
 from dew.data.epochs import epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
@@ -1467,7 +1467,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
         field = work_field(stage.balance, pipeline)
         places = WorkBalancedRows(places, rows, stage.balance, stage.size, field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
-                           pipeline.after_batch)
+                           pipeline.after_batch, counted=False)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
@@ -1689,8 +1689,7 @@ def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:
     its place in records (`GlobalReader`); refused, its reader closed, where it states none."""
     reader = loader.train(partition)
     if not isinstance(reader, GlobalReader):
-        if isinstance(reader, Closeable):
-            reader.close()
+        closed(reader)
         raise ValueError("a phase must expose a global record-count position")
     return reader
 
@@ -1808,7 +1807,7 @@ def _training_reader(
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             build.batch,
             named,
             build.loading,
@@ -1818,7 +1817,7 @@ def _training_reader(
         )
     else:
         opened = _PerShare(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             named,
             resume,
             stop_seconds=build.loading.stop_seconds,

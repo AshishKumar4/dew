@@ -1073,6 +1073,7 @@ class RimeEGraph:
         exact: bool = False,
         checked: bool = False,
         exact_step_budget: int = ...,
+        literals: Sequence[tuple[Sequence[int], str]] | None = None,
     ) -> DerivationPlanDict: ...
     def extract_priced(
         self,
@@ -1090,6 +1091,8 @@ class RimeEGraph:
         max_variants: int = ...,
         also_extract_stable: bool = False,
         per_root_variants: int = ...,
+        literals: Sequence[tuple[Sequence[int], str]] | None = None,
+        expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
     ) -> ExtractedRegionOutcomeDict: ...
     def extract_default(self, root_name: str | None = None) -> ExtractedArenaDict: ...
     def close(self) -> None: ...
@@ -1173,6 +1176,8 @@ def algebra_price_traced_region(
     stable: bool = False,
     forbid_derivation_markers: bool = False,
     forms_kind: str | None = None,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
 ) -> TracedRegionPriceDict: ...
 def algebra_saturate_and_extract(
     region_program: str,
@@ -1198,6 +1203,8 @@ def algebra_saturate_and_extract(
     compute_before: bool = False,
     also_extract_stable: bool = False,
     per_root_variants: int = ...,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
 ) -> ExtractedRegionOutcomeDict: ...
 def algebra_saturate_and_extract_batch(
     jobs: Sequence[Mapping[str, object]],

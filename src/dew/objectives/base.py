@@ -72,7 +72,7 @@ from dew.nn.precision import ROUNDING_STREAM, accumulated, at_least_fp32, fp32_s
 from dew.nn.progress import END, Progress, ReadsProgress
 from dew.nn.protocols import HiddenStates, OutputTable, ProjectsParameters, StagedStacks
 from dew.nn.sharding import LogicalAxes, abstract, boxed_axes, rows_taken
-from dew.objectives.drawn import WHOLE, Held, Weakly, drawn_once
+from dew.objectives.drawn import WHOLE, Held, bound_draw, drawn_once
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -1397,11 +1397,11 @@ class Objective(ABC, Generic[Loss, Effects]):
 
         This property is the one place where held variables enter that JIT as data. `Partial` is a pytree
         whose bound arguments are its children, so they arrive as JIT arguments however deeply `init` nests
-        its own compilation, and the call always goes through the public `init`; its function holds the
-        objective weakly (`Weakly`): caches keyed by the tree's structure outlive the fit.
+        its own compilation, and the call always goes through the public `init`. Its structure holds the
+        objective weakly, as caches keyed by it outlive the fit; the value keeps it alive (`bound_draw`).
         """
-        held, drawn = self.held_variables(), Weakly(self, type(self)._drawn)
-        return Partial(drawn) if held is None else Partial(drawn, variables=held)
+        held = self.held_variables()
+        return bound_draw(self, type(self)._drawn, **({} if held is None else {"variables": held}))
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:
         """`init` within a fresh draw (`dew.objectives.drawn.fresh_draw`): its forward runs for the variables

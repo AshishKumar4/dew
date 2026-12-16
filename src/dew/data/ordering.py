@@ -1,6 +1,7 @@
-"""A locality order over physical shards, without materializing record permutations; a streamed read's
-windowed shuffle, its windows read as the one before is given (`WindowShuffle`); and an indexed order past
-the places a phase's run trained already (`Skipping`)."""
+"""A locality order over physical shards, without materializing record permutations; an indexed order's
+window shuffle, each pass windowed alone (`PassWindows`); a streamed read's windowed shuffle, its windows read
+as the one before is given (`WindowShuffle`); and an indexed order past the places a phase's run trained
+already (`Skipping`)."""
 
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import numpy as np
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows, Ranges
+from dew.data.plan import WINDOWS
 from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
@@ -81,6 +83,36 @@ class BlockShuffle(IndexedRows[Batch]):
 
     def record(self, index: int) -> Batch | None:
         return self._rows[self.index(index)]
+
+
+class PassWindows(IndexedRows[Batch]):
+    """`parent`, an indexed order, shuffled within windows of `window` places, each pass's own: a pass's last
+    window holds its remainder, so each pass of a finite order draws each of its rows once. Each window draws
+    as Grain's window shuffle does (window k's places by `index_shuffle` under `seed + k`, four rounds), its
+    number running on across passes, so a length the window divides draws as Grain's alike. Grain's
+    (`grain.experimental.WindowShuffleMapDataset`) draws a short last window as a whole one, its places past
+    the order's end wrapping into its first rows: its pass drew some of those twice and as many of its last
+    never."""
+
+    WINDOWS: ClassVar[str] = WINDOWS
+    """How a window shuffle read by index windows each pass (`rules.windows`, `dew.data.plan.WINDOWS`)."""
+
+    def __init__(self, parent: grain.MapDataset[Batch], window: int, seed: int):
+        super().__init__(parent)
+        self._rows, self._window, self._seed = parent, window, seed
+        self._windows = -(-len(parent) // window)
+
+    def __len__(self) -> int:
+        return len(self._rows)
+
+    def record(self, index: int) -> Batch | None:
+        size = len(self._rows)
+        passes, place = divmod(index, size)
+        number, offset = divmod(place, self._window)
+        start = number * self._window
+        seed = self._seed + passes * self._windows + number
+        drawn = permuted(offset, min(self._window, size - start) - 1, seed)
+        return self._rows[passes * size + start + drawn]
 
 
 class WindowOrder(abc.ABC):

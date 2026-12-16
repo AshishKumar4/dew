@@ -754,17 +754,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
-    def _gathered_dtypes(self, ba) -> tuple:
-        """The dtype of each operand's elements (the left's, the right's) the call's gathered rings fill at
-        its tables' rows (`pricing.step_seconds`' `gathered_dtypes`), None where none: a product's tokens; a
-        kernel gradient's tokens and cotangent, each where its table is given. Their own elements alone: a
-        prologue's side tiles are loaded where they lie (`_gmm_views`), in its rows' bytes (`_rows_bytes`)
-        but no gathered ring's."""
+    def _gathered_dtypes(self, ba) -> tuple[tuple, tuple]:
+        """Each operand's (the left's, the right's) gathered streams' element dtypes, one a stream the call's
+        gathered rings fill at its tables' rows (`pricing.step_seconds`' `gathered_dtypes`), none where its
+        table is not given: the streams its launch allocates and emits its gathers by, a product's tokens and
+        each further column range a parted prologue reads of them at the table's entries
+        (`allocations.gathered_streams`, `mosaic_gpu.GatheredRange`), a kernel gradient's tokens' rings
+        and its cotangent's (`allocations.gathered_rings`). Their own elements alone: a prologue's other
+        side tiles are loaded where they lie (`_gmm_views`), in its rows' bytes (`_rows_bytes`) but no
+        gathered ring's."""
+        from .templates.gemm import allocations
+
         gather = ba.arguments.get('gather')
         tables = (gather or (None, None)) if self.STAGED_ROWS else (gather, None)
+        taken = tuple(bool(jax.tree.leaves(table)) for table in tables)
+        ranges = ba.arguments['hooks'].ranges
+        streams = ((len(allocations.gathered_rings(taken, ranges)) - taken[1], int(taken[1]))
+                   if self.STAGED_ROWS else (len(allocations.gathered_streams(taken[0], ranges)), 0))
         operands = (ba.arguments['tokens'], ba.arguments['cotangent' if self.STAGED_ROWS else 'kernel'])
-        left, right = (jnp.dtype(operand.dtype) if jax.tree.leaves(table) else None
-                       for table, operand in zip(tables, operands, strict=True))
+        left, right = ((jnp.dtype(operand.dtype),) * count
+                       for operand, count in zip(operands, streams, strict=True))
         return left, right
 
     def _gathered(self, ba) -> derivation.Gathered | None:
@@ -1505,7 +1514,7 @@ class MosaicGmm(_Mosaic):
             step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
-            whole=self._whole(ba, config, family), parts=self._parts(ba, config, family))
+            whole=self._whole(ba, config, family), parts=self._parts(ba, config, family), ranges=hooks.ranges)
 
     def _plain(self, ba) -> bool:
         # One product into one output, its matrix streamed as it lies (`[depth, width]`, its columns minor:

@@ -42,6 +42,7 @@ from dew.data.dataset import (
     DataPartition,
     GlobalStream,
     Loader,
+    Lowered,
     PhasedStream,
     Ramp,
     Stage,
@@ -896,7 +897,7 @@ def stitched_data(records: int, batch: int, seed: int) -> Loader:
         def open_at(offset: int):
             order = pygrain.MapDataset.source(Indexed(1, records)).seed(seed).shuffle(seed).repeat(None)
             mine = order[offset + partition.index::partition.count]
-            return iter(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)))
+            return Lowered(mine.to_iter_dataset(pygrain.ReadOptions(1, 8)).batch(partition.rows(batch)), {})
 
         order = {"records": records, "reshuffled from seed": seed}
         return GlobalStream(open_at, batch, Plan("global", Manifest({}), order), READ)

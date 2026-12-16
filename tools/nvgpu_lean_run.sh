@@ -30,25 +30,56 @@ fi
 # This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.
 . "$NVGPU_LEAN_HOME/accel.sh" "$NVGPU_LEAN_TOOLS"
 . "$NVGPU_LEAN_HOME/env.sh"
-# cuDNN, which a GPU's convolutions run as, from the cuda12 lock's own pinned wheel: the suite's environment,
-# which an emulated task runs in, is the CPU lock's, whose CUDA plugin comes without it, and XLA compiling a
-# convolution at the highest precision dereferences the missing library (a segfault). Installed once a machine
-# into the user's cache, keyed by its lock entry, its libraries first on the library path.
-entry=$(awk '/^nvidia-cudnn-cu12==/ { held = 1 } held { print; if (!/\\$/) exit }' \
-  "$(dirname "$(readlink -f "$0")")/../locks/cuda12.txt")
-key=$(printf '%s %s' "$entry" "$(uname -m)" | sha256sum | cut -c1-16)
-cudnn=${XDG_CACHE_HOME:-$HOME/.cache}/dew/cudnn-$key
-if [ ! -d "$cudnn" ]; then
-  mkdir -p "$(dirname "$cudnn")"
-  tmp=$(mktemp -d "$cudnn.XXXXXX")
-  printf '%s\n' "$entry" > "$tmp.txt"
-  uv pip install -q --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
-  rm "$tmp.txt"
-  # A task on this machine that installed it first installed it whole: it is kept.
-  mv -T "$tmp" "$cudnn" 2>/dev/null || rm -rf "$tmp"
+# cuDNN, which a GPU's convolutions run as, the environment's CUDA plugin's own, from one directory both where
+# the plugin preloads its core and where the core and XLA find the rest of it on the library path, which comes
+# before the core's own directory (tools/nvgpu_lean_cudnn.py; rows 17097, 17157: a cuDNN of another CUDA
+# either way mixed its core and engines across CUDA majors, and XLA's compile aborted). Where the environment
+# carries it whole there, that directory goes first on the library path. Else (the CPU lock's environment,
+# which a train's emulated rows run in, installs none for its plugin, and XLA compiling a convolution at the
+# highest precision dereferences the missing library, a segfault) the runner installs the distribution's
+# pinned wheel from its plugin's CUDA lock, once a machine into the user's cache, keyed by its lock entry and
+# the package shim below, and puts it first on Python's path, where its `nvidia` shim (pkgutil's extend_path:
+# a host's regular `nvidia` package cannot shadow it, and its other packages stay importable) makes it
+# nvidia.cudnn's first path, and first on the library path.
+tools=$(dirname "$(readlink -f "$0")")
+read -r major library < <(python3 "$tools/nvgpu_lean_cudnn.py" carried)
+if [ "$library" = - ]; then
+  entry=$(awk -v name="nvidia-cudnn-cu$major==" \
+    'index($0, name) == 1 { held = 1 } held { print; if (!/\\$/) exit }' \
+    "$tools/../locks/cuda$major.txt")
+  shim='__path__ = __import__("pkgutil").extend_path(__path__, __name__)'
+  key=$(printf '%s %s %s' "$entry" "$(uname -m)" "$shim" | sha256sum | cut -c1-16)
+  cudnn=${XDG_CACHE_HOME:-$HOME/.cache}/dew/cudnn-$key
+  if [ ! -d "$cudnn" ]; then
+    mkdir -p "$(dirname "$cudnn")"
+    tmp=$(mktemp -d "$cudnn.XXXXXX")
+    printf '%s\n' "$entry" > "$tmp.txt"
+    uv pip install -q --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
+    rm "$tmp.txt"
+    printf '%s\n' "$shim" > "$tmp/nvidia/__init__.py"
+    # A task on this machine that installed it first installed it whole: it is kept.
+    mv -T "$tmp" "$cudnn" 2>/dev/null || rm -rf "$tmp"
+  fi
+  library=$(python3 "$tools/nvgpu_lean_cudnn.py" library "$cudnn" "nvidia-cudnn-cu$major")
+  export PYTHONPATH=$cudnn${PYTHONPATH:+:$PYTHONPATH}
 fi
-export LD_LIBRARY_PATH=$cudnn/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+export LD_LIBRARY_PATH=$library${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu NVGPU_LEAN_CACHE
+# XLA's autotuner off where the program states no level of its own, its flags (a file of them read once) kept
+# as Dew's lexer reads them (src/dew/_xla_flags.py): the emulator cannot yet run what it launches. Its timer's
+# delay kernel spins on pinned host memory, and a cuBLASLt candidate (nvjet_sm103) faults in accelerated mode;
+# each failed launch fails every launch after it, a run's memory exhausted in the cascade. Until a pinned
+# bundle runs both.
+XLA_FLAGS=$(python3 -c '
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("xla_flags", sys.argv[1])
+flags = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(flags)
+inherited = flags.inline(os.environ.get("XLA_FLAGS", ""))
+stated = flags.flag(inherited, "xla_gpu_autotune_level") is not None
+print(inherited if stated else flags.appended(inherited, "--xla_gpu_autotune_level=0"))
+' "$tools/../src/dew/_xla_flags.py")
+export XLA_FLAGS
 # A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
 export NVGPU_LEAN_ACCEL_TIMEOUT=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
 exec "$@"

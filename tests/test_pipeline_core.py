@@ -463,6 +463,25 @@ def test_a_raising_step_raises_its_own_error_naming_the_step_and_its_record(read
     assert any(unsized.__qualname__ in note for note in raised.value.__notes__)
 
 
+@pytest.mark.parametrize("length", [20, 24])
+def test_a_window_shuffle_read_by_index_draws_each_row_once_a_pass_as_grains_where_its_window_divides(length):
+    """A window shuffle of an indexed read (`dew.data.ordering.PassWindows`), windows of 8: each pass of 20
+    rows draws each once, its last window the 4 left; one of 24, which its windows divide, draws as Grain's
+    window shuffle (`grain.experimental.WindowShuffleMapDataset`), pass after pass. Grain's drew 20 rows'
+    last window as a whole one, wrapping into the first rows, so a pass drew some twice and missed others."""
+    from grain import experimental
+
+    data = compile(Pipeline(Memory({"x": np.arange(length)})).shuffle(5, window=8).repeat(2).batch(1),
+                   read="indexed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as reader:
+        drawn = [int(np.asarray(batch["x"]).reshape(-1)[0]) for batch in reader]
+    assert sorted(drawn[:length]) == sorted(drawn[length:]) == list(range(length))
+    assert drawn[:8] != list(range(8))
+    grains = list(experimental.WindowShuffleMapDataset(grain.MapDataset.range(length), window_size=8,
+                                                       seed=5).repeat(2))
+    assert (drawn == grains) == (length % 8 == 0)
+
+
 def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position():
     """A window shuffle over a streamed read (`dew.data.ordering.WindowShuffle`) gives its records in the
     order Grain's own window shuffle gives them (`grain.experimental.WindowShuffleIterDataset`), windows of 4
