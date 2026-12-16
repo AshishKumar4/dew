@@ -15,7 +15,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.derivatives import contracted, surrogate
-from dew.nn.kernels import gemm, generation, grouped_mosaic, selection, targets, xla_products
+from dew.nn.kernels import gemm, gemm_words, generation, grouped_mosaic, selection, targets, xla_products
 from dew.nn.kernels.templates import axes, mosaic, resources
 from dew.nn.kernels.templates.gemm import launched_whole, tiling
 from dew.nn.precision import exact_float32
@@ -137,7 +137,7 @@ def _stored_dtype(operand) -> jnp.dtype:
     return jnp.dtype(operand.codes.dtype if isinstance(operand, Codes) else operand.dtype)
 
 
-FP8_CODES = gemm.word_packed_op("the template's FP8-converting stages", "XLA's widened product",
+FP8_CODES = gemm_words.word_packed_op("the template's FP8-converting stages", "XLA's widened product",
                                 FP8_CODES_ROW)
 """An FP8 codes product's selector on a GPU of no FP8 products (`fp8_codes_product`): the template's
 converting launch wherever its tile holds, else XLA's widened product."""
@@ -202,7 +202,7 @@ def _converted(lhs: jax.Array, rhs: jax.Array, interpret: bool) -> jax.Array | N
                     jax.ShapeDtypeStruct((1, padded_width, padded_depth), rhs.dtype),
                     jax.ShapeDtypeStruct((1,), jnp.int32))
     with xla_products.interpreted_context(interpret):
-        case = gemm.WordPackedCase(functools.partial(gemm._planned, launch, planned),
+        case = gemm_words.WordPackedCase(functools.partial(gemm._planned, launch, planned),
                                    launched_whole(lhs, rhs))
         if selection.select(FP8_CODES, case).kernel != "mosaic":
             return None

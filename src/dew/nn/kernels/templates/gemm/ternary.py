@@ -15,7 +15,7 @@ import numpy as np
 
 from dew.nn import precision
 from dew.nn.derivatives import Realization, Statement, bind, contracted, surrogate
-from dew.nn.kernels import gemm, grouped_quantized
+from dew.nn.kernels import gemm, gemm_words, grouped_quantized
 from dew.nn.kernels.formats import TernaryWeights, scale_factor
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.gemm.factored import factored
@@ -30,8 +30,8 @@ class MosaicTernaryPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "ternary"
 
 
-TERNARY_WEIGHT = gemm.word_packed_op("Mosaic's ternary-decoding stages", "the decoded matrix's XLA product",
-                                      TERNARY_WEIGHT_ROW)
+TERNARY_WEIGHT = gemm_words.word_packed_op("Mosaic's ternary-decoding stages",
+                                            "the decoded matrix's XLA product", TERNARY_WEIGHT_ROW)
 
 
 def _quantize_activations_peak(x: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -55,10 +55,10 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
     `precision.twice_scaled`, and rounds once to `out_dtype`."""
     # Whole as its launch reads its operands, the rows and the words: the scale multiplies its product
     # after it (`factored`), placed as it is. The words held as given across the product's derivative, grouped
-    # in it (`gemm.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
+    # in it (`gemm_words.word_packed_rules`): a scan over layers forwards them, where it stacked each step's
     # grouped copy (row 14220).
     launch = MosaicTernaryPackedGmm()
-    dense, words, sizes, bank, mosaic = gemm.word_packed(
+    dense, words, sizes, bank, mosaic = gemm_words.word_packed(
         TERNARY_WEIGHT, launch, weights, lhs, group_sizes,
         jax.ShapeDtypeStruct((), jnp.float32), lambda words, sizes: launched_whole(lhs, words, sizes),
         name="ternary_weight_product", interpret_on_cpu=interpret_on_cpu)
@@ -66,8 +66,8 @@ def ternary_weight_product(lhs: jax.Array, weights: TernaryWeights, group_sizes:
         # The scale the launch reads is a host constant, one: its rules close over no array a trace makes
         # (a closure's arrays key its bound spans, `derivatives.bind`).
         one = np.ones((), np.float32)
-        value, pulled, portable = gemm.word_packed_rules(launch, lambda w: bank(w, one), interpret_on_cpu,
-                                                         dense=dense)
+        value, pulled, portable = gemm_words.word_packed_rules(launch, lambda w: bank(w, one),
+                                                               interpret_on_cpu, dense=dense)
         product = bind(Statement("test_a_ternary_weight_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes)
