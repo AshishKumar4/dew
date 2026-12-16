@@ -1317,6 +1317,20 @@ def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*(None,) * ndim))
 
 
+def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
+    """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
+    results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
+    `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
+    derivation of per-token tables from a call's token ids (`dew.batch.Forks`) reads tables of the row's
+    documents beside the split ids, which no scatter, gather or selection of it could place."""
+    placed = explicit_spec(like)
+    if placed is None:
+        return function
+    # One spec for every result, its dimensions past `like`'s whole.
+    lead = jax.sharding.PartitionSpec(*tuple(placed.spec)[:like.ndim])
+    return jax.sharding.auto_axes(axes=placed.mesh.explicit_axes, out_sharding=lead)(function)
+
+
 def rows_like(x: jax.Array, like: jax.Array) -> jax.Array:
     """`x` with its rows placed as `like`'s are, where an Explicit axis splits
     them: a whole `x` is cut to each device's rows, without a collective."""
