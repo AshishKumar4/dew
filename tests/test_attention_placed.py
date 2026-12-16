@@ -151,6 +151,34 @@ def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught():
         assert found.value.kind == expected, mutation
 
 
+def test_a_rows_forwards_query_prologue_releases_its_issuer_once_formed_in_every_interleaving():
+    """A query prologue on tcgen05's rows: its consumer forms the loaded query in place (`_prologued`) and
+    then releases its issuer (`_query_ready`), every interleaving holding; its release moved before its
+    first store of the formed query is caught, the issuer's product reading the query as the consumer
+    writes it."""
+    from ring_protocol import Violation, explore, programs
+
+    weight = Side(jnp.ones((1, 128), jnp.float32), template.Kind.WIDTH)
+    hooks = template.Hooks(query=Hook(lambda x, _positions, w: (x * w).astype(x.dtype), (weight,)))
+    spans = template.spans(256, 256, 1)
+
+    def forward(query, key):
+        with generation.assumed("sm100"), _pinned(ROWS_TILES):
+            return attention_mosaic.forward(query, key, key, spans, hooks, interpret=False)
+
+    query = key = jnp.ones((1, 256, 1, 128), jnp.bfloat16)
+    threads, arrivals = programs(forward, query, key, threads=ROWS_TILES.consumers + 1)
+    assert explore(threads, arrivals) > 0
+    consumer = list(threads[0])
+    written = next(pos for pos, ev in enumerate(consumer)
+                   if ev.kind == "write" and ev.at[0].startswith("smem"))
+    released = next(pos for pos in range(written, len(consumer)) if consumer[pos].kind == "arrive")
+    consumer.insert(written, consumer.pop(released))
+    with pytest.raises(Violation) as found:
+        explore([consumer, *threads[1:]], arrivals)
+    assert found.value.kind in {"unordered", "unfenced"}, found.value
+
+
 @pytest.mark.parametrize(("tiles", "width", "call"),
                          [(ROWS_TILES, 256, "full"), (ROWS_PAIR_TILES, 64, "causal")],
                          ids=["one-d256-full", "two-d64-causal"])
