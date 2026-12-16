@@ -23,7 +23,7 @@
 //! Versioned Contract (`CANON_VERSION = 4`):
 //! 1. One iterative multi-root Tarjan SCC pass visits each reachable vertex and edge once (`O(V + E)`),
 //!    producing SCCs in reverse topological order.
-//! 2. `compute_reaches_cycle` marks each SCC that is cyclic or reaches a cycle (`O(V + E)`).
+//! 2. `reaches_cycle_of` marks each SCC that is cyclic or reaches a cycle (`O(V + E)`).
 //! 3. Every pure acyclic vertex (`!reaches_cycle[u]`) hashes ONCE bottom-up via `DOMAIN_DAG_V4`
 //!    (`O(V_acyc + E_acyc + B_acyc)`), preserving exact acyclic value-sharing semantics (aliased
 //!    and equal copied subgraphs hash identically, independent of other roots).
@@ -40,6 +40,8 @@
 //!      mod 4 with zero bisimulation collisions).
 //! 5. Every graph visit across Tarjan, DAG hashing, cyclic DFS preorder, and cyclic document
 //!    encoding is counted honestly in `CanonStats` (zero uncounted work).
+
+use core::mem::size_of;
 
 use crate::framing::DigestWriter;
 use crate::graph::{CANON_VERSION, CanonDigest, CanonError, CanonStats};
@@ -188,47 +190,53 @@ fn edge_key_less(a: &EdgeSortKey, b: &EdgeSortKey, sort_comparisons: &mut usize)
     a.orig_pos < b.orig_pos
 }
 
-/// Pure safe sequential Aeneas-clean heapsort for fixed 32-byte digests (`O(k log k)` worst-case).
-fn sift_down_bytes32(
-    arr: &mut [[u8; 32]],
-    start: usize,
-    end: usize,
-    sort_comparisons: &mut usize,
-) {
+/// What a heapsort orders by: a strict order, each comparison counted in `sort_comparisons`.
+trait SortKey {
+    fn less(&self, other: &Self, sort_comparisons: &mut usize) -> bool;
+}
+
+/// Digests, lexicographically.
+impl SortKey for [u8; 32] {
+    fn less(&self, other: &Self, sort_comparisons: &mut usize) -> bool {
+        *sort_comparisons += 1;
+        bytes32_cmp(self, other) < 0
+    }
+}
+
+/// Unordered entries' sort keys (`edge_key_less`).
+impl SortKey for EdgeSortKey {
+    fn less(&self, other: &Self, sort_comparisons: &mut usize) -> bool {
+        edge_key_less(self, other, sort_comparisons)
+    }
+}
+
+/// Sifts `arr[start]` down the max-heap `arr[..end]`. A node below `end / 2` is the one with a
+/// child (`2 * root + 1 < end`, so the child's place never overflows), and each swap moves `root`
+/// down to a child, so the walk ends.
+fn sift_down<K: SortKey>(arr: &mut [K], start: usize, end: usize, sort_comparisons: &mut usize) {
     let mut root = start;
     let mut cont = true;
-    let mut steps = 0usize;
-    while cont && steps < end {
-        steps += 1;
+    while cont && root < end / 2 {
         let left = 2 * root + 1;
-        if left >= end {
+        let mut largest = root;
+        if arr[largest].less(&arr[left], sort_comparisons) {
+            largest = left;
+        }
+        let right = left + 1;
+        if right < end && arr[largest].less(&arr[right], sort_comparisons) {
+            largest = right;
+        }
+        if largest == root {
             cont = false;
         } else {
-            let mut swap = root;
-            *sort_comparisons += 1;
-            if bytes32_cmp(&arr[swap], &arr[left]) < 0 {
-                swap = left;
-            }
-            let right = left + 1;
-            if right < end {
-                *sort_comparisons += 1;
-                if bytes32_cmp(&arr[swap], &arr[right]) < 0 {
-                    swap = right;
-                }
-            }
-            if swap == root {
-                cont = false;
-            } else {
-                let tmp = arr[root];
-                arr[root] = arr[swap];
-                arr[swap] = tmp;
-                root = swap;
-            }
+            arr.swap(root, largest);
+            root = largest;
         }
     }
 }
 
-fn heapsort_bytes32(arr: &mut [[u8; 32]], sort_comparisons: &mut usize) {
+/// Sorts `arr` ascending (`O(k log k)` comparisons worst case, no allocation).
+fn heapsort<K: SortKey>(arr: &mut [K], sort_comparisons: &mut usize) {
     let len = arr.len();
     if len < 2 {
         return;
@@ -236,109 +244,13 @@ fn heapsort_bytes32(arr: &mut [[u8; 32]], sort_comparisons: &mut usize) {
     let mut start = len / 2;
     while start > 0 {
         start -= 1;
-        sift_down_bytes32(arr, start, len, sort_comparisons);
+        sift_down(arr, start, len, sort_comparisons);
     }
     let mut end = len;
     while end > 1 {
         end -= 1;
-        let tmp = arr[0];
-        arr[0] = arr[end];
-        arr[end] = tmp;
-        sift_down_bytes32(arr, 0, end, sort_comparisons);
-    }
-}
-
-/// Swaps two `EdgeSortKey` entries field-by-field (same machine code under LLVM `--release`,
-/// Aeneas-clean, and zero nested-array `memcpy` loops).
-#[inline]
-fn swap_edge_keys(arr: &mut [EdgeSortKey], i: usize, j: usize) {
-    let p0 = arr[i].p0;
-    arr[i].p0 = arr[j].p0;
-    arr[j].p0 = p0;
-    let p1 = arr[i].p1;
-    arr[i].p1 = arr[j].p1;
-    arr[j].p1 = p1;
-    let p2 = arr[i].p2;
-    arr[i].p2 = arr[j].p2;
-    arr[j].p2 = p2;
-    let p3 = arr[i].p3;
-    arr[i].p3 = arr[j].p3;
-    arr[j].p3 = p3;
-    let s0 = arr[i].s0;
-    arr[i].s0 = arr[j].s0;
-    arr[j].s0 = s0;
-    let s1 = arr[i].s1;
-    arr[i].s1 = arr[j].s1;
-    arr[j].s1 = s1;
-    let s2 = arr[i].s2;
-    arr[i].s2 = arr[j].s2;
-    arr[j].s2 = s2;
-    let s3 = arr[i].s3;
-    arr[i].s3 = arr[j].s3;
-    arr[j].s3 = s3;
-    let sr = arr[i].sort_rank;
-    arr[i].sort_rank = arr[j].sort_rank;
-    arr[j].sort_rank = sr;
-    let ed = arr[i].extra_deg;
-    arr[i].extra_deg = arr[j].extra_deg;
-    arr[j].extra_deg = ed;
-    let op = arr[i].orig_pos;
-    arr[i].orig_pos = arr[j].orig_pos;
-    arr[j].orig_pos = op;
-    let ch = arr[i].child;
-    arr[i].child = arr[j].child;
-    arr[j].child = ch;
-}
-
-/// Pure safe sequential Aeneas-clean heapsort (`O(k log k)` worst-case, zero closures/breaks).
-fn sift_down_edge_keys(
-    arr: &mut [EdgeSortKey],
-    start: usize,
-    end: usize,
-    sort_comparisons: &mut usize,
-) {
-    let mut root = start;
-    let mut cont = true;
-    let mut steps = 0usize;
-    while cont && steps < end {
-        steps += 1;
-        let left = root * 2 + 1;
-        if left >= end {
-            cont = false;
-        } else {
-            let mut swap = root;
-            if edge_key_less(&arr[swap], &arr[left], sort_comparisons) {
-                swap = left;
-            }
-            let right = left + 1;
-            if right < end && edge_key_less(&arr[swap], &arr[right], sort_comparisons) {
-                swap = right;
-            }
-            if swap == root {
-                cont = false;
-            } else {
-                swap_edge_keys(arr, root, swap);
-                root = swap;
-            }
-        }
-    }
-}
-
-fn heapsort_edge_keys(arr: &mut [EdgeSortKey], sort_comparisons: &mut usize) {
-    let len = arr.len();
-    if len < 2 {
-        return;
-    }
-    let mut start = len / 2;
-    while start > 0 {
-        start -= 1;
-        sift_down_edge_keys(arr, start, len, sort_comparisons);
-    }
-    let mut end = len;
-    while end > 1 {
-        end -= 1;
-        swap_edge_keys(arr, 0, end);
-        sift_down_edge_keys(arr, 0, end, sort_comparisons);
+        arr.swap(0, end);
+        sift_down(arr, 0, end, sort_comparisons);
     }
 }
 
@@ -421,7 +333,7 @@ fn get_cyclic_discriminator(
             work_edges,
             encoded_bytes,
         );
-        heapsort_bytes32(&mut tags, sort_comparisons);
+        heapsort(&mut tags, sort_comparisons);
         write_hashes(&mut w, &tags);
     } else {
         write_child_tags(
@@ -710,7 +622,7 @@ fn sorted_unordered_children(
         keys.push(key);
         ci += 1;
     }
-    heapsort_edge_keys(&mut keys, sort_comparisons);
+    heapsort(&mut keys, sort_comparisons);
     let mut out = Vec::with_capacity(keys.len());
     let mut i = 0usize;
     while i < keys.len() {
@@ -762,25 +674,25 @@ impl<'a> GraphView<'a> {
 
 /// Output of iterative Tarjan SCC over the subgraph reachable from one or more roots.
 /// Stored as a flat CSR `(scc_offsets, scc_members)` so Tarjan performs zero per-SCC heap allocations.
-pub struct TarjanResult {
+struct TarjanResult {
     /// CSR offsets into `scc_members` (length `num_sccs + 1`, reverse topological SCC order).
-    pub scc_offsets: Vec<usize>,
+    scc_offsets: Vec<usize>,
     /// Flat packed SCC member vertices (`scc_offsets[id]..scc_offsets[id + 1]`).
-    pub scc_members: Vec<usize>,
+    scc_members: Vec<usize>,
     /// Map from node index to its SCC id (`u32::MAX` if unreachable from any root).
-    pub node_scc: Vec<u32>,
-    pub visited_nodes: usize,
-    pub visited_edges: usize,
+    node_scc: Vec<u32>,
+    visited_nodes: usize,
+    visited_edges: usize,
 }
 
 impl TarjanResult {
     #[inline]
-    pub fn scc_count(&self) -> usize {
-        self.scc_offsets.len().saturating_sub(1)
+    fn scc_count(&self) -> usize {
+        self.scc_offsets.len() - 1
     }
 
     #[inline]
-    pub fn scc_slice(&self, scc_id: usize) -> &[usize] {
+    fn scc_slice(&self, scc_id: usize) -> &[usize] {
         &self.scc_members[self.scc_offsets[scc_id]..self.scc_offsets[scc_id + 1]]
     }
 }
@@ -792,15 +704,8 @@ pub struct BatchCanonResult {
     pub stats: CanonStats,
 }
 
-/// Validates all CSR slice bounds of `g` once so every downstream index is guaranteed in-bounds.
-pub fn validate_graph_arena(g: &GraphView<'_>) -> Result<(), CanonError> {
-    match arena_valid(*g) {
-        Ok(_) => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// `validate_graph_arena` over a copy of the view (loops read a view held by value).
+/// Validates `g` once so every index canonicalization reads is in bounds and every count it keeps
+/// fits its type: its size, or why it cannot be canonicalized.
 fn arena_valid(g: GraphView<'_>) -> Result<GraphSize, CanonError> {
     let n = g.node_count();
     if n > u32::MAX as usize {
@@ -821,6 +726,7 @@ fn arena_valid(g: GraphView<'_>) -> Result<GraphSize, CanonError> {
     let mut counted = true;
     let mut edge_positions = 0usize;
     let mut payload_bytes = 0u64;
+    let mut widest = 0usize;
     let mut u = 0usize;
     while invalid.is_none() && counted && u < n {
         let ps = g.payload_starts[u];
@@ -844,6 +750,9 @@ fn arena_valid(g: GraphView<'_>) -> Result<GraphSize, CanonError> {
                 (Some(edges), Some(bytes)) if ee - es <= u32::MAX as usize => {
                     edge_positions = edges;
                     payload_bytes = bytes;
+                    if ee - es > widest {
+                        widest = ee - es;
+                    }
                 }
                 _ => counted = false,
             }
@@ -859,14 +768,22 @@ fn arena_valid(g: GraphView<'_>) -> Result<GraphSize, CanonError> {
     // children, each at most `3d/2` sift-downs of 2 comparisons a level, `usize::BITS` levels.
     let bits = usize::BITS as usize;
     match (n.checked_mul(4), edge_positions.checked_mul(8 * bits)) {
-        (Some(_), Some(_)) if counted => Ok(GraphSize {
-            edge_positions,
-            payload_bytes,
-        }),
-        _ => Err(CanonError::TooLarge(
-            "a container of more than u32::MAX children, or more visits than usize counts",
-        )),
+        (Some(_), Some(_)) if counted => {}
+        _ => {
+            return Err(CanonError::TooLarge(
+                "a container of more than u32::MAX children, or more visits than usize counts",
+            ));
+        }
     }
+    if !buffers_fit(n, widest) {
+        return Err(CanonError::TooLarge(
+            "canonicalization buffers past one allocation's isize::MAX bytes",
+        ));
+    }
+    Ok(GraphSize {
+        edge_positions,
+        payload_bytes,
+    })
 }
 
 /// A valid graph's size, which bounds what canonicalizing it counts: its edge positions
@@ -875,6 +792,35 @@ fn arena_valid(g: GraphView<'_>) -> Result<GraphSize, CanonError> {
 struct GraphSize {
     edge_positions: usize,
     payload_bytes: u64,
+}
+
+/// Whether `count` values of `T` fit one allocation: `Layout::array::<T>(count)`'s at most
+/// `isize::MAX` bytes, past which `Vec` panics.
+fn array_fits<T>(count: usize) -> bool {
+    match count.checked_mul(size_of::<T>()) {
+        Some(bytes) => bytes <= isize::MAX as usize,
+        None => false,
+    }
+}
+
+/// Whether canonicalizing a graph of `n` nodes whose widest container has `widest` children fits
+/// its allocations: `n + 1` at most of each per-node buffer's entries (a digest, an offset or stack
+/// entry, an index, a flag, a cached child order), and of each per-container buffer's (a digest,
+/// a sort key, a child). Each buffer is allocated at its final length, so none grows.
+fn buffers_fit(n: usize, widest: usize) -> bool {
+    match n.checked_add(1) {
+        Some(entries) => {
+            array_fits::<[u8; 32]>(entries)
+                && array_fits::<usize>(entries)
+                && array_fits::<u32>(entries)
+                && array_fits::<bool>(entries)
+                && array_fits::<Vec<u32>>(entries)
+                && array_fits::<[u8; 32]>(widest)
+                && array_fits::<EdgeSortKey>(widest)
+                && array_fits::<u32>(widest)
+        }
+        None => false,
+    }
 }
 
 /// Whether the bytes canonicalizing a graph of `n` nodes and `size` from `roots` roots encodes fit
@@ -892,15 +838,6 @@ fn encoded_fits(n: usize, size: GraphSize, roots: usize) -> bool {
         },
         None => false,
     }
-}
-
-/// Validates CSR slice bounds and checks that `root` is a valid node index.
-pub fn validate_graph_view(g: &GraphView<'_>, root: usize) -> Result<(), CanonError> {
-    let n = g.node_count();
-    if root >= n {
-        return Err(CanonError::InvalidNode(root as u32, n));
-    }
-    validate_graph_arena(g)
 }
 
 /// Pops the SCC rooted at `root` off the Tarjan stack (down to and including `root`) into
@@ -1024,11 +961,6 @@ fn tarjan_multi_root_core(
 /// Iterative Tarjan SCC across all vertices reachable from any root in `roots`, visiting each
 /// reachable vertex and edge at most once (`O(V + E)` total, explicit flat buffers with zero
 /// inner-loop reallocation).
-pub fn tarjan_multi_root(g: &GraphView<'_>, roots: &[usize]) -> TarjanResult {
-    tarjan_of(*g, roots)
-}
-
-/// `tarjan_multi_root` over a copy of the view.
 fn tarjan_of(g: GraphView<'_>, roots: &[usize]) -> TarjanResult {
     let n = g.node_count();
     let mut index: Vec<u32> = vec![u32::MAX; n];
@@ -1066,18 +998,7 @@ fn tarjan_of(g: GraphView<'_>, roots: &[usize]) -> TarjanResult {
     }
 }
 
-/// Iterative Tarjan SCC restricted to vertices reachable from a single `root`.
-pub fn tarjan_reachable(g: &GraphView<'_>, root: usize) -> TarjanResult {
-    tarjan_multi_root(g, &[root])
-}
-
-/// Returns whether vertex `u` has a direct self-loop edge `u -> u`.
-pub fn node_has_self_loop(g: &GraphView<'_>, u: usize) -> bool {
-    has_self_loop(*g, u)
-}
-
-/// `node_has_self_loop` over a copy of the view: loops read the graph through a view held by
-/// value, which Aeneas translates (a loop over a borrowed view of borrows it does not).
+/// Whether vertex `u` has a direct self-loop edge `u -> u`.
 fn has_self_loop(g: GraphView<'_>, u: usize) -> bool {
     let end = g.edge_ends[u];
     let mut found = false;
@@ -1089,17 +1010,7 @@ fn has_self_loop(g: GraphView<'_>, u: usize) -> bool {
     found
 }
 
-/// Returns whether any outgoing edge from `members` enters an SCC already marked cyclic-reaching.
-pub fn scc_reaches_cyclic_child(
-    g: &GraphView<'_>,
-    members: &[usize],
-    node_scc: &[u32],
-    scc_reaches_cycle: &[bool],
-) -> bool {
-    reaches_cyclic_child(*g, members, node_scc, scc_reaches_cycle)
-}
-
-/// `scc_reaches_cyclic_child` over a copy of the view.
+/// Whether any outgoing edge from `members` enters an SCC already marked cyclic-reaching.
 fn reaches_cyclic_child(
     g: GraphView<'_>,
     members: &[usize],
@@ -1142,12 +1053,7 @@ fn compute_reaches_cycle_core(
     }
 }
 
-/// Computes `reaches_cycle[scc_id]` in reverse topological SCC order.
-pub fn compute_reaches_cycle(g: &GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
-    reaches_cycle_of(*g, tarjan)
-}
-
-/// `compute_reaches_cycle` over a copy of the view.
+/// `reaches_cycle[scc_id]`, computed in reverse topological SCC order.
 fn reaches_cycle_of(g: GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
     let num_sccs = tarjan.scc_count();
     let mut scc_reaches_cycle = vec![false; num_sccs];
@@ -1162,71 +1068,15 @@ fn reaches_cycle_of(g: GraphView<'_>, tarjan: &TarjanResult) -> Vec<bool> {
     scc_reaches_cycle
 }
 
-/// Fast-path ordered cyclic document preorder (`O(V_cyc + E_cyc)`, zero `blake3`, zero sorting,
-/// zero inner-loop heap allocations) used whenever no visited vertex is an unordered container.
-/// Uses an explicit `(call_node, call_edge)` cursor stack of length `n` (each cyclic vertex is
-/// pushed at most once; `call_edge[k]` the position in `g.edges` of `call_node[k]`'s next edge), so
-/// shared CSR adjacency slices never overflow or truncate traversal.
+/// The cyclic document's preorder: from each root in turn that reaches a cycle, a depth-first walk
+/// over the children that reach one, numbering each node at its first visit (`local_ord`) and
+/// listing it in `order`. An unordered container's children are walked in their canonical order,
+/// sorted once at its visit and kept as `cached_unordered[ordinal]` (an ordered node's entry is
+/// empty). Each node is numbered, and each of its edges walked, once (`O(V_cyc + E_cyc)`): frame `k`
+/// is node `call_node[k]` and the place of its next child `call_edge[k]` (in `g.edges`, or in its
+/// cached order). Returns the number of nodes numbered.
 #[allow(clippy::too_many_arguments)]
-fn build_ordered_preorder_core(
-    g: GraphView<'_>,
-    roots: &[usize],
-    node_scc: &[u32],
-    scc_reaches_cycle: &[bool],
-    local_ord: &mut [u32],
-    order_buf: &mut [usize],
-    call_node: &mut [usize],
-    call_edge: &mut [usize],
-    work_nodes: &mut usize,
-    work_edges: &mut usize,
-) -> usize {
-    let mut order_len = 0usize;
-    let mut call_top = 0usize;
-    let mut ri = 0usize;
-    while ri < roots.len() {
-        let root = roots[ri];
-        ri += 1;
-        let root_scc = node_scc[root] as usize;
-        if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
-            local_ord[root] = order_len as u32;
-            order_buf[order_len] = root;
-            order_len += 1;
-            *work_nodes += 1;
-            call_node[call_top] = root;
-            call_edge[call_top] = g.edge_starts[root];
-            call_top += 1;
-            while call_top > 0 {
-                let top = call_top - 1;
-                let u = call_node[top];
-                let edge = call_edge[top];
-                if edge < g.edge_ends[u] {
-                    call_edge[top] = edge + 1;
-                    *work_edges += 1;
-                    let ci = g.edges[edge] as usize;
-                    let c_scc = node_scc[ci] as usize;
-                    if scc_reaches_cycle[c_scc] && local_ord[ci] == u32::MAX {
-                        local_ord[ci] = order_len as u32;
-                        order_buf[order_len] = ci;
-                        order_len += 1;
-                        *work_nodes += 1;
-                        call_node[call_top] = ci;
-                        call_edge[call_top] = g.edge_starts[ci];
-                        call_top += 1;
-                    }
-                } else {
-                    call_top -= 1;
-                }
-            }
-        }
-    }
-    order_len
-}
-
-/// Assigns deterministic sequential DFS preorder ordinals `0..C-1` across ALL cyclic-reaching
-/// vertices reachable from the ordered root sequence `roots`, visiting each cyclic-reaching
-/// vertex and edge ONCE (`O(V_cyc + E_cyc)`).
-#[allow(clippy::too_many_arguments)]
-fn build_ordered_cyclic_document_preorder(
+fn cyclic_preorder(
     g: GraphView<'_>,
     roots: &[usize],
     node_scc: &[u32],
@@ -1237,36 +1087,68 @@ fn build_ordered_cyclic_document_preorder(
     disc_computed: &mut [bool],
     disc_cache: &mut [[u8; 32]],
     local_ord: &mut [u32],
-    order: &mut Vec<usize>,
+    order: &mut [usize],
     cached_unordered: &mut Vec<Vec<u32>>,
-    stack: &mut Vec<usize>,
+    call_node: &mut [usize],
+    call_edge: &mut [usize],
     work_nodes: &mut usize,
     work_edges: &mut usize,
     encoded_bytes: &mut u64,
     sort_comparisons: &mut usize,
     unordered_cyclic_tie: &mut bool,
-) {
-    order.clear();
-    cached_unordered.clear();
-    stack.clear();
+) -> usize {
+    let mut order_len = 0usize;
+    let mut call_top = 0usize;
     let mut ri = 0usize;
     while ri < roots.len() {
         let root = roots[ri];
         ri += 1;
-        let root_scc = node_scc[root] as usize;
-        if scc_reaches_cycle[root_scc] && local_ord[root] == u32::MAX {
-            stack.push(root);
-            while !stack.is_empty() {
-                let u = stack[stack.len() - 1];
-                stack.truncate(stack.len() - 1);
-                if local_ord[u] == u32::MAX {
-                    local_ord[u] = order.len() as u32;
-                    order.push(u);
-                    *work_nodes += 1;
-                    if is_unordered_kind(g.kinds[u]) {
-                        let sorted = sorted_unordered_children(
+        if scc_reaches_cycle[node_scc[root] as usize] && local_ord[root] == u32::MAX {
+            call_edge[call_top] = visit_cyclic(
+                g,
+                root,
+                node_scc,
+                scc_reaches_cycle,
+                dag_hashes,
+                shallow_computed,
+                shallow_cache,
+                disc_computed,
+                disc_cache,
+                local_ord,
+                order,
+                order_len,
+                cached_unordered,
+                work_edges,
+                encoded_bytes,
+                sort_comparisons,
+                unordered_cyclic_tie,
+            );
+            call_node[call_top] = root;
+            call_top += 1;
+            order_len += 1;
+            *work_nodes += 1;
+            while call_top > 0 {
+                let top = call_top - 1;
+                let u = call_node[top];
+                let edge = call_edge[top];
+                let unordered = is_unordered_kind(g.kinds[u]);
+                let end = if unordered {
+                    cached_unordered[local_ord[u] as usize].len()
+                } else {
+                    g.edge_ends[u]
+                };
+                if edge < end {
+                    call_edge[top] = edge + 1;
+                    *work_edges += 1;
+                    let ci = if unordered {
+                        cached_unordered[local_ord[u] as usize][edge] as usize
+                    } else {
+                        g.edges[edge] as usize
+                    };
+                    if scc_reaches_cycle[node_scc[ci] as usize] && local_ord[ci] == u32::MAX {
+                        call_edge[call_top] = visit_cyclic(
                             g,
-                            u,
+                            ci,
                             node_scc,
                             scc_reaches_cycle,
                             dag_hashes,
@@ -1274,39 +1156,75 @@ fn build_ordered_cyclic_document_preorder(
                             shallow_cache,
                             disc_computed,
                             disc_cache,
+                            local_ord,
+                            order,
+                            order_len,
+                            cached_unordered,
                             work_edges,
                             encoded_bytes,
                             sort_comparisons,
                             unordered_cyclic_tie,
                         );
-                        push_cyclic_children(
-                            &sorted,
-                            0,
-                            sorted.len(),
-                            node_scc,
-                            scc_reaches_cycle,
-                            local_ord,
-                            stack,
-                            work_edges,
-                        );
-                        // Cache sorted order ONCE for reuse during document encoding (zero second sort!).
-                        cached_unordered.push(sorted);
-                    } else {
-                        cached_unordered.push(Vec::new());
-                        push_cyclic_children(
-                            g.edges,
-                            g.edge_starts[u],
-                            g.edge_ends[u],
-                            node_scc,
-                            scc_reaches_cycle,
-                            local_ord,
-                            stack,
-                            work_edges,
-                        );
+                        call_node[call_top] = ci;
+                        call_top += 1;
+                        order_len += 1;
+                        *work_nodes += 1;
                     }
+                } else {
+                    call_top -= 1;
                 }
             }
         }
+    }
+    order_len
+}
+
+/// Numbers the cyclic-reaching node `u` `ordinal` and lists it in `order`, caching an unordered
+/// container's children in their canonical order (an empty entry for an ordered node). Returns the
+/// place of its first child: `0` in its cached order, its first edge position otherwise.
+#[allow(clippy::too_many_arguments)]
+fn visit_cyclic(
+    g: GraphView<'_>,
+    u: usize,
+    node_scc: &[u32],
+    scc_reaches_cycle: &[bool],
+    dag_hashes: &[[u8; 32]],
+    shallow_computed: &mut [bool],
+    shallow_cache: &mut [[u8; 32]],
+    disc_computed: &mut [bool],
+    disc_cache: &mut [[u8; 32]],
+    local_ord: &mut [u32],
+    order: &mut [usize],
+    ordinal: usize,
+    cached_unordered: &mut Vec<Vec<u32>>,
+    work_edges: &mut usize,
+    encoded_bytes: &mut u64,
+    sort_comparisons: &mut usize,
+    unordered_cyclic_tie: &mut bool,
+) -> usize {
+    local_ord[u] = ordinal as u32;
+    order[ordinal] = u;
+    if is_unordered_kind(g.kinds[u]) {
+        let sorted = sorted_unordered_children(
+            g,
+            u,
+            node_scc,
+            scc_reaches_cycle,
+            dag_hashes,
+            shallow_computed,
+            shallow_cache,
+            disc_computed,
+            disc_cache,
+            work_edges,
+            encoded_bytes,
+            sort_comparisons,
+            unordered_cyclic_tie,
+        );
+        cached_unordered.push(sorted);
+        0
+    } else {
+        cached_unordered.push(Vec::new());
+        g.edge_starts[u]
     }
 }
 
@@ -1498,30 +1416,6 @@ fn write_document_children(
     }
 }
 
-/// Pushes the `children` that reach a cycle and have no ordinal yet onto `stack`, last first (so
-/// they pop in edge order), counting each edge.
-#[allow(clippy::too_many_arguments)]
-fn push_cyclic_children(
-    children: &[u32],
-    from: usize,
-    to: usize,
-    node_scc: &[u32],
-    scc_reaches_cycle: &[bool],
-    local_ord: &[u32],
-    stack: &mut Vec<usize>,
-    work_edges: &mut usize,
-) {
-    let mut rev_idx = to;
-    while rev_idx > from {
-        rev_idx -= 1;
-        *work_edges += 1;
-        let ci = children[rev_idx] as usize;
-        if scc_reaches_cycle[node_scc[ci] as usize] && local_ord[ci] == u32::MAX {
-            stack.push(ci);
-        }
-    }
-}
-
 /// Bulk-canonicalizes the ordered root sequence `roots` as ONE versioned document
 /// (`CANON_VERSION = 4`, zero `HashMap`, zero closures, zero `break`).
 ///
@@ -1533,6 +1427,19 @@ pub fn canonicalize_graph_many(
     roots: &[usize],
 ) -> Result<BatchCanonResult, CanonError> {
     canonicalize_many(*g, roots)
+}
+
+/// The first of `roots` past the last of `n` nodes, if any.
+fn first_root_past(roots: &[usize], n: usize) -> Option<usize> {
+    let mut past = None;
+    let mut ri = 0usize;
+    while past.is_none() && ri < roots.len() {
+        if roots[ri] >= n {
+            past = Some(roots[ri]);
+        }
+        ri += 1;
+    }
+    past
 }
 
 /// `canonicalize_graph_many` over a copy of the view (loops read a view held by value).
@@ -1552,16 +1459,15 @@ fn canonicalize_many(g: GraphView<'_>, roots: &[usize]) -> Result<BatchCanonResu
         });
     }
     let n = g.node_count();
-    let mut ri = 0usize;
-    while ri < roots.len() {
-        if roots[ri] >= n {
-            return Err(CanonError::InvalidNode(roots[ri] as u32, n));
-        }
-        ri += 1;
+    if let Some(root) = first_root_past(roots, n) {
+        return Err(CanonError::InvalidNode(root as u32, n));
     }
     let size = arena_valid(g)?;
     if !encoded_fits(n, size, roots.len()) {
         return Err(CanonError::TooLarge("more encoded bytes than u64 counts"));
+    }
+    if !array_fits::<[u8; 32]>(roots.len()) {
+        return Err(CanonError::TooLarge("more root digests than one allocation holds"));
     }
 
     let tarjan = tarjan_of(g, roots);
@@ -1618,57 +1524,32 @@ fn canonicalize_many(g: GraphView<'_>, roots: &[usize]) -> Result<BatchCanonResu
         }
     } else {
         let mut local_ord: Vec<u32> = vec![u32::MAX; n];
-        let mut order: Vec<usize> = Vec::with_capacity(cyclic_nodes);
-        let mut cached_unordered: Vec<Vec<u32>> = Vec::new();
-        let mut has_unordered = false;
-        let mut check_i = 0usize;
-        while check_i < n {
-            if is_unordered_kind(g.kinds[check_i]) {
-                has_unordered = true;
-            }
-            check_i += 1;
-        }
-        if has_unordered {
-            let mut stack: Vec<usize> = Vec::with_capacity(cyclic_nodes);
-            cached_unordered.reserve(cyclic_nodes);
-            build_ordered_cyclic_document_preorder(
-                g,
-                roots,
-                &tarjan.node_scc,
-                &scc_reaches_cycle,
-                &dag_hashes,
-                &mut shallow_computed,
-                &mut shallow_cache,
-                &mut disc_computed,
-                &mut disc_cache,
-                &mut local_ord,
-                &mut order,
-                &mut cached_unordered,
-                &mut stack,
-                &mut work_nodes,
-                &mut work_edges,
-                &mut encoded_bytes,
-                &mut sort_comparisons,
-                &mut unordered_cyclic_tie,
-            );
-        } else {
-            order.resize(cyclic_nodes, 0);
-            let mut call_node = vec![0usize; n];
-            let mut call_edge = vec![0usize; n];
-            let order_len = build_ordered_preorder_core(
-                g,
-                roots,
-                &tarjan.node_scc,
-                &scc_reaches_cycle,
-                &mut local_ord,
-                &mut order,
-                &mut call_node,
-                &mut call_edge,
-                &mut work_nodes,
-                &mut work_edges,
-            );
-            order.truncate(order_len);
-        }
+        let mut order: Vec<usize> = vec![0; cyclic_nodes];
+        let mut cached_unordered: Vec<Vec<u32>> = Vec::with_capacity(cyclic_nodes);
+        let mut call_node = vec![0usize; cyclic_nodes];
+        let mut call_edge = vec![0usize; cyclic_nodes];
+        let order_len = cyclic_preorder(
+            g,
+            roots,
+            &tarjan.node_scc,
+            &scc_reaches_cycle,
+            &dag_hashes,
+            &mut shallow_computed,
+            &mut shallow_cache,
+            &mut disc_computed,
+            &mut disc_cache,
+            &mut local_ord,
+            &mut order,
+            &mut cached_unordered,
+            &mut call_node,
+            &mut call_edge,
+            &mut work_nodes,
+            &mut work_edges,
+            &mut encoded_bytes,
+            &mut sort_comparisons,
+            &mut unordered_cyclic_tie,
+        );
+        order.truncate(order_len);
 
         // Encode the shared cyclic document ONCE reusing cached unordered child orders.
         let (cyc_doc_digest, cyc_doc_bytes) = document_digest(
@@ -1744,6 +1625,18 @@ mod tests {
             payload_bytes: 0,
         };
         assert!(!encoded_fits(1, positions, 0));
+    }
+
+    #[test]
+    fn buffers_past_one_allocation_are_refused_before_canonicalizing() {
+        // The widest per-node entry is a 32-byte digest, held `n + 1` times at most.
+        let most = isize::MAX as usize / 32;
+        assert!(buffers_fit(most - 1, 0));
+        assert!(!buffers_fit(most, 0));
+        assert!(!buffers_fit(usize::MAX, 0));
+        let keys = isize::MAX as usize / size_of::<EdgeSortKey>();
+        assert!(buffers_fit(1, keys));
+        assert!(!buffers_fit(1, keys + 1));
     }
 
     #[test]
@@ -1839,7 +1732,7 @@ mod kani_proofs {
             edge_ends: &edge_ends,
             edges: &edges,
         };
-        assert!(validate_graph_view(&g, 0).is_ok());
+        assert!(arena_valid(g).is_ok());
         let mut index = [u32::MAX; 2];
         let mut lowlink = [0u32; 2];
         let mut on_stack = [false; 2];
@@ -1880,21 +1773,39 @@ mod kani_proofs {
         assert!(reaches[node_scc[1] as usize]);
         let mut local_ord = [u32::MAX; 2];
         let mut order_buf = [0usize; 2];
+        let mut cached_unordered: Vec<Vec<u32>> = Vec::with_capacity(2);
         let mut pre_call_node = [0usize; 2];
         let mut pre_call_edge = [0usize; 2];
+        let dag_hashes = [[0u8; 32]; 2];
+        let mut shallow_computed = [false; 2];
+        let mut shallow_cache = [[0u8; 32]; 2];
+        let mut disc_computed = [false; 2];
+        let mut disc_cache = [[0u8; 32]; 2];
         let mut work_nodes = 0usize;
         let mut work_edges = 0usize;
-        let order_len = build_ordered_preorder_core(
+        let mut encoded_bytes = 0u64;
+        let mut sort_comparisons = 0usize;
+        let mut tie = false;
+        let order_len = cyclic_preorder(
             g,
             &[0, 1],
             &node_scc,
             &reaches,
+            &dag_hashes,
+            &mut shallow_computed,
+            &mut shallow_cache,
+            &mut disc_computed,
+            &mut disc_cache,
             &mut local_ord,
             &mut order_buf,
+            &mut cached_unordered,
             &mut pre_call_node,
             &mut pre_call_edge,
             &mut work_nodes,
             &mut work_edges,
+            &mut encoded_bytes,
+            &mut sort_comparisons,
+            &mut tie,
         );
         assert_eq!(order_len, 2);
         assert_eq!(work_nodes, 2);
@@ -1911,7 +1822,7 @@ mod kani_proofs {
             sym_bytes32(kani::any(), kani::any()),
         ];
         let mut cmp_count = 0usize;
-        heapsort_bytes32(&mut arr, &mut cmp_count);
+        heapsort(&mut arr, &mut cmp_count);
         assert!(cmp_count > 0);
         assert!(bytes32_cmp(&arr[0], &arr[1]) <= 0);
         assert!(bytes32_cmp(&arr[1], &arr[2]) <= 0);
@@ -1932,7 +1843,7 @@ mod kani_proofs {
             EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p2, &s2, 0, 2, 12),
         ];
         let mut cmp_count = 0usize;
-        heapsort_edge_keys(&mut arr, &mut cmp_count);
+        heapsort(&mut arr, &mut cmp_count);
         assert!(cmp_count > 0);
         let mut check_cmp = 0usize;
         assert!(!edge_key_less(&arr[1], &arr[0], &mut check_cmp));

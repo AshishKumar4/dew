@@ -3,6 +3,7 @@
 module
 public import Aeneas
 public import RimeFacts.Types
+public import Rime.Models.Std
 @[expose] public section
 open Aeneas Aeneas.Std Result rime_facts
 
@@ -94,12 +95,6 @@ def core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone
 /-- `Option::or`: the first that is `Some`. -/
 def core.option.Option.or {T : Type} (a b : Option T) : Result (Option T) := ok (a.or b)
 
-/-- `Vec::truncate`: the first `len` elements, all of them where there are fewer. -/
-def alloc.vec.Vec.truncate {T : Type} (_A : Type) (v : alloc.vec.Vec T) (len : Std.Usize) :
-    Result (alloc.vec.Vec T) :=
-  ok (alloc.vec.Vec.from (v.val.take len.val)
-    (by simp only [List.length_take]; exact le_trans (Nat.min_le_right _ _) v.property))
-
 /-- `Vec::default()`: empty. -/
 def alloc.vec.Vec.Insts.CoreDefaultDefault.default (T : Type) : Result (alloc.vec.Vec T) :=
   ok (alloc.vec.Vec.new T)
@@ -161,13 +156,6 @@ def catalog.TargetSpec.tensor_rate (a0 : catalog.TargetSpec) (a1 : Str) : Result
 /-- `i64::from(u32)`: the value. -/
 def I64.Insts.CoreConvertFromU32.from (x : Std.U32) : Result Std.I64 :=
   ok ⟨BitVec.ofNat _ x.val⟩
-
-/-- `size_of::<T>()`: `T`'s size in bytes, which the target's layout fixes; uninterpreted, so a
-theorem holds for every size. -/
-opaque core.mem.size_of.read (T : Type) : Std.Usize
-
-def core.mem.size_of (T : Type) : Result Std.Usize :=
-  ok (core.mem.size_of.read T)
 
 /-- `NonZero<T> <= NonZero<T>`: the values', ordered as `T` orders them. -/
 def core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le {T : Type} {Inner : Type}

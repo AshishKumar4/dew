@@ -1,0 +1,5 @@
+--start-from=rime_canon::cert::canonicalize_graph_many
+--start-from=rime_canon::cert::canonicalize_graph
+--start-from=rime_canon::framing::hex_digits
+--start-from=rime_canon::framing::from_hex_digits
+--start-from=rime_canon::framing::DigestWriter

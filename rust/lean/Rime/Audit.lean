@@ -3,6 +3,10 @@ import Rime.Facts.Wave
 import Rime.Facts.Target
 import Rime.Facts.Pricing
 import Rime.Facts.Agree
+import Rime.Canon.Main
+import Rime.Canon.Hex
+import Rime.Canon.Schema
+import Rime.Canon.Reach
 
 /-!
 # Rime's guarantees, and the audit every build runs over them
@@ -53,10 +57,12 @@ structure Guarantee where
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
-def extracted : List Name := [`RimeFacts]
+def extracted : List Name := [`RimeFacts, `RimeCanon, `Rime.Models.Std]
 
 /-- The extracted crates' handwritten external models. -/
-def externalModels : List Name := [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal]
+def externalModels : List Name :=
+  [`RimeFacts.FunsExternal, `RimeFacts.TypesExternal, `RimeCanon.FunsExternal,
+    `RimeCanon.TypesExternal, `Rime.Models.Std]
 
 /-- Lean's own axioms: the only ones a guarantee may rest on. -/
 def leanAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
@@ -127,7 +133,36 @@ def chainRoom : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.
 def reads (facts : List String) : List Name :=
   facts.flatMap fun f => [.str `catalog.TargetSpec f, .str (.str `catalog.TargetSpec f) "read"]
 
+/-- The blake3 model: a hasher is the bytes it was given; a digest, uninterpreted. -/
+def blake3Model : List Name :=
+  [`blake3.Hasher, `blake3.Hash, `blake3.Hasher.new, `blake3.Hasher.update, `blake3.Hasher.finalize,
+    `blake3.Hash.as_bytes, `blake3.digest]
+
+/-- What canonicalization's validation reads: `size_of` (uninterpreted), and `Vec::truncate`. -/
+def canonLayouts : List Name := [`core.mem.size_of, `core.mem.size_of.read, `alloc.vec.Vec.truncate]
+
 def guarantees : List Guarantee := [
+  -- Canonicalization (`rime-canon`): no panic on any input; Tarjan's components; hex round trips.
+  { entry := `rime_canon.cert.canonicalize_graph_many,
+    proof := `Rime.Canon.canonicalize_graph_many_spec
+    domain := "every graph view and roots: no panic; Ok with one digest a root"
+    trusts := blake3Model ++ canonLayouts },
+  { entry := `rime_canon.cert.canonicalize_graph, proof := `Rime.Canon.canonicalize_graph_spec
+    domain := "every graph view and root: no panic"
+    trusts := blake3Model ++ canonLayouts },
+  { entry := `rime_canon.cert.tarjan_of, proof := `Rime.Canon.tarjan_of_spec
+    domain := "every valid graph whose counts fit, roots below its nodes: components laid out by \
+      offsets, each reached node a member of exactly one, children of reached nodes reached"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_canon.cert.cyclic_root_digest, proof := `Rime.Canon.cyclic_root_digest_spec
+    domain := "every document digest and ordinal: the digest of the cyclic-root schema's bytes"
+    trusts := blake3Model },
+  { entry := `rime_canon.framing.hex_digits, proof := `Rime.Canon.hex_digits_spec
+    domain := "every 32-byte digest" },
+  { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_spec
+    domain := "every byte slice" },
+  { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_hex_digits
+    domain := "every 32-byte digest: its hex decodes to it" },
   { entry := `rime_facts.work.spread, proof := `Rime.Facts.spread_spec
     domain := "every programs: i64 and over: NonZeroU64"
     trusts := readsNonZeroU64 },
