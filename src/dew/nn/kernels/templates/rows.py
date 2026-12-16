@@ -151,12 +151,13 @@ class Row:
 
 
 def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
-             beside: tuple = ()):
+             beside: tuple = (), held: int | None = None):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
     A vector result is a whole-program output, so exactly one row can write it. With `ranked`, the bits a
     rank decision of its transform's takes (`Row.ranked`), the shared memory they exchange through. With
     `beside`, further rows each `(array, pad)` of `x`'s shape, loaded beside its own and handed to
-    `transform` after them (a prologue's inputs the program forms its row from)."""
+    `transform` after them (a prologue's inputs the program forms its row from). `held`, the rows a program
+    holds at once, which its residency is sized by: every operand's and output's where not given."""
     rows, size = x.shape
     width = padded(size)
 
@@ -182,9 +183,9 @@ def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: floa
             gpu.store(dest, value, optimized=False)
 
     scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
-    # A row's operands beside its own are spent forming it, none held past it.
-    return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width,
-                            vectors=1 + len(declared), interpret=interpret, scratch=scratch))
+    vectors = len(given) + len(declared) if held is None else held
+    return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width, vectors=vectors,
+                            interpret=interpret, scratch=scratch))
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):

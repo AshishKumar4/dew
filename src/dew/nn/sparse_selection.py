@@ -24,7 +24,7 @@ from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_do
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import decode_attention, generation, projections, router
+from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
@@ -139,23 +139,18 @@ def _top_k_fits(case: "TopKCase") -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
-    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries` and the `top_k` they keep,
-    whether their order keys are 64-bit (`wide`, a float64 score's) and whether each shard holds whole rows
-    (`whole`)."""
+    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries` and the `top_k` they keep, and
+    whether their order keys are 64-bit (`wide`, a float64 score's)."""
 
     entries: int
     top_k: int
     wide: bool
-    whole: bool
 
 
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
     Requirement('capability', lambda case: router.placed(),
                 "no GPU a Mosaic GPU bundle claims (`router.placed`): off one the kernel interprets, as the "
                 "CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('placement', lambda case: case.whole,
-                "a mesh's automatic axes split the rows otherwise than its rows' layout (`rows_split`); the "
-                "kernel reads a shard's rows whole", row='ledger 1306'),
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
     Requirement('entries', _top_k_fits,
@@ -163,8 +158,7 @@ TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
                              f"{TOP_K_ROWS} rows of them in a thread's registers, which hold fewer, and a "
                              f"block's top k past half the widest they hold", row=INHERENT),
 )
-"""What the top-k mask kernel needs: a GPU it compiles for, a shard's rows whole, 32-bit order keys and a
-row it holds."""
+"""What the top-k mask kernel needs: a GPU it compiles for, 32-bit order keys and a row it holds."""
 
 TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS), Kernel('xla', (), generic=True)),
                          lambda case: 'mosaic' if backend() == 'gpu' else 'xla')
@@ -189,24 +183,18 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     if count == 0:
         return jnp.zeros(scores.shape, bool)
     scores = jax.lax.stop_gradient(scores)
-    # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
-    # as the router's (`moe.Router.counted`): the rows as the order keys formed of both operands split
-    # them (`_keys_rows`), each dimension as either does.
-    rows = _keys_rows(scores, keep)
     wide = at_least_fp32(scores.dtype).itemsize > 4
-    case = TopKCase(entries, count, wide, rows is not None or not automatic_axes())
-    found = _top_k_xla if select(TOP_K, case).kernel == 'xla' else _top_k_found
+    found = _top_k_xla if select(TOP_K, TopKCase(entries, count, wide)).kernel == 'xla' else _top_k_found
     held = functools.partial(_top_k_held, found=found, top_k=count)
-    return row_shards(held, scores, keep) if rows is None else on_shards(held, rows, (scores, keep))
-
-
-def _keys_rows(scores, keep) -> P | None:
-    """The rows the order keys of `scores` and `keep` split (`projections.rows_split`), each dimension as
-    either operand splits it (scores split by row beside a `keep` split by query, or replicated beside a
-    split one), read off the keys' abstract type alone (`jax.eval_shape`): no keys formed."""
-    found: list[P | None] = []
-    jax.eval_shape(lambda s, k: found.append(projections.rows_split(_order_keys(s, k))), scores, keep)
-    return found[0]
+    if not automatic_axes():
+        return row_shards(held, scores, keep)
+    # A mesh's automatic axes active map the search on each shard of the rows (`_rows_of`): as the order
+    # keys formed of both operands lie (scores split by row beside a `keep` split by query, or replicated
+    # beside a split one), read off their abstract type alone (`jax.eval_shape`), no keys formed; any other
+    # active axis (a tensor axis splitting heads, which the scores have summed) holding each shard's rows.
+    rows: list[P] = []
+    jax.eval_shape(lambda s, k: rows.append(_rows_of(_order_keys(s, k))), scores, keep)
+    return on_shards(held, rows[0], (scores, keep))
 
 
 def _top_k_held(scores, keep, *, found: Callable, top_k: int) -> jax.Array:
@@ -333,10 +321,12 @@ def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
     def out_type(padded):
         return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
 
-    # Scores' padding a zero no entry allows (its key the least), keys' the least key.
+    # Scores' padding a zero no entry allows (its key the least), keys' the least key. The rows held at
+    # once its keys and its mask (`held`), `keep` spent forming the keys: a masked row of 8192 entries held
+    # 142 registers at its peak on sm100, unmasked 141, both within an unmasked launch's residency.
     beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
     (chosen,) = rows.map_rows(values, choose, out_type=out_type, name="top_k_mask",
-                              pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside)
+                              pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside, held=2)
     return chosen[:, :values.shape[1]] != 0
 
 
