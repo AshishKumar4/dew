@@ -337,3 +337,27 @@ def test_a_commits_table_is_kept_with_what_its_task_digested_before_it_read_one(
     text = hashlib.sha256(b"X = 1\n").digest()
     kept = json.loads(store.get(ci.run_keys.digest_key("a" * 40)))
     assert kept == {"units": {"3" * 64: None}, "codes": {text.hex(): ci.digests.CODES[text].hex()}}
+
+
+def test_rusts_built_extension_keys_no_row_apart_and_what_it_is_built_from_keys_its_importers(ci, tmp_path):
+    """rust/'s extension (src/_rime.abi3.so), which a task builds before its tests (tools/build_rust.sh) and a
+    planner never does, is no name of src/'s that every row's shared key lists, so a planner's key is its
+    tasks' and a warm train reuses its rows; a run that read it is keyed by what it is built from (rust/,
+    rust-toolchain.toml, tools/build_rust.sh), the same built or not, so a change to rust/ reruns its
+    importers."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "tests/test_native.py").write_text("def test_native():\n    pass\n")
+    (tmp_path / "rust/src").mkdir(parents=True)
+    (tmp_path / "rust/src/lib.rs").write_text("pub fn a() {}\n")
+    (tmp_path / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.90"\n')
+
+    def keyed() -> str:
+        """The key of a row whose run read the extension, as a planner or a task reads its inputs."""
+        parts = ci.run_keys.key_parts("tests/test_native.py", "", ["src/_rime.abi3.so"])
+        return ci.run_keys.hashed(ci.shared("3.12"), parts)
+
+    planned = keyed()
+    (tmp_path / "src/_rime.abi3.so").write_bytes(b"\x7fELF built here")
+    assert keyed() == planned
+    (tmp_path / "rust/src/lib.rs").write_text("pub fn b() {}\n")
+    assert keyed() != planned
