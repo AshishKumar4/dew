@@ -36,9 +36,10 @@ def _product_sides(ba) -> tuple[int, int]:
 
 
 def _gradient_sides(ba) -> tuple[int, int]:
-    """A kernel gradient's output: its tokens' width (its depth) by its cotangent's, the tokens the
-    contraction."""
-    return ba.arguments['tokens'].shape[1], ba.arguments['cotangent'].shape[1]
+    """A kernel gradient's output: its tokens' width (its depth; one range's of rows in column ranges,
+    `Hooks.ranges`) by its cotangent's, the tokens the contraction."""
+    hooks = ba.arguments.get('hooks', NO_HOOKS)
+    return ba.arguments['tokens'].shape[1] // hooks.ranges, ba.arguments['cotangent'].shape[1]
 
 
 def _sizes(specs: list[jax.ShapeDtypeStruct], seed: int, rows: int) -> jax.Array:

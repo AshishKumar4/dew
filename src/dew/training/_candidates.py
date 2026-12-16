@@ -119,6 +119,13 @@ class RunShape:
     split: int | None = None
     updates: int | None = None
 
+    @property
+    def microbatch(self) -> int | None:
+        """The rows of the least microbatch a step of the run reads (its least phase's batch over its split),
+        over every data share, which its evaluations score a validation batch a part at a time in
+        (`dew.training.evaluation.Evaluator.microbatch`); None until both are known."""
+        return None if self.rows is None or not self.split else min(self.rows) // self.split
+
 
 @dataclasses.dataclass(frozen=True)
 class StepSettings[LossT, EffectsT]:

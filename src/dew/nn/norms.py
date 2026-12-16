@@ -178,6 +178,43 @@ def stream_rms_normalized(x, branch, scale, epsilon: float, dtype, scale_offset:
                 Realization(portable, launch=True))(x, branch, scale)
 
 
+def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_offset: bool,
+                             scale_after_cast: bool, fp32_statistics: bool, *, implementation: str = 'auto',
+                             axes=None, activation=None, weight_first: bool = False):
+    """A hyper-connection's read of its streams and the read's norm, `(read, normed)`: the streams
+    `[..., H, D]` collapsed by `pre` `[..., H]` (`hyper_connections.collapse_by`: fp32, rounded once to their
+    dtype) and the read's `rms_normalized`. The fused kernel (`norm_swiglu.collapsed_rms_norm`) reads each
+    stream once and writes the read beside its norm, its reverse forming the streams' and `pre`'s cotangents,
+    the read's own joining the norm's, in its pass; XLA's collapse and norm are the portable path and the
+    oracle. `axes` are the read's logical axes; the kernel runs wherever its map runs whole rows, a mesh
+    splitting the streams or their features among them (`norm_swiglu.collapsed_rms_kernel`). `activation`
+    and `weight_first` as `stream_rms_normalized`'s."""
+    from .hyper_connections import collapse_by  # the streams' module reads this one's norms
+    from .kernels import norm_swiglu
+
+    if weight_first and scale_after_cast and scale is not None:
+        raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
+                         "scale_after_cast multiplies after one")
+    chosen = norm_swiglu.collapsed_rms_kernel(implementation, streams, pre, scale, dtype, fp32_statistics,
+                                              axes=axes, epilogue=activation)
+
+    def portable(streams, pre, scale):
+        read = collapse_by(pre, streams)
+        return read, _xla_rms_normalized(read, scale, epsilon, dtype, scale_offset, scale_after_cast,
+                                         fp32_statistics, activation, weight_first)
+
+    if chosen == 'pallas':
+        # The launch reads a weight a stream a token, as its rows lie; weights shared by every token broadcast
+        # over them, as `collapse_by` reads them.
+        each = jnp.broadcast_to(pre, streams.shape[:-1])
+        return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
+                                              scale_after_cast, portable, axes=axes,
+                                              weight_first=weight_first, epilogue=activation)
+    # The weight's gradient through the rule, as `stream_rms_normalized`'s.
+    return bind(Statement("test_a_bound_launch_holds_every_order", meaning=portable),
+                Realization(portable, launch=True))(streams, pre, scale)
+
+
 class Injected(NamedTuple):
     """A grouped seam's branch written into each of its groups (`RMSNorm.seam`): `output` `[..., features]`,
     a row of each group, times each group's `injection` `[..., groups]`, their product formed in the stream's
@@ -548,6 +585,26 @@ class RMSNorm(nn.Module):
             self.scale_after_cast, self.fp32_statistics, implementation=self.implementation,
             axes=grouped_axes, activation=self.activation)
         return stream, normed.reshape(stream.shape)
+
+    def collapsed(self, streams, pre, *, axes=None):
+        """A hyper-connection's read of `streams` `[..., H, D]` by `pre` `[..., H]`
+        (`hyper_connections.collapse_by`) and its norm, `(read, normed)`, one fused pass reading each stream
+        once (`collapsed_rms_normalized`); a grouped norm norms the read as its call does. `axes`, the read's
+        logical axes."""
+        if self.groups != 1:
+            from .hyper_connections import collapse_by  # the streams' module reads this one's norms
+
+            read = collapse_by(pre, streams)
+            return read, self(read, axes=axes)
+        epsilon = (float(jnp.finfo(at_least_fp32(streams.dtype)).eps) if self.epsilon is None
+                   else self.epsilon)
+        scale = self.weight(streams.shape[-1])
+        dtype = (self.dtype if self.dtype is not None
+                 else scale.dtype if self.weight_dtype_reads and scale is not None else streams.dtype)
+        return collapsed_rms_normalized(streams, pre, scale, epsilon, dtype, self.scale_offset,
+                                        self.scale_after_cast, self.fp32_statistics,
+                                        implementation=self.implementation, axes=axes,
+                                        activation=self.activation)
 
 
 class NormGate(nn.Module):

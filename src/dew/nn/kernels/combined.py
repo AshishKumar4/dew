@@ -21,7 +21,8 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels.routed import gather_sum, routed_launch
-from dew.nn.kernels.templates.gemm import rows_permuted
+from dew.nn.kernels.templates.gemm import Gather, rows_permuted
+from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.precision import at_least_fp32
 
 
@@ -30,44 +31,55 @@ class Combined(NamedTuple):
     `[slots]`, the sorted routes, the product's rows in that order; `table`, int32 `[tokens, top_k]`, each
     token's slots (`order`'s inverse); `weights` `[tokens, top_k]`, each route's weight; `scales` `[slots]`,
     each slot's weight in the product's row order (`weights` at `order`, held from their derivative: the
-    routes' weights take theirs through `weights` alone). A call of no epilogue and no stacked layer."""
+    routes' weights take theirs through `weights` alone); `initial`, `[tokens, width]` where given, each
+    token's sum's first term (a mixture's shared experts' output, its routes' added to it in the one wide
+    sum before its rounding), its cotangent the tokens' own. A call of no epilogue and no stacked layer."""
 
     order: jax.Array
     table: jax.Array
     weights: jax.Array
     scales: jax.Array
+    initial: jax.Array | None = None
 
     @property
-    def rows(self) -> jax.Array:
-        """Each of the product's rows' token."""
-        return self.order // self.table.shape[1]
+    def rows(self) -> Gather:
+        """Each of the product's rows' token: its sorted slot's (`order`) quotient by the top-k, in range (a
+        token's), read by a launch as the sort left it (`Gather`), no table of tokens formed."""
+        return Gather(self.order, self.table.shape[1], in_range=True)
 
 
 def summed(out, combined: Combined | None):
-    """The product's rows `out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`): at
-    least fp32 and the weights' width, rounded once to the rows' dtype, on the routed sums' launch where its
-    selector takes it; `out` as it is for no `combined`."""
+    """The product's rows `out` (`[slots, width]`) weighed and summed into each token (`[tokens, width]`),
+    after its `initial` where given: at least fp32 and the weights' and the initial's width, rounded once to
+    the rows' dtype, on the routed sums' launch where its selector takes it; `out` as it is for no
+    `combined`."""
     if combined is None:
         return out
-    table, weights = combined.table, combined.weights
-    if routed_launch(out, table, weights):
-        return gather_sum(out, table, weights, name="combined_routes")
-    return weighted(out, table, weights)
+    table, weights, initial = combined.table, combined.weights, combined.initial
+    if routed_launch(out, table, weights, *(() if initial is None else (initial,))):
+        return gather_sum(out, table, weights, name="combined_routes", initial=initial)
+    return weighted(out, table, weights, initial)
 
 
-def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array) -> jax.Array:
-    """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed and summed (`weighted_slots`):
-    a combine's meaning, as XLA sums it."""
-    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights)
+def weighted(rows: jax.Array, table: jax.Array, weights: jax.Array, initial: jax.Array | None = None
+             ) -> jax.Array:
+    """Each token's `rows` at its slots (`table`, `[tokens, top_k]`) weighed and summed after its `initial`
+    where given (`weighted_slots`): a combine's meaning, as XLA sums it."""
+    return weighted_slots(rows[table.ravel()].reshape(*table.shape, rows.shape[-1]), weights, initial)
 
 
-def weighted_slots(slots: jax.Array, weights: jax.Array) -> jax.Array:
+def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | None = None) -> jax.Array:
     """Each token's slots `[..., top_k, width]` weighed by their `weights` `[..., top_k]` and summed over the
-    slots, in at least fp32 (the weights' dtype where wider), rounded once to the slots' dtype: an expert
-    dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed back
-    (`moe._dispatched`)."""
-    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype)
-    return jnp.sum(slots.astype(wide) * weights.astype(wide)[..., None], axis=-2).astype(slots.dtype)
+    slots after its `initial` `[..., width]` where given (the sum's first term, as the routed sums' launch
+    starts from it), in at least fp32 (the weights' and the initial's dtype where wider), rounded once to the
+    slots' dtype: an expert dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed
+    back (`moe._dispatched`)."""
+    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype,
+                           *(() if initial is None else (initial.dtype,)))
+    terms = slots.astype(wide) * weights.astype(wide)[..., None]
+    if initial is not None:
+        terms = jnp.concatenate([initial.astype(wide)[..., None, :], terms], axis=-2)
+    return jnp.sum(terms, axis=-2).astype(slots.dtype)
 
 
 def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
@@ -85,11 +97,14 @@ def _scaled_prologue(prologue, rows: jax.Array, *sides: jax.Array) -> jax.Array:
 def scaled_operand(multiplied: tuple, combined) -> tuple:
     """The kernel gradient's operand (`multiplied`: its rows, prologue, side operands and their axes) with
     each row times its slot's weight, the slot's weight a side operand along its rows: `(w * x)^T dy` is
-    `x^T (w * dy)`, so its cotangent is read as it lies; any other scatter's (`combined`) as it is."""
+    `x^T (w * dy)`, so its cotangent is read as it lies; any other scatter's (`combined`) as it is. A parted
+    prologue (`hooks.Parted`) stays one, its function's result scaled, so a launch reads its ranges."""
     if not isinstance(combined, Combined):
         return multiplied
     rows, prologue, arrays, axes = multiplied
-    formed = scaled if prologue is None else functools.partial(_scaled_prologue, prologue)
+    formed = (scaled if prologue is None
+              else Parted(functools.partial(_scaled_prologue, prologue.fn), prologue.parts)
+              if isinstance(prologue, Parted) else functools.partial(_scaled_prologue, prologue))
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
 
 
@@ -110,14 +125,19 @@ def weighed(scatter, live: set, start: int) -> bool:
     return isinstance(scatter, Combined) and start + 2 in live
 
 
-def leaves(scatter, weights: jax.Array | None) -> tuple:
+def leaves(scatter, weights: jax.Array | None, cotangent: jax.Array | None) -> tuple:
     """The cotangents of a product's `scatter`'s leaves: none for a permutation's, nor for a `Combined`'s
-    tables and slots' weights (held), its routes' weights' `weights`."""
+    tables and slots' weights (held), its routes' weights' `weights`, and its initial's the tokens'
+    `cotangent` (the sum's first term's: the tokens' own, in its dtype; zeros where no reverse pass reaches
+    the output)."""
     if not isinstance(scatter, Combined):
         return (zero_from_primal(scatter),)
+    initial = scatter.initial
+    added = (() if initial is None
+             else (zero_from_primal(initial) if cotangent is None else cotangent.astype(initial.dtype),))
     return (zero_from_primal(scatter.order), zero_from_primal(scatter.table),
             zero_from_primal(scatter.weights) if weights is None else weights,
-            zero_from_primal(scatter.scales))
+            zero_from_primal(scatter.scales), *added)
 
 
 def through(launch: Callable) -> Callable:

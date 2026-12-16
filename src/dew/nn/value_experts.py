@@ -12,7 +12,6 @@ experts one stacked kernel run as grouped matmuls (`expert_dispatch`), as a rout
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import TYPE_CHECKING
 
 import jax
@@ -25,13 +24,13 @@ from dew.nn.activations import silu
 from dew.nn.residuals import Residual
 
 from .dense import noted_amax
-from .kernels import projections
 from .moe import (
     ExpertLinear,
     Layered,
     Projected,
     Router,
     admitted_amax,
+    delayed_scales,
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
@@ -65,6 +64,28 @@ VALUE_EXPERT_AXES = ('exp', 'embed', 'kv')
 """The stacked value kernels' axes: an expert, the hidden width, and the key/value heads' width."""
 
 
+@dataclasses.dataclass(frozen=True)
+class ValueProjection:
+    """`RoutedValues`' projection of its dispatched rows (`moe.expert_dispatch`'s `project`), a record of
+    what it reads, so the dispatch's span keys every layer's alike (`moe.ExpertProjection`, row 16953): its
+    grouped product's implementation and precision, the compute dtype, and whether its kernel holds a
+    delayed-scaling NVFP4 history (row 12721), whose tensor scale the parameters it is handed hold after
+    it."""
+
+    implementation: str
+    precision: PrecisionLike
+    dtype: Dtype
+    delayed: bool
+
+    def __call__(self, tokens, sizes, _expert_ids, parameters) -> Projected:
+        kernel, *scale = parameters
+        projected = expert_projection(tokens, kernel, sizes, self.dtype, self.implementation, self.precision,
+                                      tensor_scale=scale[0] if self.delayed else None)
+        # The largest magnitude among the rows it quantizes, the dispatch's to return.
+        observed = (admitted_amax(tokens, sizes, self.dtype),) if self.delayed else ()
+        return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
+
+
 class RoutedValues(nn.Module):
     """`spec`'s value experts over hidden states `[..., in_features]`: each token's `top_k` chosen
     projections to `features`, each through a SiLU, summed under the router's weights in fp32, run as
@@ -90,23 +111,16 @@ class RoutedValues(nn.Module):
                                        features=self.features, init_std=self.init_std, name='v_proj',
                                        kernel_axes=VALUE_EXPERT_AXES)
 
-    def _project(self, tokens, sizes, _expert_ids, kernels, *, dtype) -> Projected:
-        # Its projection's delayed-scaling NVFP4 scale where it holds a history (`ExpertLinear.history`,
-        # row 12721), and the largest magnitude among the rows it quantizes, the dispatch's to return.
-        history = self.projection.history
-        scale = None if history is None else projections.delayed_tensor_scale(history.value)
-        projected = expert_projection(tokens, kernels[0], sizes, dtype, self.mixture.implementation,
-                                      self.precision, tensor_scale=scale)
-        observed = () if history is None else (admitted_amax(tokens, sizes, dtype),)
-        return silu(checkpoint_name(jnp.asarray(projected), Residual.V_PROJ)), observed
-
     def __call__(self, x: jax.Array) -> jax.Array:
         weights, indices = self.router(x)
         kernel = self.projection.kernel
         compute = expert_compute_dtype(x, kernel.stack if isinstance(kernel, Layered) else kernel,
                                        dtype=self.dtype)
+        history = self.projection.history
+        scales = delayed_scales((history,))
+        project = ValueProjection(self.mixture.implementation, self.precision, compute, history is not None)
         slots, observed = expert_dispatch(
-            functools.partial(self._project, dtype=compute), x, indices, (kernel,), (VALUE_EXPERT_AXES,),
+            project, x, indices, (kernel, *scales), (VALUE_EXPERT_AXES, *((),) * len(scales)),
             num_experts=self.spec.experts, dispatch=self.mixture.dispatch,
             capacity_factor=self.mixture.capacity_factor, initializing=self.is_initializing(),
             output_dtype=compute)

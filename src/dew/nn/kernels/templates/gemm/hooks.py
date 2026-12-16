@@ -14,6 +14,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
+from dew.nn.programs import held_bytes, on_first_read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -49,6 +50,10 @@ class Hooks:
     depth_masked: bool = False
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
+    ranges: int = 1
+    """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
+    depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
+    `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -75,7 +80,62 @@ class Hooks:
     def kernel_options(self) -> dict:
         return {'prologue': self.before(), 'prologue_axes': self.prologue_axes, 'epilogue': self.after(),
                 'epilogue_axes': self.epilogue_axes, 'out_dtypes': self.out_dtypes,
-                **({'out_forms': self.out_forms} if self.out_forms else {})}
+                **({'out_forms': self.out_forms} if self.out_forms else {}),
+                **({'ranges': self.ranges} if self.ranges > 1 else {})}
+
+
+@dataclasses.dataclass(frozen=True)
+class Parted:
+    """A prologue of rows holding `parts` column ranges side by side (`gemm.gemm`'s and `gemm_t`'s: a model's
+    streams `[..., streams, depth]` laid `[rows, streams * depth]`, a free reshape): `fn(*ranges, *sides)`,
+    the product's `[rows, depth]` operand from each range's tile, as a call reads it whole (its XLA program,
+    its derivatives); a launch reads each range where it lies (`launch_parts`), no range copied out."""
+
+    fn: Callable
+    parts: int
+
+    def __post_init__(self):
+        if self.parts < 1:
+            raise ValueError(f"rows hold one column range at least, not {self.parts}")
+
+    def __call__(self, rows, *sides):
+        if rows.shape[-1] % self.parts:
+            raise ValueError(f"rows {rows.shape} hold no {self.parts} whole column ranges")
+        return self.fn(*jnp.split(rows, self.parts, axis=-1), *sides)
+
+
+def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
+    """A launch's prologue, side operands, their axes and its rows' column ranges (`Hooks.ranges`) from a
+    call's: a `Parted` prologue's tile function, its rows' further ranges its first side operands (`rows`
+    itself, the array the launch reads, at `('rows', 'depth')`, each read at its range by the launch), of
+    rows read where they lie (gathered ones' operand formed apart, `gemm._gemm`, `gemm._gemm_t`); any other
+    prologue's as given, one range."""
+    if not isinstance(prologue, Parted):
+        return prologue, tuple(sides), tuple(axes_of), 1
+    further = prologue.parts - 1
+    return (prologue.fn, ((rows,) * further) + tuple(sides), (('rows', 'depth'),) * further + tuple(axes_of),
+            prologue.parts)
+
+
+def lazily_called(fn, first, loads: tuple):
+    """`fn(first, *values)`, each of `loads` (`(aval, load)`: a value's abstract type and the call reading it)
+    read where `fn`'s program first uses it, not before the call (`on_first_read`): a prologue's side
+    tiles each loaded from shared memory at its first use, so a sum of many ranges holds a few of them at
+    once (`held_tiles`)."""
+    closed = jax.make_jaxpr(fn)(first, *(aval for aval, _ in loads))
+    (formed,) = on_first_read(closed.jaxpr, closed.consts, (first,), [load for _, load in loads])
+    return formed
+
+
+def held_tiles(fn, operands: tuple) -> int:
+    """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
+    tiles) holds at once (`programs.held_bytes`, each such value one): its side tiles from their first use
+    (`lazily_called`'s loads), its tile from the start, each to its last use: what a launch's registers hold
+    of a prologue's tiles."""
+    closed = jax.make_jaxpr(fn)(*operands)
+    jaxpr, shape = closed.jaxpr, operands[0].shape
+    return held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:],
+                      weight=lambda var: int(getattr(var.aval, 'shape', None) == shape))
 
 
 @dataclasses.dataclass(frozen=True)

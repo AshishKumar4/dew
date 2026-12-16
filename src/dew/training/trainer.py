@@ -277,6 +277,9 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     """How a resume treats its data: "relaxed" starts it again where its plan differs, "exact" refuses."""
     skip_nonfinite: bool = False
     """Skip a step that is not finite, which a run otherwise takes and stops at (training.md)."""
+    evaluation_faults: Literal["continue", "raise"] = "continue"
+    """An evaluation's failure (a midway, warm, cooldown or final one): "continue" goes on past it, said, the
+    step unscored; "raise" ends the run (`dew.training.evaluation.Evaluator.survived`)."""
     step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None
     """Replaces the built-in transaction. A custom step then owns the clocks, the scaler, the EMA and the
     mutable writes, and the compiled wrapper owns only the attempted-step counter; it passes a model that
@@ -416,7 +419,7 @@ class Trainer(Generic[Loss, Effects]):
         self.split = stated = fit.stated_split
         # How a resume treats its data (`DataResume`): relaxed starts it again where its plan differs.
         self.data_resume: DataResume = data_resume
-        self.skip_nonfinite = advanced.skip_nonfinite
+        self.skip_nonfinite, self.survives = advanced.skip_nonfinite, advanced.evaluation_faults == "continue"
         self._microbatches, self._loss_scale = fit.microbatches, loss_scale(dynamic_scale)
         self.dynamic_scale = self._loss_scale is not None
         # A loss scale stated by a flag alone is a value a step's trace can be kept by (`_step_key`).
@@ -537,7 +540,7 @@ class Trainer(Generic[Loss, Effects]):
             # weights (row 12993). What waits to roll (`NVFP4_PENDING`) is the live run's, never averaged.
             ema=None if ema is None else jax.tree.map(transferred_copy, select(
                 params, lambda path: path[0] != NVFP4_PENDING and (path[0] != NVFP4_HISTORY or reference)
-                and ema.select(path))),
+                and ema.follows(path))),
             key=run_key,
             consumed=None if self._shape.examples is None else jnp.zeros((), jnp.int32),
             deferred=waiting(opt_state))
@@ -1045,7 +1048,7 @@ class Trainer(Generic[Loss, Effects]):
         run.warmed = rung
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warm, plan, state, shardings,
+        warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
         with contextlib.nullcontext() if background else run.held():
@@ -1385,8 +1388,7 @@ class Trainer(Generic[Loss, Effects]):
         """Join the state read and release its future and snapshot before the first donation."""
         with scope:
             with run.startup.phase("start", "tracing the state's start"):
-                current, position, placed, abstract, fresh = self._starting(
-                    run, plan.dataset, initial, scope)
+                current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
             placed_state = self._opened(
@@ -1801,8 +1803,7 @@ class Trainer(Generic[Loss, Effects]):
                                                                                    current),
             sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
-            split_share(state.variables),
-            seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
+            split_share(state.variables), seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),
             groups=self._groups(state), compilation_cache=run.compilation_cache)
         _cache.cold_resume(run.compilation_cache, resumed=bool(run.resumed and run.resumed.step is not None))
@@ -2053,11 +2054,10 @@ class Trainer(Generic[Loss, Effects]):
             with run.outside_window(), run.held(), region("evaluate"):
                 ranked = plan.saved_suites(paused=paused) if scored else ()
                 names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-                run.evaluation = self._evaluator().evaluation(
-                    plan, state, shardings, self._compiler.links(self.device_mesh), run.training, names,
+                scored, state = self._evaluator().midway(
+                    run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
                     examples=self._consumed(interval))
-                run.scored = frozenset(plan.suites if names is None else names)
-                run.other += run.evaluation.elapsed_seconds
+                evaluation_due = scored and evaluation_due
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
@@ -2190,10 +2190,10 @@ class Trainer(Generic[Loss, Effects]):
             self._display.note(f"The training data ran out {done} steps into the cooldown from step "
                                f"{run.current}, which records no score")
         else:
-            self._evaluator().evaluation(
-                dataclasses.replace(plan, summaries=()), dataclasses.replace(cooled, step=step_at), shardings,
-                self._compiler.links(self.device_mesh), {}, examples=self._consumed(interval, counted),
-                cooled=True)
+            cooled = self._evaluator().cooled(run, dataclasses.replace(plan, summaries=()),
+                                              dataclasses.replace(cooled, step=step_at), shardings,
+                                              self._compiler.links(self.device_mesh),
+                                              examples=self._consumed(interval, counted))
         if checkpoints is not None and not cut:
             checkpoints.cooling(None)
         released(apart(cooled)[0])
@@ -2254,7 +2254,7 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        persistent = interval.last_saved != current and (
+        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
             run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
         # A step resumed from its local copy alone saved persistently writes that copy again as one save with
         # it, the scores published for it either tier's.
@@ -2328,14 +2328,13 @@ class Trainer(Generic[Loss, Effects]):
                                                                              or run.checkpoint_due):
                 self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
                 checkpoints.wait()
+            # The final evaluation's, joined to the last step's (`joined`); the last step's past its failure.
+            scores = {} if joined is None else joined.scores
             if not plan.suites or missing:
                 run.wait_for_evaluation()
-                run.evaluation = self._evaluator().evaluation(
-                    plan, state, shardings, self._compiler.links(self.device_mesh), run.training, missing,
-                    joined=None if joined is None else joined.scores, examples=self._consumed(interval))
-                run.other += run.evaluation.elapsed_seconds
-            assert run.evaluation is not None
-            scores = run.evaluation.scores
+                final, state = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
+                    self.device_mesh), missing, joined, examples=self._consumed(interval))
+                scores = scores if final is None else final.scores
         # A token update may cross the pause and the budget at once, which still saves the whole state.
         self._saves(plan, run, interval, state, position, scores, evaluation_due=bool(scores), final=True,
                     full=plan.paused(current, run.clock.read, interval.consumed))
@@ -2357,7 +2356,8 @@ class Trainer(Generic[Loss, Effects]):
     def _evaluator(self) -> Evaluator:
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
-                         self.accumulation, self._display, self.tracker, self.checkpoints is not None)
+                         self.accumulation, self._display, self.tracker, self.checkpoints is not None,
+                         self._shape.microbatch, self.survives)
 
     def _consumed(self, *intervals: Interval) -> int | None:
         """The examples a run on the examples clock had consumed, as its host counted them over `intervals`

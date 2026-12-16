@@ -643,6 +643,25 @@ def test_a_training_calls_launches_state_their_outputs_rows_as_their_tokens(per_
     assert Residual.DELTA_MEMORY in named_saves(traced, 0.5), named_saves(traced, 0.5)
 
 
+def test_a_training_call_under_a_decay_a_key_dimension_forms_its_scores_and_gated_keys_once():
+    """A bf16 gated delta rule's forward and gradient under a decay a key dimension on an H100's template
+    (traced, compile only, `_a_training_call`): its intra walks (`own_pairs.intra_own`, `intra._intra`)
+    launch in its forward alone and its keys gated to their chunks' ends in its weighting launch alone, its
+    backward reading the scores and the keys the forward kept (`chunk_forward.kept_forward`), as fla_kda's
+    reads its `Aqk`; formed again, the scores' walks (their `_scores` launches) and the keys' launch
+    (`recurrence_decayed_keys`) took 218 and 34 us of a Kimi Linear layer's 2215 us training step on a
+    B200."""
+    from jax._src.pallas.mpmd import mpmd_map_p
+    from reference_error import equations
+
+    traced, _ = _a_training_call(per_key=True)
+    launches = [str(eqn.params.get("name", "")).split("__")[0] for eqn in equations(traced)
+                if eqn.primitive is mpmd_map_p]
+    walks = [name for name in launches if name.startswith("recurrence_intra")]
+    assert walks and not [name for name in walks if name.endswith("_scores")], walks
+    assert "recurrence_decayed_keys" not in launches, launches
+
+
 @pytest.mark.parametrize("per_key", [False, True], ids=["decay a head", "decay a key dimension"])
 def test_a_training_calls_launches_state_every_outputs_dimensions(per_key):
     """A bf16 gated delta rule's forward and gradient on an H100's template (traced, compile only), its decay
@@ -2195,8 +2214,9 @@ def _reverse_walk_certified(op=None) -> list:
 
 
 class PastItsTop(type(template.MOSAIC)):
-    """The template unstarted (no `Mosaic._started`), its ladders' first rung one the assembler rejects, its
-    reverse walk on the device's own bundle (`own_reverse`)."""
+    """The template unstarted (no `Mosaic._started`), its ladders' first rung one that spills (its reverse
+    walk's producer at 232 beside two resident programs, raised past their entry share of 128, its consumer
+    left 24), its reverse walk on the device's own bundle (`own_reverse`)."""
 
     def _started(self, ba, tiles, target):
         return tiles
@@ -2343,15 +2363,14 @@ def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
     at the floor (its identity, `report.named`), read back from the lowerings a run keeps
     (`kept_lowerings.PallasLowerings`), whose key holds no caller metadata. Named by their launch's whole
-    config, each rung lowered all nine of the launch's kernels again in Python. A rung the assembler rejects
-    is refused as a spilling one, the template's that holds taken, never the one certification could not
-    read (`report.certified`)."""
+    config, each rung lowered all nine of the launch's kernels again in Python. A rung that spills is
+    refused, never the one kept: the template's that holds taken (`report.certified`)."""
     from process_support import fresh
 
     found = fresh(RUNG_LOWERED, cache_dir=tmp_path / "cache", platforms="cpu")
     assert found["raised"][1:] and found["raised"][-1] is not None, found
     assert found["served"].get("hit", 0) >= found["kernels"][-1] - 1, found
-    assert 232 in found["refused"] and 232 not in found["raised"] and not found["kept"], found
+    assert 232 in found["refused"] and found["raised"][-1] != 232 and not found["kept"], found
 
 
 SHARED_NAME = """
@@ -2363,7 +2382,7 @@ import jax.numpy as jnp
 import test_recurrence_mosaic as gate
 from kernel_compile import _device, lowered_for
 
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.kernels.templates.recurrence import template
@@ -2400,7 +2419,7 @@ with report.refusals(), generation.assumed(facts), report.certifying(device):
     (identity, _), _, refused = found[0]
     where = report.verdict_target(device)
     keys = [report._verdict_key(identity, rung, refused.reverse, refused.provenance, where) for rung in rungs]
-    verdicts = [tuning.stored_verdict(where, key) for key in keys]
+    verdicts = [verdict_store.stored_verdict(where, key) for key in keys]
 print(json.dumps({"stored": [v is not None for v in verdicts],
                   "refused": [v is not None and any(b.refused for _, b in v.values()) for v in verdicts]}))
 """

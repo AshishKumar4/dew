@@ -20,7 +20,7 @@ from reference_error import equations
 from tuned import recorded
 
 from dew.nn.activations import gated_product
-from dew.nn.kernels import generation, norm_swiglu, tuning
+from dew.nn.kernels import generation, norm_swiglu, tuning, verdict_store
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.norms import stream_rms_normalized
 
@@ -105,7 +105,7 @@ def with_foreign(text: str) -> str:
 READ = """
 import json, sys
 from test_tuning import launches, _shapes, step, stored_here
-from dew.nn.kernels import tuning
+from dew.nn.kernels import tuning, verdict_store
 # The picks argv[1] holds stored first, where given, and the path they are stored at.
 path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
@@ -315,7 +315,7 @@ VERSIONED_OP = """
 import dataclasses
 from typing import ClassVar
 
-from dew.nn.kernels import norm_swiglu, tuning
+from dew.nn.kernels import norm_swiglu, tuning, verdict_store
 
 @dataclasses.dataclass(frozen=True)
 class Versioned(tuning.KernelOp):
@@ -504,13 +504,13 @@ def _certified(spilled: int) -> dict:
 @pytest.mark.parametrize("first", ["accepted", "refused"])
 def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp_path, first):
     """A launch's certification stored accepted and refused by two writers in either order
-    (`tuning.store_verdict`): each record written once, and every read takes the refusal (row 15328: one
-    file rewritten under a lock, which the fleet's shared mount failed to read, ESTALE, 165d03f2b)."""
+    (`verdict_store.store_verdict`): each record written once, and every read takes the refusal (row 15328:
+    one file rewritten under a lock, which the fleet's shared mount failed to read, ESTALE, 165d03f2b)."""
     accepted, refused = _certified(0), _certified(64)
     order = [accepted, refused] if first == "accepted" else [refused, accepted]
-    with tuning.verdicts_kept_in(str(tmp_path)):
-        returned = [tuning.store_verdict("sm90", "launch key", verdict) for verdict in order]
-        stored = tuning.stored_verdict("sm90", "launch key")
+    with verdict_store.verdicts_kept_in(str(tmp_path)):
+        returned = [verdict_store.store_verdict("sm90", "launch key", verdict) for verdict in order]
+        stored = verdict_store.stored_verdict("sm90", "launch key")
     assert all(verdict == refused for verdict in returned[1:]) and stored == refused, (returned, stored)
     records = sorted(path.relative_to(tmp_path).parts[1] for path in tmp_path.rglob("*.json"))
     assert records == ["accepted", "refused"], records
@@ -519,23 +519,24 @@ def test_a_verdicts_refusal_wins_over_its_acceptance_whichever_arrives_first(tmp
 def test_a_verdict_read_accepted_is_read_refused_once_another_writer_refuses_it(tmp_path):
     """A process that read a launch's acceptance reads its refusal once another process stores one: an
     acceptance is read again past a refusal; a refusal is final (row 15328)."""
-    with tuning.verdicts_kept_in(str(tmp_path)):
-        tuning.store_verdict("sm90", "launch key", _certified(0))
-        assert tuning.stored_verdict("sm90", "launch key") == _certified(0)
-        directory = tuning._records_dir("sm90")
+    with verdict_store.verdicts_kept_in(str(tmp_path)):
+        verdict_store.store_verdict("sm90", "launch key", _certified(0))
+        assert verdict_store.stored_verdict("sm90", "launch key") == _certified(0)
+        directory = verdict_store._records_dir("sm90")
         # Another process's refusal, written as its store writes one.
-        tuning._write_record(directory, tuning.REFUSED, "launch key", "certified", "verdict",
+        verdict_store._write_record(directory, verdict_store.REFUSED, "launch key", "certified", "verdict",
                              tuning.encoded(_certified(64)))
-        assert tuning.stored_verdict("sm90", "launch key") == _certified(64)
+        assert verdict_store.stored_verdict("sm90", "launch key") == _certified(64)
 
 
 def test_a_stale_verdict_cannot_accept_a_spilling_launch(tmp_path):
     """A stale payload in an immutable record must not replace a live assembler's rejection."""
-    with tuning.verdicts_kept_in(str(tmp_path)):
-        directory = tuning._records_dir("sm90")
-        tuning._write_record(directory, tuning.REFUSED, "key", "certified", "verdict", tuning.encoded({}))
-        assert tuning.stored_verdict("sm90", "key") is None
-        assert tuning.store_verdict("sm90", "key", _certified(64)) == _certified(64)
+    with verdict_store.verdicts_kept_in(str(tmp_path)):
+        directory = verdict_store._records_dir("sm90")
+        verdict_store._write_record(directory, verdict_store.REFUSED, "key", "certified", "verdict",
+                                    tuning.encoded({}))
+        assert verdict_store.stored_verdict("sm90", "key") is None
+        assert verdict_store.store_verdict("sm90", "key", _certified(64)) == _certified(64)
 
 
 def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
@@ -545,22 +546,22 @@ def test_a_verdicts_records_are_written_once_by_concurrent_writers(tmp_path):
     ready = threading.Barrier(8)
 
     def store(index):
-        with tuning.verdicts_kept_in(str(tmp_path)):
+        with verdict_store.verdicts_kept_in(str(tmp_path)):
             ready.wait()
-            return tuning.store_verdict("sm90", "launch key", _certified(64 * (index % 2)))
+            return verdict_store.store_verdict("sm90", "launch key", _certified(64 * (index % 2)))
 
     def records():
-        directory = tuning._records_dir("sm90")
-        return [os.stat(tuning._record_path(directory, kind, "launch key")).st_ino
-                for kind in (tuning.ACCEPTED, tuning.REFUSED)]
+        directory = verdict_store._records_dir("sm90")
+        return [os.stat(verdict_store._record_path(directory, kind, "launch key")).st_ino
+                for kind in (verdict_store.ACCEPTED, verdict_store.REFUSED)]
 
     with ThreadPoolExecutor(8) as pool:
         returned = list(pool.map(store, range(8)))
     assert returned[1::2] == [_certified(64)] * 4
-    with tuning.verdicts_kept_in(str(tmp_path)):
+    with verdict_store.verdicts_kept_in(str(tmp_path)):
         before = records()
-        tuning.store_verdict("sm90", "launch key", _certified(0))
-        assert records() == before and tuning.stored_verdict("sm90", "launch key") == _certified(64)
+        verdict_store.store_verdict("sm90", "launch key", _certified(0))
+        assert records() == before and verdict_store.stored_verdict("sm90", "launch key") == _certified(64)
 
 
 def _derivation_call():
@@ -596,8 +597,8 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
             calls.append(observe())
             return derive(*args)
 
-        tuning._RECORDS.clear()
-        with tuning.verdicts_kept_in(str(tmp_path / store)):
+        verdict_store._RECORDS.clear()
+        with verdict_store.verdicts_kept_in(str(tmp_path / store)):
             return base._kept_derivation(counted, op, ba, target, inputs, under)
 
     first = kept("read")
@@ -635,7 +636,7 @@ def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_ano
 
     spans = template.spans(512, 512, 1, causal=True)
     arrays = [jnp.zeros((1, 512, heads, 128), jnp.float32) for heads in (4, 2, 2)]
-    with generation.assumed("sm100"), tuning.verdicts_kept_in(str(tmp_path)):
+    with generation.assumed("sm100"), verdict_store.verdicts_kept_in(str(tmp_path)):
         op, args = attention_mosaic._forward_call(*arrays, spans, None, scale=None,
                                                   natural=attention_mosaic.NATURAL)
         ba, target = op.bind(*args, residuals=template.Kept.NONE, interpret=False), generation.gpu_target()
@@ -645,7 +646,7 @@ def test_a_derivation_kept_under_one_matmul_precision_answers_no_start_under_ano
             kept = op.derived(ba, target)
         # A start after: nothing this process holds of the store or its derivations.
         base._DERIVED.clear()
-        tuning._RECORDS.clear()
+        verdict_store._RECORDS.clear()
         with jax.default_matmul_precision("highest"):
             again = op.derived(ba, target)
     assert kept != exact, "the precision decides nothing here: the premise fails"
@@ -718,3 +719,16 @@ def test_a_recording_a_cached_trace_keys_on_keeps_none_of_its_records_past_its_b
     del launches, routes, records
     gc.collect()
     assert [ref() for ref in kept] == [None, None]
+
+
+def test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_runs():
+    """A candidate's kernel whose block a GPU's multiprocessor launches none of is named before it runs: its
+    registers, in the allocator's steps, times its threads past a block's (255 a thread at 512 threads), or
+    its threads past a block's (2048). The driver refuses such a launch with an error XLA passes on as its
+    text alone. A kernel within a block's (128 a thread at 512 threads, the block's 65,536 whole) and one
+    whose threads no binary states are not named."""
+    made = [assembled.Binary("wide", None, 255, 0, "triton", threads=512),
+            assembled.Binary("many", None, 32, 0, "triton", threads=2048),
+            assembled.Binary("fits", None, 128, 0, "triton", threads=512),
+            assembled.Binary("unstated", None, 255, 0, "triton")]
+    assert tuning.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]

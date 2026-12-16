@@ -131,11 +131,16 @@ def conv_bias(bias: jax.Array, leading: tuple[int, ...]) -> jax.Array:
 
 
 def _launched(interpret: bool):
-    """The family the kernels issue by, and whether they interpret (`mainloop.issued`)."""
+    """The family the kernels issue by, whether they interpret (`mainloop.issued`), and whether they compile
+    with `approx_math`: under the run's fast forms (`generation.numerics`), as causal_conv1d builds with
+    `--use_fast_math`, their sigmoid the hardware's approximate forms (`conv._activated`); an interpreted
+    launch compiles nothing."""
     from .templates.recurrence import mainloop
 
     family, interpreted = mainloop.issued(jnp.float32)
-    return {"family": family, "interpret": interpret or interpreted}
+    interpret = interpret or interpreted
+    return {"family": family, "interpret": interpret,
+            "approx_math": not interpret and generation.numerics().forms == "fast"}
 
 
 def _forward(x, taps, bias, valid, documents, parts, activation: bool, eps: float, dtype, interpret: bool):

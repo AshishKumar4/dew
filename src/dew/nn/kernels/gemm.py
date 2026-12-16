@@ -41,7 +41,7 @@ import dataclasses
 import functools
 import types
 import weakref
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import jax
@@ -57,16 +57,18 @@ from dew.algebra import bits
 from dew.nn import float_bits
 from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
-from dew.nn.kernels import combined, generation, selection, targets, xla_products
+from dew.nn.kernels import combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
 from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
 from dew.nn.kernels.templates.gemm import (
+    Gather,
     as_given,
     as_groups,
     epilogue_vjp,
+    gather_rows,
     grouped_shape,
     grouped_spec,
     launched_whole,
@@ -81,6 +83,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     NO_HOOKS,
     ColumnLocal,
     Hooks,
+    Parted,
     PulledPrologue,
     Residualized,
     StatedPrologue,
@@ -88,6 +91,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     given_hook,
     held_outputs,
     kept_outputs,
+    launch_parts,
     stated_forms,
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
@@ -129,12 +133,11 @@ def _formed_alone(epilogue, out_dtypes, beside) -> bool:
 def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          group_sizes: jax.Array | np.ndarray | None = None, *,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
-         out_dtypes: tuple | None = None,
-         precision: PrecisionLike = None, interpret_on_cpu: bool = False,
+         out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
-         layer: jax.Array | None = None, paired: jax.Array | None = None, gather: jax.Array | None = None,
-         scatter: jax.Array | combined.Combined | None = None, applied: jax.Array | None = None,
-         applied_name: str | None = None, named: tuple = (), beside: tuple = (),
+         layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
+         gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
+         applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
          selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
@@ -153,13 +156,13 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     layer's alone. Its gradient is the stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s
     shape (a stack of them at the same `layer`), the rows multiply into a second accumulator the epilogue
     takes before its side operands (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's
-    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too), makes the
-    product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own order, the
-    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (row 1376), gathered by
-    XLA elsewhere; the rows' cotangent is summed back into each token's, wide, rounded once (row 12396; a
-    narrow prologue's routes round at its dtype first, row 13508), read at each token's rows and summed once
-    each where `gathered` (int32 `[tokens, k]`) states them (`routed.routes_summed`, row 16705). With a
-    prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
+    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too) or a `Gather`,
+    makes the product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own
+    order, the router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (row 1376),
+    gathered by XLA elsewhere; the rows' cotangent is summed back into each token's, wide, rounded once (row
+    12396; a narrow prologue's routes round at its dtype first, row 13508), read at each token's rows and
+    summed once each where `gathered` (int32 `[tokens, k]`) states them (`routed.routes_summed`, row 16705).
+    With a prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
     stream's scale gathered with it), and the prologue runs fused on the gathered rows where Mosaic GPU's
     launch takes both (row 5391: an expert projection over a normalized or scaled token stream). `scatter`,
     int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
@@ -172,7 +175,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     a remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row
     7131). `beside` puts matrices of the same groups and depth side by side in a launch, each with its own
     output and kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the
-    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's)."""
+    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's). A
+    `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -363,6 +367,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
     acc_shape = ((tokens if gather is None else gather).shape[0], rhs.shape[1 if transpose_rhs else 2])
+    rows_of = None if gather is None else gather_rows(gather)  # each row's token, as XLA's gathers read it
     d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
                                              prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                              epilogue_axes, cotangents, dtypes, compute, acc_shape,
@@ -375,13 +380,13 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
-        pulled_lhs = tokens if (gather is None or prologue is None) else tokens[gather]
+        pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
                                         {**options, 'gather': read}, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
-                    if callable(prologue) else tokens if gather is None else tokens[gather])
+                    if callable(prologue) else tokens if gather is None else tokens[rows_of])
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
@@ -395,7 +400,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                                            wide_rows=gather is not None,
                                                            emit_operand=not call.keep_applied)
         if gather is not None:
-            d_lhs = tokens_summed(d_lhs, tokens, gather, gathered)
+            d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else operand
@@ -422,8 +427,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *(d_prologue or (None,) * len(prologue_arrays)),
               *d_sides,
               *gradients[1:], *(() if first is None else (zero_from_primal(first),)),
-              *(() if gather is None else (zero_from_primal(gather),)),
-              *(() if scatter is None else combined.leaves(scatter, d_weights)),
+              *(() if gather is None else jax.tree.leaves(zero_from_primal(gather))),
+              *(() if scatter is None else combined.leaves(scatter, d_weights, cotangent)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]
@@ -585,114 +590,6 @@ def batched_product(a: jax.Array, b: jax.Array, contract: tuple[int, int], *,
     return out.reshape(*batches, rows, out.shape[-1])
 
 
-@dataclasses.dataclass(eq=False)
-class WordPackedCase:
-    """Facts deciding whether a word-packed matrix's product (`ternary_weight_product`) runs the
-    inline-decoding Mosaic GEMM mainloop: its tile (`plan`'s), planned only once the requirements before
-    `launch` take the call; `whole`, whether its launch reads its operands whole (`launched_whole`)."""
-    plan: Callable[[], tiling.Tiles | None]
-    whole: bool
-
-    @functools.cached_property
-    def tile(self) -> tiling.Tiles | None:
-        return self.plan()
-
-
-def word_packed_op(stages: str, reference: str, row: str, *, behind: Mapping[str, str] | None = None
-                   ) -> selection.Op[WordPackedCase]:
-    """The selector of a product whose matrix the template's `stages` make in place (a word-packed format's
-    words decoded inline, FP8 codes converted; ledger `row`): that Mosaic launch wherever its tile holds, but
-    on a generation a receipt measured it behind `reference` (`behind`, each generation's receipt), else
-    `reference`, XLA's product of the matrix made whole; a generation no receipt measured takes the launch."""
-    def receipt() -> str | None:
-        # The receipt that measured the launch behind on the call's target (its recorded generation's), None
-        # where none did.
-        target = generation.gpu_target().generation
-        return next((reading for measured, reading in (behind or {}).items() if measured == target), None)
-
-    measured = () if not behind else (selection.Requirement(
-        'measured', lambda case: receipt() is None,
-        lambda case: f"{stages} measured behind {reference}: {receipt()}", row, kind='measured'),)
-    return selection.Op(generation.Choice.GROUPED_MATMUL, (
-        selection.Kernel('mosaic', (
-            selection.Requirement(
-                'sharding', lambda case: case.whole,
-                f"a mesh axis or its operands' placement splits them: {reference} partitions them, which a "
-                "launch reads whole", row),
-            *measured,
-            selection.Requirement(
-                'launch', lambda case: case.tile is not None,
-                f"no legal tile of {stages} holds this shape on the target", row),
-        )),
-        selection.Kernel('xla', (), generic=True),
-    ))
-
-
-def word_packed(op: selection.Op[WordPackedCase], launch: grouped_quantized.MosaicWordPackedGmm, packed, lhs,
-                group_sizes: jax.Array | None, second, whole: Callable, *, name: str,
-                interpret_on_cpu: bool) -> tuple:
-    """A word-packed matrix's call (`ternary_weight_product`, `window_product`, `name`): `packed` admitted
-    at its call's rank, and `(dense, words, sizes, bank, mosaic)`: its words and group sizes as its launch
-    reads them (a dense matrix its one group), its bank of its words and `second` leaf (`bank(words,
-    second)`: the call's own static fields over its leaves, its tree's structure alone held, so a rule
-    closing over it fingerprints no plane on the host), and whether `op` takes `launch` (planned on the
-    rows as bf16, `whole(words, sizes)` its `WordPackedCase.whole`)."""
-    packed.admitted()
-    dense = group_sizes is None
-    if len(packed.shape) != (2 if dense else 3):
-        raise ValueError(f"{name} weight rank mismatch for dense={dense}: {packed.shape}")
-    words = jnp.asarray(packed.words)
-    sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if dense else group_sizes.astype(jnp.int32)
-    structure = jax.tree.structure(packed)
-
-    def bank(words, second):
-        return jax.tree.unflatten(structure, [words, second])
-
-    bound = launch.bind(jax.ShapeDtypeStruct(lhs.shape, jnp.bfloat16), bank(grouped_spec(words), second),
-                        *_abstract(sizes), (), (), None, None, None,
-                        out_dtype="float32", trans_rhs=False, interpret=interpret_on_cpu, dense=dense,
-                        exact_sums=False)
-    with xla_products.interpreted_context(interpret_on_cpu):
-        case = WordPackedCase(functools.partial(_planned, launch, bound), whole(words, sizes))
-        mosaic = selection.select(op, case).kernel == "mosaic"
-    return dense, words, sizes, bank, mosaic
-
-
-def word_packed_rules(launch: grouped_quantized.MosaicWordPackedGmm, make_bank, interpret: bool, *,
-                      dense: bool) -> tuple[Callable, Callable, Callable]:
-    """`(value, pulled, portable)` of an inline-decoding packed weight product (`word_packed`'s Mosaic
-    launch) of operands `(rows, words, sizes, *rest)`, its bank `make_bank(words, *rest)` (a window's meta
-    among `rest`), held as given, grouped by the launch alone (`as_groups`, row 14220), which callers bind by
-    its meaning (`derivatives.bind`: `portable`, its launch `value` stating its own pullback `pulled`). Its
-    rows' cotangent is the decoded matrix's products of the cotangent's bfloat16 parts (`wide_transpose`)."""
-    def decoded(*bank) -> jax.Array:
-        return decoded_matrix(make_bank(*bank))
-
-    def kernel(r: jax.Array, w: jax.Array, s: jax.Array, *rest, interpret: bool) -> jax.Array:
-        bank = make_bank(*map(as_groups, (w, *rest)))
-        return launch(r, bank, s, (), (), None, None, None, out_dtype='float32', trans_rhs=False,
-                      interpret=interpret, dense=dense, exact_sums=False)
-
-    def portable(r: jax.Array, w: jax.Array, s: jax.Array, *rest) -> jax.Array:
-        return xla_products.decoded_dot(r, decoded(w, *rest), None if dense else s)
-
-    def value(r: jax.Array, w: jax.Array, s: jax.Array, *rest):
-        if _UNBUILT.get():
-            return portable(r, w, s, *rest)
-        with xla_products.interpreted_context(interpret):
-            return xla_products.dispatched(kernel, portable, interpret, r, w, s, *rest)
-
-    def backward(saved, operands, cotangent, live):
-        del saved
-        r, w, s, *rest = operands
-        with xla_products.interpreted_context(interpret):
-            d_rows = wide_transpose(cotangent, decoded(w, *rest), None if dense else s,
-                                    interpret_on_cpu=interpret)
-        leaves = (d_rows.astype(r.dtype), *(zero_from_primal(each) for each in (w, s, *rest)))
-        return tuple(leaves[index] for index in live)
-    return value, backward, portable
-
-
 def decoded_matrix(matrix) -> jax.Array:
     """A packed matrix (`TernaryWeights` its codes unscaled, `NvFp4`, `Bf16Window`) decoded to bf16."""
     return matrix.unscaled(jnp.bfloat16) if isinstance(matrix, TernaryWeights) else matrix.decoded()
@@ -742,8 +639,9 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
     takes it. `gather`, a grouped call's table for either operand (`(lhs_table, rhs_table)`, int32
-    `[rows]` or None), makes the rows that operand's rows at its entries, read where they lie (`gemm`'s
-    `gather`: the reverse pass of gathered tokens and of a scattered product's cotangent, row 1376).
+    `[rows]`, a `Gather`, or None), makes the rows that operand's rows at its entries, read where they lie
+    (`gemm`'s `gather`: the reverse pass of gathered tokens and of a scattered product's cotangent, row
+    1376).
     `epilogue`, an entrywise function of the fp32 sums, no side operands, the output stored through it: a
     rounding to a narrower dtype stored in a wider `out_dtype` (a narrowed read's kernel gradient widened to
     its master's, `lambda sums: sums.astype(jnp.bfloat16)` into fp32) is the cast pair's values in one
@@ -751,7 +649,12 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     if gather is not None and group_sizes is None:
         raise ValueError("gathered rows are a grouped call's")
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
-    return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
+    fn = prologue.fn
+    if isinstance(fn, Parted) and gather is not None and gather[0] is not None:
+        # Gathered rows in ranges (row 17035): their operand formed apart (`_formed_rows`), its table spent.
+        lhs = _formed_rows(fn, lhs, gather[0], prologue_arrays, prologue_axes, group_sizes)
+        fn, prologue_arrays, prologue_axes, gather = None, (), (), (None, gather[1])
+    return _gemm_t(lhs, rhs, group_sizes, fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=epilogue)
 
 
@@ -768,10 +671,24 @@ def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Ar
     return (sums if epilogue is None else epilogue(sums)).astype(dtype)
 
 
+def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes):
+    """A product's operand formed by XLA: `lhs`'s rows at `table`'s entries (`_gathered`; None, as they are)
+    through `prologue` (None, none), its sides read at the rows (`sides.rows`), rounded to `lhs`'s dtype as
+    a launch's stage holds it. A `Parted` prologue over gathered rows (row 17035) forms so in one fusion,
+    each range read once and one range's width written, where the rows gathered whole first would write
+    every range: a launch reads rows in ranges where they lie alone (`hooks.launch_parts`). A kernel
+    gradient's rows its launch takes no prologue for are formed so (`_made_kernel_gradient`)."""
+    (rows,) = _gathered((lhs,), (table,))
+    if prologue is None:
+        return rows
+    sides = hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, rows.shape[0])
+    return prologue(rows, *sides).astype(lhs.dtype)
+
+
 def _gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`_gemm_t`'s `gather`; None, the operand as it is), by
     XLA."""
-    return tuple(operand if table is None else operand[table]
+    return tuple(operand if table is None else operand[gather_rows(table)]
                  for operand, table in zip(operands, tables, strict=True))
 
 
@@ -794,12 +711,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
-        sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
+        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
+        sides, axes, broadcast = hook_sides.launchable(ops, along)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
-        rewrite = (prologue if prologue is None or compute == jnp.dtype(lhs.dtype)
-                   else functools.partial(_in_dtype, prologue, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue)
+        rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
+                   else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
+        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue, ranges=parts)
         summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
                                    gather=tables if tabled else None, interpret=interpret, dense=dense)
@@ -815,7 +733,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             parted = declared(jnp.bfloat16, precision, outputs=(jnp.float32,))
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
-                    hooks=Hooks(prologue, axes, prologue_broadcast=broadcast), promoted=parted.promoted),
+                    hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
+                    promoted=parted.promoted),
                     parted, whole=whole):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
@@ -983,9 +902,9 @@ def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, *, out_dtype, precision:
 class PackedCase:
     """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
     it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
-    where the selector weighs the packed kernel (`WordPackedCase`'s rule); its `rows`, and whether its
-    operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the packed
-    launch reads one device's of whole."""
+    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows`, and whether
+    its operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the
+    packed launch reads one device's of whole."""
 
     plan: Callable[[], tiling.Tiles | None]
     rows: int
@@ -1025,7 +944,7 @@ named (`generation.chosen(nvfp4='packed')`), and it plans a tile."""
 
 
 def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None = None,
-                  gather: jax.Array | None = None, *, layer: jax.Array | None = None, out_dtype,
+                  gather: jax.Array | Gather | None = None, *, layer: jax.Array | None = None, out_dtype,
                   interpret_on_cpu: bool = False) -> jax.Array:
     """`lhs · W` of an NVFP4 matrix `W` (`NvFp4`), its weights frozen (a quantized checkpoint's): `lhs`
     rounded to bfloat16, each value of `W` decoded exactly to bfloat16 (`NvFp4.decoded`, its block's scale
@@ -1046,6 +965,8 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
 
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
+    # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
+    gather = None if gather is None else gather_rows(gather)
     matrix.admitted()
     bank = matrix if layer is None else matrix.layer(layer)
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
@@ -1202,9 +1123,8 @@ def _packed(rows: jax.Array, words: jax.Array, scales: jax.Array, sizes: jax.Arr
         # The cotangent at its own precision times the decoded values' transpose, rounded once to the rows',
         # each gathered row's summed back into the row it read: the fp32 cotangent as its bfloat16 parts
         # (`_bf16_parts`: their sum it exactly, a finite value past bfloat16's largest saturating into the
-        # parts, not rounding to infinity), each part's product with the bfloat16
-        # values exact and summed in fp32, the parts' sums added in fp32 (narrowed to bfloat16 first,
-        # 1 - 511/512 summed to 0).
+        # parts, not rounding to infinity), each part's product with the bfloat16 values exact and summed in
+        # fp32, the parts' sums added in fp32 (narrowed to bfloat16 first, 1 - 511/512 summed to 0).
         del saved
         rows, words, scales, sizes, gather, first = operands
         matrices = _layer_decoded(words, scales, sizes, first)
@@ -1528,41 +1448,45 @@ def mxfp8_takes(lhs: Laid, matrices: Laid, group_blocks: jax.Array, *, out_dtype
 
 
 def block_scaled_gradient_takes(lhs: Laid, rhs: Laid, group_blocks: jax.Array, op: selection.Op, *,
-                                whole: bool, interpret_on_cpu: bool = False) -> Taken[tuple] | None:
+                                whole: bool, out_dtype=jnp.float32,
+                                interpret_on_cpu: bool = False) -> Taken[tuple] | None:
     """`block_scaled_gradient` on operands laid as `lhs` and `rhs` (their codes and scales abstract,
-    `MxFp8.laid`), placed `whole`, as `op` decides it, published nowhere: its decision where it runs the
-    template (`Taken`, the gradient's `taken`), else None, as `mxfp8_takes`."""
-    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole)
+    `MxFp8.laid`), placed `whole`, stored in `out_dtype`, as `op` decides it, published nowhere: its decision
+    where it runs the template (`Taken`, the gradient's `taken`), else None, as `mxfp8_takes`."""
+    prepared = _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, whole, out_dtype)
     route = selection.decided(op, prepared[1])
     return Taken(prepared, route) if route.kernel == 'mosaic' else None
 
 
 def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *, decoded=jnp.bfloat16,
-                          interpret_on_cpu: bool = False, taken: Taken[tuple] | None = None) -> jax.Array:
+                          out_dtype=jnp.float32, interpret_on_cpu: bool = False,
+                          taken: Taken[tuple] | None = None) -> jax.Array:
     """Each group's rows of `lhs` and of `rhs`, both block-scaled along their rows (`MxFp8`'s or
     `NvFp4Block`'s `transpose`: codes `[depth, rows]` and `[width, rows]`, each block of rows a scale),
-    contracted over the group's rows: `[groups, depth, width]` fp32, every product exact, the tensor scales
-    apart (an NVFP4 caller's). Group `g` holds `group_blocks[g]` whole 128-row blocks, in order. Its selector
-    `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's tensor
-    cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
-    `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`:
-    a recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's. `taken`, its
+    contracted over the group's rows: `[groups, depth, width]`, every product exact and summed in fp32, stored
+    in `out_dtype` (an MX recipe's matrix's, rounded once by the launch's stores, where its sums were stored
+    fp32 and converted after, 0.57 ms of a B200 expert layer's 2.1 ms step; fp32 for the tensor scales an
+    NVFP4 caller applies apart). Group `g` holds `group_blocks[g]` whole 128-row blocks, in order. Its
+    selector `op` (`MXFP8`, `NVFP4_BLOCK_OP`) runs the template's block-scaled kernel gradient on Blackwell's
+    tensor cores (`grouped_quantized.MosaicMxTgmm`) wherever it plans a tile, else the operands decoded in
+    `decoded` (each value exact in bfloat16 where quantized from 16-bit values) and contracted by `gemm_t`: a
+    recipe's grouped kernel gradient, as `mxfp8_product` over the tokens is its one group's. `taken`, its
     decision from `block_scaled_gradient_takes`, which it runs as decided."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
     operands = (lhs.codes, lhs.scales, rhs.codes, rhs.scales, (group_blocks * SCALE_DEPTH).astype(jnp.int32))
     launch, case = (taken.prepared if taken is not None
-                    else _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands)))
+                    else _gradient_case(lhs, rhs, group_blocks, interpret_on_cpu, launched_whole(*operands),
+                                        out_dtype))
+    stored = jnp.dtype(out_dtype)
 
     def portable(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes):
         pairs = ((lhs, lhs_codes, lhs_scales), (rhs, rhs_codes, rhs_scales))
         rows, columns = (dataclasses.replace(each, codes=codes, scales=scales).decoded(decoded).T
                          for each, codes, scales in pairs)
-        return gemm_t(rows, columns, sizes, out_dtype=jnp.float32, interpret_on_cpu=interpret_on_cpu)
+        return gemm_t(rows, columns, sizes, out_dtype=stored, interpret_on_cpu=interpret_on_cpu)
 
     def mosaic(lhs_codes, lhs_scales, rhs_codes, rhs_scales, sizes, *, interpret):
-        tiled = (mosaic_sm100.scales_tiled(lhs_scales), mosaic_sm100.scales_tiled(rhs_scales))
-        return launch(lhs_codes.T, rhs_codes.T, sizes, out_dtype='float32', interpret=interpret,
+        tiled = (_in_tiles(lhs_scales, lhs.tiled), _in_tiles(rhs_scales, rhs.tiled))
+        return launch(lhs_codes.T, rhs_codes.T, sizes, out_dtype=stored.name, interpret=interpret,
                       mx_scales=tiled)
 
     # Either route's decoded product a protected span the algebra pass keeps whole (`_block_scaled`'s).
@@ -1571,33 +1495,37 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
     return _scaled_run(generation.published(route), case, mosaic, kept, interpret_on_cpu, *operands)
 
 
-def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool) -> tuple:
+def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool, out_dtype) -> tuple:
     """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes alone
-    (arrays or `Laid`'s): bound as a kernel gradient states its operands, rows first, where both operands'
-    scales lay out in whole tiles (`mosaic_sm100.scales_tileable`)."""
+    (arrays or `Laid`'s) and its output's dtype: bound as a kernel gradient states its operands, rows first,
+    their scales in the template's tiles (`_in_tiles`)."""
     from dew.nn.kernels import grouped_quantized
-    from dew.nn.kernels.templates import mosaic_sm100
 
     launch = grouped_quantized.MosaicMxTgmm()
 
     def planned() -> tiling.Tiles | None:
-        if not all(mosaic_sm100.scales_tileable(each.scales) for each in (lhs, rhs)):
-            return None
+        specs = [(_abstract(each.scales)[0], each.tiled) for each in (lhs, rhs)]
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return _planned(launch, launch.bind(
-            *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype='float32',
-            interpret=interpret, mx_scales=(_tiled_spec(lhs.scales), _tiled_spec(rhs.scales))))
+            *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype=jnp.dtype(out_dtype).name,
+            interpret=interpret, mx_scales=tuple(_in_tiles(*each) for each in specs)))
 
     return launch, ScaledCase(planned, whole=whole)
 
 
-def _tiled_spec(spec) -> jax.ShapeDtypeStruct:
-    """Block scales `[..., rows, scales]` (an array or its spec) as their tiles' spec
-    (`mosaic_sm100.scale_tiles`, `scales_tiled`)."""
-    from dew.nn.kernels.templates import mosaic_sm100
+def _in_tiles(scales, tiled: bool):
+    """Block scales (an array or spec) in the tiles the template's products read, padded to whole ones: as
+    they lie where a quantization wrote them there (`tiled`, `MxFp8.tiled`), else laid out
+    (`formats.scales_in_tiles`)."""
+    return scales if tiled else formats.scales_in_tiles(scales)
 
-    *lead, rows, columns = spec.shape
-    return jax.ShapeDtypeStruct((*lead, *mosaic_sm100.scale_tiles(rows, columns)), spec.dtype)
+
+def _gathered_scales(scales, tiled: bool, table, extents: tuple[int, int]):
+    """A gathered call's block scales: `table`'s rows of the rows' scales read in rows wherever they lie
+    (`formats.scales_in_rows`, the rows' own `extents`), an array or, `table` a spec, a spec."""
+    rows = formats.scales_in_rows(scales, extents) if tiled else scales
+    return (jax.ShapeDtypeStruct((table.shape[0], *rows.shape[1:]), rows.dtype)
+            if isinstance(table, jax.ShapeDtypeStruct) else rows[table])
 
 
 class _Scaled(NamedTuple):
@@ -1619,31 +1547,30 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     """`_block_scaled`'s call as its selector weighs it, from its operands' shapes alone (`lhs` and
     `matrices` arrays or `MxFp8.laid`'s abstract ones), placed `whole`."""
     from dew.nn.kernels import grouped_quantized
-    from dew.nn.kernels.templates import mosaic_sm100
 
     launch = grouped_quantized.MosaicMxGmm()
-    tables = (() if gather is None else (gather,))
+    tables = (() if gather is None else (gather_rows(gather),))
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     hooks = NO_HOOKS if epilogue is None else Hooks(
         epilogue=epilogue, epilogue_axes=side_axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
         out_forms=out_forms)
     stored = dtypes[0].name
-    # Gathered rows' block scales are the same table's rows of the rows' scales, laid out for the products:
-    # planned from `mosaic_sm100.scale_tiles` alone so gathers and tiling run only in the chosen branch.
-    rows_count = lhs.scales.shape[0] if gather is None else gather.shape[0]
-    rows_scales_spec = jax.ShapeDtypeStruct((rows_count, *lhs.scales.shape[1:]), lhs.scales.dtype)
-    mat_scales_spec = jax.ShapeDtypeStruct(matrices.scales.shape, matrices.scales.dtype)
+    # Gathered rows' block scales are the table's rows of the rows' own (`_gathered_scales`), planned from
+    # their shapes alone so gathers and tiling run only in the chosen branch.
+    rows_scales = ((_abstract(lhs.scales)[0], lhs.tiled) if gather is None
+                   else (_gathered_scales(_abstract(lhs.scales)[0], lhs.tiled, _abstract(*tables)[0],
+                                          formats.scale_extents(lhs)), False))
+    specs = (rows_scales, (_abstract(matrices.scales)[0], matrices.tiled))
     sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
-    tileable = all(mosaic_sm100.scales_tileable(each) for each in (rows_scales_spec, mat_scales_spec))
-    scales_spec = (None if not tileable else (_tiled_spec(rows_scales_spec), _tiled_spec(mat_scales_spec)))
+    scales_spec = tuple(_in_tiles(*each) for each in specs)
     codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
     tables_spec = _abstract(*tables)
 
     def bound():
         # The launch bound to the call's specs alone, where the selector weighs the template.
-        return None if scales_spec is None else launch.bind(
-            *codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec, out_dtype=stored,
-            trans_rhs=True, interpret=interpret, scales=scales_spec, hooks=hooks, dense=dense)
+        return launch.bind(*codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec,
+                           out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
+                           hooks=hooks, dense=dense)
 
     return _Scaled(launch, hooks, stored, tables, out_forms, _scaled_case(launch, bound, whole=whole))
 
@@ -1682,10 +1609,9 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     epilogue of its `sides` (each at its `side_axes`; `nvfp4_block_finished`), XLA's the same function of its
     sums (`_finished`). `apart`, where given, a caller's same outputs from its products apart, each on its
     own route: an epilogue's call the template plans no tile for runs it. `taken`, the call's decision from
-    its operands' shapes (`mxfp8_takes`), run as decided."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    tables = (() if gather is None else (gather,))
+    its operands' shapes (`mxfp8_takes`), run as decided. A `Gather`'s rows are read as a plain table's
+    (`Gather.rows`, formed in XLA): its rows' block scales are that table's rows of theirs."""
+    tables = (() if gather is None else (gather_rows(gather),))
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
     launch, hooks, stored, tables, out_forms, case = (taken.prepared if taken is not None else _scaled(
         lhs, matrices, group_blocks, interpret, gather, epilogue=epilogue, sides=sides, side_axes=side_axes,
@@ -1705,8 +1631,10 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     def mosaic(lhs_codes, lhs_scales, mat_codes, mat_scales, group_blocks, *rest, interpret):
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
         sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
-        rows_sc = lhs_scales if not gather_arg else lhs_scales[gather_arg[0]]
-        scales = (mosaic_sm100.scales_tiled(rows_sc), mosaic_sm100.scales_tiled(mat_scales))
+        rows_sc = (_in_tiles(lhs_scales, lhs.tiled) if not gather_arg
+                   else formats.scales_in_tiles(_gathered_scales(lhs_scales, lhs.tiled, gather_arg[0],
+                                                                 formats.scale_extents(lhs))))
+        scales = (rows_sc, _in_tiles(mat_scales, matrices.tiled))
         out = launch(lhs_codes, mat_codes, sizes, (), side_args, None, None, *gather_arg, out_dtype=stored,
                      trans_rhs=True, interpret=interpret, scales=scales, hooks=hooks, dense=dense)
         return (out,) if epilogue is None else tuple(out)
@@ -1823,6 +1751,14 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
+    if isinstance(prologue, Parted) and gather is not None:
+        # Gathered rows in ranges (row 17035): their operand formed apart (`_formed_rows`), its table spent.
+        formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
+        return _gemm(formed, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
+                     several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+                     precision=precision, dense=dense, paired=paired, first=first, scatter=scatter,
+                     summed_as=summed_as, joined=joined, beside=beside, chained=chained, selected=selected,
+                     visible_epilogue=visible_epilogue)
     held = _held(group_sizes)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -1868,7 +1804,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                         visible_epilogue=visible_epilogue)
         if launch is grouped_matmul.APART:
             matrices = (rhs, *(() if paired is None else (paired,)), *beside)
-            return scattered(_apart(lhs if gather is None else lhs[gather], matrices, group_sizes,
+            rows = lhs if gather is None else lhs[gather_rows(gather)]
+            return scattered(_apart(rows, matrices, group_sizes,
                                      prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                      epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
@@ -1877,7 +1814,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
             # grouped launches taking the rows between, never XLA's ragged dot over every group's matrix.
-            return scattered(kernel(lhs if gather is None else lhs[gather], rhs, group_sizes, prologue_arrays,
+            return scattered(kernel(lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
+                                    prologue_arrays,
                                     epilogue_arrays, paired, first, None, None, None, beside, chained,
                                     interpret=interpret),
                              scatter)
@@ -1890,7 +1828,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  joined, beside, chained, *, direct_bf16: bool = False):
         config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16)
-        outs = xla_mainloop(config, lhs if gather is None else lhs[gather], rhs, group_sizes, prologue,
+        outs = xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
+                            prologue,
                             prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                             several, paired=paired, first=first, joined=joined, beside=beside,
                             chained=chained)
@@ -1922,15 +1861,16 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     (`product.declared`'s)."""
     from dew.nn.kernels import grouped_matmul
 
-    before_sides, before_axes, before_broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
+    prologue, *launched, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
+    before_sides, before_axes, before_broadcast = hook_sides.launchable(*launched)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating
     # its outputs' forms (`hooks.Formed`: a wide product's narrowed gated product, a fused quantize's codes
     # and block scales), each stored so.
     stated = tuple(dtype.name for dtype in dtypes) if several and not beside else None
-    hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated,
-                  prologue_broadcast=before_broadcast, epilogue_broadcast=after_broadcast,
-                  out_forms=stated_forms(epilogue) if stated else None)
+    hooks = Hooks(prologue, before_axes, epilogue, after_axes, stated, prologue_broadcast=before_broadcast,
+                  epilogue_broadcast=after_broadcast, out_forms=stated_forms(epilogue) if stated else None,
+                  ranges=parts)
     product = declared(lhs.dtype, precision, outputs=summed_as or dtypes, operands=(lhs.dtype, rhs.dtype),
                        formed=formed)
     def cast(matrix):
@@ -2117,8 +2057,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:
     """The tile's prologue VJP, without a gather and with one floating side entry per input entry.
-    A grouped launch also needs row locality: dropping its unrouted rows must not change the VJP."""
-    return (prologue is not None and plain['gather'] is None
+    A grouped launch also needs row locality: dropping its unrouted rows must not change the VJP. A parted
+    prologue's (`Parted`) operand is narrower than its rows: its VJP runs in XLA."""
+    return (prologue is not None and plain['gather'] is None and not isinstance(prologue, Parted)
             and (plain['dense'] or (isinstance(prologue, ColumnLocal) and prologue.rows_local))
             and all(tuple(axes) == ('rows', 'depth') and array.shape == lhs.shape
                     and jnp.issubdtype(array.dtype, jnp.floating)
@@ -2189,8 +2130,8 @@ def side_by_side(rows, matrices: tuple, out_dtype, precision: PrecisionLike, *,
     case = grouped_matmul.grouped_case(*call, product=product, whole=whole)
     forward = selection.decided(grouped_matmul.GROUPED, case)
     if forward.kernel == grouped_matmul.MosaicGmm.name:
-        # Its forward a launch's, which runs where its pin does (a forward the
-        # pin refused raised where its input gradient alone was asked).
+        # Its forward a launch's, which runs where its pin does (a forward the pin refused raised where its
+        # input gradient alone was asked).
         return None if _pin_refuses(call) else forward
     reached = [(jax.ShapeDtypeStruct((rows.shape[0], matrix.shape[-1]), out_dtype), matrix)
                for matrix in grouped]
@@ -2228,12 +2169,12 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
                            out_dtype=matrix.dtype, **options)
     else:
-        rows = lhs if prologue is None or tables[0] is None else lhs[tables[0]]
-        if prologue is not None and tables[0] is not None:
+        # A prologue's rows gathered as they are formed, their table spent; a plain product's its launch's.
+        table = None if prologue is None else tables[0]
+        if table is not None:
             options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
-        operand = (rows.astype(compute) if prologue is None else prologue(
-            rows.astype(compute),
-            *hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, rows.shape[0])).astype(compute))
+        operand = _formed_rows(prologue, lhs.astype(compute), table, prologue_arrays, prologue_axes,
+                               group_sizes)
         gradient = _gemm_t(operand, d_product, sizes, None, (), (), out_dtype=matrix.dtype, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
     if plain['first'] is None:
@@ -2315,6 +2256,8 @@ def _prologued(prologue, prologue_meaning, prologue_tiling):
     (`StatedPrologue`, `fused_gemm`'s) kept stated, as a receipt keys its cell by it."""
     if prologue is None or prologue_meaning is None:
         return prologue
+    if isinstance(prologue, Parted):  # each range's tile its function's, a meaning of the rows whole none
+        raise ValueError("a parted prologue (`hooks.Parted`) is differentiated as its function is")
     derived = bind(Statement("test_a_gemm_prologue_holds_every_order", meaning=prologue_meaning),
                    Realization(prologue, kind=KernelGlue(), tile=prologue_tiling))
     _PROLOGUE_MEANINGS[derived] = prologue_meaning

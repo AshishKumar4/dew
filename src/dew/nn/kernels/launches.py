@@ -5,6 +5,9 @@ axis splits, where every device would run the whole batch (rows 1897, 1923, 4077
 import contextlib
 import contextvars
 import functools
+import itertools
+import math
+import operator
 import threading
 from collections.abc import Callable, Mapping, Sequence
 
@@ -16,6 +19,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _cache
 from dew.nn import programs
 from dew.nn.kernels.templates import kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
@@ -102,12 +106,17 @@ def pallas_call(kernel: Callable, *, name: str, **params) -> Callable:
 
 def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
     """`jax.experimental.pallas.mosaic_gpu.kernel(entry, out_type=out_type, **params)` held per shard
-    (`_held`), named by `name`, its body traced as a launch's (`_traced`), its scratch refs noted with their
-    staging as it traces (`_scratch_noted`), its outputs typed as its operands make them (`_typed`). A ref
+    (`_held`), named by `name`, its grid in an order CUDA launches (`launch_order`), its body traced as a
+    launch's (`_traced`), its scratch refs noted with their staging as it traces (`_scratch_noted`), its
+    outputs typed as its operands make them (`_typed`). A ref
     among its operands' leaves (`jax.new_ref`: a buffer it adds or stores into in place, an accumulator's
     zeros) goes in as its value aliased to an output (`InPlace`): the one its caller states it aliased to
     (`input_output_aliases`), else one of its own beside them."""
     mosaic_gpu_rules()
+    if "grid" in params:
+        grid, names = launch_order(tuple(params["grid"]), tuple(params.get("grid_names", ())),
+                                   tuple(params.get("cluster", ())))
+        params = {**params, "grid": grid, "grid_names": names}
     noted = _scratch_noted(entry, params.get("scratch_types", ()))
     laid = tuple(params.get("grid_names", ())), tuple(params.get("cluster", ()))
 
@@ -135,6 +144,49 @@ def kernel(entry: Callable, *, name: str, out_type, **params) -> Callable:
         return jax.tree.unflatten(jax.tree.structure(out_type), jax.tree.leaves(made))
 
     return InPlace(traced, tops, rebuilt, launch, stated=stated, plain=plain)
+
+
+CUDA_GRID = (2 ** 31 - 1, 65_535, 65_535)
+"""The blocks a CUDA launch's grid takes along its x, y and z, every compute capability alike (the CUDA C++
+Programming Guide's §5.1, Table 33: a grid's maximum x-dimension 2^31 - 1, its y- and z-dimensions 65,535); a
+launch past one is refused (`CUDA_ERROR_INVALID_VALUE`)."""
+
+
+def launch_order(grid: tuple[int, ...], names: tuple[str, ...], cluster: tuple[int, ...] = ()
+                 ) -> tuple[tuple[int, ...], tuple[str, ...]]:
+    """`grid` and its axes' `names` in an order Mosaic GPU launches within CUDA's grid (`CUDA_GRID`):
+    their own where it fits, which its caller laid for its cache; else the order of them that fits moving
+    fewest axes, then the earliest such. Mosaic GPU pads a grid to three axes at its front, folds those
+    before its last two into one, and reverses it, its cluster alike (Pallas iterates row-major, CUDA
+    column-major: `lower_jaxpr_to_module`), so a grid's last axis is its blocks' x, the one CUDA takes past
+    65,535 blocks, and the product of all but its last two its z: a routed combine's 65,536 tokens, its first
+    axis, launched along y, and a packed recurrence walk's 16,392 sequences times its 8 heads (131,136)
+    folded into z, which CUDA refuses. A body reads its coordinates by name (`lax.axis_index`,
+    `block_reads.fresh_index` through `grid`), so the order moves which blocks issue first, never what a
+    block does, and a block issues after each before it along every axis still. Refused, naming the grid,
+    where no order fits."""
+    if _launches_within(grid, cluster):
+        return grid, names
+    axes = range(len(grid))
+    # Fewest axes moved first, then the earliest order: the caller's layout kept as nearly as fits.
+    orders = sorted(itertools.permutations(axes),
+                    key=lambda order: (sum(map(operator.ne, order, axes)), order))
+    order = next((order for order in orders
+                  if _launches_within(tuple(grid[axis] for axis in order), cluster)), None)
+    if order is None or len(names) != len(grid):
+        named = dict(zip(names, grid, strict=True)) if len(names) == len(grid) else grid
+        raise ValueError(f"no order of a Mosaic GPU grid {named} (cluster {cluster}) launches within CUDA's "
+                         f"grid of {CUDA_GRID} blocks along x, y and z")
+    return tuple(grid[axis] for axis in order), tuple(names[axis] for axis in order)
+
+
+def _launches_within(grid: tuple[int, ...], cluster: tuple[int, ...]) -> bool:
+    """Whether Mosaic GPU launches `grid` clustered by `cluster` within CUDA's grid (`launch_order`): its
+    blocks along x, y and z each its grid's axis there times its cluster's."""
+    laid = (1,) * (3 - len(grid)) + grid if len(grid) <= 3 else (math.prod(grid[:-2]), *grid[-2:])
+    clustered = (1,) * (3 - len(cluster)) + cluster
+    return all(extent * cluster_extent <= most for extent, cluster_extent, most
+               in zip(laid[::-1], clustered[::-1], CUDA_GRID, strict=True))
 
 
 class InPlace[Outputs]:
@@ -205,8 +257,8 @@ class InPlace[Outputs]:
         return self.launch(program, (*self.outputs, *held), aliases, count)
 
 
-_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = contextvars.ContextVar(
-    "grid", default=((), ()))
+_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = _cache.outside_pricing(
+    contextvars.ContextVar("grid", default=((), ())))
 """The grid's axes by name and its cluster's extents while a Mosaic GPU launch's body traces (`kernel`)."""
 
 
@@ -267,7 +319,8 @@ def _aval(struct: jax.ShapeDtypeStruct) -> jax_core.ShapedArray:
                                 manual_axis_type=struct.manual_axis_type)
 
 
-_INTERPRETING: contextvars.ContextVar[bool | None] = contextvars.ContextVar("interpreting", default=None)
+_INTERPRETING: contextvars.ContextVar[bool | None] = _cache.outside_pricing(
+    contextvars.ContextVar("interpreting", default=None))
 """Whether the launch whose body is tracing runs in Pallas's interpreter (`_traced`, every launch's body);
 None outside any launch's body."""
 

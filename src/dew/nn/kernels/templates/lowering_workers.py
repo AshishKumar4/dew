@@ -66,6 +66,11 @@ _ON_THE_CPU = {"JAX_PLATFORMS": "cpu", "CUDA_VISIBLE_DEVICES": ""}
 """A worker's environment over this process's: on the CPU, no GPU visible, so it opens none of this process's
 GPUs nor memory on them."""
 
+_BACKENDS = frozenset({"jax_platforms", "jax_platform_name"})
+"""JAX's settings that choose a process's backends, which a worker takes from its own environment
+(`_ON_THE_CPU`), never from its parent's states (`_recipe`): a CUDA host's parent, its platforms unset, had
+its worker's first launch open a CUDA backend its hidden GPUs refuse ("No visible GPU devices")."""
+
 _PACKAGES = frozenset({"dew", "jax", "jaxlib", "flax", "tokamax", "qwix"})
 """The packages whose context variables a recipe carries, by their module and name (`_variable_names`): the
 libraries a trace of Dew's reads states of. A variable of another's (a user's own module, a `__main__`) is
@@ -474,6 +479,8 @@ def _recipe(taken: _Taken) -> Recipe:
     states: list = []
     dew = 0
     for state, value in taken.states:
+        if isinstance(state, jax_config.State) and state.name in _BACKENDS:
+            continue
         named = ("jax", state.name) if isinstance(state, jax_config.State) else ("dew", dew)
         dew += not isinstance(state, jax_config.State)
         _kept(states, named, value, placed)
@@ -571,7 +578,6 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
 
     import tokamax
     from flax import linen as nn
-    from jax._src.pallas.mosaic_gpu import lowering_provider
 
     from dew.nn.kernels.templates import report
 
@@ -591,23 +597,25 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             stack.enter_context(nn.logical_axis_rules(recipe.axes))
             for kind, name, held in recipe.states:
                 stack.enter_context(states[kind, name](_unplaced(pickle.loads(held), devices)))
-            stack.enter_context(generation.as_target(recipe.target))
+            # The recipe's target in its parent's modes (a compile ahead's, portable), its assumption kept
+            # where it holds it; with none, assumed: a worker's own devices are its CPU's (`_ON_THE_CPU`),
+            # never read for the target its parent lowered for.
+            restored = generation.assumption()
+            stack.enter_context(generation.assumed(recipe.target) if restored is None
+                                else generation.as_target(recipe.target))
             report.lowered_launch(recipe.op, arguments, recipe.config, (mesh, recipe.placement.manual),
                                   recipe.reverse, _facts(recipe.inputs, mesh))
 
-    previous = lowering_provider.set_provider(provider)
     noted = _Noted()
-    try:
-        with noted.held():
-            contextvars.copy_context().run(lower)
-    finally:
-        lowering_provider.set_provider(previous)
+    # Held past the trace's install of this process's own store at its first kernel (`mosaic.kernel`).
+    with noted.held(), kept_lowerings.holding(provider):
+        contextvars.copy_context().run(lower)
     return Lowered(tuple(provider.made), provider.read, time.perf_counter() - began,
                    unkeyed=tuple(provider.unkeyed), notes=tuple(noted.lines) if provider.unkeyed else (),
                    peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
 
 
-_NOTED = ("dew.nn.kernels.options", "dew.nn.kernels.templates.kernel_names",
+_NOTED = ("dew.kernels", "dew.nn.kernels.options", "dew.nn.kernels.templates.kernel_names",
           "dew.nn.kernels.templates.kept_lowerings", "dew.nn.kernels.templates.report")
 """The loggers whose debug records tell why a worker keyed a lowering none (a selector state no price states,
 a kernel named twice, a value of no exact form), which a worker sends its parent where it keyed one none."""
@@ -645,12 +653,15 @@ _NOTES = 40
 def _facts(inputs: dict | None, mesh: jax.sharding.Mesh) -> Iterator[None]:
     """Within the block, a lowering reads its parent's facts (`Recipe.inputs`) of its process: past its trace,
     which reads none of them and keys its kernels as its parent's does. Its shared memory's bound as the
-    request's key reads it too (`lowering.lowering_inputs` reads Mosaic GPU's bound, not `using`'s)."""
+    request's key reads it too (`lowering.lowering_inputs` reads Mosaic GPU's bound, not `using`'s). Its
+    inputs no price states (`_cache.outside_pricing`): a request's key reads them as their own parts, and a
+    kernel named within them was keyed none."""
     from jax.experimental.mosaic.gpu import core as mgpu_core, lowering_inputs
 
     if inputs is None:
         yield
         return
+    _cache.outside_pricing(lowering_inputs._current)
     with (lowering_inputs.using(lowering_inputs.LoweringInputs(**inputs, mesh=mesh)),
           mgpu_core.artificial_shared_memory_limit(inputs["smem_size_bound"])):
         yield

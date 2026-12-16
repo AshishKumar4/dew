@@ -203,3 +203,58 @@ def test_a_routers_own_rows_route_each_token_as_its_rows_held_over_every_token_d
         held = logits(jax.nn.one_hot(row, 3))
         np.testing.assert_array_equal(own[chosen == row], held[chosen == row])
         np.testing.assert_array_equal(rowed[by_row == row], held[by_row == row])
+
+
+def _expert_layer(kind: str):
+    """A layer of `kind`'s routed experts, three of them over 40-wide rows (widths no other test draws, so
+    no span another test traced holds its program), and the inputs a call takes."""
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.gpt_oss import GptOssExperts
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.value_experts import RoutedValues, ValueExperts
+
+    rng = np.random.default_rng(16953)
+    x = jnp.asarray(rng.normal(size=(10, 40)), jnp.float32)
+    if kind == "values":
+        return RoutedValues(ValueExperts(experts=3, top_k=2), in_features=40, features=24,
+                            mixture=Mixture(experts=3, top_k=2)), (x,)
+    indices = jnp.asarray(np.stack([rng.permutation(3)[:2] for _ in range(10)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (10, 2)), jnp.float32)
+    if kind == "gpt-oss":
+        return GptOssExperts(hidden_size=40, intermediate_size=24, num_local_experts=3), (x, weights, indices)
+    return ExpertMLP(num_experts=3, hidden_features=24, out_features=40), (x, weights, indices)
+
+
+@pytest.mark.parametrize("kind, projects", [("experts", "dew.nn.moe.gated_experts"),
+                                            ("gpt-oss", "dew.nn.gpt_oss.expert_projection"),
+                                            ("values", "dew.nn.value_experts.expert_projection")],
+                         ids=["experts", "gpt-oss", "values"])
+def test_an_expert_layers_dispatch_traced_again_is_the_program_its_first_trace_made(
+        kind, projects, monkeypatch):
+    """An expert layer's dispatch span (`moe._stored_primal`, and its derivative's) is keyed by what its
+    projections read, a record (`moe.ExpertProjection`, `gpt_oss.GptOssProjection`,
+    `value_experts.ValueProjection`): a second trace of the layer's training step takes the programs its first
+    traced, its projections (`projects`) traced by the first alone, where a projection bound to the layer's
+    variables stated no key, and every call, derivative, rung and plan traced each expert layer afresh (row
+    16953)."""
+    import importlib
+
+    layer, inputs = _expert_layer(kind)
+    params = layer.init(jax.random.key(0), *inputs)["params"]
+    where, name = projects.rsplit(".", 1)
+    module = importlib.import_module(where)
+    projected, calls = getattr(module, name), []
+
+    def counted(*args, **kwargs):
+        calls.append(name)
+        return projected(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counted)
+
+    def loss(params):
+        return jnp.sum(jnp.square(layer.apply({"params": params}, *inputs)))
+
+    jax.make_jaxpr(jax.grad(loss))(params)
+    first = len(calls)
+    jax.make_jaxpr(jax.grad(loss))(params)
+    assert first and len(calls) == first, (first, len(calls))

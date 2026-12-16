@@ -40,9 +40,15 @@ class Feed:
                    lambda name, ring: ring.viewed(self.views[name], index - self.origin))
 
     def primed(self) -> None:
-        """The walk's first steps, a slot each, loaded."""
+        """The walk's first steps, a slot each, loaded where they lie before its end: a step its bounds place
+        past the end as Python ints is none, its view past its operand (a walk of one step's second: a
+        selective scan of a decode step's tokens, one chunk, whose priming raised an out-of-bound slice as
+        it traced on every consumer-fed device)."""
         for ahead in range(self.stages):
-            pl.when(self.loads & (self.lo + ahead < self.hi))(lambda ahead=ahead: self.load(self.lo + ahead))
+            step = self.lo + ahead
+            if isinstance(step, int) and isinstance(self.hi, int) and step >= self.hi:
+                return
+            pl.when(self.loads & (step < self.hi))(lambda step=step: self.load(step))
 
     def refilled(self, counter) -> None:
         """The step at ring counter `counter`, its slots given back, has them take the walk's step a ring

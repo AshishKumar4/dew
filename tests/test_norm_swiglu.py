@@ -12,7 +12,7 @@ import pytest
 from arm_arithmetic import drawn_on_the_host
 from jax.sharding import Mesh
 from memory_blend_matrix import portable as blend_portable
-from reference_error import assert_as_exact, equations, with_gradients
+from reference_error import assert_as_exact, assert_fp32_reduction_bound, equations, with_gradients
 from sinkhorn_matrix import portable as sinkhorn_portable
 from tuned import each_config
 
@@ -71,6 +71,38 @@ def injected_operands(shape, dtype, draw: int = 0):
     scale = (0.7 + 0.2 * jax.random.normal(drawn_key(24, draw), (groups, width))).astype(jnp.float32)
     seed = jax.random.normal(drawn_key(25, draw), (*shape[:-1], 2 * width)).astype(dtype)
     return (x, branch, inject, scale), seed
+
+
+def collapsed_read(epsilon: float, dtype):
+    """A hyper-connection's read of its streams `[..., parts, width]` at `pre` `[..., parts]`
+    (`hyper_connections.collapse_by`) and the read's norm under a weight a row (`1 + w`), all in XLA: the
+    collapsed norm's portable path and its truth in float64."""
+    from dew.nn.hyper_connections import collapse_by
+
+    def read(streams, pre, scale):
+        return stream_rms_normalized(collapse_by(pre, streams), None, scale, epsilon, dtype,
+                                     scale_offset=True, scale_after_cast=False, fp32_statistics=True,
+                                     implementation="xla")
+
+    return read
+
+
+def fused_collapsed(epsilon: float, dtype, *, axes=None):
+    """The read and its norm fused (`norm_swiglu.collapsed_rms_norm`), as `fused_seam` is."""
+    return lambda streams, pre, scale: norm_swiglu.collapsed_rms_norm(
+        streams, pre, scale, epsilon, dtype, offset=True, after_cast=False,
+        portable=collapsed_read(epsilon, dtype), axes=axes)
+
+
+def collapsed_operands(shape, dtype, draw: int = 0):
+    """A token's streams `[..., parts, width]`, a read weight a stream about 0.5 (a sigmoid's), a weight
+    about 0.7 and the cotangent of the read and its norm side by side (`joined`)."""
+    *lead, parts, width = shape
+    streams = jax.random.normal(drawn_key(28, draw), shape).astype(dtype)
+    pre = jax.nn.sigmoid(jax.random.normal(drawn_key(29, draw), (*lead, parts))).astype(jnp.float32)
+    scale = (0.7 + 0.2 * jax.random.normal(drawn_key(30, draw), (width,))).astype(jnp.float32)
+    seed = jax.random.normal(drawn_key(31, draw), (*lead, 2 * width)).astype(dtype)
+    return (streams, pre, scale), seed
 
 
 def joined(seam):
@@ -135,7 +167,8 @@ SEEDS = {(2, 3, 31): 32, (3, 257, 17): 32, (2, 3, 1000): 32, (4099, 256): 8, (24
          (2, 1, 16, 128): 32, (7, 1000): 32, (3, 4096): 32, (5, 37): 32, (24576, 1000): 8, (2, 31): 32,
          "composed": 32, "gates": 8, (25, 9000): 8, "module": 8, "per shard": 8, "c53 rms_norm": 8,
          "c53 swiglu": 8, "sinkhorn 4": 32, "sinkhorn 5": 32, "blend 64": 32, "blend 1000": 32,
-         "injected 31": 64, "injected 1000": 32}
+         "injected 31": 64, "injected 1000": 32, "collapsed 4 x 31": 64, "collapsed 4 x 1000": 32,
+         "collapsed 4 x 4": 64, "collapsed 1 x 31": 64, "collapsed staged": 8}
 """Each shape's declared seeds for check 1 (`assert_as_exact`), sized by `seeds_for`: the fewest for which
 XLA compared with itself resolves the factor in every output and gradient (on armada)."""
 
@@ -466,6 +499,437 @@ def test_a_hyper_connections_write_and_its_streams_norms_hold_the_float64_gate(w
             ("seam", "x", "branch", "inject", "scale"), SEEDS[f"injected {width}"])
 
 
+@pytest.mark.parametrize(("streams", "width"), [(4, 31), (4, 1000), (4, 4), (1, 31)])
+def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, width):
+    """A hyper-connection's read of its streams at their weights and the read's norm, fused
+    (`norm_swiglu.collapsed_rms_norm`): each stream read as its row's part, the read rounded once as
+    `collapse_by` rounds it: the read, its norm and every operand's gradient on par with XLA's collapse then
+    norm (check 1), over a masked row, a row of several tiles, a row as wide as its streams are many (each
+    operand's role its own, never read off its shape) and one stream."""
+    compare((joined(collapsed_read(1e-5, jnp.bfloat16)), joined(fused_collapsed(1e-5, jnp.bfloat16)),
+             joined(collapsed_read(1e-5, jnp.float64))),
+            functools.partial(collapsed_operands, (2, 3, streams, width), jnp.bfloat16),
+            ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
+
+
+def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
+    """An injected seam's reverse and a collapsed read's with their streams' cotangent's consumers fused
+    (`_rms_backward_call`'s and `_collapsed_backward_call`'s hook, the algebra pass's fill of a norm's hooked
+    reverse): each output the consumers' arithmetic of the reverse's own cotangent, bitwise, its sides read
+    at the cotangent's dimensions they span (a value a stream, a token's row, a row a stream and a value a
+    token) in their own dtypes, stored as bf16 and fp32; the collapsed read's each stream's own tile, its
+    streams' own cotangent not stored and its other cotangents its unhooked reverse's (each weight's a row's
+    sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
+    leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
+    side's rows bucketed as the cotangent's."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    (x, branch, inject, scale), _ = injected_operands((2, 3, 4, 256), bf16)
+    keys = jax.random.split(jax.random.key(17007), 4)
+    weights = jax.random.normal(keys[0], (2, 3, 4), f32)
+    other = jax.random.normal(keys[1], (2, 3, 4, 256), f32)
+    rows = jax.random.normal(keys[2], (2, 3), f32)
+    dy = jax.random.normal(keys[3], (2, 3, 4, 256), bf16)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+
+    def consumers(dx, weight, token, other, row):
+        # The streams' cotangent's consumers as XLA writes them: its own, a weighted token's and another
+        # product's terms summed in bf16, written bf16 and fp32.
+        total = (dx.astype(bf16) + (weight * token.astype(f32)).astype(bf16)
+                 + (other + 2 * row * dx.astype(bf16).astype(f32)).astype(bf16))
+        return total, total.astype(f32)
+
+    (stream, _), mean_square = norm_swiglu._rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
+    reverse = functools.partial(norm_swiglu._rms_backward_call, stream, scale, None, mean_square, dy, None,
+                                norm, branch=branch)
+    dstream, *_ = reverse()
+    hook = Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
+                            Side(rows, (0, 1))))
+    with tuning.seen() as seen:
+        *_, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
+    want = consumers(dstream, weights[..., None], branch[..., None, :], other, rows[..., None, None])
+    for got, expected in zip(fused, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    # Timed at its key's shapes: its sides' rows bucketed as every row operand's, so the launch the tuner
+    # measures reads them as the call does.
+    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
+    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    args, kwargs = fill(arrays)
+    jax.block_until_ready(launch.op(*args, **kwargs))
+    with pytest.raises(KernelRefused):
+        reverse(hook=Hook(consumers, (Side(weights[0, 0], (2,)),)), stored_as=("float32",))
+
+    # A collapsed read's reverse: the streams' cotangent each its weight times the read's, a tile a stream.
+    (streams, pre, scale), _ = collapsed_operands((2, 3, 4, 256), bf16)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+    _, mean_square = norm_swiglu._collapsed_with_mean_square(streams, pre, scale, norm)
+    dread, dy = (jax.random.normal(key, (2, 3, 256), bf16) for key in jax.random.split(keys[3]))
+    reverse = functools.partial(norm_swiglu._collapsed_backward_call, streams, pre, scale, mean_square, dy,
+                                dread, norm)
+    dstreams, *others, _ = reverse()
+    hook = Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
+                            Side(rows, (0, 1))))
+    with tuning.seen() as seen:
+        own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
+    assert own is None
+    want = consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])
+    (dpre, dscale), (hooked_dpre, hooked_dscale) = others, hooked_others
+    for got, expected in zip((*fused, hooked_dscale), (*want, dscale), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    # Each weight's cotangent a row's sum, its stream times the read's over the features, in the tiles the
+    # launch's live operands leave room for (its sides among them): reassociated within its bound, each
+    # read's cotangent within a bf16 rounding of its stream's over its weight.
+    read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
+    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
+    assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
+    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
+    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    args, kwargs = fill(arrays)
+    jax.block_until_ready(launch.op(*args, **kwargs))
+    with pytest.raises(KernelRefused):
+        reverse(hook=Hook(consumers, (Side(rows[0], (1,)),)), stored_as=("float32",))
+
+
+def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
+    """A pre-norm seam's bound launch states its pullback hooked (`Realization.hooked`, `_realized`'s
+    `hooking`), as the algebra pass calls it at the compile point: the consumers' outputs of its stream's
+    cotangent as they read it (rounded to its dtype), and the pullback's other results bitwise its own, its
+    first dropped."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    x, branch, dy, ds = (jax.random.normal(jax.random.key(seed), (4, 256), bf16) for seed in range(4))
+    scale = 1 + 0.1 * jax.random.normal(jax.random.key(4), (256,), f32)
+    rows = jax.random.normal(jax.random.key(5), (4,), f32)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=False, after_cast=False, scale=scale)
+    (stream, _), mean_square = norm_swiglu._rms_with_mean_square(x, branch, scale, None, norm)
+    saved, operands, cotangents = (stream, mean_square), (x, branch, scale), (ds, dy)
+
+    def backward(saved, operands, cotangents, **hooked):
+        stream, mean_square = saved
+        made = norm_swiglu._rms_backward_call(stream, operands[2], None, mean_square, cotangents[1],
+                                              cotangents[0], norm, **hooked)
+        gradients = (made[0], made[0].astype(bf16), made[2])
+        return (gradients, made[4]) if hooked else gradients
+
+    realization = norm_swiglu._realized(lambda *operands: None, norm_swiglu._typed(backward, parameters=1),
+                                        hooking=True)
+    hook = Hook(lambda dx, row: ((dx * row).astype(bf16),), (Side(rows, (0,)),))
+    fused, rest = realization.hooked(saved, operands, cotangents, (0, 1, 2), hook=hook,
+                                     stored_as=("bfloat16",))
+    pulled = realization.pulled(saved, operands, cotangents, (0, 1, 2))
+    np.testing.assert_array_equal(np.asarray(fused[0]),
+                                  np.asarray((pulled[0].astype(f32) * rows[:, None]).astype(bf16)))
+    for got, own in zip(rest, pulled[1:], strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
+
+
+def test_a_hooked_reverse_whose_cotangent_is_a_sum_still_to_take_refuses_its_hook():
+    """A norm's typed reverse in a checked shard map whose input's cotangent varies over a manual axis its
+    input does not (a replicated input's per-device partials, summed after the launch): hooked, it refuses
+    (`KernelRefused`), its consumers left to run as written on the sum, never on each device's partial;
+    unhooked, its cotangent is summed and typed as its input."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def backward(saved, operands, cotangents, **hooked):
+        gradients = (2 * cotangents[0],)
+        return (gradients, (cotangents[0],)) if hooked else gradients
+
+    typed = norm_swiglu._typed(backward)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("x",))
+    x, dy = jnp.ones((4, 8), jnp.float32), jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+
+    def mapped(**hooked):
+        def body(x, dy):
+            made = typed((), (x,), (dy,), **hooked)
+            return made[0][0] if hooked else made[0]
+        return jax.shard_map(body, mesh=mesh, in_specs=(PartitionSpec(), PartitionSpec("x")),
+                             out_specs=PartitionSpec())
+
+    with pytest.raises(KernelRefused):
+        jax.eval_shape(mapped(hook=Hook(lambda dx: (dx,), ()), stored_as=("float32",)), x, dy)
+    np.testing.assert_array_equal(np.asarray(mapped()(x, dy)), np.asarray(2 * dy))
+
+
+def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():
+    """The read's norm takes each row's mean square over its whole features from every stream (row 17025):
+    a mesh splitting the streams' features or the streams themselves moves the split onto the tokens, each
+    shard normalizing whole rows, and places the read and its norm back as XLA's read is placed, its tokens
+    and features as the streams' were; a split of the tokens runs as placed, as does a split of the
+    features beside an Auto axis, each device its own rows (row 17036)."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
+
+    mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
+
+    def run(spec):
+        def typed(shape, dtype, spec):
+            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+        operands = (typed((8, 4, 256), jnp.bfloat16, spec),
+                    typed((8, 4), jnp.float32, PartitionSpec(*spec[:2])),
+                    typed((256,), jnp.float32, PartitionSpec()))
+        with jax.sharding.use_abstract_mesh(mesh):
+            return jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16), *operands)
+
+    for split, placed in ((PartitionSpec(None, None, "tp"), PartitionSpec(None, "tp")),
+                          (PartitionSpec(None, "tp", None), PartitionSpec(None, None)),
+                          (PartitionSpec("tp", None, None), PartitionSpec("tp", None))):
+        read, normed = run(split)
+        assert read.shape == normed.shape == (8, 256), (split, read, normed)
+        assert read.sharding.spec == normed.sharding.spec == placed, (split, read.sharding, normed.sharding)
+    # An Explicit split of the features beside an Auto batch axis the read's logical axes name: the map
+    # places the weights as the rows, no reshard naming the Auto axis.
+    mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    features = NamedSharding(mixed, PartitionSpec(None, None, None, "tensor"))
+    operands = (jax.ShapeDtypeStruct((8, 16, 4, 256), jnp.bfloat16, sharding=features),
+                jax.ShapeDtypeStruct((8, 16, 4), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())),
+                jax.ShapeDtypeStruct((256,), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(mixed):
+        read, normed = jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL), *operands)
+        traced = jax.make_jaxpr(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL))(*operands)
+    assert read.shape == normed.shape == (8, 16, 256), (read, normed)
+    # Each device its own rows: the map splits them over the Auto batch axis the logical axes name and the
+    # Explicit one moved off the features, never repeating a data shard's rows on both tensor devices.
+    from dew.mesh import mesh_axes
+
+    (mapped,) = [each for each in equations(traced) if each.primitive.name == "shard_map"]
+    split = {axis for entry in mapped.params["in_specs"][0] for axis in mesh_axes(entry)}
+    assert split == {"data", "tensor"}, mapped.params["in_specs"]
+    # Six tokens, which the Auto and Explicit axes together do not divide: the features gathered and the
+    # tokens split by the Auto axis alone, a partition the map takes.
+    short = (jax.ShapeDtypeStruct((6, 4, 256), jnp.bfloat16, sharding=NamedSharding(mixed, PartitionSpec(
+                 None, None, "tensor"))),
+             jax.ShapeDtypeStruct((6, 4), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())),
+             jax.ShapeDtypeStruct((256,), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(mixed):
+        read, normed = jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL[::2]), *short)
+    assert read.shape == normed.shape == (6, 256), (read, normed)
+    # The streams and their features split over two Explicit axes beside an Auto one: each split moves to a
+    # token axis of its own room, four distinct row partitions, none gathered where it fits apart.
+    three = AbstractMesh((2, 2, 2), ("data", "stream", "tensor"),
+                         axis_types=(AxisType.Auto, AxisType.Explicit, AxisType.Explicit))
+    split = (jax.ShapeDtypeStruct((4, 2, 4, 4096), jnp.bfloat16, sharding=NamedSharding(three, PartitionSpec(
+                 None, None, "stream", "tensor"))),
+             jax.ShapeDtypeStruct((4, 2, 4), jnp.float32, sharding=NamedSharding(three, PartitionSpec())),
+             jax.ShapeDtypeStruct((4096,), jnp.float32, sharding=NamedSharding(three, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(three):
+        traced = jax.make_jaxpr(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL))(*split)
+    (mapped,) = [each for each in equations(traced) if each.primitive.name == "shard_map"]
+    rows = {axis for entry in mapped.params["in_specs"][0] for axis in mesh_axes(entry)}
+    assert {"stream", "tensor"} <= rows, mapped.params["in_specs"]
+
+
+def test_the_row_kernels_selectors_take_every_split_their_maps_run_on_whole_rows():
+    """Each row kernel's selector takes its kernel wherever its map runs whole rows (`_whole_rows`, rows 822
+    and 17034): the collapsed norm's (`collapsed_rms_kernel`) a split of the streams' features, of the
+    streams or of the tokens on an Explicit mesh, and the features' beside an Auto axis the read's logical
+    axes name; a plain norm's and an injected seam's (`rms_kernel`) a split of the features or the groups,
+    Sinkhorn's (`sinkhorn_kernel`) a matrix's, a memory blend's (`blend_kernel`) its features'. Each had left
+    them to XLA."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
+
+    def chosen(mesh, select, *operands):
+        found = []
+
+        def selecting(*operands):
+            found.append(select(*operands))
+            return operands[0]
+
+        typed = [jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+                 for shape, dtype, spec in operands]
+        with jax.sharding.use_abstract_mesh(mesh), generation.assumed("sm90"):
+            jax.eval_shape(selecting, *typed)
+        return found[0]
+
+    def collapsed(streams, pre, scale):
+        return norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, jnp.bfloat16,
+                                                fp32_statistics=True, axes=RESIDUAL)
+
+    def injected(x, branch, inject, scale):
+        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True, branch=branch,
+                                      inject=inject)
+
+    def plain(x, scale):
+        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True)
+
+    bf16, f32, whole = jnp.bfloat16, jnp.float32, PartitionSpec()
+    explicit = AbstractMesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
+    mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    for mesh, spec in ((explicit, PartitionSpec(None, None, None, "tensor")),
+                       (explicit, PartitionSpec(None, None, "tensor", None)),
+                       (explicit, PartitionSpec(None, "tensor", None, None)),
+                       (mixed, PartitionSpec(None, None, None, "tensor"))):
+        assert chosen(mesh, collapsed, ((8, 16, 4, 256), bf16, spec), ((8, 16, 4), f32, whole),
+                      ((256,), f32, whole)) == "pallas", (mesh, spec)
+    tensor = PartitionSpec(None, None, "tensor")
+    assert chosen(explicit, plain, ((8, 16, 256), bf16, tensor), ((256,), f32, whole)) == "pallas"
+    for spec in (PartitionSpec(None, None, None, "tensor"), PartitionSpec(None, None, "tensor", None)):
+        assert chosen(explicit, injected, ((8, 16, 4, 256), bf16, spec), ((8, 16, 256), bf16, whole),
+                      ((8, 16, 4), bf16, whole), ((4, 256), f32, whole)) == "pallas", spec
+    assert chosen(explicit, lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10),
+                  ((8, 16, 4, 4), f32, PartitionSpec(None, None, None, "tensor"))) == "pallas"
+    lanes = ((4, 8, 16, 256), bf16, PartitionSpec(None, None, None, "tensor"))
+    assert chosen(explicit, lambda lanes, mixing, rate, total: norm_swiglu.blend_kernel(
+        "auto", lanes, mixing, rate, total), lanes, ((8, 16, 4, 4), f32, whole), ((8, 16, 4), f32, whole),
+        ((8, 16, 256), bf16, tensor)) == "pallas"
+
+
+def _row_kernels() -> dict:
+    """Each row kernel a mesh may split along the dimensions it holds whole, with operands of 8 tokens of
+    2 x 4 rows and the dimension of each operand the split takes (None: whole on every device): a row's
+    features (a norm's, its seam's and gate's alike, a hyper-connection's injected and collapsed streams'),
+    a matrix's (Sinkhorn's), a memory's features (its lanes' and total's)."""
+    keys = iter(jax.random.split(jax.random.key(17025), 32))
+
+    def normal(shape, dtype=jnp.bfloat16):
+        return jax.random.normal(next(keys), shape).astype(dtype)
+
+    def weight(*shape):
+        return 1 + 0.1 * normal(shape, jnp.float32)
+
+    def norm(x, scale):
+        return norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
+                                    portable=plain_portable)
+
+    rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
+    return {
+        "norm": (norm, (rows, weight(256)), (2, None)),
+        "seam": (joined(fused_seam(1e-6, jnp.bfloat16, offset=False, after_cast=False)),
+                 (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
+        "injected": (joined(fused_injected(1e-6, jnp.bfloat16)),
+                     (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)), (3, 2, None, None)),
+        "gated": (fused_gated(1e-6, jnp.bfloat16, "silu"), (rows, normal((2, 4, 256)), weight(256)),
+                  (2, 2, None)),
+        "collapsed": (joined(fused_collapsed(1e-6, jnp.bfloat16)),
+                      (streams, jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), weight(256)),
+                      (3, None, None)),
+        "sinkhorn": (fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,)),
+        "blend": (fused_blend(), (normal((4, 2, 4, 256)), jax.nn.softmax(normal((2, 4, 4, 4), jnp.float32)),
+                                  jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), normal((2, 4, 256))),
+                  (3, None, None, 2)),
+    }
+
+
+def plain_portable(x, scale):
+    """The plain norm in XLA (`rms_norm`'s portable path): its rows over their root mean square times the
+    weight, rounded once."""
+    return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                          fp32_statistics=True, implementation="xla")
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("kernel", ["norm", "seam", "injected", "gated", "collapsed", "sinkhorn", "blend"])
+def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(kernel):
+    """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits the dimension
+    it holds whole (a row's features, a matrix's, a memory's; row 822): each shard runs whole rows, the split
+    moved onto the tokens, and every output placed back as given; bitwise what one device computes, but a
+    weight's gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction
+    bound)."""
+    from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
+
+    fn, operands, splits = _row_kernels()[kernel]
+    out = jax.eval_shape(fn, *operands)
+    seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
+
+    def step(*operands):
+        value, pull = jax.vjp(fn, *operands)
+        return value, pull(seed)
+
+    alone = jax.jit(step)(*operands)
+    mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+
+    def spec(operand, split):
+        return PartitionSpec() if split is None else PartitionSpec(*(
+            "tp" if dim == split else None for dim in range(operand.ndim)))
+
+    with jax.set_mesh(mesh):
+        together = jax.jit(step)(*(jax.device_put(operand, NamedSharding(mesh, spec(operand, split)))
+                                   for operand, split in zip(operands, splits, strict=True)))
+    (value, gradients), (value_alone, gradients_alone) = together, alone
+    for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    for at, (got, want) in enumerate(zip(gradients, gradients_alone, strict=True)):
+        summed = _summed_across(kernel, at, operands)
+        if summed is None:
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        else:
+            assert_fp32_reduction_bound(got, want, *summed)
+
+
+def _summed_across(kernel: str, at: int, operands) -> tuple | None:
+    """`(magnitudes, terms)` of a row kernel's gradient of its operand `at` whose sums the two devices of
+    `test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device` reassociate (None for one
+    each device computes as one does, its rows' own): a norm's weight's, each of its 8 rows' terms the
+    normalized row (each value at most the root of its width) times the cotangent of ones and a gate's
+    activation, summed on each device then across the two; a memory blend's matrix's and rates', XLA's sums
+    over the features of the lanes (and the total less the mixed lanes), its products' magnitudes bounded in
+    float64."""
+    if kernel in ("norm", "seam", "injected", "gated", "collapsed") and at == len(operands) - 1:
+        gate = np.abs(np.asarray(jax.nn.silu(operands[1].astype(jnp.float32)), np.float64))
+        factor = gate.max() if kernel == "gated" else 1.0
+        return np.full(operands[at].shape, 8 * np.sqrt(operands[0].shape[-1]) * factor), 8
+    if kernel != "blend" or at not in (1, 2):
+        return None
+    lanes, mixing, _, total = (np.abs(np.asarray(each, np.float64)) for each in operands)
+    lane_sums = np.moveaxis(lanes.sum(-1), 0, -1)  # each lane's features summed, `[..., lanes]`
+    if at == 1:
+        return np.abs(1 - np.asarray(operands[2], np.float64))[..., None] * lane_sums[..., None, :], \
+            total.shape[-1]
+    return total.sum(-1)[..., None] + np.einsum('...ij,...j->...i', mixing, lane_sums), \
+        total.shape[-1] + lanes.shape[0]
+
+
+def test_a_collapsed_norms_wide_rows_are_read_once_staged():
+    """A hyper-connected 8192-wide model's read and its norm at the four-warp row config, lowered for an
+    H100 (row 17026): its forward stages each row's four streams, side by side as they lie (`1 x 4 * 8192`
+    bf16, 64 KiB), as its sum reads them, so its map reads them back from shared memory, not from device
+    memory a second time; interpreted on a CPU, the staged launch is on par with XLA's collapse then norm."""
+    specs = (jax.ShapeDtypeStruct((1, 256, 4, 8192), jnp.bfloat16),
+             jax.ShapeDtypeStruct((1, 256, 4), jnp.float32), jax.ShapeDtypeStruct((8192,), jnp.float32))
+    with generation.assumed("sm90"), tuning.pinned({norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 4)}):
+        found = traced(fused_collapsed(1e-6, jnp.bfloat16), *specs)
+    stages = {getattr(var.aval, "shape", None) for equation in found for var in equation.invars}
+    assert (1, 4 * 8192) in stages, sorted(shape for shape in stages if shape and len(shape) == 2)
+    with generation.assumed("sm90", interpreted=True), tuning.pinned(
+            {norm_swiglu.RmsForward: norm_swiglu.RowsConfig(1, 4)}):
+        compare((joined(collapsed_read(1e-5, jnp.bfloat16)), joined(fused_collapsed(1e-5, jnp.bfloat16)),
+                 joined(collapsed_read(1e-5, jnp.float64))),
+                functools.partial(collapsed_operands, (1, 2, 4, 8192), jnp.bfloat16),
+                ("read", "streams", "pre", "scale"), SEEDS["collapsed staged"], site=" staged")
+
+
+@pytest.mark.parametrize("name", ["sm90", "sm100"])
+def test_a_hyper_connections_read_and_its_norm_run_one_launch_each_way(name):
+    """The read and its norm at a hyper-connected 4-stream model's width, forward and reverse, lowered for
+    an H100 and a B200: each one launch, the streams read as each row's parts, no `[tokens, width]` read
+    formed before the norm and no streams' cotangent or weights' formed after it."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    fused = fused_collapsed(1e-6, jnp.bfloat16)
+
+    def step(streams, pre, scale, cotangent):
+        _, pull = jax.vjp(fused, streams, pre, scale)
+        return pull((cotangent, cotangent))
+
+    specs = (jax.ShapeDtypeStruct((256, 4, 2048), jnp.bfloat16), jax.ShapeDtypeStruct((256, 4), jnp.float32),
+             jax.ShapeDtypeStruct((2048,), jnp.float32), jax.ShapeDtypeStruct((256, 2048), jnp.bfloat16))
+    with generation.assumed(name):
+        lowered = lowered_for(step, specs, name)
+    calls = kernel_calls(lowered, unrun=True)
+    assert len(calls) == 2 and all(call.kind in ("triton", "mosaic_gpu") for call in calls), calls
+
+
 @pytest.mark.parametrize("name", ["sm90", "sm103"])
 def test_a_seams_norm_takes_the_fused_kernel_no_kernel_named(name):
     """A pre-norm seam over bf16 rows and a hyper-connection's injected seam, each as a block calls it
@@ -539,39 +1003,6 @@ def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_
     summed = [operation for operation in _operations(lowered)
               if operation[0] == "stablehlo.reduce" and operation[2][0][0] == streams.shape]
     assert len(summed) == 1, summed
-
-
-def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():
-    """The injected seam's kernel runs on shards that hold each token's groups whole: a mesh splitting the
-    streams' group axis would hand each shard part of the groups and the whole branch row, laid as its
-    features were split, so the selector refuses the placement (`norm_case`'s `placed`), whether the weight
-    is a row a group or one row; a split of the tokens alone it takes."""
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
-
-    def placed(spec, scale_shape):
-        def typed(shape, dtype, spec):
-            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
-
-        streams = typed((8, 4, 256), jnp.bfloat16, spec)
-        branch = typed((8, 256), jnp.bfloat16, PartitionSpec(spec[0], None))
-        inject = typed((8, 4), jnp.bfloat16, PartitionSpec(*spec[:2]))
-        scale = typed(scale_shape, jnp.float32, PartitionSpec())
-        found = []
-
-        def case(streams, branch, inject, scale):
-            found.append(norm_swiglu.norm_case(streams, scale, jnp.bfloat16, None, branch=branch,
-                                               inject=inject).placed)
-            return streams
-
-        with jax.sharding.use_abstract_mesh(mesh):
-            jax.eval_shape(case, streams, branch, inject, scale)
-        return found[0]
-
-    for scale_shape in ((4, 256), (256,)):
-        assert not placed(PartitionSpec(None, "tp", None), scale_shape), scale_shape
-        assert placed(PartitionSpec("tp", None, None), scale_shape), scale_shape
 
 
 def fused_sinkhorn(*, axes=None):

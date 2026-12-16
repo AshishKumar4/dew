@@ -119,8 +119,9 @@ def with_gathered(names) -> tuple[str, ...]:
     return (*names, SELECTION, GATHERED_WEIGHTS) if keeps_gathered() else (*names, SELECTION)
 
 
-ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
-"""An attention mixer's names, its projections and its context."""
+ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT, Residual.ATTENTION_KEPT)
+"""An attention mixer's names: its projections, its context and what its attention's kernel route kept for
+its backward (`Residual.ATTENTION_KEPT`), which a rung keeping the context keeps beside it."""
 DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_RESIDUALS)
 """A delta-rule mixer's names: its scan's output as its context and as a scan, its convolution's output,
 the delta rule's three."""
@@ -138,6 +139,13 @@ names, so a block reads it without importing a recurrence's kernels."""
 RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
+
+def chain_names() -> tuple[str, ...]:
+    """The names a gated MLP's recipe chain keeps its products under (`projections.recipe_chain`'s `names`):
+    its gate's and up's, and its hidden activation's where the rung retains the gated product, which the
+    chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it)."""
+    kept = (Residual.GATED_PRODUCT,) if Residual.GATED_PRODUCT in RETAINED.value else ()
+    return (Residual.GATE_PROJ, Residual.UP_PROJ, *kept)
 
 
 def recurrence_output(x):

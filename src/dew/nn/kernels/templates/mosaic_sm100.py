@@ -16,7 +16,6 @@ registers a program takes are its warpgroups' entry share alone (`registers`), t
 
 import collections
 import contextvars
-import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
@@ -30,7 +29,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
@@ -318,13 +317,17 @@ class Accumulator:
     product's left operand a role wrote there (`Tcgen05Issuer.write`: FlashAttention 4's narrowed weights,
     16-bit, two to a column); its columns (`ref`; None for a tile that multiplies nothing, whose chunks are
     zeros), its shape and dtype, whether a product adds onto it (not at a tile's first step: tensor
-    memory starts unset), and whether every product issued into it is committed and awaited (`awaited`:
-    `Tcgen05ChunksIssuer.register_products`', read as it lies)."""
+    memory starts unset), whether every product issued into it is committed and awaited (`awaited`:
+    `Tcgen05ChunksIssuer.register_products`', read as it lies), and the register layout it reads whole in
+    where its tensor memory takes no view of its columns (`whole`: a pair's 64-row collective accumulator's,
+    `Layout.TCGEN05_M64_COLLECTIVE`, its columns split over the lanes' halves; None for a row a lane's, read
+    a span of columns at a time)."""
     ref: Ref | None
     shape: tuple[int, int]
     accumulate: jax.Array | bool = False
     dtype: Any = jnp.float32
     awaited: bool = False
+    whole: plgpu_core.SomeLayout | None = None
 
 
 class CommittedRing(rings.Ring):
@@ -396,17 +399,45 @@ def scales_tileable(scales) -> bool:
     return rows % SCALE_ROWS == 0 and columns % SCALES_A_ROW == 0
 
 
+_TILE_ORDER = (0, 3, 2, 1, 4)
+"""`scales_tiled`'s order of a row's split axes `(i // 128, (i // 32) % 4, i % 32, j // 4, j % 4)`: the
+tile's row of tiles, its column of tiles, its lane, then the lane's 16 bytes (each quarter of 128 rows' four
+scales a row). Its own inverse, so `scales_untiled` undoes it with the same order."""
+
+
+def _in_tile_order(split: jax.Array, lead: int) -> jax.Array:
+    """`split`'s five tile axes past its `lead` ones in `_TILE_ORDER`."""
+    return jnp.transpose(split, (*range(lead), *(lead + axis for axis in _TILE_ORDER)))
+
+
 def scales_tiled(scales: jax.Array) -> jax.Array:
     """Block scales `[..., rows, scales]` laid out in their tiles (`scale_tiles`): row `i`'s scale `j` at
-    `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]`, as `async_copy_scales_to_tmem` documents their
-    preparation."""
+    `[i // 128, j // 4, i % 32, (i // 32) % 4 * 4 + j % 4]` (`scale_tile_place`), as
+    `async_copy_scales_to_tmem` documents their preparation."""
     *lead, rows, columns = scales.shape
     lanes = SCALE_TILE[0]
-    tiled = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
+    split = scales.reshape(*lead, rows // SCALE_ROWS, SCALE_ROWS // lanes, lanes, columns // SCALES_A_ROW,
                            SCALES_A_ROW)
-    order = tuple(range(len(lead)))
-    tiled = jnp.transpose(tiled, (*order, *(len(lead) + axis for axis in (0, 3, 2, 1, 4))))
-    return tiled.reshape(*lead, *scale_tiles(rows, columns))
+    return _in_tile_order(split, len(lead)).reshape(*lead, *scale_tiles(rows, columns))
+
+
+def scales_untiled(tiled: jax.Array) -> jax.Array:
+    """Block scales laid out in their tiles (`scales_tiled`'s `[..., rows // 128, scales // 4, 32, 16]`)
+    back in their rows, `[..., rows, scales]`: the same order undone."""
+    *lead, row_tiles, column_tiles, lanes, _ = tiled.shape
+    split = tiled.reshape(*lead, row_tiles, column_tiles, lanes, SCALE_ROWS // lanes, SCALES_A_ROW)
+    rows = _in_tile_order(split, len(lead))
+    return rows.reshape(*lead, row_tiles * SCALE_ROWS, column_tiles * SCALES_A_ROW)
+
+
+def scale_tile_place(row, scale, scales: int):
+    """Where row `row`'s scale `scale` (ints or index arrays, broadcast together) of rows of `scales` scales
+    each lies in their tiles (`scales_tiled`) read as rows of a tile's lane width, `[rows // 128 * scales //
+    4 * 32, 16]`: its row and its column there, as a launch stores them (`rows.map_blocks`' `tiled`)."""
+    lanes = SCALE_TILE[0]
+    tile = row // SCALE_ROWS * (scales // SCALES_A_ROW) + scale // SCALES_A_ROW
+    return (tile * lanes + row % lanes,
+            row // lanes % (SCALE_ROWS // lanes) * SCALES_A_ROW + scale % SCALES_A_ROW)
 
 
 def scale_memory(tiles: tuple[int, ...], stages: int) -> tuple[int, int]:
@@ -509,7 +540,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     _HOME = "tcgen05's accumulators live in tensor memory, issued into by a walk's persist (`Tcgen05Rings`)"
 
     @property
-    def layout(self) -> plgpu.Layout:
+    def layout(self) -> plgpu_core.SomeLayout:
         return STORED
 
     @property
@@ -571,6 +602,12 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         count = width - first if columns is None else columns
         if acc.ref is None:
             return self.zeros((rows, count))
+        if acc.whole is not None:
+            # Its tensor memory takes no view of its columns (`Accumulator.whole`): read whole, in its layout.
+            if (first, count) != (0, width):
+                raise ValueError(f"a {acc.shape} accumulator in {acc.whole} reads whole, not {count} "
+                                 f"columns from {first}")
+            return plgpu.async_load_tmem(acc.ref, layout=acc.whole)
         return plgpu.async_load_tmem(column_span(acc.ref, first, count), layout=layout)
 
     def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
@@ -717,6 +754,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         raise NotImplementedError(f"{self._HOME}; its operands are read from shared or tensor memory")
 
 
+@dataclasses.dataclass(frozen=True)
 class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     """tcgen05's bundle: its issuer and tensor-memory home (`Tcgen05Issuer`) on TMA rings a producer warpgroup
     fills (`ring_family.RingFamily`), whose slots its products release by their commit (`CommittedRing`). A
@@ -729,12 +767,13 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
+    bounds_entries = True  # its load warps' entries read within the table (`gathered.Gathers`, `filled`)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`
     fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
-    turns = 2
+    turns: int = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
 
@@ -1207,9 +1246,7 @@ class Tcgen05PairRings(Tcgen05Rings):
 @functools.cache
 def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
     """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
-    held = copy.copy(family)
-    held.turns, held.untuned = turns, family
-    return held
+    return dataclasses.replace(family, turns=turns, untuned=family)
 
 
 RINGS = Tcgen05Rings()
@@ -1746,11 +1783,13 @@ class Tcgen05ChunksRescaled(Tcgen05Chunks):
 CHUNKS_RESCALED = Tcgen05ChunksRescaled()
 """tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
-_TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
+_TOGETHER: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("summed_together", default=False))
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that
 awaits its own (`register_products`, `summed`) is refused there."""
 
-_PRODUCTS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("products", default=None)
+_PRODUCTS: contextvars.ContextVar[dict | None] = _cache.outside_pricing(
+    contextvars.ContextVar("products", default=None))
 """The program's product scratch while it is traced (`Tcgen05ChunksIssuer.products_in`)."""
 
 

@@ -26,13 +26,11 @@ Pallas lowers in jax, which a release moves without jaxlib), in Dew's own JSON (
 from __future__ import annotations
 
 import collections
-import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
 import enum
 import functools
-import hashlib
 import importlib
 import inspect
 import json
@@ -58,7 +56,7 @@ from tokamax._src import config as tokamax_config
 
 from dew import _cache, _coordination, _records
 from dew._facts import Held
-from dew._files import Publisher, is_uri, publisher, write_atomically, written_once
+from dew._files import Publisher, is_uri, publisher, write_atomically
 from dew._records import JSON
 from dew._rime import facts as _rime_facts
 from dew.algebra.terms import opaque, parameter_key
@@ -69,6 +67,7 @@ from dew.telemetry.instrumentation import LAUNCH
 
 from . import generation, targets, tuning_evidence
 from .templates import assembled, compiling, report
+from .templates.axes import whole
 from .templates.hooks import FieldHook
 
 _log = logging.getLogger(__name__)
@@ -956,7 +955,7 @@ class KernelOp(tokamax.Op):
         then read from the context, never from a traced array: asking one for its devices raises an error."""
         def shaped(name: str, value):
             if name in self.ROWS and value is not None:
-                return bucketed(jax.ShapeDtypeStruct(value.shape, value.dtype))
+                return rows_bucketed(value)
             return shapes(value)
         return tokamax.BoundArguments(_identity(self), {name: shaped(name, value)
                                                         for name, value in ba.arguments.items()})
@@ -976,7 +975,7 @@ class KernelOp(tokamax.Op):
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
         key = super()._get_autotuning_cache_key(ba)
-        return type(key)({name: bucketed(spec) if name in self.ROWS and spec is not None
+        return type(key)({name: rows_bucketed(spec) if name in self.ROWS and spec is not None
                           else self.identified(name, spec) if name in self.HOOKS else spec
                           for name, spec in key.items()})
 
@@ -1430,15 +1429,32 @@ def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
     return jax.ShapeDtypeStruct((1 << max(spec.shape[0] - 1, 0).bit_length(), *spec.shape[1:]), spec.dtype)
 
 
-def _resource_exhausted(error: Exception) -> bool:
-    """Whether a config failed for a block past the GPU's own resources, as a config of a launch's
-    space may fail on a GPU it was not declared for: shared memory, as XLA's compile reports it
-    ("RESOURCE_EXHAUSTED: Shared memory size limit exceeded"), or registers or threads, as the driver
-    refuses the launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES, passed on by XLA as an INTERNAL error naming
-    it). Any other failure, device memory's included, is the kernel's or the tuner's, and propagates."""
+def rows_bucketed(value):
+    """A token-counted argument as a launch's key reads it (`KernelOp.keyed`, its cache key): its shape at
+    its key's rows (`bucketed`), each array's alike in a tuple of them (a hook's side operands)."""
+    return jax.tree.map(lambda leaf: bucketed(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)), value)
+
+
+def _resource_exhausted(payloads: Mapping[str, bytes]) -> bool:
+    """Whether a config's compile failed for a block's shared memory past the GPU's own, as a config of a
+    launch's space may on a GPU it was not declared for (XLA's refusal, its error's `payloads`:
+    `report.shared_asked`). Its
+    registers and threads past a block's are judged before it launches (`past_block`). Any other failure,
+    device memory's included, is the kernel's or the tuner's, and propagates."""
     from dew.nn.kernels.templates.report import shared_asked
 
-    return shared_asked(error) is not None or "CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES" in str(error)
+    return shared_asked(payloads) is not None
+
+
+def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str]:
+    """Each of `binaries` whose block no `multiprocessor` launches: its threads past a block's, or its
+    registers, in the allocator's steps, times its threads past a block's. The driver refuses such a
+    launch (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES), which XLA passes on as an internal error's text alone
+    (`ToStatusSlow`, no payload), so a config whose kernel asks it is refused before it runs."""
+    return [binary.kernel for binary in binaries if binary.threads and (
+        binary.threads > multiprocessor.block_threads
+        or whole(binary.registers, multiprocessor.register_step) * binary.threads
+        > multiprocessor.block_registers)]
 
 
 def materialized(op: KernelOp, ba: tokamax.BoundArguments):
@@ -1555,14 +1571,18 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     executable, lowering, compiled_ms = built
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
-                    if admission is not None and jax.default_backend() == "gpu":
-                        refused = [b.kernel for b in assembled.binaries(executable) if b.refused]
+                    if jax.default_backend() == "gpu":
+                        binaries = assembled.binaries(executable)
+                        if past := past_block(binaries, generation.gpu_target().multiprocessor):
+                            timings[config] = ValueError(f"candidate binaries no block launches: {past}")
+                            continue
+                        refused = [b.kernel for b in binaries if b.refused] if admission is not None else []
                         if refused:
                             timings[config] = ValueError(f"candidate binaries refused: {refused}")
                             continue
                     runs = [device.behind(executable, flush, arrays) for _ in range(REPEATS)]
                 except jax.errors.JaxRuntimeError as error:
-                    if not _resource_exhausted(error):
+                    if not _resource_exhausted(error.payloads):
                         raise
                     timings[config] = error
                     continue
@@ -1749,269 +1769,6 @@ def _store(device_kind: str, fresh: _Fresh) -> None:
         write_atomically(path, merged(_contents(path)))
 
 
-_RECORDS: dict[tuple[str, str, str], _records.JSON] = {}
-"""Immutable records by directory, kind and key. A miss is never cached."""
-
-ACCEPTED, REFUSED, PRICED = "accepted", "refused", "priced"
-_VERDICT = ("certified", "verdict")
-_CHOICE = ("priced", "choice")
-
-
-_KEPT_IN: contextvars.ContextVar[str | None] = _cache.untraced(
-    contextvars.ContextVar("verdicts_kept_in", default=None))
-
-
-def verdicts_kept_in(directory: str) -> contextlib.AbstractContextManager[None]:
-    """Redirect this block's certification and choice records without moving JAX's own cache."""
-    return _records.scoped(_KEPT_IN, directory)
-
-
-def _records_dir(target: str) -> str:
-    """Keep certifications and derived choices per JAX stack and target. Unlike GPU timings, they
-    apply under deterministic ops too. Each record is written once, avoiding lock contention and
-    stale file handles on shared filesystems."""
-    if (kept := _KEPT_IN.get()) is not None:
-        return os.path.join(kept, f"certified {target}")
-    name = target.lower().replace(" ", "_").replace("/", "_")
-    return os.path.join(_cache.records_root(), "certified", f"jax-{jax.__version__}", name)
-
-
-def _record_path(directory: str, kind: str, key: str) -> str:
-    """The record of `kind` for `key` in `directory` (`_records_dir`), by the key's digest."""
-    return os.path.join(directory, kind, f"{hashlib.sha256(key.encode()).hexdigest()}.json")
-
-
-def _read_record(directory: str, kind: str, key: str, key_field: str, value_field: str) -> _records.JSON:
-    """The payload the record of `kind` for `key` holds, None where none is written (a record is never
-    removed, so one there is read); Unreadable where the record is not one of `key`'s."""
-    held = _contents(_record_path(directory, kind, key))
-    if held is None:
-        return None
-    try:
-        entry = json.loads(held)
-    except ValueError as error:
-        raise Unreadable(f"the {kind} record of {key!r} is not JSON: {error}") from error
-    if not isinstance(entry, dict) or entry.get(key_field) != key or value_field not in entry:
-        raise Unreadable(f"the {kind} record of {key!r} is another key's")
-    return entry[value_field]
-
-
-def _write_record(directory: str, kind: str, key: str, key_field: str, value_field: str,
-                  payload: _records.JSON) -> None:
-    """`payload` written as the record of `kind` for `key`, where none is: a record is written once, the first
-    writer's kept (`dew._files.written_once`; a bucket's store makes its object only where none is,
-    `_published`), none replaced."""
-    path, record = _record_path(directory, kind, key), json.dumps({key_field: key, value_field: payload})
-    if is_uri(path):
-        _published(path, record.encode(), None)
-        return
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    written_once(path, record)
-
-
-def _stored_record(directory: str, kind: str, key: str) -> JSON:
-    """Only immutable hits are shared. Check for a new refusal even after an acceptance."""
-    address = directory, kind, key
-    with _LOADING:
-        if address in _RECORDS:
-            return _RECORDS[address]
-    fields = _CHOICE if kind == PRICED else _VERDICT
-    found = _read_record(*address, *fields)
-    if found is None:
-        return None
-    with _LOADING:
-        return _RECORDS.setdefault(address, found)
-
-
-type _Verdict = dict[str, tuple[str, assembled.Binary]]
-
-
-def _rebuilt[T](read: Callable[[], T], what: str, target: str) -> T | None:
-    """Read a stored decision. An unreadable record leaves this checkout to decide it afresh."""
-    try:
-        return read()
-    except (OSError, Unreadable, RecursionError) as unread:
-        _log.warning("a %s stored for %s is not this checkout's, so it is decided again: %s", what, target,
-                     unread)
-        return None
-
-
-def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdict | None:
-    """Publish once per outcome. A program refusal overrides even a cached standalone acceptance."""
-    def decide() -> _Verdict | None:
-        directory = _records_dir(target)
-        outcome, payload = None, None
-        if measured is not None:
-            outcome = REFUSED if any(binary.refused for _, binary in measured.values()) else ACCEPTED
-            payload = encoded(measured)
-            _write_record(directory, outcome, key, *_VERDICT, payload)
-        for kind in (REFUSED, ACCEPTED):
-            if (raw := _stored_record(directory, kind, key)) is None:
-                continue
-            if kind == outcome and raw == payload:
-                return measured
-            kernels = decoded(raw)
-            if not isinstance(kernels, dict) or not all(
-                    isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
-                    and isinstance(pair[1], assembled.Binary) for name, pair in kernels.items()):
-                raise Unreadable("a certification must identify the binaries it judged")
-            if any(binary.refused for _, binary in kernels.values()) != (kind == REFUSED):
-                raise Unreadable(f"the kernels do not support the {kind} verdict")
-            return kernels
-        return None
-
-    return _rebuilt(decide, "certification verdict", target)
-
-
-def stored_verdict(target: str, key: str) -> _Verdict | None:
-    """Read the prevailing verdict, checking refusals first."""
-    return _verdict(target, key)
-
-
-def store_verdict(target: str, key: str, verdict: _Verdict) -> _Verdict:
-    """Keep this compiler's evidence if the store cannot supply the winning verdict."""
-    held = _verdict(target, key, verdict)
-    return verdict if held is None else held
-
-
-type _ChoiceBatch = dict[tuple[str, str], dict[str, _records.JSON]]
-
-_CHOICE_BATCH: contextvars.ContextVar[_ChoiceBatch | None] = _cache.untraced(
-    contextvars.ContextVar("stored_choice_batch", default=None))
-
-
-@contextlib.contextmanager
-def storing_choices() -> Iterator[None]:
-    """Use deferred choices immediately, and write them once per store on successful outer exit."""
-    if _CHOICE_BATCH.get() is not None:
-        yield
-        return
-    pending: _ChoiceBatch = {}
-    with _records.scoped(_CHOICE_BATCH, pending):
-        yield
-    for (target, directory), written in pending.items():
-        _queued_choices(target, directory, written)
-
-
-_QUEUED: _ChoiceBatch = {}
-"""The choices handed to the process's writer and not yet in their store (`_queued_choices`), by target and
-directory, each by its key: read as a stored one is (`stored_choice`)."""
-
-_WRITER: list[concurrent.futures.ThreadPoolExecutor] = []
-"""The process's one writer of stored choices (`_queued_choices`), made at its first."""
-
-_QUEUEING = threading.Lock()
-"""`_QUEUED`'s and `_WRITER`'s guard: a choice is published and its write queued under it at once, so a
-reader that sees one and waits on the writer (`choices_written`) waits for its write too."""
-
-
-def _forked() -> None:
-    """A forked child's writer its own, none made yet: its parent's thread is not in it, and the choices its
-    parent queued are the parent's to write (its child derives them again where it reads none)."""
-    global _QUEUEING
-    _QUEUEING = threading.Lock()
-    _WRITER.clear()
-    _QUEUED.clear()
-
-
-if hasattr(os, "register_at_fork"):  # processes fork on POSIX alone, not on Windows
-    os.register_at_fork(after_in_child=_forked)
-
-
-def _queued_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
-    """`written`'s choices stored for `target` in `directory` (`_store_choices`) by the process's writer, off
-    the deriving thread, which each record's durable write would hold (`dew._files.written_once`; a cold
-    start's tracing thread kept some 370 counts, derivations and verdicts, seconds on a local disk), and read
-    as stored meanwhile. The interpreter's exit waits for its writes; a process killed before one lands
-    derives that choice again at its next start."""
-    with _QUEUEING:
-        _QUEUED.setdefault((target, directory), {}).update(written)
-        if not _WRITER:
-            _WRITER.append(concurrent.futures.ThreadPoolExecutor(1, thread_name_prefix="dew-choices"))
-        write = _WRITER[0].submit(_stored_queued, target, directory, written)
-    write.add_done_callback(_unstored)
-
-
-def choices_written() -> None:
-    """Every choice queued for the store so far (`_queued_choices`) written: what a reader of the store's
-    files themselves, not through `stored_choice`, waits on in the process that stored them."""
-    with _QUEUEING:
-        # Its one thread writes in turn: the writes queued before this are done once it runs.
-        written = _WRITER[0].submit(lambda: None) if _WRITER else None
-    if written is not None:
-        written.result()
-
-
-def _unstored(write: concurrent.futures.Future) -> None:
-    """A queued write that raised (`_stored_queued`; a store it cannot reach logs its own `OSError`), logged:
-    its choices are derived again by the next start."""
-    if (error := write.exception()) is not None:
-        _log.warning("choices queued for the tuning store were not stored: %r", error)
-
-
-def _stored_queued(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
-    """`written`'s choices stored (`_store_choices`) and no longer queued (`_QUEUED`)."""
-    try:
-        _store_choices(target, directory, written)
-    finally:
-        with _QUEUEING:
-            queued = _QUEUED.get((target, directory), {})
-            for key, envelope in written.items():
-                if queued.get(key) is envelope:
-                    del queued[key]
-
-
-def _choice_checksum(target: str, key: str, payload: _records.JSON) -> str:
-    """Bind the complete record to its target and lookup key before decoding any of it."""
-    canonical = json.dumps((target, key, payload), sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def _store_choices(target: str, directory: str, written: dict[str, _records.JSON]) -> None:
-    """Each of `written`'s choices (its checksum and payload) recorded for its key in `directory`, where none
-    is: the first writer's kept."""
-    try:
-        for key, envelope in written.items():
-            _write_record(directory, PRICED, key, *_CHOICE, envelope)
-            with _LOADING:
-                _RECORDS.pop((directory, PRICED, key), None)
-    except OSError as error:
-        _log.warning("the choices for %s could not be stored in %s: %s", target, directory, error)
-
-
-def stored_choice(target: str, key: str) -> Rebuilt | None:
-    """A derived choice stored for `key` on `target` (`store_choice`), beside its certification verdicts
-    (`_records_dir`), read once a process; none where none is stored or this checkout cannot rebuild it."""
-    def unsealed() -> Rebuilt | None:
-        directory = _records_dir(target)
-        batch = _CHOICE_BATCH.get()
-        queued = None if batch is None else batch.get((target, directory))
-        found = None if queued is None else queued.get(key)
-        if found is None:
-            with _QUEUEING:
-                found = _QUEUED.get((target, directory), {}).get(key)
-        if found is None and (found := _stored_record(directory, PRICED, key)) is None:
-            return None
-        match found:
-            case [str(checksum), payload] if _choice_checksum(target, key, payload) == checksum:
-                return decoded(payload)
-            case _:
-                raise Unreadable("the sealed choice does not match its key and payload")
-
-    return _rebuilt(unsealed, "derived choice", target)
-
-
-def store_choice(target: str, key: str, choice: Hashable) -> None:
-    """Keep a checked choice beside the verdicts; disk writes are optional for deciding the route."""
-    payload = encoded(choice)
-    envelope: _records.JSON = [_choice_checksum(target, key, payload), payload]
-    directory = _records_dir(target)
-    if (batch := _CHOICE_BATCH.get()) is not None:
-        batch.setdefault((target, directory), {})[key] = envelope
-    else:
-        _queued_choices(target, directory, {key: envelope})
-
-
 def shapes(value):
     """`value`'s arrays as their shapes and dtypes, its other parts as they are: NumPy operands (an unpacked
     delta rule's chunk and span descriptors) as JAX's, a tracer as the value it stands for."""
@@ -2058,21 +1815,41 @@ def one_call[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return within
 
 
-def once_a_call[R](held, key: tuple, build: Callable[[], R]) -> R:
+def once_a_call[R](held, key: tuple, build: Callable[[], R], *, recorded: bool = True) -> R:
     """`build()` once a kernel call's making (`one_call`) for the object `held` (a hook, or a prepared
     hook's source), its `key` and the trace's context (`jax_config.trace_context()`: the assumption and
     numerics a kernel is chosen in), a reference to `held` kept beside its result while the call lasts
     (`_referenced`), an entry whose referent is no longer `held` stale (its id another object's) and built
     again; outside a call `build()` each time. `key`, hashable, holds everything `build` reads besides
-    `held` and the context: a key missing one replays a build made for another."""
+    `held` and the context: a key missing one replays a build made for another. A build that records nothing
+    into a trace's collections (`recorded` False: a launch's identity) is held alike under each of them
+    (`_unrecorded`), which a weighing makes anew for every call it weighs."""
     call = _CALL_SCOPED.get()
     if call is None:
         return build()
-    place = (id(held), key, jax_config.trace_context())
+    context = jax_config.trace_context()
+    place = (id(held), key, context if recorded else _unrecorded(context))
     found = call.get(place)
     if found is None or found[0]() is not held:
         found = call[place] = (_referenced(held), build())
     return found[1]
+
+
+@functools.cache
+def _recording_places() -> frozenset[int]:
+    """Where JAX's trace context holds the collections a trace records into (`_cache.RECORDING`)."""
+    places = set()
+    for context in _cache.RECORDING:
+        marker = object()
+        with context(marker):
+            places.add(next(at for at, value in enumerate(jax_config.trace_context()) if value is marker))
+    return frozenset(places)
+
+
+def _unrecorded(context: tuple) -> tuple:
+    """`context` without the collections a trace records into, under any of which a program is the same."""
+    places = _recording_places()
+    return tuple(None if at in places else value for at, value in enumerate(context))
 
 
 def _referenced[T](held: T) -> Callable[[], T | None]:

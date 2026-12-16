@@ -13,7 +13,7 @@ from generation_support import COMPILES_ON_CPU
 from jax.sharding import Mesh
 from test_attention_mosaic_compile import _gated_backward
 
-from dew.nn.kernels import generation
+from dew.nn.kernels import generation, verdict_store
 from dew.nn.kernels.templates import attention as template, attention_mosaic, resources
 
 pytestmark = pytest.mark.kernel
@@ -58,7 +58,7 @@ print(json.dumps({target: report._verdict_key("launch", 1, False, None, target) 
 JUDGED_AND_TREE = """
 import contextlib, dataclasses, json, tempfile, jax, jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.templates import attention as a, attention_mosaic as am, report
 
 class Judged:
@@ -89,8 +89,8 @@ with generation.assumed("sm90"), report.certifying(device):
     with report.judged_alike():
         for build, judge in (("cuda13", Judged(refusing=True)), ("cuda12", Judged(refusing=False))):
             before = len(compiles)
-            with (tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals(),
-                  report.judging(build, judge)):
+            with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept),
+                  report.refusals(), report.judging(build, judge)):
                 refused = report.certified(op, ba, config)
             verdicts.append([binary.blocked for binary in refused])
             counts.append(len(compiles) - before)
@@ -127,7 +127,8 @@ with generation.assumed("sm90"), report.certifying(device):
                 return report._assembled_launch(lowered, device)[0]
 
         with (patch.object(lowerings, "reserved", reserve), report.compiling_alone(assemble),
-              patch.object(tuning, "stored_verdict", return_value=None), ThreadPoolExecutor(2) as pool):
+              patch.object(verdict_store, "stored_verdict", return_value=None),
+              ThreadPoolExecutor(2) as pool):
             answers = [pool.submit(ask, n) for n in (0, 1)]
             if fail:
                 assert all(isinstance(f.exception(), ValueError) for f in answers)
@@ -137,29 +138,29 @@ with generation.assumed("sm90"), report.certifying(device):
         return len(requests)
 
     failures, successes = simultaneous(True), simultaneous(False)
-    storing, written = tuning.store_verdict, []
+    storing, written = verdict_store.store_verdict, []
     def recorded(target, key, verdict):
         written.append(key)
         return storing(target, key, verdict)
-    tuning.store_verdict = recorded
+    verdict_store.store_verdict = recorded
     target = report.verdict_target(device)
     identity = report._identity(op, ba, generation.gpu_target())
     tree = report._verdict_key(identity, config, report._reversed(op), report.op_provenance(op, ba.arguments),
                                target)
-    with tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals():
+    with tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), report.refusals():
         report.certified(op, ba, config)
-        accepted = tuning.stored_verdict(target, tree)
+        accepted = verdict_store.stored_verdict(target, tree)
     refusal = {name: (m, dataclasses.replace(b, blocked=1)) for name, (m, b) in accepted.items()}
     def alone(lowered, compiled):
         storing(target, tree, refusal)
         return compiled(lowered)
     report._CERTIFIED.clear()
     written.clear()
-    with (tempfile.TemporaryDirectory() as kept, tuning.verdicts_kept_in(kept), report.refusals(),
+    with (tempfile.TemporaryDirectory() as kept, verdict_store.verdicts_kept_in(kept), report.refusals(),
           report.compiling_alone(alone)):
         taken = report.certified(op, ba, config)
         (own,) = {key for key in written if key != tree}
-        held = tuning.stored_verdict(target, own)
+        held = verdict_store.stored_verdict(target, own)
 print(json.dumps({
     "verdicts": verdicts, "compiles": counts, "requests": [failures, successes],
     "measured": sorted({b.refused for _, b in accepted.values()}),
@@ -402,13 +403,12 @@ def test_a_launch_fits_past_the_refusal_its_store_holds_of_its_derived_config(tm
     holds from an earlier start (`report.refused_before`), as that start's derivation stepped past it once
     it refused it, compiling nothing (row 6593: a warm hybrid step compiled two configs its cold start never
     certified, reading a stored refusal only as it took the launch)."""
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import assembled, report
 
     op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
     refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
     device = generation.compile_only_gpus("sm90")[0]
-    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+    with verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
         target = generation.gpu_target()
         with report.refusals():
             (derived,) = op.fits(arguments, target)
@@ -416,7 +416,7 @@ def test_a_launch_fits_past_the_refusal_its_store_holds_of_its_derived_config(tm
             identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
             stored = report._verdict_key(identity, derived, report._reversed(op),
                                          report.op_provenance(op, arguments.arguments), kept)
-            tuning.store_verdict(kept, stored, refused)
+            verdict_store.store_verdict(kept, stored, refused)
         with report.refusals():
             stepped = op.fits(arguments, target)
             refusals = {config for config, _ in report.refusals_of(identity)}
@@ -429,20 +429,19 @@ def test_a_launch_whose_store_refuses_its_last_config_records_no_step_down(tmp_p
     """A refusal the store holds of a launch's derived config, past which its derivation offers nothing
     (`fits` empty), is recorded a miss with no step-down (`report.misses`), as a certification that refused a
     launch's last config records it; one the launch steps past to a config of its own is a step-down."""
-    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import assembled, report
 
     op, arguments, _ = _gated_backward("sm90", 64, accurate=True)
     refused = {"kernel": ("module", assembled.Binary("kernel", "launch", 168, 0, "mosaic_gpu", spilled=64))}
     device = generation.compile_only_gpus("sm90")[0]
-    with tuning.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
+    with verdict_store.verdicts_kept_in(str(tmp_path)), generation.assumed("sm90"), report.certifying(device):
         target = generation.gpu_target()
         with report.refusals():
             (derived,) = op.fits(arguments, target)
             identity, kept = report._identity(op, arguments, target), report.verdict_target(device)
             stored = report._verdict_key(identity, derived, report._reversed(op),
                                          report.op_provenance(op, arguments.arguments), kept)
-            tuning.store_verdict(kept, stored, refused)
+            verdict_store.store_verdict(kept, stored, refused)
         offered = iter((derived,))
         monkeypatch.setattr(type(op), "derived", lambda self, ba, target: next(offered, None))
         with report.refusals():

@@ -845,6 +845,19 @@ def test_a_serial_launchs_programs_overlap_their_turns_only_on_a_die_that_measur
     assert (two < one, two == one) == (overlapped, not overlapped)
 
 
+def test_a_launch_its_multiprocessors_take_unevenly_streams_at_its_busiest_ones_share_of_the_device():
+    """A B200's memory-bound launch of 192 programs, two on some of its 148 multiprocessors and one on the
+    rest: its busiest multiprocessor streams its two programs' bytes at its share of the device's rate, a
+    half again past the whole launch's bytes at the device's rate, where 296 programs, two on every one, take
+    the device's (a decode step at 3 slices, 192 programs, ran 200 us where 4, 256, ran 164, priced alike at
+    the device bound)."""
+    target = generation.gpu_target("NVIDIA B200")
+    traffic = Work(device_bytes=1e9)
+    whole = cost.seconds(traffic, target)
+    uneven, even = (cost.launch_seconds(traffic, programs, target) for programs in (192, 296))
+    assert uneven > 1.5 * whole and whole <= even < 1.05 * whole, (uneven, even, whole)
+
+
 def test_an_h100_launchs_device_traffic_and_its_reductions_into_l2_take_their_sum():
     """A launch's device traffic and its TMA reductions into tiles L2 holds share L2's slices: an H100 doing
     both from every multiprocessor took near the sum of either's time alone, where a launch priced the
@@ -1212,7 +1225,7 @@ import json, sys
 import jax, jax.numpy as jnp
 from dew.nn import programs
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.templates import attention_mosaic, emission
 from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.numerics import Numerics
@@ -1229,7 +1242,7 @@ def forward(q, k, v, hook=None):
         return scaled_dot_product_attention(q, k, v, implementation="template", output_hook=hook)
 
 operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
-with (tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
+with (verdict_store.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
       generation.run_precision(Numerics(forms="accurate"))):
     def variants(q, k, v):
         return forward(q, k, v), forward(q, k, v, Hook(lambda tile: tile * 0.25))
@@ -1251,7 +1264,8 @@ def only(launch):
     (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
                 if equation.primitive in programs.NATIVE_KERNELS]
     return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
-with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
+with (tempfile.TemporaryDirectory() as apart, verdict_store.verdicts_kept_in(apart),
+      generation.assumed("sm90")):
     warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
                                  compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
              for warps in (1, 8)]

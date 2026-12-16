@@ -189,6 +189,16 @@ class CheckpointRequested:
 
 
 @dataclasses.dataclass(frozen=True)
+class CheckpointSkipped:
+    """Step `step`'s save, which its directory had no room for past the room its recovery made, skipped
+    mid-run: the run trained on, its last known-good checkpoint as it was (`dew.checkpoints.Checkpoints`).
+    `needed` is the bytes the save still had to write when it failed."""
+    directory: str
+    step: int
+    needed: int
+
+
+@dataclasses.dataclass(frozen=True)
 class DataRestarted:
     """A relaxed resume's data started again from the beginning of its order at `step`, its saved position's
     plan differing from the run's in each of `differs` (`dew.data.plan.PlanChanged`), while the run's state
@@ -274,8 +284,8 @@ class TrialFinished:
                       for field in dataclasses.fields(cls)})
 
 
-type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | DataRestarted | ReadTimed
-               | ProfileTraced | FitEnded | TrialFinished)
+type Record = (RunRecord | FitStarted | StepCompiled | CheckpointRequested | CheckpointSkipped | DataRestarted
+               | ReadTimed | ProfileTraced | FitEnded | TrialFinished)
 # A PEP 695 alias holds its union in `__value__`; `get_args` of the alias
 # itself is empty, and these are the classes `isinstance` is given.
 RECORD_TYPES = typing.get_args(Record.__value__)

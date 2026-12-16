@@ -146,6 +146,51 @@ def test_a_pass_of_weight_zero_runs_no_exit_and_leaves_the_loss_as_it_was():
 
 
 @attending("xla")
+@pytest.mark.parametrize("weights, given", [((0.2, 0.3, 0.5), None), ("mean", 2)],
+                         ids=["stated-its-count", "mean-a-count-given"])
+def test_a_pass_weighted_loss_fuses_its_tiled_head_each_pass_at_its_weight_the_z_loss_the_last_passs(weights,
+                                                                                                   given):
+    """A loss weighing a looped decoder's passes (`pass_weights`) beside a z-loss, its head tiled, fuses the
+    head (`fuses_head`): the step a fit search prices takes no pass's logits whole (`head_program`), each
+    pass's cross entropy summed at its weight through the head a chunk at a time and the last pass's z-loss
+    at its targets' whole weight beside it, and its loss and every parameter's gradient are on par from
+    float64 with the same loss through the unfused tiled head (check 1), at the loop's own count and at a
+    count given per call (`LOOP_PASSES`), whose weights, the mean over the passes run, the step traces
+    (`PassWeights.ran`)."""
+    from dew.batch import LOOP_PASSES
+
+    model = looped()
+    fused, unfused, truth = (LMObjective(each, 16, pass_weights=weights, z_loss=1e-2, head_tile=(8, 64))
+                             for each in (model, model, float64_twin(model)))
+    unfused.head_fused = truth.head_fused = False
+    assert fused.head_program(model).head_fused and not unfused.head_program(model).head_fused
+    text = jnp.asarray((np.arange(2 * 17).reshape(2, 17) * 7) % 256, jnp.int32)
+    batch = {"text": text, **({} if given is None else {LOOP_PASSES: jnp.full((2,), given, jnp.int32)})}
+    step = Step(jnp.asarray(0), jax.random.key(0), None)
+
+    def scored(objective):
+        return jax.jit(loss_and_gradient(objective, batch, step))
+
+    assert_as_exact(scored(fused), dew_path(scored(unfused)), drawn(fused.init), "a pass-weighted fused head",
+                    seeds=PASS_SEEDS, truth_fn=scored(truth))
+
+
+@pytest.mark.parametrize("weights", [None, (0.0, 0.0, 1.0)], ids=["unweighed", "the-last-alone"])
+def test_a_loss_weighing_no_earlier_pass_scores_every_exit_beside_its_fused_last_pass(weights):
+    """An objective whose loss weighs no pass before the last (no `pass_weights`, or weights on the last
+    alone), its head tiled, asked for every exit's scores beside its fused sum (`token_scores`' `exits` and
+    `z_loss`, a diagnostic reading of the loop): it scores each pass's exit through the unfused head and
+    sums the last pass's alone, weighing no pass (`_exited`)."""
+    model = looped()
+    objective = LMObjective(model, 16, pass_weights=weights, head_tile=(8, 64))
+    (variables,) = drawn(objective.init)(0)
+    text = jnp.asarray((np.arange(2 * 17).reshape(2, 17) * 7) % 256, jnp.int32)
+    scores = objective.token_scores(variables, text, exits=True, z_loss=0.0)
+    assert scores.total is not None and scores.exits is not None
+    assert len(scores.exits[0]) == STEPS and np.isfinite(np.asarray(scores.total))
+
+
+@attending("xla")
 @pytest.mark.check1_shards(seeds=64, per_task=16)
 def test_a_decision_loss_weighing_its_passes_is_each_pass_models_loss_at_its_weight():
     """`pass_weights` over a decision model's looped backbone, a consistency term beside the label loss

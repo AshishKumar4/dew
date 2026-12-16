@@ -33,22 +33,23 @@ QUANTIZE: Op[QuantizeCase] = Op(
 (`formats.NvFp4Block.quantized`)."""
 
 
-def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, live: jax.Array | None = None
-              ) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+def quantized(x: jax.Array, tensor_scale: jax.Array | None, *, transpose: bool, live: jax.Array | None = None,
+              tiled: bool = False) -> tuple[jax.Array, jax.Array, jax.Array] | None:
     """`x`'s NVFP4 codes (two a byte, uint8), E4M3 scales and tensor scale from the launch where its
     selector takes it, as `formats.NvFp4Block.packed` reads them (its `live`, the bound past which `x`'s
-    rows read as zeros); None where XLA's arithmetic does (a tensor scale of `x`'s own among them). Its
-    derivative is zero, a rounding's."""
+    rows read as zeros; its `tiled`, the scales in their block-scale tiles); None where XLA's arithmetic does
+    (a tensor scale of `x`'s own among them). Its derivative is zero, a rounding's."""
     if tensor_scale is None or not launched(QUANTIZE, x, transpose=transpose):
         return None
     tensor = bits.nvfp4_given_scale(tensor_scale)
     codes, scales = launch(jax.lax.stop_gradient(x), tensor, transpose=transpose, interpret=interpreted(),
-                           live=live)
+                           live=live, tiled=tiled)
     return codes, scales, tensor
 
 
 def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
-           warps: int = WARPS, over=None, live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+           warps: int = WARPS, over=None, live: jax.Array | None = None,
+           tiled: bool = False) -> tuple[jax.Array, jax.Array]:
     """The launch over `x` (`[..., rows, depth]`) at the fp32 scalar `tensor`, `tile` and `warps`: codes two
     a byte (uint8, the even depth's in the low nibble) and E4M3 scales, `[..., depth / 2]` and
     `[..., depth / 16]`, or with `transpose` blocked along its rows, `[..., depth, rows / 2]` and
@@ -57,7 +58,8 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
     an instruction where the GPU converts them (`_paired`); under the accurate forms `bits.nvfp4_blocks`'
     exact rule, `over` its per-element quotient (the run's, `bits.nvfp4_quotient`, where None, or a check's
     own). `live`, an int32 scalar: each matrix's rows (the last axis but one) from it on read as zeros, every
-    row read where None."""
+    row read where None. `tiled`, the scales stored in their block-scale tiles (`mosaic_sm100.scales_tiled`'s
+    shape) as the products read them."""
     from dew.nn.kernels.templates import rows
 
     fast = bits.nvfp4_fast(jnp.float32)
@@ -85,7 +87,7 @@ def launch(x: jax.Array, tensor: jax.Array, *, transpose: bool, interpret: bool,
 
     codes, scales = rows.map_blocks(x, coded, block=NVFP4.depth, name="nvfp4_quantize", transpose=transpose,
                                     interpret=interpret, code_dtype=jnp.uint8, pack=2, tensor=tensor,
-                                    live=live, tile=tile, warps=warps)
+                                    live=live, tile=tile, warps=warps, tiled=tiled)
     return codes, jax.lax.bitcast_convert_type(scales, NVFP4.scale)
 
 

@@ -42,8 +42,8 @@ from sharded import collective_axes
 
 from dew import _cache
 from dew._builds import generation_builds
-from dew._devices import cuda_builds, nvidia_gpus
-from dew.nn.kernels import grouped_matmul, tuning
+from dew._devices import cuda_builds, nvdisasm, nvidia_gpus
+from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
@@ -111,6 +111,7 @@ class Report:
     threads: int | None = None
     decreased: int | None = None
     raised: int | None = None
+    moved: tuple[int, ...] | None = None
     cap: int | None = None
     kind: str = "mosaic_gpu"
     planned: bool = True
@@ -193,7 +194,7 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             binary.launch if triton else launch, sass=tuple(binary.sass or ()), launched=binary.launched,
             binary_registers=binary.registers, binary_spilled=binary.spills,
             binary_losses=tuple(note.code for note in binary.notes if note.code in LOSSES),
-            threads=binary.threads, decreased=binary.decreased, raised=binary.raised,
+            threads=binary.threads, decreased=binary.decreased, raised=binary.raised, moved=binary.moved,
             kind=binary.kind, planned=not triton, index=binary.index if triton else None,
             spilled_in=binary.spilled_in))
     return found
@@ -298,6 +299,29 @@ def compiling_for(generation: str, mesh: Mesh) -> Iterator[None]:
     with (assumed(generation), placing,
           mgpu_core.artificial_shared_memory_limit(gpu_target(generation).shared_limit)):
         yield
+
+
+@contextlib.contextmanager
+def certifying_aside_afresh(device) -> Iterator[Counter]:
+    """Within the block, launches certify beside its trace on `device` (`report.certifying`,
+    `report.certifying_aside`, settled as it ends) past the verdicts any earlier run kept, each kept in a
+    directory of the block's own (`verdict_store.verdicts_kept_in`); and the lowering workers' and the
+    lowerings' events told meanwhile, counted by name (`workers/shipped`, `lowerings/unshared`, ...). Read
+    from the host's store, an earlier run's verdicts (a CI host's run over main's tree, a test's earlier run)
+    left the block nothing to certify, so it shipped nothing."""
+    told: Counter = Counter()
+
+    def heard(event, *args, **kwargs):
+        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
+            told[event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]] += 1
+
+    jax.monitoring.register_event_listener(heard)
+    try:
+        with (tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
+              verdict_store.verdicts_kept_in(verdicts), report.certifying(device), report.certifying_aside()):
+            yield told
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
 
 
 def refused(record: dict) -> bool:
@@ -450,7 +474,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                 return None
             made = compile_records.kept(key, compiled, program=True, routed=mesh is not None)
     except jax.errors.JaxRuntimeError as error:
-        asked = report.shared_asked(error)
+        asked = report.shared_asked(error.payloads)
         if asked is None:
             record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         else:
@@ -1058,7 +1082,7 @@ def _header(case, generation: str) -> dict:
 def _compiling_case(build: str, generation: str, judge: report.Judge) -> Iterator[str]:
     """A real compile. JAX's persistent cache would load an executable without printing its PTX."""
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
-          tuning.verdicts_kept_in(directory), report.refusals(), report.judging(build, judge),
+          verdict_store.verdicts_kept_in(directory), report.refusals(), report.judging(build, judge),
           _certifications_kept(generation)):
         yield directory
 
@@ -1251,7 +1275,7 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
     ptxas took none."""
     ptxas = ptxas_of(build)
-    disassembler = sass.disassembler() if decoded else None
+    disassembler = nvdisasm() if decoded else None
 
     def made() -> compile_evidence.Evidence:
         text, cubin = _ptxas_cubin(ptx, generation, ptxas)
@@ -1337,9 +1361,13 @@ def _run_failures(record: dict, *, traced_models: bool = False) -> list[str]:
         for stated in plans:
             model = stated or case
             if model is not None and model["producer"]:
-                lowered = model["producer"] if model.get("moves", True) else None
-                if kernel.decreased != lowered:
-                    failed.append(f"{where}: producer has {kernel.decreased} registers, expected {lowered}")
+                # Its producer's move one way or the other (`handoffs.Schedule.run`: raised past the entry
+                # share where its warps hold more), or none where its roles move none.
+                moving = model.get("moves", True)
+                if (moving and model["producer"] not in (kernel.moved or ())) or (
+                        not moving and kernel.moved):
+                    failed.append(f"{where}: producer moves to none of {kernel.moved}, expected "
+                                  f"{model['producer'] if moving else None}")
         if check:
             for model in ([case] if case is not None else plans if traced_models else []):
                 shared = None if model is None else model["shared"]

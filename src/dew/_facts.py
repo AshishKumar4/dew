@@ -116,6 +116,19 @@ def replay(reads: Facts) -> None:
         recorded.update(reads)
 
 
+@contextlib.contextmanager
+def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: True) -> Iterator[None]:
+    """Within the block, which sets what `facts` (declared facts, `traced_fact`) answer, the facts read reach
+    every enclosing recording but the block's own answers of each of `facts` (each whose recorded key `own`
+    takes): those the block gives, not the context around it. Recorded, a value made around the block held
+    an answer its own context never gives: taken again where its caller's context answered as the block did,
+    or made again at every call."""
+    with recording(alone=True) as reads:
+        yield
+    set_here = {key for fact in facts for key in of(fact, reads) if own(key)}
+    replay({key: answered for key, answered in reads.items() if key not in set_here})
+
+
 def traced_fact[**Question, Answer](reader: Callable[Question, Answer]) -> Callable[Question, Answer]:
     """Declare `reader` a fact a trace reads of the process or its host (the memory a device holds, a wheel's
     presence, a launch config a compile refused), where it is defined: a program compiled under one answer
@@ -145,6 +158,18 @@ def matmul_precision() -> str | None:
     import jax
 
     return jax.config.jax_default_matmul_precision
+
+
+@contextlib.contextmanager
+def at_matmul_precision(name: str | None) -> Iterator[None]:
+    """JAX's matmul precision `name` (None, its default) within the block (`jax.default_matmul_precision`),
+    its own answers of `matmul_precision` kept from the recordings around it (`answering`): a value made
+    reading its caller's precision and the block's held the block's alone, and was taken under a caller at
+    the block's."""
+    import jax
+
+    with answering(matmul_precision), jax.default_matmul_precision(name):
+        yield
 
 
 @traced_fact

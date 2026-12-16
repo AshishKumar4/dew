@@ -1,17 +1,55 @@
 """The grouped GEMM template's kernels: Pallas Mosaic GPU (`mosaic_gpu`, its kernel gradient's `mosaic_tgmm`)
 and TPU (`mosaic_tpu`), with the padding they lay their operands out in."""
 
+import dataclasses
 import functools
 import math
 from collections.abc import Sequence
 
 import jax
-from jax import numpy as jnp
+from jax import lax, numpy as jnp
 from jax.core import Tracer
 
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import automatic_axes, explicit_spec
+
+
+@functools.partial(jax.tree_util.register_dataclass, data_fields=['table'], meta_fields=['slots', 'in_range'])
+@dataclasses.dataclass(frozen=True)
+class Gather:
+    """A grouped product's rows at a table's entries (`gemm.gemm`'s `gather`, either operand's of
+    `gemm.gemm_t`), entry `e` reading row `e // slots` of the rows it gathers from: a mixture of experts'
+    sorted slots (its sort's `order`, `slots` its top-k) read as their tokens where they lie, the quotient
+    taken in the producer's lanes as each entry is read (`rings.Rows.slots`), no table of tokens formed
+    apart. `in_range`, the caller's statement that every row it names lies in `[0, rows)` (a sort's order of
+    `rows * slots` slots): the launch reads the table as given, where any other's rows are first normalized
+    as `x[rows]` reads them (`mosaic_gpu._row_table`). A plain int32 table is one of a slot a row, its rows
+    normalized."""
+
+    table: jax.Array
+    slots: int = 1
+    in_range: bool = False
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """The rows it names: one an entry."""
+        return self.table.shape
+
+    @property
+    def rows(self) -> jax.Array:
+        """Each entry's row as XLA's gathers read it: `table // slots`, the truncating quotient where the
+        entries are in range (nonnegative: the floor's, no sign correction formed)."""
+        if self.slots == 1:
+            return self.table
+        if self.in_range:
+            return lax.div(self.table, jnp.asarray(self.slots, self.table.dtype))
+        return self.table // self.slots
+
+
+def gather_rows(gather) -> jax.Array:
+    """A gather's rows as an array (`Gather.rows`): a plain table as it is."""
+    return gather.rows if isinstance(gather, Gather) else gather
 
 
 def rows_extended(array: jax.Array, axis: int, extent: int) -> jax.Array:
@@ -73,13 +111,14 @@ def rows_permuted(x: jax.Array, permutation: jax.Array, axis: int = 0) -> jax.Ar
     return x.at[(slice(None),) * axis + (permutation,)].get(out_sharding=placed)
 
 
-def rows_gathered_wide(x: jax.Array, rows: jax.Array) -> jax.Array:
-    """`x`'s rows at `rows` (`x[rows]`), whose transpose sums the cotangents of every place a row is read at
-    wide (at least fp32) and rounds once: a token's routes (`gemm`'s portable gather, the expert exchange's,
-    row 12396). Its value gathers the rows as they are, no wide copy of `x` made (`_wide_rows`); a wide `x`'s
-    gather is its own."""
+def rows_gathered_wide(x: jax.Array, rows: jax.Array | Gather) -> jax.Array:
+    """`x`'s rows at `rows` (`x[rows]`, a `Gather`'s at its `Gather.rows`), whose transpose sums the
+    cotangents of every place a row is read at wide (at least fp32) and rounds once: a token's routes
+    (`gemm`'s portable gather, the expert exchange's, row 12396). Its value gathers the rows as they are,
+    no wide copy of `x` made (`_wide_rows`); a wide `x`'s gather is its own."""
     from dew.nn.precision import at_least_fp32
 
+    rows = gather_rows(rows)
     if jnp.dtype(at_least_fp32(x.dtype)) == jnp.dtype(x.dtype):
         return x[rows]
     return _wide_rows()(x, rows)
@@ -123,7 +162,7 @@ def scattered(outs, scatter):
     are without one. An output an Explicit axis splits along its rows is read at the inverse permutation
     instead, placed as it was (`rows_permuted`): the same rows, where JAX takes no scatter into a split axis
     without its output's placement; a `kernels.combined.Combined`'s rows weighed and summed into their
-    tokens."""
+    tokens, after its initial addend where it holds one."""
     if scatter is None:
         return outs
     # A combined product's rows summed into their tokens as XLA sums them, a meaning no launch differentiates
@@ -131,7 +170,7 @@ def scattered(outs, scatter):
     from dew.nn.kernels.combined import Combined, weighted
 
     if isinstance(scatter, Combined):
-        return weighted(outs, scatter.table, scatter.weights)
+        return weighted(outs, scatter.table, scatter.weights, scatter.initial)
 
     def written(out):
         if explicit_spec(out) is None:

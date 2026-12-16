@@ -133,7 +133,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
     both = {r.kind: dataclasses.asdict(r) for r in kc.reports(estimate, [clean, mosaic])}
-    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, cap=255)
+    both["mosaic_gpu"].update(registers=64, spilled=0, decreased=40, moved=(40,), cap=255)
     model = {"shared": 1024, "producer": 40, "moves": True}
     plans = [model]
     mixed = {**record, "kernels": [both["mosaic_gpu"], both["triton"]],
@@ -141,6 +141,36 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert not kc.mosaic_failures([mixed])
     plans.insert(0, {"shared": 1024, "producer": 32})
     assert len(kc.mosaic_failures([mixed])) == 1
+
+
+def _shared_refusal() -> jax.errors.JaxRuntimeError:
+    """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds (a 512-square
+    product of 512 deep, each operand staged whole in four stages), compiled for a compile-only H100: the
+    error as XLA raises it, its payloads stating what the kernel asked."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as plgpu
+
+    def product(a_ref, b_ref, out_ref):
+        out_ref[...] = jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+
+    call = pl.pallas_call(product, out_shape=jax.ShapeDtypeStruct((512, 512), jnp.float32),
+                          compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=4))
+    square = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    with pytest.raises(jax.errors.JaxRuntimeError) as refused:
+        kc.lowered_for(call, (square, square), "sm90").compile()
+    return refused.value
+
+
+@COMPILES_ON_CPU
+def test_a_triton_kernels_shared_memory_past_a_block_is_read_from_xlas_refusal_payload():
+    """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds
+    (`_shared_refusal`): the bytes it asked are read from the refusal's payload (`report.shared_asked`,
+    `compiling.resource_asked`), never its message's text; payloads stating none are no such refusal."""
+    from dew.nn.kernels import generation, targets
+
+    asked = report.shared_asked(_shared_refusal().payloads)
+    assert asked is not None and asked > targets.shared_budget(generation.gpu_target("sm90")), asked
+    assert report.shared_asked({}) is None
 
 
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
@@ -291,7 +321,7 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
 
 @lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     name = "probe__l0123456789"
@@ -304,15 +334,19 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
         assert {(entry.kind, entry.kernel, entry.launch) for entry in entries} == {
             ("triton", "probe", "0123456789"), ("mosaic_gpu", "probe", "0123456789")}
 
-    def blocked(*_):
-        raise jax.errors.JaxRuntimeError("Shared memory size limit exceeded: requested 262144")
+    # Its compile alone refused as XLA refuses a block's shared memory, the bytes asked in its payloads.
+    refusal = _shared_refusal()
 
-    with tuning.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
+    def blocked(*_):
+        raise refusal
+
+    with verdict_store.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
         refused, _, _ = report._assembled_launch(lowered, device)
     other = kc._Rebuilt("cuda13", "sm90")
     judged = [entry for _, entry in other(refused).values()]
+    asked = report.shared_asked(refusal.payloads)
     assert {entry.kind for entry in judged} == {"mosaic_gpu", "triton"}
-    assert all(entry.refused and entry.blocked == 262144 for entry in judged)
+    assert asked is not None and all(entry.refused and entry.blocked == asked for entry in judged), asked
     assert not (other.unjudged or other.rejected or other.unqualified)
 
 
@@ -457,6 +491,55 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
     _, portable = kept_lowerings.hooked_program(body_jaxpr)
     assert portable
     kc.lowered_for(kernel, (table,), gpu)
+
+
+@COMPILES_ON_CPU
+def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_payload():
+    """A program holding a product no device run has tuned (an odd-shaped bf16 GEMM), compiled without its
+    GPU for that GPU to run (`compiling.for_devices`: every tuned choice required from the autotune cache) is
+    refused as untuned (`compiling.Untuned`) by the payload XLA's NotFound carries
+    (`compiling.AUTOTUNE_CACHE_REQUIRED`), whatever its message says: matched by what XLA's messages said,
+    one dropped or reworded raised the compile's failure as any other."""
+    from dew.nn.kernels.templates import compiling
+
+    lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
+    lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
+    with compiling.for_devices(), pytest.raises(compiling.Untuned):
+        compiling.xla_compiled(lowered, None)
+
+
+def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
+    """One kernel's body traced within a map whose axes are manual (a step's `shard_map`, its literal typed
+    under that mesh) and under no mesh (a lowering worker reading a carried literal) keeps one program
+    (`kept_lowerings.hooked_program`, by its values' types but their placements, `terms.unplaced`): a body
+    runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
+    epilogue's kernel apart from its parent's, which lowered it again."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+    operand = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    kernel = plgpu.kernel(body, out_type=operand)
+    spec = jax.sharding.PartitionSpec()
+    mapped = jax.shard_map(kernel, mesh=kc._device("sm90"), in_specs=spec, out_specs=spec, check_vma=False)
+
+    def traced(function):
+        closed = jax.make_jaxpr(function)(operand)
+        native = programs.NATIVE_KERNELS
+        (launch,) = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in native]
+        return launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+
+    alone, within = traced(kernel), traced(mapped)
+    # Keyed apart where their values' placements are stated, as every other structural key states them.
+    assert terms.parameter_key(alone) != terms.parameter_key(within)
+    (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
+    assert portable and also and first == second, (first, second)
 
 
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():

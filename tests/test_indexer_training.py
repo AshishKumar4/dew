@@ -181,6 +181,33 @@ def deepseek_stack(index_topk, **overrides) -> CausalTransformer:
         **overrides})
 
 
+def test_a_skipped_first_exits_indexer_observes_nothing():
+    """A looped indexed decoder scoring its first pass's exit beside its last (`Loop.exits` of `(0,)`, the
+    exit run once after the passes, `looping.first_exit_apart`) sows that exit's coda's indexer KL zero at a
+    count of one pass given per call, as a skipped pass's observations are, so an objective averaging every
+    sown KL (its indexer term) learns nothing from an exit that did not run; at two passes the
+    exit ran, and its KL is its own."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.backbones.looping import exit_offset
+    from dew.nn.inspection import INDEXER_COLLECTION
+
+    loop = Loop(3, layers=(0, 2), step_norm=False, exits=(0,))
+    model = deepseek_stack(4, num_layers=3, loop=loop)
+    ids = token_batch(batch=2)["text"][:, :SEQ]
+    variables = model.init(jax.random.key(0), ids)
+    # The first pass's exit's coda layer, stored apart from the last pass's own (`PassView`).
+    exited = f"layers_{exit_offset(loop, 3, 0)}"
+
+    def observed(count: int) -> list[np.ndarray]:
+        _, sown = jax.jit(lambda tree, ids: model.apply(tree, ids, mutable=[INDEXER_COLLECTION],
+                                                       loop_passes=jnp.int32(count)))(variables, ids)
+        return [np.asarray(kl) for kl in jax.tree.leaves(sown[INDEXER_COLLECTION][exited])]
+
+    skipped, ran = observed(1), observed(2)
+    assert skipped and not any(np.any(kl) for kl in skipped), skipped
+    assert any(np.any(kl) for kl in ran), ran
+
+
 def token_batch(batch=4, seed=0):
     ids = np.random.default_rng(seed).integers(0, VOCAB, size=(batch, SEQ + 1))
     return {"text": jnp.asarray(ids, jnp.int32)}
@@ -390,8 +417,8 @@ def test_evaluation_and_scoring_read_the_split_tree():
 
     assert_as_exact(lambda merged, text: scored(text), scores(dense), draw, "split tree scores",
                     seeds=SEEDS['split tree'], truth_fn=scores(wide))
-    assert not objective.ema.select((FROZEN, "layers_0"))
-    assert objective.ema.select(("params", "layers_0"))
+    assert not objective.ema.follows((FROZEN, "layers_0"))
+    assert objective.ema.follows(("params", "layers_0"))
 
 
 def token_batches():

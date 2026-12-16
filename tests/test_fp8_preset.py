@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from low_precision_support import split_and_alone
 from model_support import float64_twin
 from reference_error import (
     as_given,
@@ -608,19 +609,7 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
             value, pull = jax.vjp(projected, rows, matrices)
             return (value, *pull(cotangent))
 
-    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
-    alone = []
-    for device in range(8):
-        lo, hi = device * 128, (device + 1) * 128
-        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
-        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
-            rows[lo:hi], matrices, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-        value, d_rows, d_matrices = jax.jit(pulled)(jax.device_put(rows, split), matrices,
-                                                    jax.device_put(cotangent, split),
-                                                    jnp.asarray(sizes, jnp.int32))
+    (value, d_rows, d_matrices), alone = split_and_alone(pulled, rows, matrices, cotangent, sizes)
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_matrices), np.sum([leaves[2] for leaves in alone], axis=0))
@@ -973,8 +962,9 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         return out.reshape(*x.shape[:-1], out.shape[-1])
 
     def retained(variables, x):
-        # The chain declines a policy keeping the gated product; the projections apart, not joined, are the
-        # ones `apart` writes out (a join's input gradient rounds once, `test_joined`).
+        # A policy keeping the gated product: MXFP8's gated chain keeps its hidden activation as its residual
+        # (row 17029), any other recipe's declines and runs the projections apart, not joined, the ones
+        # `apart` writes out (a join's input gradient rounds once, `test_joined`).
         with recomputing((), retained=(Residual.GATED_PRODUCT,)), generation.chosen(gate_up="apart"):
             return mlp.apply(variables, x)
 
@@ -993,11 +983,14 @@ def test_an_mlps_projections_run_as_one_recipe_chain_bitwise_their_projections_a
         ran = [jax.jit(with_gradients(form))(variables, x, cotangent) for form in (chained, apart)]
         if gated:
             name = Residual.GATED_PRODUCT
+            # One chain's region, where its projections apart are each their own.
+            assert (len(regions(jax.make_jaxpr(retained)(variables, x))) == 1) == (recipe == "mxfp8")
             pinned = jax.checkpoint(retained, policy=jax.checkpoint_policies.save_only_these_names(name))
             held = saved_residuals(pinned, variables, x)
             shapes = [aval.shape for aval, source in held
                       if isinstance(aval, ShapedArray) and str(name) in source]
-            assert shapes == [(2, 100, 256)]
+            # One hidden activation saved, its rows the chain's flattened or the projections' own.
+            assert len(shapes) == 1 and shapes[0][-1] == 256, shapes
             kept = jax.jit(with_gradients(pinned))(variables, x, cotangent)
             for actual, expected in zip(jax.tree.leaves(kept), jax.tree.leaves(ran[1]), strict=True):
                 np.testing.assert_array_equal(_bits(actual), _bits(expected))

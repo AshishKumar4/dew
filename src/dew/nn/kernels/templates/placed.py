@@ -36,11 +36,12 @@ from dew.nn.kernels.templates.mosaic_sm100 import (
     Tcgen05ChunksIssuer,
     Tcgen05Rings,
     column_span,
+    operand,
 )
 
 
 @dataclasses.dataclass(frozen=True)
-class _PlacedSlots:
+class PlacedSlots:
     """A consumer step's place where its family issues its products on a role of their own
     (`Tcgen05Placed.walk`): its ordinal `n` in its walk (its signals' turn), the constant `turn` of the two
     tiles of logits and weights it reads and writes (the walk steps two a trip; a traced turn picks no
@@ -89,7 +90,7 @@ class Tcgen05Placed(Tcgen05Rings):
         return 64
 
     @property
-    def layout(self) -> plgpu.Layout:
+    def layout(self) -> plgpu_core.SomeLayout:
         return TMEM
 
     @property
@@ -287,7 +288,7 @@ class Tcgen05Placed(Tcgen05Rings):
         count = hi - lo
 
         def placed(index, carry, accumulators, *, turn: int, opening: bool = False):
-            return step(index, _PlacedSlots(index - lo, turn, opening, index + 1 < hi), carry, accumulators)
+            return step(index, PlacedSlots(index - lo, turn, opening, index + 1 < hi), carry, accumulators)
 
         def trip(pair, carry, accumulators):
             carry, accumulators = placed(lo + 1 + 2 * pair, carry, accumulators, turn=1)
@@ -444,15 +445,18 @@ class Tcgen05Placed(Tcgen05Rings):
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         # Sums kept past the walk (`walks.Kept`), each in turn, read out a swizzle tile of columns at a time
-        # in the epilogue's layout (`STORED`), taken by their scale in registers (`stored_row`) into `smem`,
-        # and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where it is
-        # narrower), avoiding a full TMEM write-back and re-read; every other part as a register family's.
+        # in the epilogue's layout (`STORED`; one taking no view of its columns whole, in its own,
+        # `Accumulator.whole`, its stage holding it), taken by their scale in registers (`stored_row`) into
+        # `smem`, and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where
+        # it is narrower), avoiding a full TMEM write-back and re-read; every other part as a register
+        # family's.
         if not any(isinstance(part, walks.Kept) for part in parts):
             return super().stored(parts, views, smem=smem, wait=wait)
         dtype, stage = smem.dtype, smem.shape[1]
-        read = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
+        tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
         for index, (kept, view) in enumerate(zip(parts, views, strict=True)):
             acc = kept.acc
+            read = tile if acc.whole is None else acc.shape[1]
             for column in range(0, acc.shape[1], stage):
                 if wait or index or column:
                     # The stage's last copy out read before it is written again.
@@ -554,6 +558,10 @@ parity, the lefts their kept products read written narrowed over each turn's fir
 step's dQ over the turns once their products are read (a half of its columns each, `DQ`); the sums kept
 across the walk (keys first dK and dV, queries first dQ)."""
 
+STAGED = {SCORES: "staged_logits", COTANGENTS: "staged_cotangents"}
+"""A walk staging its lefts (`Tcgen05Walked.staged_lefts`): each turn's narrowed scores' and cotangents'
+shared-memory operand (`Tcgen05PairedKeys64.product_scratch`), by the accumulator they narrow."""
+
 
 @dataclasses.dataclass(frozen=True)
 class WalkedProducts:
@@ -594,13 +602,14 @@ class HandOffs:
 
 def walked_products(products: Sequence[mosaic.Product], kept: tuple[str, ...]) -> WalkedProducts:
     """`products` as a walk tcgen05 places (`WalkedProducts`) whose sums are `kept`; raises for any other set:
-    two fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS`, a product
-    onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
+    fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS` (`SCORES` alone
+    where no kept product reads their cotangents: a dK/dV launch's dV pass, `by_output`), a
+    product onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
     ahead = tuple(product for product in products if product.ahead)
     summed = tuple(product for product in products if product.accumulate)
     fused = [product for product in products if not product.ahead and not product.accumulate]
     intos = tuple(product.into for product in ahead)
-    if not (intos == (SCORES, COTANGENTS)
+    if not (intos in ((SCORES, COTANGENTS), (SCORES,))
             and all(not product.accumulate and product.left is not None for product in ahead)
             and sorted(product.into for product in summed) == sorted(kept)
             and all(product.left in intos for product in summed)
@@ -648,6 +657,19 @@ class Tcgen05Walked(Tcgen05Placed):
     consumers = 1
     kept_sums: tuple[str, ...] = ()
     """The sums the walk keeps in tensor memory across it, in its shapes' order (`accumulated`)."""
+    staged_lefts = False
+    """Whether a step's narrowed lefts (`Pᵀ`, `dSᵀ`) stage in shared memory as its kept products' left operand
+    (`Tcgen05PairedKeys64`'s), not over its turn's tensor memory (`turn_of(..., narrowed=True)`)."""
+
+    def step_layout(self) -> plgpu_core.SomeLayout:
+        """The register layout a compute warpgroup reads its turn's scores and cotangents in: tensor memory's
+        own, a row a thread."""
+        return TMEM
+
+    def write_left(self, into, value: jax.Array, *, first: int = 0) -> None:
+        """A step's narrowed left (`Pᵀ` or `dSᵀ`) written `into` its turn's (`turn_of(..., narrowed=True)`)
+        from its column `first`: over the turn's tensor memory (`write`)."""
+        self.write(into, value, first=first)
 
     @property
     def walked_rows(self) -> int:
@@ -784,7 +806,7 @@ class Tcgen05Walked(Tcgen05Placed):
         # taken (`rings.taken`), and marked (`mosaic.stepped`); then the issuer's last products awaited
         # (`finished`), whose sums the epilogue reads, zeros where the walk has no step. With `repeats`, the
         # segments' steps walked that many times in a loop, each pass's ordinals from where the last's left
-        # (`_PlacedSlots.repeat` its pass): one walk of their steps as the issuer and loader take them.
+        # (`PlacedSlots.repeat` its pass): one walk of their steps as the issuer and loader take them.
         if reads_ahead or deferred or drain is not None:
             raise NotImplementedError(f"{self.name} issues its products on a role: none read early or late")
         del streams, first, in_flight, unrolled, products
@@ -806,7 +828,7 @@ class Tcgen05Walked(Tcgen05Placed):
 
                     def stepped(carry, n=n, turn=turn):
                         # No step's first is a constant here (the walk's trips are its compute warpgroups').
-                        slots = _PlacedSlots(n, turn, first=False, more=n + 1 < count, repeat=repeat)
+                        slots = PlacedSlots(n, turn, first=False, more=n + 1 < count, repeat=repeat)
                         return step(lo + n - shift, slots, carry, accumulators)[0]
 
                     if turn == own:
@@ -946,6 +968,7 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     kept_sums = (DK, DV)
 
 
+
 class Tcgen05PairedKeys(Tcgen05KeysFirst):
     """tcgen05's keys first over a pair of CTAs (`mosaic_sm100.PAIRED`, FlashAttention 4's 2-CTA backward on
     CUTLASS's 2-SM UMMA): each CTA a key block of its own as `Tcgen05KeysFirst` holds it, the pair's products
@@ -1028,6 +1051,128 @@ class Tcgen05PairedKeys(Tcgen05KeysFirst):
         return lambda: None
 
 
+@dataclasses.dataclass(frozen=True)
+class Tcgen05PairedKeys64(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys` at 64 key rows a CTA, 128 a pair (FlashAttention 4's width-256 2-CTA backward):
+    the pair's products tcgen05's 2-CTA M=128, each CTA's accumulators 64 rows in the collective layout
+    (`TMEMLayout.M64_COLLECTIVE_LAYOUT`, its columns split over the lanes' halves), so a width-256 head's dK
+    and dV beside two turns of `Sᵀ` and `dPᵀ` hold in tensor memory in one launch. Its accumulators take no
+    view of their columns (`Accumulator.whole`): a compute warpgroup reads a turn whole in the collective
+    register layout (`step_layout`, `step` its walked tile's queries), and stages its narrowed lefts in
+    shared memory (`staged_lefts`, `STAGED`), its kept products' left operand there."""
+
+    step: int = 64
+
+    name = "tcgen05.keys.pair64"
+    rows = 64
+    role_rows = 64
+    staged_lefts = True
+
+    @property
+    def walked_rows(self) -> int:
+        # The collective layout's walked tile a multiple of 64 queries, its right operands' swizzle depth.
+        return 64
+
+    def specialized(self, rows: int, columns: int) -> "Tcgen05PairedKeys64":
+        # Its collective register layout its walked tile's queries' (`backward_family`).
+        del rows
+        return self if columns == self.step else dataclasses.replace(self, step=columns)
+
+    @property
+    def layout(self) -> plgpu_core.SomeLayout:
+        return plgpu.Layout.TCGEN05_M64_COLLECTIVE(self.step)
+
+    @property
+    def row(self):
+        return self.layout.reduce(1)
+
+    @property
+    def column(self):
+        return self.layout.reduce(0)
+
+    @property
+    def native_row(self):
+        return self.row
+
+    @property
+    def native_column(self):
+        return self.column
+
+    def step_layout(self) -> plgpu_core.SomeLayout:
+        return self.layout
+
+    def iota(self, shape: tuple[int, ...], dimension: int) -> jax.Array:
+        if len(shape) == 2:
+            return plgpu.broadcasted_iota(jnp.int32, shape, dimension,
+                                          layout=plgpu.Layout.TCGEN05_M64_COLLECTIVE(shape[1]))
+        return super().iota(shape, dimension)
+
+    def _collective(self, width: int):
+        """A 64-row collective accumulator of `width` columns in tensor memory (`tensor_memory`)."""
+        return self.tensor_memory((self.rows, width), layout=plgpu.TMEMLayout.M64_COLLECTIVE_LAYOUT(width))
+
+    def product_scratch(self, consumers: int, widths: tuple[int, ...], lefts: tuple = (),
+                        ahead: tuple[int, ...] = (), sums: tuple[int, ...] = (),
+                        together: tuple[int, ...] = (), tmem_limit: int | None = None) -> dict:
+        # `Tcgen05Walked`'s, its turns and sums collective accumulators, its lefts each turn's shared-memory
+        # operand (`STAGED`); no fused walk's dQ (`widths`), which its launch never takes.
+        del consumers, together, tmem_limit
+        if widths:
+            raise ValueError(f"{self.name} stages its lefts: no fused walk's dQ over its turns")
+        ((scores, cotangents), (left,)) = ahead, tuple(dict.fromkeys(lefts))
+        (_, dtype) = left
+        turns = {name: tuple(self._collective(width) for _ in range(TURNS))
+                 for name, width in ((SCORES, scores), (COTANGENTS, cotangents))}
+        staged = {STAGED[name]: tuple(operand((self.rows, width), dtype, width) for _ in range(TURNS))
+                  for name, width in ((SCORES, scores), (COTANGENTS, cotangents))}
+        return {"scored": self.signals(TURNS).scratch(), "formed": self._formed().scratch(),
+                "finished": self.signals(1).scratch(), **turns, **staged,
+                **{name: self._collective(width) for name, width in zip(self.kept_sums, sums, strict=True)}}
+
+    def product_shared(self, scratch) -> tuple:
+        return (*super().product_shared(scratch), *(ref for name in STAGED.values() for ref in scratch[name]))
+
+    def turn_of(self, name: str, turn: int, *, narrowed: bool = False):
+        # Its narrowed left the turn's shared-memory operand (`STAGED`), else the turn's collective
+        # accumulator, read whole in its layout (`Accumulator.whole`).
+        found = self._scoped()
+        if narrowed:
+            return found[STAGED[name]][turn]
+        wide = found[name][turn]
+        columns = int(wide.shape[1])
+        return Accumulator(wide, (self.rows, columns), whole=plgpu.Layout.TCGEN05_M64_COLLECTIVE(columns))
+
+    def write_left(self, into, value: jax.Array, *, first: int = 0) -> None:
+        # The turn's shared-memory operand, whole (a turn read whole, `step_layout`).
+        if first:
+            raise ValueError(f"{self.name} stages a turn's left whole, not from column {first}")
+        into[...] = value.astype(into.dtype)
+
+    def given(self, slots) -> None:
+        # Its reads of the turn's tensor memory done and its lefts' stores visible to the async proxy, which
+        # the leader's products read them through, before its arrival (`Tcgen05Walked.given`).
+        plgpu.wait_load_tmem()
+        plgpu.commit_smem()
+        super().given(slots)
+
+    def accumulated[C](self, segments, start: C, shapes: tuple, interpret: bool,
+                       initial: tuple | None = None) -> tuple[C, tuple]:
+        # `Tcgen05Walked`'s, each kept sum read whole in its collective layout where stored (`Kept`'s layout).
+        del interpret, initial
+        found = self._scoped()
+        sums = tuple(Accumulator(found[name], shape, whole=plgpu.Layout.TCGEN05_M64_COLLECTIVE(shape[1]))
+                     for name, shape in zip(self.kept_sums, shapes, strict=True))
+        kept = tuple(walks.Kept(acc, layout=acc.whole) for acc in sums)
+        return rings.looped(segments, start, sums), kept
+
+    def zeroed(self, kept: tuple) -> None:
+        # A block no step reads: each sum's collective tensor memory zeros, whole.
+        for sums in kept:
+            plgpu.async_store_tmem(sums.acc.ref, plgpu.layout_cast(
+                jnp.zeros(sums.acc.shape, jnp.float32), sums.acc.whole))
+        plgpu.commit_tmem()
+
+
 class Tcgen05QueriesFirst(Tcgen05Walked):
     """tcgen05's queries first: the attention backward's dQ walk placed (`Tcgen05Walked`), a query a row,
     each step a tile of keys, one compute warpgroup whose registers carry the rows' sums across the walk,
@@ -1044,6 +1189,64 @@ KEYS = Tcgen05KeysFirst()
 
 PAIRED_KEYS = Tcgen05PairedKeys()
 """tcgen05's keys first over a pair of CTAs: the dK/dV walk's products spanning the pair (row 16564)."""
+
+PAIRED_KEYS_64 = Tcgen05PairedKeys64()
+"""tcgen05's keys first over a pair of CTAs at 64 key rows a CTA (`Tcgen05PairedKeys64`): a width-256 head's
+dK/dV walk in one launch."""
+
+
+class Tcgen05KeysPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dK alone in a dK/dV launch apart by output (`BackwardTiles.outputs`): its
+    scores and their cotangents issued ahead, dK kept, its whole width in tensor memory beside its turns."""
+
+    name = f"{Tcgen05KeysFirst.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05ValuesPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dV alone (`Tcgen05KeysPass`'s other): its scores alone issued ahead (no
+    `dPᵀ`, no score cotangents formed), dV kept."""
+
+    name = f"{Tcgen05KeysFirst.name}.values"
+    kept_sums = (DV,)
+
+
+class Tcgen05PairedKeysPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dK alone (`Tcgen05KeysPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05PairedValuesPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dV alone (`Tcgen05ValuesPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.values"
+    kept_sums = (DV,)
+
+
+_BY_OUTPUT = {Tcgen05KeysFirst: (Tcgen05KeysPass(), Tcgen05ValuesPass()),
+              Tcgen05PairedKeys: (Tcgen05PairedKeysPass(), Tcgen05PairedValuesPass())}
+"""Each keys-first walk's passes by output, dK's then dV's: one walk a pass, as the family is one."""
+
+
+def passes(family: mosaic.Family) -> bool:
+    """Whether `family`'s keys-first walk takes passes by output (`by_output`): one CTA's or a pair's at 128
+    key rows a CTA, not a walk holding both sums at once (`Tcgen05PairedKeys64`)."""
+    return type(family) in _BY_OUTPUT
+
+
+def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
+    """`family`'s keys-first walk (`Tcgen05KeysFirst`, one CTA's or a pair's) as one pass of a dK/dV launch
+    apart by output (`BackwardTiles.outputs`): dK's (`keys`) or dV's, its own class (its name and sums its
+    class's, so it states, compares and turns as one), at `family`'s turns. Raises for any other family."""
+    passes = _BY_OUTPUT.get(type(family))
+    if passes is None:
+        raise TypeError(f"{family.name} walks no keys first")
+    turned = passes[0 if keys else 1].turned(family.turns)
+    if not isinstance(turned, Tcgen05KeysFirst):
+        raise ValueError(f"{family.name} takes {family.turns} turns, which no pass takes")
+    return turned
 
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA

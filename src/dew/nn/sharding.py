@@ -55,7 +55,7 @@ from jax._src.lax import lax as lax_internal
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import ShapedArray
 
-from dew import _cache
+from dew import _cache, _facts
 from dew.batch import FROZEN
 from dew.mesh import (
     SEQUENCE_AXIS,
@@ -139,11 +139,13 @@ _SCHEDULE: contextvars.ContextVar[Schedule | None] = contextvars.ContextVar(
 @contextlib.contextmanager
 def whole() -> Iterator[None]:
     """Run the model's layer stack and sequences whole: under it `pipeline_stages()` and `sequence_shards()`
-    read 1, so a model traced on a mesh with a stage or sequence axis runs every layer on every token as
-    one device does, while the mesh, its expert axis among it, stays in context for the layers that read
-    it (an expert exchange). A server decodes a run trained on such a mesh under it (`dew.inference.Server`),
-    one token a step leaving no microbatches to pipeline and no sequence to split. A JAX user context
-    (`dew._cache.WHOLE`): what a trace reads through it is part of JAX's trace context."""
+    read 1 and no logical axis takes the sequence axis (`dew.mesh.logical_spec`), so a model traced on a mesh
+    with a stage or sequence axis runs every layer on every token as one device does, no operand split over
+    the positions its attention no longer exchanges, while the mesh, its expert axis among it, stays in
+    context for the layers that read it (an expert exchange). A server decodes a run trained on such a mesh
+    under it (`dew.inference.Server`), one token a step leaving no microbatches to pipeline and no sequence
+    to split. A JAX user context (`dew._cache.WHOLE`): what a trace reads through it is part of JAX's trace
+    context."""
     with _cache.WHOLE(new_value=True):
         yield
 
@@ -614,7 +616,8 @@ def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
     return jax.tree.map(placed, operands)
 
 
-def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeStruct, ...]:
+def shard_shapes(operands: Sequence[jax.Array | jax.ShapeDtypeStruct], specs
+                 ) -> tuple[jax.ShapeDtypeStruct, ...]:
     """Each of `operands` as `manual_map(local, specs, ...)` hands it to `local`: its shape on each shard of
     the axes its spec names (`jax.sharding.NamedSharding.shard_shape`), whole off a mesh or where the
     context holds every axis manual already."""
@@ -1544,18 +1547,44 @@ declared axes' table frozen, `current_boxes`, and the stage-local sites, `stage_
 
 
 def current_boxes() -> Mapping[Suffix, LogicalAxes]:
-    """The boxed axes `declared_axes` reads now."""
+    """The boxed axes `declared_axes` reads now, whole: a table a run builds the next from (`boxed`, which
+    holds a trace binding one on this one, `_bound_under`), which a trace reads a parameter's entry of through
+    `boxed_at` alone."""
+    return _BOXED.get()
+
+
+@_facts.traced_fact
+def boxed_at(key: Suffix) -> LogicalAxes | None:
+    """The axes the run's table boxes the parameter at `key` in (`boxed`), None where it boxes none: the one
+    read of the table a trace makes, a fact its held traces read again where taken (`dew._facts.traced_fact`),
+    so a marked span traced under one model's table holds under another's that boxes the parameters it reads
+    alike (a 4-layer decoder's step under a 2-layer one's; their tables, whole, two keys)."""
+    return _BOXED.get().get(key)
+
+
+@_facts.traced_fact
+def _bound_under() -> Mapping[Suffix, LogicalAxes]:
+    """The table a block binds its own under (`boxed`), whole: a fact a trace binding one reads, which it may
+    make from this one (`current_boxes`, entry by entry or by rules), so it holds where this one is alike."""
     return _BOXED.get()
 
 
 @contextlib.contextmanager
 def boxed(table: Mapping[Suffix, LogicalAxes]) -> Iterator[None]:
-    """Read `table`'s boxed axes ahead of the suffix table while the block runs."""
-    token = _BOXED.set(dict(table))
-    try:
-        yield
-    finally:
-        _BOXED.reset(token)
+    """Read `table`'s boxed axes ahead of the suffix table while the block runs. The facts read within reach
+    every enclosing recording but the block's own answers, each read of the table it binds (`boxed_at`'s and
+    a block's within, `_bound_under`'s), which its table gives, not the context around it: recorded, a trace
+    reading a parameter's axes under its caller's table and again within its own block kept the block's
+    answer alone, and held where the caller's table boxed the parameter as the block did
+    (`dew.nn.kernels.generation.chosen`'s, alike). The table it is bound under is read whole, here
+    (`_bound_under`)."""
+    _bound_under()
+    with _facts.answering(boxed_at, _bound_under):
+        token = _BOXED.set(dict(table))
+        try:
+            yield
+        finally:
+            _BOXED.reset(token)
 
 
 ADAPTER_RANK = "adapter_rank"
@@ -1607,7 +1636,6 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
     names = parameter_path(path)
     layers = stacked_layers(path)
     stacked, keys = (0, (names,)) if layers is None else (layers[1], (parameter_path(layers[0][0]), names))
-    held = _BOXED.get()
 
     def candidates(key: Suffix) -> tuple[Suffix, ...]:
         # A frozen parameter (`dew.batch.freeze`) is the parameter its module made.
@@ -1615,7 +1643,8 @@ def declared_axes(path, ndim: int) -> LogicalAxes | None:
         return key, ("params", *key), unfrozen
 
     # A declaration of no axes, a scalar's `()`, is a declaration all the same.
-    found = [held[candidate] for key in keys for candidate in candidates(key) if candidate in held]
+    found = [declared for key in keys for candidate in candidates(key)
+             if (declared := boxed_at(candidate)) is not None]
     if not found:
         return None
     axes = found[0]
@@ -1679,9 +1708,8 @@ def stored_path(path) -> tuple:
 
     names = parameter_path(path)
     tail = (*_STORED_AT.get(), *names[1:])
-    held = _BOXED.get() or {}
     for run, first, period in _SCANNED_RUNS.get():
-        if tail[:len(run)] != run or len(tail) == len(run) or (names[0], *tail) in held:
+        if tail[:len(run)] != run or len(tail) == len(run) or boxed_at((names[0], *tail)) is not None:
             # A run whose bank the store holds (its leaves declared under the run's own name) is read there.
             continue
         rest = tail[len(run):]

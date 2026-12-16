@@ -7,13 +7,15 @@ process's CPU quota holds (`CompileSlots`, `compile_threads`), each attempt's ou
 import contextlib
 import contextvars
 import dataclasses
+import functools
+import importlib
 import itertools
 import json
 import logging
 import re
 import threading
 import time
-from collections.abc import Callable, Hashable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
@@ -172,15 +174,48 @@ def attempted(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions |
         return Attempt(None, error)
 
 
-UNTUNED = ("No cached config found for HLO instr:", "Failed to get configs for:",
-           "Missing deviceless CUB scratch size data")
-"""What XLA says where a compile without a device, every tuned choice required from the autotune cache, meets
-an instruction no device run has tuned yet (config_assigner.cc's NotFound, sort_rewriter.cc's CUB scratch)."""
+AUTOTUNE_CACHE_REQUIRED = "https://openxla.org/gpu/autotune_cache_hit_required/"
+"""The payload XLA's NotFound carries where a compile without a device, every tuned choice required from the
+autotune cache, meets an instruction no device run has tuned yet (`kAutotuneCacheRequiredErrorPayloadKey`,
+autotuner_status_key.h; config_assigner.cc's, the instruction its value), kept through the configs' failure
+wrapping it, as JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`)."""
+
+
+KERNEL_RESOURCE_EXCEEDED = "https://openxla.org/gpu/kernel_resource_exceeded/"
+"""The payload XLA's ResourceExhausted carries where a kernel of a program asks more of a resource than a
+block of its GPU holds (`kKernelResourceExceededPayloadKey`; error_payloads.proto's `KernelResourceExceeded`,
+its value: the kernel as its compile names it, and each resource it needs, requested and available), as
+JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resource_asked`)."""
+
+
+@functools.cache
+def _payload_message(key: str) -> type:
+    """The message class of the payload XLA keys `key`, from the schema its bindings state
+    (`error_payloads_descriptor`, `error_payload_messages`)."""
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+
+    # XLA's bindings, which state no Python types, read as `instrumentation` reads them.
+    bindings = importlib.import_module("jaxlib._jax")
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(descriptor_pb2.FileDescriptorProto.FromString(bindings.error_payloads_descriptor()))
+    return message_factory.GetMessageClass(pool.FindMessageTypeByName(bindings.error_payload_messages[key]))
+
+
+def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
+    """What a kernel of the program XLA refused asked of `resource` (a `KernelResourceExceeded` need's, by
+    its name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS') past a block's, read from the refusal's
+    payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); None where none states it."""
+    if KERNEL_RESOURCE_EXCEEDED not in payloads:
+        return None
+    exceeded = _payload_message(KERNEL_RESOURCE_EXCEEDED).FromString(payloads[KERNEL_RESOURCE_EXCEEDED])
+    return next((need.requested for need in exceeded.needs
+                 if need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name
+                 == resource), None)
 
 
 class Untuned(RuntimeError):
     """A compile without a device for a device to run (`for_devices`: a job's prepare,
-    `dew.training.targets.AheadTarget`) met an instruction no device run has tuned yet (`UNTUNED`): the
+    `dew.training.targets.AheadTarget`) met an instruction no device run has tuned yet (`untuned`): the
     program (`lowered`) is not preparable until one has, and its run compiles it on the device,
     which tunes it for the next. No memory refusal: the plan's search stops at it."""
 
@@ -301,9 +336,10 @@ def _applied(lowered: jax.stages.Lowered, options: jax.stages.CompilerOptions | 
     return applied
 
 
-def untuned(code: str, message: str) -> bool:
-    """Whether XLA refused a deviceless compile for want of a tuned result (`UNTUNED`)."""
-    return code == "NOT_FOUND" and any(said in message for said in UNTUNED)
+def untuned(code: str, payloads: Mapping[str, bytes]) -> bool:
+    """Whether XLA refused a deviceless compile for want of a tuned result: its NotFound (`code`) carrying the
+    autotune cache's payload (`AUTOTUNE_CACHE_REQUIRED` among `payloads`), whatever its message says."""
+    return code == "NOT_FOUND" and AUTOTUNE_CACHE_REQUIRED in payloads
 
 
 class CompileSlots:
@@ -364,7 +400,7 @@ def xla_compiled(lowered: jax.stages.Lowered, options: jax.stages.CompilerOption
             with _COMPILE_SLOTS.held(background=background), _IN_FLIGHT.compiling(lowered, compiled_with):
                 compiled = lowered.compile(_applied(lowered, compiled_with))
         except jax.errors.JaxRuntimeError as error:
-            if untuned(error.error_code_string, str(error)):
+            if untuned(error.error_code_string, error.payloads):
                 raise Untuned(str(error), lowered) from error
             raise
         needs = _requirements(lowered)
@@ -422,8 +458,8 @@ class CompiledOnce:
             self.held.clear()
 
 
-_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = contextvars.ContextVar("dew_compiled_once",
-                                                                                     default=None)
+_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = _cache.untraced(
+    contextvars.ContextVar("dew_compiled_once", default=None))
 
 
 @contextlib.contextmanager

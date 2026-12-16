@@ -821,17 +821,37 @@ def test_a_selective_scans_kernels_keep_programs_every_process_states():
         kept_lowerings.hooked_program(body)[1] for body in bodies]
 
 
+def _scanned(*given):
+    """A selective scan's output over `given` operands (`_operands`), the template named."""
+    from dew.nn.mixers import mamba
+
+    with generation.chosen(selective_scan="mosaic_gpu"):
+        return recurrence_selective.selective_scan(*given, None, None, portable=mamba.selective_scan)[0]
+
+
 def _trained(*given):
     """A selective scan's training step over `given` operands (`_operands`), the template named: its
     output's cotangents pulled back through its Mosaic GPU forward and backward."""
-    from dew.nn.mixers import mamba
-
-    def scanned(*args):
-        with generation.chosen(selective_scan="mosaic_gpu"):
-            return recurrence_selective.selective_scan(*args, None, None, portable=mamba.selective_scan)[0]
-
-    out, pull = jax.vjp(scanned, *given)
+    out, pull = jax.vjp(_scanned, *given)
     return pull(out)
+
+
+@pytest.mark.parametrize('target', [pytest.param(name, marks=lowers(name)) for name in ('sm90', 'sm100')])
+@pytest.mark.parametrize('length', [1, 8, 16, selective.CHUNK])
+@pytest.mark.parametrize('product', ['forward', 'training'])
+def test_a_decode_steps_scan_lowers_on_the_template(product, length, target):
+    """A selective scan of a decode step's tokens, a chunk at most (`selective.CHUNK`), the template named,
+    its forward and its training step lowered for a compile-only H100 and B200: one chunk's walk, whose
+    consumers prime their rings' first steps (`fed.Feed.primed`), forms no view of a second chunk past its
+    operands, where every decode length's forward raised an out-of-bound slice tracing a B200's, and its
+    launches are the template's."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    lowered = lowered_for(_scanned if product == 'forward' else _trained, _operands(length), target)
+    names = [call.name for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
+    assert any(name.startswith('selective_scan') for name in names), names
 
 
 def _operands(length: int, states: int = 16) -> tuple:

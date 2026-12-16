@@ -552,9 +552,9 @@ def _other_half_filled(filled):
 
     from dew.nn.kernels.templates import gathered
 
-    def mutated(entries, table, parity, share):
+    def mutated(entries, table, parity, share, last=None):
         other = arith.subi(gathered.mgpu_utils.c(1, ir.IntegerType.get_signless(32)), parity)
-        return filled(entries, table, other, share)
+        return filled(entries, table, other, share, last)
 
     return mutated
 

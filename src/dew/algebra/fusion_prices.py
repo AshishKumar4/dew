@@ -18,7 +18,7 @@ from jax._src import config as jax_config
 
 from dew import _cache, _code, _facts
 from dew.algebra import terms
-from dew.nn.kernels import generation, targets, tuning
+from dew.nn.kernels import generation, targets, tuning, verdict_store
 from dew.nn.kernels.templates import report
 
 _log = logging.getLogger(__name__)
@@ -42,7 +42,7 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
     key = _key(index, region, identity, context, target) if targets.capability(target.generation) else None
     if key is None or len(jax_config.trace_context_names()) != before_names:
         return choose()
-    found = tuning.stored_choice(target.generation, key)
+    found = verdict_store.stored_choice(target.generation, key)
     if found is not None and (choice := _restored(found, region)) is not None:
         _log.debug("read a sealed fusion price for %s", target.device_kind)
         return choice
@@ -50,7 +50,7 @@ def priced(index: Index, region: Region, identity: tuple, context: tuple,
         choice = choose()
     if ((facts := _storable(reads)) is not None and choice.analysis is not None
             and len(jax_config.trace_context_names()) == before_names):
-        tuning.store_choice(target.generation, key, (tuple(choice), facts))
+        verdict_store.store_choice(target.generation, key, (tuple(choice), facts))
     return choice
 
 
@@ -229,7 +229,8 @@ def _restored(found: tuning.Rebuilt, region: Region) -> RegionDecision | None:
     """`found`'s decision for `region` where each fact its weighing read answers as it did, re-asked under the
     x64 setting the weighing read them under (`fusion.weighed_widths`: a float32 region's x64 is off whatever
     the process's, row 15711)."""
-    from dew.algebra.fusion import Candidate, RegionDecision, weighed_widths
+    from dew.algebra.fusion import RegionDecision, weighed_widths
+    from dew.algebra.step_ab import Candidate
     from dew.nn.kernels.fused_gemm import Analysis
 
     match found:

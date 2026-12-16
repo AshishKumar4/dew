@@ -953,10 +953,35 @@ class Interleave:
 
 
 @dataclasses.dataclass(frozen=True)
+class WorkBalance:
+    """A packed read's rows dealt so each microbatch of a step holds rows of like attention work
+    (`dew.data.balance`): over each window of `steps` steps' rows, ranked by the sum of their documents'
+    squared lengths along `field` (its segment ids; the pack's first token field where None), each of the
+    `split` microbatches a step runs its rows in (the trainer's split) takes a stratum of them alike on every
+    data-parallel rank, so no rank's long documents hold the others at a microbatch's collectives. A
+    window's rows are its own, reordered; a stream's last rows short of a step are given in order. `seed`
+    draws the order a window's steps and a step's microbatches take their strata in, alike on every host,
+    so every host's strata meet at the same microbatch."""
+
+    split: int = 1
+    steps: int = 8
+    field: str | None = None
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.split < 1 or self.steps < 1:
+            raise ValueError(f"a balance deals a window of at least one step's rows to at least one "
+                             f"microbatch, not steps={self.steps}, split={self.split}")
+
+
+@dataclasses.dataclass(frozen=True)
 class BatchStage:
     size: int
     drop_remainder: bool = DROP_REMAINDER
     batch_fn: Callable[[Sequence[Batch]], Batch] | None = None
+    balance: WorkBalance | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """How the rows a batch holds are dealt among a step's microbatches (`WorkBalance`); None, in their
+    order."""
 
     def declared(self, facts: Mapping[str, object]) -> Mapping[str, object]:
         """The same records, `size` of them a batch."""
@@ -1620,14 +1645,20 @@ class Dataset:
         tokens: int | None = None,
         drop_remainder: bool = DROP_REMAINDER,
         batch_fn: Callable[[Sequence[Batch]], Batch] | None = None,
+        balance: WorkBalance | None = None,
     ) -> Pipeline:
+        """Rows in batches of `size` rows, or of as many rows as hold `tokens` tokens; a batch of rows
+        deals them among a step's microbatches by their work where `balance` says how (`WorkBalance`)."""
         if (size is None) == (tokens is None):
             raise ValueError("batch needs exactly one of row size or tokens")
         if tokens is not None:
+            if balance is not None:
+                raise ValueError("a balance deals a step's rows among its microbatches, and a token budget's "
+                                 "batches hold no set count of rows; batch by size")
             return self._then(TokenBudget(tokens, drop_remainder, batch_fn))
         if size is None or size < 1:
             raise ValueError("batch size must be positive")
-        return self._then(BatchStage(size, drop_remainder, batch_fn))
+        return self._then(BatchStage(size, drop_remainder, batch_fn, balance))
 
     def pack(
         self,
@@ -1935,11 +1966,9 @@ def _token_places(batch: Batch) -> tuple[int, int]:
     tokens = batch.get("text")
     if not isinstance(tokens, np.ndarray) or tokens.dtype.kind not in "iu":
         return 0, 0
-    from dew.batch import COORDINATES_FIELD, SEGMENTS_FIELD, VALIDITY_FIELD, real_slots
+    from dew.batch import real_slots, token_fields
 
-    fields = {name: batch[f"text_{name}"] for name in (COORDINATES_FIELD, VALIDITY_FIELD, SEGMENTS_FIELD)
-              if f"text_{name}" in batch}
-    real = real_slots(fields, tokens.shape, xp=np)
+    real = real_slots(token_fields(batch, "text"), tokens.shape, xp=np)
     return int(tokens.size), int(tokens.size - np.count_nonzero(real))
 
 

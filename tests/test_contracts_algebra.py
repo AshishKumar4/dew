@@ -618,6 +618,38 @@ def test_a_launchs_forward_is_told_the_leaves_a_derivative_reaches():
         Realization(lambda x, w: x * w, launch=True, nested=False, live_forward=True)
 
 
+def test_a_stated_reverses_unnested_forward_keeps_the_values_it_names_under_an_enclosing_remat():
+    """A stated reverse (`Realization.pulled`) whose forward names what its pullback reads
+    (`checkpoint_name`), run unnested (`nested=False`): under an enclosing remat saving that name alone
+    (`save_only_these_names`, a loop's layer remat), its gradient reads the saved value and never runs its
+    forward again, where nested the name sits inside its own custom JVP, which the policy never sees, and the
+    backward replays the forward; its gradient the pullback's either way."""
+    from jax.ad_checkpoint import checkpoint_name
+
+    from dew.nn import programs
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def forward(x):
+        grown = checkpoint_name(jnp.exp(x), "grown")
+        return grown, grown
+
+    def pulled(grown, operands, cotangent, live):
+        del operands
+        return (grown * cotangent,) if live else ()
+
+    x = jnp.asarray([0.5, -1.0, 2.0], jnp.float32)
+    policy = jax.checkpoint_policies.save_only_these_names("grown")
+    runs = {}
+    for nested in (False, True):
+        bound = bind(Statement("test_a_stated_reverse_holds_every_order", meaning=jnp.exp),
+                     Realization(jnp.exp, pulled=pulled, forward=forward, nested=nested))
+        loss = jax.checkpoint(lambda x, bound=bound: (3.0 * bound(x)).sum(), policy=policy)
+        np.testing.assert_array_equal(np.asarray(jax.grad(loss)(x)), np.asarray(jnp.exp(x) * 3.0))
+        program = jax.make_jaxpr(jax.grad(loss))(x)
+        runs[nested] = sum(equation.primitive.name == "exp" for equation in programs.equations(program.jaxpr))
+    assert runs == {False: 1, True: 2}, runs
+
+
 def _gathered_twice(tokens, matrix):
     """A meaning reading `tokens`' first row by two routes (a gather) into an fp32 product by `matrix`."""
     rows = tokens[jnp.asarray([0, 0])]
@@ -885,12 +917,19 @@ def test_a_launchs_wide_derivative_reads_its_upcasts_narrow_under_any_jit(stagin
     def pair(*shapes):
         return tuple(sorted(tuple(shape) for shape in shapes))
 
+    def summed(equation) -> str:
+        # The dtype a product sums in: its stated preset's (a product the pass narrows to its result's dtype
+        # states its own preset, float32 sums, `dew.algebra.xla_dots`), else its result's.
+        precision = equation.params["precision"]
+        preset = precision.accumulation_type if isinstance(precision, jax.lax.DotAlgorithmPreset) else None
+        return str(jnp.dtype(preset or equation.outvars[0].aval.dtype))
+
     found = {}
     for equation in equations(traced.jaxpr):
         if equation.primitive is jax.lax.dot_general_p:
             read = equation.invars[:2]
             found.setdefault(pair(*(atom.aval.shape for atom in read)), set()).add(
-                (*sorted(str(atom.aval.dtype) for atom in read), str(equation.outvars[0].aval.dtype)))
+                (*sorted(str(atom.aval.dtype) for atom in read), summed(equation)))
     narrow = ("bfloat16", "bfloat16", "float32")
     # The pre-activations (x by the gate or up), the output (hidden by down), the hidden value's cotangent
     # (the output's by down) and down's weight gradient (hidden by the output's cotangent).

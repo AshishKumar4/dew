@@ -424,9 +424,8 @@ def step_headroom(executable: jax.stages.Compiled, devices: Sequence, held: int 
     counts as the step's first call builds them, are not yet.
 
     XLA's GPU step takes all its temporaries in one allocation, so it needs one
-    free block that large, not that many free bytes in total (`placeable`). Where
-    the allocator `strands_temporaries`, they need room twice. Where the state is not `placed` yet, `held`
-    counting it, the devices' free bytes in all hold the step (`available`).
+    free block that large, not that many free bytes in total (`placeable`). Where the state is not `placed`
+    yet, `held` counting it, the devices' free bytes in all hold the step (`available`).
     """
     return step_admitted(executable, devices, held, built, placed=placed)[0]
 
@@ -478,9 +477,9 @@ def peak_memory_gib() -> float | None:
 def admitted(devices: Sequence, resident: int, beside: int, temporaries: int, *,
              placed: bool = True) -> int | None:
     """The allocator's admission of a compiled step (`step_headroom`): the bytes the tightest of `devices`
-    has to spare once the step's `temporaries`, twice where its allocator strands them (`stranding`), and
-    `beside` more bytes are placed, with `resident` bytes in use already (`_admitted`); None where a device
-    states no memory. A compile-only GPU's stated memory holds `resident` as it would (`device_memory`)."""
+    has to spare once the step's `temporaries` and `beside` more bytes are placed, with `resident` bytes in
+    use already (`_admitted`); None where a device states no memory. A compile-only GPU's stated memory holds
+    `resident` as it would (`device_memory`)."""
     memory = [device_memory(device, resident) for device in devices]
     return _admitted(devices, memory, beside, temporaries, placed=placed)
 
@@ -511,9 +510,8 @@ def _admitted(devices: Sequence, memory: Sequence[Mapping[str, int]], beside: in
     margins = []
     for device, held in zip(devices, memory, strict=True):
         free = None if ceiling else unclaimed(device, held)
-        needed = temporaries * stranding(device, held)
         block = placeable_beside(held, free, beside) if placed else available(held, free)
-        margins.append(min(block - needed, available(held, free) - beside - needed))
+        margins.append(min(block - temporaries, available(held, free) - beside - temporaries))
     return min(margins)
 
 
@@ -558,12 +556,6 @@ def stated(memory: Sequence[Mapping[str, int]]) -> bool:
     """Whether every device's `memory` (`device_memory`) states its limit and its use, which a fit check
     reads; a CPU's states none, so no step's headroom on it is known ahead of its run."""
     return all('bytes_limit' in m and 'bytes_in_use' in m for m in memory)
-
-
-def stranding(device, memory: Mapping[str, int]) -> int:
-    """How many times its temporaries a step needs room for on `device`, its allocator stating `memory`:
-    2 where it can strand them (`strands_temporaries`), else 1."""
-    return 2 if strands_temporaries(device.platform, memory) else 1
 
 
 def local_devices(mesh: Mesh) -> list:
@@ -658,8 +650,7 @@ def memory_record(executable: jax.stages.Compiled, devices: Sequence, held: int,
         reported: dict[str, JSON] = {key: int(memory[key]) for key in MEMORY_STATS if key in memory}
         devices_stats.append({"id": int(device.id), **reported,
                               "unclaimed": None if not memory else unclaimed(device, memory),
-                              "outside": outside_pool(device),
-                              "strands": bool(memory) and strands_temporaries(device.platform, memory)})
+                              "outside": outside_pool(device)})
     sizing = communicators.held()
     return {"analysis": analysis, "held": int(held), "devices": devices_stats, "fits": fits,
             **({} if sizing is None else {"pool": json_value(sizing.record(), "pool")})}
@@ -732,33 +723,6 @@ def placeable(memory: Mapping[str, int], unclaimed: int | None = None) -> int:
     return placeable_beside(memory, unclaimed, 0)
 
 
-def strands_temporaries(platform: str, memory: Mapping[str, int]) -> bool:
-    """Whether a device's allocator can leave a step's temporaries no block to return to.
-
-    If so, the next step needs a second block as large. `platform` and `memory`
-    describe the device and what its allocator reports.
-
-    XLA's spatially partitioned BFC pool can (a preallocated pool with
-    --xla_gpu_enable_allocator_spatial_partitioning left on, its default): a free
-    block below a buffer serves every small allocation before the open space past
-    it, so a batch prefetched past the temporaries lets the next step's outputs
-    take a few bytes of their block. `import dew` turns the partitioning off.
-    cuda_async can do the same inside a pool it does not report.
-    """
-    if 'pool_bytes' not in memory:
-        return platform == 'gpu'
-    partitioning = xla_flag('xla_gpu_enable_allocator_spatial_partitioning') or 'true'
-    return memory['pool_bytes'] >= memory['bytes_limit'] and partitioning.lower() not in ('false', '0')
-
-
-def temporaries_factor(mesh: Mesh) -> int:
-    """How many times its temporaries a step needs room for on this process's tightest device of
-    `mesh` (`strands_temporaries`): 2 where an allocator can strand them, else 1."""
-    local = [device for device in mesh.devices.flat if device.process_index == jax.process_index()]
-    return max(stranding(device, memory) if (memory := device_memory(device)) else 1
-               for device in local)
-
-
 @dataclasses.dataclass(frozen=True)
 class MemoryMiss:
     """A measured shortfall and its estimate of bytes that split with the rows."""
@@ -766,12 +730,11 @@ class MemoryMiss:
     split: int
     scaled: int
     shortfall: int
-    factor: int
     profile: LiveProfile | None = None
     _peaks: dict[int, int] = dataclasses.field(default_factory=dict, init=False, compare=False, repr=False)
 
     def room_at(self, split: int) -> int:
-        """Predicted headroom with scaled buffers at their new share and allocator stranding included."""
+        """Predicted headroom with scaled buffers at their new share."""
         freed = self.scaled - self.scaled * self.split // split
         if self.profile is not None and split > self.split:
             # Shrinking the first peak can expose a later one, for example the optimizer's workspace.
@@ -779,7 +742,7 @@ class MemoryMiss:
             if split not in self._peaks:
                 self._peaks[split] = self.profile.peak(split=split, forecast_from=self.split)
             freed = min(freed, self.profile.most - self._peaks[split])
-        return self.factor * freed - self.shortfall
+        return freed - self.shortfall
 
 
 LIMIT_EXIT = "xla_gpu_memory_limit_early_exit_bytes"
@@ -1000,6 +963,17 @@ class LiveSet:
         free."""
         return sum(size for size, op_name, names in self.made
                    if forward_made(op_name) and dropped(op_name, names))
+
+    def heaviest(self, count: int) -> list[tuple[int, int, str, tuple[str, ...]]]:
+        """Its peak's buffers (`made`) grouped by the op that made them and the names they carry, heaviest
+        first, the first `count`: each group's bytes, its buffers, the op and the names."""
+        groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
+        for size, op_name, names in self.made:
+            group = groups.setdefault((op_name, names), [0, 0])
+            group[0] += size
+            group[1] += 1
+        ranked = sorted(groups.items(), key=lambda grouped: grouped[1][0], reverse=True)[:count]
+        return [(size, buffers, op_name, names) for (op_name, names), (size, buffers) in ranked]
 
     def updating(self) -> int:
         """The bytes its peak holds of values its optimizer's update made (`UPDATE_SCOPE` in their op),

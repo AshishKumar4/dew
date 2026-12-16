@@ -276,10 +276,11 @@ def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least(
     nearly twice the least; and at one a multiprocessor a two-a-multiprocessor plan's 704-token spans took
     two waves of a span each, six percent past it. Its plan (`conv._planned`) holds on an H100 and a B300 as
     they compile it (compile-only): no spill, its registers within a thread's share of the file at its
-    programs a multiprocessor, its shared memory within a program's share. Its program within every GPU's
-    block: lowered for a compile-only sm120 (99 KiB a block, which Mosaic GPU refuses a kernel past as it
-    lowers), whose fp32 gradients at its 512 lanes walk unstaged, where their stage ring and norm sums took
-    118 KiB, and whose bf16 ones are staged."""
+    programs a multiprocessor, its shared memory within a program's share; its forward, compiled with it, no
+    spill at the programs a multiprocessor its register model plans (`conv.forward_registers`). Its program
+    within every GPU's block: lowered for a compile-only sm120 (99 KiB a block, which Mosaic GPU refuses a
+    kernel past as it lowers), whose fp32 gradients at its 512 lanes walk unstaged, where their stage ring and
+    norm sums took 118 KiB, and whose bf16 ones are staged."""
     from fla_gdn_support import KernelCase
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
 

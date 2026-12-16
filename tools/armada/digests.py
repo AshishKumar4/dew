@@ -337,14 +337,38 @@ FIXTURES = Path("tests/fixtures")
 directories up to it (`native_inputs`)."""
 
 
+NATIVE_BUILD = ("rust", "rust-toolchain.toml", "tools/build_rust.sh", "tools/sync_tree.py")
+"""What rust/'s Python extension is built from (tools/build_rust.sh): its sources, toolchain and build."""
+
+
+def native(path: Path) -> bool:
+    """Whether `path` is a native extension tools/build_rust.sh builds into src/ (`_rime.abi3.so`), which a
+    task builds before its tests run (session.py's `rust_built`) and a planner never does."""
+    return path.parent == Path("src") and path.name.endswith((".so", ".pyd"))
+
+
+def native_build() -> bytes:
+    """The identity of rust/'s Python extension (`native`), built here or not: the bytes of what it is built
+    from (`NATIVE_BUILD`), each file by its path, rust/'s own build directory (`target`) aside, so a planner,
+    which never builds it, keys its importers as the task that built and imported it does."""
+    digest = hashlib.sha256()
+    for name in NATIVE_BUILD:
+        root = Path(name)
+        found = [root] if root.is_file() else sorted(path for path in root.rglob("*") if path.is_file()
+                                                     and "target" not in path.relative_to(root).parts)
+        for path in found:
+            digest.update(str(path).encode() + b"\0" + path.read_bytes() + b"\0")
+    return digest.digest()
+
+
 def built(path: Path) -> bool:
-    """Whether `path` is a build's output, never an input: compiled bytecode, or an editable install's
-    metadata (setuptools' <name>.egg-info), which a task's environment writes into its checkout and a
+    """Whether `path` is a build's output, never an input: compiled bytecode, an editable install's
+    metadata (setuptools' <name>.egg-info) or rust/'s extension (`native`), in a task's checkout, which a
     planner's lacks; or a directory holding nothing else, as a package a commit deleted leaves its bytecode
     in a checkout the environment's snapshot carries across commits, which a planner's clean tree lacks (train
     636: src/dew/cli/, its __pycache__ alone, listed in src/dew's entries, keyed every task's rows apart from
     their plan's, and two tasks ran 120 kept rows each past their deadline)."""
-    if "__pycache__" in path.parts or any(part.endswith(".egg-info") for part in path.parts):
+    if "__pycache__" in path.parts or any(part.endswith(".egg-info") for part in path.parts) or native(path):
         return True
     return path.is_dir() and not path.is_symlink() and all(
         entry.name.startswith(".") or built(entry) for entry in path.iterdir())
@@ -361,7 +385,8 @@ def contents(name: str) -> bytes:
     `PROBED`: "probe:" and the path) is what a probe answers of it (`probed`), never its bytes, which no probe
     reads. An import's search of a checkout directory for a name (followed.py's `LOOKUP`) is what that search
     finds there (`looked_up`). An installed distribution a run imported a module of (followed.py's `DIST`)
-    is its pins in the locks (`distribution`)."""
+    is its pins in the locks (`distribution`). rust/'s extension under src/, which a task builds and a planner
+    never does, is what it is built from (`native_build`), built here or not."""
     if name.startswith("limit:"):
         return hashlib.sha256(host().limit(name).encode()).digest()
     if name.startswith(followed.LINKER_CACHE):
@@ -372,6 +397,8 @@ def contents(name: str) -> bytes:
         return looked_up(Path(name.removeprefix(followed.LOOKUP)))
     if name.startswith(followed.DIST):
         return distribution(name.removeprefix(followed.DIST))
+    if native(Path(name)):
+        return native_build()
     if followed.CODE in name:
         path, _, executed = name.partition(followed.CODE)
         if not Path(path).is_file():
@@ -468,7 +495,10 @@ def built_input(path: str) -> bool:
     (`shared`): a planner's checkout has none (train 300's plan reused none of 501 files). Kept, as
     `packages` is."""
     named = path.removeprefix(followed.PROBED).removeprefix(followed.LOOKUP)
-    return built(Path(named.partition(followed.CODE)[0]))
+    target = Path(named.partition(followed.CODE)[0])
+    # rust/'s extension read is kept, its importers' input keyed by what it is built from (`contents`); what a
+    # probe of it answers is its build's alone.
+    return built(target) and not (native(target) and named == path)
 
 
 @functools.cache

@@ -166,6 +166,29 @@ def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
     assert_same_draws(placed(rows, 5, key=jax.random.key(1)), task(rows, 5, key=jax.random.key(1)))
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("axis", ["stage", "sequence"])
+def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_whole(axis):
+    """A task whose weights lie on a mesh with a stage or a sequence axis generates what the task off the
+    mesh does, its prefill and each cached step on the mesh with its stack and sequences run whole
+    (`sharding.whole`), as a server decodes: one token a step leaves nothing to pipeline, a cached forward
+    refuses a pipeline, which the mesh in context would otherwise run, and an attention exchanging no
+    sequence places none of its operands over the sequence axis, where the logical rules still split its
+    queries, keys and values over positions each device then attended apart (row 17061): its prompts and
+    cache of lengths the axis divides, its attention the template's, which maps over the mesh's shards."""
+    from dew.inference.loading import place
+    from dew.nn.kernels.generation import chosen
+    from dew.training import Layout, MeshSpec
+
+    model = decoder().clone(num_layers=2)
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, variables, sampling=SAMPLING)
+    placed = task.bind(place(task.variables, MeshSpec(**{axis: 2}), Layout()))
+    rows = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    with chosen(attention="template"):
+        assert_same_draws(placed(rows, 4, key=jax.random.key(1)), task(rows, 4, key=jax.random.key(1)))
+
+
 @attending("xla")
 @pytest.mark.mesh
 def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same_canvases():

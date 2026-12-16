@@ -17,7 +17,8 @@ keeping each token's head's inverse norm and its unit's product with the output 
 before it: staged, both walks read each input and output gradient from the stage, global memory once. The
 arithmetic is
 `short_conv`'s: the products summed tap by tap from the oldest (`short_conv.preactivation`'s order), the
-SiLU's sigmoid one quotient, the norm's root and inverse each rounded once.
+SiLU's sigmoid one quotient (the hardware's approximate forms under a run's fast forms, `_activated`), the
+norm's root and inverse each rounded once.
 """
 
 import dataclasses
@@ -89,6 +90,25 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
     return next((n for n in (UNROLLED, 4, 2, 1)
                  if resources.peak_registers((2 * n + walk) * lanes_, *phases, overhead=scalars)
                  <= registers), None)
+
+
+def forward_registers(lanes_: int, count: int, unrolled: int, dtype, *, normed: bool, biased: bool,
+                      packed: bool) -> int:
+    """The registers a forward walk's thread holds at its turn's peak (`_walked`), a thread's
+    `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count` taps and
+    its bias in fp32; the turn's `unrolled` inputs as loaded, `dtype`'s words (two 16-bit channels a
+    register, widened as each token's products read them); at a token, its pre-activation, its sigmoid's
+    denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its activation
+    and a `normed` piece's head's sum; and its scalars, its window's and turn's documents where `packed`, and
+    `WALK_SCALARS`. The forward runs as many programs a multiprocessor as a thread's share of its register
+    file holds this (`resources.thread_programs`), each thread's registers capped for that many: a program
+    walks its tokens a turn at a time, each turn's loads waited for, which the multiprocessor's other
+    programs' turns hide. Compiled uncapped, ptxas took 104 registers for Qwen3.5's conv on a B300, four
+    programs a multiprocessor; its plan, 80 at six, compiles unspilled, and a ten-tap conv's at two channels a
+    thread, 72 at seven, where its sigmoid's denominator uncounted planned 64, and CUDA 13's ptxas spilled."""
+    carried = (2 * count - 1 + biased) * lanes_ + unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
+    scalars = (count - 1 + unrolled) * packed + WALK_SCALARS
+    return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
 
 
 def lanes(parts, dtype, taps: int | None = None) -> int:
@@ -182,17 +202,50 @@ def _owner(documents_ref, row, token, length: int):
 
 
 def stored_where(ref, at: tuple, value, when) -> None:
-    """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own)."""
+    """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own), `ref`
+    a launch's output (`scan.owned_store`)."""
     @pl.when(when)
     def _():
-        plgpu.store(ref.at[at], value.astype(ref.dtype), optimized=False)
+        scan.owned_store(ref.at[at], value.astype(ref.dtype))
 
 
-def _activated(pre, activation: bool):
-    """The SiLU of the conv's sums, causal_conv1d's one quotient, and their sigmoid (None without one)."""
+def _activated(pre, activation: bool, approx_math: bool):
+    """The SiLU of the conv's sums and their sigmoid (None without one): causal_conv1d's one quotient, or
+    where the launch compiles with `approx_math` (a run's fast forms, `short_conv._launched`) its sigmoid
+    in the hardware's approximate forms, as causal_conv1d's `__expf` and division under `--use_fast_math`
+    are (its setup.py), the SiLU its product with the sums (`_fast_logistic`)."""
     if not activation:
         return pre, None
+    if approx_math:
+        gate = _fast_logistic(pre)
+        return pre * gate, gate
     return pre / (1.0 + jnp.exp(-pre)), logistic_value(pre)
+
+
+def _fast_logistic(pre):
+    """`1 / (1 + e^-pre)` under `approx_math`: the exp `ex2.approx`, the reciprocal `rcp.approx.ftz`
+    (`FastReciprocal`). Mosaic GPU lowers an fp32 division to `div.full.f32` whatever `approx_math`
+    (`operation_work.MOSAIC_DIVISION`: a MUFU.RCP beside five FMULs and two FSETPs scaling its range), so a
+    B300's conv forward compiled 764 instructions an eight-token turn of a normalised piece dividing, 915
+    without `approx_math`, and 678 as the square of `rsqrt.approx` (its MUFU.RSQ beside a subnormal's FSETP
+    and two FMULs). The sum `1 + e^-pre` is at least one, its infinity (`pre` below -88) the sigmoid's zero; a
+    sigmoid below fp32's least normal (`pre` below -87) flushed to zero, a SiLU of -0 where it was -5e-37."""
+    total = 1.0 + jnp.exp(-pre)
+    layout = scan.blocked(pre.shape[0])
+    held = plgpu.ShapeDtypeStruct(pre.shape, jnp.dtype(jnp.float32), layout=layout)
+    return plgpu.inline_mgpu(arg_types=(layout,), return_type=held)(FastReciprocal())(total)
+
+
+@dataclasses.dataclass(frozen=True)
+class FastReciprocal:
+    """`_fast_logistic`'s reciprocal (`plgpu.inline_mgpu`'s body): each value's `rcp.approx.ftz.f32`, one
+    MUFU.RCP. A form of its own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not
+    its identity."""
+
+    def __call__(self, ctx, value: fa.FragmentedArray) -> fa.FragmentedArray:
+        del ctx
+        reciprocal = fa.FragmentedArray._lift_fast_instr("rcp.approx.ftz.f32")
+        return value._pointwise(reciprocal)
 
 
 def read_taps(ref, columns, count: int, lanes_: int, *, interpret: bool) -> tuple:
@@ -237,13 +290,13 @@ class _Piece:
     and the masks."""
 
     def __init__(self, refs, *, first: int, local, length: int, count: int, tokens: int, lanes_: int,
-                 interpret: bool, start=None):
+                 interpret: bool, approx_math: bool, start=None):
         self.x_ref, self.w_ref, self.b_ref, self.valid_ref, self.documents_ref = refs
         self.row, self.length, self.count = lax.axis_index("rows"), length, count
         self.start = lax.axis_index("tokens") * tokens if start is None else start
         self.tokens = tokens
         self.local, self.columns = pl.ds(local, lanes_), pl.ds(first + local, lanes_)
-        self.lanes = lanes_
+        self.lanes, self.approx_math = lanes_, approx_math
         layout = scan.blocked(lanes_)
         self.taps = read_taps(self.w_ref, self.columns, count, lanes_, interpret=interpret)
         self.bias = (None if self.b_ref is None else plgpu.load(
@@ -308,7 +361,8 @@ def _walked(piece: _Piece, *, tokens: int, activation: bool, emit: Callable,
         fetched = [None if fetch is None else fetch(first_token + u) for u in range(unrolled)]
         for u, (latest, given) in enumerate(zip(reads, fetched, strict=True)):
             window = [*held, latest]
-            emit(first_token + u, _activated(piece.preactivation(piece.window(window)), activation)[0], given)
+            out, _ = _activated(piece.preactivation(piece.window(window)), activation, piece.approx_math)
+            emit(first_token + u, out, given)
             held = window[1:]
         return held
 
@@ -331,9 +385,9 @@ def _dispatched(operands, given, parts, lanes_: int, walk: Callable, **piece) ->
         first += width
 
 
-@tuning.lowered_once(("parts", "activation", "eps", "dtype", "family", "interpret"))
+@tuning.lowered_once(("parts", "activation", "eps", "dtype", "family", "interpret", "approx_math"))
 def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, eps: float, dtype,
-            family: mosaic.Family, interpret: bool = False):
+            family: mosaic.Family, interpret: bool = False, approx_math: bool = False):
     """Every piece's output in one launch, `[B, T, width]` each of `parts` (each `(width, head)` in channel
     order): `x`'s channels convolved by `taps` `[C, K]` plus `bias`, activated and, a piece with a `head`,
     l2-normalised over each head, each program's channels its piece's (`lanes`). Lowered once a configuration
@@ -343,6 +397,11 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     rows, length, _ = x.shape
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
+    target = generation.interpreted_target() if interpret else generation.gpu_target()
+    registers = forward_registers(lanes_, count, _unrolled(tokens), x.dtype, biased=bias is not None,
+                                  normed=any(head is not None for _, head in parts),
+                                  packed=documents is not None)
+    resident = max(1, resources.thread_programs(target, scan.THREADS, registers))
 
     def walk(piece: _Piece, out_ref, exchanged, head: int | None):
         group = _group(head, lanes_)
@@ -359,7 +418,7 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
         given, out_refs = given[:-len(parts)], given[-len(parts):]
         _dispatched(operands, given, parts, lanes_,
                     lambda index, piece, head: walk(piece, out_refs[index], exchanged, head),
-                    length=length, count=count, tokens=tokens, interpret=interpret)
+                    length=length, count=count, tokens=tokens, interpret=interpret, approx_math=approx_math)
 
     # Each piece's rows and tokens `x`'s, its width its own (a share of the channels the config sets).
     out_type = tuple(outputs.output(dtype, outputs.axis(x, 0), outputs.axis(x, 1), width)
@@ -370,7 +429,8 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     # running one: a bound where there are several (`Stated.bounded`).
     launched = mosaic.kernel(entry, out_type=out_type, grid=grid,
                              grid_names=("rows", "tokens", "channels"), warpgroups=1, interpret=interpret,
-                             family=family.name, compiled=mosaic.compiler_params(),
+                             family=family.name,
+                             compiled=mosaic.compiler_params(approx_math=approx_math, resident=resident),
                              name=_named("short_conv", parts), scratch=(scan.scratch(),),
                              cost=cost.Stated(math.prod(grid), bounded=len(parts) > 1))
     return tuple(launched(*(operand for operand in operands if operand is not None)))
@@ -485,7 +545,7 @@ def _preactivation_gradient(piece: _Piece, window, dy, *, kept, activation: bool
     head's norm where it has one, `scale (dy - (u . dy) u)` (`sums`: `_norm_sums`' ref and the token's row
     of it), and through the SiLU, its window's activation formed again."""
     pre = piece.preactivation(window)
-    out, gate = _activated(pre, activation)
+    out, gate = _activated(pre, activation, piece.approx_math)
     if sums is not None:
         sums_ref, row = sums
         scale, projected = (_spread(plgpu.load(sums_ref.at[index, row, :], layout=scan.blocked(scan.THREADS),
@@ -494,7 +554,8 @@ def _preactivation_gradient(piece: _Piece, window, dy, *, kept, activation: bool
         dy = scale * (dy - projected * (out * scale))
     grad = _kept(kept, dy)
     if gate is not None:
-        grad = grad * gate + (grad * pre) * logistic_and_slope(pre)[1]
+        slope = gate * (1 - gate) if piece.approx_math else logistic_and_slope(pre)[1]
+        grad = grad * gate + (grad * pre) * slope
     return grad
 
 
@@ -504,7 +565,7 @@ def _summed_into(totals_ref, partial: list | None, lanes_: int) -> None:
     shared memory a stage to the next (`_scratch`: tap `j`'s two halves its rows `2 j` and `2 j + 1`, the
     bias's the odd row past them), not in the walk's registers, which the walk's carry and the residency it
     plans for need; its sums zero where `partial` is None. Each thread reads and writes its own channels
-    alone."""
+    alone (`scan.owned_store`)."""
     layout = scan.blocked(lanes_)
     zero = plgpu.layout_cast(jnp.zeros((lanes_,), jnp.float32), layout)
     taps, biased = divmod(totals_ref.shape[0], 2)
@@ -516,11 +577,11 @@ def _summed_into(totals_ref, partial: list | None, lanes_: int) -> None:
             total = tuple(plgpu.load(at, layout=layout, optimized=False) for at in rows)
             halves = compensated_add(total, (partial[tap], zero))
         for at, half in zip(rows, halves, strict=True):
-            plgpu.store(at, half, optimized=False)
+            scan.owned_store(at, half)
     if biased:
         at = totals_ref.at[2 * taps]
-        plgpu.store(at, zero if partial is None else plgpu.load(at, layout=layout, optimized=False)
-                    + partial[taps], optimized=False)
+        scan.owned_store(at, zero if partial is None else plgpu.load(at, layout=layout, optimized=False)
+                    + partial[taps])
 
 
 def _summed(totals_ref, lanes_: int) -> list:
@@ -563,16 +624,17 @@ def _norm_sums(piece: _Piece, sums_ref, exchanged, *, head: int, first, row: Cal
         unit = out * scale
         projected = (scan.summed(unit * dy, exchanged, interpret=interpret) if group is None
                      else scan.grouped_summed(unit * dy, group, interpret=interpret))
+        # Each thread's column its own, which its backward walk alone reads (`_spread`).
         for index, value in enumerate((scale, projected)):
-            plgpu.store(sums_ref.at[index, row(t), :], _per_thread(value, interpret=interpret),
-                        optimized=False)
+            scan.owned_store(sums_ref.at[index, row(t), :], _per_thread(value, interpret=interpret))
 
     _walked(piece, tokens=staged, activation=activation, emit=emit, first=first, unrolled=2, read=read,
             fetch=fetch)
 
 
 def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activation: bool, eps: float,
-             family: mosaic.Family, interpret: bool = False, spanned: tuple | None = None):
+             family: mosaic.Family, interpret: bool = False, approx_math: bool = False,
+             spanned: tuple | None = None):
     """The conv's gradients in one launch: the input's gradient `[B, T, C]` in `x`'s dtype from each of
     `parts`' output gradient (`dys`, `[B, T, width]` each, any dtype, read in the widest of them), a
     normalised piece's taken through its norm in its walk (`_norm_sums`), and the tap and bias gradients
@@ -592,8 +654,8 @@ def backward(x, taps, bias, valid, documents, dys: tuple, *, parts: tuple, activ
         # A stage's one slot of output gradients for whichever piece a program walks: the widest dtype's.
         dys = tuple(dy.astype(dtype) for dy in dys)
     return _backward(x, taps, bias, valid, documents, *dys, parts=tuple(parts), activation=activation,
-                     eps=eps, family=family, interpret=interpret, unrolled=unrolled, staged=staged,
-                     staging=staging, resident=resident,
+                     eps=eps, family=family, interpret=interpret, approx_math=approx_math, unrolled=unrolled,
+                     staged=staged, staging=staging, resident=resident,
                      spans=spanned or spans(length, rows, tuple(parts), lanes_, target, resident))
 
 
@@ -728,11 +790,11 @@ def _joined(partials: jax.Array, parts: tuple, lanes_: int, spans_: tuple, lengt
     return jnp.concatenate(joined, axis=-1)
 
 
-@tuning.lowered_once(("parts", "activation", "eps", "family", "interpret", "unrolled", "staged", "staging",
-                      "resident", "spans"))
+@tuning.lowered_once(("parts", "activation", "eps", "family", "interpret", "approx_math", "unrolled",
+                      "staged", "staging", "resident", "spans"))
 def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: bool, eps: float,
-              family: mosaic.Family, interpret: bool, unrolled: int, staged: int, staging: tuple | None,
-              resident: int, spans: tuple):
+              family: mosaic.Family, interpret: bool, approx_math: bool, unrolled: int, staged: int,
+              staging: tuple | None, resident: int, spans: tuple):
     """`backward`'s launch at its plan (`_planned`): each program walking its piece's span of its row
     (`spans`, `_spanned`), `staged` tokens a stage at a time, `unrolled` a turn, its stages' tiles `staging`
     (`_staging`), `resident` programs a multiprocessor, its walk emitted once. Lowered once a configuration
@@ -758,7 +820,7 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                            totals_ref=totals_ref, interpret=interpret)
 
         _spanned(operands, given, parts, lanes_, walk, spans_=spans, length=length, count=count,
-                 interpret=interpret)
+                 interpret=interpret, approx_math=approx_math)
 
     # The input's gradient `x`'s axes; the taps' and bias's partials a program's of its row's, the taps'
     # count and its channels (`_joined`).
@@ -768,7 +830,8 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
                 outputs.output(jnp.float32, row, programs, lanes_))
     launched = mosaic.kernel(entry, out_type=out_type, grid=(rows, programs),
                              grid_names=("rows", "programs"), warpgroups=1, interpret=interpret,
-                             family=family.name, compiled=mosaic.compiler_params(resident=resident),
+                             family=family.name,
+                             compiled=mosaic.compiler_params(approx_math=approx_math, resident=resident),
                              name=_named("short_conv_backward", parts),
                              cost=cost.Stated(rows * programs, bounded=len(parts) > 1),
                              scratch=tuple(_scratch(staging, normed, staged, count, lanes_,
@@ -895,5 +958,5 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
     # Each tap's compensated sum's two halves added once, as it is stored; a conv without a bias sums none.
     sums = _summed(totals_ref, piece.lanes)
     for tap, total in enumerate(sums[:count]):
-        plgpu.store(dw_ref.at[piece.row, program, tap], total, optimized=False)
-    plgpu.store(db_ref.at[piece.row, program], sum(sums[count:], zero), optimized=False)
+        scan.owned_store(dw_ref.at[piece.row, program, tap], total)
+    scan.owned_store(db_ref.at[piece.row, program], sum(sums[count:], zero))

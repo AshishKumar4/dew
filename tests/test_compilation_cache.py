@@ -312,7 +312,7 @@ CACHED = """
 import concurrent.futures, json, sys, threading
 import fsspec, jax
 from dew._cache import enable_compilation_cache, kernel_picks_path, records_root
-from dew.nn.kernels import tuning
+from dew.nn.kernels import tuning, verdict_store
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 5.0)
 jax.config.update("jax_persistent_cache_enable_xla_caches", "all")
 enable_compilation_cache(sys.argv[1])
@@ -323,19 +323,19 @@ on_the_host = "://" not in records_root()
 import dew.data.storage
 print(on_the_host, records_root().startswith(sys.argv[1]))
 # Dew's own records of the cache: a derived choice, a certification verdict and a GPU's measured picks.
-tuning.store_choice("sm90", "a launch", (64, 128))
-tuning.store_verdict("sm90", "a launch", {})
+verdict_store.store_choice("sm90", "a launch", (64, 128))
+verdict_store.store_verdict("sm90", "a launch", {})
 tuning._store("NVIDIA H100", {})
-print(tuning.stored_choice("sm90", "a launch") == (64, 128))
-tuning.choices_written()
+print(verdict_store.stored_choice("sm90", "a launch") == (64, 128))
+verdict_store.choices_written()
 print(len(fsspec.filesystem("memory").find(sys.argv[1].split("://")[1])))
 # Two nodes keeping one record at once, a third reading it: the first's is kept, read whole or not at all, and
 # a later writer's leaves it.
-directory, start = tuning._records_dir("sm90"), threading.Barrier(3)
-record = lambda: tuning._read_record(directory, "raced", "a key", "key", "value")
+directory, start = verdict_store._records_dir("sm90"), threading.Barrier(3)
+record = lambda: verdict_store._read_record(directory, "raced", "a key", "key", "value")
 def keeping(mark):
     start.wait()
-    tuning._write_record(directory, "raced", "a key", "key", "value", mark * 65536)
+    verdict_store._write_record(directory, "raced", "a key", "key", "value", mark * 65536)
 def reading():
     start.wait()
     return [record() for _ in range(500)]
@@ -343,7 +343,7 @@ with concurrent.futures.ThreadPoolExecutor(3) as pool:
     ran = [pool.submit(keeping, "a"), pool.submit(keeping, "b"), pool.submit(reading)]
     seen = [each.result() for each in ran][2]
 kept = record()
-tuning._write_record(directory, "raced", "a key", "key", "value", "c" * 65536)
+verdict_store._write_record(directory, "raced", "a key", "key", "value", "c" * 65536)
 print(kept in ("a" * 65536, "b" * 65536), all(read in (None, kept) for read in seen), record() == kept)
 # A writer of picks whose read another node's write outdated merges again, keeping the other's entry.
 picks, versioned = kernel_picks_path("NVIDIA H100"), tuning._versioned

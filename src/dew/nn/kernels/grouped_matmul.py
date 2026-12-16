@@ -49,7 +49,8 @@ from .grouped_cells import (
 )
 from .grouped_cutlass import CutlassGmm, CutlassTgmm
 from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
-from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
+from .grouped_mosaic import MosaicGmm, _Mosaic
+from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
@@ -311,7 +312,7 @@ def grouped_case(launches, arguments, options, *, product: Product, whole: bool)
     gathered = len(arguments) > tabled and arguments[tabled] is not None
     scattered = launches is not _TGMMS and len(arguments) > 8 and arguments[8] is not None
     call = base.call(launches, *arguments, **options)
-    matrix = _matrix_of(launches, arguments)
+    matrix = _matrix_of(launches, arguments, options)
     extents = _extents_of(launches, arguments, options)
     rows = extents[0]
     # Its groups (`gmm_call`'s and `tgmm_call`'s group sizes, their third argument), a receipt's experts.
@@ -404,13 +405,19 @@ def _together(compound: tuple[str, tuple] | None, matrix: tuple[int, int] | None
     return form, depth, (width, *(each.shape[-1] for each in matrices))
 
 
-def _matrix_of(launches, arguments) -> tuple[int, int]:
+def _matrix_of(launches, arguments, options) -> tuple[int, int]:
     """A product's matrix as it lies (`Kind.matrix`), a grouped one's each group's: a forward's kernel
     `[groups, in, out]`, its input gradient's the same matrix read transposed, its kernel gradient's output
-    (its rows' width by its cotangent's), one tuple for a projection's three products."""
+    (its rows' depth, `_depth_of`, by its cotangent's width), one tuple for a projection's three products."""
     if launches is _TGMMS:
-        return arguments[0].shape[1], arguments[1].shape[1]
+        return _depth_of(arguments, options), arguments[1].shape[1]
     return tuple(arguments[1].shape[1:])
+
+
+def _depth_of(arguments, options) -> int:
+    """A call's rows' depth as its products read it: its tokens' width, one range's of rows in column ranges
+    (`Hooks.ranges`: a parted prologue's operand, each range read where it lies)."""
+    return arguments[0].shape[1] // options['hooks'].ranges
 
 
 def _extents_of(launches, arguments, options) -> tuple[int, int, int]:
@@ -419,9 +426,9 @@ def _extents_of(launches, arguments, options) -> tuple[int, int, int]:
     and its cotangent's columns."""
     rows = _rows_of(launches, arguments)
     if launches is _TGMMS:
-        return rows, arguments[0].shape[1], arguments[1].shape[1]
+        return rows, _depth_of(arguments, options), arguments[1].shape[1]
     kernel = arguments[1]
-    return rows, arguments[0].shape[1], kernel.shape[1 if options['trans_rhs'] else 2]
+    return rows, _depth_of(arguments, options), kernel.shape[1 if options['trans_rhs'] else 2]
 
 
 def _rows_of(launches, arguments) -> int:

@@ -12,6 +12,26 @@
 # pins whose markers its machine meets).
 # Usage, from the checkout: sh tools/lock_environment.sh
 set -eu
+# The uv that resolves the locks, exactly: one release states the same pins under other markers than
+# another (0.13.4 splits `(aarch64 or x86_64) and linux` into a clause a machine; 0.13.15 keeps them
+# joined), so a lock resolved again by another uv than the one that wrote it differs, and the locks gate
+# fails on whichever machine runs it. Where PATH's uv is of another release this one runs instead,
+# installed once into a temporary directory by uv's own installer and published there only once it runs as
+# that release (a race's loser keeps the winner's); a failed download or install fails the lock.
+LOCK_UV=0.13.15
+if [ "$(uv --version 2>/dev/null | awk '{print $2}')" != "$LOCK_UV" ]; then
+  uv_dir=${TMPDIR:-/tmp}/dew-uv-$LOCK_UV
+  if [ ! -x "$uv_dir/uv" ]; then
+    fresh=$(mktemp -d "${TMPDIR:-/tmp}/dew-uv.XXXXXX")
+    curl -LsSf -o "$fresh/install.sh" "https://astral.sh/uv/$LOCK_UV/install.sh"
+    env UV_INSTALL_DIR="$fresh" UV_NO_MODIFY_PATH=1 sh "$fresh/install.sh" >&2
+    rm "$fresh/install.sh"
+    [ "$("$fresh/uv" --version | awk '{print $2}')" = "$LOCK_UV" ] ||
+      { echo "uv's installer gave no uv $LOCK_UV in $fresh" >&2; exit 1; }
+    mv -T "$fresh" "$uv_dir" 2>/dev/null || rm -rf "$fresh"
+  fi
+  PATH=$uv_dir:$PATH
+fi
 # A few downloads at once: a staging index states no core metadata of a release's wheels, so a lock reads each
 # wheel itself from GitHub's releases, which refused uv's default 50 at once (HTTP/2 REFUSED_STREAM: train
 # 1274's lint, one container). Where to fetch from, what resolves and every hash are unchanged.
@@ -32,11 +52,12 @@ ENVIRONMENTS=2026-10-17T00:00:00Z
 # certifi resolves past RESOLVED to 2026.10.19, the first without the emSign root whose intermediates'
 # keys were compromised (constraints.txt holds that floor); nothing else moves.
 CERTIFI=2026-10-20T03:00:00Z
-# orbax-checkpoint resolves as it stood when 0.12.9 was published (PyPI, 2026-11-03T01:30:42Z), the first whose
-# save lets go of its source arrays once their host transfer is done, with the etils 1.15.0 it requires
-# (2026-11-02). 0.12.7's commit coroutine held the arrays until the write landed: a full device copy of a scanned
-# run's stacked weights and moments (row 12132). constraints.txt holds that floor; nothing else moves.
-ORBAX=2026-11-03T01:31:00Z
+# orbax-checkpoint resolves as it stood when 0.12.13 was published on PyPI, the first whose PyTree handler
+# takes a compression spec (its array writes' codec, which Dew's checkpoints set), with the etils 1.15.0 it
+# requires. Its save lets go of its source arrays once their host transfer is done, as since 0.12.9: 0.12.7's
+# commit coroutine held them until the write landed, a full device copy of a scanned run's stacked weights and
+# moments. constraints.txt holds that floor; nothing else moves.
+ORBAX=2026-11-30T21:52:00Z
 # Every package Dew's package index (constraints.txt's extra indexes: the index, and a release under test's
 # staging of it) serves its own builds of, as their root pages list them (the fork's patch_stack.py writes
 # them: jax, qwix), takes no date: the index's static pages give no upload times, which a date would need.

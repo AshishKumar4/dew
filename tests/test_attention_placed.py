@@ -26,6 +26,7 @@ from test_attention_mosaic import (
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -49,7 +50,16 @@ KEYS_TILES = {
     "paired fused": attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family="mma.sync.produced",
                                                    dkv_family="tcgen05.keys.pair", dkv_consumers=2,
                                                    dkv_blocks=(64, 128)),
+    "paired 64": attention_mosaic.BackwardTiles(128, 64, 2, 1, family="tcgen05.queries",
+                                                dkv_family="tcgen05.keys.pair64", dkv_consumers=2,
+                                                dkv_blocks=(64, 64)),
 }
+
+
+def _walked_warpgroups(tiles: attention_mosaic.BackwardTiles) -> int:
+    """A placed dK/dV launch's warpgroups: its compute warpgroups, a fused walk's dQ reader (`dq_joined`) and
+    the last one of its warp roles."""
+    return tiles.dkv_consumers + len(dq_joined(tiles.fused)) + 1
 
 
 def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
@@ -306,9 +316,10 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     ba_192 = op_192.bind(q64, k64, v192, None, None, None, None, (), (), None,
                          residuals=template.Kept.NONE, interpret=False)
     with generation.assumed("sm100"):
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
-            (corrections.CORRECTION, 1),)
-        assert op_192.joined_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == ()
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=192), target) == (
+            ((corrections.CORRECTION, 1),), None)
+        assert op_192.planned_roles(ba_192, dataclasses.replace(ROWS_TILES, columns=128), target) == (
+            (), None)
     bwd = attention_mosaic.MosaicBackward(scale=128 ** -0.5, keys=256, form="full")
     called = False
 
@@ -434,19 +445,23 @@ def test_a_blackwell_forward_moves_part_of_its_exponentials_onto_the_lanes():
 
 @INTERPRETS
 def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
-    """Causal B200 walked backward at width 256 (`tcgen05.queries` whole-width + `tcgen05.keys` split)
-    holds Check 1."""
+    """Causal B200 walked backward at width 256 holds Check 1 interpreted (`tcgen05.queries` whole-width +
+    `tcgen05.keys` apart by output: a pass of dK, its scores and their cotangents, and one of dV, its scores
+    alone, each its sum's whole width in tensor memory, where dK and dV together pass it); natively derived
+    over a pair at 64 key rows a CTA, dK and dV in one launch (`placed.Tcgen05PairedKeys64`), which no
+    interpreted launch takes."""
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     target = generation.gpu_target("sm100")
     with generation.assumed(target):
         op, ba = _bound_backward(_sd(1, 256, 2, 256), _sd(1, 256, 1, 256), spans)
-        # Natively its dK/dV launch is priced on one CTA and over a pair (`placed.Tcgen05PairedKeys`),
-        # which no interpreted launch takes.
+        # Natively its dK/dV launch is priced on one CTA and over a pair (`placed.Tcgen05PairedKeys`, and at
+        # 64 key rows a CTA, `placed.Tcgen05PairedKeys64`), which no interpreted launch takes.
         offered = {config.dkv.family for config in op._offered(ba, target)}
         derived = op.derived(ba, target)
-    assert offered == {"tcgen05.keys", "tcgen05.keys.pair"}
+    assert offered == {"tcgen05.keys", "tcgen05.keys.pair", "tcgen05.keys.pair64"}
     assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
-            and derived.dkv.columns == 2)
+            and derived.dkv.family == "tcgen05.keys.pair64" and derived.dkv.columns == 1
+            and not derived.outputs), derived
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
                  pins=(None, None), target=target)
 
@@ -528,7 +543,7 @@ def test_a_fused_walks_dq_ring_and_its_reducer_hold_every_property_in_every_inte
 
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans), query, key, query, residuals,
-                                 threads=3)
+                                 threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
@@ -547,12 +562,16 @@ def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_inte
     residuals = jax.tree.map(lambda shaped: jnp.zeros(shaped.shape, shaped.dtype), tuple(residuals))
     lone = dataclasses.replace(generation.gpu_target("sm100"), multiprocessors=1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["fused"], spans, lone), query, key, query,
-                                 residuals, threads=3)
+                                 residuals, threads=_walked_warpgroups(KEYS_TILES["fused"]))
     assert explore(threads, arrivals) > 0
 
 
-def test_the_paired_keys_walk_holds_every_property_in_every_interleaving():
-    """The dK/dV walk over a pair of CTAs (`KEYS_TILES["paired"]`, `placed.Tcgen05PairedKeys`): each CTA's
+@pytest.mark.parametrize(("pair", "width"), [("paired", 64), ("paired 64", 128)])
+def test_the_paired_keys_walk_holds_every_property_in_every_interleaving(pair, width):
+    """The dK/dV walk over a pair of CTAs (`KEYS_TILES["paired"]`, `placed.Tcgen05PairedKeys`; at 64 key rows
+    a CTA, `["paired 64"]`, `placed.Tcgen05PairedKeys64`, its turns read whole in the collective layout, its
+    lefts staged in shared memory and given past their stores' fence, each sum stored through the stage its
+    resident keys and values hold, `plgpu.RefUnion`, once the walk's last products are done): each CTA's
     resident keys copied partitioned onto the leader's barrier, its halves of each step's streams, the
     leader's products over both CTAs and their commits on both, and both CTAs' given lefts at the leader's
     barrier hold every interleaving of a step (one tile of queries: a second's interleavings over the pair's
@@ -560,10 +579,10 @@ def test_the_paired_keys_walk_holds_every_property_in_every_interleaving():
     wait."""
     from ring_protocol import Violation, explore, programs
 
-    query, key = jnp.ones((1, 64, 1, 64), jnp.bfloat16), jnp.ones((1, 256, 1, 64), jnp.bfloat16)
+    query, key = jnp.ones((1, 64, 1, width), jnp.bfloat16), jnp.ones((1, 256, 1, width), jnp.bfloat16)
     spans = template.spans(64, 256, 1)
     # The dK/dV launch, after the dQ launch's.
-    threads, arrivals = programs(_placed_backward(KEYS_TILES["paired"], spans), query, key, query,
+    threads, arrivals = programs(_placed_backward(KEYS_TILES[pair], spans), query, key, query,
                                  _residuals(query.shape), threads=3, launch=1, cluster=2)
     assert explore(threads, arrivals) > 0
     partner = range(len(threads) // 2, len(threads))
@@ -583,12 +602,13 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     memory only once their reads of it are done, and each CTA's reducer adding its half of dQᵀ, hold every
     interleaving of a step; with the leader's wait for the slots withheld its products race the partner's
     stores."""
-    from ring_protocol import Violation, explore, programs
+    from ring_protocol import Violation, explore, programs, raced
 
     query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(64, 256, 1)
     threads, arrivals = programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                                 _residuals(query.shape), threads=3, cluster=2)
+                                 _residuals(query.shape), cluster=2,
+                                 threads=_walked_warpgroups(KEYS_TILES["paired fused"]))
     assert explore(threads, arrivals, limit=PAIRED_FUSED_STATES) > 0
     # The leader's product warp's last wait before a product: the step's slots whole (`PeerRef.get`), past
     # its resident tiles' and its lefts' (`formed`).
@@ -598,9 +618,10 @@ def test_the_fused_paired_keys_walk_holds_every_property_in_every_interleaving()
     position = [at for at in range(len(issued) - 1)
                 if issued[at].kind == "wait" and issued[at + 1].kind == "product"][-1]
     withheld = [*threads[:thread], issued[:position] + issued[position + 1:], *threads[thread + 1:]]
+    # Its race in the happens-before order of one execution (`raced`), which any schedule keeps.
     with pytest.raises(Violation) as raised:
-        explore(withheld, arrivals, limit=PAIRED_FUSED_STATES)
-    assert raised.value.kind != "bounds", raised.value
+        raced(withheld, arrivals)
+    assert raised.value.kind == "unordered", raised.value
 
 
 def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
@@ -613,7 +634,8 @@ def test_the_fused_paired_keys_walk_reuses_a_turn_once_both_ctas_read_its_dq():
     query, key = jnp.ones((1, 192, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     spans = template.spans(192, 256, 1)
     raced(*programs(_placed_backward(KEYS_TILES["paired fused"], spans), query, key, query,
-                    _residuals(query.shape), threads=3, cluster=2))
+                    _residuals(query.shape), cluster=2,
+                    threads=_walked_warpgroups(KEYS_TILES["paired fused"])))
 
 
 PAIRED_FUSED_STATES = 16_000_000
@@ -621,43 +643,168 @@ PAIRED_FUSED_STATES = 16_000_000
 both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on both and the leader's dQᵀ."""
 
 
+# The rung cuda13's assembler holds the fused pair's four warpgroups at: its issuer's warpgroup raised to 152
+# a thread, its dQ reader lowered to 56, its compute warpgroups 152 (its derived 152 / 72 / 128 spills 520
+# bytes there, none under jaxlib's).
+HELD_PAIR = {"reader": 56, "lowered": 152}
+
+
+def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung():
+    """A B200's width-128 training backward over 4096 causal tokens derives its fused keys-first walk on one
+    CTA, its dQ read on a warpgroup of its own; that config refused (its reader's split dropping its lowered
+    warpgroup to 120, which spilled 40 bytes on a B200), its derivation offers the same walk at its next
+    reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
+    refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
+    1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
+    from dew.nn.kernels.templates import report
+
+    spans = template.spans(4096, 4096, 1, causal=True)
+    query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
+    with generation.assumed("sm100"), report.refusals():
+        target = generation.gpu_target()
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        derived = op.derived(ba, target)
+        rungs = list(op.rungs(ba, derived))
+        assert derived.fused and derived.dkv_family == "tcgen05.keys" and rungs, (derived, rungs)
+        offered = []
+        for refused in (derived, *rungs[:-1]):
+            report.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
+            offered.append(op.derived(ba, target))
+    assert offered == rungs, (offered, rungs)
+
+
+@pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
+                         ids=["derived", "held"])
+def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
+    """A width-128 training backward fused over a pair of CTAs, at its derived dQ reader budgets (152 / 72 /
+    128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
+    read (`_launch_models`: `_over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
+    its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
+    quarter-weight reader's beside the least; its residency's model (`resident_model`, which deepening and
+    config preference read) its lowered warpgroup's too."""
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    tiles = dataclasses.replace(_paired_offer(query, key, lambda: spans, "sm100", fused=True), **rung)
+    with generation.assumed("sm100"):
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        launches = op._launch_models(ba, tiles, generation.gpu_target())
+        resident = op.resident_model(ba, tiles, generation.gpu_target())
+    models = [model for _, _, model in launches if model.joined]
+    assert [(model.cap(1), model.producer) for model in models] == [held], models
+    assert resident.producer == held[1], resident
+
+
+@COMPILES_ON_CPU
+def test_the_fused_pairs_machine_code_names_each_register_move_by_its_role():
+    """A width-128 training backward fused over a pair of CTAs at its derived budgets on a B200: its compute
+    warpgroups raised to 152, its dQ reader dropped to 72 below the entry share and its lowered warpgroup
+    (its issuer's) at the entry's 128. Its kernel's machine code names each move by the role its schedule
+    moves to that count (`sass.roles_moved`): its lowered warpgroup's 128 and its raised roles' most, 152
+    (`Binary.decreased`, `raised`), never by the way it moves, which took the reader's drop for the
+    producer's and laid a spill in the issuer's code to the consumers' ladder (row 16946)."""
+    from kernel_compile import compile_mosaic_kernels
+    from test_attention_mosaic_compile import _fast_backward_case
+
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    offered = _paired_offer(query, key, lambda: spans, "sm100", fused=True)
+    with generation.assumed("sm100"):
+        case = _fast_backward_case("paired-fused-d128-derived", query, key, spans,
+                                   _abstract_residuals(query.shape), offered)
+        (found,) = compile_mosaic_kernels([case], "sm100")
+    paired = [kernel for kernel in found["kernels"] if 72 in (kernel["moved"] or ())]
+    assert [(kernel["decreased"], kernel["raised"]) for kernel in paired] == [(128, 152)], found["kernels"]
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+@pytest.mark.parametrize("rung", ["reader", "none"])
+def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, rung):
     """A width-128 training backward fused over a pair of CTAs as the derivation offers it
-    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged) compiles
-    spill-free on a B200 and a B300."""
+    (`placed.Tcgen05PairedKeys`, its dQᵀ a product over the pair, its score cotangents exchanged), at a rung
+    its certification climbs to (`MosaicBackward.rungs`) compiles spill-free on a B200 and a B300 under every
+    build: its dQ read on a warpgroup of its own at the budgets every assembler holds (`HELD_PAIR`), and at
+    its last rung, its compute warpgroups reading their own dQ (`BackwardTiles.reader` 0)."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
-    tiles = _paired_offer(query, key, lambda: spans, target, fused=True)
+    offered = _paired_offer(query, key, lambda: spans, target, fused=True)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-fused-d128", query, key, spans, _abstract_residuals(query.shape),
-                                   tiles)
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        rungs = list(op.rungs(ba, offered))
+    tiles = dataclasses.replace(offered, **(HELD_PAIR if rung == "reader" else {"reader": 0}))
+    assert tiles in rungs and (rung == "reader" or tiles == rungs[-1]), (tiles, rungs)
+    with generation.assumed(target):
+        case = _fast_backward_case(f"paired-fused-d128-{rung}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
 @COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
-def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target):
-    """A width-256 training backward's two walked launches as the derivation offers them with its dK/dV over a
-    pair of CTAs (`placed.Tcgen05PairedKeys`, its dK and dV in two column shares, its tensor memory allocated
-    over the pair) compile spill-free on a B200 and a B300."""
+@pytest.mark.parametrize("apart", [True, False], ids=["outputs", "columns"])
+def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
+    """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs
+    (`placed.Tcgen05PairedKeys`, its tensor memory allocated over the pair) compile spill-free on a B200 and
+    a B300: as the derivation offers them, its dK/dV apart by output (a pass of dK and one of dV,
+    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
     tokens = 512
     spans = template.spans(tokens, tokens, 1, causal=True)
     query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
-    tiles = _paired_offer(query, key, lambda: spans, target)
+    offered = _paired_offer(query, key, lambda: spans, target)
+    assert offered.outputs, offered
+    tiles = offered if apart else dataclasses.replace(offered, outputs=False, dkv_columns=2)
     with generation.assumed(target):
-        case = _fast_backward_case("paired-d256", query, key, spans, _abstract_residuals(query.shape), tiles)
+        case = _fast_backward_case(f"paired-d256-{'outputs' if apart else 'columns'}", query, key, spans,
+                                   _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_the_64_row_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+    """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs at 64 key rows a CTA
+    (`placed.Tcgen05PairedKeys64`), as the derivation offers it, compile spill-free on a B200 and a B300: its
+    dK and dV together in one launch, its turns and sums in the collective layout within the pair's tensor
+    memory, its lefts and its output stage within its shared memory."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_attention_mosaic_compile import _fast_backward_case
+
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
+    tiles = _paired_offer(query, key, lambda: spans, target, family="tcgen05.keys.pair64")
+    assert not tiles.outputs, tiles
+    with generation.assumed(target):
+        case = _fast_backward_case("paired64-d256", query, key, spans, _abstract_residuals(query.shape),
+                                   tiles)
+        found = compile_mosaic_kernels([case], target)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
+@pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
+@pytest.mark.generations("sm100", "sm103")
+@pytest.mark.skipif(here() not in ("sm100", "sm103"),
+                    reason="a pair of CTAs' tensor memory is a B200's or a B300's")
+def test_the_64_row_paired_keys_walk_holds_check_1_natively():
+    """A causal width-256 training backward with its dK/dV walked over a pair of CTAs at 64 key rows a CTA as
+    the derivation offers it (`placed.Tcgen05PairedKeys64`, pinned) holds Check 1 on a B200 or a B300."""
+    tokens = 1024
+    spans = functools.partial(template.spans, tokens, tokens, 1, **CALLS["causal"])
+    tiles = _paired_offer(_sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256), spans, here(),
+                          family="tcgen05.keys.pair64")
+    _check_spans("causal", spans, (1, tokens, 4, 2), [(here(), tiles)], interpret=False, backward=True,
+                 width=256, routed=False, keys=tokens)
 
 
 @pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
@@ -694,16 +841,17 @@ def test_the_fused_paired_keys_walk_holds_check_1_natively(without_deterministic
 
 
 def _paired_offer(query, key, spans: Callable[[], template.KeySpans], target: str, *,
-                  fused: bool = False) -> attention_mosaic.BackwardTiles:
-    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes, its
-    dQ fused or in a launch of its own: its call's `spans` built as it traces (`jax.eval_shape`), so a test
-    prepared on a compile-only device runs nothing on it eagerly (`truths_ahead`)."""
+                  fused: bool = False, family: str = "tcgen05.keys.pair") -> attention_mosaic.BackwardTiles:
+    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes
+    (`family`'s), its dQ fused or in a launch of its own: its call's `spans` built as it traces
+    (`jax.eval_shape`), so a test prepared on a compile-only device runs nothing on it eagerly
+    (`truths_ahead`)."""
     found = []
 
     def offer():
         op, ba = _bound_backward(query, key, spans())
         found.extend(config for config in op._offered(ba, generation.gpu_target())
-                     if config.dkv.family == "tcgen05.keys.pair" and config.fused == fused)
+                     if config.dkv.family == family and config.fused == fused)
         return jnp.zeros(())
 
     with generation.assumed(target):
@@ -731,6 +879,35 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
     with generation.assumed("sm103"), report.refusals():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, jax.ShapeDtypeStruct((2, 12288), jnp.int32)), "sm103"), None)
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_derived_tiles():
+    """A B300's width-128 training backward over run-time documents (16 query heads over 4, 8192 tokens): its
+    pair's walk, priced faster but past its register cap, ranks after the one-CTA walk held within its own
+    (`MosaicBackward.price_config`), so no compile refuses a launch its derivation offers (the pair was
+    refused at each of its five rungs) and every kernel it launches is unspilled."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import compiling, report
+
+    tokens = 8192
+    q, k = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
+
+    def trained(query, key, dout, segments):
+        spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=segments)
+        _, *saved = attention_mosaic.forward(query, key, key, spans, None, residuals=template.Kept.SPLIT)
+        grads = attention_mosaic.backward(query, key, key, spans, None, dout, residuals=tuple(saved),
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm103"), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
+            q, k, q, jax.ShapeDtypeStruct((1, tokens), jnp.int32)), "sm103"), None)
+        refused = report.refused_launches()
+    assert refused == (), refused
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
 

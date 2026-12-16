@@ -578,6 +578,12 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         # its columns' beside the resident rows' (`_ids_registers`).
         part, held = 16, (block_q if dq else block_k)
         carried = [(held, 1, jnp.float32)] * 8 if dq else [(held, part, jnp.float32)] * 2
+        if config.fused and family.pairs_product and not dq:
+            # A fused pair's score cotangents read for its exchange, each CTA's half of the step's queries
+            # held at once until they leave (`attention_mosaic_dkv._placed_step`, `exchanged`), in the 16-bit
+            # dtype its turn holds them in (`narrowed`): an sm103 width-128 pair over a sliding window walked
+            # unspilled within its 152 registers, which their fp32 count put at 168.
+            carried += [(held, block_q // family.cluster, dtype)] * family.cluster
         ided = _ids_registers(family, part, ids) + (family.row_registers(held, jnp.int32) if ids else 0)
         return resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4) + ided
     logits = (block_q, block_k, jnp.float32)

@@ -29,6 +29,33 @@ from dew.nn.mixers.mamba2 import Mamba2, recurrent_ssd
 from dew.nn.mla import MultiHeadLatentAttention
 
 
+def test_a_sampled_pass_runs_rows_each_carry_their_own_share_of_its_batchs_work():
+    """A run drawing its pass count per microbatch (`prepare_counts`'s `counts`) counts each real row at its
+    own work's share of its batch's, a row of more real tokens the more, the batch's whole kept: a microbatch
+    sums its own rows' at the count it runs (`step_counts`), where an even share counted every row at the
+    batch's mean."""
+    from reference_error import assert_within_roundings
+
+    from dew.batch import TEXT_KEY
+    from dew.data.dataset import take_batch
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective
+    from dew.training.model_flops import TRAINING_FLOPS, prepare_counts
+
+    model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
+                              mlp_features=32, max_seq_len=64, dtype="float32")
+    objective = LMObjective(model, 32, pad_id=0)
+    ids = np.ones((2, 33), np.int32)
+    ids[1, 9:] = 0  # the second row's real tokens, 9 of its 33, the rest padding
+    batch = {TEXT_KEY: ids}
+    counted = prepare_counts(objective, batch, count_model=True, counts=[objective])[TRAINING_FLOPS][:, 0]
+    whole = objective.training_flops(None, batch)
+    own = np.asarray([objective.training_flops(None, take_batch(batch, slice(row, row + 1)))
+                      for row in range(2)])
+    assert own[0] > own[1], own
+    assert_within_roundings(counted, whole * own / own.sum(), roundings=2, dtype=np.float32)
+
+
 def test_a_world_model_run_reports_its_updates_gradient_programs_work():
     """A Dreamer run's train/flops is its update's work as the program differentiating its loss runs it, the
     independent count of that program's products: the world model's forward and backward on the replayed

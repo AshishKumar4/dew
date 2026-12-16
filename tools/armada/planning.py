@@ -764,6 +764,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
                  if not census and os.environ.get("DEW_PLAN_TEST_ROWS_ONLY") != "1" else None)
     budget = wall_budget()
     every = ci.test_files()
+    # The files a train runs on emulated GPUs alone (`EMULATED_LIST`), by their rows there.
+    on_emulated = emulated_rows(ci.PYTHONS[0], emulated_files()) if not census else {}
     # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
     # judges' job takes (`refused_sites`).
     shards = {name: held for name in every if (held := ci.run_keys.sites(name))}
@@ -779,8 +781,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     for python in ci.PYTHONS:
         # Every file on the floor, and on the census every file on every Python; on a pushed run, its cache's
         # policy on or off, the newest takes `NEWEST_FILES` whole.
-        files = every if python == ci.PYTHONS[0] or census else [
-            name for name in every if name in ci.NEWEST_FILES]
+        files = ([name for name in every if name not in on_emulated] if python == ci.PYTHONS[0] or census
+                 else [name for name in every if name in ci.NEWEST_FILES])
         timings = ci.borrowed(timings, python)
         timed, guessed = file_weights(files, timings, python, recorded)
         # Each file's rows: a file heavier than the target runs as the groups it is cut into, each a row of
@@ -816,7 +818,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             for held in ci.kept_tasks(python, kept, target)]
         found = {**found, **site_found}
         if reach is not None:  # reach.py's: the rows and those kept (None off "on")
-            reach[python] = (rows_of + sites, found if cache == "on" else None)
+            there = [row for held in on_emulated.values() for row in held] if python == ci.PYTHONS[0] else []
+            reach[python] = (rows_of + sites + there, found if cache == "on" else None)
         marked = {name: {test: mark for test, mark in held.items() if (name, test) not in site_found}
                   for name, held in marked.items()}
         tasks += [([(name, "")], target) for name, seconds in timed.items()
@@ -849,6 +852,8 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
             entries += [{**entry, "size": ci.PREPARE_SIZE}
                         for entry in ci.prepares.entries(ci, python, timings, target, cache,
                                                          stamped, preparing.result())]
+        if python == ci.PYTHONS[0] and not census:
+            entries += emulated_entries(python, on_emulated, timings, stamped)
     # What the newest Python runs no test of, it imports (`COLLECT`): on a pushed run, every file but its own.
     rest = [] if census else [name for name in every if name not in ci.NEWEST_FILES]
     collecting = ci.collect_entries(rest, timings, target)
@@ -931,6 +936,55 @@ def light_tasks(timed: Mapping[str, float | None], groups: Mapping[str, object],
 
 
 USED_ALIKE = {"cold": "on"}
+EMULATED_LIST = "tools/emulated_ci.txt"
+"""The test files a train runs on emulated GPUs alone (`emulated_entries`), one a line, # a comment: a
+checkout without the list runs none so."""
+EMULATED_GPU = "h100x2"
+"""The emulated GPUs a train's emulated rows run on (nvgpu-lean's NVGPU_LEAN_GPU)."""
+EMULATED_SIZE = "large"
+"""The container an emulated row's task runs on: the emulator holds the device's whole state in the host's
+memory, the lane's process some 7.5 GiB at its peak (a two-H100 fit of the frontier decoder)."""
+EMULATED_SECONDS = 600.0
+"""An emulated row's weight before the fleet measured it (`emulated_entries`)."""
+
+
+def emulated_files() -> list[str]:
+    """The test files `EMULATED_LIST` names."""
+    path = Path(EMULATED_LIST)
+    if not path.is_file():
+        return []
+    lines = map(str.strip, path.read_text().splitlines())
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def emulated_rows(python: str, files: list[str]) -> dict[str, list[tuple[str, str]]]:
+    """Each of `files`' rows on emulated GPUs, as CI's GPU lane runs it (`lane_units`): the file's own, and
+    one for each process variant whose marked tests it holds (`<file>#@users`); none for no file, whose
+    collection would be every file's."""
+    rows: dict[str, list[tuple[str, str]]] = {name: [] for name in files}
+    for name, group, variant in (ci.lane_units(python, files).values() if files else ()):
+        rows[name].append((name, ci.varied(group, variant)))
+    return rows
+
+
+def emulated_entries(python: str, rows: Mapping[str, list[tuple[str, str]]], timings: dict,
+                     stamped: dict) -> list[dict]:
+    """Each file of `rows` (`emulated_rows`) a task of its own on emulated GPUs (`EMULATED_GPU`), which its
+    CPU tasks do not run (`plan`): CI's GPU lane over the file (`gpu-lane`), its rows recorded and reused on
+    the emulated GPU's class and the emulator's inputs (`lane_inputs`), run inside the pinned bundle
+    (tools/nvgpu_lean_run.sh), its kernels lifted onto the node's own GPU, on a node with a GPU to give it
+    (`gpu`), one such task a GPU. Its rows are the lane's of the file, which no other task of the plan
+    names."""
+    files = list(rows)
+    weights = ci.weights(files, timings, python)
+    command = ["env", f"NVGPU_LEAN_GPU={EMULATED_GPU}", "bash", "tools/nvgpu_lean_run.sh",
+               "python3", "tools/armada/ci.py", "gpu-lane", "--tests={tests}", "--out={out}",
+               "--cache={cache}", "--processes=1"]
+    return [{"name": f"{python}-emulated-{index}", "python": python, "tests": name, "split": "",
+             "rows": [ci.row(python, *row) for row in rows[name]],
+             "weight": weights.get(name) or EMULATED_SECONDS,
+             "gpu": 1, "size": EMULATED_SIZE, "command": command, **stamped}
+            for index, name in enumerate(files, start=1)]
 """The cache policies whose tasks run alike what they run (`keyed`): a cold plan's rows are looked up as
 under 'on' and none is kept, so each task runs the rows 'on' would run had it kept none."""
 
@@ -954,7 +1008,9 @@ def keyed(entries: list[dict]) -> list[dict]:
                     "cache": USED_ALIKE.get(cache, cache) if isinstance(cache, str) else cache,
                     "census": entry.get("census"),
                     # A site run inline draws and judges its row's every unit, a use apart from its judge's.
-                    **({"inline": True} if entry.get("inline") else {})}
+                    **({"inline": True} if entry.get("inline") else {}),
+                    # A row run on emulated GPUs, a use apart from its file's CPU tasks' (`emulated_entries`).
+                    **({"gpu": entry["gpu"]} if entry.get("gpu") else {})}
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return [{**entry, "key": key(entry)} for entry in entries]
 

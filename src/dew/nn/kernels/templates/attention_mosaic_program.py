@@ -55,7 +55,9 @@ from dew.nn.kernels.templates.attention import (
     PaddedCall,
     band_origins_of,
     bits_block_map,
+    bits_readers,
     bits_walk,
+    bits_words,
     block_map,
     differentiable,
     drops_in_place,
@@ -145,8 +147,11 @@ def backward_layouts(generation_name: str | None, dtype) -> tuple[mosaic.Family,
 
 def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[int], tuple | None],
                     producer: Callable[[], None], issued: Callable[[placed.Tcgen05Walked], None], *,
-                    reducer: Callable[[int], None] | None = None):
-    """Schedule backward roles (consumers, producer, and on role-placed families issuer/reducers)."""
+                    reducer: Callable[[int], None] | None = None, reader: Callable[[], None] | None = None,
+                    budget: tuple[float, int] | None = None):
+    """Schedule backward roles (consumers, producer, and on role-placed families issuer/reducers, and a
+    fused walk's dQ reader warpgroup, `reader`, at its `budget`: `dq_joined`'s weight, the lowered
+    warpgroup's floor)."""
     if not family.places_on_role:
         return family.scheduled(consumers, consumer, producer)
     walked = placed.walked(family)
@@ -155,17 +160,39 @@ def scheduled_roles(family: mosaic.Family, consumers: int, consumer: Callable[[i
         del index
         consumer(role)
 
-    joined = () if reducer is None else ((handoffs.REDUCER, consumers),)
-    bodies = {} if reducer is None else {handoffs.REDUCER.name: reducer}
+    weight, floor = (None, None) if budget is None else budget
+    joined = (dq_joined(reader is not None, weight)
+              + (() if reducer is None else ((handoffs.REDUCER, consumers),)))
+    bodies = ({} if reducer is None else {handoffs.REDUCER.name: reducer}) | (
+        {} if reader is None else {handoffs.DQ_READER.name: lambda index: reader()})
     return walked.scheduled(consumers, functools.partial(mosaic.per_role, roles=consumers, run=compute),
-                            producer, issuer=lambda: issued(walked), joined=joined, bodies=bodies)
+                            producer, issuer=lambda: issued(walked), joined=joined, bodies=bodies,
+                            floor=floor)
+
+
+def dq_joined(reads: bool, weight: float | None = None, registers: int | None = None) -> handoffs.Joined:
+    """The raised warpgroup a fused placed walk's launch joins where its dQ is read apart from its compute
+    warpgroups (`handoffs.DQ_READER`, `reads`), at `weight` and needing `registers` where its launch derives
+    them (`attention_mosaic_dkv.dq_reader_budget`), or none: the one value its schedule (`scheduled_roles`)
+    and its kernel's sizing (`_Backward.kernel`) read."""
+    if not reads:
+        return ()
+    role = handoffs.DQ_READER
+    if weight is not None:
+        role = dataclasses.replace(role, weight=weight, registers=registers)
+    return ((role, 1),)
 
 
 def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, ...], kept: tuple[int, ...]
                    ) -> dict:
-    """Product scratch dict for role-placed backward launches, or empty dict elsewhere."""
+    """Product scratch dict for role-placed backward launches, or empty dict elsewhere: `kept` each sum's
+    columns its walk could keep (dK's and dV's keys first, dQ's queries first), those it keeps taken (a pass
+    of a launch apart by output its one, `placed.by_output`)."""
     if not family.places_on_role:
         return {}
+    names = (placed.DK, placed.DV) if placed.walked(family).holds_keys else (placed.DQ,)
+    kept = tuple(columns for name, columns in zip(names, kept, strict=True)
+                 if name in placed.walked(family).kept_sums)
     return {"products": (family.consumers, fused, ((walked, dtype),), (walked, walked), kept)}
 
 
@@ -242,8 +269,22 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
     return backward_family(family, tiles)
 
 
+def assembled_registers(family: mosaic.Family) -> bool:
+    """Whether `family`'s forward registers are its assembler's to decide, no estimate proposing them
+    (`MosaicForward.held`; its certification refusing a spill, `legal`), as the backward's are: a tcgen05
+    family's, its products issued apart from its consumers, which raise their registers. Its estimate past
+    its budget refused a B200's gated d256 forward its chunks of two consumers (242 past 240), which compiled
+    spill-free and ran 3.39 ms against the 7.0 of the 32-column rows walk it took instead; a Hopper's holds
+    (its d256 walk past its estimate spills)."""
+    return family.budgets_registers and not family.issues_in_consumers
+
+
 def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Family:
-    """Specialize `family` for backward `tiles` when the smaller tile or shared-key slice is `< role_rows`."""
+    """Specialize `family` for backward `tiles` when the smaller tile or shared-key slice is `< role_rows`, or
+    where its step's register layout is its walked tile's (a walk staging its lefts,
+    `placed.Tcgen05PairedKeys64`: its collective layout a step's queries')."""
+    if isinstance(family, placed.Tcgen05Walked) and family.staged_lefts:
+        return _specialized_family(family, tiles.block_k, tiles.block_q)
     rows = min(tiles.block_q, tiles.block_k)
     cols = min(rows, tiles.block_k // tiles.consumers) if tiles.shared_keys else rows
     if cols >= family.role_rows:
@@ -358,6 +399,16 @@ def _tiles_relaunch(tiles: "Tiles") -> "Tiles":
         persistent=None, shared=(tiles.query_multiple, tiles.key_multiple))
 
 
+def rescues(dtype, accurate: bool | None = None) -> bool:
+    """Whether a forward of `dtype` operands rescues sums or folded logits past fp32's range
+    (`MosaicForward.rescued`): in the accurate form, the call's `accurate` where it states one (an
+    explicit flag `attention_route.run_forms` resolved), else the run's (`generation.numerics`), or of fp32
+    operands."""
+    if accurate is None:
+        accurate = generation.numerics().forms == "accurate"
+    return accurate or jnp.dtype(dtype).itemsize > 2
+
+
 @functools.lru_cache(maxsize=4096)
 def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
     block_q, block_k = tiles.dkv_blocks or (tiles.block_q, tiles.block_k)
@@ -365,7 +416,8 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
         block_q, block_k, tiles.dkv_stages or tiles.stages, tiles.dkv_consumers or tiles.consumers,
         tiles.fused, family=tiles.dkv_family or tiles.family,
         columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
-        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow)
+        staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow,
+        reader=tiles.reader, lowered=tiles.lowered, outputs=tiles.outputs)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -387,12 +439,22 @@ class BackwardTiles:
     dkv_blocks: tuple[int, int] | None = None
     dkv_stages: int | None = None
     dkv_columns: int | None = None
+    reader: int | None = None
+    """A fused placed dK/dV launch's dQ reader registers a thread (`attention_mosaic_dkv.dq_reader_budget`)
+    where certification climbed to them (`MosaicBackward.rungs`); its derivation's own where None."""
+    lowered: int | None = None
+    """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
+    where certification climbed to them; its derivation's own where None."""
+    outputs: bool = False
+    """Its dK/dV launch apart by output (`placed.by_output`): a pass of dK, its scores and
+    their cotangents issued ahead, then one of dV, its scores alone, each its sum's whole width in tensor
+    memory (a width-256 head's dK and dV together past it), in place of column launches each walking both."""
 
     @property
     def dq(self) -> "BackwardTiles":
         """A dQ kernel's static schedule is independent of dKV's layout overrides."""
         return dataclasses.replace(self, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
-                                   dkv_stages=None, dkv_columns=None)
+                                   dkv_stages=None, dkv_columns=None, outputs=False)
 
     @property
     def dkv(self) -> "BackwardTiles":
@@ -978,7 +1040,7 @@ def streams_operands(family: mosaic.Family) -> bool:
     producer role loads the streams (`Family.roles`: sm90's and sm100's rings) and the consumer reading the
     operands takes their slots. A family whose consumer issues every load (mma.sync's pipeline, a TPU
     core's, consumer-fed rings) reads them where its step does, as does one placing its products on a role
-    of their own (`places_on_role`), whose consumer takes no ring slot (`placed._PlacedSlots`): its issuer
+    of their own (`places_on_role`), whose consumer takes no ring slot (`placed.PlacedSlots`): its issuer
     empties the keys' and values' alone, so a ring of the operands would fill until it hung."""
     return not family.places_on_role and any(role.name == "producer" for role in family.roles(1).roles)
 
@@ -1180,7 +1242,10 @@ class _Spans(NamedTuple):
     block's walk's: None for a launch walking query blocks); with
     documents, the queries' and keys' ids (`[B, Qp]`, `[B, Kp]`) and the blocks' uniform ones (`query_doc`,
     `key_doc`); where a call's runs outgrow its walks' registers (`reads_bits`), its keys' bits, which the
-    walks read in place of the runs (`[B, W, Qp]`, `attention.key_bits`; its bounds then None)."""
+    walks read in place of the runs (`[B, W, Qp]`, `attention.key_bits`; its bounds then None); and where
+    a keys-first launch walks a program's readers indexed (`indexed_readers`), the query tiles each program
+    reads in order, `reader_walk` (`[B, programs * Qp // block_q]`), and their count, `reader_count`
+    (`[B, programs]`, `attention.bits_readers`): its walk steps those alone (`_Program.reader_walk`)."""
 
     start: jax.Array | None
     end: jax.Array | None
@@ -1198,6 +1263,8 @@ class _Spans(NamedTuple):
     walk_offset: jax.Array | None = None
     walk_count: jax.Array | None = None
     bits: jax.Array | None = None
+    reader_walk: jax.Array | None = None
+    reader_count: jax.Array | None = None
 
 
 def indexed_views(views: dict, tile: Callable | None) -> dict:
@@ -1446,7 +1513,7 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     # The bits cover every key tile's words, the last tile's past the call's keys (none set) too; a call
     # reading them passes its walks no bounds.
     batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
-    words = -(-call.key_rows // block_k) * block_k // 32 + 1
+    words = bits_words(-(-call.key_rows // block_k) * block_k)
     if call.bits is not None:
         bits = worded(call.bits, words)
     else:
@@ -1472,6 +1539,19 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
                   blocks.q_lo if readers else None, blocks.q_hi if readers else None,
                   call.query_ids, call.key_ids, blocks.query_doc, blocks.key_doc, walk_lo, walk_offset,
                   walk_count, bits)
+
+
+def indexed_readers(spans: _Spans | None, block_q: int, block_k: int, keys: int, walked: int
+                    ) -> _Spans | None:
+    """`spans` of a keys-first launch whose programs walk `walked` key blocks of `block_k` keys each, read by
+    its keys' bits (`_Spans.bits`), with each program's reading query tiles of `block_q` queries laid in order
+    (`_Spans.reader_walk`, `attention.bits_readers` over the call's `keys` key rows): its walk steps those
+    alone (`_Program.reader_walk`), never a tile between them no query of which sees a key of its blocks;
+    `spans` as they are where its walks read no bits (a call's runs' envelopes, `readers`)."""
+    if spans is None or spans.bits is None:
+        return spans
+    walk, count = bits_readers(spans.bits, block_q=block_q, block_k=block_k, keys=keys, walked=walked)
+    return spans._replace(reader_walk=walk, reader_count=count)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1721,6 +1801,16 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
         assert spans.q_lo is not None and spans.q_hi is not None, "a key block's walk reads its readers"
         return at(spans.q_lo, block), at(spans.q_hi, block), seen_whole
+
+    def reader_walk(self, program, spans: _Spans | None, row) -> tuple[jax.Array, Callable] | None:
+        """An indexed keys-first walk's steps for its `program` (batch row `row`): their count and the query
+        tile a step `index` reads, the program's reading tiles laid in order (`_Spans.reader_walk`,
+        `attention.bits_readers`); None where its steps are its readers' tiles (`readers`)."""
+        if spans is None or spans.reader_walk is None or spans.reader_count is None:
+            return None
+        tiles = spans.reader_walk.shape[1] // spans.reader_count.shape[1]
+        count = self._entry(spans.reader_count, program, row=row)
+        return count, lambda index: self._entry(spans.reader_walk, program * tiles + index, row=row)
 
     def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array | None] | None, lo, hi
                   ) -> tuple:

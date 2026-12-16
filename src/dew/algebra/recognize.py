@@ -52,6 +52,7 @@ from dew.nn.programs import (
     is_transparent_call,
     purely_called,
     read_by,
+    scan_counts,
 )
 from dew.nn.sharding import sequence_shards
 
@@ -1613,14 +1614,12 @@ def _recurrences(index: fusion.Index, place: int) -> Iterator[Candidate]:
             or len(equation.outvars) != 2
             or len(operands) != len(equation.invars)):
         return
-    ft_in, ft_out = equation.params.get("ft_in"), equation.params.get("ft_out")
-    if ft_in is None or ft_out is None:
-        return
-    consts_n, carry_n, xs_n = (len(group) for group in ft_in.elts)
-    carry_out_n, ys_out_n = (len(group) for group in ft_out.elts)
+    # Its groups by JAX's own declaration of them (`scan_counts`): a tuple of groups, or one tree, as
+    # a scan transposed from a reverse one declares its operands.
+    consts_n, carry_n = scan_counts(equation)
+    xs_n, ys_out_n = len(equation.invars) - consts_n - carry_n, len(equation.outvars) - carry_n
     length = equation.params["length"]
-    if (consts_n != 0 or carry_n != 1 or carry_out_n != 1 or ys_out_n != 1
-            or length < 1 or not 3 <= xs_n <= 5):
+    if consts_n != 0 or carry_n != 1 or ys_out_n != 1 or length < 1 or not 3 <= xs_n <= 5:
         return
     scan_body = equation.params["jaxpr"]
     inner = scan_body.jaxpr

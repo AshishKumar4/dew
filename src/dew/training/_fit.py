@@ -529,6 +529,11 @@ class FitRun:
     (`dew.training._written.read_taken`)."""
     scored: frozenset[str] = frozenset()
     """The suites `evaluation` scored at its step, which a run whose stream ends there scores once."""
+    evaluation_failures: list[int] = dataclasses.field(default_factory=list)
+    """The steps whose midway evaluation failed and the run trained past, unscored (`Evaluator.midway`)."""
+    warm_failed: Callable[[], None] | None = None
+    """A validation warm's failure the run trains past (`Evaluator.warmed`), said where the run next waits for
+    its evaluations (`wait_for_evaluation`), on every process alike, as a midway evaluation's is."""
     saved: tuple[int, frozenset[str]] | None = None
     """The step this fit's latest checkpoint saved between steps and the scores it recorded, which a stream
     ending past it publishes the rest of at the run's last step (`Checkpoints.scored`, row 15994); None
@@ -630,14 +635,18 @@ class FitRun:
 
     def wait_for_evaluation(self, interval: Interval | None = None) -> None:
         warm = self.startup.warm
-        if warm.pending is None:
-            return
-        before = warm.waiting
-        warm.finish()
-        waited = warm.waiting - before
-        self.other += waited
-        if interval is not None:
-            interval.compiling += waited
+        if warm.pending is not None:
+            before = warm.waiting
+            warm.finish()
+            waited = warm.waiting - before
+            self.other += waited
+            if interval is not None:
+                interval.compiling += waited
+        if (failed := self.warm_failed) is not None:
+            # A failed warm said past the devices' answer (`Evaluator.warmed`), outside the run's steps.
+            self.warm_failed, began = None, time.perf_counter()
+            failed()
+            self.other += time.perf_counter() - began
 
     def open_window(self, profile: ProfileWindow | None, profiler: Profiler | None, seen: int,
                     compiled: bool) -> None:

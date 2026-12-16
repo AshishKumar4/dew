@@ -11,7 +11,7 @@ import functools
 import math
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, NamedTuple, Self
+from typing import Any, ClassVar, NamedTuple, Self
 
 import jax
 from jax import lax, numpy as jnp
@@ -42,6 +42,7 @@ from dew.nn.kernels.templates import (
     product,
     report,
     resources,
+    sass,
     swizzling,
 )
 from dew.nn.kernels.templates.bodies import role_waited
@@ -103,7 +104,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
-                   out_type=out_type)
+                   out_type=out_type, took=took)
 
 
 def model_declared(model_flops: int | None) -> dict[str, str]:
@@ -113,9 +114,11 @@ def model_declared(model_flops: int | None) -> dict[str, str]:
 
 
 def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | None = None, *,
-            moves: bool = True, out_type=None) -> Callable:
+            moves: bool = True, out_type=None, took: str | None = None) -> Callable:
     """Keep the call's metadata and role budget with its launch. In-place updates of two
-    equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180)."""
+    equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180). The roles its
+    schedule moves registers for (`bodies.MOVED`) are its kernel's, by its traced name `took`
+    (`sass.moved_roles`)."""
     declared = model_declared(model_flops)
 
     def launch(*operands):
@@ -127,8 +130,13 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
                              "into one ref (`stacked.zeros`)")
         stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
         metadata = set_xla_metadata(**stated) if stated else contextlib.nullcontext()
-        with metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves):
-            return built(*operands)
+        moved: dict[int, set[str]] = {}
+        with (metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves),
+              _records.scoped(bodies.MOVED, moved)):
+            made = built(*operands)
+        if moved and took is not None:
+            sass.moved_roles(took, moved)
+        return made
 
     return launch
 
@@ -153,7 +161,8 @@ class Exchange:
         plgpu.barrier_arrive_and_wait(self.staged)
 
 
-_STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
+_STAGING: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("staging", default=False))
 """Whether a consumer's staged tiles are stored unpublished (`Family.staged_together`)."""
 
 
@@ -165,7 +174,7 @@ def issuing() -> None:
                          "published")
 
 
-ROLE: contextvars.ContextVar[int] = contextvars.ContextVar("role", default=0)
+ROLE: contextvars.ContextVar[int] = _cache.outside_pricing(contextvars.ContextVar("role", default=0))
 """The consumer role a program's code is built for (`per_role`'s static index, the first where one role
 runs): the role's own share of what the program holds a role each (`Issuer.product_scratch`)."""
 
@@ -414,7 +423,7 @@ class Issuer[Accumulator](abc.ABC):
     Generic in the accumulator its products issue into in place (`Accumulator`: a warpgroup accumulator ref,
     or a register array)."""
 
-    name: str
+    name: ClassVar[str]
     """The family's name (`bundles.named`), which its refusals state."""
 
     rows: int
@@ -1428,7 +1437,7 @@ class Transport[Allocated, Opened](abc.ABC):
     the issuer's home (`accumulated`, `settled`). Generic in its streams' allocations (`Allocated`,
     `streams`') and its opened streams (`Opened`, `opened`'s)."""
 
-    name: str
+    name: ClassVar[str]
     """The family's name (`bundles.named`), which its refusals state."""
 
     bounded_loads: bool
@@ -1498,6 +1507,15 @@ class Transport[Allocated, Opened](abc.ABC):
     """Whether the warpgroup loading its rings gathers a step's rows from a table (a gathered stream's `Rows`
     of one row: `gathered.Ring`, its threads' cp.async copies; a ring family's producer, or a consumer that
     feeds its rings; mma.sync's one warpgroup beside its pipeline, `mosaic_sm80._Gathered`)."""
+
+    bounds_entries: bool = False
+    """Whether its gathered rings read a step's table entries within the table (`rings.Rows.window`, an entry
+    past it read at its last, each entry's run its quotient by its slots, `rings.Rows.slots`): tcgen05's load
+    warps' (`gathered.Committed`), so a gather's table reaches its launch as given
+    (`mosaic_gpu._row_table`). Not cp.async's producers (`gathered.Ring`, mma.sync's walk), whose threads
+    index plain loads at their rows' entries, a clamp and a quotient each beside its copies: an H100's
+    gathered input gradient's producer spilled past setmaxnreg's least with one; their tables extended to
+    every tile's rows."""
 
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
@@ -2129,6 +2147,7 @@ class Turns(NamedTuple):
         pl.when(self.consumer == next_consumer)(self.take)
 
 
+@dataclasses.dataclass(frozen=True)
 class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allocated, Opened]):
     """An instruction family's bundle (design §6, one mainloop per overlap structure): an issuer and its
     accumulator home (`Issuer`) composed with an execution policy (`Transport`), so a mainloop holds no
@@ -2139,9 +2158,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     step, shared memory, tiles' column unit and depths, a register value's way to a product (`staged`) and the
     programs a multiprocessor holds (`programs`). Generic in its streams' allocations (`Allocated`,
     `streams`'), its opened streams (`Opened`, `opened`'s) and the accumulator its products issue into in
-    place (`Accumulator`: a warpgroup accumulator ref, or a register array)."""
+    place (`Accumulator`: a warpgroup accumulator ref, or a register array). A record of its fields, which
+    only a family made from another holds (`mosaic_sm100.Tcgen05Rings`' turns): stated by its class and
+    them (`dew._stated`), so a span closing over one is keyed, where each was traced again at every call."""
 
-    name: str
+    name: ClassVar[str]
 
     def kernel(self, entry, *, out_type, grid: tuple, grid_names: tuple, consumers: int,
                interpret: bool, approx_math: bool = True, name: str | None = None,
@@ -2188,7 +2209,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         loads (ns-regs: a 32-element depth vector on sm86 failed to cast to the 64-row layout)."""
         return 1 if self.copies_vectors else self.role_rows
 
-    consumers: int
+    consumers: ClassVar[int]
     """The compute roles a program may take (sm90 two warpgroups, sm80 one)."""
 
     @property
@@ -2310,13 +2331,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         return into
 
     def programs(self, consumers: int, registers: int | None = None, producer: int | None = None,
-                 joined: handoffs.Joined = ()) -> int:
+                 joined: handoffs.Joined = (), moves: bool | None = None) -> int:
         """The most programs of one launch a multiprocessor's registers hold at once, each `consumers`
         consumer roles holding `registers` (None: the family's budget, `registers`) beside a producer
         lowered to `producer`: at warpgroup MMA's budget, one, its consumers raised to the register file's
         share beside its producer (`resources.raised_registers`). Each stages its share of the
-        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many."""
-        return resources.register_programs(self, consumers, registers, producer, joined)
+        multiprocessor's shared memory (`resources.program_shared`), which may hold no tile at that many;
+        `moves` the launch's register moves where it forces them (`resources.register_model`)."""
+        return resources.register_programs(self, consumers, registers, producer, joined, moves)
 
     def fixed_up(self, summed, partials, ready, program, first, gathered, store,
                  combine=operator.add, firsts=None, slot=None, exchange=None) -> None:

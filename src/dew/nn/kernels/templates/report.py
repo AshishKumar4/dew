@@ -61,17 +61,11 @@ if TYPE_CHECKING:
     from dew.nn.kernels.templates.resources import RegisterModel
     from dew.nn.kernels.tuning import KernelOp
 
-SHARED_REFUSED = re.compile(r"Shared memory size limit exceeded: requested (\d+)")
-"""XLA's refusal of a program one of whose Triton kernels asks more shared memory than a block holds,
-which names no kernel (`shared_asked`)."""
-
-
-def shared_asked(error: BaseException) -> int | None:
-    """The shared bytes a Triton kernel of a program XLA refused asked past a block, or None where `error`
-    is not that refusal: the one reading of XLA's text (`kept`, `tuning`'s fitting, the compile-only
-    harness)."""
-    asked = SHARED_REFUSED.search(str(error))
-    return None if asked is None else int(asked.group(1))
+def shared_asked(payloads: Mapping[str, bytes]) -> int | None:
+    """The shared bytes a Triton kernel of a program XLA refused asked past a block, read from its error's
+    `payloads` (`JaxRuntimeError.payloads`, `compiling.resource_asked`), or None where they state no such
+    refusal; never its message's text (`kept`, `tuning`'s fitting, the compile-only harness)."""
+    return compiling.resource_asked(payloads, "SHARED_MEMORY_BYTES")
 
 
 _log = logging.getLogger("dew.kernels")
@@ -406,9 +400,11 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     capacities of the `target` it is for that size its generated program (None for no GPU's). Clock rates
     are not code inputs once its config is chosen: an attached device and its compile-only target may
     report different rates while emitting exactly that config. Built once a kernel call's making for the
-    op and the arguments as described (`tuning.once_a_call`: a derivation reads it at each config it weighs),
-    keyed by that description, never by the bound arguments, whose arrays are a trace's tracers and which
-    take no weak reference: its arguments held no longer."""
+    op and the arguments (`tuning.once_a_call`: a derivation reads it at each config it weighs, under each
+    weighing's collection, which it reads none of), held by the arguments' own mapping, which takes a weak
+    reference where the bound arguments take none (slots): its tracers held no longer than the trace. Each
+    read described the arguments and printed them before the call's table was read: a cold MLA step's
+    derivations described 1.1M arguments (23 s of its 194 s)."""
     def described(name, value):
         if name in op.HOOKS:
             return op.identified(name, value)
@@ -418,9 +414,10 @@ def _identity(op, arguments: "tokamax.BoundArguments", target: "targets.GpuTarge
     from dew.nn.kernels import tuning
 
     hardware = _hardware(target)
-    named = tuple((name, described(name, value)) for name, value in sorted(arguments.arguments.items()))
-    return tuning.once_a_call(op, ("launch identity", hardware, repr(named)),
-                              lambda: repr((hardware, tuning._identity(op), named)))
+    given = arguments.arguments
+    return tuning.once_a_call(given, ("launch identity", id(op), hardware), lambda: repr((
+        hardware, tuning._identity(op), tuple((name, described(name, value)) for name, value in sorted(
+            given.items())))), recorded=False)
 
 
 def _hardware(target: "targets.GpuTarget | None") -> tuple:
@@ -1331,12 +1328,12 @@ def _certifying_key(op, arguments: "tokamax.BoundArguments", config: Hashable) -
 
 def _stored_certification(op, arguments: "tokamax.BoundArguments", key: tuple, device) -> tuple:
     """The key the launch certified as `key` keeps its verdict under for `device`'s generation, and that
-    verdict where its store holds one (`tuning.stored_verdict`), else None."""
-    from dew.nn.kernels import tuning
+    verdict where its store holds one (`verdict_store.stored_verdict`), else None."""
+    from dew.nn.kernels import verdict_store
 
     target = verdict_target(device)
     stored = _verdict_key(key[0], key[1], key[4], op_provenance(op, arguments.arguments), target)
-    return stored, None if stored is None else tuning.stored_verdict(target, stored)
+    return stored, None if stored is None else verdict_store.stored_verdict(target, stored)
 
 
 def refused_before(op, arguments: "tokamax.BoundArguments", config: Hashable) -> tuple["Binary", ...]:
@@ -1517,9 +1514,9 @@ def _published(target: str, keys: tuple[str | None, ...], measured: dict) -> dic
     """`measured`, a launch's kernels as certified, stored for `target` under each of `keys` stated (its
     tree's, its kernels' IR's), never another key's held verdict: a tree's refusal under the IR key refuses
     every tree of that IR unassembled (row 15489). It takes a refusal any key holds, else its first key's."""
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
-    held = [tuning.store_verdict(target, key, measured) for key in keys if key is not None]
+    held = [verdict_store.store_verdict(target, key, measured) for key in keys if key is not None]
     refusing = [each for each in held if any(binary.refused for _, binary in each.values())]
     return (refusing or held or [measured])[0]
 
@@ -1534,8 +1531,8 @@ def _outcome(key: tuple, found: Certification) -> tuple["Binary", ...]:
 
 def verdict_target(device) -> str:
     """The compile target whose verdicts a certification on `device` stores and reads
-    (`tuning.stored_verdict`): its generation (`generation.device_target`), not its GPU model, since the
-    generation names what the assembler builds a launch's kernels for, the verdict's one hardware input.
+    (`verdict_store.stored_verdict`): its generation (`generation.device_target`), not its GPU model, since
+    the generation names what the assembler builds a launch's kernels for, the verdict's one hardware input.
     An H100, a GH200 and a compile-only H100 share sm90's, so a build certifying for a compile-only GPU
     stores the verdicts a run on its GPU reads."""
     return generation.device_target(device).generation
@@ -1543,8 +1540,8 @@ def verdict_target(device) -> str:
 
 def _lowered_verdict_key(calls) -> str | None:
     """What decides a lowered launch's certification on a GPU model, as its stored verdict's key once lowered
-    (`tuning.stored_verdict`): each Mosaic GPU and Pallas-Triton kernel it compiles by name, IR digest and
-    config, the installed JAX, jaxlib and CUDA plugins whose compiler assembles them
+    (`verdict_store.stored_verdict`): each Mosaic GPU and Pallas-Triton kernel it compiles by name, IR digest
+    and config, the installed JAX, jaxlib and CUDA plugins whose compiler assembles them
     (`dew._builds.installation`), its kernels' kinds' assemblers (`assemblers.named`: another ptxas's spills
     and serialized products are another verdict) and the environment a kernel's compile reads
     (`_keyed_environment`); the store's file names the GPU model. Its kernels decide its verdict, not the Dew
@@ -1628,7 +1625,7 @@ def _keyed_environment() -> dict[str, str]:
 def _verdict_key(identity: str, config: Hashable, reverse: bool, provenance: frozenset[str] | None,
                  target: str) -> str | None:
     """What decides a launch's certification for a compile target (`verdict_target`'s `target`,
-    `tuning.stored_verdict`) before it traces: its code's provenance, as a stored decision's
+    `verdict_store.stored_verdict`) before it traces: its code's provenance, as a stored decision's
     (`stored_key`), what a stored verdict states (`_verdict_fields`), and a CUDA target's assemblers of
     either kind of kernel its launch may compile (`assemblers.named`); another target's names none, a TPU's
     read on an install with no Mosaic GPU binding. Each is read only where the installation is sealed; None
@@ -1808,12 +1805,12 @@ _ASSEMBLING = _cache.untraced(contextvars.ContextVar("assembling_mosaic", defaul
 def _assembled_launch(lowered: jax.stages.Lowered, device) -> tuple[dict, str | None, bool]:
     """Read the lowered kernels' verdict, or assemble them under the active judge. A replay and a
     standalone trace share the same IR key even when their enclosing programs differ."""
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
     from dew.nn.kernels.lowered import kernel_calls
 
     calls = kernel_calls(lowered, unrun=True)
     key = _lowered_verdict_key(calls)
-    if key is not None and (verdict := tuning.stored_verdict(verdict_target(device), key)) is not None:
+    if key is not None and (verdict := verdict_store.stored_verdict(verdict_target(device), key)) is not None:
         return verdict, key, True
     modules = kernel_modules(calls)
     triton = {call.name for call in calls if call.kind == "triton"}
@@ -1933,7 +1930,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
         with compiling.kernels_read():
             thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
-        if (asked := shared_asked(error)) is None:
+        if (asked := shared_asked(error.payloads)) is None:
             raise
         for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
             for name in names:
@@ -2374,7 +2371,7 @@ def _held(found: list, program: jax.stages.Lowered) -> None:
     compile's acceptance, which no later process compiles again to write back (`certified` reads a stored
     verdict first). A later process's derivation refuses the config at trace, no program compiled and
     relowered to learn it again."""
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
     from dew.nn.kernels.lowered import kernel_calls
 
     device = _certifying_device()
@@ -2391,7 +2388,7 @@ def _held(found: list, program: jax.stages.Lowered) -> None:
     target = verdict_target(device)
     for (identity, config, reverse, provenance), kernels in verdicts.items():
         if (key := _verdict_key(identity, config, reverse, provenance, target)) is not None:
-            tuning.store_verdict(target, key, kernels)
+            verdict_store.store_verdict(target, key, kernels)
 
 
 def _launches(program: jax.stages.Lowered) -> set[tuple[str, Hashable]]:

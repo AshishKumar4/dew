@@ -18,7 +18,7 @@ from dew._rime.op_work import eight
 from dew.nn.kernels.templates import axes
 
 from . import generation, targets, tuning
-from .grouped_launch import INTERPRETED, _gradient_sides, _GroupedLaunch, _product_sides, walked_rows
+from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_rows
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
@@ -90,6 +90,39 @@ def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.W
     return cost.repeated(work, 1 / (rows * columns))
 
 
+def _held_tiles(hooks: Hooks) -> int | None:
+    """The most tiles a launch's prologue holds at once (`hooks.held_tiles`: each side tile read at its first
+    use, `hooks.lazily_called`), traced at the tile its launch's key traces it at (`TRACED_TILE`), once a
+    kernel call's making; None where no tile calls it (`locality.tile_callable`)."""
+    from dew.nn import programs
+
+    from .grouped_launch import hook_operands
+    from .templates.gemm.hooks import held_tiles
+    from .templates.gemm.locality import tile_callable
+    from .templates.hooks import TRACED_TILE
+
+    if hooks.prologue is None or not tile_callable(hooks.prologue):
+        return None
+
+    def counted() -> int:
+        hook = hooks.before()
+        with programs.meshless():
+            return held_tiles(hook, hook_operands(hook, hooks.prologue_axes, hooks.prologue_dtypes, 1,
+                                                  TRACED_TILE))
+
+    return tuning.once_a_call(hooks, ('held tiles',), counted)
+
+
+def _rows_bytes(ba) -> int:
+    """The bytes an element of a call's rows moves from device memory: its tokens' and each of its
+    prologue's side tiles' along its rows and depth (a parted prologue's further ranges, a gated one's other
+    half), loaded beside them a step at a time; a side vector's a share of a row's, priced none."""
+    from .templates.axes import held as held_axes
+
+    sides = zip(ba.arguments.get('prologue_operands', ()), ba.arguments['hooks'].prologue_axes, strict=True)
+    return jnp.dtype(ba.arguments['tokens'].dtype).itemsize + sum(
+        jnp.dtype(side.dtype).itemsize for side, side_axes in sides if len(held_axes(side_axes)) > 1)
+
 
 def _stored_bytes(ba, rows: int, width: int) -> float:
     """The bytes a product's epilogue moves an element of its `rows` x `width` output
@@ -109,6 +142,35 @@ def _matrix_extents(ba) -> tuple[int, int]:
     kernel, transposed = ba.arguments['kernel'], ba.arguments['trans_rhs']
     depth, width = (kernel.shape[2], kernel.shape[1]) if transposed else kernel.shape[1:]
     return depth, width + sum(each.shape[1 if transposed else 2] for each in ba.arguments.get('beside') or ())
+
+def _part(axis) -> str:
+    """The axis a padded extent's key is of: a matrix's own width beside others' (`('width', part)`, `beside`)
+    is a width, a chained product's own depth (`('depth', part)`, `chained`) a depth, each padded in its
+    units."""
+    return axis[0] if isinstance(axis, tuple) else axis
+
+
+def _width(extents: Extents, default: int) -> int:
+    """A call's width among its padded `extents`: its own, else its matrices' side by side together (each
+    `('width', part)`), else `default`."""
+    if 'width' in extents:
+        return extents['width']
+    parts = [extent for axis, extent in extents.items() if isinstance(axis, tuple) and axis[0] == 'width']
+    return sum(parts) if parts else default
+
+
+def _beside_widths(widths: tuple[int, ...], config: tiling.Tiles, dtype, target) -> tuple[int, ...]:
+    """Matrices side by side of `widths` as a launch at `config` runs them: each padded to whole column tiles
+    of its own (`pricing.tile_columns`), so no tile reads or stores another's columns (`beside.refusal`)."""
+    from .templates.gemm import pricing
+
+    columns = pricing.tile_columns(config, pricing.family_of(config, dtype, target))
+    return tuple(axes.whole(width, columns) for width in widths)
+
+
+Extents = dict[str | tuple[str, int], int]
+"""A call's padded extents (`_padded_extents`), by axis: its depth and width, each matrix's own width
+beside others' (`('width', part)`), or each chained product's own depth (`('depth', part)`)."""
 
 _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict | tuple"]
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
@@ -146,6 +208,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
     K_MAJOR: ClassVar[bool] = False
     """Whether its operands lie rows-contiguous, step-scaled (`MosaicStepScaledTgmm`): whole steps of one
     group, nothing staged to rewrite."""
+    BLOCK_SCALED: ClassVar[bool] = False
+    """Whether its kernel streams a block-scaled product's block scales beside its rings (`MosaicMxGmm`,
+    `MosaicMxTgmm`); a rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
     FP8: ClassVar[bool] = False
     """Whether the launch multiplies FP8 operands (`_fp8`): a forward product's alone."""
     STEPS: ClassVar[tuple[int, ...] | None] = None
@@ -396,21 +461,27 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates import resources
         from .templates.axes import held as held_axes
         from .templates.gemm import pricing
+        from .templates.gemm.locality import effective_hooks
 
         hooks, formed = ba.arguments['hooks'], self._formed(ba)
         if hooks.prologue is None and formed is None:
             return 0
-        tiles = sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
+        # Its tile and side tiles, as many as its program holds at once where fewer (`_held_tiles`: a sum of
+        # many ranges, each read at its first use).
+        tiles = 1 + sum(len(held_axes(axes)) > 1 for axes in hooks.prologue_axes)
+        tiles = min(tiles, _held_tiles(effective_hooks(ba)) or tiles)
         stored = jnp.dtype(ba.arguments['tokens'].dtype).itemsize if formed is None else 2 * formed
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         rewritten = self._prologue_rewritten(ba, family)
-        share = (family.rewriting.role_rows if rewritten else config.share) * config.block_k
+        # A role's rows of the stage at a time: a product's `[rows, depth]`, a gradient's `[rows, width]`.
+        share = (family.rewriting.role_rows * (config.block_m if self.STAGED_ROWS else config.block_k)
+                 if rewritten else config.share * config.block_k)
         in_flight = 0 if self.STAGED_ROWS or rewritten or formed is not None else family.in_flight
         # A family whose products read registers casts the result into its left operand's fragments
         # (`MmaIssuer._left`) beside the result itself: a cast forward on sm80 at 64 x 128 x 64 spilled under
         # a cap its model, without the cast's copy, held enough.
         copies = 1 + in_flight + (family.operands_in_registers and not self.STAGED_ROWS)
-        return -(-share * ((1 + tiles) * 4 + copies * stored) // (4 * resources.THREADS))
+        return -(-share * (tiles * 4 + copies * stored) // (4 * resources.THREADS))
 
     def _epilogue_registers(self, ba, config: tiling.Tiles, stored: tuple, target=None) -> int:
         """The epilogue's values beyond the mainloop's held set, delegated to `pricing.epilogue_registers`
@@ -992,12 +1063,16 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                 or self._prologue_rewritten(ba, family))
 
     def _prologue_rewritten(self, ba, family: mosaic.Family) -> bool:
-        """Whether a product's prologue rewrites its rows stage in `family`'s own role
-        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup); a kernel gradient's prologue, whose
-        consumers prepare their halves of each step's rows (`STAGED_ROWS`), never."""
+        """Whether the launch's prologue rewrites its rows stage in `family`'s own role: a product's
+        (`mosaic_gpu.prologue_rewritten`: tcgen05's rewriting warpgroup), a kernel gradient's where that role
+        rewrites its stage (`mosaic_gpu.rewrites`, `mosaic_tgmm._role_prologue`), its consumers preparing
+        their halves of each step's rows elsewhere."""
         from .templates.gemm import mosaic_gpu
 
-        return not self.STAGED_ROWS and mosaic_gpu.prologue_rewritten(family, ba.arguments['hooks'].prologue)
+        prologue = ba.arguments['hooks'].prologue
+        if self.STAGED_ROWS:
+            return prologue is not None and mosaic_gpu.rewrites(family, self.K_MAJOR, self.unstaged(ba))
+        return mosaic_gpu.prologue_rewritten(family, prologue)
 
     def unstaged(self, ba) -> bool:
         """Whether a kernel gradient's rows stage is read as loaded (`mosaic_tgmm.rows_unstaged`): a dense
@@ -1027,8 +1102,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         stored = _stored_dtypes(ba)
         read = read_out(family, (config.share, width), stored, quantized.forms_of(hooks.out_forms, stored),
                         config.staging, hooks.after()).columns or family.chunk_columns(width)
-        role_rows = family.rewriting.role_rows if self._prologue_rewritten(ba, family) else config.share
-        before = (config.block_k, config.share) if self.STAGED_ROWS else (role_rows, config.block_k)
+        rewritten = self._prologue_rewritten(ba, family)
+        role_rows = family.rewriting.role_rows if rewritten else config.share
+        # The tile a prologue sees: a consumer's depth half of a kernel gradient's stage, or its role's rows.
+        before = (((role_rows, config.block_m) if rewritten else (config.block_k, config.share))
+                  if self.STAGED_ROWS else (role_rows, config.block_k))
         return dense_fits(hooks, before, (config.share, read))
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
@@ -1182,35 +1260,55 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return type(ba)(ba.op, {**ba.arguments, **padded})
 
     def _aligned_extents(self, ba, family: mosaic.Family, target, *, config: tiling.Tiles | None
-                         ) -> tuple[dict[str, int], dict[str, int]]:
+                         ) -> tuple[Extents, Extents]:
         """The call's depth and width (`_padded_extents`) and the extents `_aligned` pads to (also used
         to size split partials in `MosaicGmm._slice_bytes`): in whole units of `family`'s tiles unless
         `config` runs the last step or column tile partial (`_partial_axes`); every axis whole given no
-        tile (`_aligned`'s).
-        Chained products' depths run as bound."""
+        tile (`_aligned`'s). Chained products' depths each whole steps of the widest a tile takes."""
         extents, whole = self._whole_extents(ba, family)
-        if ba.arguments.get('chained'):
-            # Chained products meet at whole steps (`chained_refusal`): their depths run as bound, neither
-            # padded nor partial, so selection and the launch judge the same operands (a first
-            # depth of 80 padded to 128 was once derived on, and refused as bound).
-            whole = {**whole, 'depth': extents['depth']}
+        if config is not None and (parts := [axis for axis in extents
+                                             if isinstance(axis, tuple) and axis[0] == 'width']):
+            # Matrices side by side each its own width in whole column tiles of `config`'s (`_beside_widths`).
+            padded = _beside_widths(tuple(whole[axis] for axis in parts), config, self._operand_dtype(ba),
+                                    target)
+            whole = {**whole, **dict(zip(parts, padded, strict=True))}
+        chained = bool(ba.arguments.get('chained'))
+        if chained:
+            # Chained products meet at whole steps (`chained_refusal`): each product's depth padded to whole
+            # steps of the widest a tile takes (`_chained_step`), whatever the tile, never partial, so the
+            # derivation, selection and the launch read one call (a hyper-connection's 4-deep inject beside
+            # its down; a first depth of 80 padded to 128 was once derived on, and refused as bound).
+            step = self._chained_step(ba, family, self._operand_dtype(ba))
+            whole = {**whole, **{axis: axes.whole(extents[axis], step) for axis in extents
+                                 if _part(axis) == 'depth'}}
         if whole == extents or config is None:
             return extents, whole
         depth_partial, width_partial = self._partial_axes(ba, family, target, config)
-        partial = {'depth': depth_partial, 'width': width_partial}
+        partial: dict[str | tuple[str, int], bool] = {'depth': depth_partial and not chained,
+                                                      'width': width_partial}
         return extents, {axis: extent if partial.get(axis) else whole[axis]
                          for axis, extent in extents.items()}
 
-    def _whole_extents(self, ba, family: mosaic.Family) -> tuple[dict[str, int], dict[str, int]]:
+    def _chained_step(self, ba, family: mosaic.Family, dtype) -> int:
+        """The widest step a tile of the call takes on `family` (its own steps, `_step_sizes`, else the
+        family's): each chained product's depth padded to whole such steps, which every tile's step
+        divides."""
+        return max(self._step_sizes(ba) or family.depths(dtype))
+
+    def _whole_extents(self, ba, family: mosaic.Family) -> tuple[Extents, Extents]:
         """The call's depth and width (`_padded_extents`) and each in whole units of `family`'s tiles, as
         `_aligned` pads them: its depth to the least step (`_depth_unit`), its width to whole column units
         and whole units of the call's column vectors (`_vector_units`: an mma.sync bias's 64, where its
-        column unit is 32; a 200-wide input gradient padded to 224 took no tile)."""
+        column unit is 32; a 200-wide input gradient padded to 224 took no tile); a block-scaled call's to
+        its scales' tiles (128s, as `formats.scales_in_tiles` pads them, row 16994)."""
+        from .templates import mosaic_sm100
         dtype = self._operand_dtype(ba)
         width_unit = math.lcm(family.column_unit(dtype), self._vector_units(ba, family)[1])
         units = {'depth': self._depth_unit(ba, family, dtype), 'width': width_unit}
+        if self.BLOCK_SCALED:
+            units = {axis: math.lcm(unit, mosaic_sm100.BLOCK_SCALED_COLUMNS) for axis, unit in units.items()}
         extents = self._padded_extents(ba)
-        return extents, {axis: axes.whole(extent, units[axis]) for axis, extent in extents.items()}
+        return extents, {axis: axes.whole(extent, units[_part(axis)]) for axis, extent in extents.items()}
 
     def _partial_axes(self, ba, family: mosaic.Family, target, config: tiling.Tiles) -> tuple[bool, bool]:
         """Whether `config` runs the call's last step and column tile partial rather than padded
@@ -1223,7 +1321,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The unit the call's depth takes (`_aligned`)."""
 
     @abc.abstractmethod
-    def _padded_extents(self, ba) -> dict[str, int]:
+    def _padded_extents(self, ba) -> Extents:
         """The call's depth and width, as `_aligned` pads them."""
 
     @abc.abstractmethod
@@ -1332,8 +1430,6 @@ class MosaicGmm(_Mosaic):
     FP8: ClassVar[bool] = True
     STEP_SCALED: ClassVar[bool] = False
     """Whether its kernel streams a step's rows' scales beside its ring (`MosaicStepScaledGmm`)."""
-    BLOCK_SCALED: ClassVar[bool] = False
-    """Whether its kernel streams an MX product's block scales beside its rings (`MosaicMxGmm`)."""
 
     @property
     def _scaled(self) -> bool:
@@ -1429,6 +1525,9 @@ class MosaicGmm(_Mosaic):
 
         depth, width = _matrix_extents(ba)
         family = pricing.family_of(config, self._operand_dtype(ba), target)
+        if ba.arguments.get('chained'):
+            # Chained products' depths each padded to whole steps (`_aligned_extents`).
+            depth = axes.whole(depth, self._chained_step(ba, family, self._operand_dtype(ba)))
         columns = pricing.tile_columns(config, family)
         depth_whole, width_whole = depth % config.block_k == 0, width % columns == 0
         if depth_whole and width_whole:
@@ -1497,9 +1596,10 @@ class MosaicGmm(_Mosaic):
             return any(len(axes) > 1 and axis in axes for axes in axes_of[:len(operands)])
 
         outputs = _stored_dtypes(ba)
+        # Rows in column ranges (`Hooks.ranges`) take whole steps: a partial last one would read the next.
         depth_partial = (rows_of(depth, tokens.dtype, *((kernel.dtype,) if trans_rhs else ()))
                          and not tiled(ba.arguments['prologue_operands'], hooks.prologue_axes, 'depth')
-                         and ba.arguments.get('gather') is None)
+                         and ba.arguments.get('gather') is None and hooks.ranges == 1)
         width_partial = (rows_of(width, *outputs, *(() if trans_rhs else (kernel.dtype,)))
                          and not tiled(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                        'columns')
@@ -1545,13 +1645,26 @@ class MosaicGmm(_Mosaic):
         return type(aligned)(aligned.op, {**aligned.arguments, 'hooks': masked, 'prologue_operands': (
             *aligned.arguments['prologue_operands'], valid)})
 
-    def _padded_extents(self, ba) -> dict[str, int]:
-        # A packed, step-scaled or block-scaled matrix's layout is its own: such a call is not padded.
-        if self._scaled:
+    def _padded_extents(self, ba) -> Extents:
+        # A packed or step-scaled matrix's layout is its own: such a call is not padded. A block-scaled one's
+        # codes are, their scales' tiles padded alike (`_whole_extents`).
+        if self._scaled and not self.BLOCK_SCALED:
             return {}
         depth, width = _matrix_extents(ba)
-        # Matrices side by side are each whole column tiles (`_takes_beside`): their depth alone padded.
-        return {'depth': depth} if ba.arguments.get('beside') else {'depth': depth, 'width': width}
+        if ba.arguments.get('beside'):
+            # Matrices side by side each its own width (`_beside_widths`), their depth the call's.
+            return {'depth': depth, **{('width', at): each for at, each in enumerate(self._widths(ba))}}
+        # Chained products each their own depth (`_aligned_extents`), their width the call's.
+        chained: tuple = ba.arguments.get('chained') or ()
+        return {'depth': depth, 'width': width,
+                **{('depth', at): product[0].shape[1] for at, product in enumerate(chained, 1)}}
+
+    @staticmethod
+    def _widths(ba) -> tuple[int, ...]:
+        """The widths of the call's matrix and of each matrix side by side with it (`gmm_call`'s `beside`), as
+        each lies (`trans_rhs`'s `[width, depth]`)."""
+        dim = 1 if ba.arguments['trans_rhs'] else 2
+        return tuple(each.shape[dim] for each in (ba.arguments['kernel'], *ba.arguments['beside']))
 
     def _padded_dims(self, ba) -> list[_PaddedArgument]:
         matrix = {1: 'width', 2: 'depth'} if ba.arguments['trans_rhs'] else {1: 'depth', 2: 'width'}
@@ -1567,15 +1680,22 @@ class MosaicGmm(_Mosaic):
         if ba.arguments.get('joined') is not None:
             dims.append(('joined', ba.arguments['joined'], {1: 'depth'}))
         if ba.arguments.get('beside'):
-            # Each matrix side by side its depth alone, as the kernel's (`_padded_extents`).
-            depth = {dim: axis for dim, axis in matrix.items() if axis == 'depth'}
-            dims = [(name, value, depth if name == 'kernel' else each) for name, value, each in dims]
-            dims.append(('beside', ba.arguments['beside'], (depth,) * len(ba.arguments['beside'])))
+            # Each matrix side by side its depth the call's and its width its own (`_padded_extents`).
+            def part(at: int) -> dict:
+                return {dim: ('width', at) if axis == 'width' else axis for dim, axis in matrix.items()}
+
+            dims = [(name, value, part(0) if name == 'kernel' else each) for name, value, each in dims]
+            dims.append(('beside', ba.arguments['beside'],
+                         tuple(part(at) for at in range(1, 1 + len(ba.arguments['beside'])))))
         if ba.arguments.get('chained'):
-            # Each product's matrix its width padded as the kernel's; their depths whole steps (`legal`).
-            width = {dim: axis for dim, axis in matrix.items() if axis == 'width'}
-            dims.append(('chained', ba.arguments['chained'], (({}, width),) * len(ba.arguments['chained'])))
-        return dims
+            # Each product's rows and matrix its own depth, its matrix's width padded as the kernel's.
+            def chained(at: int) -> tuple:
+                return {1: ('depth', at)}, {dim: ('depth', at) if axis == 'depth' else axis
+                                            for dim, axis in matrix.items()}
+
+            dims.append(('chained', ba.arguments['chained'],
+                         tuple(chained(at) for at in range(1, 1 + len(ba.arguments['chained'])))))
+        return _ranged_dims(dims, hooks.ranges)
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
 
@@ -1656,8 +1776,12 @@ class MosaicGmm(_Mosaic):
         chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
-            # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
-            depth, width = depth if chained else whole.get('depth', depth), whole.get('width', width)
+            depth, width = whole.get('depth', depth), _width(whole, width)
+            if chained:
+                # A chained call's depth its products' together, each padded as its launch pads it
+                # (`_aligned_extents`), as its walk steps over them (`Chained.depth`).
+                _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
+                depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
@@ -1735,9 +1859,7 @@ class MosaicGmm(_Mosaic):
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
-            launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
-            if 'width' in launched:
-                width = launched['width']
+            width = _width(self._aligned_extents(ba, layouts[0], target, config=config)[1], width)
         if ba.arguments.get('scatter') is not None and not config.swapped:
             # A scattered launch declares its partials at the product's rows, unwalked
             # (`mosaic_gpu._declared`'s `stored`).
@@ -1755,11 +1877,11 @@ class MosaicGmm(_Mosaic):
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         """The bytes an element of the products' left and right operands moves from device memory at `tile`
         (swapped, the matrix the left) and each one's decode (`pricing.step_shared_bytes`): none, but an fp32
-        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed."""
+        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed. The
+        rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's further ranges)."""
         from .templates.gemm import pricing
 
-        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        rows, matrix = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
+        rows, matrix = _rows_bytes(ba), jnp.dtype(ba.arguments['kernel'].dtype).itemsize
         if (count := self._formed(ba)) is not None:
             return (rows, 2 * count), (pricing.Decoded(0, 1), None)
         return ((matrix, rows) if tile.swapped else (rows, matrix)), (None, None)
@@ -1930,18 +2052,22 @@ class MosaicGmm(_Mosaic):
         """Whether `config` joins the call's products end to end (`gmm_call`'s `chained`), as the launch
         refuses them (`mosaic_gpu.chained_refusal`): the call's parts, its swap and its scales among them."""
         from .templates.gemm import pricing
-        from .templates.gemm.chained import chained_refusal
+        from .templates.gemm.chained import chained_refusal, padded_spec
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
+        family = pricing.family_of(config, self._operand_dtype(ba), target)
+        step = self._chained_step(ba, family, self._operand_dtype(ba))
         matrix, transposed = self._streamed_matrix(arguments['kernel'], arguments['trans_rhs'])[:2]
-        chained = tuple((rows, self._streamed_matrix(each, arguments['trans_rhs'])[0])
+        # Each product's depth whole steps, as the launch pads it (`_aligned_extents`).
+        tokens, matrix = padded_spec(arguments['tokens'], matrix, step, transpose_rhs=transposed, dense=False)
+        chained = tuple(padded_spec(rows, self._streamed_matrix(each, arguments['trans_rhs'])[0], step,
+                                    transpose_rhs=transposed, dense=False)
                         for rows, each in arguments['chained'])
         parts = (hooks.prologue, hooks.epilogue, arguments.get('paired'), arguments.get('joined'),
                  arguments.get('gather'), arguments.get('scatter'), arguments.get('first'),
                  arguments['exact_sums'], arguments.get('beside') or None, config.swapped or None,
                  self._scaled or None)
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        return chained_refusal(arguments['tokens'], matrix, chained, config, family,
+        return chained_refusal(tokens, matrix, chained, config, family,
                                           transpose_rhs=transposed, parts=parts) is None
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
@@ -1950,8 +2076,8 @@ class MosaicGmm(_Mosaic):
         from .templates.gemm import beside, pricing
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
-        widths = tuple(each.shape[1 if arguments['trans_rhs'] else 2]
-                       for each in (arguments['kernel'], *arguments['beside']))
+        # Each width as the launch pads it (`_aligned_extents`).
+        widths = _beside_widths(self._widths(ba), config, self._operand_dtype(ba), target)
         parts = (hooks.prologue, hooks.epilogue, arguments.get('paired'), arguments.get('joined'),
                  arguments.get('gather'), arguments.get('scatter'), config.swapped or None,
                  self._scaled or None)
@@ -2009,7 +2135,9 @@ class MosaicGmm(_Mosaic):
                                              formats={**formats, **self._stated(bound, config, target)},
                                              target=target)
         if beside:
-            return out, residuals  # their columns unpadded (`_padded_extents`)
+            # Each matrix's output its own columns, padded to whole tiles as the launch ran it.
+            widths = (width, *(each.shape[1 if trans_rhs else 2] for each in beside))
+            return tuple(each[:, :own] for each, own in zip(out, widths, strict=True)), residuals
         if hooks.out_forms:
             from .templates.gemm import quantized
 
@@ -2053,414 +2181,6 @@ class MosaicGmm(_Mosaic):
                               scatter=scatter, **stages, **formats, **hooks.kernel_options()), None
 
 
-@dataclasses.dataclass(frozen=True)
-class MosaicTgmm(_Mosaic):
-    """A kernel gradient (`grouped_matmul.tgmm_call`'s) through the template's mainloop
-    (`mosaic_tgmm.tgmm`) on a GPU family's bundle or a TPU core's:
-    `block_m` x `block_n` tiles of each group's gradient, its rows `block_k` at a time."""
-
-    ROWS: ClassVar[tuple[str, ...]] = ('tokens', 'cotangent')
-    KERNEL: ClassVar[str] = tiling.TGMM
-
-    def output_sides(self, ba) -> tuple[int, int]:
-        return _gradient_sides(ba)
-
-    EXACT_SUMS: ClassVar[bool] = True
-    STAGED_ROWS: ClassVar[bool] = True
-    CLAIMS: ClassVar[bool] = False
-    BLOCK_SCALED: ClassVar[bool] = False
-    """Whether its rows-contiguous operands' block scales stream beside its rings (`MosaicMxTgmm`); a
-    rows-contiguous launch's otherwise its step scales (`MosaicStepScaledTgmm`)."""
-
-    def _stores_group_rows(self, ba, family: mosaic.Family) -> bool:
-        """A kernel gradient's tile stores its group's gradient whole, from row 0: no group's row."""
-        del ba, family
-        return False
-
-    def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
-        from .templates.gemm import allocations
-
-        return allocations.tgmm_allocations(
-            config, family, lhs_dtype=ba.arguments['tokens'].dtype,
-            rhs_dtype=ba.arguments['cotangent'].dtype, prologue_axes=ba.arguments['hooks'].prologue_axes,
-            prologue_dtypes=tuple(side.dtype for side in ba.arguments['prologue_operands']),
-            out_dtype=ba.arguments['out_dtype'], k_major=self.K_MAJOR,
-            step_scaled=self.K_MAJOR and not self.BLOCK_SCALED, block_scaled=self.BLOCK_SCALED,
-            unstaged=self.unstaged(ba), interpret=bool(ba.arguments['interpret']),
-            gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
-            whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
-            parts=self._parts(ba, config, family), formed=self._formed(ba))
-
-    def _plain(self, ba) -> bool:
-        # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
-        # ungathered (`unstaged`'s): its cotangent in parts (`_parts`).
-        call = ba.arguments
-        return (self.unstaged(ba) and not call.get('exact_sums') and not call.get('beside')
-                and not self._scaled)
-
-    def _parted(self, ba):
-        # Its cotangent, the block whose columns its tile stages (`allocations.parts_staged`).
-        return ba.arguments['cotangent'].dtype
-
-    def _steps(self, ba, config: tiling.Tiles, family: mosaic.Family, *, tailed: bool) -> int | None:
-        # The steps its kernel states its ring by, by its kernel's own rule and walk (`mosaic_tgmm.tgmm`'s:
-        # `tgmm_states_steps`, `tgmm_walked`): a dense call's walk's, its last wave unbalanced and no table
-        # gathering its rows, its ring no deeper than them (`mosaic_sm80._depth`); every other's trips traced,
-        # its ring whole, a split's runs' among them (`_ran`: each run a group of its own). Row 15607: a rule
-        # of the planner's own read an empty pair of tables as a gather.
-        from .templates.gemm import mosaic_tgmm
-
-        call = ba.arguments
-        dense, whole_steps = bool(call.get('dense')), bool(call.get('whole_steps'))
-        if not mosaic_tgmm.tgmm_states_steps(dense=dense, tailed=tailed, gather=call.get('gather')):
-            return None
-        groups = call['sizes'].shape[0]
-        m, _, n = self._generated_extents(ba)
-        rows = walked_rows(call['tokens'], call.get('gather'), gradient=True)
-        return mosaic_tgmm.tgmm_walked(config, family, rows=rows, m=m, n=n,
-                                      groups=groups, per=None if self.K_MAJOR or whole_steps else groups,
-                                      dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
-                                      interpret=bool(call['interpret'])).steps
-
-    def _generated_extents(self, ba) -> tuple[int, int | None, int]:
-        # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
-        # steps (`mosaic_tgmm.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).
-        cotangents = (ba.arguments['cotangent'], *(ba.arguments.get('beside') or ()))
-        return ba.arguments['tokens'].shape[1], None, sum(each.shape[1] for each in cotangents)
-
-    def _depth_unit(self, ba, family: mosaic.Family, dtype) -> int:
-        # A tile's rows take whole roles of the depth, but where its last row tile may be partial
-        # (`_ragged`): there whole swizzled rows of the output's, which a TMA store's tiled view takes no
-        # fewer of ("dimension 1 must have size smaller or a multiple of its tiling 64, but got 200", a
-        # 200-deep kernel gradient on sm90 and sm120, in the compile gate).
-        from .templates import swizzling
-        from .templates.gemm import row_tiles
-
-        if self._ragged(ba, family):
-            return math.lcm(row_tiles.TMA_ROWS, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
-        return family.role_rows
-
-    def _padded_extents(self, ba) -> dict[str, int]:
-        if self.K_MAJOR:  # a step-scaled call's operands lie as its scales do: not padded
-            return {}
-        depth, _, width = self._generated_extents(ba)
-        # Cotangents side by side are each whole column tiles (`_takes_beside`): their rows alone run padded.
-        return {'depth': depth} if ba.arguments.get('beside') else {'depth': depth, 'width': width}
-
-    def _padded_dims(self, ba) -> list[_PaddedArgument]:
-        hooks, beside = ba.arguments['hooks'], ba.arguments.get('beside') or ()
-        return [('tokens', ba.arguments['tokens'], {1: 'depth'}),
-                ('cotangent', ba.arguments['cotangent'], {} if beside else {1: 'width'}),
-                ('prologue_operands', ba.arguments['prologue_operands'],
-                 _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes, {'depth': 'depth'})),
-                *([('beside', beside, ({},) * len(beside))] if beside else [])]
-
-    def _tile(self, ba, target) -> tiling.Tiles | None:
-        # The derived tile, split where its output tiles underfill a wave (`_split_tile`). An exact sum splits
-        # too, its runs summed exactly and their partials by IEEE adds (`mosaic_tgmm.tgmm`): unsplit,
-        # Qwen3.5-4B's key kernel gradient ran far behind the tensor cores' split sums on a GH200.
-        tile = self._split_tile(ba, target)
-        # A call whose programs fill less than a wave (its output tiles, each split as deep as its ring
-        # allows) takes as long as its busiest program's walk, not its reads a FLOP, which the derived width
-        # balances for a full wave: its width narrows while that walk, its partials' passes and their sum's
-        # launch take less (`pricing.SplitWalk`). An A100's 64 x 256 gradient over 4096 rows split 16 ways
-        # at 64 x 128 ran behind 64 x 64 split 11 ways, four groups' 200 x 100 over 1024 rows a group behind
-        # unsplit at 64 x 128 against 64 x 64 split 3 ways.
-        while tile is not None and not self.balanced(ba, tile, target):
-            walk = self._priced(ba, tile, target)
-            if walk is None or not walk.underfills(tile.splits):
-                break
-            narrower = self._split_tile(ba, target, lambda _, block_n, below=tile.block_n: block_n < below)
-            if narrower is None:
-                break
-            walked = self._priced(ba, narrower, target)
-            if walked is None or walked.seconds(narrower.splits) >= walk.seconds(tile.splits):
-                break
-            tile = narrower
-        if tile is None:
-            return tile
-        # A dense walk whose last wave leaves a multiprocessor idle: the least walk of its smaller tiles'
-        # that fill them (`_filling`).
-        smaller = self._filling(ba, target, tile, lambda fits: self._split_tile(ba, target, fits))
-        # Where the derived tile's waves leave multiprocessors idle (`_idles`), its swapped tile besides, each
-        # priced as it walks: a balanced tail's merge against the swapped tile's one wave and transpose (the
-        # 4B key kernel gradient's at 8,192 to 24,576 rows priced the swapped tile below its balanced pair's).
-        swapped = (self._swapped_tile(ba, target)
-                   if self._swapped(ba, target) is not None and self._idles(ba, tile, target) else None)
-        return min((tile, *smaller, *(() if swapped is None else (swapped,))),
-                   key=lambda each: self._walk_seconds(ba, each, target))
-
-    def _idles(self, ba, tile: tiling.Tiles, target) -> bool:
-        """Whether the launch at `tile`, unsplit, leaves a wave's share of its multiprocessors idle
-        (`pricing.SplitWalk.idles`): its only wave short, or its last, balanced or not."""
-        if tile.splits > 1:
-            return False
-        walk = self._priced(ba, tile, target)
-        return walk is not None and walk.idles(tile.splits)
-
-    def _swapped(self, ba, target):
-        """The dense kernel gradient `ba` as its swapped tile runs it (`Tiles.swapped`: `(dy.T x).T`, the
-        cotangent its rows' operand and its rows the cotangent's, its output transposed after, `_fwd`),
-        where its output's tiles fill its waves otherwise: a GH200's key kernel gradient, 2560 x 1024, takes
-        nvjet's 128 x 160 over its 1024 x 2560 swapped, one wave of 128 tiles, where unswapped 160 divides no
-        1024 (row 15790). On WGMMA alone, whose cotangent takes parts (`allocations.parts_staged`). None
-        where it runs as it is: grouped, hooked, gathered, scaled or exactly summed, cotangents side by side,
-        rows-contiguous operands, or a split's runs."""
-        from .templates import mosaic_sm90
-
-        call = ba.arguments
-        families = self._families(ba, target)
-        if (not families or not all(isinstance(family, mosaic_sm90.WgmmaIssuer) for family in families)
-                or self.K_MAJOR or self._scaled or not call.get('dense') or call.get('whole_steps')
-                or call.get('exact_sums') or call['hooks'] != NO_HOOKS or call.get('beside')
-                or call.get('gather') is not None or call.get('prologue_operands')):
-            return None
-        return self.bind(call['cotangent'], call['tokens'], call['sizes'], out_dtype=call['out_dtype'],
-                         interpret=call['interpret'], dense=True)
-
-    def _swapped_tile(self, ba, target) -> tiling.Tiles | None:
-        """The tile `ba` runs swapped (`_swapped`), derived as the swapped call's own, unsplit, of those not
-        refused on the call as bound (`_refused`, where its launch's faults are recorded); None where it runs
-        as it is."""
-        swapped = self._swapped(ba, target)
-        if swapped is None:
-            return None
-
-        def unrefused(tile: tiling.Tiles) -> bool:
-            # On WGMMA (`_swaps_at`), and as its launch runs and records it: staged as the swapped call's
-            # (`_staged`), swapped.
-            staged = dataclasses.replace(self._staged(swapped, tile, target), swapped=True)
-            return self._swaps_at(ba, tile, target) and not self._refused(ba, staged, target)
-
-        tile = self._derived(swapped, target, unrefused)
-        return None if tile is None else dataclasses.replace(tile, swapped=True)
-
-    def _swaps_at(self, ba, tile: tiling.Tiles, target) -> bool:
-        """Whether `tile` runs swapped on its own family (`Tiles.family`, a pin's or a fallback issuer's):
-        WGMMA's alone (`_swapped`)."""
-        from .templates import mosaic_sm90
-        from .templates.gemm import pricing
-
-        family = pricing.family_of(tile, self._operand_dtype(ba), target)
-        return isinstance(family, mosaic_sm90.WgmmaIssuer)
-
-    def _walk_seconds(self, ba, tile: tiling.Tiles, target) -> float:
-        # A swapped tile's walk is the swapped call's at the tile unswapped and its output's transpose after
-        # (`_fwd`): one pass reading and writing the output, its own launch.
-        if not tile.swapped:
-            return super()._walk_seconds(ba, tile, target)
-        swapped = self._swapped(ba, target)
-        if swapped is None or target.memory_rate is None:
-            return math.inf
-        depth, _, width = self._generated_extents(ba)
-        stored = jnp.dtype(ba.arguments['out_dtype']).itemsize
-        moved = 2 * ba.arguments['sizes'].shape[0] * depth * width * stored
-        return (super()._walk_seconds(swapped, dataclasses.replace(tile, swapped=False), target)
-                + moved / target.memory_rate + (target.launch_seconds or 0.0))
-
-    def _split_tile(self, ba, target, fits: Callable[[int, int], bool] | None = None) -> tiling.Tiles | None:
-        """The derived tile for `ba` at `target` (of the shapes `fits` takes, where given), split across depth
-        where unsplit underfills a wave and the single-pass split walk (`pricing.best_splits`) prices
-        cheaper; a rows-contiguous call's never (`mosaic_tgmm.tgmm`: its whole steps of a group unsplit)."""
-        from .templates.gemm import pricing
-
-        tile = self._derived(ba, target, fits=fits)
-        # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
-        if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
-                or self._splits(ba, tile, target) == 1):
-            return tile
-        partials, d = self._partials(ba), self._operand_dtype(ba)
-        sliced = self._derived(partials, target, lambda each: not self._pair_refuses(
-            partials, dataclasses.replace(each, splits=2), pricing.family_of(each, d, target)), fits=fits)
-        if sliced is None:
-            return tile
-        walk = self._priced(ba, sliced, target)
-        if (splits := pricing.best_splits(walk, sliced.stages)) == 1:
-            return tile
-        split = dataclasses.replace(sliced, splits=splits)
-        return tile if self._refused(ba, split, target) else split
-
-    def _splits(self, ba, tile: tiling.Tiles, target) -> int:
-        from .templates.gemm import pricing
-
-        return pricing.best_splits(self._priced(ba, tile, target), tile.stages)
-
-    def _priced(self, ba, tile: tiling.Tiles, target) -> pricing.SplitWalk | None:
-        """The walk `tile` runs the call in (`pricing.tgmm_walk`), split or not, priced (`Walk.priced`): the
-        call as a launch at `tile` runs it (`_aligned`), its depth and width padded to whole tiles (a 100-wide
-        gradient's 128 columns), its output stored at the call's own dtype, a split's fp32 partials priced by
-        their passes (`SplitWalk.passes`), its balanced tail's saving the call's own (`_tail`)."""
-        from .templates.gemm import mosaic_gpu, pricing
-
-        tail = self._planned_tail(ba, tile, target)
-        ba = self._aligned(ba, target, config=tile)
-        depth, _, width = self._generated_extents(ba)
-        itemsizes = tuple(ba.arguments[name].dtype.itemsize for name in ('tokens', 'cotangent'))
-        step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
-                                    terms=mosaic_gpu.formed_terms(self._formed(ba)))
-        rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
-        groups = ba.arguments['sizes'].shape[0]
-        whole_steps = bool(ba.arguments.get('whole_steps'))
-        # Its steps whole where its runs' are or its operands lie rows-contiguous (`mosaic_tgmm.tgmm`'s).
-        whole = whole_steps or self.K_MAJOR
-        walk = pricing.tgmm_walk(tile, pricing.family_of(tile, jnp.bfloat16, target), rows=depth, width=width,
-                                 depth=rows, called=rows, groups=groups, per=None if whole else groups,
-                                 bounded=not (bool(ba.arguments.get('dense')) or whole_steps))
-        return walk.priced(operand_bytes=rows * (depth * itemsizes[0] + width * itemsizes[1]),
-                           held=groups * depth, width=width, uniform_depth=bool(ba.arguments.get('dense')),
-                           stored=jnp.dtype(ba.arguments['out_dtype']).itemsize,
-                           itemsizes=itemsizes, multiprocessors=_multiprocessors(target), step_seconds=step,
-                           bandwidth=target.memory_rate, launch_seconds=target.launch_seconds, target=target,
-                           partial_bytes=self._slice_bytes(ba, tile, target),
-                           serial=pricing.summed_seconds(tile, target) if ba.arguments.get('exact_sums')
-                           else 0.0, tail=tail)
-
-    def _partials(self, ba):
-        """The call `ba` writing fp32 partials, as a split's slices do (`mosaic_tgmm.tgmm`): each slice a
-        group of its own, so no dense call's; a dense call's slices whole steps from its first row
-        (`whole_steps`), their stages read as loaded as its own (`unstaged`)."""
-        return self.bind(*ba.args, **{**ba.kwargs, 'out_dtype': 'float32', 'dense': False,
-                                      'whole_steps': bool(ba.arguments.get('dense'))})
-
-    def _stages_narrower(self, ba, family: mosaic.Family) -> bool:
-        # A plain dense walk's cotangent in parts on a family taking them (`_parts`): its widths at the
-        # family's staged unit whole.
-        from .templates.gemm import allocations
-
-        return self._plain(ba) and bool(ba.arguments.get('dense')) and allocations.takes_parts(family)
-
-    def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
-        """The call and tile a launch at `config` runs (`_aligned`): a split one's fp32 partials, unsplit; a
-        swapped one's swapped call (`_swapped`) at the tile unswapped."""
-        # A swapped tile of a call that runs none stays swapped, refused as a candidate (`candidate`).
-        if config.swapped and (swapped := self._swapped(ba, target)) is not None:
-            return self._ran(swapped, dataclasses.replace(config, swapped=False), target)
-        ba = self._aligned(ba, target, config=config)
-        if config.splits == 1:
-            return ba, config
-        return self._partials(ba), dataclasses.replace(config, splits=1)
-
-    def _divides(self, ba, config: tiling.Tiles, target) -> bool:
-        from .templates.gemm import pricing
-
-        rows, _, width = self._generated_extents(ba)  # a pair's tile both CTAs' (`pricing.tile_rows`)
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        whole = (rows % pricing.tile_rows(config, family) == 0
-                 or (self._ragged(ba, family) and config.cluster == 1))
-        return whole and width % pricing.tile_columns(config, family) == 0
-
-    def _ragged(self, ba, family: mosaic.Family) -> bool:
-        # A depth no cooperative tile's rows divide takes a partial last row tile where the family's loads
-        # past the depth read zeros (TMA's, `Family.bounded_loads`; row 2295: GPT-OSS's 2880, which held one
-        # consumer's 64 x 192 tile alone, far behind Triton's time on an H100, where every other model's
-        # kernel gradient, a cooperative tile, ran ahead of it).
-        # A depth some count of consumers' cooperative tile divides keeps its whole tiles.
-        from .templates.gemm import mosaic_tgmm
-
-        rows, _, _ = self._generated_extents(ba)
-        counts = range(min(2, family.consumers), family.consumers + 1)
-        prologue = ba.arguments['hooks'].prologue
-        return (family.bounded_loads and all(rows % (family.role_rows * count) for count in counts)
-                and mosaic_tgmm.ragged_rows(rows, prologue=prologue, k_major=self.K_MAJOR))
-
-    def _legal(self, ba, config: tiling.Tiles, target) -> bool:
-        from .templates.gemm import pricing
-
-        # A swapped tile only a swappable call's (`_swapped`), unsplit, and not refused on the call as bound
-        # (`_refused`: its launch's faults recorded under it, not under the swapped call it runs).
-        if config.swapped and (config.splits > 1 or self._swapped(ba, target) is None
-                               or not self._swaps_at(ba, config, target)
-                               or self._refused(ba, config, target)):
-            return False
-        # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a
-        # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), past the
-        # workspace budget.
-        if config.splits > 1 and (
-                self.K_MAJOR or ba.arguments.get('beside')
-                or pricing.family_of(config, self._operand_dtype(ba), target).pairs_product
-                or not pricing.within_split_budget(target,
-                                                   config.splits * self._slice_bytes(ba, config, target))):
-            return False
-        return super()._legal(ba, config, target)
-
-    def _slice_bytes(self, ba, config: tiling.Tiles, target) -> int:
-        """One depth slice's fp32 partials as a split launch declares them (`_partials`: each group's `[depth,
-        width]` at the call's whole extents, `_whole_extents`, as `_aligned` pads them; none padded here),
-        the bound a pinned or cached split holds as a derived one does (`pricing.within_split_budget`, row
-        12850)."""
-        del config
-        depth, _, width = self._generated_extents(ba)
-        if (layouts := self._families(ba, target)) and not self.K_MAJOR:
-            # Cotangents side by side run their widths as given, whole column tiles (`_padded_extents`).
-            whole = self._whole_extents(ba, layouts[0])[1]
-            depth, width = whole['depth'], whole.get('width', width)
-        return ba.arguments['sizes'].shape[0] * depth * width * 4
-
-    def candidate(self, ba, config: tiling.Tiles, target) -> bool:
-        """`_Mosaic.candidate` on a family whose products read registers loading its transposed stage in whole
-        row atoms of its products (the step, `block_k`, in `Family.transposed_rows`)."""
-        from .templates.gemm import pricing
-
-        if not super().candidate(ba, config, target):
-            return False
-        if ba.arguments.get('beside') and not self._takes_beside(ba, config, target):
-            return False
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        return not (family.operands_in_registers and config.block_k % family.transposed_rows)
-
-    def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
-        """Whether `config` runs the call's cotangents side by side (`tgmm_call`'s `beside`), as the launch
-        refuses them (`beside.refusal`: the parts `mosaic_tgmm.tgmm` reads besides, a prologue, tables and a
-        rows-contiguous layout's, and a pair's products, `Beside.gradients`)."""
-        from .templates.gemm import beside, pricing
-
-        arguments = ba.arguments
-        widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
-        parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
-        family = pricing.family_of(config, self._operand_dtype(ba), target)
-        return beside.refusal(config, family, widths, parts=parts) is None
-
-    BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
-
-    def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
-             out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
-             exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
-             return_residuals: bool = False,
-             whole_steps: bool = False) -> tuple[jax.Array | tuple[jax.Array, ...], None]:
-        # The call as the launch runs it, its depth and width padded to whole tiles (`_aligned_operands`), its
-        # output sliced back. `whole_steps`, a dense call's split runs (`_partials`), as `mosaic_tgmm.tgmm`'s;
-        # `beside`, cotangents side by side, an output each (their widths whole column tiles, unpadded).
-        from .templates.gemm import mosaic_tgmm
-
-        if config.swapped:
-            # Swapped (`_swapped`): the cotangent the rows' operand and the rows the cotangent's, at the tile
-            # unswapped, its output transposed back.
-            out, _ = self._fwd(cotangent, tokens, sizes, out_dtype=out_dtype, interpret=interpret, dense=True,
-                               config=dataclasses.replace(config, swapped=False))
-            assert not isinstance(out, tuple)  # one gradient: no cotangents side by side swap
-            return jnp.swapaxes(out, 1, 2), None
-        target = generation.gpu_target()
-        depth, width = tokens.shape[1], cotangent.shape[1]
-        # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
-        # receipt's timed tail matches the call's own extents, not its padded ones.
-        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, out_dtype=out_dtype,
-                          interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
-                          whole_steps=whole_steps)
-        call = self._aligned_operands(bound, target, config=config).arguments
-        # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
-        out = mosaic_tgmm.tgmm(
-            call['tokens'], call['cotangent'], sizes, tiles=config, out_dtype=out_dtype,
-            multiprocessors=self._programs(config, target), interpret=INTERPRETED if interpret else False,
-            prologue=hooks.before(), prologue_operands=call['prologue_operands'],
-            prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
-            whole_steps=whole_steps, beside=tuple(call.get('beside') or ()),
-            epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
-        if isinstance(out, tuple):
-            return tuple(each[:, :depth] for each in out), None
-        return out[:, :depth, :width], None
-
-
 def _beside(held: int | None, more: int) -> int | None:
     """A launch's registers `held` with `more` beside them; none where it states none (a TPU core's)."""
     return None if held is None else held + more
@@ -2468,15 +2188,53 @@ def _beside(held: int | None, more: int) -> int | None:
 
 def _grown(value, dims: dict | tuple, extents: dict):
     """`value` (an array, a stand-in for one, or a tuple of them, each with its own `dims`) with zeros past
-    its own along each dimension `dims` names (by padded axis, `_Mosaic._aligned`) to `extents`."""
+    its own along each dimension `dims` names (by padded axis, `_Mosaic._aligned`) to `extents`; a dimension
+    of column ranges (`_Ranges`) each range padded to its extent."""
     if isinstance(value, tuple) or isinstance(dims, tuple):
         return tuple(_grown(each, each_dims, extents) for each, each_dims in zip(value, dims, strict=True))
+    for dim, axis in dims.items():
+        if isinstance(axis, _Ranges):
+            # Each range padded on a view of its own axis, `[..., ranges, range]`: no range reads another's.
+            split = (*value.shape[:dim], axis.ranges, value.shape[dim] // axis.ranges, *value.shape[dim + 1:])
+            laid = _grown(_stood(value, split), {dim + 1: axis.axis}, extents)
+            value = _stood(laid, (*value.shape[:dim], -1, *value.shape[dim + 1:]))
     shape = list(value.shape)
     for dim, axis in dims.items():
-        shape[dim] = extents[axis]
+        if not isinstance(axis, _Ranges):
+            shape[dim] = extents[axis]
     if isinstance(value, jax.ShapeDtypeStruct):
         return jax.ShapeDtypeStruct(tuple(shape), value.dtype)
     return jnp.pad(value, tuple((0, size - held) for size, held in zip(shape, value.shape, strict=True)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ranges:
+    """A padded dimension of column ranges side by side (`Hooks.ranges`: a parted prologue's rows and its
+    further ranges), each range padded to the extent of `axis`."""
+
+    axis: str
+    ranges: int
+
+
+def _ranged_dims(dims: list, ranges: int) -> list:
+    """`_padded_dims`' entries of a call whose rows hold `ranges` column ranges (`Hooks.ranges`): its rows'
+    depth and its first further sides' (the rows again) each range's, padded range by range (`_Ranges`)."""
+    if ranges == 1:
+        return dims
+    ranged = {1: _Ranges('depth', ranges)}
+    return [(name, value, ranged if name == 'tokens'
+             else tuple(ranged if at < ranges - 1 else each for at, each in enumerate(each_dims))
+             if name == 'prologue_operands' else each_dims)
+            for name, value, each_dims in dims]
+
+
+def _stood(value, shape: tuple):
+    """`value` (an array or its stand-in) reshaped to `shape` (one dimension -1)."""
+    if isinstance(value, jax.ShapeDtypeStruct):
+        known = math.prod(each for each in shape if each != -1)
+        return jax.ShapeDtypeStruct(tuple(math.prod(value.shape) // known if each == -1 else each
+                                          for each in shape), value.dtype)
+    return value.reshape(shape)
 
 
 def _side_dims(sides: tuple, axes_of: tuple, padded: dict[str, str]) -> tuple:

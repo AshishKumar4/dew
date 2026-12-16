@@ -22,24 +22,44 @@ def drawn(seed: int) -> dict:
     return {name: jnp.asarray(rng.standard_normal(shape), jnp.float32) for name, shape in SHAPES.items()}
 
 
-def cut_of(optimizer: optax.GradientTransformation, sampled: bool = False) -> list[list[str]]:
+def cut_of(optimizer: optax.GradientTransformation, sampled: bool = False, flagged: bool = False
+           ) -> list[list[str]]:
     """The chunks `chunks` cuts `optimizer`'s state into for its update, each by its leaves' paths; a
-    `sampled` update's commit reports its summaries too, as a sampled step's does (`Transaction.commit`)."""
+    `sampled` update's commit reports its summaries too, as a sampled step's does (`Transaction.commit`), and
+    a `flagged` one its committed state's finiteness as a step's commit reads it
+    (`Transaction.committed_resting`: `all_finite` of the kept trees and `transaction.unfinite_state`'s
+    flags)."""
+    from dew.nn.finite import all_finite
+    from dew.training.transaction import unfinite_state
+
     params = drawn(0)
     state = optimizer.init(params)
     paths, structure = jax.tree_util.tree_flatten_with_path(state)
 
     def update(fields, gradients, params):
         updates, state = optimizer.update(gradients, structure.unflatten(fields), params)
-        reported = summaries(Inspection(every=1), params, gradients, updates,
-                             optax.apply_updates(params, updates)) if sampled else {}
-        return jax.tree.leaves(state), stacked(reported, jnp.asarray(a=True))
+        moved = optax.apply_updates(params, updates)
+        reported = summaries(Inspection(every=1), params, gradients, updates, moved) if sampled else {}
+        kept = {"params": moved, "opt_state": state}
+        flags = (all_finite(kept), unfinite_state(kept)) if flagged else None
+        return jax.tree.leaves(state), stacked(reported, jnp.asarray(a=True)), flags
 
     traced = jax.make_jaxpr(update)([leaf for _, leaf in paths], params, params)
     equations, _ = flattened(traced.jaxpr, traced.jaxpr.invars, traced.consts)
     cut, _, _ = chunks(equations, traced.jaxpr.invars[:len(paths)],
                        [leaf.size * leaf.dtype.itemsize for _, leaf in paths])
     return [sorted(jax.tree_util.keystr(paths[index][0]) for index in chunk) for chunk in cut]
+
+
+def test_a_commit_reading_its_states_finite_flags_brings_each_parameters_moments_apart():
+    """An update reading its committed state's finiteness as a step's commit does (`all_finite`, and
+    `transaction.unfinite_state`'s flag a leaf stacked with Adam's integer count's, a literal True) cuts its
+    moments as it does without them (`chunks`): the flags are a few words of each leaf, a literal among them
+    one of its own, and join no leaves. Read as joining them, a host-resident state came to the device in one
+    chunk, its moments whole, and a spilled step held more temporaries than the same step with its moments on
+    the device."""
+    assert cut_of(optax.adam(1e-3), flagged=True) == cut_of(optax.adam(1e-3))
+    assert len(cut_of(optax.adam(1e-3))) > 1
 
 
 def rated() -> optax.GradientTransformation:

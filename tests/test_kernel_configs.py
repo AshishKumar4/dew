@@ -450,7 +450,8 @@ def _emitted_forms(family) -> set[str]:
         if not family.takes_prologue_tiles and any(len(axes) > 1 for axes in hooks.prologue_axes):
             continue
         if not family.issues_in_consumers and not options.get("dense"):
-            if isinstance(launch, grouped_matmul.MosaicTgmm):
+            # A kernel gradient's rows stage, and a prologue on it, rewritten in a role of its family's own.
+            if isinstance(launch, grouped_matmul.MosaicTgmm) and not family.rewrites_in_persist:
                 continue
             if hooks.prologue is not None and not mosaic_gpu.prologue_rewritten(family, hooks.prologue):
                 continue
@@ -465,9 +466,9 @@ def _emitted_forms(family) -> set[str]:
 def test_every_gemm_form_derives_a_tile_at_every_shape(generation_name, shape):
     """Every GEMM Mosaic GPU launch form a generation emits derives a tile at each of the gate's projections
     (`GATE_SHAPES`, `_derived_calls`), each on the most capable issuer whose bundle takes it
-    (`bundles.groups`, its launches stating their tiles' accumulators): a B200's kernel gradients and exact
-    sums, which tcgen05's bundle refuses, on mma.sync's (row 4727). An eligibility regression fails here
-    rather than leaving the compile gate fewer cases."""
+    (`bundles.groups`, its launches stating their tiles' accumulators): a B200's exact sums, which tcgen05's
+    bundle refuses, on mma.sync's (row 4727), its kernel gradients, a prologue's too, in tcgen05's rewriting
+    role. An eligibility regression fails here rather than leaving the compile gate fewer cases."""
     forms = {name for name, *_ in _derived_calls(generation_name, shape)}
     wanted = _generation_forms(generation_name)
     # A grouped call's tile stores each group's rows by TMA from a row known only as it runs, so its staged
@@ -1588,8 +1589,10 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
         for choice in ("nvfp4", "mxfp8"):
             run, args = _block_scaled(choice, (2,))
             body = jax.make_jaxpr(run)(*args).jaxpr
-            [kernel] = [eqn for eqn in programs.equations(body)
-                        if eqn.primitive in programs.NATIVE_KERNELS and eqn.params.get("cost_estimate")]
+            # The product's launch: the one native kernel stating FLOPs (its quantize launch, a row launch,
+            # states none, or no cost at all).
+            [kernel] = [eqn for eqn in programs.equations(body) if eqn.primitive in programs.NATIVE_KERNELS
+                        and (estimate := eqn.params.get("cost_estimate")) is not None and estimate.flops]
             flops = 2 * 256 * 2048 * 768
             assert kernel.params["cost_estimate"].flops == flops
             work = emission.work_of(kernel)

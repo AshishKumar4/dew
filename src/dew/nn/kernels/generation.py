@@ -108,8 +108,13 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
     """Within the block, the GPU in effect is `target` (`assumed` of it, where it is not the one in effect
     already): what a model asked for a given target reads, whatever target the call is made under (a
     register model's, `resources.register_model`; a launch's register proposal, `templates.base.Template`,
-    rows 11987 and 12000)."""
-    return contextlib.nullcontext() if target == gpu_target() else assumed(target)
+    rows 11987 and 12000), in the modes the call is made in (an assumption's `interpreted` and `portable`,
+    which a launch's price and its kernels' identity read)."""
+    if target == gpu_target():
+        return contextlib.nullcontext()
+    found = assumption()
+    return assumed(target, interpreted=found is not None and found.interpreted,
+                   portable=found is not None and found.portable)
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
@@ -224,12 +229,10 @@ def chosen(**kernels: str) -> Iterator[None]:
         if (known := SITE_KERNELS.get(Choice(choice))) is not None and kernel not in known:
             raise ValueError(f"{choice} has no kernel {kernel!r}; its kernels are {', '.join(sorted(known))}")
     named = {str(choice): kernel for choice, kernel in kernels.items()}
-    with (_facts.recording(alone=True) as reads,
+    # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
+    with (_facts.answering(kernel_named, own=lambda key: _asked(key) in named),
           _cache.KERNEL_CHOICES(tuple(sorted({**dict(_cache.KERNEL_CHOICES.value), **named}.items())))):
         yield
-    # A kernel_named answer is keyed (its fact's name, ((choice,), {})): the choice it asked of the block.
-    set_here = {key for key in _facts.of(kernel_named, reads) if _asked(key) in named}
-    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 @contextlib.contextmanager

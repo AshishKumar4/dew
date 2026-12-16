@@ -11,17 +11,20 @@ own flags, before anything it imports loads jaxlib.
 
 import ctypes
 import dataclasses
+import functools
 import importlib.util
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
-from dew._pool import answered, cuda_driver, named_platforms, runs_on_gpu
+from dew._pool import answered, cuda_driver, runs_on_gpu
 from dew._records import JSON
 
 _log = logging.getLogger(__name__)
@@ -233,44 +236,6 @@ def backend_open() -> bool:
     return bridge is not None and bridge.backends_are_initialized()
 
 
-def opens_tpu() -> bool:
-    """Whether this process's JAX backend will be a TPU's: its platforms name `tpu` (JAX's live
-    `jax_platforms` where JAX is imported, a program's update of it before the backend opens among them, row
-    12070; else JAX_PLATFORMS, which JAX reads as it imports), or name none on a Cloud TPU VM
-    (`cloud_tpu_vm`), where JAX opens the TPU. A CPU process compiling for compile-only GPUs opens none."""
-    from dew.clusters import cloud_tpu_vm
-
-    jax = sys.modules.get("jax")
-    named = named_platforms(jax.config.jax_platforms if jax is not None else os.environ.get("JAX_PLATFORMS"))
-    return "tpu" in named if named else cloud_tpu_vm(os.environ)
-
-
-def unpartition_gpu_pool() -> None:
-    """Turn off XLA's spatial partitioning of a preallocated GPU pool,
-    unless the run named it.
-
-    There a step's temporaries can lose their block between steps
-    (`dew.training.memory.strands_temporaries`). The partitioning lets the
-    pool's upper end hold XLA's collective memory space
-    (xla/pjrt/gpu/se_gpu_pjrt_client.cc, `GetStreamExecutorGpuDeviceAllocator`
-    at openxla/xla 91888df, the commit jax 0.11.2 builds), which a buffer
-    takes only for NCCL user or symmetric buffers, a one-shot ragged
-    all-to-all or a Mosaic kernel's symmetric operand
-    (xla/service/gpu/gpu_memory_space_assignment.cc); Dew asks for none of
-    them. With it off XLA serves that space from an allocator of its own, and
-    steps ran as fast on an A100 (a DiT and a decoder alike).
-
-    `import dew` applies it before the process's first JAX computation, as it
-    does `keep_roundings`, so a Trainer built without `prepare_process` (a
-    notebook, a tool) gets it too. With the partitioning on, the fit check
-    holds room for a step's temporaries twice, and a model whose step fits
-    beside one copy of them tiled its head where it need not, slower a step
-    (docs/performance.md)."""
-    name = "xla_gpu_enable_allocator_spatial_partitioning"
-    if not backend_open() and cuda_plugin() and not opens_tpu() and xla_flag(name) is None:
-        apply_xla_flags(f"--{name}=false")
-
-
 ASYNC_DISPATCH = "PJRT_GPU_ENABLE_ASYNC_DISPATCH"
 """XLA's GPU client's switch, read as it opens: "1" runs each call's work from a thread of the client's own,
 anything else from the calling thread (xla/pjrt/gpu/se_gpu_pjrt_client.cc)."""
@@ -287,7 +252,7 @@ def dispatch_asynchronously() -> None:
     thread it runs while the GPU computes the call before. An error a call's run meets surfaces at the next
     wait on its outputs: a training step's first run is waited for where it is made (`Trainer`'s, and an
     admitted executable's, `dew.communicators.called`), another call's where a later one waits. `import dew`
-    sets it before the backend opens, as `unpartition_gpu_pool`."""
+    sets it before the backend opens, as it sets `keep_roundings`' flags."""
     if not backend_open():
         os.environ.setdefault(ASYNC_DISPATCH, "1")
 
@@ -409,7 +374,7 @@ def device_memory(device, arguments: int = 0) -> Mapping[str, int]:
     """What `device`'s allocator states, in bytes (`Device.memory_stats`' keys). A device whose memory is
     stated (`STATED_GPUS`: a compile-only GPU's, or a CPU device's standing in for a GPU) states a fresh
     BFC pool at its allocator's limit at its stated share (`allocator_limit`) with `arguments` resident:
-    its free block and temporary-stranding policy are read exactly as for that allocator. An attached
+    its free block is read exactly as for that allocator. An attached
     device states its own, empty where it states nothing (a CPU's), as does a compile-only GPU whose memory
     no one stated."""
     import jax
@@ -481,6 +446,55 @@ def cuda_builds() -> list[str]:
 def cuda_plugin() -> bool:
     """Whether JAX's CUDA plugin is installed, the one reader of XLA's GPU flags."""
     return bool(cuda_builds())
+
+
+_RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
+
+CUDA_ROOTS = ("MOSAIC_GPU_CUDA_ROOT", "CUDA_ROOT", "CUDA_HOME", "CUDA_PATH")
+"""The environment variables naming a CUDA toolkit's root: the one Mosaic GPU and XLA share and JAX's own
+(`jax._src.lib.cuda_path`: a `MOSAIC_GPU_CUDA_ROOT` its user set, then `CUDA_ROOT`), and a toolkit's usual
+two."""
+
+
+@functools.cache
+def nvdisasm() -> Path | None:
+    """NVIDIA's nvdisasm, which the SASS rules (`dew.nn.kernels.templates.sass`) and Rime's qualification
+    read a kernel's machine code through, found without JAX: the newest release among the NVIDIA wheels'
+    (`nvidia/*/bin`: the cu13 wheel's, `nvidia-cuda-nvdisasm`'s under cuda12, which the `ci` extra installs
+    in every lock the suite runs on), a CUDA toolkit's the environment names (`CUDA_ROOTS`), Bazel's
+    runfiles' (`PYTHON_RUNFILES`) and the PATH's, which reads every architecture an older one does (a host's
+    older toolkit on the PATH reads no Blackwell Ultra cubin), passing over one that states no release
+    (logged); None where none is installed. Where every one installed fails to state its release, the first's
+    failure is raised."""
+    spec = importlib.util.find_spec("nvidia")
+    roots = [Path(root) for root in (spec.submodule_search_locations or ())] if spec else []
+    # Bazel's runfiles' CUDA packages too, as JAX's CUDA directory reads them.
+    runfiles = [Path(found) for found in (os.environ.get("PYTHON_RUNFILES"),) if found]
+    found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
+             *(Path(os.environ[name]) / "bin" / "nvdisasm" for name in CUDA_ROOTS if os.environ.get(name)),
+             *(tool for root in runfiles for tool in sorted(root.glob("*cuda_nvcc*/bin/nvdisasm"))),
+             *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
+    released: dict[Path, tuple[int, ...]] = {}
+    failed: list[Exception] = []
+    for tool in dict.fromkeys(tool.resolve() for tool in found if tool.is_file()):
+        try:
+            released[tool] = _release(tool)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
+            failed.append(error)
+    if failed and not released:
+        raise failed[0]
+    return max(released, key=released.__getitem__, default=None)
+
+
+def _release(tool: Path) -> tuple[int, ...]:
+    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`); a ValueError where it runs
+    stating none."""
+    stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
+                            check=True).stdout
+    if (release := _RELEASE.search(stated)) is None:
+        raise ValueError(f"{tool} --version states no CUDA release: {stated.strip()!r}")
+    return tuple(map(int, release[1].split(".")))
 
 
 def nvidia_gpus() -> tuple[str, tuple[int, int]] | None:

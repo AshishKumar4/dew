@@ -1,0 +1,3 @@
+# The test files a train runs on emulated GPUs (tools/armada/planning.py's emulated_entries): two
+# emulated H100s (nvgpu-lean, tools/nvgpu_lean.json's bundle), their kernels lifted onto a Train CI node's
+# own GPU (tools/nvgpu_lean_run.sh), one file a task, its row the file's; its CPU tasks run none of them.
