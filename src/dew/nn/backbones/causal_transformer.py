@@ -1687,8 +1687,8 @@ class CausalTransformer(LinearProducts):
         itself, the depth state's last slot, or each of hyper-connections' streams alike, their mean so
         moved."""
         if self.attention_residuals is not None:
-            return x.at[:, :, -1].set(shifted_input(x[:, :, -1], departure)[0])
-        return shifted_input(x, departure[:, :, None] if x.ndim == 4 else departure)[0]
+            return x.at[:, :, -1].set(shifted_input(x[:, :, -1], departure).shifted)
+        return shifted_input(x, departure[:, :, None] if x.ndim == 4 else departure).shifted
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """Locate the stage-local rows. A plain call may open a state written by a scan.

@@ -173,9 +173,9 @@ def gated_draw(model, shape=(2, 12), salt=0):
 def _messages_by_hand(module, ids):
     """`module`'s logits with its messages' passes unrolled from the stack's own spans: the prelude once,
     then each pass from the block's input a message block at a time at its clock, each block's summary
-    banked for the next pass beside its memory's read, its output read once more, its memory moved toward
-    it, the bank and memory the pass `backprop_steps` cuts at held from the gradient, and the coda on the
-    last pass's output."""
+    banked for the next pass beside its memory's read, its output read once more, the next pass moving the
+    memory toward its last summary at its own clock before reading it, the bank and memory the pass
+    `backprop_steps` cuts at held from the gradient, and the coda on the last pass's output."""
     from dew.nn.backbones.call_metadata import call_metadata
     from dew.nn.cross_pass import clocked
 
@@ -187,12 +187,16 @@ def _messages_by_hand(module, ids):
     entered = module.stack(x, span=(0, first), **inputs) if first else x
     cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
     spec = loop.messages
-    bank, lanes, h = None, None, entered
+    bank, lanes, pending, h = None, None, None, entered
     for step in range(loop.steps):
-        bank, lanes = jax.lax.stop_gradient((bank, lanes)) if step == cut else (bank, lanes)
+        bank, lanes, pending = jax.lax.stop_gradient((bank, lanes, pending)) if step == cut else (
+            bank, lanes, pending)
         at = spec.clock(step)
-        read = bank if lanes is None else jnp.concatenate(
-            [bank, module.loop_memory.read(lanes, at).astype(bank.dtype)[:, :, None]], axis=2)
+        read = bank
+        if lanes is not None:
+            lanes = module.loop_memory.update(lanes, pending, at)
+            read = jnp.concatenate([bank, module.loop_memory.read(lanes, at).astype(bank.dtype)[:, :, None]],
+                                   axis=2)
         h, summaries = entered, []
         with clocked(at):
             for span in spec.blocks(first, end):
@@ -203,8 +207,8 @@ def _messages_by_hand(module, ids):
             h = module.residual_moved(h, module.loop_core_read(sources, at))
         bank = jnp.stack(summaries, axis=2)
         if spec.memory_lanes:
-            seeded = jnp.broadcast_to(summaries[-1], (spec.memory_lanes, *summaries[-1].shape))
-            lanes = seeded if lanes is None else module.loop_memory.update(lanes, summaries[-1], at)
+            pending = summaries[-1]
+            lanes = jnp.zeros((spec.memory_lanes, *pending.shape), pending.dtype) if lanes is None else lanes
     if end < module.num_layers:
         h = module.stack(h, span=(end, module.num_layers), **inputs)
     return module.logits_from_hidden(module.head_states(module.exit_states(module._collapse(h)[1])))

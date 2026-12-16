@@ -179,7 +179,7 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
             enter_stop=at_cut, block=looped.pass_block, exits=exits)
         return state, exited, taps_relayed(taps)
 
-    passed = recomputed_pass(passed) if looped.loop.remat else passed
+    passed = recomputed_pass(passed, looped.model) if looped.loop.remat else passed
 
     def later(module, carry, step_inputs):
         rows, step = step_inputs

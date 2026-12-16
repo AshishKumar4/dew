@@ -241,10 +241,15 @@ class TimedStep(NamedTuple):
 class MemoryBank(NamedTuple):
     """A bank and the memory lanes beside it, sharing its token axes: a residual-read loop's offsets lead with
     their blocks (`[blocks, B, S, D]`), a messaged loop's summaries with their rows (`[B, S, blocks, D]`); the
-    lanes lead with the lanes, their rows after (`[lanes, B, S, D]`)."""
+    lanes lead with the lanes, their rows after (`[lanes, B, S, D]`), and `pending`, the total the pass that
+    left them wrote (its offsets' sum, its last block's summary), with one axis before its rows
+    (`[1, B, S, D]`). The pass that reads the bank moves the lanes toward `pending` at its own row before it
+    reads them (`CrossPassMemory`), so no pass computes an update no pass reads; a first pass leaves its
+    lanes at zero."""
 
     point: jax.Array
     lanes: jax.Array
+    pending: jax.Array
 
 
 def bank_point(bank):
@@ -261,10 +266,6 @@ def over_streams(weights, ndim: int) -> jax.Array:
     if weights.ndim == 1 or extra <= 0:
         return weights
     return weights.reshape(*weights.shape[:-1], *(1,) * extra, weights.shape[-1])
-
-
-def bank_lanes(bank):
-    return bank.lanes if isinstance(bank, MemoryBank) else None
 
 
 def _vectors(module, name, count, width, init=nn.initializers.zeros):
@@ -315,11 +316,19 @@ def _gate(entered, delta, weights, wi, ws, bias, eps):
 
 
 class CrossPassMemory(nn.Module):
-    """Read one summary of the previous lanes. Mix them by Sinkhorn normalization,
-    then write the current offset sum into each lane at a learned rate. One lane is a gated running mean: read
-    whole, it has no other to mix with, so it holds no readout or mixing parameters and runs no Sinkhorn."""
+    """Read one summary of the previous lanes. Before a pass reads them, mix them by Sinkhorn normalization,
+    then move each toward the offset sum the pass before wrote (`MemoryBank.pending`) at a learned rate. One
+    lane is a gated running mean: read whole, it has no other to mix with, so it holds no readout or mixing
+    parameters and runs no Sinkhorn.
+
+    The read weighs the reads' `rows`; the update, the row of the pass that applies it among its
+    `update_rows` (`ResidualReads.memory_rows`, a time read's knots whatever its step), so each row of its
+    tables (`update_rate_<row>`, `update_mix_<row>_<lane>`) is one a pass reading the memory trains. A
+    checkpoint of the tables a writing pass's row indexed (`beta_bias_<row>`, `mix_bias_<row>_<lane>`)
+    restores none of them."""
 
     rows: int
+    update_rows: int
     lanes: int
     features: int
     norm_eps: float = 1e-6
@@ -330,14 +339,16 @@ class CrossPassMemory(nn.Module):
         self.beta = _vectors(self, "q_beta", count, self.features)
         # Start fast and slow lanes at distinct rates, and the mixer near the identity.
         rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
-        self.beta_bias = _vectors(self, "beta_bias", self.rows, count, nn.initializers.constant(rates))
+        self.rate_bias = _vectors(self, "update_rate", self.update_rows, count,
+                                  nn.initializers.constant(rates))
         if count > 1:
             self.pre = _vectors(self, "q_pre", count, self.features)
             self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
             self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
+            identity = 2 * np.eye(count, dtype=np.float32)
             self.mix_bias = tuple(tuple(self.param(
-                f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
-                for i, row in enumerate(2 * np.eye(count, dtype=np.float32))) for r in range(self.rows))
+                f"update_mix_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+                for i, row in enumerate(identity)) for r in range(self.update_rows))
 
     def read(self, lanes, weights):
         if self.lanes == 1:
@@ -345,9 +356,11 @@ class CrossPassMemory(nn.Module):
         return _memory_read(lanes, weights, _whole(self.pre), _whole(self.pre_bias), self.norm_eps)
 
     def update(self, lanes, total, weights):
+        """`lanes` moved toward the `total` `[..., D]` the pass before wrote, at the update row `weights`
+        `[..., update_rows]` of the pass about to read them."""
         mixer = (None, None) if self.lanes == 1 else (_whole(tuple(map(_whole, self.mix))),
                                                       _whole(tuple(map(_whole, self.mix_bias))))
-        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.beta_bias), *mixer,
+        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.rate_bias), *mixer,
                               self.norm_eps, self.sinkhorn_iters)
 
 
@@ -447,7 +460,9 @@ class ResidualReads:
     step_gate: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Blend the proposed offsets with the incoming point by a learned per-token step."""
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
-    """Number of persistent summaries of earlier passes, zero to keep only the current point."""
+    """Number of persistent summaries of earlier passes, zero to keep only the current point: each later
+    evaluation moves them toward the offsets the one before wrote at its own update row (`memory_rows`),
+    then reads them (`CrossPassMemory`)."""
     identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
     `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
@@ -574,6 +589,21 @@ class ResidualReads:
     def shortcut(self) -> bool:
         return isinstance(self.read_at, TimeReads) and self.read_at.shortcut
 
+    @property
+    def memory_rows(self) -> int:
+        """The rows the memory's update tables hold (`CrossPassMemory.update_rows`): a time read's knots (a
+        shortcut's two rows of a knot one, `memory_weights`); a pass read's later passes."""
+        return self.read_at.knots if isinstance(self.read_at, TimeReads) else self.read_at.rows
+
+    def memory_weights(self, weights) -> jax.Array:
+        """An evaluation's row weights `[..., rows]` (`row_weights`) over the memory's update rows
+        (`memory_rows`): a shortcut's iterative and jump rows of a knot summed into the knot's weight, which
+        its step leaves whole; any other reads' as they are."""
+        weights = jnp.asarray(weights)
+        if not self.shortcut:
+            return weights
+        return jnp.sum(weights.reshape(*weights.shape[:-1], self.memory_rows, 2), axis=-1)
+
     def row_weights(self, *, index=None, tau=None, step=None) -> jax.Array:
         """An evaluation's weights over the reads' rows `[..., rows]`: by pass, the one-hot of later pass
         `index` (from 0, the second pass), static or traced, float32; by time, `knot_weights` at `tau`."""
@@ -585,6 +615,17 @@ class ResidualReads:
         length = knot_weights(0.0 if step is None else step, 2)
         grid = time[..., :, None] * length[..., None, :]
         return grid.reshape((*grid.shape[:-2], self.read_at.rows))
+
+
+def initial_bank(reads: ResidualReads, point: jax.Array, stream):
+    """A first pass's bank of its offsets `point` `[blocks, B, S, D]`: under memory lanes, the lanes at zero
+    in the `stream` dtype and the offsets' total pending (`MemoryBank.pending`), which the next evaluation
+    moves them toward at its own row; a memory-free point alone."""
+    if not reads.memory_lanes:
+        return point
+    pending = jnp.sum(point, axis=0, keepdims=True)
+    lanes = jnp.broadcast_to(jnp.zeros_like(pending, stream), (reads.memory_lanes, *point.shape[1:]))
+    return MemoryBank(point, lanes, pending)
 
 
 def answers_refined(loop) -> bool:
@@ -665,7 +706,8 @@ def walked_point(row: Steps, first, latest, slope):
     the chord `(1 - τ) X + τ latest` from the first pass's offsets `first`, or a Heun step's trial point
     `latest + h v`, its first stage's slope `v`."""
     if isinstance(latest, MemoryBank):
-        return MemoryBank(_point(row, first.point, latest.point, slope, jnp.where), latest.lanes)
+        # The lanes and the total the latest evaluation wrote, whatever point the walk reads next.
+        return latest._replace(point=_point(row, first.point, latest.point, slope, jnp.where))
     return _point(row, first, latest, slope, _namespace(first, latest, slope).where)
 
 
@@ -680,7 +722,7 @@ def walked_moved(row: Steps, first, latest, slope, offsets):
     `latest + h (G - X)`; a Heun step's slope `v = G - X`, then `latest + h/2 (v + G - X)`."""
     if isinstance(latest, MemoryBank):
         point, slope = _moved(row, first.point, latest.point, slope, offsets.point, jnp.where)
-        return MemoryBank(point, offsets.lanes), slope
+        return offsets._replace(point=point), slope
     return _moved(row, first, latest, slope, offsets, _namespace(first, latest, slope, offsets).where)
 
 
@@ -769,10 +811,8 @@ def first_core_read(module, reads: ResidualReads, x, offsets, state):
 def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
     """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
     anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
-    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`),
-    its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
-    from .attention_residuals import shifted_input
-
+    own `offsets`, the stream's sum of them, its departure by the loop's core read added in the read's launch
+    (`DepthAttention.shifted`), its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
     stream = state.dtype
     blocks = offsets.shape[0]
     previous = jnp.zeros_like(offsets) if point is None else point
@@ -781,7 +821,7 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
     keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
             else None)
-    return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
+    return module.loop_core_read.shifted(state, values, weights, keys, valid=valid).shifted
 
 
 def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:
@@ -823,7 +863,8 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
     if reads.step_gate:
         model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
     if reads.memory_lanes:
-        model.loop_memory = CrossPassMemory(rows, reads.memory_lanes, features, norm_eps, name='loop_memory')
+        model.loop_memory = CrossPassMemory(rows, reads.memory_rows, reads.memory_lanes, features, norm_eps,
+                                            name='loop_memory')
 
 
 def draw_reads(model, x) -> None:

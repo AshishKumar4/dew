@@ -10,6 +10,7 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
 import contextlib
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -144,26 +145,31 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
 def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
-    (`spanned.spanned_run`), each pass recomputed in its backward (`Loop.remat`), so each span's reverse
-    recomputes its sub-blocks. Its routers' rows of change by pass (`Loop.router_deltas`) take theirs from
-    the walk's prediction alone, which that reverse, recomputing its sub-blocks outside the pass's router
-    weights, left at zero (its refinement term's query, which evaluates the block apart, trained them all the
-    same; a span keeping its sub-blocks' pullbacks from its forward differentiated them under the weights).
+    (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`).
+    Its routers' rows of change by
+    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which that reverse, recomputing
+    its sub-blocks outside the pass's router weights, left at zero (its refinement term's query, which
+    evaluates the block apart, trained them all the same; a span keeping its sub-blocks' pullbacks from its
+    forward differentiated them under the weights).
     The objective is the one such a loop trains under: its prediction and its refinement term, whose query
     at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
-    them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
-    rows train at the knots a backpropagated pass writes and a later one reads, some of each table's."""
+    them), where the walk alone reads those at its backpropagated passes' times; each row of its memory's
+    update tables, a knot's, trains where an evaluation that reads the memory applies its update there (a
+    pass, the query), none at a step's length (row 17067)."""
     from flax.traverse_util import flatten_dict
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
     from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec
 
-    model = frontier(1, 1, 1, recomputed=True)
+    model = frontier(1, 1, 1, recomputed=True,
+                     remat=dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True))
     predicting, objective = LMObjective(model, SEQ), LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
     batch = token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
@@ -187,19 +193,15 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     deltas = {"/".join(path): bool(np.any(leaf))
               for path, leaf in predicted.items() if path[-1] == "pass_delta"}
     assert deltas and all(deltas.values()), deltas
-    # Each leaf by its name below its layer, a memory lane's update rows by their table (`CrossPassMemory`).
-    # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
-    # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
-    tables = ("beta_bias", "mix_bias")
-
-    def named(path) -> str:
-        table = next((table for table in tables if path[-1].startswith(f"{table}_")), None)
-        return "/".join((*path[1:-1], table or path[-1]))
-
+    # Each leaf by its name below its layer, each row of a memory's update tables its own (`CrossPassMemory`:
+    # a row the pass that applies its update reads, row 17067). A QSA indexer's weights choose its keys alone,
+    # which no derivative reads, and no loss of the objective's trains them (`IndexerTraining` takes an MLA
+    # indexer or MSA's selection): every other leaf takes one.
     moved: dict[str, bool] = {}
     for path, leaf in gradients.items():
         if "indexer" not in path:
-            moved[named(path)] = moved.get(named(path), False) or bool(np.any(leaf))
+            name = "/".join(path[1:])
+            moved[name] = moved.get(name, False) or bool(np.any(leaf))
     unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
     infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
     assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"

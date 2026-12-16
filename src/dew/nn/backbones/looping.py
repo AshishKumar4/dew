@@ -58,15 +58,7 @@ from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh
 from dew.nn.dense import captures_any_method, watched_or_owned
 
 from .. import programs
-from ..attention_residuals import (
-    LayerRows,
-    PassRead,
-    ReadBank,
-    SpanReads,
-    SpanState,
-    shifted_input,
-    unshifted_output,
-)
+from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
@@ -78,7 +70,6 @@ from ..pass_rules import (
     TimedStep,
     TimeReads,
     answers_refined,
-    bank_lanes,
     bank_point,
     core_read,
     draw_reads,
@@ -87,6 +78,7 @@ from ..pass_rules import (
     exits_filled,
     first_core_read,
     gradient_taps,
+    initial_bank,
     later_times,
     loop_keys,
     over_streams,
@@ -438,14 +430,6 @@ def _read_pass(module, x, bank, *, block: tuple[int, int] | None, train: bool, d
     return state, offsets, store
 
 
-def initial_bank(reads: ResidualReads, point: jax.Array, stream):
-    """Initialize each memory lane with the total offset, leaving a memory-free point alone."""
-    if not reads.memory_lanes:
-        return point
-    total = jnp.sum(point, axis=0).astype(stream)
-    return MemoryBank(point, jnp.broadcast_to(total, (reads.memory_lanes, *total.shape)))
-
-
 def _grouped(module, reads: ResidualReads, train: bool, decode: bool) -> bool:
     """Whether a training step's residual-read loop runs each sub-block's like layers as one scan, its first
     pass's whole and a later evaluation's past its first layer (`ReadBank`): sub-blocks of more than two
@@ -547,9 +531,12 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
     """`_evaluated`'s evaluation, under its routers' weights."""
     first, _ = span
     stream = _stream_dtype(module, a)
-    point, lanes = bank_point(incoming), bank_lanes(incoming)
-    if reads.memory_lanes and lanes is None:
-        lanes = bank_lanes(initial_bank(reads, point, stream))
+    if reads.memory_lanes and not isinstance(incoming, MemoryBank):
+        incoming = initial_bank(reads, incoming, stream)
+    point, lanes = bank_point(incoming), None
+    if isinstance(incoming, MemoryBank):
+        # The update the evaluation before wrote, at this one's row: none is computed that none reads.
+        lanes = module.loop_memory.update(incoming.lanes, incoming.pending[0], reads.memory_weights(weights))
     anchor = a.astype(stream)
     shifted_anchor = anchor
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
@@ -575,12 +562,11 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
         for layer in range(start, start + 1 if grouped else end):
             values = sources if layer == start else (*sources, state - opened)
             keys = loop_keys(module, reads, reads.source_slots(span, layer))
-            departed = layers[layer - first](values, weights, keys)
-            shifted, applied = shifted_input(state, departed)
+            applied = layers[layer - first].shifted(state, values, weights, keys)
             passed = _pass_read(module, reads, span, layer, (sources, opened, weights), applied)
             # A stack whose layers read no pass read (a DiT's, a U-Net's) is handed none.
             layered = stack if passed is None else functools.partial(stack, prior_bank=passed)
-            state = unshifted_output(layered(shifted, span=(layer, layer + 1)), applied)
+            state = applied.unshifted(layered(applied.shifted, span=(layer, layer + 1)))
         if grouped:
             sites = layers[start + 1 - first:end - first]
             keys = loop_keys(module, reads, reads.source_slots(span, start + 1))
@@ -613,7 +599,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
-    """The gate moves the point before the memory sees this evaluation's update."""
+    """The gate moves the point before its offsets' total is left for the next evaluation's memory update."""
     if reads.step_gate:
         change = offsets - point
         gate = module.loop_step_gate(entered, jnp.sum(change, axis=0), weights)
@@ -624,8 +610,7 @@ def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets,
     if reads.core_read:
         state = core_read(module, reads, anchor, point, offsets, state, weights)
     if lanes is not None:
-        lanes = module.loop_memory.update(lanes, jnp.sum(offsets, axis=0), weights)
-        return state, MemoryBank(offsets, lanes)
+        return state, MemoryBank(offsets, lanes, jnp.sum(offsets, axis=0, keepdims=True))
     return state, offsets
 
 
@@ -1553,7 +1538,7 @@ class _Passes:
         self.exits_apart = first_exit_apart(loop) and not self.decode
         self.exiting = loop.exiting and not self.exits_apart
         # A pass recomputed whole whatever the rung, its spans' endpoints kept (`spanned.recomputed_pass`).
-        self.run_block = (recomputed_pass(self.pass_block) if loop.remat and not self.decode
+        self.run_block = (recomputed_pass(self.pass_block, model) if loop.remat and not self.decode
                           else self.pass_block)
         self.exit_states = (self.exiting and loop.exit_threshold is not None
                             and not model.is_mutable_collection(EXITS))
@@ -1698,18 +1683,24 @@ class _Passes:
             if value is not None:
                 module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
 
+        def kept(name, held):
+            # A memory's lanes and the total its next evaluation moves them toward, beside its point.
+            if isinstance(held, MemoryBank):
+                keep(f"lanes_{name}", held.lanes)
+                keep(f"pending_{name}", held.pending)
+
         first = bank_point(self.first_offsets)
         keep("anchor", self.injected)
         keep("first", first)
         keep("last", bank_point(bank))
-        keep("lanes_last", bank_lanes(bank))
+        kept("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
         if self.estimates:
             history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
             estimates = bank_point(history)
             keep("before", first if len(estimates) == 1 else estimates[-2])
             keep("estimates", estimates)
-            keep("lanes_history", bank_lanes(history))
+            kept("history", history)
         if self.mid is not None:
             # The midpoint's time is where the walk stands with it (`state_times`), from which a shortcut's
             # second half steps (`objectives.refinement._shortcut`): read as the time of the evaluation that
@@ -1717,7 +1708,7 @@ class _Passes:
             plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
             times = jnp.asarray(state_times(plan), jnp.float32)
             keep("mid", bank_point(self.mid))
-            keep("lanes_mid", bank_lanes(self.mid))
+            kept("mid", self.mid)
             keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
 
@@ -2347,7 +2338,7 @@ class _Passes:
 
         # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
         skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
-        run, held = (recomputed_pass(ran), recomputed_pass(held)) if self.loop.remat else (ran, held)
+        run, held = (recomputed_pass(each, self.model) if self.loop.remat else each for each in (ran, held))
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(
             counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)

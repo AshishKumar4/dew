@@ -393,8 +393,8 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
     publications), each row's scattered into `whole` (the last pass's) where given. The call's coordinates
     gather by row (`_coordinates_of_rows`). A row in the bucket beside them runs the pass too, its state no
     output reads. A call holding a row-holding array beside them runs its passes over every row
-    (`compactable`). A messaged loop's memory lanes (`MemoryBank`) gather and scatter by their rows, their
-    second axis."""
+    (`compactable`). A messaged loop's memory lanes and pending total (`MemoryBank`) gather and scatter by
+    their rows, their second axis."""
     batch = rows.shape[0]
     sizes = _buckets(batch)
     # The rows still looping first; the smallest size that holds them.
@@ -411,7 +411,7 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
             if _coordinates(leaf):
                 return _coordinates_of_rows(leaf, picked)
             if isinstance(leaf, MemoryBank):
-                return MemoryBank(row_of(leaf.point), leaf.lanes[:, picked])
+                return MemoryBank(row_of(leaf.point), leaf.lanes[:, picked], leaf.pending[:, picked])
             return jnp.asarray(leaf)[picked] if rowed(leaf) else leaf
         return jax.tree.map(row_of, tree,
                             is_leaf=lambda node: _coordinates(node) or isinstance(node, MemoryBank))
@@ -419,7 +419,8 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
     def put(full_tree, part, picked):
         def placed(full, each):
             if isinstance(full, MemoryBank):
-                return MemoryBank(placed(full.point, each.point), full.lanes.at[:, picked].set(each.lanes))
+                return MemoryBank(placed(full.point, each.point), full.lanes.at[:, picked].set(each.lanes),
+                                  full.pending.at[:, picked].set(each.pending))
             return full.at[picked].set(each) if rowed(full) else each
         return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(node, MemoryBank))
 
