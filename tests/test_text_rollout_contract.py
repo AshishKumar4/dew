@@ -437,7 +437,8 @@ def test_a_rollout_copies_the_average_onto_its_devices_only_where_its_reward_rea
     from dew.objectives.rl.scheduler import reads_reference
     from dew.training.rollout import on_devices
 
-    objective = GRPOObjective(decoder(), seq_len=7, reward_kl=reward_kl)
+    # A loss-side KL (`beta`) keeps the average whether or not the reward reads it.
+    objective = GRPOObjective(decoder(), seq_len=7, beta=0.1, reward_kl=reward_kl)
     state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
     device, apart = jax.devices()[:2]
     state = jax.device_put(state, jax.sharding.SingleDeviceSharding(apart))
