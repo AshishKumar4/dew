@@ -157,25 +157,24 @@ def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_eve
     assert sorted(report["refused"] for report in reports) == ["OutsideTable", "PeerFailure"]
 
 
-@pytest.mark.parametrize("mode", ["survived_validation", "evicted_validation", "finished_validation",
-                                  "begun_validation"])
-def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode):
+@pytest.mark.parametrize("mode, steps", [("survived_validation", 4), ("evicted_validation", 3)])
+def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode, steps):
     """A two-process fit whose evaluations fail on one rank alone, in work that rank does on its own, trains
     past each on every rank to its last step: each rank's own work is agreed before the next collective, so
     both meet each failure at one agreement and train on (`Evaluator.midway`) where one left its peer waiting
-    in the next. Its rows' token count, then the weights it brings to its devices (`survived_validation`);
-    or, keeping its average in the host's memory, the average as it comes to the devices after every rank
-    freed its live weights for it (`evicted_validation`): every rank, the failing one and its peer that met
-    the failure at the agreement, puts them back (`Evaluator.restored`); or past the evaluation's last
-    collective, a score it finishes on its host (`finished_validation`), or before its first, its peer inside
-    the evaluation's first agreement (`begun_validation`): every rank agrees the evaluation's outcome before
-    any goes on (`Evaluator.survived`, `dew._coordination.agreed_outcome`, row 17286)."""
+    in the next. Its rows' token count, the weights it brings to its devices, before the evaluation's first
+    collective, its peer inside the evaluation's first agreement, and past its last, a score it finishes on
+    its host (`survived_validation`): every rank agrees each evaluation's outcome before any goes on
+    (`Evaluator.survived`, `dew._coordination.agreed_outcome`, row 17286); or, keeping its average in the
+    host's memory, the average as it comes to the devices after every rank freed its live weights for it
+    (`evicted_validation`): every rank, the failing one and its peer that met the failure at the agreement,
+    puts them back (`Evaluator.restored`)."""
     tokens = np.arange(65, dtype=np.uint16) % 64
     train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
     reports = run_pool(mode, tmp_path / "pool", 2, devices=1, tokens=train.train, held_tokens=train.train,
                        seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
-    assert [report["step"] for report in reports] == [3, 3]
+    assert [report["step"] for report in reports] == [steps, steps]
 
 
 @pytest.mark.parametrize("mode, stop", [("interrupted_validation", "KeyboardInterrupt"),
