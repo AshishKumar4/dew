@@ -105,13 +105,16 @@ def test_a_forward_alones_issuers_are_held_to_its_own_tiles():
 
 
 def test_a_decayed_keys_launch_takes_the_issuer_chosen_for_its_own_kernel():
-    """Kimi delta attention's training on an H100: its backward rebuilds its decayed keys by the weighted
-    launch without the delta rule, a kernel of its own (`recurrence_decayed_keys`, `weighted_kernel`), which
-    issues by the bundle its tiles chose for that kernel (`mainloop.issuing`'s `name`), not the delta rule's
-    weighted launch's: by its function's name it read the other kernel's choice."""
+    """Kimi delta attention's training on an H100 erasing along reads of its own (`reads`): its forward
+    forms its keys decayed to their chunks' ends by the weighted launch without the delta rule, a kernel of
+    its own (`recurrence_decayed_keys`, `weighted_kernel`; erasing along its keys, it takes them from the
+    delta rule's weighted launch, and its backward the ones its forward kept), which issues by the bundle its
+    tiles chose for that kernel (`mainloop.issuing`'s `name`), not the delta rule's weighted launch's: by its
+    function's name it read the other kernel's choice."""
     name, dtype = 'kimi-linear-kda', jnp.bfloat16
-    bound = template.MOSAIC.bind(*resource_operands(name, dtype, 1, 256), None, max_segments=None, bound=1.0,
-                                 **_form(name, dtype))
+    operands = resource_operands(name, dtype, 1, 256)
+    bound = template.MOSAIC.bind(*operands, None, max_segments=None, bound=1.0,
+                                 reads=jax.ShapeDtypeStruct(operands[1].shape, dtype), **_form(name, dtype))
     synchronous = bundles.groups('sm90', dtype, scoped=True)[1][0].name
     with generation.assumed('sm90'):
         target = generation.gpu_target()
