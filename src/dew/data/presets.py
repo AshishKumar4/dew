@@ -47,6 +47,7 @@ from dew.data.pipeline import (
     Shuffle,
     Slice,
     Windows,
+    WorkBalance,
     Workers,
     document_ids,
 )
@@ -128,30 +129,35 @@ def _cached(prepared: Dataset, cache: str | Cached | None) -> Dataset:
 
 
 def _finished(prepared: Dataset, *, batch: int | None, records: int | None, host: tuple[HostStep, ...],
-              device: tuple[DeviceStep, ...] = ()) -> Pipeline:
-    """`prepared` cut to `records` where given, in batches of `batch`, read by the `host` steps and
+              device: tuple[DeviceStep, ...] = (), balance: WorkBalance | None = None) -> Pipeline:
+    """`prepared` cut to `records` where given, in batches of `batch` (each step's rows dealt among its
+    microbatches by their work where `balance` says how), read by the `host` steps and
     then the `device` steps, in that order (a device step runs in the compiled step, after every
     host step). Every preset ends through it. `batch=None` leaves the rows unbatched, for a mix or
     phases of laid-out corpora batched after (`mix(...).batch(n)`), which host steps can't read."""
     kept = prepared if records is None else prepared.take(records)
     if batch is None:
-        if host or device:
-            raise ValueError("host and device steps read batches; give batch=, or map them after the batch")
+        if host or device or balance is not None:
+            raise ValueError("host and device steps read batches, and a balance deals a batch's rows; give "
+                             "batch=, or map and balance them at the batch after")
         return kept._chain()
-    return kept.batch(batch).map(*host, *device) if host or device else kept.batch(batch)
+    batched = kept.batch(batch, balance=balance)
+    return batched.map(*host, *device) if host or device else batched
 
 
 def lm(dataset: Dataset, tokenizer: str | SavedTokenizer | None, *, seq_len: int, batch: int | None,
        field: str = "text", eos: bool | None = None,
        pack: Literal["first-fit", "best-fit", "concat"] | None = PACK_POLICY, bins: int = PACK_BINS,
        segments: int | None = None, stride: int | None = None, cache: str | Cached | None = None,
-       records: int | None = None, host: tuple[HostStep, ...] = (), numbered: bool = False) -> Pipeline:
+       records: int | None = None, host: tuple[HostStep, ...] = (), numbered: bool = False,
+       balance: WorkBalance | None = None) -> Pipeline:
     """Documents in `field` tokenized, ended by the tokenizer's EOS where it has one (`eos=True`
     always, `False` never), cut into pieces that keep every next-token target, and packed into
     rows of `seq_len + 1` tokens (the last a target) by `pack`, first-fit with `bins` open rows,
     best-fit, or concatenated, `segments` documents at most a row (`segments=1`: one a row, the rest
     padding, a padded run's rows), each row naming its documents where `numbered` (`Pack.numbered`, as a
-    refinement term reads them), in batches of `batch` rows (`records` and `host` as `images` takes
+    refinement term reads them), in batches of `batch` rows, each step's rows dealt among its microbatches by
+    their attention work where `balance` says how (`WorkBalance`) (`records` and `host` as `images` takes
     them). `pack=None` joins the documents into one stream of tokens instead and cuts it into
     windows `stride` apart (`windows`), which carry no document coordinates. With
     `tokenizer=None` the documents are token ids already, under "text", such as a token store's,
@@ -176,7 +182,7 @@ def lm(dataset: Dataset, tokenizer: str | SavedTokenizer | None, *, seq_len: int
     else:
         laid = Pack(seq_len + 1, bins=bins, policy=pack, segments=segments, numbered=numbered)
         windows = _next_token_windows(documents, laid, cache=cache)
-    return _finished(windows, batch=batch, records=records, host=host)
+    return _finished(windows, batch=batch, records=records, host=host, balance=balance)
 
 
 def token_windows(dataset: Dataset, *, seq_len: int, batch: int | None, stride: int | None = None,
@@ -209,7 +215,8 @@ def sft(dataset: Dataset, tokenizer: str | SavedTokenizer, *, seq_len: int, batc
         messages: str = "messages", long: Literal["chunk", "truncate", "drop"] = "chunk",
         pack: Literal["first-fit", "best-fit", "concat"] = PACK_POLICY, bins: int = PACK_BINS,
         segments: int | None = None, cache: str | Cached | None = None, records: int | None = None,
-        host: tuple[HostStep, ...] = (), numbered: bool = False) -> Pipeline:
+        host: tuple[HostStep, ...] = (), numbered: bool = False,
+        balance: WorkBalance | None = None) -> Pipeline:
     """Conversations in `messages` rendered through the tokenizer's chat
     template, each token's speaker kept beside it for an assistant-only loss,
     and packed into rows of `seq_len + 1` tokens by `pack`, as `lm` packs (`segments` conversations at
@@ -223,7 +230,7 @@ def sft(dataset: Dataset, tokenizer: str | SavedTokenizer, *, seq_len: int, batc
     rendered = dataset.map(chat.template(tokenizer, messages=messages))
     packing = Pack(seq_len + 1, _CHAT_FIELDS, bins=bins, policy=pack, segments=segments, numbered=numbered)
     windows = _conversation_windows(rendered, packing, long=long, cache=cache)
-    return _finished(windows, batch=batch, records=records, host=host)
+    return _finished(windows, batch=batch, records=records, host=host, balance=balance)
 
 
 _CHAT_FIELDS = ("text", chat.ROLES_KEY)

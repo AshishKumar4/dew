@@ -21,7 +21,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from dew.nn.kernels.routed import gather_sum, routed_launch
-from dew.nn.kernels.templates.gemm import rows_permuted
+from dew.nn.kernels.templates.gemm import Gather, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import Parted
 from dew.nn.precision import at_least_fp32
 
@@ -42,9 +42,10 @@ class Combined(NamedTuple):
     initial: jax.Array | None = None
 
     @property
-    def rows(self) -> jax.Array:
-        """Each of the product's rows' token."""
-        return self.order // self.table.shape[1]
+    def rows(self) -> Gather:
+        """Each of the product's rows' token: its sorted slot's (`order`) quotient by the top-k, in range (a
+        token's), read by a launch as the sort left it (`Gather`), no table of tokens formed."""
+        return Gather(self.order, self.table.shape[1], in_range=True)
 
 
 def summed(out, combined: Combined | None):

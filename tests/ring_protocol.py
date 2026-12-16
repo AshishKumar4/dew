@@ -430,7 +430,30 @@ def _extent(ref, transforms) -> "tuple | frozenset[tuple] | None":
         if isinstance(taken[axis], tuple):
             break
     # An axis indexed past the prefix (past a range, or past one whole): no such tuple states it.
-    return None if len(taken) > len(found) else (ref.name, *found)
+    return None if len(taken) > len(found) else (_named(ref, transforms), *found)
+
+
+def _named(ref, transforms) -> str:
+    """`ref`'s name, a member of a `plgpu.RefUnion` (its transforms take one, an alias group's index and the
+    member's) tagged `name@group:member`, so its arm's members stay apart and another arm's alias it
+    (`_aliased`)."""
+    for transform in transforms or ():
+        if hasattr(transform, "alias_group_idx") and hasattr(transform, "idx"):
+            return f"{ref.name}@{int(transform.alias_group_idx)}:{int(transform.idx)}"
+    return ref.name
+
+
+def _aliased(one: str, other: str) -> tuple[bool, bool]:
+    """Whether two named refs (`_named`) may share memory, and whether they are the one ref, whose indices
+    then tell its parts apart: a union's members of one alias group apart, of two groups aliased whole."""
+    if one == other:
+        return True, True
+    (base, _, tag), (other_base, _, other_tag) = one.partition("@"), other.partition("@")
+    if base != other_base:
+        return False, False
+    if not tag or not other_tag:
+        return True, False
+    return tag.partition(":")[0] != other_tag.partition(":")[0], False
 
 
 def _located(ref, transforms) -> "tuple | frozenset[tuple]":
@@ -446,6 +469,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
         return frozenset()
     if any(_gathering(transform) for transform in transforms):
         return _reached(ref, transforms)
+    name = _named(ref, transforms)
     found = []
 
     def whole(index, extent) -> bool:
@@ -458,12 +482,12 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
             # coordinates, so the location stops at the known prefix. A tiling's,
             # a swizzle's or a bitcast's changes the trailing axes alone, the leading ones indexed as before.
             if _moves_axes(transform):
-                return (ref.name, *found) if found else (ref.name, None)
+                return (name, *found) if found else (name, None)
             continue
         indices, shape = transform.indices, getattr(transform, "shape", None)
         for axis, index in enumerate(indices):
             if index is None:
-                return (ref.name, *found) if found else (ref.name, None)
+                return (name, *found) if found else (name, None)
             if not hasattr(index, "start"):
                 found.append(int(np.asarray(index)))
                 continue
@@ -474,8 +498,8 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
                 break
             if index.size == 1 and index.start is not None:
                 found.append(int(np.asarray(index.start)))
-            return (ref.name, *found) if found else (ref.name, None)
-    return (ref.name, *found) if found else (ref.name, None)
+            return (name, *found) if found else (name, None)
+    return (name, *found) if found else (name, None)
 
 
 def _selects_none(transform) -> bool:
@@ -792,7 +816,7 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
     del extent_of
-    _, _, slot, barrier, _, *ahead = located
+    _, _, slot, barrier, _, _, *ahead = located
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
     # `TILE_ROWS`-row tiles), the memref's the body reads.
     tiles = values[2].shape[1]
@@ -829,7 +853,7 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
     """Read each parity from the lowered load address, including reads ahead. A body's actual
     address can disagree with its input parity. The TMA copies are counted separately."""
-    source, rows, slot, barrier, _, entries, _ = avals
+    source, rows, slot, barrier, _, _, entries, _ = avals
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
     slot = jax.core.ShapedArray(slot.shape[1:], slot.dtype)
@@ -843,11 +867,12 @@ def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str
 
     def lowered(memories, constants):
         entries_, source_, rows_, slot_, barrier_ = memories
-        reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]), entries_,
-                _Splat(constants["parity"]))
+        reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]),
+                _Splat(constants["remaining"]), entries_, _Splat(constants["parity"]))
 
-    return _lowering([entries, source, rows, slot, barrier], {"column": 0, "parity": parity}, lowered,
-                     shared=(0, 3, 4))
+    # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
+    return _lowering([entries, source, rows, slot, barrier],
+                     {"column": 0, "remaining": rows.shape[0], "parity": parity}, lowered, shared=(0, 3, 4))
 
 
 def _lowering(memories, constants: dict, lowered: Callable, *, shared: tuple[int, ...] = (0,)
@@ -999,14 +1024,16 @@ def _started(self: _Interpreter, body: gathered.Started, values, located, extent
     one asynchronous write of the half its copies' addresses take. Each start is the warp's next logical
     step over the entries (`entry_steps`). Fills and reads must agree on the step as well as parity."""
     del extent_of
-    entries, _, parity, held = located
+    entries, _, parity, held, _ = located
     parity, held = (int(np.asarray(_governing(value, "an entry's parity"))) for value in (parity, held))
     key = (entries[0], body.share[0])
     step = self.entry_steps.get(key, 0)
     # A tile's rows (`body.tiled`) are one step's entries held for its every step: only a fill begins one.
     if not (body.tiled and held):
         self.entry_steps[key] = step + 1
-    _entry_events(self, _lowered(body, values, {2: parity, 3: held}), entries[0], body.share[0], step)
+    # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
+    events = _lowered(body, values, {2: parity, 3: held, 4: values[1].shape[0]})
+    _entry_events(self, events, entries[0], body.share[0], step)
 
 
 def _drain(self: _Interpreter, body: gathered.Drained, values, located, extent_of) -> None:
@@ -1037,9 +1064,9 @@ def _filled(self: _Interpreter, body: gathered.Filled, values, located, extent_o
     events its lowered ops' (`_lowered`): one asynchronous write of the parity it fills, its tiles' all, a
     cp.async group the next step awaits, tagged with that step (`entry_steps`)."""
     del extent_of
-    entries, _, parity = located
+    entries, _, parity, _ = located
     parity = int(np.asarray(_governing(parity, "an entry's parity")))
-    events = _lowered(body, values, {2: parity})
+    events = _lowered(body, values, {2: parity, 3: values[1].shape[0]})
     _entry_events(self, events, entries[0], body.share[0], self.entry_steps[(entries[0], body.share[0])])
 
 
@@ -1173,8 +1200,9 @@ def cp_async_violations(program: list[Event]) -> list[str]:
                           for block in _each(_touched(event)))):
             found.append(f"event {index}: a read of {event.at}, which no landed copy wrote whole")
         elif event.kind == "cp_scope_end":
+            # A union's member (`_named`) ends with the ref its scope allocated.
             if left := [copy.at for copy in pending
-                        if {block[0] for block in _each(copy.at)} & event.argument]:
+                        if {block[0].partition("@")[0] for block in _each(copy.at)} & event.argument]:
                 found.append(f"event {index}: its scope ends with copies pending into {left}")
     return found
 
@@ -1723,9 +1751,11 @@ def _overlaps(one: "tuple | frozenset[tuple]", other: "tuple | frozenset[tuple]"
     does, its empty set nowhere."""
     if isinstance(one, frozenset) or isinstance(other, frozenset):
         return any(_overlaps(mine, theirs) for mine in _each(one) for theirs in _each(other))
-    return bool(one) and bool(other) and one[0] == other[0] and all(
-        mine is None or theirs is None or mine == theirs
-        for mine, theirs in itertools.zip_longest(one[1:], other[1:]))
+    if not one or not other:
+        return False
+    shared, same = _aliased(one[0], other[0])
+    return shared and (not same or all(mine is None or theirs is None or mine == theirs
+                                       for mine, theirs in itertools.zip_longest(one[1:], other[1:])))
 
 
 def _span(item: "int | tuple[int, int]") -> tuple[int, int]:
@@ -1752,9 +1782,13 @@ def _meets(prior: Event, where, event: Event, at) -> bool:
     mine, theirs = _extent_at(prior, where), _extent_at(event, at)
     if not mine or not theirs:
         return _overlaps(where, at)
-    return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
-                                          for a, b in zip(one[1:], other[1:], strict=False))
-               for one in _each(mine) for other in _each(theirs))
+
+    def hits(one: tuple, other: tuple) -> bool:
+        shared, same = _aliased(one[0], other[0])
+        return shared and (not same or all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
+                                           for a, b in zip(one[1:], other[1:], strict=False)))
+
+    return any(hits(one, other) for one in _each(mine) for other in _each(theirs))
 
 
 def _extent_at(event: Event, location) -> "tuple | frozenset[tuple] | None":

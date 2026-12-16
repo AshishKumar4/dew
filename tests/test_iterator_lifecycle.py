@@ -30,7 +30,7 @@ from dew.data.dataset import DataPartition, Loader, mapped
 from dew.data.readers import _Host
 from dew.distributed.batches import DevicePrefetchIterator, batch_signature, shard_batch
 from dew.telemetry.records import FitEnded
-from dew.training import Checkpoints, MeshSpec, Trainer
+from dew.training import Checkpoints, MeshSpec, Trainer, TrainerAdvanced
 from dew.training.distributed import step_reads
 
 
@@ -603,6 +603,8 @@ def test_a_training_stream_that_runs_out_closes_and_ends_the_run_at_its_last_bat
 
 @pytest.mark.parametrize("steps", [0, 2])
 def test_metric_failure_closes_owned_iterators_before_it_escapes(steps):
+    """A metric's failure a run lets escape (`evaluation_faults="raise"`) closes the iterators it owns first:
+    its training stream where it opened one, and its validation's on the thread that opened it."""
     train, validation = Source(), Source(end=2)
 
     class Evaluated(Regression):
@@ -626,7 +628,8 @@ def test_metric_failure_closes_owned_iterators_before_it_escapes(steps):
             raise AssertionError("zero-step fit opened training")
         return train
 
-    trainer = Trainer(Evaluated(), optax.sgd(0.01), key=jax.random.key(0))
+    trainer = Trainer(Evaluated(), optax.sgd(0.01), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(evaluation_faults="raise"))
     with pytest.raises(np.linalg.LinAlgError):
         trainer.fit(Loader(lambda partition: training(), lambda partition: validation, None, 8),
                     steps=steps, eval_every=1, metrics=(InvalidMetric(),))

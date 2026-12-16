@@ -106,7 +106,8 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
     # half-lane tensor memory read back into registers in the WGMMA layout; a consumer holding a row a thread
     # in tensor memory's own layout takes products issued by a warp of their own (`placed.ROWS`), as do the
     # backward's launches, dK/dV keys first and dQ queries first (`placed.KEYS`, `placed.QUERIES`), the dK/dV
-    # walk also over a pair (`placed.PAIRED_KEYS`). A launch stating neither takes the next issuer. A launch
+    # walk also over a pair (`placed.PAIRED_KEYS`; at 64 key rows a CTA, `placed.PAIRED_KEYS_64`, a walked
+    # launch's alone, never another's). A launch stating neither takes the next issuer. A launch
     # stating its accumulators also takes the pair (`mosaic_sm100.PAIR`, a cluster of two each product spans),
     # by its tile's config, after the one CTA's.
     mosaic_sm100.RINGS.name: (Composition(lambda dtype: mosaic_sm100.RINGS, lambda launch: launch.stated),
@@ -118,6 +119,7 @@ COMPOSITIONS: dict[str, tuple[Composition, ...]] = {
                                           and not launch.walked),
                               Composition(lambda dtype: placed.KEYS, lambda launch: launch.walked),
                               Composition(lambda dtype: placed.PAIRED_KEYS, lambda launch: launch.walked),
+                              Composition(lambda dtype: placed.PAIRED_KEYS_64, lambda launch: launch.walked),
                               Composition(lambda dtype: placed.QUERIES, lambda launch: launch.walked)),
     # wgmma: TMA rings a producer fills, then rings its consumers fill.
     mosaic_sm90.WGMMA.name: (Composition(lambda dtype: mosaic_sm90.WGMMA),

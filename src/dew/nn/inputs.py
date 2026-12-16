@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import itertools
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple, overload
 
@@ -46,7 +47,7 @@ from dew.batch import (
 from dew.mesh import SEQUENCE_AXIS, STAGE_AXIS
 from dew.nn.progress import Progress
 from dew.nn.scatter import gather_positions
-from dew.nn.sharding import explicit_spec, rows_like
+from dew.nn.sharding import FORWARD, explicit_spec, placing, rows_like, whole
 from dew.nn.visibility import block_ends
 
 if TYPE_CHECKING:
@@ -1377,6 +1378,19 @@ class RowPlan:
         placed = jax.make_array_from_process_local_data(sharding, indices)
         return program(_row_keys, static_argnames=("impl", "mesh"), out_shardings=sharding)(
             roots, placed, impl=jax.random.key_impl(key), mesh=mesh)
+
+    @contextlib.contextmanager
+    def running(self) -> Iterator[None]:
+        """The block a request's device program runs in, its rows placed before it (`place`, `keys`): on
+        the mesh they lie on, its projections' weights each whole on it (`dew.nn.sharding.FORWARD`), and its
+        stack and sequences whole (`whole`), as a server's step runs; nothing off a mesh. A layer that maps
+        its kernel over the mesh's shards (attention's `on_attention_shards`) finds the mesh. Rows are padded
+        and placed outside it, each process's own, which a mesh in context would place over every process."""
+        if self.mesh is None:
+            yield
+            return
+        with jax.set_mesh(self.mesh), whole(), placing(FORWARD):
+            yield
 
     def host(self, leaf) -> np.ndarray:
         """Return this process's real rows of a result leaf as a host array."""

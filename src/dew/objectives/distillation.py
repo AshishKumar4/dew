@@ -216,7 +216,7 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         averaged = student.ema
         # The EMA follows what moves, on the student's own clock; the teacher never does.
         self.ema = None if averaged is None else replace(
-            averaged, select=lambda path: path[0] != TEACHER and averaged.select(path))
+            averaged, select=lambda path: path[0] != TEACHER and averaged.follows(path))
 
     def data(self, tokenizer: Tokenizer | None = None) -> ObjectiveData:
         """The student's record and batch steps: the teacher scores the batch the student reads."""

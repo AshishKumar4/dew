@@ -18,6 +18,7 @@ from dew.data.lowering import _member_key
 from dew.data.mixing import Proportions, target_draws
 from dew.data.ordering import Places
 from dew.data.pipeline import (
+    BatchStage,
     Combined,
     Interleave,
     Limit,
@@ -423,8 +424,12 @@ def _delivered(staged: Pipeline, pipeline: Pipeline, count: int, before: Mapping
 
 def _reorders(pipeline: Pipeline) -> bool:
     """Whether `pipeline`'s order moves its rows past the places its corpora are drawn at (`_Trained`): a
-    shuffle, slice, take or repeat after a mix, or a shuffle after a corpus's first repeat, where the records
-    it read hold no prefix of each corpus's draws."""
+    shuffle, slice, take or repeat after a mix, a shuffle after a corpus's first repeat, or a batch that
+    deals its rows by their work (`WorkBalance`), where the records it read hold no prefix of each corpus's
+    draws."""
+    batching = pipeline.batching
+    if isinstance(batching, BatchStage) and batching.balance is not None:
+        return True
     source = pipeline.source
     if isinstance(source, Mixture):
         return (any(isinstance(stage, (Shuffle, Slice, Limit, Repeat)) for stage in pipeline.stages)

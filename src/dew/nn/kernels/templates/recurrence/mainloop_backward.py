@@ -1176,7 +1176,7 @@ def _query_key_views(call: Call, keyed: tuple, served: tuple, memory: tuple, *, 
 
 def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequence, sums: dict, first,
                      landing: dict, held_sums: dict | None, steps: int, split_first=None,
-                     split: bool = False) -> None:
+                     split: bool = False, reduced: bool = True) -> None:
     """`algebra.memory_gradients`' emit in `_query_key`: the weights' gradient (`kind` 'dw') in the
     operands' dtype to `weights` (its parts' views) as it is final, as fla's dqkwg writes it; the queries'
     and keys' ('dq', 'dk') summed over the walk's `steps` (the key head's value heads' value splits) in
@@ -1187,7 +1187,9 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
     parts its walk takes in turn (`split_first`: whether the step is its head's first split) sums its
     weights' gradient in fp32 across its splits alike, its first split's stored and the rest added, each
     through its own landing; one a program takes apart (`split`, `_walks_splits`) stores its split's part
-    in fp32, which XLA adds (`_joined_key_gradients`)."""
+    in fp32, which XLA adds (`_joined_key_gradients`). `reduced`: whether a reduction adds into the sums the
+    first step stores (a later step's, a split walk's scores', `_scores_summed`), which their writes land
+    before."""
     del block
     family = call.family
     if kind == "dw":
@@ -1195,7 +1197,12 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
             family.stored([grad], weights, smem=landing["weights"])
             return
         if split_first is not None:
-            pl.when(split_first)(lambda: family.stored([grad], weights, smem=landing["weights"]))
+            @pl.when(split_first)
+            def _():
+                # Its writes landed before a later split's reduction adds into them (`Family.store_wait`).
+                family.stored([grad], weights, smem=landing["weights"])
+                family.store_wait(0, landed=True)
+
             pl.when(jnp.logical_not(split_first))(
                 lambda: family.added(grad, weights[0], call.interpret, smem=landing["weights"]))
             return
@@ -1206,7 +1213,11 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
     if held_sums is None:
         @pl.when(first)
         def _():
+            # Its writes landed before the reductions adding into them, where any follows: later steps' and a
+            # split walk's scores' of this step (`_scores_summed`, `reduced`; `Family.store_wait`).
             family.stored([grad], [sums[kind]], smem=landing["sums"])
+            if reduced:
+                family.store_wait(0, landed=True)
 
         # A walk of one step (a key head's one value head, whole) has none later to add: its sums stored
         # once, in their dtype.
@@ -1829,7 +1840,8 @@ def _query_key_sinks(call: Call, refs: tuple, h, row, c, split, splits: int, col
     return block_sums, sums, functools.partial(_gradient_stored, call, weights=weights, sums=sums,
                                                first=marks.first, landing=landing, held_sums=block_sums,
                                                steps=steps, split_first=split_first,
-                                               split=splits > 1 and bool(apart))
+                                               split=splits > 1 and bool(apart),
+                                               reduced=steps > 1 or splits > 1)
 
 
 def _memory_traced(call: Call, issue: Issuer, column: Callable, blocks: int, *,

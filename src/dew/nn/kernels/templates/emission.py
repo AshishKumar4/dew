@@ -243,6 +243,7 @@ class _Numbering:
         self.constants: set[int] = set()
         self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
         self.literals: dict[int, tuple] = {}
+        self.varying: dict[int, frozenset[int] | None] = {}  # by number (`provenance.varying`)
 
     def of(self, key: Hashable, *, constant: bool) -> int:
         """`key`'s number, a new one the first time it is asked for."""
@@ -258,6 +259,7 @@ class _Numbering:
         if (found := self.literals.get(id(atom))) is None:
             held = np.asarray(atom.val)
             number = self.of(("literal", str(held.dtype), held.shape, held.tobytes()), constant=True)
+            self.varying.setdefault(number, None if held.ndim else frozenset())
             found = self.literals[id(atom)] = (atom.val if held.ndim else held[()], number)
         return found
 
@@ -275,7 +277,11 @@ class _Numbering:
         constant = bool(given) and all(number in self.constants for number in given)
         if equation not in self.parameters:
             self.parameters[equation] = terms.parameter_key(dict(equation.params))
-        return self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
+        number = self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
+        if number not in self.varying:
+            self.varying[number] = provenance.varying(equation, [
+                self.varying.get(each) if type(each) is int else None for each in given], ELEMENTWISE)
+        return number
 
 
 _ISSUED = object()
@@ -1019,8 +1025,10 @@ class _Counting:
         if operation is None:
             return [False] * count
         numbering = self.shared.numbering
-        return [numbering.of((operation, index), constant=operation in numbering.constants)
-                for index in range(count)]
+        outputs = [numbering.of((operation, index), constant=operation in numbering.constants)
+                   for index in range(count)]
+        numbering.varying.update(dict.fromkeys(outputs, numbering.varying.get(operation)))
+        return outputs
 
     def number(self, atom) -> Number:
         """`atom`'s value number where the program's constants alone decide it (`_static`): a literal's its
@@ -1135,9 +1143,10 @@ class _Counting:
         if (held := self.held_values(equation, values)) is not None:
             return held
         if operation is not None:
-            # Literal expressions fold away. Other static arithmetic is charged once outside the loop.
+            # Literal expressions fold away. Other static arithmetic is charged once outside the loop, a
+            # thread's distinct values alone (`distinct`).
             if primitive in _ARITHMETIC and operation not in self.shared.numbering.constants:
-                self.hoist(self.shared.price(equation), operation)
+                self.hoist(self.distinct(equation, operation), operation)
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1666,6 +1675,18 @@ class _Counting:
                                                      for group in self.handing) if group)
         return self.run(inner, values, constants, given, [True] * len(constants),
                         used=used if len(used) == len(inner.outvars) else None)
+
+    def distinct(self, equation, number: int) -> Work:
+        """A static equation's work as its compile issues it, each value a thread holds once: its distinct
+        indices along the dimensions the value varies along (`provenance.varying`, `thread_extents`), a row
+        index's shift in an mma.sync accumulator's `[64, 64]` two a thread, not 32; whole where unknown."""
+        work, varying = self.shared.price(equation), self.shared.numbering.varying.get(number)
+        out = equation.outvars[0]
+        if varying is None or (extents := provenance.thread_extents(self.scope.get(out),
+                                                                     tuple(out.aval.shape))) is None:
+            return work
+        held, distinct = math.prod(extents), math.prod(extents[dim] for dim in varying)
+        return work if distinct >= held else repeated(work, distinct / held)
 
     def hoist(self, work: Work, number: int) -> None:
         """Static work (of the program's constants alone) at the equation being counted: inside a loop, its
