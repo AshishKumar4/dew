@@ -38,7 +38,6 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, local_period_remat, scanned_remat
-from .loop_stopping import Draws
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -148,7 +147,6 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
                          kv_store=None, per_layer_input=None, attention_metadata=metadata_of(metadata),
                          prior_bank=reads)
 
-    # Its layers applied in the run's own scope, at their paths (`applied_in_place`, row 17115).
     keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
 
     def spanning(apply):
@@ -218,26 +216,19 @@ def applied_in_place[Value](run: nn.Module, body: Callable[[Callable], Value], *
     **kwargs)` calling `run` over `variables` (a row of its own, `{"params": ..., ...}`), drawing its dropout
     from `key` (none where None), in a scope at the run's own path, where every interceptor, watch and
     stored path meets its layers as the run's (row 17115: a layer applied as a model of its own met them at
-    paths no caller named): its output and what it sowed, its parameters apart. Each call draws as the first
-    did (`loop_stopping.Draws`), so a reverse applying a layer again after its forward draws its masks; the
-    run's own collections are left as they were. Without `sowing`, a call writes no collection, as a layer
+    paths no caller named): its output and what it sowed, its parameters apart; the run's own collections
+    are left as they were. Without `sowing`, a call writes no collection, as a layer
     applied for its value alone writes none (`decoder_stack._updated_in_backward`)."""
     def transform(call, scope):
-        draws = Draws(scope)
-
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             def apply(variables, key, *args, **kwargs):
-                draws.restart()
                 own = scope_fn(((variables,),), (({} if key is None else {"dropout": key},),),
                                mutable_filter=sowing)
                 out = call(own, *args, **kwargs)
                 ((written,),) = repack_fn(own)
-                draws.reached()
                 return out, {name: tree for name, tree in written.items() if name != "params"}
 
-            value = body(apply)
-            draws.furthest()
-            return value, repack_fn(scope_fn(variable_groups, rng_groups))
+            return body(apply), repack_fn(scope_fn(variable_groups, rng_groups))
 
         return lift.pack(inner, (True,), (True,), (True,), name='in_place')(scope)
 

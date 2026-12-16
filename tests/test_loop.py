@@ -1639,9 +1639,8 @@ SPAN_DROPOUT_SEEDS = 16
 def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
     """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
     (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
-    (`spanned.applied_in_place`), each application drawing as its forward did (`loop_stopping.Draws`), so its
-    logits and every gradient are those of the same loop recomputing nothing, whose spans keep their
-    sub-blocks' pullbacks (check 1; row 17115: a scope sharing the run's draw counts drew past them)."""
+    (`spanned.applied_in_place`), drawing its forward's masks, so its logits and every gradient are those of
+    the same loop recomputing nothing, whose spans keep their sub-blocks' pullbacks (check 1, row 17115)."""
     loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
     kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
     recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
