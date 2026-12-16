@@ -487,6 +487,25 @@ class MxFp8:
         return marked(kind, quantize)(jnp.asarray(x), live)
 
     @classmethod
+    def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False) -> "MxFp8":
+        """`quantized(activation(gate, up).astype(out_dtype), tiled=tiled)` of a joined product
+        `[..., rows, 2 * width]`, its gate's columns then its up's (a gated MLP's first projections side by
+        side), each half taken in `out_dtype` and the activation computed there whichever route runs: one
+        launch where the quantization's selector takes it (`mx_quantize.gated`), the activation never stored;
+        else the activation in XLA and its quantization. Its derivative is zero, a rounding's: a caller's own
+        differentiates the activation (`projections`' chain)."""
+        from dew.nn.kernels import mx_quantize
+
+        joined = jnp.asarray(joined)
+        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled)
+        if launched is not None:
+            return cls(*launched, tiled=tiled)
+        # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
+        width = joined.shape[-1] // 2
+        hidden = activation(*(each.astype(out_dtype) for each in (joined[..., :width], joined[..., width:])))
+        return cls.quantized(jax.lax.stop_gradient(hidden.astype(out_dtype)), tiled=tiled)
+
+    @classmethod
     def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None,
                     rounded_to: np.dtype | None = None, tiled: bool = False) -> "MxFp8":
         """`quantized`'s arithmetic in XLA, no selector asked."""
@@ -508,6 +527,22 @@ class MxFp8:
             scaled, scales = scaled.swapaxes(-1, -2), scales.swapaxes(-1, -2)
         return cls(fake_quant.fp8_codes(scaled, stored=True), scales_in_tiles(scales) if tiled else scales,
                    tiled)
+
+    @classmethod
+    def concatenated(cls, parts: Sequence["MxFp8"], *, depth: bool = False) -> "MxFp8":
+        """Operands (`[..., rows, depth]` each) one operand of their rows (one depth), or with `depth` of
+        their depths (one count of rows): each block's codes and scale its own, so a quantization of several
+        sources joined is their quantizations' (matrices side by side along their columns, quantized
+        transposed or along their width), joined after quantizing rather than before. Tiled scales joined
+        at their tiles, each part's whole ones (`tiled`)."""
+        if len({part.tiled for part in parts}) != 1:
+            raise ValueError("operands joined lay their scales alike (`MxFp8.tiled`)")
+        if len(parts) == 1:
+            return parts[0]
+        tiled = parts[0].tiled
+        codes, scales = (-1, -3 if tiled else -1) if depth else (-2, -4 if tiled else -2)
+        return cls(jnp.concatenate([part.codes for part in parts], axis=codes),
+                   jnp.concatenate([part.scales for part in parts], axis=scales), tiled)
 
     @staticmethod
     def laid(x, *, transpose: bool = False) -> "Laid":
