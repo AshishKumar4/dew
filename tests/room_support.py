@@ -77,7 +77,7 @@ class Landing(Checkpoints):
 
     def __init__(self, directory: str, failing: set[int], **options):
         super().__init__(directory, **options)
-        self.failing, self._landing = set(failing), None
+        self.failing, self._landing, self._waiting = set(failing), None, None
 
     def _submit(self, persistent, step, payloads, scores, custom, held_apart):
         if step in self.failing:
@@ -88,7 +88,7 @@ class Landing(Checkpoints):
 
     def _open(self):
         manager = super()._open()
-        if not getattr(manager, "landing", False):
+        if manager is not self._waiting:
             waited = manager.wait_until_finished
 
             def wait_until_finished() -> None:
@@ -97,7 +97,7 @@ class Landing(Checkpoints):
                 if failed is not None:
                     raise failed
 
-            manager.wait_until_finished, manager.landing = wait_until_finished, True
+            manager.wait_until_finished, self._waiting = wait_until_finished, manager
         return manager
 
 

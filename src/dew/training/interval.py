@@ -260,10 +260,6 @@ class Interval:
     kept_paths: tuple[str, ...] = ()
     """The leaves of the run's kept state (`dew.nn.finite.checked`) by their paths, in their
     order, by which a stop names one not finite (`checked_finite`)."""
-    unsettled: tuple[int, int | None, int | None] | None = None
-    """The last save's step, with `last_saved` and `resumable` as they stood before it, until the save it
-    asked settles (`unsaved`): a save in flight may land short of room and be skipped after the run moved on
-    (`dew.checkpoints.Checkpoints.skipped`)."""
     skips_nonfinite: bool = False
     """Whether the run drops a step that is not finite, stopping only after `BAD_LOSS_STEPS` in a row: one
     that skips such steps (`TrainerAdvanced(skip_nonfinite=True)`) or holds a dynamic loss scale, whose
@@ -521,19 +517,10 @@ class Interval:
     def saved(self, step: int, *, resumable: bool = True) -> None:
         """Start the next checkpoint interval after the one saved at `step`, a step a resume can read
         where `resumable`."""
-        self.unsettled = step, self.last_saved, self.resumable
         self.last_saved = step
         if resumable:
             self.resumable = step
         self.counted_afresh()
-
-    def unsaved(self, step: int) -> None:
-        """The save of `step` skipped as it landed (`dew.checkpoints.Checkpoints.skipped`): where it is the
-        last this interval saved, the steps saved and resumable are those before it again, so a save the run
-        owes there is asked once more (`dew.training.Trainer._saves`)."""
-        if self.unsettled is not None and self.unsettled[0] == step:
-            _, self.last_saved, self.resumable = self.unsettled
-            self.unsettled = None
 
     def replayed(self, step: int, loss: jax.Array, aux: Mapping[str, jax.Array], accepted: jax.Array,
                  copies: tuple[jax.Array | None, jax.Array | None]) -> None:

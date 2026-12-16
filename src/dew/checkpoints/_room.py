@@ -182,7 +182,7 @@ def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, f
         return True
     if checkpoints.faults == "raise":
         raise failed
-    for _ in pruned(checkpoints, say):
+    for _ in pruned(checkpoints, checkpoints._writing, say):
         failed = attempted(checkpoints, step, write, landed=True)
         if failed is None:
             return True
@@ -221,17 +221,22 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     return lacking
 
 
-def pruned(checkpoints: Checkpoints, say: Callable[[str], None]) -> Iterator[int]:
+def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> Iterator[int]:
     """The committed steps strictly older than the last known-good one, the newest a resume reads
-    (`Checkpoints._newest`), each deleted for room in turn, oldest first, as the caller asks for the next:
-    the room a save needs is what the storage it writes takes, encoded, which only the write states, so the
-    caller tries the save after each (`written`). Never that step or a newer one, nor the frozen store the
-    steps share. Process 0 decides, as every process deletes alike (Orbax's `delete` is a barrier)."""
+    (`Checkpoints._newest`), each deleted for room in turn, oldest first, as the caller asks for the next,
+    while the directory's stated room lacks a save of `size` bytes beside `MARGIN` (deleting nothing where it
+    holds them already, the save short for another cause): what the save stores, encoded, only its write
+    states, so the caller tries it after each deletion (`written`). Never that step or a newer one, nor the
+    frozen store the steps share. Process 0 decides, as every process deletes alike (Orbax's `delete` is a
+    barrier)."""
     checkpoints._deleted()
     good = checkpoints._newest(RESUME, None)
     older = broadcast_from_process_zero([] if good is None else [
         held for held in checkpoints.committed() if held < good])
     for step in older:
+        known = checkpoints.room.held(checkpoints.directory) is not None
+        if broadcast_from_process_zero(known and holds(checkpoints, size)):
+            return
         checkpoints._open().delete(step)
         checkpoints._committed.pop(step, None)
         checkpoints._metadata = None
@@ -296,6 +301,13 @@ def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
         if main:
             # A handler no Python code installed reads as None, which the default stands in for.
             signal.signal(signal.SIGUSR1, signal.SIG_DFL if previous is None else previous)
+
+
+def holds(checkpoints: Checkpoints, size: int) -> bool:
+    """Whether the checkpoints' directory holds a save of `size` bytes beside `MARGIN`, as its filesystem
+    states its room; False where none states it."""
+    room = checkpoints.room.held(checkpoints.directory)
+    return room is not None and room[0] >= size + MARGIN and not (room[2] > 0 and room[1] == 0)
 
 
 def _bytes(checkpoints: Checkpoints) -> int:

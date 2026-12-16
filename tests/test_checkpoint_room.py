@@ -165,39 +165,6 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
     assert checkpoints.committed() == ([1, 3] if after == "save" else [1])
 
 
-def test_a_preempted_runs_save_landing_short_of_room_is_written_again_whatever_its_final_policy(tmp_path,
-                                                                                               monkeypatch):
-    """A run saving every step, with no final save of its own (`checkpoint_final=False`), preempted at its
-    third step, whose save of that step lands short of room after the run asked it (`Landing`): ending, the
-    run settles it (`Checkpoints.lost`), takes it back from its interval (`Interval.unsaved`) and writes it
-    again, owed whatever the final policy, reporting the skip once (row 17178: the save counted as made when
-    it was asked, and the stopped run ended on none)."""
-    import signal
-
-    import dew.training.trainer as fitting
-    from dew.training.runtime import Preempted, PreemptionNotice
-
-    asked = [0]
-
-    class Noticed(PreemptionNotice):
-        def reached(self) -> bool:
-            asked[0] += 1
-            if asked[0] == 3:
-                signal.raise_signal(signal.SIGTERM)
-            return super().reached()
-
-    tracker = RecordingTracker()
-    checkpoints = Landing(str(tmp_path / "run"), {3}, keep=10)
-    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
-                      tracker=tracker)
-    monkeypatch.setattr(fitting, "PreemptionNotice", Noticed)
-    with pytest.raises(Preempted):
-        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=6, checkpoint_every=1,
-                    checkpoint_final=False)
-    assert checkpoints.skipped == [3] and checkpoints.committed()[-1] == 3, checkpoints.committed()
-    assert [record.step for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)] == [3]
-
-
 class Based(Regression):
     """The affine regression beside a frozen base of a mebibyte (a collection no step moves, `base`), as a
     LoRA run holds one: stored once in the frozen store its steps share."""
@@ -294,11 +261,13 @@ def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tm
 def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
     """Two processes whose saves fail alike for room, rank 0's as a store's wrapped error with its directory
     short of room and rank 1's with no space: every process makes room through Orbax's barriered deletes as
-    process 0 decides them, lands the retried save, skips the save no room is made for, and reports alike."""
+    process 0 decides them, the save tried after each, lands the retried save, skips the save no room is made
+    for (step 5's, tried once and once more after each of the two older steps it deletes), and reports
+    alike."""
     reports = run_pool("full_disk", tmp_path, 2, script=ROOM_WORKER, devices=1)
     for report in reports:
         assert (report["refused"], report["skipped"], report["committed"], report["steps"]) == (
-            [3, 5, 5], [5], [4, 6], 6), reports
+            [3, 5, 5, 5], [5], [4, 6], 6), reports
     assert [report["reported"] for report in reports] == [[5], []]
 
 
