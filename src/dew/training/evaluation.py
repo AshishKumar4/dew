@@ -26,6 +26,7 @@ from typing_extensions import TypeIs
 from dew._coordination import (
     agree_process_phase,
     agreed,
+    agreed_outcome,
     agreed_same,
     broadcast_from_process_zero,
     from_every_process,
@@ -1316,28 +1317,22 @@ class Evaluator[L, E]:
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
-        failed (`Exception`) and the run goes on past it (`survives`, `_survived`). Its outcome is agreed by
-        every process before any goes on, tagged by the evaluation and its step (`agree_process_phase`): a
-        failure one process met past the evaluation's last collective (a metric finishing on the host, its
-        read's cleanup) fails it on every process alike, and an interrupt or a fatal error one process met
-        is raised on every one, never one process training on while another stops or scores."""
-        outcome = f"the {phase} evaluation at step {step}"
-        failure = None
+        failed (`Exception`) and the run goes on past it (`survives`, `_survived`). Every process agrees its
+        outcome before any goes on, tagged by the evaluation and its step (`agreed_outcome`): a failure one
+        process met past the evaluation's last collective (a metric finishing on the host, its read's cleanup)
+        fails it on every process alike, each going on past its own failure or its peer's; a fatal one (an
+        interrupt, an exit, or any where the run does not go on past one) is raised on every process, never
+        one process training on while another stops or scores."""
+        failure: BaseException | None = None
         try:
             evaluated = evaluate()
-        except Exception as failed:
-            failure, evaluated = failed, None
-        except BaseException as fatal:
-            agree_process_phase(fatal, phase=outcome)
-            raise
-        try:
-            agree_process_phase(failure, phase=outcome)
-        except Exception as agreed_failure:
-            if not self.survives:
-                raise
-            self._survived(agreed_failure, run, step, phase)
-            return None
-        return evaluated
+        except BaseException as raised:
+            failure, evaluated = raised, None
+        outcome = f"the {phase} evaluation at step {step}"
+        if (agreed := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
+            return evaluated
+        self._survived(agreed, run, step, phase)
+        return None
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:

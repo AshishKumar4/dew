@@ -312,6 +312,31 @@ def agree_process_phase(error: BaseException | None, *, phase: str,
     return _agree(phase, error, str(int(available))).count("1")
 
 
+def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = True) -> Exception | None:
+    """Every rank's outcome at `phase`, `error` this rank's failure there (None where it passed), a failure
+    a caller goes on past told apart from a fatal one: an `Exception` where it `survives` such, any other
+    (an interrupt, an exit) never. None where no rank failed. Where any rank's failure is fatal, it is
+    raised on every rank: the rank's own error where it met one (noted with the fatal rank's), else a
+    `PeerFailure` naming it. Else the failure each rank goes on past: its own, or a `PeerFailure` naming the
+    first rank's, every rank going on alike."""
+    fatal = error is not None and not (isinstance(error, Exception) and survives)
+    words = from_every_process(None if error is None else [fatal, _shown(f"{type(error).__name__}: {error}")])
+    failed = {rank: word for rank, word in enumerate(words) if word is not None}
+    if not failed:
+        return None
+    # The failure every rank names: the first fatal one, else the first.
+    rank = min(failed, key=lambda held: (not failed[held][0], held))
+    ends, named = failed[rank]
+    peer = PeerFailure(f"Process phase {phase} failed on rank {rank}: {named}", phase=phase, rank=rank)
+    if error is not None and (fatal or ends):
+        if not fatal:
+            error.add_note(peer.args[0])
+        raise error
+    if ends:
+        raise peer
+    return error if isinstance(error, Exception) else peer
+
+
 def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     """Every rank's `word`, in rank order, once no rank failed at `phase`.
 
