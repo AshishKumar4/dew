@@ -81,6 +81,48 @@ def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_bo
             assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
 
 
+def laid(row: dict) -> dict:
+    """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
+    (`text_coordinates`, a row of them), its flat segment ids gone."""
+    import jax
+
+    from dew.batch import coordinates
+
+    segments = np.asarray(row["text_segment_ids"])[None]
+    positions = np.where(segments > 0, np.arange(segments.shape[1]), 0).astype(np.int32)
+    built = coordinates(segments=segments, positions=positions, max_segments=8, right_padded=True, xp=np)
+    rest = {name: value for name, value in row.items() if name != "text_segment_ids"}
+    return {**rest, "text_coordinates": jax.tree.map(lambda leaf: leaf[0], built)}
+
+
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
+    """Rows laid out as a coordinated batch holds them (`text_coordinates`, as a prepared packed read's are
+    rebatched) are balanced by the work their documents hold, as the same rows with flat segment ids are
+    (`row_work` through `dew.batch.token_layout`): one order, each row once over whole balance windows, and
+    a laid read saved part way resumes into the rest of it."""
+    flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
+
+    def read_of(records):
+        return compile(Memory(records).batch(4, balance=WorkBalance(split=2, steps=3)), read=read, loading=READ)
+
+    def given(stream, count):
+        return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
+
+    orders = []
+    for records in (flat, [laid(row) for row in flat]):
+        with contextlib.closing(read_of(records).train(DataPartition())) as stream:
+            orders.append(given(stream, 9))
+    assert orders[0] == orders[1], orders
+    assert sorted(itertools.chain(*orders[1])) == list(range(36))
+    with contextlib.closing(read_of([laid(row) for row in flat]).train(DataPartition())) as saving:
+        assert given(saving, 4) == orders[1][:4]
+        state = saving.get_state()
+    with contextlib.closing(read_of([laid(row) for row in flat]).train(DataPartition())) as resumed:
+        resumed.set_state(state)
+        assert given(resumed, 5) == orders[1][4:]
+
+
 @pytest.mark.parametrize("read", ["memory", "streamed"])
 def test_a_balanced_batch_deals_each_steps_rows_among_its_microbatches_by_their_work(read):
     """A read batched with a balance (`Pipeline.batch(balance=...)`) gives each window of two steps its own
