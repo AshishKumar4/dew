@@ -241,7 +241,6 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     _gmm_forms_refused(tiles, family_of(tiles, dtype), k, n, mx_scales, step_scales,
                        parts=(prologue, epilogue, paired, scales), transpose_rhs=transpose_rhs,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
-    mx_scales = _spanned(tiles, k, mx_scales, dtype, block_n)
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
     lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
@@ -250,9 +249,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     prologue, prologue_operands = _sector_read(fam, prologue, _ranged_sides(
         prologue_operands, prologue_axes, held, ranges, gathered=gather is not None), prologue_axes, 'depth')
     epilogue_operands = sides_extended(epilogue_operands, epilogue_axes, held)
-    # A balanced tail splits a tile's steps between programs, which a spanned scale ring's slots never part.
-    can_balance = (dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
-                   and tiles.scale_span == 1)
+    can_balance = dense and tiles.splits == 1 and not (beside or packed_format) and paired is scales is None
     matrix_bytes = rhs.dtype.itemsize * (1 + len(formed or ()))
     tail = _dense_tail(tiles, dtype, (m, n, k), (lhs.dtype.itemsize, matrix_bytes), multiprocessors,
                        balanced=can_balance and balanced, stored=quantized.stored_bytes(dtypes, forms),
@@ -433,14 +430,16 @@ def _dense_tail(tiles: Tiles, dtype, extents: tuple, itemsizes: tuple, multiproc
     (`pricing.dense_tail`, its `extents` as called), reusing the planner's `Tail` when passed so planner and
     emitter make one decision (row 11945); else `stored` its outputs' bytes an element
     (`quantized.stored_bytes`), `plain` as `pricing.dense_tail`'s (a product no prologue forms, its sums the
-    tensor cores', as the planner's `grouped_matmul._Mosaic._tail_plan` states it)."""
+    tensor cores', as the planner's `grouped_matmul._Mosaic._tail_plan` states it). A tile whose scale rings
+    hold a span of steps a slot balances none: a balanced tail parts a tile's steps between programs."""
     if isinstance(balanced, tail_of.Tail):
-        if not fixes_up(tiles, dtype):
+        if not fixes_up(tiles, dtype) or tiles.scale_span > 1:
             # A ping-pong tile's consumers each finish their own tiles: no program adds another's partial of
             # a tile there (`pricing.fixes_up`).
-            raise ValueError(f"a balanced tail is a tile's whose programs fix it up, not {tiles}'s")
+            raise ValueError(f"a balanced tail is a tile's whose programs fix it up, its steps unspanned, "
+                             f"not {tiles}'s")
         return balanced
-    if not balanced:
+    if not balanced or tiles.scale_span > 1:
         return None
     quote = dense_tail(tiles, dtype, extents, itemsizes, generation.gpu_target(), multiprocessors,
                        stored=stored, dense=True, gradient=gradient, plain=plain)
@@ -541,8 +540,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     (`_gmm_views`). A `paired` matrix streams beside the first into a second accumulator, times the same rows
     (or `joined` rows); `formed` bf16 parts into the first (`formed_count`). A balanced `tail` (a dense
     product's) shares the steps of the tiles past the whole waves over the programs, the last to arrive at a
-    tile adding the partials and storing it (`tail.Tail`, `mosaic.Family.fixed_up`); `chained` on:
-    `guarded_walk`'s (a replay: no products of the model's)."""
+    tile adding the partials and storing it (`tail.Tail`, `mosaic.Family.fixed_up`); `chained`, a replay's."""
     family = family_of(tiles, _products_dtype(lhs, {'matrix': rhs}, packed_rows))
     dtype, decode = lhs.dtype, packed_format or packing.decode_of(lhs.dtype, rhs.dtype)
     (prologue, prologue_axes, epilogue, epilogue_axes), (prologue_operands, epilogue_operands) = hooks, sides
@@ -629,6 +627,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
     out_type = (*_workspace(tail, (tiles, family, pair * pairs)), *(() if into is not None else (*_declared(
         lhs, rhs, gather, (m, n, stored), tiles.splits, dtypes, transpose_lhs, transpose_rhs, beside,
         beside_matrices, forms), *((flags_declared(walk.grid, tiles),) if flagged else ()))))
+    mx_scales = _spanned(tiles, mx_scales, rhs.dtype, block_n)
     operands = _gmm_operands(lhs, (rhs, *(formed or ())), paired, scales, step_scales, mx_scales, gather,
                              scatter, joined, beside_matrices, (chained_operands, when, into))
     called = (*(operands if dense else (table, *operands)), *prologue_operands, *epilogue_operands)
@@ -707,9 +706,9 @@ def ranged_refs(prologue_gmems, ranges: int, depth: int, gathered: bool = False)
 def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_scales, step_scales, *,
                        parts: tuple, transpose_rhs: bool, transpose_lhs: bool, exact_sums: bool) -> None:
     """Dew: `gmm`'s refusal of an MX product's or a depth split's form it cannot run (`_mx_refused`,
-    `_gmm_split_refused`), `parts` its prologue, epilogue, pair and scales: a step-scaled or block-scaled
-    product's epilogue reads its sums as any product's (its next product's rows quantized there, rows 8547
-    and 12721)."""
+    `_gmm_split_refused`, `spanned_refused`), `parts` its prologue, epilogue, pair and scales: a step-scaled
+    or block-scaled product's epilogue reads its sums as any product's (its next product's rows quantized
+    there, rows 8547 and 12721)."""
     prologue, _, paired, scales = parts
     hooked = any(each is not None for each in parts[:3])
     _mx_refused(mx_scales, tiles, family, transpose_rhs=transpose_rhs,
@@ -717,6 +716,7 @@ def _gmm_forms_refused(tiles: Tiles, family: mosaic.Family, k: int, n: int, mx_s
                 and not (transpose_lhs or exact_sums))
     _gmm_split_refused(tiles, k, n, step_scales, exact_sums=exact_sums, hooked=hooked,
                        plain=all(each is None for each in (prologue, paired, scales)) and not transpose_lhs)
+    spanned_refused(tiles, k, mx_scales)
 
 
 def _chained_walked(chained: tuple, tiles: Tiles, dtype, transpose_lhs: bool, dense: bool,
@@ -1280,11 +1280,10 @@ def spanned_refused(tiles: Tiles, depth: int, mx_scales) -> None:
                          f"unsplit, its {depth}-deep tiles' whole steps whole spans")
 
 
-def _spanned(tiles: Tiles, depth: int, mx_scales, dtype, columns: int):
-    """Dew: `gmm`'s block scales as its scale rings read them at the tile's span (`spanned_refused`): each
-    spanned stream's split into its steps (`mosaic_sm100.spanned_scales`), the rows' a CTA's tile of rows a
-    step, the matrix's its tiles of the `columns` the CTA's products hold."""
-    spanned_refused(tiles, depth, mx_scales)
+def _spanned(tiles: Tiles, mx_scales, dtype, columns: int):
+    """Dew: `gmm`'s block scales of `dtype` products as its scale rings read them at the tile's span (one
+    `spanned_refused` takes): each spanned stream's split into its steps (`mosaic_sm100.spanned_scales`), the
+    rows' a CTA's tile of rows a step, the matrix's its tiles of the `columns` the CTA's products hold."""
     if mx_scales is None or tiles.scale_span == 1:
         return mx_scales
     _, per = block_format(dtype)

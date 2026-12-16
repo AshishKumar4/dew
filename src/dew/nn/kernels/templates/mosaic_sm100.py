@@ -478,7 +478,7 @@ class ScaleRing(CommittedRing):
         rows, columns = scale_memory(self._step_tiles(), 1)
         return self.tmem.shape[1] // columns if rows == SCALE_ROWS else self.tmem.shape[0] // rows
 
-    def _step_tiles(self) -> tuple[int, ...]:
+    def _step_tiles(self) -> tuple:
         """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps (`spanned_scales`'
         `[tiles, span, step, 32, 16]`)."""
         tiles, _, step, *tile = self.smem.shape[1:]

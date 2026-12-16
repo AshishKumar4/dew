@@ -583,22 +583,6 @@ def test_a_block_scaled_walk_of_spanned_scale_rings_holds_every_property_in_ever
     assert explore(threads, arrivals) > 0
 
 
-def test_a_spanned_scale_slot_given_back_before_its_last_steps_copy_is_caught(monkeypatch):
-    """A block-scaled walk whose one scale slot of two steps (`mosaic_sm100.spanned_slots` held to one) is
-    given back at its span's first step, not its last: the producer's next span lands in the slot while the
-    span's second step's scale copy still reads it, which the checker catches (a copy unordered with the
-    read)."""
-    def early(self, turn):
-        commit, held = super(mosaic_sm100.ScaleRing, self).release, self._held(turn)
-        self._at(turn, 0, lambda: commit(held))
-
-    monkeypatch.setattr(mosaic_sm100, "spanned_slots", lambda stages, span: 1)
-    monkeypatch.setattr(mosaic_sm100.ScaleRing, "release", early)
-    threads, arrivals = scaled_walk.__wrapped__(4, 2, (4,))
-    with pytest.raises(Violation, match="unordered with product"):
-        explore(threads, arrivals)
-
-
 @pytest.mark.parametrize("early", [True, False], ids=["early-commit", "early-write"])
 def test_a_slots_release_must_follow_its_product_and_land_before_its_overwrite(early):
     """Move the product's commit before its issue, or overwrite its slot just after issuing

@@ -270,6 +270,7 @@ def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(gene
         [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
                                      if isinstance(each.op, grouped_quantized.MosaicMxGmm)]
         target = generation.gpu_target()
+        assert isinstance(config, tiling.Tiles), config
         assert config.scale_span > 1 and 2560 // config.block_k % config.scale_span == 0, config
         assert op.legal(arguments, config, target), config
         stepped = dataclasses.replace(config, scale_span=1)
