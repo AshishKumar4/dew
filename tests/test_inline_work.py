@@ -128,7 +128,7 @@ def test_a_tf32_products_operands_each_round_by_a_finite_test_and_an_integer_add
     by each warp of its rows and an [8, 8] right one by all four, 768 roundings, beside the four warps'
     m16n8k8 each. Counted as conversions, an sm90 solve's 49,152 roundings a tile were priced at the
     conversion unit's rate."""
-    from jax.experimental.mosaic.gpu import mma as mgpu_mma
+    from jax.experimental.mosaic import gpu as mgpu
 
     def body(ctx, ref):
         del ctx, ref
@@ -138,7 +138,7 @@ def test_a_tf32_products_operands_each_round_by_a_finite_test_and_an_integer_add
         def splat(shape, layout):
             return fragmented_array.FragmentedArray.splat(one, shape, layout)
 
-        mgpu_mma.mma(splat((64, 8), layouts.acc), splat((64, 8), layouts.lhs), splat((8, 8), layouts.rhs))
+        mgpu.mma(splat((64, 8), layouts.acc), splat((64, 8), layouts.lhs), splat((8, 8), layouts.rhs))
 
     work = _counted(body)
     assert (work.conversions, work.operations, work.integer_operations, work.tf32_flops) == (
