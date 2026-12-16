@@ -66,7 +66,9 @@ _FREE_PREFIXES = ("llvm.mlir.", "builtin.unrealized_conversion_cast", "gpu.threa
 """Ops that move a value between registers or name a thread's place (a barrier's wait), which compute
 nothing a unit's rate prices: register moves, addresses (`llvm.getelementptr`'s arithmetic), a thread's
 indices and synchronization. A shuffle (`nvvm.shfl.sync`) issues on every lane of its warps
-(`Work.shuffles`)."""
+(`Work.shuffles`), as does a warp's hardware reduction (`nvvm.redux.sync`, `utils.redux`): one instruction a
+warp for its 32 lanes, where the butterfly it replaces (`utils.warp_tree_reduce`) shuffles at each of its five
+steps."""
 
 _FREE = frozenset({
     "arith.constant", "arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci",
@@ -507,7 +509,7 @@ class _Lanes:
                         if active.any() and len(known) == len(places) else moving)
             moved = _bytes(value) * distinct
             return Work(shared_bytes=moved) if _shared(address.type) else Work(device_bytes=moved)
-        if name.startswith("nvvm.shfl.sync"):
+        if name.startswith(("nvvm.shfl.sync", "nvvm.redux.sync")):
             return Work(shuffles=issued)
         if name in _FREE or name.startswith(_FREE_PREFIXES):
             return Work()
@@ -692,8 +694,9 @@ def _instruction(words: list[str], issued: float, moving: float) -> Work:
     mnemonic = words[0]
     elements = 2 if "x2" in mnemonic else 1
     floating = any(kind in mnemonic for kind in ("f32", "f16", "bf16", "f64"))
-    if mnemonic.startswith("shfl."):
-        # A lane exchange (`across.uniform`'s `shfl.sync.idx`): a shuffle on every lane of its warps.
+    if mnemonic.startswith(("shfl.", "redux.")):
+        # A lane exchange (`across.uniform`'s `shfl.sync.idx`) or a warp's hardware reduction (`redux.sync`):
+        # one instruction on every lane of its warps.
         return Work(shuffles=issued)
     if mnemonic.startswith(("setp.", "selp.")):
         # A compare's or a select's one issue: FSETP or FSEL on the fp32 lanes, ISETP or SEL on the ALU.

@@ -113,6 +113,26 @@ def test_inline_ptx_counts_by_its_instructions_and_an_unknown_one_is_unpriced():
         _counted(_ptx("dp4a.u32.u32"))
 
 
+def test_a_warps_hardware_reduction_issues_once_where_a_butterfly_shuffles_at_each_step():
+    """A warp's sum through its hardware reduction (`utils.redux`, `redux.sync`) issues one instruction on
+    every lane of its warps, as a shuffle does; the butterfly it replaces (`utils.warp_tree_reduce`) shuffles
+    at each of its five steps (row 17107: a top-k mask fell back to the butterfly where no rule priced
+    `redux.sync`, its registers past a Blackwell's budget)."""
+    def summed(reduce):
+        def body(ctx, ref):
+            del ctx, ref
+            reduce(mgpu_utils.thread_idx())
+        return body
+
+    def hardware(value):
+        mask = arith.constant(ir.IntegerType.get_signless(32), -1)
+        return mgpu_utils.redux(value, mask, mgpu_utils.ReductionKind.ADD)
+
+    assert _counted(summed(hardware)) == Work(shuffles=128)
+    assert _counted(summed(lambda value: mgpu_utils.warp_tree_reduce(value, arith.addi, 32))) == Work(
+        shuffles=5 * 128)
+
+
 def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
     """A TF32 matrix product a warp issues in inline PTX (mma.sync's m16n8k8, the recurrence solve's) counts
     2 M N K operations each warp, on the TF32 tensor cores."""
