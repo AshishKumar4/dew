@@ -347,10 +347,11 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
 
 def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[int]:
     """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
-    row's `streams` weights), as its typed operands state it: how many arrays of its streams' layout (the
-    rows' streams laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual
-    streams' cotangent its hook adds to its own, another: one the call left to an add outside it reads none
-    beside them."""
+    row's `streams` weights) the step reaches, at each site that reaches it (a function every layer calls,
+    once a call), as its typed operands state it: how many arrays of its streams' layout (the rows' streams
+    laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual streams'
+    cotangent its hook adds to its own, another: one the call left to an add outside it reads none beside
+    them."""
     from jax.extend.mlir import ir
 
     from dew.nn.kernels.lowered import kernel_call, typed
@@ -359,12 +360,17 @@ def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> lis
     assert module is not None
     found = []
     with module.context:
+        functions = {ir.StringAttr(op.operation.attributes["sym_name"]).value: op.operation
+                     for op in module.body.operations if op.operation.name == "func.func"}
+
         def walk(operation) -> None:
             for region in operation.regions:
                 for block in region.blocks:
                     for inner in block.operations:
                         inner = inner.operation
-                        if inner.name == "stablehlo.custom_call":
+                        if inner.name == "func.call":
+                            walk(functions[ir.FlatSymbolRefAttr(inner.attributes["callee"]).value])
+                        elif inner.name == "stablehlo.custom_call":
                             target = ir.StringAttr(inner.attributes["call_target_name"]).value
                             call = kernel_call(target, inner)
                             operands, results = typed(inner.operands), typed(inner.results)
@@ -374,8 +380,7 @@ def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> lis
                                 found.append(sum(shape == laid for shape, _ in operands))
                         walk(inner)
 
-        for op in module.body.operations:
-            walk(op.operation)
+        walk(functions["main"])
     return found
 
 
@@ -387,7 +392,8 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     collapsed norm reverse's call reads that cotangent beside its streams (`norm_reverses_streams_read`),
     none leaving the `[t, streams, width]` add after it (sm103's largest boundary row: an add and convert
     after each read norm's reverse), one norm's as another's; as `jax.jit` traces the step, each reads its
-    streams alone, the add XLA's after it."""
+    streams alone, the add XLA's after it. The two launch as many, site for site: a norm whose reverse the
+    pass left to XLA's operations would launch none."""
     import dew
     from dew.training import MeshSpec
 
@@ -396,7 +402,7 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
     rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
     assert written and set(written) == {1}, written
-    assert rewritten and min(rewritten) >= 2, (rewritten, written)
+    assert len(rewritten) == len(written) and min(rewritten) >= 2, (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
