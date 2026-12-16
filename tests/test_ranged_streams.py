@@ -209,6 +209,39 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
+def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
+    """A decoder over hyper-connection streams (each site's read its streams summed at the site's weights,
+    `HyperConnections`), its training step lowered for an H100 with the fused norm chosen: each sublayer's
+    pre-norm reads the streams and their weights in its own launch, forward and back
+    (`norm_swiglu.collapsed_rms_norm`, the read formed there), where XLA summed the streams into the read,
+    written whole, and the norm read it again."""
+    from flax import linen as nn
+    from kernel_compile import lowered_for
+    from reference_error import with_gradients
+
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    streams, batch, length = 4, 2, 8
+    model = CausalTransformer(vocab_size=32, emb_features=64, num_layers=1, num_heads=2, head_dim=32,
+                              mlp_features=128, max_seq_len=length, dtype="bfloat16",
+                              hyper_connections=HyperConnections(hc_mult=streams))
+    ids = jax.ShapeDtypeStruct((batch, length), jnp.int32)
+    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
+    logits = jax.eval_shape(model.apply, variables, ids)
+
+    def step(variables, ids, cotangent):
+        return with_gradients(lambda variables: model.apply(variables, ids))(variables, cotangent)
+
+    with generation.chosen(rms_norm="pallas"):
+        calls = kernel_calls(lowered_for(step, (variables, ids, logits), "sm90"), unrun=True)
+    # A launch reading each row's stream weights: the norm's own read of the streams.
+    collapsing = {call.name.split("__l")[0] for call in calls if (batch * length, streams) in call.operands}
+    assert {"rms_norm_forward", "rms_norm_backward"} <= collapsing, sorted(call.name for call in calls)
+
+
 def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
     """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
     differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
