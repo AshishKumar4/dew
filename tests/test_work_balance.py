@@ -732,23 +732,22 @@ def test_a_position_saved_under_another_completion_rule_is_refused_naming_it():
     assert "rules.completion" in refused.value.differs, refused.value.differs
 
 
+WHOLE = [*LENGTHS, 4]
+"""Documents of 72 tokens, which a concatenating pack lays into nine whole windows of 8."""
+
+
 def test_a_run_counting_its_passes_counts_them_through_a_balance_whether_it_holds_them_or_not():
     """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts them through
-    a balanced batch after a pack that keeps each document whole, whose counts travel with their own rows,
-    and after a concatenating pack, whose counts the balance holds until each document's every row is drawn
-    (`dew.data.completion.held`): held, a count is deferred and none lost, each document credited once
-    (`dew.data.bounds._placement`; the read counted none there): by the pass's end, every document whose
-    every token its batches gave is credited, and no other."""
+    a balanced batch of one row after a pack that keeps each document whole, whose counts travel with their
+    own rows, and after a concatenating pack, whose counts the balance holds until each document's every
+    row is drawn (`dew.data.completion.held`): held, a count is deferred and none lost, so a pass credits
+    every one of its documents, each once (`dew.data.bounds._placement`; the read counted none there)."""
     for policy in ("first-fit", "concat"):
-        packed = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",), policy=policy).repeat(1)
-        data = compile(packed.batch(4, balance=WorkBalance(steps=2)), read="streamed", count_passes=True,
+        packed = Pipeline(Memory(documents(WHOLE))).pack(8, fields=("id",), policy=policy).repeat(1)
+        data = compile(packed.batch(1, balance=WorkBalance(steps=4)), read="streamed", count_passes=True,
                        steps=100, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
-            batches = list(stream)
-        tokens = collections.Counter(int(each) for batch in batches
-                                     for each in np.asarray(batch["id"]).ravel())
-        whole = sum(tokens[index + 1] == length for index, length in enumerate(LENGTHS))
-        assert credited(([batch] for batch in batches), LENGTHS) == whole > 0, policy
+            assert credited(([batch] for batch in stream), WHOLE) == len(WHOLE), policy
 
 
 def plan_rules(state: bytes) -> list[dict]:
@@ -783,10 +782,16 @@ def test_a_read_marking_its_examples_past_its_shuffle_holds_no_count_there_nor_n
     assert rules and all("completion" not in held for held in rules), rules
 
 
+def same_rows(dataset):
+    """A Grain step of its own (`Pipeline.grain`) keeping an indexed dataset indexed, each row as it was."""
+    return dataset.map(lambda row: row)
+
+
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
     """A window shuffle of an order that ends, read by index, windows each pass alone and its plan names the
-    rule (`rules.windows`, `dew.data.ordering.PassWindows`); the same read filtered first reaches the shuffle
-    as a stream, whose windows are as they were, and names none, nor does a streamed read."""
+    rule (`rules.windows`, `dew.data.ordering.PassWindows`), after a Grain step of its own that keeps the
+    rows indexed too, each pass of 20 rows drawing each once; the same read filtered first reaches the
+    shuffle as a stream, whose windows are as they were, and names none, nor does a streamed read."""
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
 
     def named(chain, read: str) -> bool:
@@ -796,9 +801,14 @@ def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_b
 
     plain = Pipeline(Memory(rows_of)).shuffle(3, window=8).repeat()
     filtered = Pipeline(Memory(rows_of)).filter(kept).shuffle(3, window=8).repeat()
-    assert named(plain, "indexed")
+    native = Pipeline(Memory(rows_of)).grain(same_rows).shuffle(3, window=8).repeat()
+    assert named(plain, "indexed") and named(native, "indexed")
     assert not named(filtered, "indexed")
     assert not named(plain, "streamed")
+    data = compile(native.batch(1), read="indexed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        drawn = [int(np.asarray(batch["index"]).reshape(-1)[0]) for batch in itertools.islice(stream, 40)]
+    assert sorted(drawn[:20]) == sorted(drawn[20:]) == list(range(20)), drawn
 
 
 def test_an_endless_counted_read_taken_past_its_window_shuffle_releases_each_window_as_it_is_drawn():

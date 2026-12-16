@@ -830,6 +830,15 @@ def _drops(stage: Stage) -> bool:
     return isinstance(stage, (Filter, FlatMap, Pack, Windows, Native)) or rejects(stage)
 
 
+def streams(stage: Stage) -> bool:
+    """Whether `stage` hands the indexed rows it reads on as a stream (`dew.data.lowering._Build.windows`):
+    one that drops or makes rows (`_drops`), a pool's or a prefetch's hand-off, an interleave; a Grain step of
+    its own (`Native`) where its function makes a stream of an indexed dataset, as it lowers."""
+    if isinstance(stage, Native):
+        return not isinstance(stage.function(pygrain.MapDataset.range(1).seed(0)), pygrain.MapDataset)
+    return _drops(stage) or isinstance(stage, (Workers, Prefetch, Interleave))
+
+
 def groups_held(after: Sequence[Stage], size: int, threads: int) -> int:
     """The groups of `size` a same-rows batched step's read holds at once (`dew.data.lowering._GroupedRows`):
     a window shuffle's after it and the read's threads'. A global shuffle after it the analysis refused
