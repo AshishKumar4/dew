@@ -513,12 +513,14 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
 
 
 def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
-    """An injected seam's reverse with its streams' cotangent's consumers fused (`_rms_backward_call`'s hook,
-    the algebra pass's fill of a norm's hooked reverse): each output the consumers' arithmetic of the
-    reverse's own cotangent, bitwise, its sides read at the cotangent's dimensions they span (a value a
-    stream, a token's row, a row a stream and a value a token) in their own dtypes, stored as bf16 and fp32;
-    a side spanning a stream's dimension alone, laid on none of the reverse's rows, refused; timed at its
-    key's shapes, each side's rows bucketed as the cotangent's."""
+    """An injected seam's reverse and a collapsed read's with their streams' cotangent's consumers fused
+    (`_rms_backward_call`'s and `_collapsed_backward_call`'s hook, the algebra pass's fill of a norm's hooked
+    reverse): each output the consumers' arithmetic of the reverse's own cotangent, bitwise, its sides read
+    at the cotangent's dimensions they span (a value a stream, a token's row, a row a stream and a value a
+    token) in their own dtypes, stored as bf16 and fp32; the collapsed read's each stream's own tile, its
+    streams' own cotangent not stored and its other cotangents its unhooked reverse's; a side spanning a
+    leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
+    side's rows bucketed as the cotangent's."""
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -557,6 +559,29 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     jax.block_until_ready(launch.op(*args, **kwargs))
     with pytest.raises(KernelRefused):
         reverse(hook=Hook(consumers, (Side(weights[0, 0], (2,)),)), stored_as=("float32",))
+
+    # A collapsed read's reverse: the streams' cotangent each its weight times the read's, a tile a stream.
+    (streams, pre, scale), _ = collapsed_operands((2, 3, 4, 256), bf16)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+    _, mean_square = norm_swiglu._collapsed_with_mean_square(streams, pre, scale, norm)
+    dread, dy = (jax.random.normal(key, (2, 3, 256), bf16) for key in jax.random.split(keys[3]))
+    reverse = functools.partial(norm_swiglu._collapsed_backward_call, streams, pre, scale, mean_square, dy,
+                                dread, norm)
+    dstreams, *others, _ = reverse()
+    hook = Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
+                            Side(rows, (0, 1))))
+    with tuning.seen() as seen:
+        own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
+    assert own is None
+    want = consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])
+    for got, expected in zip((*fused, *hooked_others), (*want, *others), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
+    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    args, kwargs = fill(arrays)
+    jax.block_until_ready(launch.op(*args, **kwargs))
+    with pytest.raises(KernelRefused):
+        reverse(hook=Hook(consumers, (Side(rows[0], (1,)),)), stored_as=("float32",))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
