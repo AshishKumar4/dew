@@ -806,10 +806,10 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
     (`looping._first_exit`), its passes recomputed (`Loop.remat`), plain or reading its residuals over streams
     hyper-connected under a gated head: the exit's switch hands its taps on to the coda, the last gate and
     the final norm and head that read them after it, so no switch's skipped branch, forward or transposed,
-    fills an output with a zero of a parameter's type, where the exit's skipped branch wrote a zero gradient of every coda layer, the
-    final norm and the gated head (row 17134); its spans run their forward once, the passes' checkpoints
-    keeping their endpoints (`spanned.recomputed_pass`); and its logits and every gradient are a loop's of
-    that many passes, at counts 1, 2 and 4."""
+    fills an output with a zero of a parameter's type, where the exit's skipped branch wrote a zero gradient
+    of every coda layer, the final norm and the gated head (row 17134); its spans run their forward once,
+    the passes' checkpoints keeping their endpoints (`spanned.recomputed_pass`); and its logits and every
+    gradient are a loop's of that many passes, at counts 1, 2 and 4."""
     from dew.nn.hyper_connections import HyperConnections
     from dew.nn.programs import equations
 
