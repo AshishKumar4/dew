@@ -1510,7 +1510,7 @@ def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, comput
             and not _recipe_takes_experts(kernel))
 
 
-def _recipe_takes_experts(matrix: jax.Array) -> bool:
+def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
     experts' role `expert_projection` multiplies them in, whatever role its caller traces in."""
     with projection_role("experts"):
