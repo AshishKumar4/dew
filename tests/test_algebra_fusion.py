@@ -1204,6 +1204,13 @@ def projected_with_a_permuted_term(x, w, term):
     return (product + jax.lax.reshape(term, product.shape, dimensions=(1, 0))).astype(jnp.bfloat16)
 
 
+def projected_with_a_column_bias(x, w, bias):
+    """`projected_with_a_float32_term` whose term is a float32 bias a column, as wide as its rows' sequence
+    axis is long."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + bias).astype(jnp.bfloat16)
+
+
 def projected_with_its_matrix(x, w, term):
     """`projected_with_a_float32_term` whose term is its own matrix laid onto the rows, the third operand
     unread."""
@@ -1214,7 +1221,8 @@ def projected_with_its_matrix(x, w, term):
 
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
-                                                 ("Auto", "permuted"), ("Auto", "its matrix")])
+                                                 ("Auto", "permuted"), ("Auto", "its matrix"),
+                                                 ("Auto", "column bias")])
 def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
     """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
     leaves to the partitioner or places Explicit (a step-level product under fully sharded data
@@ -1223,7 +1231,8 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     each device; a term held flat split as the rows it is laid onto, where the launch takes the region),
     and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
-    split as the rows. Rewritten as it traces, which a derivative may follow, it is not mapped: its
+    split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
+    region mapped. Rewritten as it traces, which a derivative may follow, it is not mapped: its
     transpose would round the matrix's gradient on each device before pooling them, and its gradients are
     the program's as written."""
     from flax import linen as nn
@@ -1238,13 +1247,15 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
                          devices=jax.devices()[:2])
     x, w, _, drawn = draw()
     rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
-    layer = {"permuted": projected_with_a_permuted_term,
-             "its matrix": projected_with_its_matrix}.get(term, projected_with_a_float32_term)
+    layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
+             "column bias": projected_with_a_column_bias}.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
     if term in ("rows", "flat"):
         added = added.reshape(-1 if term == "flat" else (2, 128, 256))
     if term == "its matrix":
         x, w = x[:, :256].astype(jnp.float32), drawn.astype(jnp.float32)
+    if term == "column bias":
+        w, added = w[:, :128], added[0, :128]
     operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
           generation.chosen(grouped_matmul="mosaic")):
@@ -1257,9 +1268,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
-    if term in ("rows", "flat"):
+    if term in ("rows", "flat", "column bias"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    if term == "rows":
+    if term in ("rows", "column bias"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}
