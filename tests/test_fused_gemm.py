@@ -482,6 +482,70 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
                                       np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
+@pytest.mark.parametrize("form", ["fused region", "summed in", "read at its routes", "8-bit compute"])
+def test_a_gathered_products_8bit_tokens_take_their_gradient_summed_over_their_routes(form):
+    """Rows 17136: a gathered grouped product of fp8 tokens, each token read at two routes, differentiates its
+    tokens: each route's cotangent through its matrix, summed into its token wide and rounded once, as the
+    program's own transpose of its gather and casts rounds it. Its tokens widened to fp32 (a fused region's
+    `x.astype(fp32)` at the highest precision, `fused_gemm.Widened`, or `gemm`'s fp32 compute) multiply and
+    pull back at the compute dtype, their routes summed into each token by a scatter's adds or read at each
+    token's routes (`gathered`, the inverse table a mixture states); under an 8-bit compute of another
+    format (e5m2 for e4m3 tokens, an e4m3 output) at their own. JAX's lattice promotes no 8-bit float, so
+    the pullback's dtypes are the products' (`at_least_fp32`, `dtype_lossless_in`), never the lattice's."""
+    tokens_n, top_k, depth, width = 64, 2, 64, 64
+    gather = jnp.asarray(np.random.default_rng(17136).permutation(np.repeat(np.arange(tokens_n), top_k)),
+                         jnp.int32)
+    table = jnp.argsort(gather, stable=True).reshape(tokens_n, top_k).astype(jnp.int32)
+    sizes, rows = jnp.asarray([64, 64], jnp.int32), tokens_n * top_k
+    narrow = form == "8-bit compute"
+    compute, out_dtype = (jnp.float8_e5m2, jnp.float8_e4m3fn) if narrow else (jnp.float32, jnp.float32)
+    highest = None if narrow else jax.lax.Precision.HIGHEST
+
+    def draw(seed):
+        rng = np.random.default_rng(17136 + seed)
+        return (jnp.asarray(rng.standard_normal((tokens_n, depth)), jnp.float8_e4m3fn),
+                jnp.asarray(rng.standard_normal((2, depth, width)) / 8, compute if narrow else jnp.float32),
+                jnp.asarray(rng.standard_normal((rows, width)), out_dtype))
+
+    def ours(x, w):
+        if form == "fused region":
+            return fused_gemm.fused(lambda x, w: fused_gemm.product(
+                x.astype(jnp.float32), w, sizes, out_dtype=jnp.float32, precision=highest, gather=gather,
+                interpret_on_cpu=True), x, w)
+        return gemm.gemm(x, w, sizes, gather=gather, gathered=table if form == "read at its routes" else None,
+                         compute=compute, precision=highest, out_dtype=out_dtype, interpret_on_cpu=True)
+
+    def program(x, w, dtype, read=True):
+        # Each expert's rows of the tokens as the forward casts them (`read`), multiplied in `dtype`.
+        taken = (x.astype(compute) if read else x).astype(dtype)[gather]
+        products = (jnp.matmul(taken[:64], w[0].astype(dtype), precision=jax.lax.Precision.HIGHEST),
+                    jnp.matmul(taken[64:], w[1].astype(dtype), precision=jax.lax.Precision.HIGHEST))
+        return jnp.concatenate(products)
+
+    def arm(product):
+        def run(x, w, dy):
+            out, pull = jax.vjp(product, x, w)
+            return out, *pull(dy)
+        return jax.jit(run)
+
+    def dew(x, w, dy):
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            return arm(ours)(x, w, dy)
+
+    def truth(x, w, dy):
+        # The tokens' values as the forward casts them, each cast's derivative the identity (as JAX's): no
+        # rounding of the truth's cotangents, which a cast within it would round at its dtype.
+        wide = x.astype(jnp.float64)
+        cast = x.astype(compute).astype(jnp.float64) - wide
+        out, pull = jax.vjp(lambda x, w: program(x + cast, w, jnp.float64, read=False), wide,
+                            w.astype(jnp.float64))
+        return out, *pull(dy.astype(jnp.float64))
+
+    reference = arm(lambda x, w: program(x, w, jnp.float32).astype(out_dtype))
+    assert_as_exact(dew, reference, draw, f"gemm a gathered product's 8-bit tokens' gradient, {form}",
+                    truth_fn=truth, seeds=8)
+
+
 def test_a_region_reading_its_bf16_matrix_widened_multiplies_it_as_one_part():
     """A region's product whose matrix its program widens from bf16 first (`x @ w.astype(fp32)` at the highest
     precision) reads the matrix at its own dtype (`fused_gemm._matrix`): its one bf16 part, the rows' three

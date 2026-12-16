@@ -1958,7 +1958,7 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     count = len(matrices)
     if epilogue is None:
         d_accs = tuple(cotangents[:count])
-        return d_accs, (), tuple(d is None or jnp.promote_types(d.dtype, compute) == compute for d in d_accs)
+        return d_accs, (), tuple(d is None or float_bits.dtype_lossless_in(d.dtype, compute) for d in d_accs)
     # An integer output (a quantizing epilogue's codes and scale bytes) carries no cotangent: its tangent
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
@@ -2044,11 +2044,11 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     reached = [(d, matrix.astype(compute)) for d, matrix in zip(d_products, matrices, strict=True)
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
-    operand_dtype = jnp.dtype(lhs.dtype if prologue is None else compute)
-    # A gathered call's routes as wide as their products' cotangents too (an fp64 output's, unrounded).
-    wide = at_least_fp32(jnp.result_type(lhs.dtype, operand_dtype,
-                                         *(d.dtype for d, _ in reached if wide_rows)))
-    rounded, d_operand = wide if wide_rows else operand_dtype, None
+    # The forward's operand: the prologue's, or a widened read's rows at the compute dtype; its routes wide.
+    at_compute = prologue is not None or float_bits.dtype_lossless_in(lhs.dtype, compute)
+    operand_dtype = jnp.dtype(compute if at_compute else lhs.dtype)
+    wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
+    rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
