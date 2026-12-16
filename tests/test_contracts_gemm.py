@@ -1299,10 +1299,10 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
 
     def draw(seed):
         rng = np.random.default_rng(17150 + seed)
-        return (jnp.asarray(rng.standard_normal((6, 32)), fp8),
-                jnp.asarray(rng.standard_normal((3, 32, 16)) / 4, fp8),
+        return (jnp.asarray(rng.standard_normal((6, 128)), fp8),
+                jnp.asarray(rng.standard_normal((3, 128, 64)) / 8, fp8),
                 jnp.asarray(rng.random((3, 2)), jnp.float32),
-                jnp.asarray(rng.standard_normal((3, 16)), jnp.float32))
+                jnp.asarray(rng.standard_normal((3, 64)), jnp.float32))
 
     def combined(rows, matrices, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
@@ -1313,7 +1313,7 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
         groups = jnp.repeat(jnp.arange(3), np.asarray(sizes), total_repeat_length=6)
         products = jnp.einsum("rd,rdw->rw", rows.astype(dtype), matrices.astype(dtype)[groups],
                               precision=highest)
-        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 16), weights.astype(dtype))
+        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 64), weights.astype(dtype))
 
     def arm(product):
         def run(rows, matrices, weights, dy):
@@ -1331,7 +1331,7 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
         return out, *pull(dy.astype(jnp.float64))
 
     assert_as_exact(dew, arm(functools.partial(program, dtype=jnp.float32)), draw,
-                    "a combined grouped gemm of 8-bit rows", truth_fn=truth, seeds=8)
+                    "a combined grouped gemm of 8-bit rows", truth_fn=truth, seeds=32)
 
 
 def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
