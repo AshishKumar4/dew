@@ -163,7 +163,16 @@ def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
     # masked gathers or scatters, or a lane count different from a warpgroup.
     params = triton.CompilerParams(num_warps=warps, num_stages=1)
     return launches.pallas_call(entry, name=name, grid=grid, out_shape=out_type, interpret=interpret,
-                                compiler_params=params)(*operands)
+                                compiler_params=params,
+                                cost_estimate=_no_products(operands, out_type))(*operands)
+
+
+def _no_products(operands, out_type) -> pl.CostEstimate:
+    """A row launch's cost as its call states it (`launches.pallas_call`): no matrix product, so no FLOPs
+    the step's count reads (its call's `cost_estimate_json`), and the bytes of its operands and outputs."""
+    held = [leaf for leaf in jax.tree.leaves((operands, out_type)) if hasattr(leaf, "shape")]
+    return pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=sum(
+        math.prod(leaf.shape) * jnp.dtype(leaf.dtype).itemsize for leaf in held))
 
 
 def _warps():
@@ -613,9 +622,10 @@ def leaves(groups, transform: Callable, *, dtypes: tuple, name: str, interpret: 
         lax.switch(leaf, [mapped(group) for group in range(count)])
 
     params = triton.CompilerParams(num_warps=_warps(), num_stages=1)
+    operands = (table, *held, *called, *flat)
     made = launches.pallas_call(entry, name=name, grid=(sum(chunks),), out_shape=tuple(out_type),
-                                interpret=interpret, compiler_params=params,
-                                input_output_aliases=aliased)(table, *held, *called, *flat)
+                                interpret=interpret, compiler_params=params, input_output_aliases=aliased,
+                                cost_estimate=_no_products(operands, out_type))(*operands)
     mapped_out = [tuple(made[group * len(dtypes) + at].reshape(groups[group][0].shape)
                         for at in range(len(dtypes))) for group in range(count)]
     if partial is None:
