@@ -14,8 +14,8 @@ use rime_facts::op_work::{
     product_mode_rules,
 };
 use rime_facts::work::{
-    Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained, grouped_for_flags, multiplied,
-    parallel_chains, path, rates, spanned, step_latency, units_seconds_scalars,
+    Chain, Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained, grouped_for_flags,
+    multiplied, parallel_chains, path, rates, spanned, step_latency, units_seconds_scalars,
 };
 
 use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
@@ -170,6 +170,41 @@ struct ExactWorkAcc {
 }
 
 impl ExactWorkAcc {
+    /// Pre-reserves Shewchuk overflow capacity once per evaluator so repeated candidate
+    /// evaluations remain strictly allocation-free even beyond 8-limb expansions.
+    fn with_overflow_cap(cap: usize) -> Self {
+        let mut acc = Self::default();
+        if cap > 0 {
+            acc.flops.reserve_overflow(cap);
+            acc.operations.reserve_overflow(cap);
+            acc.exponentials.reserve_overflow(cap);
+            acc.conversions.reserve_overflow(cap);
+            acc.device_bytes.reserve_overflow(cap);
+            acc.l2_bytes.reserve_overflow(cap);
+            acc.shared_bytes.reserve_overflow(cap);
+            acc.tf32_flops.reserve_overflow(cap);
+            acc.fp8_flops.reserve_overflow(cap);
+            acc.nvfp4_flops.reserve_overflow(cap);
+            acc.nvfp4_k96_flops.reserve_overflow(cap);
+            acc.kernels.reserve_overflow(cap);
+            acc.kept_bytes.reserve_overflow(cap);
+            acc.integer_operations.reserve_overflow(cap);
+            acc.integer_multiply_adds.reserve_overflow(cap);
+            acc.fused_multiply_adds.reserve_overflow(cap);
+            acc.issue_excess.reserve_overflow(cap);
+            acc.shuffles.reserve_overflow(cap);
+            acc.global_reductions.reserve_overflow(cap);
+            acc.partial_reductions.reserve_overflow(cap);
+            acc.whole_reductions.reserve_overflow(cap);
+            acc.pair_reductions.reserve_overflow(cap);
+            acc.bulk_reductions.reserve_overflow(cap);
+            acc.control.reserve_overflow(cap);
+            acc.extra.reserve_overflow(cap);
+            acc.finish_scratch.reserve_overflow(cap);
+        }
+        acc
+    }
+
     #[inline]
     fn reset(&mut self) {
         self.flops.reset();
@@ -230,7 +265,7 @@ impl ExactWorkAcc {
         self.extra.add(extra);
         if track_span {
             let s = if min_span_one && w.span < 1.0 { 1.0 } else { w.span };
-            if s.is_nan() || s > self.span {
+            if s > self.span {
                 self.span = s;
             }
         }
@@ -273,15 +308,75 @@ impl ExactWorkAcc {
     }
 }
 
-/// Checks whether a single `Work` + `extra` entry has strictly non-negative, non-NaN counters
-/// and zero `issue_excess` subtraction, guaranteeing exact subset monotonicity and sound
-/// lower-bound MILP coefficients.
+/// Checks whether one latency `Chain` lies in the monotone domain (`stages >= 1` and all scalar
+/// counters finite non-negative) where `B.outlasts(A) => waited(B) >= waited(A)` for all finite
+/// non-negative target latencies, so `chained(parallel_chains(S)) == max_{c in S} waited(c)`.
+pub fn chain_is_monotone_and_certifiable(c: &Chain) -> bool {
+    let nonneg_finite = |v: f64| v.is_finite() && v >= 0.0;
+    c.stages >= 1
+        && nonneg_finite(c.span)
+        && nonneg_finite(c.products)
+        && nonneg_finite(c.columns)
+        && nonneg_finite(c.mma_products)
+        && nonneg_finite(c.mma_columns)
+        && nonneg_finite(c.fences)
+        && nonneg_finite(c.fence_bytes)
+        && nonneg_finite(c.barriers)
+        && nonneg_finite(c.copies)
+        && nonneg_finite(c.copy_bytes)
+        && nonneg_finite(c.whole_copies)
+        && nonneg_finite(c.whole_copy_bytes)
+        && nonneg_finite(c.stores)
+        && nonneg_finite(c.store_bytes)
+        && nonneg_finite(c.reduced_stores)
+        && nonneg_finite(c.reduced_store_bytes)
+        && nonneg_finite(c.exposed)
+        && nonneg_finite(c.seconds)
+}
+
+/// Checks whether every chain latency coefficient of `target` is finite and non-negative so
+/// `Chain::outlasts` preserves `Latencies::waited` ordering without `0 * +inf = NaN` or inversion.
+pub fn latencies_are_finite_nonneg(target: &TargetSpec) -> bool {
+    let ok = |v: f64| v.is_finite() && v >= 0.0;
+    let ok_pair = |opt: Option<(f64, f64)>| opt.is_none_or(|(a, b)| ok(a) && ok(b));
+    target.kernel_step_seconds().is_none_or(ok)
+        && ok_pair(target.product_latency())
+        && ok_pair(target.mma_latency())
+        && ok_pair(target.fence_latency())
+        && ok_pair(target.store_latency())
+        && ok_pair(target.store_reduce_latency())
+        && target.barrier_seconds().is_none_or(ok)
+        && ok_pair(target.copy_latency())
+}
+
+#[inline]
+fn eval_canonical_chains_secs(target: &TargetSpec, chains: &mut Vec<Chain>) -> f64 {
+    if chains.is_empty() {
+        return 0.0;
+    }
+    let taken = std::mem::take(chains);
+    let tmp = Work {
+        chains: taken,
+        ..Work::default()
+    };
+    let secs = chained(&tmp, target);
+    *chains = tmp.chains;
+    chains.clear();
+    secs
+}
+
+/// Checks whether a single `Work` + `extra` entry has strictly non-negative, non-NaN counters,
+/// monotone chains (`stages >= 1`), and zero `issue_excess` subtraction, guaranteeing exact subset
+/// monotonicity and sound lower-bound MILP coefficients.
 pub fn work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
     let nonneg_finite = |v: f64| v.is_finite() && v >= 0.0;
     if extra.is_nan() || extra < 0.0 {
         return false;
     }
     if w.issue_excess != 0.0 {
+        return false;
+    }
+    if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
         return false;
     }
     nonneg_finite(w.flops)
@@ -358,9 +453,9 @@ impl PreparedSchedule {
         let fixed_seconds = target.fixed_seconds().unwrap_or(0.0);
         let step_lat = step_latency(target, device);
         let rates_monotone = rates_are_positive_non_nan(&at)
-            && !fixed_seconds.is_nan()
+            && fixed_seconds.is_finite()
             && fixed_seconds >= 0.0
-            && step_lat.is_none_or(|lat| !lat.is_nan() && lat >= 0.0);
+            && step_lat.is_none_or(|lat| lat.is_finite() && lat >= 0.0);
         Self {
             schedule,
             at,
@@ -412,6 +507,10 @@ pub struct RegionRawWorkEvaluator<'a> {
     prepared: PreparedSchedule,
     node_works: &'a [(Work, bool, f64)],
     node_chain_secs: Vec<f64>,
+    chains_fast_monotone: bool,
+    non_monotone_target: Option<TargetSpec>,
+    chains_scratch: Vec<Chain>,
+    sorted_nodes_scratch: Vec<usize>,
     can_prune: bool,
     main_acc: ExactWorkAcc,
     seq_acc: ExactWorkAcc,
@@ -422,30 +521,51 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
         let is_walk = spec.schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
+        let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(&spec.target);
         let mut can_prune = prepared.rates_monotone;
         for (w, _, extra) in node_works {
             if !work_is_monotone_and_certifiable(w, *extra) {
                 can_prune = false;
             }
             if is_walk {
+                if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
+                    chains_fast_monotone = false;
+                }
                 let cs = if w.chains.is_empty() {
                     0.0
                 } else {
                     chained(w, &spec.target)
                 };
                 if cs.is_nan() || cs < 0.0 {
-                    can_prune = false;
+                    chains_fast_monotone = false;
                 }
                 node_chain_secs.push(cs);
             }
         }
+        if is_walk && !chains_fast_monotone {
+            can_prune = false;
+        }
+        let non_monotone_target = if is_walk && !chains_fast_monotone {
+            Some(spec.target.clone())
+        } else {
+            None
+        };
+        let overflow_cap = node_works.len().min(64);
         Self {
             prepared,
             node_works,
             node_chain_secs,
+            chains_fast_monotone,
+            non_monotone_target,
+            chains_scratch: Vec::new(),
+            sorted_nodes_scratch: Vec::new(),
             can_prune,
-            main_acc: ExactWorkAcc::default(),
-            seq_acc: ExactWorkAcc::default(),
+            main_acc: ExactWorkAcc::with_overflow_cap(overflow_cap),
+            seq_acc: if spec.schedule == PriceSchedule::Carry {
+                ExactWorkAcc::with_overflow_cap(overflow_cap)
+            } else {
+                ExactWorkAcc::default()
+            },
         }
     }
 
@@ -453,8 +573,9 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         self.can_prune
     }
 
-    /// Evaluates exact canonical raw-work level values directly into `out_vals` with zero heap
-    /// allocations.
+    /// Evaluates exact canonical raw-work level values directly into `out_vals`.
+    /// Uses zero-allocation per-node chain max when `chains_fast_monotone` is proved, and falls
+    /// back to exact canonical `parallel_chains` + `chained` in ascending node order otherwise.
     pub fn eval_into(&mut self, chosen_nodes: &[usize], out_vals: &mut [f64]) {
         let carry_mode = self.prepared.schedule == PriceSchedule::Carry;
         let is_walk = self.prepared.schedule == PriceSchedule::Walk;
@@ -464,7 +585,7 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         }
         for &nid in chosen_nodes {
             if let Some((done, reads_state, extra)) = self.node_works.get(nid) {
-                let cs = if is_walk {
+                let cs = if is_walk && self.chains_fast_monotone {
                     self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
                 } else {
                     0.0
@@ -488,7 +609,26 @@ impl<'a> RegionRawWorkEvaluator<'a> {
                 }
             }
             PriceSchedule::Walk => {
-                let (sw, span, chain_secs, extra) = self.main_acc.finish_scalars();
+                let (sw, span, fast_chain_secs, extra) = self.main_acc.finish_scalars();
+                let chain_secs = if self.chains_fast_monotone {
+                    fast_chain_secs
+                } else if let Some(ref target) = self.non_monotone_target {
+                    self.sorted_nodes_scratch.clear();
+                    self.sorted_nodes_scratch.extend_from_slice(chosen_nodes);
+                    self.sorted_nodes_scratch.sort_unstable();
+                    self.sorted_nodes_scratch.dedup();
+                    self.chains_scratch.clear();
+                    for &nid in &self.sorted_nodes_scratch {
+                        if let Some((done, _, _)) = self.node_works.get(nid)
+                            && !done.chains.is_empty()
+                        {
+                            self.chains_scratch = parallel_chains(&self.chains_scratch, &done.chains);
+                        }
+                    }
+                    eval_canonical_chains_secs(target, &mut self.chains_scratch)
+                } else {
+                    fast_chain_secs
+                };
                 let (l0, l1) = self.prepared.eval_walk_pair(&sw, span, chain_secs, extra);
                 if !out_vals.is_empty() {
                     out_vals[0] = l0;
@@ -527,6 +667,10 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     prepared: PreparedSchedule,
     node_works: &'a [(Work, f64)],
     node_chain_secs: Vec<f64>,
+    chains_fast_monotone: bool,
+    non_monotone_target: Option<TargetSpec>,
+    chains_scratch: Vec<Chain>,
+    sorted_nodes_scratch: Vec<usize>,
     can_prune: bool,
     acc: ExactWorkAcc,
     span_dp: Vec<f64>,
@@ -550,31 +694,47 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
         let is_walk = eff_schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
+        let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(&spec.target);
         let mut can_prune = prepared.rates_monotone;
         for (w, extra) in node_works {
             if !work_is_monotone_and_certifiable(w, *extra) {
                 can_prune = false;
             }
             if is_walk {
+                if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
+                    chains_fast_monotone = false;
+                }
                 let cs = if w.chains.is_empty() {
                     0.0
                 } else {
                     chained(w, &spec.target)
                 };
                 if cs.is_nan() || cs < 0.0 {
-                    can_prune = false;
+                    chains_fast_monotone = false;
                 }
                 node_chain_secs.push(cs);
             }
         }
+        if is_walk && !chains_fast_monotone {
+            can_prune = false;
+        }
+        let non_monotone_target = if is_walk && !chains_fast_monotone {
+            Some(spec.target.clone())
+        } else {
+            None
+        };
         let n_cls = graph.num_classes;
         Self {
             graph,
             prepared,
             node_works,
             node_chain_secs,
+            chains_fast_monotone,
+            non_monotone_target,
+            chains_scratch: Vec::new(),
+            sorted_nodes_scratch: Vec::new(),
             can_prune,
-            acc: ExactWorkAcc::default(),
+            acc: ExactWorkAcc::with_overflow_cap(node_works.len().min(64)),
             span_dp: vec![0.0; n_cls],
             seen_epoch: vec![0u32; n_cls],
             epoch: 0,
@@ -675,7 +835,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         self.acc.reset();
         for &nid in chosen_nodes {
             if let Some((done, extra)) = self.node_works.get(nid) {
-                let cs = if is_walk {
+                let cs = if is_walk && self.chains_fast_monotone {
                     self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
                 } else {
                     0.0
@@ -684,7 +844,26 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             }
         }
         let critical_span = self.compute_critical_span(chosen_by_cls, root_cls);
-        let (sw, _, chain_secs, extra) = self.acc.finish_scalars();
+        let (sw, _, fast_chain_secs, extra) = self.acc.finish_scalars();
+        let chain_secs = if !is_walk || self.chains_fast_monotone {
+            fast_chain_secs
+        } else if let Some(ref target) = self.non_monotone_target {
+            self.sorted_nodes_scratch.clear();
+            self.sorted_nodes_scratch.extend_from_slice(chosen_nodes);
+            self.sorted_nodes_scratch.sort_unstable();
+            self.sorted_nodes_scratch.dedup();
+            self.chains_scratch.clear();
+            for &nid in &self.sorted_nodes_scratch {
+                if let Some((done, _)) = self.node_works.get(nid)
+                    && !done.chains.is_empty()
+                {
+                    self.chains_scratch = parallel_chains(&self.chains_scratch, &done.chains);
+                }
+            }
+            eval_canonical_chains_secs(target, &mut self.chains_scratch)
+        } else {
+            fast_chain_secs
+        };
         let (l0, l1) = match self.prepared.schedule {
             PriceSchedule::Walk => self
                 .prepared
@@ -1183,9 +1362,19 @@ impl RegionPriceSpec {
         chosen_nodes: &[usize],
     ) -> MultiLevelCost {
         let carry_mode = self.schedule == PriceSchedule::Carry;
+        let already_canonical = chosen_nodes.windows(2).all(|w| w[0] < w[1]);
+        let mut owned_sorted: Vec<usize> = Vec::new();
+        let canonical_nodes: &[usize] = if already_canonical {
+            chosen_nodes
+        } else {
+            owned_sorted.extend_from_slice(chosen_nodes);
+            owned_sorted.sort_unstable();
+            owned_sorted.dedup();
+            &owned_sorted
+        };
         let mut main_acc = ExactWorkSum::default();
         let mut seq_acc = ExactWorkSum::default();
-        for &nid in chosen_nodes {
+        for &nid in canonical_nodes {
             if let Some((done, reads_state, extra)) = node_works.get(nid) {
                 if carry_mode && *reads_state {
                     let mut w = done.clone();
@@ -2258,8 +2447,7 @@ pub fn sum_chosen_work(
 ) -> (Work, Work, f64, f64) {
     let mut visited = vec![false; graph.num_classes];
     let mut stack = vec![root_class];
-    let mut main_acc = ExactWorkSum::default();
-    let mut seq_acc = ExactWorkSum::default();
+    let mut reached_nodes = Vec::new();
     while let Some(cls) = stack.pop() {
         if cls >= graph.num_classes || visited[cls] {
             continue;
@@ -2268,6 +2456,18 @@ pub fn sum_chosen_work(
         let Some(&nid) = chosen_by_class.get(&cls) else {
             continue;
         };
+        reached_nodes.push(nid);
+        for &child in &graph.nodes[nid].children {
+            if child < graph.num_classes && !visited[child] {
+                stack.push(child);
+            }
+        }
+    }
+    reached_nodes.sort_unstable();
+    reached_nodes.dedup();
+    let mut main_acc = ExactWorkSum::default();
+    let mut seq_acc = ExactWorkSum::default();
+    for nid in reached_nodes {
         if let Some((done, reads_state, extra)) = node_works.get(nid) {
             if carry_mode && *reads_state {
                 let mut w = done.clone();
@@ -2277,11 +2477,6 @@ pub fn sum_chosen_work(
                 seq_acc.add(&w, *extra);
             } else {
                 main_acc.add(done, *extra);
-            }
-        }
-        for &child in &graph.nodes[nid].children {
-            if child < graph.num_classes && !visited[child] {
-                stack.push(child);
             }
         }
     }
@@ -2850,7 +3045,7 @@ fn accumulate_chunk_dag_work(
     root_class: usize,
 ) -> (Work, f64) {
     let mut visited: BTreeMap<usize, f64> = BTreeMap::new();
-    let mut acc = ExactWorkSum::default();
+    let mut reached_nodes = Vec::new();
     let mut stack: Vec<(usize, bool)> = vec![(root_class, false)];
 
     while let Some((cls, ready)) = stack.pop() {
@@ -2862,10 +3057,8 @@ fn accumulate_chunk_dag_work(
         };
         let node = &graph.nodes[nid];
         if ready {
-            let (own, extra) = &node_works[nid];
-            let mut own_no_span = own.clone();
-            own_no_span.span = 0.0;
-            acc.add(&own_no_span, *extra);
+            reached_nodes.push(nid);
+            let own_span = node_works[nid].0.span;
             let mut max_child_span = 0.0f64;
             for &ch_cls in &node.unique_children {
                 if let Some(&s) = visited.get(&ch_cls)
@@ -2874,7 +3067,7 @@ fn accumulate_chunk_dag_work(
                     max_child_span = s;
                 }
             }
-            visited.insert(cls, own.span + max_child_span);
+            visited.insert(cls, own_span + max_child_span);
         } else {
             stack.push((cls, true));
             for &ch_cls in node.unique_children.iter().rev() {
@@ -2883,6 +3076,16 @@ fn accumulate_chunk_dag_work(
                 }
             }
         }
+    }
+
+    reached_nodes.sort_unstable();
+    reached_nodes.dedup();
+    let mut acc = ExactWorkSum::default();
+    for nid in reached_nodes {
+        let (own, extra) = &node_works[nid];
+        let mut own_no_span = own.clone();
+        own_no_span.span = 0.0;
+        acc.add(&own_no_span, *extra);
     }
 
     let (mut total, total_extra) = acc.finish();
@@ -3251,5 +3454,32 @@ mod kani_proofs {
         if amount >= 0.0 && amount <= f64::MIN_POSITIVE && rate.is_finite() && rate >= 1.0 {
             assert_eq!(lb, 0.0);
         }
+    }
+
+    /// Proves the exact ring-dominance theorem underlying `chains_fast_monotone`: whenever two
+    /// chains satisfy `stages >= 1` and finite non-negative latencies (`0 <= waited_a <= waited_b`,
+    /// `0 <= copy_a <= copy_b`, and `stages_b <= stages_a || copy_a == 0.0` per `Chain::outlasts`),
+    /// `waited_b.max((copy_b + waited_b) / stages_b) >= waited_a.max((copy_a + waited_a) / stages_a)`.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn kani_monotone_chain_ring_dominance() {
+        let waited_a: f64 = kani::any();
+        let waited_b: f64 = kani::any();
+        let copy_a: f64 = kani::any();
+        let copy_b: f64 = kani::any();
+        let stages_a: u32 = kani::any();
+        let stages_b: u32 = kani::any();
+        kani::assume(waited_a.is_finite() && waited_b.is_finite());
+        kani::assume(copy_a.is_finite() && copy_b.is_finite());
+        kani::assume(waited_a >= 0.0 && waited_b >= waited_a);
+        kani::assume(copy_a >= 0.0 && copy_b >= copy_a);
+        kani::assume(stages_a >= 1 && stages_b >= 1);
+        kani::assume(stages_b <= stages_a || copy_a == 0.0);
+
+        let ring_a = (copy_a + waited_a) / (stages_a as f64);
+        let ring_b = (copy_b + waited_b) / (stages_b as f64);
+        let total_a = waited_a.max(ring_a);
+        let total_b = waited_b.max(ring_b);
+        assert!(total_b >= total_a);
     }
 }

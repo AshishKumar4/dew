@@ -323,24 +323,263 @@ struct Anchored<'a> {
     sums: BTreeSet<usize>,
     /// Bottom-up iterative postorder reachability of `maxima` (zero recursion).
     reads_map: Vec<bool>,
+    /// Bottom-up iterative postorder `laid_off` base node (zero recursion).
+    laid_off_map: Vec<usize>,
+    /// Bottom-up iterative postorder narrowing-cast eligibility (`holds`, zero recursion).
+    holds_map: Vec<bool>,
     scales_cache: Vec<Option<Option<ScaleMap>>>,
 }
 
 impl<'a> Anchored<'a> {
+    fn param_moves_of(graph: &LagGraph, param_idx: i64) -> Option<&[Vec<Option<usize>>]> {
+        let idx = usize::try_from(param_idx).ok()?;
+        graph.param_moves.get(idx)?.as_deref()
+    }
+
+    fn positive_literal_of(graph: &LagGraph, laid_off_map: &[usize], id: usize) -> Option<f64> {
+        let base = laid_off_map[id];
+        let node = &graph.nodes[base];
+        if node.op != "TermLiteral" {
+            return None;
+        }
+        node.int_arg
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|idx| graph.literals.get(idx))
+            .and_then(|lit| lit.positive_max)
+    }
+
+    fn moved_with_holds(
+        graph: &LagGraph,
+        holds_map: &[bool],
+        id: usize,
+    ) -> Option<(usize, Option<Vec<Option<usize>>>)> {
+        let node = &graph.nodes[id];
+        if node.op == "TermConvert" {
+            let &operand = node.children.first()?;
+            let axes: Vec<Option<usize>> = (0..node.shape.len()).map(Some).collect();
+            return Some((
+                operand,
+                if holds_map[id] { Some(axes) } else { None },
+            ));
+        }
+        if node.op == "TermShaped" {
+            let &operand = node.children.first()?;
+            let p_idx = node.int_arg?;
+            let before = &graph.nodes[operand].shape;
+            let Some(moves_list) = Self::param_moves_of(graph, p_idx) else {
+                return Some((operand, None));
+            };
+            let Some(moves) = moves_list.first() else {
+                return Some((operand, None));
+            };
+            let out_rank = node.shape.len();
+            if moves.len() != before.len()
+                || moves
+                    .iter()
+                    .zip(before.iter())
+                    .any(|(&to, &sz)| match to {
+                        None => sz != 1,
+                        Some(dst) => dst >= out_rank,
+                    })
+            {
+                return Some((operand, None));
+            }
+            return Some((operand, Some(moves.clone())));
+        }
+        None
+    }
+
+    fn compute_holds_from_maps(
+        graph: &LagGraph,
+        laid_off_map: &[usize],
+        weighed_map: &[Option<f64>],
+        operand: usize,
+        cast: usize,
+    ) -> bool {
+        let Some(target_dt) = graph.nodes[cast]
+            .dtype
+            .as_deref()
+            .and_then(DtypeInfo::from_name)
+        else {
+            return false;
+        };
+        if !target_dt.is_floating {
+            return false;
+        }
+        if let Some(src_dt) = graph.nodes[operand]
+            .dtype
+            .as_deref()
+            .and_then(DtypeInfo::from_name)
+            && src_dt.is_floating
+            && let (Some(tmax), Some(smax)) = (target_dt.finfo_max(), src_dt.finfo_max())
+            && tmax >= smax
+        {
+            return true;
+        }
+        let Some(powers) = weighed_map[laid_off_map[operand]] else {
+            return false;
+        };
+        let Some(reach) = target_dt.reach() else {
+            return false;
+        };
+        powers.is_finite()
+            && powers <= 1e9
+            && (powers.ceil() as i64).saturating_add(1) <= reach
+    }
+
+    fn compute_weighed_from_maps(
+        graph: &LagGraph,
+        maxima: &BTreeSet<usize>,
+        laid_off_map: &[usize],
+        holds_map: &[bool],
+        id: usize,
+    ) -> Option<f64> {
+        let exp_node = &graph.nodes[id];
+        if exp_node.op != "TermUnary" {
+            return None;
+        }
+        let exp_name = exp_node.text_arg.as_deref()?;
+        if !matches!(exp_name, "exp" | "exp2") {
+            return None;
+        }
+        let mut argument = laid_off_map[*exp_node.children.first()?];
+        let mut factor = 1.0f64;
+
+        let arg_node = &graph.nodes[argument];
+        if arg_node.op == "TermBinary"
+            && arg_node.text_arg.as_deref() == Some("mul")
+            && arg_node.children.len() == 2
+        {
+            let lhs = arg_node.children[0];
+            let rhs = arg_node.children[1];
+            if let Some(f) = Self::positive_literal_of(graph, laid_off_map, rhs) {
+                factor = f;
+                argument = laid_off_map[lhs];
+            } else if let Some(f) = Self::positive_literal_of(graph, laid_off_map, lhs) {
+                factor = f;
+                argument = laid_off_map[rhs];
+            } else {
+                return None;
+            }
+        }
+
+        let diff_node = &graph.nodes[argument];
+        if diff_node.op != "TermBinary"
+            || diff_node.text_arg.as_deref() != Some("sub")
+            || diff_node.children.len() != 2
+        {
+            return None;
+        }
+        let value = diff_node.children[0];
+        let mut anchor = diff_node.children[1];
+        let mut axes: Vec<Option<usize>> = (0..graph.nodes[anchor].shape.len())
+            .map(Some)
+            .collect();
+        let mut seen = BTreeSet::new();
+        while seen.insert(anchor)
+            && let Some((next_anchor, Some(step_moves))) =
+                Self::moved_with_holds(graph, holds_map, anchor)
+        {
+            let next_axes = compose_axes(&step_moves, &axes)?;
+            anchor = next_anchor;
+            axes = next_axes;
+        }
+
+        let anc_node = &graph.nodes[anchor];
+        if anc_node.op == "TermBinary"
+            && anc_node.text_arg.as_deref() == Some("max")
+            && anc_node.children.len() == 2
+        {
+            let lhs = anc_node.children[0];
+            let rhs = anc_node.children[1];
+            if graph.nodes[laid_off_map[rhs]].op == "TermLiteral" {
+                anchor = lhs;
+            } else if graph.nodes[laid_off_map[lhs]].op == "TermLiteral" {
+                anchor = rhs;
+            } else {
+                return None;
+            }
+        }
+
+        let red_node = &graph.nodes[anchor];
+        if red_node.op != "TermReduce"
+            || !maxima.contains(&anchor)
+            || red_node.text_arg.as_deref() != Some("max")
+            || red_node.children.first().copied() != Some(value)
+        {
+            return None;
+        }
+        let expected_axes: Vec<Option<usize>> = (0..graph.nodes[value].shape.len())
+            .filter(|ax| !red_node.int_vec_arg.contains(ax))
+            .map(Some)
+            .collect();
+        if axes != expected_axes {
+            return None;
+        }
+        let units = if exp_name == "exp2" {
+            1.0
+        } else {
+            std::f64::consts::LOG2_E
+        };
+        Some(graph.lag * factor * units)
+    }
+
     fn new(graph: &'a LagGraph, postorder: &[usize]) -> Self {
         let n = graph.nodes.len();
         let maxima: BTreeSet<usize> = graph.maxima.iter().copied().collect();
         let sums: BTreeSet<usize> = graph.sums.iter().copied().collect();
         let mut reads_map = vec![false; n];
+        let mut laid_off_map = vec![0usize; n];
+        let mut holds_map = vec![false; n];
+        let mut weighed_map: Vec<Option<f64>> = vec![None; n];
+        // Every node's children (and peeled/anchor descendants) appear strictly earlier in
+        // `postorder`, so `reads_map`, `laid_off_map`, `holds_map`, and `weighed_map` are all
+        // evaluated in one strictly iterative bottom-up pass with zero native call-stack recursion.
         for &u in postorder {
-            reads_map[u] = maxima.contains(&u)
-                || graph.nodes[u].children.iter().any(|&ch| reads_map[ch]);
+            let node = &graph.nodes[u];
+            reads_map[u] =
+                maxima.contains(&u) || node.children.iter().any(|&ch| reads_map[ch]);
+            laid_off_map[u] = if node.op == "TermConvert"
+                && let (Some(&ch), Some(_)) = (node.children.first(), node.int_arg)
+            {
+                laid_off_map[ch]
+            } else if node.op == "TermShaped"
+                && let (Some(&ch), Some(_), Some(_)) =
+                    (node.children.first(), &node.text_arg, node.int_arg)
+            {
+                laid_off_map[ch]
+            } else {
+                u
+            };
+            if node.op == "TermConvert"
+                && let Some(&operand) = node.children.first()
+            {
+                holds_map[u] = Self::compute_holds_from_maps(
+                    graph,
+                    &laid_off_map,
+                    &weighed_map,
+                    operand,
+                    u,
+                );
+            } else if node.op == "TermUnary"
+                && matches!(node.text_arg.as_deref(), Some("exp" | "exp2"))
+            {
+                weighed_map[u] = Self::compute_weighed_from_maps(
+                    graph,
+                    &maxima,
+                    &laid_off_map,
+                    &holds_map,
+                    u,
+                );
+            }
         }
         Self {
             graph,
             maxima,
             sums,
             reads_map,
+            laid_off_map,
+            holds_map,
             scales_cache: vec![None; n],
         }
     }
@@ -368,8 +607,9 @@ impl<'a> Anchored<'a> {
         (id, steps)
     }
 
+    #[inline]
     fn laid_off(&self, id: usize) -> usize {
-        self.peeled(id).0
+        self.laid_off_map[id]
     }
 
     #[inline]
@@ -388,184 +628,12 @@ impl<'a> Anchored<'a> {
             .is_some_and(|lit| lit.all_zero)
     }
 
-    fn positive_literal(&self, id: usize) -> Option<f64> {
-        let base = self.laid_off(id);
-        let node = &self.graph.nodes[base];
-        if node.op != "TermLiteral" {
-            return None;
-        }
-        node.int_arg
-            .and_then(|i| usize::try_from(i).ok())
-            .and_then(|idx| self.graph.literals.get(idx))
-            .and_then(|lit| lit.positive_max)
-    }
-
     fn param_moves(&self, param_idx: i64) -> Option<&[Vec<Option<usize>>]> {
-        let idx = usize::try_from(param_idx).ok()?;
-        self.graph.param_moves.get(idx)?.as_deref()
+        Self::param_moves_of(self.graph, param_idx)
     }
 
     fn moved(&self, id: usize) -> Option<(usize, Option<Vec<Option<usize>>>)> {
-        let node = &self.graph.nodes[id];
-        if node.op == "TermConvert" {
-            let &operand = node.children.first()?;
-            let axes: Vec<Option<usize>> = (0..node.shape.len()).map(Some).collect();
-            return Some((
-                operand,
-                if self.holds(operand, id) {
-                    Some(axes)
-                } else {
-                    None
-                },
-            ));
-        }
-        if node.op == "TermShaped" {
-            let &operand = node.children.first()?;
-            let p_idx = node.int_arg?;
-            let before = &self.graph.nodes[operand].shape;
-            let Some(moves_list) = self.param_moves(p_idx) else {
-                return Some((operand, None));
-            };
-            let Some(moves) = moves_list.first() else {
-                return Some((operand, None));
-            };
-            let out_rank = node.shape.len();
-            if moves.len() != before.len()
-                || moves
-                    .iter()
-                    .zip(before.iter())
-                    .any(|(&to, &sz)| match to {
-                        None => sz != 1,
-                        Some(dst) => dst >= out_rank,
-                    })
-            {
-                return Some((operand, None));
-            }
-            return Some((operand, Some(moves.clone())));
-        }
-        None
-    }
-
-    fn holds(&self, operand: usize, cast: usize) -> bool {
-        let Some(target_dt) = self.graph.nodes[cast]
-            .dtype
-            .as_deref()
-            .and_then(DtypeInfo::from_name)
-        else {
-            return false;
-        };
-        if !target_dt.is_floating {
-            return false;
-        }
-        if let Some(src_dt) = self.graph.nodes[operand]
-            .dtype
-            .as_deref()
-            .and_then(DtypeInfo::from_name)
-            && src_dt.is_floating
-            && let (Some(tmax), Some(smax)) = (target_dt.finfo_max(), src_dt.finfo_max())
-            && tmax >= smax
-        {
-            return true;
-        }
-        let Some(powers) = self.weighed(self.laid_off(operand)) else {
-            return false;
-        };
-        let Some(reach) = target_dt.reach() else {
-            return false;
-        };
-        powers.is_finite()
-            && powers <= 1e9
-            && (powers.ceil() as i64).saturating_add(1) <= reach
-    }
-
-    fn weighed(&self, id: usize) -> Option<f64> {
-        let exp_node = &self.graph.nodes[id];
-        if exp_node.op != "TermUnary" {
-            return None;
-        }
-        let exp_name = exp_node.text_arg.as_deref()?;
-        if !matches!(exp_name, "exp" | "exp2") {
-            return None;
-        }
-        let mut argument = self.laid_off(*exp_node.children.first()?);
-        let mut factor = 1.0f64;
-
-        let arg_node = &self.graph.nodes[argument];
-        if arg_node.op == "TermBinary"
-            && arg_node.text_arg.as_deref() == Some("mul")
-            && arg_node.children.len() == 2
-        {
-            let lhs = arg_node.children[0];
-            let rhs = arg_node.children[1];
-            if let Some(f) = self.positive_literal(rhs) {
-                factor = f;
-                argument = self.laid_off(lhs);
-            } else if let Some(f) = self.positive_literal(lhs) {
-                factor = f;
-                argument = self.laid_off(rhs);
-            } else {
-                return None;
-            }
-        }
-
-        let diff_node = &self.graph.nodes[argument];
-        if diff_node.op != "TermBinary"
-            || diff_node.text_arg.as_deref() != Some("sub")
-            || diff_node.children.len() != 2
-        {
-            return None;
-        }
-        let value = diff_node.children[0];
-        let mut anchor = diff_node.children[1];
-        let mut axes: Vec<Option<usize>> = (0..self.graph.nodes[anchor].shape.len())
-            .map(Some)
-            .collect();
-        let mut seen = BTreeSet::new();
-        while seen.insert(anchor)
-            && let Some((next_anchor, Some(step_moves))) = self.moved(anchor)
-        {
-            let next_axes = compose_axes(&step_moves, &axes)?;
-            anchor = next_anchor;
-            axes = next_axes;
-        }
-
-        let anc_node = &self.graph.nodes[anchor];
-        if anc_node.op == "TermBinary"
-            && anc_node.text_arg.as_deref() == Some("max")
-            && anc_node.children.len() == 2
-        {
-            let lhs = anc_node.children[0];
-            let rhs = anc_node.children[1];
-            if self.graph.nodes[self.laid_off(rhs)].op == "TermLiteral" {
-                anchor = lhs;
-            } else if self.graph.nodes[self.laid_off(lhs)].op == "TermLiteral" {
-                anchor = rhs;
-            } else {
-                return None;
-            }
-        }
-
-        let red_node = &self.graph.nodes[anchor];
-        if red_node.op != "TermReduce"
-            || !self.maxima.contains(&anchor)
-            || red_node.text_arg.as_deref() != Some("max")
-            || red_node.children.first().copied() != Some(value)
-        {
-            return None;
-        }
-        let expected_axes: Vec<Option<usize>> = (0..self.graph.nodes[value].shape.len())
-            .filter(|ax| !red_node.int_vec_arg.contains(ax))
-            .map(Some)
-            .collect();
-        if axes != expected_axes {
-            return None;
-        }
-        let units = if exp_name == "exp2" {
-            1.0
-        } else {
-            std::f64::consts::LOG2_E
-        };
-        Some(self.graph.lag * factor * units)
+        Self::moved_with_holds(self.graph, &self.holds_map, id)
     }
 
     fn guarded_total(&self, id: usize) -> Option<usize> {
@@ -1331,5 +1399,108 @@ mod tests {
         }
         deep.nodes[6].children[0] = chain;
         assert_eq!(lag_cancels(&deep).unwrap(), true);
+    }
+
+    #[test]
+    fn lag_cancels_handles_deep_nested_narrowed_exp_chain_without_stack_overflow() {
+        // Exact Astra counterexample: deep acyclic chain of `fp32 exp(x - fp16_narrow(prev_exp))`
+        // anchored at a base `max`. Previously `moved -> holds -> weighed -> moved` descended one
+        // native call chain per level and exhausted the stack; iterative postorder evaluation MUST
+        // complete even on a tiny 256 KiB thread stack at depth 10,000.
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut nodes = vec![
+                    // 0: x [4] f32
+                    LagNode {
+                        op: "TermLeaf".into(),
+                        children: vec![],
+                        text_arg: None,
+                        int_arg: None,
+                        int_vec_arg: vec![],
+                        shape: vec![4],
+                        dtype: Some("float32".into()),
+                    },
+                    // 1: m0 = max(x) [4] (degenerate 0-axis reduce / anchor at base)
+                    LagNode {
+                        op: "TermReduce".into(),
+                        children: vec![0],
+                        text_arg: Some("max".into()),
+                        int_arg: Some(0),
+                        int_vec_arg: vec![],
+                        shape: vec![4],
+                        dtype: Some("float32".into()),
+                    },
+                ];
+                let mut prev = 1usize;
+                for _ in 0..10_000 {
+                    let sub_id = nodes.len();
+                    nodes.push(LagNode {
+                        op: "TermBinary".into(),
+                        children: vec![0, prev],
+                        text_arg: Some("sub".into()),
+                        int_arg: None,
+                        int_vec_arg: vec![],
+                        shape: vec![4],
+                        dtype: Some("float32".into()),
+                    });
+                    let exp_id = nodes.len();
+                    nodes.push(LagNode {
+                        op: "TermUnary".into(),
+                        children: vec![sub_id],
+                        text_arg: Some("exp".into()),
+                        int_arg: None,
+                        int_vec_arg: vec![],
+                        shape: vec![4],
+                        dtype: Some("float32".into()),
+                    });
+                    let narrow_id = nodes.len();
+                    nodes.push(LagNode {
+                        op: "TermConvert".into(),
+                        children: vec![exp_id],
+                        text_arg: None,
+                        int_arg: Some(1),
+                        int_vec_arg: vec![],
+                        shape: vec![4],
+                        dtype: Some("float16".into()),
+                    });
+                    prev = narrow_id;
+                }
+                let sum_id = nodes.len();
+                nodes.push(LagNode {
+                    op: "TermReduce".into(),
+                    children: vec![prev],
+                    text_arg: Some("sum".into()),
+                    int_arg: Some(0),
+                    int_vec_arg: vec![],
+                    shape: vec![4],
+                    dtype: Some("float32".into()),
+                });
+                let div_id = nodes.len();
+                nodes.push(LagNode {
+                    op: "TermBinary".into(),
+                    children: vec![prev, sum_id],
+                    text_arg: Some("div".into()),
+                    int_arg: None,
+                    int_vec_arg: vec![],
+                    shape: vec![4],
+                    dtype: Some("float32".into()),
+                });
+                let graph = LagGraph {
+                    nodes,
+                    literals: vec![],
+                    param_moves: vec![Some(vec![vec![Some(0)]]), None],
+                    outputs: vec![div_id],
+                    maxima: vec![1],
+                    sums: vec![sum_id],
+                    lag: 1.0,
+                };
+                lag_cancels(&graph).unwrap()
+            })
+            .expect("spawn bounded-stack worker");
+        let cancelled = handle
+            .join()
+            .expect("deep nested narrowed exp chain must not overflow 256 KiB stack");
+        assert!(!cancelled);
     }
 }

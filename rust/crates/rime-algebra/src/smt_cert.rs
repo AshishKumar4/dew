@@ -87,19 +87,21 @@ pub struct SmtAuditReport {
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
 }
 
-/// Exhaustively enumerates all 80 legal structural flag combinations of `ChunkSpec` passing
-/// `scan_rules::chunk_rulesets` (`corrects`, `scalar`, `values_read`, `apart ∈ {0, 1}`, `across`,
+/// Exhaustively enumerates all 104 legal structural flag combinations of `ChunkSpec` passing
+/// `scan_rules::chunk_rulesets` (`corrects`, `scalar`, `values_read`, `apart ∈ {0, 1, 2}`, `across`,
 /// `before`, `erased`, `readout_stride ∈ {1, 4}` at representative sizes `tokens=keys=values=64`).
 ///
-/// The remaining 176 of the 256 structural combinations violate `scan_rules::chunk_rulesets`
-/// preconditions (`readout_stride > 1` beside `values_read`/`across`/`apart != 0`, `values_read`
-/// beside `apart != 0`, or `across` beside `corrects`/`values_read`).
+/// Including `apart = 2` covers the grouped-apart `ChunkGram(..., 2, ...)` third shape rule emitted
+/// when `apart > 1` (`scan_rules::chunk_rulesets`). The remaining 280 of the 384 structural
+/// combinations violate `scan_rules::chunk_rulesets` preconditions (`readout_stride > 1` beside
+/// `values_read`/`across`/`apart != 0`, `values_read` beside `apart != 0`, or `across` beside
+/// `corrects`/`values_read`).
 pub fn legal_chunk_audit_specs() -> Vec<(String, String, ChunkSpec)> {
-    let mut out = Vec::with_capacity(80);
+    let mut out = Vec::with_capacity(104);
     for corrects in [false, true] {
         for scalar in [false, true] {
             for values_read in [false, true] {
-                for apart in [0i64, 1i64] {
+                for apart in [0i64, 1i64, 2i64] {
                     for across in [false, true] {
                         for before in [false, true] {
                             for erased in [false, true] {
@@ -153,11 +155,11 @@ pub fn legal_chunk_audit_specs() -> Vec<(String, String, ChunkSpec)> {
 }
 
 /// Collects EVERY built-in compiler ruleset across `rules`, `carry`, `derive_rules` (including
-/// moments), and `scan_rules` (token + ALL 80 legal structural flag combinations of `ChunkSpec`,
-/// 184 labeled rulesets total). Fails hard on any construction error instead of silently dropping
-/// rulesets via `if let Ok`.
+/// moments), and `scan_rules` (token + ALL 104 legal structural flag combinations of `ChunkSpec`
+/// including grouped-apart `apart = 2`, 232 labeled rulesets total). Fails hard on any construction
+/// error instead of silently dropping rulesets via `if let Ok`.
 pub fn all_compiler_rulesets_labeled() -> Result<Vec<(String, RulesetSpec)>, &'static str> {
-    let mut all: Vec<(String, RulesetSpec)> = Vec::with_capacity(184);
+    let mut all: Vec<(String, RulesetSpec)> = Vec::with_capacity(232);
     let mut push_named = |rs: RulesetSpec| {
         let label = rs.name.to_string();
         all.push((label, rs));
@@ -195,7 +197,7 @@ pub fn all_compiler_rulesets_labeled() -> Result<Vec<(String, RulesetSpec)>, &'s
 }
 
 /// Collects all built-in compiler `RulesetSpec`s across `rules`, `carry`, `derive_rules`, and
-/// `scan_rules` (including all 80 legal structural `ChunkSpec` flag combinations).
+/// `scan_rules` (including all 104 legal structural `ChunkSpec` flag combinations with `apart = 2`).
 pub fn all_compiler_rulesets() -> Result<Vec<RulesetSpec>, &'static str> {
     Ok(all_compiler_rulesets_labeled()?
         .into_iter()
@@ -711,8 +713,8 @@ pub fn audit_rulesets_labeled(rulesets: &[(String, RulesetSpec)]) -> SmtAuditRep
     }
 }
 
-/// Audits all built-in compiler rulesets (24 fixed compiler rulesets + all 80 legal structural
-/// `ChunkSpec` flag combinations × 2 = 184 labeled rulesets).
+/// Audits all built-in compiler rulesets (24 fixed compiler rulesets + all 104 legal structural
+/// `ChunkSpec` flag combinations × 2 = 232 labeled rulesets).
 pub fn audit_all_compiler_rulesets() -> Result<SmtAuditReport, &'static str> {
     let sets = all_compiler_rulesets_labeled()?;
     Ok(audit_rulesets_labeled(&sets))
@@ -831,16 +833,17 @@ mod tests {
 
     #[test]
     fn audit_accounts_for_every_union_across_all_compiler_and_runtime_rulesets() {
-        // Exhaustively verify that `legal_chunk_audit_specs` partitions the entire 256-state
-        // structural `ChunkSpec` flag space into exactly 80 legal (`Ok`) and 176 illegal (`Err`).
+        // Exhaustively verify that `legal_chunk_audit_specs` partitions the entire 384-state
+        // structural `ChunkSpec` flag space (`apart ∈ {0, 1, 2}`) into exactly 104 legal (`Ok`)
+        // and 280 illegal (`Err`), including the grouped-apart `apart = 2` third `ChunkGram` rule.
         let legal_specs = legal_chunk_audit_specs();
-        assert_eq!(legal_specs.len(), 80);
+        assert_eq!(legal_specs.len(), 104);
         let mut ok_count = 0usize;
         let mut err_count = 0usize;
         for corrects in [false, true] {
             for scalar in [false, true] {
                 for values_read in [false, true] {
-                    for apart in [0i64, 1i64] {
+                    for apart in [0i64, 1i64, 2i64] {
                         for across in [false, true] {
                             for before in [false, true] {
                                 for erased in [false, true] {
@@ -871,12 +874,46 @@ mod tests {
                 }
             }
         }
-        assert_eq!(ok_count, 80);
-        assert_eq!(err_count, 176);
+        assert_eq!(ok_count, 104);
+        assert_eq!(err_count, 280);
+
+        // Verify grouped-apart (`apart = 2`) emits the extra `ChunkGram(..., 2, ...)` shape rule.
+        let (_, shapes_ap1) = scan_rules::chunk_rulesets(ChunkSpec {
+            corrects: false,
+            scalar: false,
+            values_read: false,
+            apart: 1,
+            across: false,
+            before: false,
+            erased: false,
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            readout_stride: 1,
+        })
+        .unwrap();
+        let (_, shapes_ap2) = scan_rules::chunk_rulesets(ChunkSpec {
+            corrects: false,
+            scalar: false,
+            values_read: false,
+            apart: 2,
+            across: false,
+            before: false,
+            erased: false,
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            readout_stride: 1,
+        })
+        .unwrap();
+        let count_rules = |rs: &RulesetSpec| -> usize {
+            rs.families.iter().map(|f| f.rules.len()).sum()
+        };
+        assert_eq!(count_rules(&shapes_ap2), count_rules(&shapes_ap1) + 1);
 
         let mut sets =
             all_compiler_rulesets_labeled().expect("all compiler audit rulesets must be legal");
-        assert_eq!(sets.len(), 184);
+        assert_eq!(sets.len(), 232);
         // Verify multi-action rules lower every `Action::Union` independently.
         let x = Expr::var("x");
         let p = Expr::var("p");
@@ -927,8 +964,8 @@ mod tests {
         sets.push(("runtime_double_neg".to_string(), runtime_rs));
         let report = audit_rulesets_labeled(&sets);
 
-        // Every compiler subsystem (sourced + carry + derive + moments + ALL 80 legal structural
-        // `ChunkSpec` flag combinations including `scalar=true, across=true` + runtime) is audited.
+        // Every compiler subsystem (sourced + carry + derive + moments + ALL 104 legal structural
+        // `ChunkSpec` flag combinations including `scalar=true, across=true, apart=2` + runtime) is audited.
         for expected_rs in [
             "identities",
             "contracted",
@@ -943,6 +980,8 @@ mod tests {
             "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
             "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
             "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
+            "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
+            "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
             "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
             "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
             "runtime_double_neg",

@@ -260,11 +260,13 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
         "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
         "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
         "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
+        "a scan's chunk [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
+        "chunk shapes [c=0,s=0,vr=0,ap=2,ac=0,bf=0,er=0,st=1]",
         "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
         "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
     } <= audited_sets
-    # 24 fixed compiler rulesets + all 80 legal structural ChunkSpec flag combinations × 2 = 184.
-    assert len(audit["rulesets_audited"]) == 184
+    # 24 fixed compiler rulesets + all 104 legal structural ChunkSpec flag combinations × 2 = 232.
+    assert len(audit["rulesets_audited"]) == 232
     assert len(obligations) + len(classified) == int(audit["total_union_actions"])
     # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
     assert len(obligations) == 16

@@ -71,6 +71,13 @@ impl ExactSum {
         Self::default()
     }
 
+    /// Pre-reserves overflow limb storage so repeated `reset()` + `add()` evaluations never
+    /// allocate on the heap even for expansions exceeding `INLINE_CAP` limbs.
+    #[inline]
+    pub fn reserve_overflow(&mut self, cap: usize) {
+        self.overflow.reserve(cap);
+    }
+
     #[inline]
     fn get(&self, idx: usize) -> f64 {
         if idx < Self::INLINE_CAP {

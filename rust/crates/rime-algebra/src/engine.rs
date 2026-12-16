@@ -28,8 +28,8 @@ use crate::pricing::{
     RegionPriceSpec, RegionRawWorkEvaluator, build_extract_graph_with,
     build_extract_graph_with_map, build_priced_chunk_graph, build_priced_extract_graph,
     build_priced_extract_graph_with_works, bundle_element_classes, extract_fact_tables,
-    lower_bound_margin_down, lower_div_real, raw_work_milp_level, sum_chosen_work,
-    work_is_monotone_and_certifiable,
+    latencies_are_finite_nonneg, lower_bound_margin_down, lower_div_real, raw_work_milp_level,
+    sum_chosen_work, work_is_monotone_and_certifiable,
 };
 use crate::rules::{carry_rulesets, declare_term_language, facts_ruleset, sourced_rulesets};
 use crate::scan_rules::{
@@ -748,9 +748,11 @@ impl MilpSession {
             )));
         }
         let carry_mode = region_spec.schedule == PriceSchedule::Carry;
-        let can_certify_lb = region_works
-            .iter()
-            .all(|(w, _, ex)| work_is_monotone_and_certifiable(w, *ex));
+        let can_certify_lb = (region_spec.schedule != PriceSchedule::Walk
+            || latencies_are_finite_nonneg(&region_spec.target))
+            && region_works
+                .iter()
+                .all(|(w, _, ex)| work_is_monotone_and_certifiable(w, *ex));
         let total_width = base.width;
         let var_upper = base.var_upper.clone();
         let num_levels = base.num_levels;
@@ -814,9 +816,11 @@ impl MilpSession {
                 chunk_works.len()
             )));
         }
-        let can_certify_lb = chunk_works
-            .iter()
-            .all(|(w, ex)| work_is_monotone_and_certifiable(w, *ex));
+        let can_certify_lb = (chunk_spec.schedule != PriceSchedule::Walk
+            || latencies_are_finite_nonneg(&chunk_spec.target))
+            && chunk_works
+                .iter()
+                .all(|(w, ex)| work_is_monotone_and_certifiable(w, *ex));
         let device = chunk_spec.schedule != PriceSchedule::Walk;
         let chunk_step_lat = step_latency(&chunk_spec.target, device).filter(|&v| v > 0.0 && v.is_finite());
 
@@ -4199,6 +4203,240 @@ mod tests {
                 .is_err(),
             "non-finite objective evaluation must be rejected"
         );
+    }
+
+    #[test]
+    fn milp_and_bnb_verify_canonical_chain_price_for_zero_stage_outlasted_chain() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::Chain;
+
+        // Exact Astra counterexample:
+        // - Leaf A: no-copy chain `(exposed=1.0, stages=0)` -> alone `chained(A) == +inf`.
+        // - Leaf B: no-copy chain `(exposed=2.0, stages=1)` -> alone `chained(B) == 2.0`.
+        // - In DAG `A + B`, `B.outlasts(A)` prunes `A` in canonical `parallel_chains`, so canonical
+        //   price of `A + B` is `2.0` (NOT `max(+inf, 2.0) = +inf`).
+        // - Competing leaf C: `(exposed=2.0 + 2^-24, stages=1)` -> `2.0 + 2^-24 > 2.0`.
+        // Both pure-Rust B&B and `MilpSession::finish_certified` MUST NEVER prune `A + B` or
+        // falsely certify `C` (across both Region Walk and Chunk Walk schedules).
+        let target = target_by_generation("sm90").unwrap();
+        let chain_a = Chain {
+            exposed: 1.0,
+            stages: 0,
+            ..Chain::default()
+        };
+        let chain_b = Chain {
+            exposed: 2.0,
+            stages: 1,
+            ..Chain::default()
+        };
+        let chain_c = Chain {
+            exposed: 2.0 + f64::from_bits(0x3E70_0000_0000_0000), // 2 + 2^-24
+            stages: 1,
+            ..Chain::default()
+        };
+        assert!(chain_a.validate().is_ok());
+        assert!(chain_b.validate().is_ok());
+        assert!(chain_b.outlasts(&chain_a));
+
+        let work_zero = Work::default();
+        let work_a = Work {
+            chains: vec![chain_a],
+            ..Work::default()
+        };
+        let work_b = Work {
+            chains: vec![chain_b],
+            ..Work::default()
+        };
+        let work_c = Work {
+            chains: vec![chain_c],
+            ..Work::default()
+        };
+
+        // 1. Region Walk schedule:
+        let spec = RegionPriceSpec {
+            target: target.clone(),
+            schedule: PriceSchedule::Walk,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: Default::default(),
+            leaves: BTreeMap::new(),
+            params: Vec::new(),
+        };
+        let mut g = ExtractGraph::new(3, 2);
+        let n_ab = g.add_node(0, "TermPair", vec![1, 2], spec.work_to_cost(&work_zero, 0.0, false));
+        let n_c = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&work_c, 0.0, false));
+        let n_a = g.add_node(1, "TermLeaf", vec![], spec.work_to_cost(&work_a, 0.0, false));
+        let n_b = g.add_node(2, "TermLeaf", vec![], spec.work_to_cost(&work_b, 0.0, false));
+        let node_works = vec![
+            (work_zero.clone(), false, 0.0),
+            (work_c.clone(), false, 0.0),
+            (work_a.clone(), false, 0.0),
+            (work_b.clone(), false, 0.0),
+        ];
+
+        let cost_ab = spec.sum_nodes_to_cost(&node_works, &[n_ab, n_a, n_b]);
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[n_c]);
+        assert_eq!(cost_ab.levels[0].valued(), 2.0);
+        assert_eq!(cost_ab.cmp_exact(&cost_c), std::cmp::Ordering::Less);
+
+        // RegionRawWorkEvaluator disables subset pruning and evaluates canonical `A + B == 2.0`.
+        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works);
+        assert!(!reg_eval.can_prune());
+        let seed_c = ExtractionResult {
+            chosen_by_class: BTreeMap::from([(0, n_c)]),
+            chosen_nodes: vec![n_c],
+            total_cost: cost_c.clone(),
+        };
+        let solved_reg = extract_exact_dag_monotone_slice(
+            &g,
+            0,
+            1024,
+            reg_eval.can_prune(),
+            seed_c.clone(),
+            |_chosen, nodes, len, out| reg_eval.eval_into(&nodes[..len], out),
+            |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes),
+        )
+        .unwrap();
+        match solved_reg {
+            ExactExtraction::Solved(best) => {
+                assert_eq!(best.chosen_by_class.get(&0), Some(&n_ab));
+                assert_eq!(best.total_cost.levels[0].valued(), 2.0);
+            }
+            other => panic!("expected Solved(A+B), got {other:?}"),
+        }
+
+        // Helper to build a feasible MILP solution picking column `pick_col` for a single-node root.
+        let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[pick_col] = 1.0;
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5
+                        && a == 1.0
+                        && step.row_lower[r] == 0.0
+                        && step.row_upper[r].is_infinite()
+                    {
+                        bound_col = Some(c);
+                    } else if c == pick_col && a < 0.0 {
+                        req += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            (obj, sol)
+        };
+
+        // Region `MilpSession::finish_certified()` MUST refuse suboptimal `C` even with spoofed dual!
+        let mut sess_reg = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            seed_c.clone(),
+            cost_c.clone(),
+            work_c.clone(),
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        let col_c = sess_reg
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == n_c)
+            .unwrap();
+        while let Some(step) = sess_reg.next_step().unwrap() {
+            let (obj_c, sol_c) = build_leaf_sol(&step, col_c);
+            sess_reg.submit_solution(obj_c, &sol_c, Some(obj_c)).unwrap();
+        }
+        assert!(!sess_reg.is_certified());
+        assert!(sess_reg.finish_certified().is_err());
+        assert!(!sess_reg.finish_feasible().unwrap().certified_global);
+
+        // 2. Chunk Walk schedule analogue:
+        let cspec = ChunkPriceSpec {
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            decay_keys: 0,
+            apart: 0,
+            across: false,
+            readout_stride: 1,
+            target,
+            schedule: PriceSchedule::Walk,
+            precision_names: Vec::new(),
+            asks_default: true,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let cworks = vec![
+            (work_zero, 0.0),
+            (work_c.clone(), 0.0),
+            (work_a, 0.0),
+            (work_b, 0.0),
+        ];
+        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+        assert!(!chunk_eval.can_prune());
+        let solved_chunk = extract_exact_dag_monotone_slice(
+            &g,
+            0,
+            1024,
+            chunk_eval.can_prune(),
+            seed_c.clone(),
+            |chosen_by_cls, nodes, len, out| chunk_eval.eval_into(chosen_by_cls, &nodes[..len], 0, out),
+            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).1,
+        )
+        .unwrap();
+        match solved_chunk {
+            ExactExtraction::Solved(best) => {
+                assert_eq!(best.chosen_by_class.get(&0), Some(&n_ab));
+                assert_eq!(best.total_cost.levels[0].valued(), 2.0);
+            }
+            other => panic!("expected Solved(A+B) in Chunk Walk, got {other:?}"),
+        }
+
+        let mut sess_chunk = MilpSession::new_chunk(
+            g.clone(),
+            cworks,
+            cspec,
+            0,
+            false,
+            seed_c,
+            cost_c,
+            work_c,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        let col_c_chunk = sess_chunk
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == n_c)
+            .unwrap();
+        while let Some(step) = sess_chunk.next_step().unwrap() {
+            let (obj_c, sol_c) = build_leaf_sol(&step, col_c_chunk);
+            sess_chunk
+                .submit_solution(obj_c, &sol_c, Some(obj_c))
+                .unwrap();
+        }
+        assert!(!sess_chunk.is_certified());
+        assert!(sess_chunk.finish_certified().is_err());
+        assert!(!sess_chunk.finish_feasible().unwrap().certified_global);
     }
 }
 
