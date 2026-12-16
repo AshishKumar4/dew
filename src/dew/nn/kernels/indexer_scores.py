@@ -28,6 +28,7 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
     rows, length, heads, width = query.shape
     total = keys.shape[1]
     reach = max(16, pl.next_power_of_2(width))
+    flat = query.reshape(rows, length, heads * width)
 
     def kernel(query_ref, keys_ref, out_ref):
         row, tile, block = pl.program_id(0), pl.program_id(1), pl.program_id(2)
@@ -49,9 +50,9 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
     moved = query.size * query.dtype.itemsize + keys.size * keys.dtype.itemsize + 4 * rows * length * total
     return launches.pallas_call(
         kernel, name="indexer_scores", grid=(rows, pl.cdiv(length, QUERIES), pl.cdiv(total, KEYS)),
-        out_shape=outputs.output(jnp.float32, outputs.axis(query, 0), outputs.axis(query, 1),
+        out_shape=outputs.output(jnp.float32, outputs.axis(flat, 0), outputs.axis(flat, 1),
                                  outputs.axis(keys, 1)),
         interpret=interpret,
         compiler_params=triton.CompilerParams(num_warps=4, num_stages=2),
         cost_estimate=pl.CostEstimate(flops=2 * rows * length * heads * total * width, transcendentals=0,
-                                      bytes_accessed=moved))(query.reshape(rows, length, heads * width), keys)
+                                      bytes_accessed=moved))(flat, keys)
