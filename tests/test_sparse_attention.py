@@ -327,7 +327,9 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     """A QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024 windows of
     4 keys, with documents): on a B300 its words a `packed_bits` launch's, which compiles, where XLA's
     reduction laid them out down the selection's columns; on two B300s whose automatic data axis splits its
-    rows, the launch on each device's own; on a T4, whose compiler Pallas Triton does not take, XLA's."""
+    rows, the launch on each device's own; on two whose tensor axis splits a QSA layer's heads, the launch
+    on each, its words whole as the template takes them; on a T4, whose compiler Pallas Triton does not
+    take, XLA's."""
     from flax import linen as nn
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
@@ -349,8 +351,10 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
+    heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
     with nn.logical_axis_rules(DEFAULT_RULES):
-        assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", split)) == {"packed_bits": 1}
+        for mesh in (split, heads):
+            assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", mesh)) == {"packed_bits": 1}
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
