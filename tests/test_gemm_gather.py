@@ -8,14 +8,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from fla_gdn_support import KernelCase
 from gathered_walks import gathered_kernel
-from generation_support import cublas_compiled
+from generation_support import INTERPRETS, cublas_compiled, lowers
+from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import formats, gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates import product, rings
-from dew.nn.kernels.templates.gemm import mosaic_gpu, mosaic_tgmm, pricing, row_tiles, tiling
+from dew.nn.kernels.templates.gemm import Gather, mosaic_gpu, mosaic_tgmm, pricing, tiling
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 SEEDS = 8
@@ -240,17 +242,132 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():
-    """`row_tiles.row_extent`, though wgmma's TMA bounds its loads: the producer's threads read the table
-    by plain loads, which no TMA bounds; read past it, a GH200 faulted (CUDA_ERROR_ILLEGAL_ADDRESS)."""
-    tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
-    table = jnp.zeros((256,), jnp.int32)
+def _walked(name: str, tiles: tiling.Tiles):
+    """`mosaic_gpu._walked_rows` of 200 tokens of 128 at `tiles` on `name`'s family."""
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
-    family = pricing.family_of(tiles, tokens.dtype, generation.gpu_target("sm90"))
-    _, gathered, _, m, extent, _ = mosaic_gpu._walked_rows(tokens, table, None, tiles, transpose_lhs=False,
-                                                        dense=False, bounded=True, family=family,
-                                                        dtype=tokens.dtype)
-    assert gathered.shape[0] == extent == row_tiles.row_extent(m, tiles.block_m) > m
+    family = pricing.family_of(tiles, tokens.dtype, generation.gpu_target(name))
+    return functools.partial(mosaic_gpu._walked_rows, tokens, scatter=None, tiles=tiles, transpose_lhs=False,
+                             dense=False, bounded=True, family=family, dtype=tokens.dtype)
+
+
+def test_a_gathered_products_table_is_as_given_where_its_load_warps_bound_its_entries():
+    """`mosaic_gpu._row_table`, the table a gathered product's producer reads. On Blackwell's load warps
+    (`mosaic.Transport.bounds_entries`: a step's entries read within it, one past it at its last,
+    `rings.Rows.window`), a table stated in range (`Gather.in_range`) as given, its slots' quotients the
+    load warps', any other's rows normalized, neither extended but where it holds fewer entries than a
+    tile's rows. A producer indexing plain loads at its entries (Hopper's cp.async: read past a table, which
+    no TMA bounds, a GH200 faulted, CUDA_ERROR_ILLEGAL_ADDRESS), and an interpreted launch, whose slices
+    clamp rather than read past, read it extended to every tile its schedule walks (`row_tiles.row_extent`),
+    the rows formed of a compiled one's."""
+    order = jnp.arange(256 * 8, dtype=jnp.int32)[::8]
+    blackwell = _walked("sm100", tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05'))
+    for gather, slots in ((Gather(order, 8, in_range=True), 8), (order // 8, 1)):
+        _, read, _, m, extent, _ = blackwell(gather, interpret=False)
+        assert (read.table.shape[0], read.slots, m < extent) == (256, slots, True)
+    _, read, _, _, _, _ = blackwell(order[:8] // 8, interpret=False)
+    assert read.table.shape[0] == 128
+    hopper = _walked("sm90", tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'))
+    for interpret, slots in ((False, 1), (True, 8)):
+        _, read, _, m, extent, _ = hopper(Gather(order, 8, in_range=True), interpret=interpret)
+        assert (read.table.shape[0], read.slots) == (extent, slots) and extent > m
+
+
+SLOT_SIZES = (70, 0, 129, 57)
+"""A mixture of experts' groups of its 64 tokens' 4 slots each (`_sorted_slots`): ragged, one empty."""
+
+
+def _sorted_slots(seed):
+    """64 tokens, 4 experts' matrices, a router's sorted slots (`order`, a permutation of the tokens' 4
+    slots each) and the product's cotangent, every value an integer: each product and sum exact."""
+    rng = np.random.default_rng([seed, 17])
+    return (jnp.asarray(rng.integers(-2, 3, size=(64, 128)), jnp.bfloat16),
+            jnp.asarray(rng.integers(-2, 3, size=(4, 128, 128)), jnp.bfloat16),
+            jnp.asarray(rng.permutation(256), jnp.int32),
+            jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.float32))
+
+
+def _slots_product(gather):
+    """A gathered product's value and its tokens' and matrices' gradients, its rows the tokens at
+    `gather(order)`."""
+    def run(tokens, matrices, order, cotangent):
+        def product(tokens, matrices):
+            return gemm.gemm(tokens, matrices, jnp.asarray(SLOT_SIZES, jnp.int32), gather=gather(order),
+                             out_dtype=jnp.float32, interpret_on_cpu=True)
+
+        value, pull = jax.vjp(product, tokens, matrices)
+        return (value, *pull(cotangent))
+
+    return run
+
+
+@INTERPRETS
+@pytest.mark.parametrize("in_range", [True, False], ids=["in range", "normalized"])
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+def test_a_sorts_order_gathered_as_its_tokens_is_their_tables_product(gpu, in_range):
+    """`Gather(order, slots=4)`: a mixture of experts' sorted slots read as their tokens (each entry's
+    quotient by the top-k), on an sm90's and an sm100's launches interpreted (the producer's
+    `rings.Rows.slots` where stated in range, its rows normalized in XLA where not), value and gradients
+    bitwise the same call's gathering its tokens' table `order // 4`."""
+    with generation.assumed(gpu), generation.chosen(grouped_matmul="mosaic"):
+        for seed in range(2):
+            operands = _sorted_slots(seed)
+            got = jax.jit(_slots_product(lambda order: Gather(order, 4, in_range=in_range)))(*operands)
+            expected = jax.jit(_slots_product(lambda order: order // 4))(*operands)
+            for mine, theirs in zip(got, expected, strict=True):
+                np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+def _table_formations(lowered, entries: int) -> list:
+    """A lowered program's operations making an int32 vector of `entries` or more (a gather table's): a
+    table formed between its sort and its launch (a quotient, a normalization, an extension)."""
+    from dew.nn.kernels import lowered as lowered_ops
+
+    def formed(operation):
+        made = lowered_ops.typed(operation.results)
+        return operation.name if any(len(shape) == 1 and shape[0] >= entries and kind == "i32"
+                                     for shape, kind in made) else None
+
+    return lowered_ops.read_operations(lowered, formed)
+
+
+def _sorted_slots_step(gather) -> KernelCase:
+    """A step of a mixture of experts' up projection over its 4096 tokens' 8 sorted slots each, 8 experts of
+    4096 slots (1024 deep, 512 wide): its rows the tokens at `gather(order)`, its value and gradients."""
+    def step(tokens, matrices, order, cotangent):
+        def product(tokens, matrices):
+            return gemm.gemm(tokens, matrices, jnp.full((8,), 4096, jnp.int32), gather=gather(order),
+                             out_dtype=jnp.bfloat16)
+
+        value, pull = jax.vjp(product, tokens, matrices)
+        return (value, *pull(cotangent))
+
+    operands = (jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8, 1024, 512), jnp.bfloat16),
+                jax.ShapeDtypeStruct((32768,), jnp.int32), jax.ShapeDtypeStruct((32768, 512), jnp.bfloat16))
+    return KernelCase("8 sorted slots' gathered step", lambda: (step, operands))
+
+
+@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
+                                  pytest.param("sm103", marks=lowers("sm103"))])
+def test_a_launch_reads_a_sorts_order_as_its_tokens_with_no_table_formed(name):
+    """A gathered step over a router's sorted slots (`Gather(order, slots=8, in_range=True)`), compiled for a
+    compile-only Blackwell `name`: its forward's launch reads the order as the sort left it, no int32 table
+    of its entries formed between (the same step gathering `order // 8` forms one), and no compile of its
+    launches refuses (a spill, `report.refused`: each load warp bounding and dividing its entries)."""
+    in_range = _sorted_slots_step(lambda order: Gather(order, 8, in_range=True))
+    operands = in_range.call()[1][:3]
+
+    def forward(gather):
+        return jax.jit(lambda tokens, matrices, order: gemm.gemm(
+            tokens, matrices, jnp.full((8,), 4096, jnp.int32), gather=gather(order), out_dtype=jnp.bfloat16))
+
+    with (generation.assumed(name), jax.default_device(generation.compile_only_gpus(name)[0]),
+          generation.chosen(grouped_matmul="mosaic")):
+        formations = [_table_formations(forward(gather).lower(*operands), 32768)
+                      for gather in (lambda order: Gather(order, 8, in_range=True), lambda order: order // 8)]
+        records = compile_mosaic_kernels([in_range], name)
+    assert formations[0] == [] and formations[1], formations
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
 
 
 _LAYER_SIZES = (70, 0, 129, 57)

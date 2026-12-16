@@ -236,6 +236,42 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
                                                                     log_every=1, eval_every=2)
 
 
+def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
+    """A cooldown branch's evaluation or a run's final one that fails ends no run, as a midway one's does not
+    (`Evaluator.survived`): past a failed cooldown evaluation the run trains on to its last step and scores
+    it there; past a failed final one it ends at its last step unscored; each failure counted to the tracker
+    (`evaluation/failures`) at its step. With `evaluation_faults="raise"` the final one's failure ends the
+    run."""
+    from dew.training import Cooldowns
+
+    def outcome(tracker: RecordingTracker) -> tuple[list, list, list]:
+        failures = [(step, scalars["evaluation/failures"]) for step, scalars in tracker.scalars
+                    if "evaluation/failures" in scalars]
+        cooled = [step for step, scalars in tracker.scalars
+                  if any(name.startswith("cooldown/") for name in scalars)]
+        scored = sorted({step for step, scalars in tracker.scalars if "val/loss" in scalars})
+        return failures, cooled, scored
+
+    tracker = RecordingTracker()
+    FailingOnce.failed = False
+    # A cooldown scales the rate its optimizer's state holds.
+    rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+    state = make_trainer(tmp_path, objective=FailingOnce(), optimizer=rated, tracker=tracker).fit(
+        dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=100,
+        cooldowns=Cooldowns(at=(2,), length=2))
+    assert int(state.step) == 4 and outcome(tracker) == ([(2, 1.0)], [], [4]), outcome(tracker)
+    tracker = RecordingTracker()
+    FailingOnce.failed = False
+    state = make_trainer(objective=FailingOnce(), tracker=tracker).fit(dataset(val=val_batches(3)), steps=4,
+                                                                       log_every=1, eval_every=100)
+    assert int(state.step) == 4 and outcome(tracker) == ([(4, 1.0)], [], []), outcome(tracker)
+    FailingOnce.failed = False
+    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    with pytest.raises(RuntimeError):
+        make_trainer(objective=FailingOnce(), advanced=raising).fit(dataset(val=val_batches(3)), steps=4,
+                                                                    log_every=1, eval_every=100)
+
+
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):
     """Compare phase offsets with the first dispatch and with the first result before warming."""
     from affine_run import FEATURES

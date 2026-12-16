@@ -545,8 +545,10 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
             algebra.rewritten_program(closed)
     products = [each for each in seen
                 if isinstance(each.op, (grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm))]
-    # The up projection's product: the rank's rows into the four streams' columns (its input gradient takes
-    # the same matrix, transposed, from the streams' columns).
+    # The up projection's products: the rank's rows into the four streams' columns, of which its forward's
+    # alone stores the streams' read (`wide.Narrowed.out_forms`); the down projection's input gradient reads
+    # the same shapes (its cotangent's rank columns into the streams', its matrix transposed), its rows a
+    # cotangent's, no read stored.
     up = [each for each in products if each.arguments.arguments["tokens"].shape[-1] == rank
           and each.arguments.arguments.get("kernel") is not None
           and each.arguments.arguments["kernel"].shape[-1] == hc * width]
@@ -564,7 +566,10 @@ def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_t
     assert not xla, xla
     if rematerialized:
         return
-    # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`).
+    # Its stored output the streams' read, a `ways`-th of the product's width (`wide.Narrowed.out_forms`):
+    # one launch of the up projection's product so, in its forward, its reverse reading the rounding it
+    # returns (formed again in fp32 for the reverse, the bf16 and XLA-product checks above refuse it).
     stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) for each in up]
-    assert len(up) == 1 and any(getattr(form, "narrowed", 0) == wide.run_columns(hc)
-                                for form in stored[0] or ()), (up, stored)
+    narrowed = [forms for forms in stored
+                if any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms or ())]
+    assert len(narrowed) == 1, (up, stored)

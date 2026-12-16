@@ -143,6 +143,36 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert len(kc.mosaic_failures([mixed])) == 1
 
 
+def _shared_refusal() -> jax.errors.JaxRuntimeError:
+    """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds (a 512-square
+    product of 512 deep, each operand staged whole in four stages), compiled for a compile-only H100: the
+    error as XLA raises it, its payloads stating what the kernel asked."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as plgpu
+
+    def product(a_ref, b_ref, out_ref):
+        out_ref[...] = jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+
+    call = pl.pallas_call(product, out_shape=jax.ShapeDtypeStruct((512, 512), jnp.float32),
+                          compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=4))
+    square = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    with pytest.raises(jax.errors.JaxRuntimeError) as refused:
+        kc.lowered_for(call, (square, square), "sm90").compile()
+    return refused.value
+
+
+@COMPILES_ON_CPU
+def test_a_triton_kernels_shared_memory_past_a_block_is_read_from_xlas_refusal_payload():
+    """XLA's refusal of a Triton kernel asking more shared memory than an H100's block holds
+    (`_shared_refusal`): the bytes it asked are read from the refusal's payload (`report.shared_asked`,
+    `compiling.resource_asked`), never its message's text; payloads stating none are no such refusal."""
+    from dew.nn.kernels import generation, targets
+
+    asked = report.shared_asked(_shared_refusal().payloads)
+    assert asked is not None and asked > targets.shared_budget(generation.gpu_target("sm90")), asked
+    assert report.shared_asked({}) is None
+
+
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     """The same refused kernel steps a different rung if the producer spills instead of the consumer."""
     original = assembled.Binary("cell", None, 128, 8, "mosaic_gpu", spilled_in=(sass.PRODUCER,))
@@ -304,15 +334,19 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
         assert {(entry.kind, entry.kernel, entry.launch) for entry in entries} == {
             ("triton", "probe", "0123456789"), ("mosaic_gpu", "probe", "0123456789")}
 
+    # Its compile alone refused as XLA refuses a block's shared memory, the bytes asked in its payloads.
+    refusal = _shared_refusal()
+
     def blocked(*_):
-        raise jax.errors.JaxRuntimeError("Shared memory size limit exceeded: requested 262144")
+        raise refusal
 
     with verdict_store.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
         refused, _, _ = report._assembled_launch(lowered, device)
     other = kc._Rebuilt("cuda13", "sm90")
     judged = [entry for _, entry in other(refused).values()]
+    asked = report.shared_asked(refusal.payloads)
     assert {entry.kind for entry in judged} == {"mosaic_gpu", "triton"}
-    assert all(entry.refused and entry.blocked == 262144 for entry in judged)
+    assert asked is not None and all(entry.refused and entry.blocked == asked for entry in judged), asked
     assert not (other.unjudged or other.rejected or other.unqualified)
 
 

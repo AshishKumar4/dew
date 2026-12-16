@@ -166,6 +166,53 @@ def test_a_task_moves_onto_a_mesh_with_the_variables_it_holds():
     assert_same_draws(placed(rows, 5, key=jax.random.key(1)), task(rows, 5, key=jax.random.key(1)))
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
+    """A task whose weights lie on a mesh traces its generation on that mesh, as a server's steps and a
+    scorer's passes do: a layer that maps its kernel over the mesh's shards (attention's
+    `on_attention_shards`) found no mesh in a generation's trace and mapped nothing, the partitioner then
+    placing the kernel's query apart from its cache (cuDNN's attention refused them)."""
+    from jax.core import Tracer
+
+    from dew.inference.loading import place
+    from dew.training import Layout, MeshSpec
+
+    model = decoder()
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, place(variables, MeshSpec(), Layout(min_shard=1)), sampling=SAMPLING)
+    seen = []
+
+    def observed(next_fun, args, kwargs, context):
+        # The decoder's own calls a generation's prefill and each decode step trace, of traced values; a
+        # question of its configuration asked before them (its layers' kinds, a refusal) traces nothing.
+        traced = any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves((args, kwargs)))
+        if isinstance(context.module, type(model)) and traced:
+            seen.append(jax.sharding.get_abstract_mesh())
+        return next_fun(*args, **kwargs)
+
+    with nn.intercept_methods(observed):
+        task([[1, 2, 3], [4, 5, 6]], 3, key=jax.random.key(1))
+    held = task.mesh
+    assert held is not None and seen, seen
+    assert all(mesh.axis_names == held.axis_names and mesh.shape == held.shape for mesh in seen), seen
+
+
+@pytest.mark.mesh(devices=2)
+def test_a_task_on_a_stage_mesh_generates_its_stack_whole():
+    """A task whose weights lie on a mesh with a stage axis generates what the task off the mesh does, its
+    stack run whole (`sharding.whole`), as a server decodes: one token a step leaves nothing to pipeline,
+    and a cached forward refuses a pipeline, which the mesh in context would otherwise run."""
+    from dew.inference.loading import place
+    from dew.training import Layout, MeshSpec
+
+    model = decoder().clone(num_layers=2)
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, variables, sampling=SAMPLING)
+    staged = task.bind(place(task.variables, MeshSpec(stage=2), Layout()))
+    rows = [[1, 2, 3], [4, 5, 6]]
+    assert_same_draws(staged(rows, 3, key=jax.random.key(1)), task(rows, 3, key=jax.random.key(1)))
+
+
 @attending("xla")
 @pytest.mark.mesh
 def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same_canvases():

@@ -249,10 +249,10 @@ class DiscreteProcess:
             static_argnames=("model", "process", "solver", "budget", "steps", "n", "eos_ids", "pad_id",
                              "block"),
             in_shardings=(None, plan.sharding, plan.sharding), out_shardings=(plan.sharding, None))
-        generated, undefined = generation(model, decoding_storage(model, variables),
-                                          plan.place(request.padded()), plan.keys(request.key), self,
-                                          solver, max_new_tokens, steps, n, eos_token_ids, pad_token_id,
-                                          block)
+        operands = (decoding_storage(model, variables), plan.place(request.padded()), plan.keys(request.key))
+        with plan.running():
+            generated, undefined = generation(model, *operands, self, solver, max_new_tokens, steps, n,
+                                              eos_token_ids, pad_token_id, block)
         if bool(jax.device_get(undefined)):
             raise ValueError(REVEALED_UNDEFINED)
         return replace(generated, rows=plan.rows * n, prompt_width=request.inputs.tokens.shape[1])
