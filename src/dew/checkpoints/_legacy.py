@@ -54,14 +54,17 @@ def migration(template, stored) -> Migration:
     renames, rows, dropped = {}, {}, {}
     for path, names in leaves(template).items():
         written = held.get(path, {})
-        renamed, kept = legacy_tables(names, written), {}
-        if not renamed:
-            renamed, kept = legacy_clock_rows(names, written)
+        # A memory's tables an earlier Dew named otherwise, and its clock's of a knot no count reaches: one
+        # step may hold both (a message loop's memory before row 17119 of every knot of its clock).
+        clocked, kept, unread = legacy_clock_rows(names, written)
+        renamed = {**legacy_tables(names, written), **clocked}
         if renamed:
             renames[path] = renamed
             targets = set(renamed.values())
-            dropped[path] = frozenset(name for name in written if name not in targets
-                                      and (name not in names or name in renamed))
+            unread |= {name for name in written
+                       if name not in targets and (name not in names or name in renamed)}
+        if unread:
+            dropped[path] = frozenset(unread)
         rows.update({(*path, name): (taken, written[name][0]) for name, taken in kept.items()})
     return Migration(renames, rows, dropped)
 

@@ -661,41 +661,59 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
-def _every_knot(node, held: tuple[int, ...], knots: int):
-    """`node` (a state, a mapping, an optimizer's tuple) with its message clock's tables as an earlier Dew
-    held them, a row a knot of `knots`: each table stacked over the rows `held` (a merge's clock, a core
-    read's biases) a row a knot, a knot no count reaches zero, and each table a row names at its knot's, a
-    knot no count reaches its first row's plus seven."""
+def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool):
+    """`node` (a train state, a mapping, an optimizer's tuple) with its message clock's tables as an earlier
+    Dew held them, a row a knot of `knots`: each table stacked over the rows `held` (a merge's clock, a core
+    read's biases) a row a knot, a knot no count reaches zero; each core read's query at its knot's row, and
+    a memory's tables, which their knots name, each beside a table of every knot none reaches (its first
+    knot's plus seven, a mixer's its last's); and where not `renamed`, the memory's tables under the names a
+    Dew gave them before row 17119 (`beta_bias_<knot>`, `mix_bias_<knot>_<lane>`)."""
     import re
 
+    from dew.state import TrainState
+
     rowed = re.compile(r"(query|update_rate|pre_bias|update_mix)_(\d+)(_\d+)?")
+    earlier = {} if renamed else {"update_rate": "beta_bias", "update_mix": "mix_bias"}
+    if isinstance(node, TrainState):
+        fields = ("variables", "opt_state", "ema")
+        return dataclasses.replace(node, **{field: _every_knot(getattr(node, field), held, knots,
+                                                               renamed=renamed) for field in fields})
     if isinstance(node, Mapping):
         tabled = any(rowed.fullmatch(str(key)) for key in node)
         out = {}
         for key, value in node.items():
             found = rowed.fullmatch(str(key))
-            if found is not None:
-                name, row, lane = found.groups()
-                out[f"{name}_{held[int(row)]}{lane or ''}"] = value
-                if int(row) == 0 and name != "update_mix":
-                    out.update({f"{name}_{knot}": value + 7 for knot in range(knots) if knot not in held})
-            elif key == "clock" or (key == "bias" and tabled):
-                out[key] = jnp.zeros((knots, *value.shape[1:]), value.dtype).at[np.asarray(held)].set(value)
-            else:
-                out[key] = _every_knot(value, held, knots)
+            if found is None:
+                if key == "clock" or (key == "bias" and tabled):
+                    widened = jnp.zeros((knots, *value.shape[1:]), value.dtype)
+                    out[key] = widened.at[np.asarray(held)].set(value)
+                else:
+                    out[key] = _every_knot(value, held, knots, renamed=renamed)
+                continue
+            name, row, lane = found.groups()
+            knot = held[int(row)] if name == "query" else int(row)
+            out[f"{earlier.get(name, name)}_{knot}{lane or ''}"] = value
+            missing = [each for each in range(knots) if each not in held]
+            if knot == 0 and name != "update_mix":
+                out.update({f"{earlier.get(name, name)}_{each}": value + 7 for each in missing})
+            if name == "update_mix" and not renamed and int(row) == max(held):
+                out.update({f"mix_bias_{each}{lane}": value for each in missing + [0]})
         return out
     if isinstance(node, tuple):
-        children = [_every_knot(child, held, knots) for child in node]
+        children = [_every_knot(child, held, knots, renamed=renamed) for child in node]
         return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
     return node
 
 
-def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path):
+@pytest.mark.parametrize("renamed", [True, False], ids=["after the rename", "before the rename"])
+def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path, renamed):
     """A loop passing messages on a clock of five knots, its weights and an optimizer's moments of them saved
-    as an earlier Dew held its tables, a row a knot (`_every_knot`), restore through the run's template, each
-    table the rows some count reaches (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a
-    saved model's read names them so (`SavedRun`'s, row 17204's), through the one migration a resume and a
-    load share (`checkpoints._legacy.migration`, row 17181)."""
+    as an earlier Dew held its tables, a row a knot (`_every_knot`), its memory's under the names it gave them
+    before row 17119 or after, restore through the run's template, each table the rows some count reaches
+    (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a saved model's read names them so
+    (`SavedRun`'s, row 17204's), through the one migration a resume and a load share
+    (`checkpoints._legacy.migration`, row 17181; its review: a step needing both the rename and the knots'
+    selection, five `beta_bias` rows for four `update_rate` ones, was read by neither)."""
     import optax
 
     from dew.checkpoints import Checkpoints
@@ -708,7 +726,7 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
     state = {"params": params, "opt_state": moments}
-    earlier = _every_knot(state, spec.clock_rows, 5)
+    earlier = _every_knot(state, spec.clock_rows, 5, renamed=renamed)
     assert holds_legacy(earlier) and not holds_legacy(state)
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
         checkpoints.save(1, earlier)
@@ -720,6 +738,49 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
                                      strict=True):
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want),
                                           err_msg=jax.tree_util.keystr(path))
+
+
+def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path):
+    """A saved run (`SavedRun`) of a loop passing messages on a clock of five knots whose step a Dew before
+    row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>` of
+    every knot, its merges' clocks and core read's queries and biases a row a knot) reads its model's
+    variables, placed and on the host alike, as its model holds them, each table the rows some count reaches,
+    so the decoder it rebuilds applies to them (row 17181's review: neither migration read it alone)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.inference.tasks import SavedRun
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+
+    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
+    model = decoder("attention", steps=5, messages=spec)
+    rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
+    data = compile(Memory(rows).repeat().batch(8), read="memory",
+                   loading=Loading(workers=0, threads=1, read_buffer=1))
+
+    class Earlier(Checkpoints):
+        # Its steps written as the Dew before row 17119 wrote them.
+        def save(self, step, state, *args, **kwargs):
+            return super().save(step, _every_knot(state, spec.clock_rows, 5, renamed=False), *args, **kwargs)
+
+    directory = str(tmp_path / "run")
+    state = Trainer(LMObjective(model, seq_len=12), optax.sgd(0.1), key=0,
+                    checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
+        data, steps=1, checkpoint_every=1, log_every=100)
+    saved = SavedRun.pinned(directory)
+    want = dict(jax.tree_util.tree_leaves_with_path(state.variables["params"]))
+    ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
+    for on_host in (False, True):
+        read = saved.variables(ema=False, on_host=on_host)
+        got = dict(jax.tree_util.tree_leaves_with_path(read["params"]))
+        assert got.keys() == want.keys(), sorted(map(jax.tree_util.keystr, got.keys() ^ want.keys()))
+        for path, leaf in want.items():
+            np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
+                                          err_msg=jax.tree_util.keystr(path))
+        assert np.isfinite(np.asarray(model.apply(read, ids))).all()
 
 
 @pytest.mark.parametrize("knots", [2, 3, 5, 8, 9])

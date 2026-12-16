@@ -185,33 +185,35 @@ memory's rates, reads and mixers (`CrossPassMemory`), each `<name>_<row>`, a mix
 
 
 def legacy_clock_rows(names: Mapping[str, tuple[int, ...]], stored: Mapping[str, tuple[int, ...]]
-                      ) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
-    """The tables of a module among its leaves `names` (each its shape: a merge's clock, a core read's
-    queries and biases, a memory's rates, reads and mixers, or an optimizer moment's mirror of them) that a
-    step holding `stored` there (each its shape) wrote with a row a knot of their clock, some no count of
-    passes reaches (`reached_knots`; row 17181): each table a row names by the name the step holds it under
-    (its knot's), and each table stacked over the rows (a merge's `clock`, a core read's `bias`) by the
-    rows of the step's it keeps; none where the step holds the module's own rows."""
-    def count(held, family: str) -> int:
-        return sum(1 for name in held if (found := _ROWED.fullmatch(name)) and found[1] == family
-                   and found[3] is None)
+                      ) -> tuple[dict[str, str], dict[str, tuple[int, ...]], frozenset[str]]:
+    """How a step holding `stored` (each leaf's shape) wrote a module's clock tables among its leaves `names`
+    (each its shape: a merge's clock, a core read's queries and biases, a memory's rates, reads and mixers,
+    or an optimizer moment's mirror of them) with a row a knot, some no count of passes reaches
+    (`reached_knots`; row 17181): each query a row names by the name the step holds it under (its knot's),
+    each table stacked over the rows (a merge's `clock`, a core read's `bias`) by the step's rows it keeps,
+    and the stored tables of a memory, which its knots name (`CrossPassMemory.knots`), of a knot it holds
+    none of, left out; none where the step holds the module's own rows."""
+    def rowed(held, *families: str) -> list[re.Match]:
+        return [found for name in held if (found := _ROWED.fullmatch(name)) and found[1] in families]
 
     renames: dict[str, str] = {}
     kept: dict[str, tuple[int, ...]] = {}
-    for family in ("update_rate", "query"):
-        own, written = count(names, family), count(stored, family)
-        if not own or written <= own or len(reached_knots(written)) != own:
-            continue
+    own = sum(found[3] is None for found in rowed(names, "query"))
+    written = sum(found[3] is None for found in rowed(stored, "query"))
+    if own and written > own and len(reached_knots(written)) == own:
         held = reached_knots(written)
-        for name in names:
-            if (found := _ROWED.fullmatch(name)) and int(found[2]) < own:
-                renames[name] = f"{found[1]}_{held[int(found[2])]}{found[3] or ''}"
-        kept.update({name: held for name, shape in names.items() if name not in renames and shape
-                     and shape[0] == own and stored.get(name, (0,))[:1] == (written,)})
-    clock, written = names.get("clock"), stored.get("clock")
-    if clock and written and written[0] > clock[0] and len(reached_knots(written[0])) == clock[0]:
-        kept["clock"] = reached_knots(written[0])
-    return {name: held for name, held in renames.items() if name != held}, kept
+        renames = {found[0]: f"{found[1]}_{held[int(found[2])]}{found[3] or ''}"
+                   for found in rowed(names, "query", "identity_query") if int(found[2]) < own}
+        kept = {name: held for name, shape in names.items() if name not in renames and shape
+                and shape[0] == own and stored.get(name, (0,))[:1] == (written,)}
+    clock, rows = names.get("clock"), stored.get("clock")
+    if clock and rows and rows[0] > clock[0] and len(reached_knots(rows[0])) == clock[0]:
+        kept["clock"] = reached_knots(rows[0])
+    knots = {int(found[2]) for found in rowed(names, "update_rate")}
+    extra = {int(found[2]) for found in rowed(stored, "update_rate")} - knots
+    dropped = frozenset(found[0] for found in rowed(stored, "update_rate", "pre_bias", "update_mix")
+                        if knots and extra and int(found[2]) not in knots)
+    return {name: held for name, held in renames.items() if name != held}, kept, dropped
 
 
 def holds_every_knot(names: Mapping[str, tuple[int, ...]]) -> bool:
@@ -250,7 +252,8 @@ def message_modules(model, features: int, norm_eps: float) -> None:
             anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
     if spec.memory_lanes:
         model.loop_memory = CrossPassMemory(spec.rows, spec.rows, spec.memory_lanes, features, norm_eps,
-                                            mixed=spec.memory_mixed, name='loop_memory')
+                                            mixed=spec.memory_mixed, knots=spec.clock_rows,
+                                            name='loop_memory')
 
 
 def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
