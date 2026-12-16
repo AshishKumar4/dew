@@ -197,7 +197,9 @@ def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     """The region of the pullback at `place` (`_reached`) and its first result's consumers (`written`):
     each equation after it, entrywise, of that result's shape, reading it or a value the region made and
-    otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`); None where none is."""
+    otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`), as many of them in
+    order as the region can be written before any reader of what it makes outside it (`_region`: a later
+    consumer's side made from the pullback's other results waits for them); None where none is."""
     jaxpr = index.jaxpr
     pullback = _reached(jaxpr.eqns[place])
     if pullback is None:
@@ -206,7 +208,7 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     shape = shape_of(first)
     # The pullback's other results, which its launch makes only as it stores the hook's: none a side of it.
     others = set(pullback.rest)
-    made, chain, sides = {first}, [], {}
+    made, chain = {first}, []
     for at in range(place + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[at]
         if at in held or not any(isinstance(var, jcore.Var) and var in made for var in equation.invars):
@@ -217,23 +219,29 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
         if (not entrywise(equation.primitive) or equation.effects or len(laid) != len(read)
                 or any(shape_of(var) != shape for var in equation.outvars)):
             continue
-        sides.update((side.read, side) for side in laid)
-        chain.append(at)
+        chain.append((at, tuple(laid)))
         made.update(equation.outvars)
-    if not chain:
-        return None
-    places = (place, *chain)
-    outputs = tuple(var for var in (first, *(out for at in chain for out in jaxpr.eqns[at].outvars))
+    return next((region for count in range(len(chain), 0, -1)
+                 if (region := _region(index, place, pullback, chain[:count])) is not None), None)
+
+
+def _region(index: Index, place: int, pullback: _Reached,
+            chain: Sequence[tuple[int, tuple[_Side, ...]]]) -> Written | None:
+    """The pullback at `place` with the consumers `chain` (each its place and its sides) in its hook,
+    written where its every input is made and before any reader of what it makes outside it; None where no
+    such place is."""
+    jaxpr, first = index.jaxpr, pullback.first
+    places = (place, *(at for at, _ in chain))
+    outputs = tuple(var for var in (first, *(out for at, _ in chain for out in jaxpr.eqns[at].outvars))
                     if var in index.escaping or not index.readers.get(var, set()) <= set(places))
     readers = [reader for var in (*outputs, *pullback.rest) for reader in index.readers.get(var, ())
                if reader not in places]
-    sided = tuple(sides.values())
+    sided = tuple({side.read: side for _, laid in chain for side in laid}.values())
     inputs = (*pullback.inputs, *(side.value for side in sided))
-    # Written where its every input is made and before any reader of what it makes outside it.
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
-    call = functools.partial(pullback.call, tuple(jaxpr.eqns[at] for at in chain), first, sided, outputs)
+    call = functools.partial(pullback.call, tuple(jaxpr.eqns[at] for at, _ in chain), first, sided, outputs)
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
     bounded = (*pullback.inputs, *(side.read for side in sided))
