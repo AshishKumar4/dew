@@ -161,7 +161,8 @@ class Exchange:
         plgpu.barrier_arrive_and_wait(self.staged)
 
 
-_STAGING: contextvars.ContextVar[bool] = contextvars.ContextVar("staging", default=False)
+_STAGING: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("staging", default=False))
 """Whether a consumer's staged tiles are stored unpublished (`Family.staged_together`)."""
 
 
@@ -173,7 +174,7 @@ def issuing() -> None:
                          "published")
 
 
-ROLE: contextvars.ContextVar[int] = contextvars.ContextVar("role", default=0)
+ROLE: contextvars.ContextVar[int] = _cache.outside_pricing(contextvars.ContextVar("role", default=0))
 """The consumer role a program's code is built for (`per_role`'s static index, the first where one role
 runs): the role's own share of what the program holds a role each (`Issuer.product_scratch`)."""
 

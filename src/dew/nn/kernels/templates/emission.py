@@ -35,7 +35,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _records
+from dew import _cache, _records
 from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
@@ -2316,7 +2316,8 @@ class Launched(NamedTuple):
     """Each warpgroup's most registers a thread holds its values in at once (`Emitted.live`)."""
 
 
-_LIVE_POINTS: contextvars.ContextVar[bool] = contextvars.ContextVar("live_points", default=False)
+_LIVE_POINTS: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("live_points", default=False))
 """Whether a count keeps what its roles hold at each program point (`live_points`)."""
 _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakKeyDictionary()
 """Each costed launch's count (`Launched`) by its kernel's body, as `_filled` counted it: a program a
@@ -2329,7 +2330,8 @@ least recently read past `_COUNTED_MOST` dropped."""
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
 """`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
-_COUNTING_HERE: contextvars.ContextVar[bool] = contextvars.ContextVar("counting_here", default=False)
+_COUNTING_HERE: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("counting_here", default=False))
 """Whether a count is being taken in this context (`_counted_once`): a count within it waits on none."""
 _IN_FLIGHT: "dict[Hashable, concurrent.futures.Future]" = {}
 """Each count a trace is taking (`_counted_once`), by its key, the count it settles to (None where it

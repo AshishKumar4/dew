@@ -424,8 +424,8 @@ class CompiledOnce:
             self.held.clear()
 
 
-_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = contextvars.ContextVar("dew_compiled_once",
-                                                                                     default=None)
+_COMPILED_ONCE: contextvars.ContextVar[CompiledOnce | None] = _cache.untraced(
+    contextvars.ContextVar("dew_compiled_once", default=None))
 
 
 @contextlib.contextmanager
