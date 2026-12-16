@@ -391,22 +391,15 @@ def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_
     gathering the rows and their three further ranges, `allocations.gathered_streams`), each reading every
     range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart, nor the tokens copied
     to the routed rows' extent (eight times theirs) for their further ranges' reads."""
-    from jax.extend.mlir import ir
-
-    def shapes(operation):
-        # Every value the operation and its regions' operations make, by its tensor's shape.
-        yield from (tuple(ir.RankedTensorType(result.type).shape) for result in operation.results
-                    if ir.RankedTensorType.isinstance(result.type))
-        for region in operation.regions:
-            for block in region.blocks:
-                for inner in block.operations:
-                    yield from shapes(inner.operation)
+    from dew.nn.kernels.lowered import read_operations, typed
 
     cases = [_gathered_case(4096, 8, 1024, 1024, 8), _gathered_case(4096, 8, 1024, 128, 8, gradient=True)]
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
         records = compile_mosaic_kernels(cases, name)
         # The program the GPU runs: its launch's operands, never the portable branch's gathered rows.
-        made = set(shapes(lowered_for(*cases[0].call(), name).compiler_ir().operation))
+        made = {shape for values in read_operations(lowered_for(*cases[0].call(), name),
+                                                    lambda operation: typed(operation.results))
+                for shape, _ in values}
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     ranged = _ranged(compiled, gathered=True)
     assert ranged == {(grouped_matmul.MosaicGmm, 4), (grouped_matmul.MosaicTgmm, 4)}, ranged
