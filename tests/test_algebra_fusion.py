@@ -1333,11 +1333,13 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     operands = (streams, jnp.asarray(rng.integers(1, 4, (2, 8, 4)) / 4, f32),
                 jnp.asarray(rng.integers(2, 6, (256,)) / 4, f32), residual,
                 jnp.asarray(rng.integers(-3, 4, (2, 8, 4)), f32))
-    closed = jax.make_jaxpr(step)(*operands)
-    with tuning.seen() as launches:
-        program = algebra.rewritten_program(closed)
-    assert {len(roles) for roles in hooked_sides(launches)} == {2}, hooked_sides(launches)
-    assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(jaxpr_as_fun(closed))(*operands))
+    # The B200's route on the host, its kernels interpreted (`generation.assumed`'s `interpreted`).
+    with generation.assumed("sm100", interpreted=True):
+        closed = jax.make_jaxpr(step)(*operands)
+        with tuning.seen() as launches:
+            program = algebra.rewritten_program(closed)
+        assert {len(roles) for roles in hooked_sides(launches)} == {2}, hooked_sides(launches)
+        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(jaxpr_as_fun(closed))(*operands))
 
 
 @pytest.mark.mesh(devices=2)
