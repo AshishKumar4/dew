@@ -585,6 +585,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
     feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
     from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    through its site's own call where a watch, a provider or a quantization takes it (`watched_or_owned`),
     and whether its mixer differences against the stream before it (`differential_attention`); None where
     it reads none of it."""
     if not (reads.sublayers or reads.differential_attention):
@@ -596,7 +597,8 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
     bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled)
-    return PassRead(applied, bank, tables, reads.differential_attention)
+    return PassRead(applied, bank, tables, reads.differential_attention,
+                    site if watched_or_owned(site) else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):

@@ -482,12 +482,15 @@ class PassRead:
     `ResidualReads.differential_attention`), and its feed-forward's read where its sublayers read apart
     (`ResidualReads.sublayers`): its run's `bank` (`ReadBank`, `PeriodReads`), whose departure it takes at
     the stream past the layer's mixer by its own row `parameters` (`LayerRows.mid`), None where its layer
-    reads once."""
+    reads once; and that read's `site` where a watch, a provider or a quantization takes its call
+    (`watched_or_owned`), which the layer then calls, as its read's site is (`DepthAttention.shifted`;
+    row 17114), a module Flax lifts into the layer's transforms as an operand of its call."""
 
     applied: AppliedShift
     bank: ReadBank | PeriodReads | None = None
     parameters: Any = None
     differential: bool = struct.field(pytree_node=False, default=False)
+    site: DepthAttention | None = None
 
     @property
     def apart(self) -> bool:
@@ -503,7 +506,11 @@ class PassRead:
         stream plus the feed-forward's read's departure: the read taken at the stream itself (its partial
         offset the mixer's update among it), less the layer's read's shift."""
         assert self.bank is not None, "a layer whose sublayers read once takes no feed-forward's read"
-        return bank_departure(self.bank, self.stream(state), self.parameters) - self.applied.wide()
+        stream = self.stream(state)
+        if self.site is None:
+            return bank_departure(self.bank, stream, self.parameters) - self.applied.wide()
+        values = (*self.bank.sources, stream - self.bank.opened)
+        return self.site(values, self.bank.weights, self.parameters.keys) - self.applied.wide()
 
 
 @struct.dataclass

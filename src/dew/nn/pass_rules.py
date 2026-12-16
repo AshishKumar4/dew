@@ -323,9 +323,14 @@ class CrossPassMemory(nn.Module):
 
     The read weighs the reads' `rows`; the update, the row of the pass that applies it among its
     `update_rows` (`ResidualReads.memory_rows`, a time read's knots whatever its step), so each row of its
-    tables (`update_rate_<row>`, `update_mix_<row>_<lane>`) is one a pass reading the memory trains. A
-    checkpoint of the tables a writing pass's row indexed (`beta_bias_<row>`, `mix_bias_<row>_<lane>`)
-    restores none of them."""
+    tables is one a pass reading the memory trains. Each update row keeps the name of its knot's first read
+    row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`; a shortcut's knot `k` its iterative row `2k`), so a
+    checkpoint of the tables a writing pass's read row indexed resumes (row 17119), a knot's update starting
+    from what its iterative row learned, a shortcut's jump rows, which no pass trained, read by none.
+
+    Its `unmixed` leading update rows hold no mixing row: their evaluation finds every lane at zero, which
+    no mixing moves, so no input would train one (row 17116); where every row is one, it holds no mixer and
+    its rates read no lane's query, the lanes it moves holding none."""
 
     rows: int
     update_rows: int
@@ -333,22 +338,31 @@ class CrossPassMemory(nn.Module):
     features: int
     norm_eps: float = 1e-6
     sinkhorn_iters: int = 10
+    unmixed: int = 0
+    """The leading update rows whose evaluation finds every lane at zero (`ResidualReads.memory_unmixed`)."""
 
     def setup(self):
         count = self.lanes
-        self.beta = _vectors(self, "q_beta", count, self.features)
+        self.beta = _vectors(self, "q_beta", count, self.features) if self.populated else None
         # Start fast and slow lanes at distinct rates, and the mixer near the identity.
         rates = np.linspace(1.73, -2.20, count, dtype=np.float32) if count > 1 else np.zeros(1, np.float32)
-        self.rate_bias = _vectors(self, "update_rate", self.update_rows, count,
-                                  nn.initializers.constant(rates))
+        named = range(0, self.rows, self.rows // self.update_rows)
+        self.rate_bias = tuple(self.param(f"beta_bias_{row}", nn.initializers.constant(rates), (count,),
+                                          jnp.float32) for row in named)
         if count > 1:
             self.pre = _vectors(self, "q_pre", count, self.features)
             self.pre_bias = _vectors(self, "pre_bias", self.rows, count)
+        if count > 1 and self.populated:
             self.mix = tuple(_vectors(self, f"q_mix_{i}", count, self.features) for i in range(count))
             identity = 2 * np.eye(count, dtype=np.float32)
             self.mix_bias = tuple(tuple(self.param(
-                f"update_mix_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
-                for i, row in enumerate(identity)) for r in range(self.update_rows))
+                f"mix_bias_{r}_{i}", nn.initializers.constant(row), (count,), jnp.float32)
+                for i, row in enumerate(identity)) for r in named[self.unmixed:])
+
+    @property
+    def populated(self) -> bool:
+        """Whether an update row's evaluation finds lanes a pass moved (`unmixed`)."""
+        return self.update_rows > self.unmixed
 
     def read(self, lanes, weights):
         if self.lanes == 1:
@@ -358,10 +372,17 @@ class CrossPassMemory(nn.Module):
     def update(self, lanes, total, weights):
         """`lanes` moved toward the `total` `[..., D]` the pass before wrote, at the update row `weights`
         `[..., update_rows]` of the pass about to read them."""
-        mixer = (None, None) if self.lanes == 1 else (_whole(tuple(map(_whole, self.mix))),
-                                                      _whole(tuple(map(_whole, self.mix_bias))))
-        return _memory_update(lanes, total, weights, _whole(self.beta), _whole(self.rate_bias), *mixer,
-                              self.norm_eps, self.sinkhorn_iters)
+        if self.lanes == 1 or not self.populated:
+            mixer = (None, None)
+        else:
+            # The unmixed rows' mixing biases zero: the lanes they mix are.
+            table = _whole(tuple(map(_whole, self.mix_bias)))
+            mixer = (_whole(tuple(map(_whole, self.mix))),
+                     jnp.pad(table, ((self.unmixed, 0), (0, 0), (0, 0))))
+        query = (_whole(self.beta) if self.populated
+                 else jnp.zeros((self.lanes, self.features), jnp.float32))
+        return _memory_update(lanes, total, weights, query, _whole(self.rate_bias), *mixer, self.norm_eps,
+                              self.sinkhorn_iters)
 
 
 def _memory_logits(rows, inverse, weights, query, bias):
@@ -594,6 +615,13 @@ class ResidualReads:
         """The rows the memory's update tables hold (`CrossPassMemory.update_rows`): a time read's knots (a
         shortcut's two rows of a knot one, `memory_weights`); a pass read's later passes."""
         return self.read_at.knots if isinstance(self.read_at, TimeReads) else self.read_at.rows
+
+    @property
+    def memory_unmixed(self) -> int:
+        """The leading update rows (`memory_rows`) whose evaluation finds the lanes at zero, as the first
+        pass leaves them (`initial_bank`): a pass read's first later pass's row, which no other pass weighs
+        (`CrossPassMemory.unmixed`); none of a time read's knots, which later times weigh too."""
+        return int(isinstance(self.read_at, PassReads))
 
     def memory_weights(self, weights) -> jax.Array:
         """An evaluation's row weights `[..., rows]` (`row_weights`) over the memory's update rows
@@ -864,7 +892,7 @@ def read_modules(model, num_layers: int, features: int, norm_eps: float, stream)
         model.loop_step_gate = StepGate(rows, features, norm_eps, name='loop_step_gate')
     if reads.memory_lanes:
         model.loop_memory = CrossPassMemory(rows, reads.memory_rows, reads.memory_lanes, features, norm_eps,
-                                            name='loop_memory')
+                                            unmixed=reads.memory_unmixed, name='loop_memory')
 
 
 def draw_reads(model, x) -> None:

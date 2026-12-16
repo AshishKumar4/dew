@@ -120,6 +120,17 @@ def intercepting(module: nn.Module | None = None) -> bool:
     return any(inspection.watched_by(interceptor, module) for interceptor in installed)
 
 
+def foreign_interceptor() -> bool:
+    """Whether a Flax method interceptor other than a watch of Dew's (`inspection.watching`) is installed:
+    one that may read a module's path, which a layer applied apart from the tree it is stored in does not
+    hold (row 17115), where a watch names it by its stored path too (`inspection.watched_by`)."""
+    from flax.linen import module as flax_module
+
+    from dew.nn import inspection
+
+    return any(not inspection.is_watch(interceptor) for interceptor in flax_module._global_interceptor_stack)
+
+
 STORED_COLUMNS: list[Callable] = []
 """How a stored quantized kernel (a served tree's, no array) gives its columns in spans, registered by the
 module that stores one (`dew.quantization.kernel_columns`, a list of each span's or None where a span cuts a
