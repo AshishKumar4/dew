@@ -889,14 +889,16 @@ def materialized(dataset):
     return pygrain.MapDataset.source(list(dataset))
 
 
-@pytest.mark.parametrize("read", ["indexed", "streamed"])
-def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_them(read):
-    """A read whose Grain step holds its rows indexed before a window shuffle, streamed or by index, draws
-    each pass's windows its own (`PassWindows`), which the positions its reader saves name as its read
-    lowers them (`rules.windows`), none of the read made beforehand: a position saved two batches in
-    resumes into the batches the read gives after it, a fresh read's position round-trips, and a position
-    naming no such windows (an earlier Dew's, whose windows wrapped into the order's first rows) is refused
-    naming the rule (`dew.data.plan.lowered_alike`), before the read restores anything."""
+@pytest.mark.parametrize(("read", "drawn"), [("streamed", True), ("indexed", False)])
+def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_them(read, drawn):
+    """A read whose Grain step holds its rows in memory before a window shuffle: streamed, the shuffle draws
+    them by index, each pass's windows its own (`PassWindows`); by index, read in its inputs' order, its
+    loading hands them on as a stream, whose windows are as they were. The positions its reader saves name
+    the rule as its read lowered it (`rules.windows`), none of the read made beforehand: a position saved
+    two batches in resumes into the batches the read gives after it, a fresh read's position round-trips,
+    and a position naming otherwise (an earlier Dew's, whose windows wrapped into the order's first rows, or
+    one naming windows this read does not draw) is refused naming the rule (`dew.data.plan.lowered_alike`),
+    before the read restores anything."""
     from dew.data.plan import PlanChanged
 
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
@@ -912,24 +914,24 @@ def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_t
     with contextlib.closing(data.train(DataPartition())) as saving:
         assert indices(saving, 2) == whole[:2]
         state = saving.get_state()
-    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(state))
+    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(state)) == drawn
     with contextlib.closing(data.train(DataPartition())) as resumed:
         resumed.set_state(state)
         assert indices(resumed, 4) == whole[2:]
-    earlier = json.loads(state)
 
-    def unwindowed(value):
+    def otherwise(value):
         if isinstance(value, dict):
             rules = value.get("rules")
-            if isinstance(rules, dict):
-                value = {**value, "rules": {name: rule for name, rule in rules.items() if name != "windows"}}
-            return {name: unwindowed(held) for name, held in value.items()}
+            if isinstance(rules, dict) and "identity" in rules:
+                held = {name: rule for name, rule in rules.items() if name != "windows"}
+                value = {**value, "rules": held if drawn else {**held, "windows": "pass-remainder"}}
+            return {name: otherwise(held) for name, held in value.items()}
         if isinstance(value, list):
-            return [unwindowed(held) for held in value]
+            return [otherwise(held) for held in value]
         return value
 
     with contextlib.closing(data.train(DataPartition())) as refused, pytest.raises(PlanChanged) as why:
-        refused.set_state(json.dumps(unwindowed(earlier)).encode())
+        refused.set_state(json.dumps(otherwise(json.loads(state))).encode())
     assert "rules.windows" in why.value.differs, why.value.differs
 
 
