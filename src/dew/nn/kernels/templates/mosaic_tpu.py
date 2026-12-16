@@ -591,8 +591,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         del reducing_warpgroups, resident, registers, producer, tmem, moves, emulated
         del reduces
         if prefetched is not None or roles or settled:
-            raise NotImplementedError("a TPU program has no dependent launch, role waits or reads ahead of its "
-                                      "wait")
+            raise NotImplementedError("a TPU program has no dependent launch, role waits or early reads")
         _one(consumers, clustered=cluster > 1)
         # Its VMEM limit at the bytes its own plan states its program scopes (`shared`), else its launch's
         # statement (`report.staged`).
