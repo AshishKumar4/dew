@@ -651,7 +651,7 @@ def shaped(dataset):
 def test_a_grain_step_reading_its_rows_before_a_window_shuffle_and_a_take_is_never_run_on_other_data():
     """A Grain step of its own that reads its dataset's first row, before a window shuffle and a take, runs on
     the read's own rows alone: no decision of the read's windows hands it other data (the read's lowered
-    datasets decide them, `dew.data.compile._windowed`), and each row it gives holds the width it read."""
+    datasets decide them, `dew.data.compile._lowered_windows`), and each row holds the width it read."""
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
     chain = Pipeline(Memory(rows_of)).grain(shaped).shuffle(3, window=8).take(5).batch(1)
     with contextlib.closing(compile(chain, read="indexed", loading=READ).train(DataPartition())) as stream:
