@@ -808,26 +808,40 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
     hyper-connected under a gated head: the exit's switch hands its taps on to the final norm and head that
     read them after it, so no switch's skipped branch, forward or transposed, fills an output with a zero of
     a parameter's type but the coda's layers', which the coda reads directly (row 17134: the skipped branch
-    wrote a zero gradient of the final norm and the gated head too); and its logits and every gradient are a
-    loop's of that many passes, at counts 1, 2 and 4."""
+    wrote a zero gradient of the final norm and the gated head too); its spans' sub-blocks run forward once
+    under the gradient, as alone; and its logits and every gradient are a loop's of that many passes, at
+    counts 1, 2 and 4."""
     from dew.nn.backbones.layer_names import group_layers
     from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.programs import equations
 
     streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
                "pre_norms": False, "final_norm": False} if gated else {}
-    # Streams loop under residual reads alone, which keep them whole between passes.
-    reads = {"rule": ResidualReads(1, TimeReads(3)), "step_norm": False} if gated else {}
-    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT], remat=True, **reads)
-    capped = tiny(num_layers=4, loop=loop, dtype="float32", **streams)
+    # Streams loop under residual reads alone, which keep them whole between passes: two sub-blocks of three
+    # layers, each later pass's span (`spanned.spanned_run`), before a coda of one.
+    reads = {"rule": ResidualReads(3, TimeReads(3)), "step_norm": False, "layers": (1, 7)} if gated else {}
+    loop = Loop(COUNTED_CAP, **{**SCORED_FIRST[FIRST_EXIT], **reads}, remat=True)
+    layers = 8 if gated else 4
+    capped = tiny(num_layers=layers, loop=loop, dtype="float32", **streams)
     counted = _scored(capped, counted=True)
     tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)(0)
     typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
     coda = collections.Counter((leaf.shape, leaf.dtype) for name, layer in tree["params"].items()
-                               if 3 in (group_layers(name) or ()) for leaf in jax.tree.leaves(layer))
+                               if layers - 1 in (group_layers(name) or ()) for leaf in jax.tree.leaves(layer))
     program = jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr
     skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program)]
     filled = collections.Counter(aval for skip in skips for aval in _zeros(skip) if aval in typed)
     assert skips and coda and not filled - coda, (filled, coda)
+    if gated:
+        # Each span's sub-blocks run forward once under the gradient, as alone: the passes' checkpoints keep
+        # their endpoints, which the span's reverse reads (`spanned.recomputed_pass`).
+        def forward(tree, ids, cotangent, count):
+            return capped.apply(tree, ids, train=True, loop_passes=count, mutable=["exits"])
+
+        def spans(program) -> int:
+            return sum(_span_scan(eqn, reverse=False) for eqn in equations(program))
+        ran = spans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
+        assert ran and spans(program) == ran, (ran, spans(program))
 
     plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)
     for count in (1, 2, COUNTED_CAP):
@@ -840,6 +854,22 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
         assert_as_exact(counted, _scored(fixed, counted=False), draw,
                         f"a first exit apart at {count} of {COUNTED_CAP} passes, gated {gated}",
                         seeds=COUNTED_SEEDS, truth_fn=_scored(fixed.clone(dtype=jnp.float64), counted=False))
+
+
+def test_a_counted_decoders_looped_override_takes_its_stream():
+    """A decoder subclass postprocessing its looped stack's stream (`CausalTransformer.looped`), called at a
+    count given per call over a loop scoring its first pass's exit apart: its override takes and returns the
+    stream, the first exit's taps handed to the final norm and head beside it (`run_loop`'s `relay`), and
+    the call answers its tokens' logits (row 17134's review: the override was handed the final pair)."""
+    class Doubled(CausalTransformer):
+        def looped(self, x, **stack):
+            return 2 * super().looped(x, **stack)
+
+    model = Doubled(**{"vocab_size": VOCAB, **TINY_DECODER, "num_layers": 4, "tie_embeddings": False,
+                       "dtype": "float32", "loop": Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT])})
+    tree, ids, _ = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C5)(0)
+    logits, _ = model.apply(tree, ids, train=True, loop_passes=jnp.int32(2), mutable=["exits"])
+    assert logits.shape == (*ids.shape, VOCAB) and bool(jnp.all(jnp.isfinite(logits)))
 
 
 @pytest.mark.mesh(devices=4)
