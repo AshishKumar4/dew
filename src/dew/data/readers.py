@@ -17,7 +17,6 @@ from dew import _position
 from dew._records import JSON, json_value, record
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.dataset import (
-    Closeable,
     DataPartition,
     Ends,
     Forwarding,
@@ -25,6 +24,7 @@ from dew.data.dataset import (
     Position,
     Reader,
     _CheckpointableMapping,
+    closed,
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
@@ -127,8 +127,7 @@ class _CanonicalPass(Iterator[Batch]):
         return self._partition.filled(whole, self._partition.rows(self._batch))
 
     def close(self) -> None:
-        if isinstance(self._source, Closeable):
-            self._source.close()
+        closed(self._source)
         self._source = None
 
 
@@ -474,5 +473,4 @@ class Replayed(Iterator[Batch]):
         self._source.set_state(state)
 
     def close(self) -> None:
-        if isinstance(self._source, Closeable):
-            self._source.close()
+        closed(self._source)

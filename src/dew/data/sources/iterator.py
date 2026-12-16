@@ -11,7 +11,7 @@ import grain.python as grain
 
 from dew._records import integer
 from dew.batch import Batch
-from dew.data.dataset import Closeable, Records, Replayed, Stoppable
+from dew.data.dataset import Records, Replayed, Stoppable, closed
 
 from .base import Provider, Read, Shard, ShardManifest, source_record, unnamed
 from .codec import Value, decode, encode
@@ -154,8 +154,7 @@ class _StreamIterator[Rows: Iterator[Batch]](grain.DatasetIterator):
         if self._closed:
             return
         try:
-            if isinstance(self._rows, Closeable):
-                self._rows.close()
+            closed(self._rows)
         finally:
             self._closed = True
             super().close()

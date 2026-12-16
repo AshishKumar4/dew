@@ -77,7 +77,6 @@ from dew.data.bounds import (
 )
 from dew.data.compilation import compiling, within
 from dew.data.dataset import (
-    Closeable,
     DataPartition,
     Ends,
     GlobalReader,
@@ -88,6 +87,7 @@ from dew.data.dataset import (
     Reader,
     Stage as RampStage,
     StepPhases,
+    closed,
 )
 from dew.data.epochs import epoch_records, held_records, order_records, tail
 from dew.data.explained import Chooser, TrainingRead
@@ -1689,8 +1689,7 @@ def _global_reader(loader: Loader, partition: DataPartition) -> GlobalReader:
     its place in records (`GlobalReader`); refused, its reader closed, where it states none."""
     reader = loader.train(partition)
     if not isinstance(reader, GlobalReader):
-        if isinstance(reader, Closeable):
-            reader.close()
+        closed(reader)
         raise ValueError("a phase must expose a global record-count position")
     return reader
 

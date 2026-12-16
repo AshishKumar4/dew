@@ -52,7 +52,6 @@ from dew.batch import (
 from dew.checkpoints import Checkpoints
 from dew.data.dataset import (
     Checkpointable,
-    Closeable,
     DataPartition,
     Ends,
     Loader,
@@ -1480,9 +1479,9 @@ def stage_reached(plan: FitPlan, run: FitRun, *, opens: bool = True
         return plan.dataset.train(run.partition)
 
     reached = phases_ended(reopened, place, ends, run.clock.read)
-    if reached is not None and not opens and isinstance(reached[0], Closeable):
+    if reached is not None and not opens:
         # The run ends at this step: where its stages ended is its last save's, none of them read.
-        reached[0].close()
+        closed(reached[0])
     elif reached is not None:
         run.source = reached[0]
     return reached

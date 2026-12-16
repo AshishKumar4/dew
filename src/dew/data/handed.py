@@ -12,7 +12,7 @@ import numpy as np
 from dew._records import integer
 from dew.batch import Batch
 from dew.data.concurrent import absl_flags_parsed
-from dew.data.dataset import Closeable, DataPartition, Ends, Forwarding, Loader, Reader, rows_of, take_batch
+from dew.data.dataset import DataPartition, Ends, Forwarding, Loader, Reader, closed, rows_of, take_batch
 from dew.data.readers import Replayed
 
 type Handed = pygrain.MapDataset | pygrain.IterDataset | Mapping[str, np.ndarray]
@@ -124,8 +124,7 @@ def native_loader(handed: Handed) -> Loader:
             first = next(probe)
             batch = rows_of(_present(first))
         except BaseException:
-            if isinstance(probe, Closeable):
-                probe.close()
+            closed(probe)
             raise
         replayed = [Replayed(probe, first, before)]
 
