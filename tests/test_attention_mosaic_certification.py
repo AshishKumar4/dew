@@ -14,7 +14,7 @@ from jax.sharding import Mesh
 from test_attention_mosaic_compile import _gated_backward
 
 from dew.nn.kernels import generation, verdict_store
-from dew.nn.kernels.templates import attention as template, attention_mosaic, resources
+from dew.nn.kernels.templates import attention as template, attention_mosaic
 
 pytestmark = pytest.mark.kernel
 BUILDS = ("Build cuda_12.9.r12.9/compiler.00000001_0", "Build cuda_12.9.r12.9/compiler.00000002_0")
@@ -385,14 +385,11 @@ def test_a_refusal_read_back_from_a_warm_store_and_ladder_caps(tmp_path):
     assert isinstance(derived, attention_mosaic.BackwardTiles)
     with generation.assumed("sm90"):
         config = dataclasses.replace(derived, block_q=128)
-        dtype = ba.arguments["query"].dtype
 
         def stated(tiles):
-            dq, dkv = op._launch_registers(ba, tiles)
-            launches = ((tiles.dkv, dkv),) if tiles.fused else ((tiles, dq), (tiles.dkv, dkv))
-            return [(m.cap(1), m.moves) for m in (
-                resources.register_model(attention_mosaic.bundle_of(e, dtype), e.consumers, r,
-                                         target=generation.gpu_target()) for e, r in launches)]
+            # Each launch's register model (`MosaicBackward._launch_models`): its cap and its moves.
+            return [(model.cap(1), model.moves)
+                    for _, _, model in op._launch_models(ba, tiles, generation.gpu_target())]
 
         assert stated(dataclasses.replace(config, block_q=64)) != stated(config)
         assert all(stated(rung) == stated(config) for rung in op.ladder(ba, config))
