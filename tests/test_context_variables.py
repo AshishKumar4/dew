@@ -49,7 +49,6 @@ UNSTATED = frozenset({
     "dew.nn.kernels.templates.recurrence.chunk_forward._OBSERVED",
     "dew.nn.kernels.templates.recurrence.mainloop.PLANNED",
     "dew.nn.kernels.tuning._READING",
-    "dew.nn.moe._PASS_WEIGHTS",
     "dew.nn.precision._MARKING",
     "dew.quantization.MOVING",
     "dew.registry._READING",

@@ -468,9 +468,10 @@ _FIXED: contextvars.ContextVar[FixedRouters | None] = _cache.outside_pricing(
 """The open `fixed_routers` block's findings, None outside one."""
 
 
-_PASS_WEIGHTS: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar(
-    "dew_router_pass_weights", default=None)
-"""The weights a loop's later pass gives its routers' pass rows (`passed_with`), None outside one."""
+_PASS_WEIGHTS: contextvars.ContextVar[jax.Array | None] = _cache.traced_ambient(contextvars.ContextVar(
+    "dew_router_pass_weights", default=None))
+"""The weights a loop's later pass gives its routers' pass rows (`passed_with`), None outside one: a traced
+value its layers read, which a reverse applying them again binds again (`_cache.traced_ambient`)."""
 
 
 @contextlib.contextmanager
@@ -1821,7 +1822,7 @@ def _dispatched[Parameters](
                                       capacity=capacity)
         placed = explicit_placement(jax.typeof(slots))
         parts = () if placed is None else (*placed.spec, *(None,) * (slots.ndim - len(placed.spec)))
-        started = _placed_initial(initial, P(*parts[:-2], parts[-1]) if parts else None)
+        started = resharded_as(P(*parts[:-2], parts[-1]) if parts else None, initial)
         return weighted_slots(slots, input_weights, started), observed
     rows = x.shape[0]
     if exchanging:
@@ -1893,10 +1894,10 @@ def _dispatched[Parameters](
     if explicit:
         # The rows resharded to their specs where their types place them otherwise (`sharding.resharded_as`,
         # as `manual_map` places its own); the parameters' specs are their types' already.
-        x, indices, input_weights, counted = (
+        x, indices, input_weights, counted, initial = (
             resharded_as(spec, operand) for spec, operand in zip(
-                (tokens, routing, weighted, counts), (x, indices, input_weights, counted), strict=True))
-        initial = _placed_initial(initial, started)
+                (tokens, routing, weighted, counts, started), (x, indices, input_weights, counted, initial),
+                strict=True))
     # The kernels carry no manual-axis type, so this map does not check them;
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
@@ -1954,13 +1955,6 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, *, own_experts: int | 
     if own is not None:
         parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
     return gathered_whole(parameter, spec, dtype)
-
-
-def _placed_initial(initial: jax.Array | None, spec: P | None) -> jax.Array | None:
-    """A dispatch's initial term placed at `spec`, the tokens' placement its sum reads them at, whatever
-    placement the term was handed in, a value typed on no mesh among them (which `sharding.resharded_as`
-    passes as it is); as it is where no Explicit placement types the tokens (`spec` None)."""
-    return initial if initial is None or spec is None else jax.sharding.reshard(initial, spec)
 
 
 def _sorted_locally[Parameters](
