@@ -417,14 +417,28 @@ def _mapping_decoded(tag: str, payload: JSON, node: Mapping[str, JSON],
         case _:
             raise ValueError(f"artifact {tag} is not a mapping")
 
+MOVED: Mapping[tuple[str, str], tuple[str, str]] = {
+    ("dew.batch", "Coordinates"): ("dew.layout", "Coordinates"),
+    ("dew.batch", "Forks"): ("dew.layout", "Forks"),
+    ("dew.batch", "SegmentBound"): ("dew.layout", "SegmentBound"),
+}
+"""The dataclasses a stored artifact names by the module they were first written from, which moved since,
+each by where it is now: read from there, and written under the name stored artifacts hold, so an
+artifact written before the move reads, and a content's fingerprint is the one its earlier write made
+(`content_fingerprint`, which an exact resume compares)."""
+
+_WRITTEN = {now: written for written, now in MOVED.items()}
+
+
 def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool) -> dict[str, JSON]:
     if not dataclasses.is_dataclass(value) or isinstance(value, type):
         raise Unencodable(f"artifact codec cannot encode {type(value).__name__}")
     cls = type(value)
     if not cls.__module__.startswith("dew.") and not leaves.opaque:
         raise Unencodable(f"artifact codec has no schema for {cls.__module__}.{cls.__qualname__}")
+    named = (cls.__module__, cls.__qualname__)
     return {
-        tag: [cls.__module__, cls.__qualname__],
+        tag: list(_WRITTEN.get(named, named)),
         _FIELDS: {
             field.name: _tree(getattr(value, field.name), leaves, canonical=canonical)
             for field in dataclasses.fields(value)
@@ -441,6 +455,7 @@ def _dataclass_decoded(tag: str, payload: JSON, node: Mapping[str, JSON],
         raise ValueError(f"artifact {tag} has no fields")
     if not isinstance(module, str) or not module.startswith("dew.") or not isinstance(name, str):
         raise ValueError(f"artifact {tag} is outside the Dew schema")
+    module, name = MOVED.get((module, name), (module, name))
     cls = getattr(importlib.import_module(module), name)
     if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
         raise ValueError(f"artifact type {module}.{name} is not a dataclass")

@@ -509,3 +509,28 @@ def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position()
         next(rest)
         rest.set_state(held[saved])
         assert given[saved] + list(rest) == list(theirs), saved
+
+
+def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_was_first_stored_by():
+    """A token layout an artifact stores (`Coordinates`, its `Forks` among its fields, as a packed export
+    writes its rows) is written under the module names stored artifacts hold, `dew.batch`'s, where it was
+    first written from, and an artifact written there reads back as the layout it holds (`codec.MOVED`,
+    row 17332: the export written before the layout moved to `dew.layout` failed to read, and an export
+    written after it fingerprinted otherwise, an exact resume's comparison failing)."""
+    from dew.data.sources import codec
+    from dew.layout import Coordinates, Forks, coordinates
+
+    parents = [[0, 1, 1]]
+    forks = Forks(np.asarray(parents), depth=Forks.depth_of(parents), held=Forks.held_of(parents))
+    # Host arrays, as an export stores them.
+    laid = jax.tree.map(np.asarray, dataclasses.replace(
+        coordinates((1, 6), segments=np.asarray([[1, 1, 2, 2, 3, 3]])), forks=forks))
+    encoded = codec.encode(laid)
+    # The bytes an export written before the move holds: every type under its first module's name.
+    stored = encoded.replace(b"dew.layout", b"dew.batch")
+    assert encoded == stored
+    restored = codec.decode(stored)
+    assert isinstance(restored, Coordinates) and isinstance(restored.forks, Forks)
+    np.testing.assert_array_equal(np.asarray(restored.segments), np.asarray(laid.segments))
+    np.testing.assert_array_equal(np.asarray(restored.forks.parents), np.asarray(parents))
+
