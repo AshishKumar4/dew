@@ -482,7 +482,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         assert not formed(lowered)
         # The launch reads the queries and windows as they are, its tile's lanes past 96 none of theirs.
         read = [call.signature[0] for call in kernel_calls(lowered) if call.name == "indexer_scores"]
-        assert read == [(((1, length, 8 * 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
+        assert read == [(((1, length, 8, 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
     # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
     assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
