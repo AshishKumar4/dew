@@ -178,13 +178,24 @@ def _argument_type(aval) -> tuple:
     return aval.shape, str(aval.dtype), aval.weak_type
 
 
+def _untold(lowered: jax.stages.Lowered) -> tuple:
+    """What `lowered`'s executable is built from that its text states nowhere: the arguments its program
+    reads (`kept_var_idx`: JAX prunes one it never reads, so `x * 2` and `y * 2` of `(x, y)` are one text,
+    each handed the other's executable answering the other's sum), and its results' types (a weak-typed
+    result, `1.0`'s, and a strong one, `jnp.float32(1.0)`'s, are one text too; an executable answers by
+    its own program's)."""
+    kept = tuple(sorted(lowered._lowering.compile_args["kept_var_idx"]))
+    return kept, tuple(map(_argument_type, lowered._lowering.compile_args["global_out_avals"]))
+
+
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
-    """The process-local program. Keep argument types and trees even where JAX prunes an argument.
-    Callbacks and hoisted constants are named only by position in the text, so keep their identities."""
+    """The process-local program. Keep argument types and trees even where JAX prunes an argument, and
+    what its text leaves untold (`_untold`). Callbacks and hoisted constants are named only by position in
+    the text, so keep their identities."""
     held = _identity(lowered)
     if held.program is None:
         types = tuple(map(_argument_type, jax.tree.leaves(lowered.in_avals)))
-        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types,
+        held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types, _untold(lowered),
                         host_callbacks(lowered), tuple(_cache.Same(value) for value in constants(lowered)))
     return held.program
 
@@ -210,13 +221,20 @@ def host_callbacks(lowered: jax.stages.Lowered) -> tuple:
 
 
 def text_digest(lowered: jax.stages.Lowered) -> str:
-    """Hash StableHLO once without source locations, which can differ across hosts."""
+    """Hash StableHLO once without source locations, which can differ across hosts: as bytecode written
+    from a copy of its module stripped of them (`mlir.location_free_bytecode`), the lowering's own untouched.
+    Printing it as text cost a hundred times as much (a training step's: 168 ms against 1.4 ms)."""
     held = _identity(lowered)
     with held.lock:
         if held.text is None:
+            from jax._src.interpreters import mlir
+
             from dew import _rime
 
-            held.text = _rime.blake3_domain_bytes("dew.program.text.v1", lowered.as_text().encode())
+            module = lowered.compiler_ir("stablehlo")
+            with module.context:
+                written = mlir.location_free_bytecode(module.operation.clone(ip=False))
+            held.text = _rime.blake3_domain_bytes("dew.program.bytecode.v1", written)
         return held.text
 
 
@@ -225,11 +243,12 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     is held to before it runs (`taken`): its text's digest beside its arguments' and results' trees and its
     arguments' types (as `program_key`), its stated XLA options (`options`), and the constants JAX hoisted
     out of it by content (`constants`, `_constants_digest`), since its text takes them by place alone and its
-    serialized executable holds them compiled (`jax.experimental.serialize_executable`). Lowerings of one
-    program over any devices of one target agree; two agreeing only as JAX prunes an argument neither reads
-    do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
-    calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
-    reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
+    serialized executable holds them compiled (`jax.experimental.serialize_executable`), and what its text
+    leaves untold (`_untold`). Lowerings of one program over any devices of one target agree; two agreeing
+    only as JAX prunes an argument neither reads do not. Refused (`dew._stated.Unestablished`) where a tree
+    holds a node no process names or the program calls a host callback (`host_callbacks`), which its text
+    names by place alone: no file holds it, and each reader takes it as absent (`taken`) or, where it must
+    keep it, refuses it naming why."""
     from dew import _rime
     from dew.nn.kernels.templates import compiling
 
@@ -242,8 +261,9 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     out_tree_digest = _stated.stated(lowered.out_tree, "a program's results' tree")
     stated_opts = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    payload = f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}{stated_opts}{held}"
-    return _rime.blake3_domain_bytes("dew.program.digest.v2", payload.encode())
+    payload = (f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}\n{_untold(lowered)}"
+               f"{stated_opts}{held}")
+    return _rime.blake3_domain_bytes("dew.program.digest.v3", payload.encode())
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
