@@ -971,8 +971,10 @@ def _register(session, builder: ProgramBuilder, region: terms.Region, closed, na
         literal = Term.literal(index)
         builder.emit_relation("local", literal)
         builder.emit_relation("unwalked", literal)
-        if not terms.typed_key(value) and np.all(np.asarray(value) == 0):
-            builder.emit_relation("zero", literal)
+        if not terms.typed_key(value):
+            literal_array = np.asarray(value)
+            if literal_array.dtype != jax.dtypes.float0 and np.all(literal_array == 0):
+                builder.emit_relation("zero", literal)
     if moments:
         derive_moments.emit_moment_facts(builder, region)
     if prog := builder.take_program():
@@ -1050,12 +1052,10 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
             literals.append((False, None))
             continue
         literal_values = np.asarray(raw)
-        all_zero = not bool(np.any(literal_values))
+        is_float0 = literal_values.dtype == jax.dtypes.float0
+        all_zero = False if is_float0 else not bool(np.any(literal_values))
         pos_max: float | None = None
-        is_nonreal = (
-            jnp.issubdtype(literal_values.dtype, jnp.complexfloating)
-            or literal_values.dtype == jax.dtypes.float0
-        )
+        is_nonreal = is_float0 or jnp.issubdtype(literal_values.dtype, jnp.complexfloating)
         if literal_values.size and not is_nonreal:
             numeric = literal_values.astype(np.float64)
             if bool(np.all(numeric > 0)) and bool(np.all(np.isfinite(numeric))):
@@ -1161,7 +1161,12 @@ def _floors(session, builder: ProgramBuilder, region: terms.Region,
     def literal_of(term: Term) -> float | None:
         if (args := terms.args_of(term, Term.literal)) is None:
             return None
-        value = np.asarray(region.literals[terms.integer(args[0])])
+        raw = region.literals[terms.integer(args[0])]
+        if terms.typed_key(raw):
+            return None
+        value = np.asarray(raw)
+        if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):
+            return None
         return value.item() if value.shape == () and np.isfinite(value) else None
 
     for term, _ in region.shapes:
@@ -1179,8 +1184,12 @@ def _floors(session, builder: ProgramBuilder, region: terms.Region,
                 barred.add(index)
     held = {index: floor for index, floor in floors.items() if index not in barred}
     classes = {floor: number for number, floor in enumerate(dict.fromkeys(held.values()))}
-    for literal, value in enumerate(region.literals):
-        value = np.asarray(value)
+    for literal, raw in enumerate(region.literals):
+        if terms.typed_key(raw):
+            continue
+        value = np.asarray(raw)
+        if value.dtype == jax.dtypes.float0 or jnp.issubdtype(value.dtype, jnp.complexfloating):
+            continue
         if value.shape == () and value.item() in classes:
             builder.emit_set("floor_of", (Term.literal(literal),), classes[value.item()])
     for index, floor in held.items():

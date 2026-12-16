@@ -87,6 +87,15 @@ impl ExactSum {
     }
 
     #[inline]
+    pub fn reset(&mut self) {
+        if self.len > Self::INLINE_CAP {
+            self.overflow.clear();
+        }
+        self.len = 0;
+        self.non_finite = 0.0;
+    }
+
+    #[inline]
     fn clear(&mut self) {
         if self.len > Self::INLINE_CAP {
             self.overflow.clear();
@@ -418,50 +427,6 @@ impl MultiLevelCost {
                 return true;
             }
             if ours < theirs {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// Exact lexicographic comparison of `self`'s valued levels against precomputed scalar `best_vals`.
-    pub fn cmp_against_vals(&self, best_vals: &[f64]) -> Ordering {
-        let len = best_vals.len();
-        for i in 0..len {
-            let a = self.levels.get(i).map_or(0.0, Level::valued);
-            let b = best_vals[i];
-            if a.is_infinite() && b.is_infinite() && a.is_sign_positive() == b.is_sign_positive() {
-                continue;
-            }
-            if a < b {
-                return Ordering::Less;
-            }
-            if a > b {
-                return Ordering::Greater;
-            }
-        }
-        Ordering::Equal
-    }
-
-    /// Exact conservative lexicographic lower-bound pruning check against precomputed scalar `best_vals`.
-    pub fn strictly_worse_lower_bound_vals(&self, best_vals: &[f64]) -> bool {
-        let len = best_vals.len();
-        for i in 0..len {
-            let cur = self.levels.get(i).map_or(0.0, Level::valued);
-            let lim = best_vals[i];
-            if cur.is_nan() || lim.is_nan() {
-                return false;
-            }
-            if cur.is_infinite()
-                && lim.is_infinite()
-                && cur.is_sign_positive() == lim.is_sign_positive()
-            {
-                continue;
-            }
-            if cur > lim {
-                return true;
-            }
-            if cur < lim {
                 return false;
             }
         }
@@ -1300,36 +1265,273 @@ fn contains_usize(haystack: &[usize], needle: usize) -> bool {
     false
 }
 
+/// Exact lexicographic comparison of precomputed flat level-value slices.
+#[inline]
+fn cmp_vals_slice(a: &[f64], b: &[f64]) -> Ordering {
+    let len = a.len().max(b.len());
+    let mut i = 0usize;
+    while i < len {
+        let va = if i < a.len() { a[i] } else { 0.0 };
+        let vb = if i < b.len() { b[i] } else { 0.0 };
+        if va.is_infinite() && vb.is_infinite() && va.is_sign_positive() == vb.is_sign_positive() {
+            i += 1;
+            continue;
+        }
+        if va < vb {
+            return Ordering::Less;
+        }
+        if va > vb {
+            return Ordering::Greater;
+        }
+        i += 1;
+    }
+    Ordering::Equal
+}
+
+/// Exact conservative lexicographic lower-bound pruning check on precomputed flat level-value slices.
+#[inline]
+fn strictly_worse_vals_slice(cur: &[f64], lim: &[f64]) -> bool {
+    let len = cur.len().max(lim.len());
+    let mut i = 0usize;
+    while i < len {
+        let vc = if i < cur.len() { cur[i] } else { 0.0 };
+        let vl = if i < lim.len() { lim[i] } else { 0.0 };
+        if vc.is_nan() || vl.is_nan() {
+            return false;
+        }
+        if vc.is_infinite() && vl.is_infinite() && vc.is_sign_positive() == vl.is_sign_positive() {
+            i += 1;
+            continue;
+        }
+        if vc > vl {
+            return true;
+        }
+        if vc < vl {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Pre-flattened contiguous node cost table for zero-allocation branch-and-bound evaluation.
+struct FlatGraphCosts {
+    num_levels: usize,
+    total_summed: usize,
+    level_offsets: Vec<usize>,
+    level_has_peak: Vec<bool>,
+    level_has_added: Vec<bool>,
+    node_summed: Vec<f64>,
+    node_peak: Vec<f64>,
+    node_added: Vec<f64>,
+    node_vals: Vec<f64>,
+    can_prune: bool,
+}
+
+/// Reusable scratch accumulators for `FlatGraphCosts::price_vals_into` (zero per-step allocations).
+struct FlatPriceScratch {
+    summed_acc: Vec<ExactSum>,
+    peaks: Vec<f64>,
+    added_acc: Vec<ExactSum>,
+}
+
+impl FlatGraphCosts {
+    fn from_graph(graph: &ExtractGraph) -> Self {
+        let num_levels = graph.num_levels;
+        let num_nodes = graph.nodes.len();
+        let mut level_offsets = vec![0usize; num_levels + 1];
+        let mut total_summed = 0usize;
+        let mut l = 0usize;
+        while l < num_levels {
+            level_offsets[l] = total_summed;
+            total_summed += graph.level_widths[l];
+            l += 1;
+        }
+        level_offsets[num_levels] = total_summed;
+
+        let mut level_has_peak = vec![false; num_levels];
+        let mut level_has_added = vec![false; num_levels];
+        let mut node_summed = vec![0.0f64; num_nodes * total_summed];
+        let mut node_peak = vec![0.0f64; num_nodes * num_levels];
+        let mut node_added = vec![0.0f64; num_nodes * num_levels];
+        let mut node_vals = vec![0.0f64; num_nodes * num_levels];
+        let mut can_prune = true;
+
+        let mut nid = 0usize;
+        while nid < num_nodes {
+            let cost = &graph.nodes[nid].cost;
+            let mut lvl_idx = 0usize;
+            while lvl_idx < num_levels {
+                if lvl_idx < cost.levels.len() {
+                    let lvl = &cost.levels[lvl_idx];
+                    if lvl.peak.is_nan()
+                        || lvl.peak < 0.0
+                        || lvl.added.is_nan()
+                        || lvl.added < 0.0
+                    {
+                        can_prune = false;
+                    }
+                    if lvl.peak != 0.0 {
+                        level_has_peak[lvl_idx] = true;
+                    }
+                    if lvl.added != 0.0 {
+                        level_has_added[lvl_idx] = true;
+                    }
+                    node_peak[nid * num_levels + lvl_idx] = lvl.peak;
+                    node_added[nid * num_levels + lvl_idx] = lvl.added;
+                    let base = nid * total_summed + level_offsets[lvl_idx];
+                    let width = graph.level_widths[lvl_idx];
+                    let mut best = lvl.peak;
+                    let mut s_idx = 0usize;
+                    while s_idx < width && s_idx < lvl.summed.len() {
+                        let v = lvl.summed[s_idx];
+                        if v.is_nan() || v < 0.0 {
+                            can_prune = false;
+                        }
+                        node_summed[base + s_idx] = v;
+                        if v.is_nan() || v > best {
+                            best = v;
+                        }
+                        s_idx += 1;
+                    }
+                    node_vals[nid * num_levels + lvl_idx] = best + lvl.added;
+                }
+                lvl_idx += 1;
+            }
+            nid += 1;
+        }
+
+        Self {
+            num_levels,
+            total_summed,
+            level_offsets,
+            level_has_peak,
+            level_has_added,
+            node_summed,
+            node_peak,
+            node_added,
+            node_vals,
+            can_prune,
+        }
+    }
+
+    fn new_scratch(&self) -> FlatPriceScratch {
+        FlatPriceScratch {
+            summed_acc: vec![ExactSum::new(); self.total_summed],
+            peaks: vec![0.0f64; self.num_levels],
+            added_acc: vec![ExactSum::new(); self.num_levels],
+        }
+    }
+
+    #[inline]
+    fn node_vals_slice(&self, nid: usize) -> &[f64] {
+        let start = nid * self.num_levels;
+        &self.node_vals[start..start + self.num_levels]
+    }
+
+    /// Evaluates exact order-independent deduplicated level values directly into `out_vals`
+    /// with zero heap allocations and zero nested `Vec<Level { Vec<f64> }>` dereferences.
+    fn price_vals_into(
+        &self,
+        chosen_nodes: &[usize],
+        max_nodes: usize,
+        scratch: &mut FlatPriceScratch,
+        out_vals: &mut [f64],
+    ) {
+        let mut s = 0usize;
+        while s < self.total_summed {
+            scratch.summed_acc[s].reset();
+            s += 1;
+        }
+        let mut l = 0usize;
+        while l < self.num_levels {
+            scratch.peaks[l] = 0.0;
+            if self.level_has_added[l] {
+                scratch.added_acc[l].reset();
+            }
+            l += 1;
+        }
+        let mut ci = 0usize;
+        while ci < max_nodes && ci < chosen_nodes.len() {
+            let nid = chosen_nodes[ci];
+            let s_base = nid * self.total_summed;
+            let mut si = 0usize;
+            while si < self.total_summed {
+                scratch.summed_acc[si].add(self.node_summed[s_base + si]);
+                si += 1;
+            }
+            let l_base = nid * self.num_levels;
+            let mut li = 0usize;
+            while li < self.num_levels {
+                if self.level_has_peak[li] {
+                    let pk = self.node_peak[l_base + li];
+                    if pk.is_nan() || pk > scratch.peaks[li] {
+                        scratch.peaks[li] = pk;
+                    }
+                }
+                if self.level_has_added[li] {
+                    scratch.added_acc[li].add(self.node_added[l_base + li]);
+                }
+                li += 1;
+            }
+            ci += 1;
+        }
+        let mut li = 0usize;
+        while li < self.num_levels && li < out_vals.len() {
+            let start = self.level_offsets[li];
+            let end = self.level_offsets[li + 1];
+            let mut best = if self.level_has_peak[li] {
+                scratch.peaks[li]
+            } else {
+                0.0
+            };
+            let mut si = start;
+            while si < end {
+                let v = scratch.summed_acc[si].finish();
+                if v.is_nan() || v > best {
+                    best = v;
+                }
+                si += 1;
+            }
+            let added = if self.level_has_added[li] {
+                scratch.added_acc[li].finish()
+            } else {
+                0.0
+            };
+            out_vals[li] = best + added;
+            li += 1;
+        }
+    }
+}
+
 /// Core iterative dense branch-and-bound solver operating directly on fixed-capacity flat arrays
-/// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth during search).
-/// Returns `Some((best_choices, best_cost))` when solved within `step_budget`, or `None` when
-/// the step budget is exhausted.
+/// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth, and zero per-step
+/// `MultiLevelCost`/`Level::valued` heap allocations during search).
+/// Returns `Some((best_choices, best_vals, improved))` when solved within `step_budget`, or
+/// `None` when the step budget is exhausted.
 fn extract_exact_dag_dense_core<F>(
     graph: &ExtractGraph,
+    flat: &FlatGraphCosts,
     root: usize,
     step_budget: usize,
     mut best_choices: Vec<Option<usize>>,
-    seed_cost: MultiLevelCost,
-    mut price_nodes: F,
-) -> Option<(Vec<Option<usize>>, MultiLevelCost)>
+    mut best_vals: Vec<f64>,
+    mut price_vals: F,
+) -> Option<(Vec<Option<usize>>, Vec<f64>, bool)>
 where
-    F: FnMut(&[usize]) -> MultiLevelCost,
+    F: FnMut(&[usize], &mut [f64]),
 {
     let num_classes = graph.num_classes;
     if num_classes == 0 || root >= num_classes {
-        return Some((best_choices, seed_cost));
+        return Some((best_choices, best_vals, false));
     }
 
-    // Cache scalar valued levels of the incumbent in a fixed-length flat Vec<f64> so B&B
-    // pruning and incumbent updates never clone/merge nested `Vec<Level { Vec<f64> }>` objects.
-    let val_levels = graph.num_levels.max(seed_cost.levels.len());
-    let mut best_vals = vec![0.0f64; val_levels];
-    for (i, slot) in best_vals.iter_mut().enumerate() {
-        *slot = seed_cost.levels.get(i).map_or(0.0, Level::valued);
-    }
+    let val_levels = best_vals.len();
+    let mut cur_vals = vec![0.0f64; val_levels];
     let mut improved = false;
 
-    // Sort candidate nodes per class by immediate cost ascending so optimal branches appear first.
+    // Sort candidate nodes per class by precomputed flat node values ascending so optimal
+    // branches appear first with zero `Level::valued` re-evaluation.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
     for (cls, members) in sorted_nodes.iter_mut().enumerate() {
         let mut write = 0usize;
@@ -1344,27 +1546,21 @@ where
         }
         members.truncate(write);
         if members.len() == 2 {
-            if graph.nodes[members[0]]
-                .cost
-                .cmp_exact(&graph.nodes[members[1]].cost)
-                == Ordering::Greater
+            if cmp_vals_slice(
+                flat.node_vals_slice(members[0]),
+                flat.node_vals_slice(members[1]),
+            ) == Ordering::Greater
             {
                 members.swap(0, 1);
             }
         } else if members.len() > 2 {
-            members.sort_by(|&a, &b| graph.nodes[a].cost.cmp_exact(&graph.nodes[b].cost));
+            members.sort_by(|&a, &b| {
+                cmp_vals_slice(flat.node_vals_slice(a), flat.node_vals_slice(b))
+            });
         }
     }
 
-    let can_prune = graph.nodes.iter().all(|node| {
-        node.cost.levels.iter().all(|lvl| {
-            !lvl.peak.is_nan()
-                && lvl.peak >= 0.0
-                && !lvl.added.is_nan()
-                && lvl.added >= 0.0
-                && lvl.summed.iter().all(|&v| !v.is_nan() && v >= 0.0)
-        })
-    });
+    let can_prune = flat.can_prune;
 
     let mut steps = 1usize;
     if steps > step_budget {
@@ -1447,10 +1643,10 @@ where
             continue;
         }
 
-        let mut evaluated_cost: Option<MultiLevelCost> = None;
+        let mut evaluated_cur = false;
         if can_prune {
-            let partial_cost = price_nodes(&chosen_buf[..chosen_len]);
-            if partial_cost.strictly_worse_lower_bound_vals(&best_vals) {
+            price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
+            if strictly_worse_vals_slice(&cur_vals, &best_vals) {
                 chosen_len -= 1;
                 chosen[cls] = None;
                 if frames[top_idx].next_cand >= cands.len() {
@@ -1458,7 +1654,7 @@ where
                 }
                 continue;
             }
-            evaluated_cost = Some(partial_cost);
+            evaluated_cur = true;
         }
 
         let prev_needed_len = needed_len;
@@ -1522,11 +1718,11 @@ where
             // By invariant every chosen class was added via a live root-reachable edge and
             // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
             // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-            let leaf_cost = evaluated_cost.unwrap_or_else(|| price_nodes(&chosen_buf[..chosen_len]));
-            if leaf_cost.cmp_against_vals(&best_vals) == Ordering::Less {
-                for (i, slot) in best_vals.iter_mut().enumerate() {
-                    *slot = leaf_cost.levels.get(i).map_or(0.0, Level::valued);
-                }
+            if !evaluated_cur {
+                price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
+            }
+            if cmp_vals_slice(&cur_vals, &best_vals) == Ordering::Less {
+                best_vals.copy_from_slice(&cur_vals);
                 best_choices.copy_from_slice(&chosen);
                 improved = true;
             }
@@ -1544,21 +1740,7 @@ where
         }
     }
 
-    let final_cost = if improved {
-        let mut final_len = 0usize;
-        let mut ci = 0usize;
-        while ci < num_classes {
-            if let Some(nid) = best_choices[ci] {
-                chosen_buf[final_len] = nid;
-                final_len += 1;
-            }
-            ci += 1;
-        }
-        price_nodes(&chosen_buf[..final_len])
-    } else {
-        seed_cost
-    };
-    Some((best_choices, final_cost))
+    Some((best_choices, best_vals, improved))
 }
 
 /// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
@@ -1584,14 +1766,26 @@ where
     for (&cls, &nid) in &greedy.chosen_by_class {
         seed_choices[cls] = Some(nid);
     }
+    let flat = FlatGraphCosts::from_graph(graph);
+    let val_levels = graph.num_levels.max(greedy.total_cost.levels.len());
+    let mut seed_vals = vec![0.0f64; val_levels];
+    for (i, slot) in seed_vals.iter_mut().enumerate() {
+        *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
+    }
 
-    let Some((best_choices, total_cost)) = extract_exact_dag_dense_core(
+    let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
         graph,
+        &flat,
         root,
         step_budget,
         seed_choices,
-        greedy.total_cost.clone(),
-        price_nodes,
+        seed_vals,
+        |nodes, out| {
+            let c = price_nodes(nodes);
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = c.levels.get(i).map_or(0.0, Level::valued);
+            }
+        },
     ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
@@ -1609,6 +1803,11 @@ where
         }
     }
     sort_unique_nodes(&mut chosen_nodes);
+    let total_cost = if improved {
+        price_nodes(&chosen_nodes)
+    } else {
+        greedy.total_cost
+    };
     Some(ExactExtraction::Solved(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
@@ -1616,15 +1815,60 @@ where
     }))
 }
 
-/// Exact multi-level DAG extraction using `ExtractGraph::price_chosen`.
+/// Exact multi-level DAG extraction using `ExtractGraph::price_chosen` (zero-allocation B&B loop
+/// backed by `FlatGraphCosts` + `FlatPriceScratch`).
 pub fn extract_exact_dag(
     graph: &ExtractGraph,
     root: usize,
     step_budget: usize,
 ) -> Option<ExactExtraction> {
-    extract_exact_dag_with(graph, root, step_budget, None, |nodes| {
-        graph.price_chosen(nodes)
-    })
+    let greedy = extract_greedy_dag(graph, root)?;
+    let mut seed_choices: Vec<Option<usize>> = vec![None; graph.num_classes];
+    for (&cls, &nid) in &greedy.chosen_by_class {
+        seed_choices[cls] = Some(nid);
+    }
+    let flat = FlatGraphCosts::from_graph(graph);
+    let mut scratch = flat.new_scratch();
+    let val_levels = graph.num_levels.max(greedy.total_cost.levels.len());
+    let mut seed_vals = vec![0.0f64; val_levels];
+    for (i, slot) in seed_vals.iter_mut().enumerate() {
+        *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
+    }
+    let max_nodes = graph.nodes.len();
+    let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
+        graph,
+        &flat,
+        root,
+        step_budget,
+        seed_choices,
+        seed_vals,
+        |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
+    ) else {
+        let milp = build_milp_base(graph, root);
+        return Some(ExactExtraction::NeedsExternalMilp {
+            greedy_fallback: greedy,
+            milp,
+        });
+    };
+    let mut chosen_by_class = BTreeMap::new();
+    let mut chosen_nodes = Vec::new();
+    for (cls, slot) in best_choices.into_iter().enumerate() {
+        if let Some(nid) = slot {
+            chosen_by_class.insert(cls, nid);
+            chosen_nodes.push(nid);
+        }
+    }
+    sort_unique_nodes(&mut chosen_nodes);
+    let total_cost = if improved {
+        graph.price_chosen(&chosen_nodes)
+    } else {
+        greedy.total_cost
+    };
+    Some(ExactExtraction::Solved(ExtractionResult {
+        chosen_by_class,
+        chosen_nodes,
+        total_cost,
+    }))
 }
 
 /// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice slice
@@ -1888,6 +2132,53 @@ mod tests {
         assert_eq!(s_fwd.finish(), 1.0);
         assert_eq!(s_rev.finish(), 1.0);
     }
+
+    #[test]
+    fn flat_graph_costs_match_price_chosen_exact() {
+        let mut g = ExtractGraph::new(3, 2);
+        let n0 = g.add_node(
+            0,
+            "r",
+            vec![1, 2],
+            MultiLevelCost {
+                levels: vec![
+                    Level::new(vec![1.0, 0.25], 0.5, 0.125),
+                    Level::new(vec![2.0], 0.0, 0.0),
+                ],
+            },
+        );
+        let n1 = g.add_node(
+            1,
+            "a",
+            vec![],
+            MultiLevelCost {
+                levels: vec![
+                    Level::new(vec![0.5, 1.75], 2.5, 0.25),
+                    Level::new(vec![0.5], 0.0, 0.5),
+                ],
+            },
+        );
+        let n2 = g.add_node(
+            2,
+            "b",
+            vec![],
+            MultiLevelCost {
+                levels: vec![
+                    Level::new(vec![2.0_f64.powi(-45), 0.1], 0.0, 0.0),
+                    Level::new(vec![3.0], 4.0, 0.0),
+                ],
+            },
+        );
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        let mut vals = [0.0f64; 2];
+        for subset in [&[n0][..], &[n0, n1][..], &[n0, n1, n2][..], &[n2, n0, n1][..]] {
+            let expected = g.price_chosen(subset);
+            flat.price_vals_into(subset, g.nodes.len(), &mut scratch, &mut vals);
+            assert_eq!(vals[0], expected.levels[0].valued());
+            assert_eq!(vals[1], expected.levels[1].valued());
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -2012,17 +2303,17 @@ mod kani_proofs {
         // explores and finds the exact global minimum over all 4 combinations.
         let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
         let c_dd = (d1 as u16) + (d2 as u16);
-        let seed_cost = MultiLevelCost {
-            levels: vec![Level::new(vec![c_dd as f64], 0.0, 0.0)],
-        };
-
-        let (_, exact_cost) = extract_exact_dag_dense_core(
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        let max_nodes = g.nodes.len();
+        let (_, exact_vals, _) = extract_exact_dag_dense_core(
             &g,
+            &flat,
             0,
             128,
             seed_choices,
-            seed_cost,
-            |nodes| g.price_chosen(nodes),
+            vec![c_dd as f64],
+            |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
         )
         .expect("small 4-class diamond must solve within budget");
         // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
@@ -2030,7 +2321,7 @@ mod kani_proofs {
         let c_sd = (u1 as u16) + (d2 as u16) + (sh as u16);
         let c_ss = (u1 as u16) + (u2 as u16) + (sh as u16);
         let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss) as f64;
-        assert_eq!(exact_cost.levels[0].valued(), gt_min);
+        assert_eq!(exact_vals[0], gt_min);
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
@@ -2184,15 +2475,20 @@ mod kani_proofs {
 
         // Seed B&B with the `d1 + d2` DAG.
         let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
-        let seed_cost = g.price_chosen(&[n_root, n_d1, n_d2]);
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        let max_nodes = g.nodes.len();
+        let mut seed_vals = vec![0.0f64; 2];
+        flat.price_vals_into(&[n_root, n_d1, n_d2], max_nodes, &mut scratch, &mut seed_vals);
 
-        let (_, exact_cost) = extract_exact_dag_dense_core(
+        let (_, exact_vals, _) = extract_exact_dag_dense_core(
             &g,
+            &flat,
             0,
             128,
             seed_choices,
-            seed_cost,
-            |nodes| g.price_chosen(nodes),
+            seed_vals,
+            |nodes, out| flat.price_vals_into(nodes, max_nodes, &mut scratch, out),
         )
         .expect("2-level 4-class diamond must solve within budget");
 
@@ -2203,13 +2499,15 @@ mod kani_proofs {
             &[n_root, n_u1, n_d2, n_sh],
             &[n_root, n_u1, n_u2, n_sh],
         ];
-        let mut gt_best = g.price_chosen(dags[0]);
+        let mut gt_best = [0.0f64; 2];
+        flat.price_vals_into(dags[0], max_nodes, &mut scratch, &mut gt_best);
+        let mut cand = [0.0f64; 2];
         for dag in &dags[1..] {
-            let c = g.price_chosen(dag);
-            if c.cmp_exact(&gt_best) == Ordering::Less {
-                gt_best = c;
+            flat.price_vals_into(dag, max_nodes, &mut scratch, &mut cand);
+            if cmp_vals_slice(&cand, &gt_best) == Ordering::Less {
+                gt_best = cand;
             }
         }
-        assert_eq!(exact_cost.cmp_exact(&gt_best), Ordering::Equal);
+        assert_eq!(cmp_vals_slice(&exact_vals, &gt_best), Ordering::Equal);
     }
 }

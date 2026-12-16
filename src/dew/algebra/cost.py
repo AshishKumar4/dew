@@ -234,7 +234,3 @@ class Walk:
 def walk(facts: GpuTarget) -> Walk:
     """The template's tile walk's schedule over `facts` (`Walk`)."""
     return Walk(facts)
-
-
-RISK = {"log": 1.0, "sub": 1e-3}
-"""What a node of the stable proposal costs beside its time, in seconds (mirrored in `rime-algebra`)."""

@@ -2073,10 +2073,15 @@ fn validate_axes(in_rank: usize, axes: &[usize]) -> Result<(), ProofError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeptRef {
+    Inline { axes: [Option<usize>; 8], len: u8 },
+    Spill { start: usize, len: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SqSumEntry {
     root: usize,
-    kept_start: usize,
-    kept_len: usize,
+    kept: KeptRef,
     floored: bool,
     minexp: i64,
 }
@@ -2084,8 +2089,7 @@ struct SqSumEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NormEntry {
     root: usize,
-    kept_start: usize,
-    kept_len: usize,
+    kept: KeptRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2095,8 +2099,8 @@ struct SoftmaxMaxEntry {
 }
 
 /// Verified L2-norm denominator tracker (`sum(x^2, axes) + eps`, `eps > 0`) using dense
-/// SSA-var-indexed tables and a flat axis pool (pure safe sequential Rust, zero per-entry
-/// nested heap allocations, Aeneas-extractable).
+/// SSA-var-indexed tables and inline stack-allocated kept-axis arrays for rank <= 8 (with
+/// automatic spill pool for rank > 8; pure safe sequential Rust, Aeneas-extractable).
 #[derive(Debug, Clone, Default)]
 pub struct NormTrack {
     origin: Vec<Option<usize>>,
@@ -2105,7 +2109,6 @@ pub struct NormTrack {
     inv_norm: Vec<Option<NormEntry>>,
     pos_norm: Vec<Option<NormEntry>>,
     kept_pool: Vec<Option<usize>>,
-    kept_used: usize,
 }
 
 fn slices_eq_i64(a: &[i64], b: &[i64]) -> bool {
@@ -2187,8 +2190,7 @@ impl NormTrack {
             sq_sum: vec![None; num_vars],
             inv_norm: vec![None; num_vars],
             pos_norm: vec![None; num_vars],
-            kept_pool: vec![None; num_vars.saturating_mul(2)],
-            kept_used: 0,
+            kept_pool: Vec::new(),
         }
     }
 
@@ -2200,35 +2202,83 @@ impl NormTrack {
         }
     }
 
-    fn kept_slice(&self, start: usize, len: usize) -> &[Option<usize>] {
-        &self.kept_pool[start..start + len]
-    }
-
-    fn push_kept_one(&mut self, val: Option<usize>) {
-        if self.kept_used < self.kept_pool.len() {
-            self.kept_pool[self.kept_used] = val;
-        } else {
-            self.kept_pool.push(val);
+    fn kept_slice<'a>(&'a self, kept: &'a KeptRef) -> &'a [Option<usize>] {
+        match kept {
+            KeptRef::Inline { axes, len } => &axes[..(*len as usize)],
+            KeptRef::Spill { start, len } => &self.kept_pool[*start..*start + *len],
         }
-        self.kept_used += 1;
     }
 
-    fn push_kept(&mut self, slice: &[Option<usize>]) -> (usize, usize) {
-        let start = self.kept_used;
-        let needed = start.saturating_add(slice.len());
-        if needed <= self.kept_pool.len() {
+    fn store_kept(&mut self, slice: &[Option<usize>]) -> KeptRef {
+        if slice.len() <= 8 {
+            let mut axes = [None; 8];
             let mut i = 0usize;
             while i < slice.len() {
-                self.kept_pool[start + i] = slice[i];
+                axes[i] = slice[i];
                 i += 1;
             }
-            self.kept_used = needed;
+            KeptRef::Inline {
+                axes,
+                len: slice.len() as u8,
+            }
         } else {
-            self.kept_pool.truncate(self.kept_used);
+            let start = self.kept_pool.len();
             self.kept_pool.extend_from_slice(slice);
-            self.kept_used = self.kept_pool.len();
+            KeptRef::Spill {
+                start,
+                len: slice.len(),
+            }
         }
-        (start, slice.len())
+    }
+
+    fn copy_kept_from(&mut self, src: &Self, kept: KeptRef) -> KeptRef {
+        match kept {
+            KeptRef::Inline { .. } => kept,
+            KeptRef::Spill { start, len } => {
+                let dst_start = self.kept_pool.len();
+                self.kept_pool
+                    .extend_from_slice(&src.kept_pool[start..start + len]);
+                KeptRef::Spill {
+                    start: dst_start,
+                    len,
+                }
+            }
+        }
+    }
+
+    fn move_kept_ref(
+        &mut self,
+        kept: KeptRef,
+        in_shape: &[i64],
+        out_shape: &[i64],
+        broadcast_dims: Option<&[usize]>,
+    ) -> Result<Option<KeptRef>, ProofError> {
+        let kept_len = match kept {
+            KeptRef::Inline { len, .. } => len as usize,
+            KeptRef::Spill { len, .. } => len,
+        };
+        if kept_len != in_shape.len() {
+            return Ok(None);
+        }
+        if let Some(dims) = broadcast_dims
+            && out_shape.len() <= 8
+        {
+            let mut buf = [None; 8];
+            let src_slice: &[Option<usize>] = match &kept {
+                KeptRef::Inline { axes, len } => &axes[..(*len as usize)],
+                KeptRef::Spill { start, len } => &self.kept_pool[*start..*start + *len],
+            };
+            broadcast_kept_inline(src_slice, in_shape, out_shape, dims, &mut buf)?;
+            return Ok(Some(KeptRef::Inline {
+                axes: buf,
+                len: out_shape.len() as u8,
+            }));
+        }
+        let moved = {
+            let src_slice = self.kept_slice(&kept);
+            move_kept_checked(src_slice, in_shape, out_shape, broadcast_dims)?
+        };
+        Ok(moved.map(|v| self.store_kept(&v)))
     }
 
     pub fn record_lossless_cast(&mut self, src: usize, out: usize) -> Result<(), ProofError> {
@@ -2276,19 +2326,39 @@ impl NormTrack {
     ) -> Result<(), ProofError> {
         validate_axes(in_rank, axes)?;
         if let Some(Some((root, sq_minexp))) = self.squared.get(src).copied() {
-            let kept_start = self.kept_used;
-            let mut kept_len = 0usize;
-            for ax in 0..in_rank {
-                if !contains_axis(axes, ax) {
-                    self.push_kept_one(Some(ax));
-                    kept_len += 1;
+            let kept = if in_rank <= 8 {
+                let mut buf = [None; 8];
+                let mut kept_len = 0usize;
+                let mut ax = 0usize;
+                while ax < in_rank {
+                    if !contains_axis(axes, ax) {
+                        buf[kept_len] = Some(ax);
+                        kept_len += 1;
+                    }
+                    ax += 1;
                 }
-            }
+                KeptRef::Inline {
+                    axes: buf,
+                    len: kept_len as u8,
+                }
+            } else {
+                let start = self.kept_pool.len();
+                let mut kept_len = 0usize;
+                for ax in 0..in_rank {
+                    if !contains_axis(axes, ax) {
+                        self.kept_pool.push(Some(ax));
+                        kept_len += 1;
+                    }
+                }
+                KeptRef::Spill {
+                    start,
+                    len: kept_len,
+                }
+            };
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root,
-                kept_start,
-                kept_len,
+                kept,
                 floored: false,
                 minexp: if sq_minexp > out_minexp {
                     sq_minexp
@@ -2325,70 +2395,33 @@ impl NormTrack {
                 }
             }
         }
-        let move_one = |track: &mut NormTrack,
-                        kept_start: usize,
-                        kept_len: usize|
-         -> Result<Option<(usize, usize)>, ProofError> {
-            if kept_len != in_shape.len() {
-                return Ok(None);
-            }
-            if let Some(dims) = broadcast_dims
-                && out_shape.len() <= 8
-            {
-                let mut buf = [None; 8];
-                broadcast_kept_inline(
-                    track.kept_slice(kept_start, kept_len),
-                    in_shape,
-                    out_shape,
-                    dims,
-                    &mut buf,
-                )?;
-                return Ok(Some(track.push_kept(&buf[..out_shape.len()])));
-            }
-            if let Some(moved) = move_kept_checked(
-                track.kept_slice(kept_start, kept_len),
-                in_shape,
-                out_shape,
-                broadcast_dims,
-            )? {
-                return Ok(Some(track.push_kept(&moved)));
-            }
-            Ok(None)
-        };
-
         if let Some(Some(entry)) = self.sq_sum.get(src).copied()
-            && let Some((kept_start, kept_len)) =
-                move_one(self, entry.kept_start, entry.kept_len)?
+            && let Some(kept) = self.move_kept_ref(entry.kept, in_shape, out_shape, broadcast_dims)?
         {
             ensure_slot(&mut self.sq_sum, out)?;
             self.sq_sum[out] = Some(SqSumEntry {
                 root: entry.root,
-                kept_start,
-                kept_len,
+                kept,
                 floored: entry.floored,
                 minexp: entry.minexp,
             });
         }
         if let Some(Some(entry)) = self.inv_norm.get(src).copied()
-            && let Some((kept_start, kept_len)) =
-                move_one(self, entry.kept_start, entry.kept_len)?
+            && let Some(kept) = self.move_kept_ref(entry.kept, in_shape, out_shape, broadcast_dims)?
         {
             ensure_slot(&mut self.inv_norm, out)?;
             self.inv_norm[out] = Some(NormEntry {
                 root: entry.root,
-                kept_start,
-                kept_len,
+                kept,
             });
         }
         if let Some(Some(entry)) = self.pos_norm.get(src).copied()
-            && let Some((kept_start, kept_len)) =
-                move_one(self, entry.kept_start, entry.kept_len)?
+            && let Some(kept) = self.move_kept_ref(entry.kept, in_shape, out_shape, broadcast_dims)?
         {
             ensure_slot(&mut self.pos_norm, out)?;
             self.pos_norm[out] = Some(NormEntry {
                 root: entry.root,
-                kept_start,
-                kept_len,
+                kept,
             });
         }
         Ok(())
@@ -2429,8 +2462,7 @@ impl NormTrack {
         {
             let norm = NormEntry {
                 root: entry.root,
-                kept_start: entry.kept_start,
-                kept_len: entry.kept_len,
+                kept: entry.kept,
             };
             if is_rsqrt {
                 ensure_slot(&mut self.inv_norm, out)?;
@@ -2462,7 +2494,7 @@ impl NormTrack {
         } else {
             self.pos_norm.get(divisor)?.as_ref()?
         };
-        let kept = self.kept_slice(entry.kept_start, entry.kept_len);
+        let kept = self.kept_slice(&entry.kept);
         if self.canon(scaled) != entry.root
             || !slices_eq_i64(scaled_shape, out_shape)
             || !aligned_unit_axes(kept, out_shape.len())
@@ -2522,38 +2554,32 @@ impl NormTrack {
             if let Some(Some(entry)) = self.sq_sum.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                let (kept_start, kept_len) =
-                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
+                let kept = out.copy_kept_from(self, entry.kept);
                 ensure_slot(&mut out.sq_sum, inner)?;
                 out.sq_sum[inner] = Some(SqSumEntry {
                     root: mapped_root,
-                    kept_start,
-                    kept_len,
+                    kept,
                     ..entry
                 });
             }
             if let Some(Some(entry)) = self.inv_norm.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                let (kept_start, kept_len) =
-                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
+                let kept = out.copy_kept_from(self, entry.kept);
                 ensure_slot(&mut out.inv_norm, inner)?;
                 out.inv_norm[inner] = Some(NormEntry {
                     root: mapped_root,
-                    kept_start,
-                    kept_len,
+                    kept,
                 });
             }
             if let Some(Some(entry)) = self.pos_norm.get(outer).copied()
                 && let Some(mapped_root) = lookup_origin(entry.root)
             {
-                let (kept_start, kept_len) =
-                    out.push_kept(self.kept_slice(entry.kept_start, entry.kept_len));
+                let kept = out.copy_kept_from(self, entry.kept);
                 ensure_slot(&mut out.pos_norm, inner)?;
                 out.pos_norm[inner] = Some(NormEntry {
                     root: mapped_root,
-                    kept_start,
-                    kept_len,
+                    kept,
                 });
             }
         }
