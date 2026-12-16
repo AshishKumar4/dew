@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import itertools
+import json
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Pipeline
+from dew.data.sources import Files
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
@@ -43,6 +45,40 @@ def test_a_balanced_read_resumed_from_any_of_its_saved_states_gives_the_batches_
             resumed.set_state(state)
             assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 9 - at)] == (
                 whole[at:]), (read, at)
+
+
+class Rowed:
+    """A line's record made as `rows` makes a row: its index and one document of its `length` tokens."""
+
+    def __call__(self, line: dict) -> dict:
+        length = int(line["length"])
+        return {"index": np.asarray(line["index"]), "text": np.ones(8, np.int32),
+                "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32)}
+
+
+def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_both_windows_stood(tmp_path):
+    """A line file's records, which a streamed read serves by index, shuffled 6 at a time and batched with
+    a balance that reads its windows whole, both windows on one cursor (`dew.data.ordering.Windowed`):
+    saved after any of its first 12 batches (its 40 records' pass and into the next), each window part way
+    or at its end, and resumed, the read gives the batches the uninterrupted read gives after it."""
+    lines = tmp_path / "rows.jsonl"
+    lines.write_text("".join(json.dumps({"index": index, "length": (index * 5) % 8 + 1}) + "\n"
+                             for index in range(40)))
+    chain = Pipeline(Files(str(lines), format="jsonl")).map(Rowed()).shuffle(5, window=6).batch(
+        4, balance=WorkBalance(split=2, steps=2))
+    data = compile(chain, read="streamed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 12)]
+    assert set(itertools.chain(*whole)) == set(range(40))
+    for at in range(1, len(whole)):
+        with contextlib.closing(data.train(DataPartition())) as saving:
+            given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(saving, at)]
+            assert given == whole[:at], at
+            state = saving.get_state()
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            rest = itertools.islice(resumed, len(whole) - at)
+            assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
 
 
 @pytest.mark.parametrize("read", ["memory", "streamed"])
