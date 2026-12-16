@@ -763,7 +763,8 @@ def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows
     lengths = np.random.default_rng(13).integers(1, 9, 18)
     twice = Pipeline(Memory(rows(18, lengths)), name="docs").repeat(2)
     for seed in range(6):
-        written = Pipeline(Phases((twice, twice), (1, None))).batch(8, balance=WorkBalance(steps=2))
+        written = Pipeline(Phases((twice, twice), (1, None))).batch(8, drop_remainder=False,
+                                                                     balance=WorkBalance(steps=2))
         data = compile(written.shuffle(seed, window=2), read="indexed", seed=0, loading=READ)
         train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:
