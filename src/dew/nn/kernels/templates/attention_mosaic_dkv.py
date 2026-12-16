@@ -120,10 +120,10 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     resident = (family.staged_memory((holders, block_k, width), dtype, swizzle),
                 family.staged_memory((holders, block_k, value_width), dtype, swizzle))
     if whole and outputs and not after:
-        # Its output stages over its resident keys and values (`plgpu.RefUnion`): its first compute warpgroup
-        # stores once the walk's last products, the last to read them, are done (`finished`,
-        # `placed.Tcgen05Walked.walk`), whose stage a pair's width-256 keys and values each half of.
-        resident = (plgpu.RefUnion(resident, *outputs),)
+        # Its output stages, one alias group apart from each other, over its resident keys and values, the
+        # other (`plgpu.RefUnion`): its first compute warpgroup stores once the walk's last products, the
+        # last to read them, are done (`finished`, `placed.Tcgen05Walked.walk`).
+        resident = (plgpu.RefUnion(resident, tuple(outputs)),)
         outputs = []
     scoped = [*resident, *([] if after else outputs), family.load_barriers(holders),
               family.load_barriers(holders)]
@@ -908,7 +908,7 @@ def _dkv_refs(refs, treedef, leaves: int, graded: list[Kind], groups: tuple, *, 
                   for wanted in DKV_GRADS)
     if unioned:
         # Its output stages over its resident keys and values (`_dkv_allocations`' union).
-        (keys, values), *stages = refs[0]
+        (keys, values), stages = refs[0]
         held = (keys, values, *_output_stages(stages, widths=widths, vectors=vectors), *refs[1:])
         return inputs, unflattened, (dq_ref, dk_ref, dv_ref), held, keyed
     keys, values, rest = refs[0], refs[1], refs[2:]
