@@ -452,11 +452,11 @@ def test_the_walked_backward_at_width_256_holds_check_1_interpreted():
     target = generation.gpu_target("sm100")
     with generation.assumed(target):
         op, ba = _bound_backward(_sd(1, 256, 2, 256), _sd(1, 256, 1, 256), spans)
-        # Natively its dK/dV launch is priced on one CTA and over a pair (`placed.Tcgen05PairedKeys`),
-        # which no interpreted launch takes.
+        # Natively its dK/dV launch is priced on one CTA and over a pair (`placed.Tcgen05PairedKeys`, and at
+        # 64 key rows a CTA, `placed.Tcgen05PairedKeys64`), which no interpreted launch takes.
         offered = {config.dkv.family for config in op._offered(ba, target)}
         derived = op.derived(ba, target)
-    assert offered == {"tcgen05.keys", "tcgen05.keys.pair"}
+    assert offered == {"tcgen05.keys", "tcgen05.keys.pair", "tcgen05.keys.pair64"}
     assert (derived is not None and derived.family == "tcgen05.queries" and derived.columns == 1
             and derived.dkv.columns == 1 and derived.outputs), derived
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, width=256,
