@@ -142,7 +142,7 @@ def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
     # where that operand is live: its results are its live operands' cotangents in order (a norm's
     # reverse for its weight alone returns the weight's gradient first).
     live = statics[LIVE]
-    if live is not None and tuple(live)[:1] != (0,):
+    if live is not None and not (isinstance(live, tuple) and live[:1] == (0,)):
         return None
     kept = tuple(range(len(span.outvars))) if kind.kept is None else kind.kept
     placed = [(var, kept[place]) for var, place in zip(equation.outvars, places, strict=True)]
