@@ -45,11 +45,13 @@ truth's), handed to XLA's sums even where the launches are named."""
 
 ROUTED: Op[RoutedCase] = Op(
     generation.Choice.ROUTED_SUM, (Kernel('pallas', ROUTED_SUPPORTS), Kernel('xla', (), generic=True)),
-    lambda case: 'pallas' if case.whole and generation.backend() == 'gpu' else 'xla')
-"""The routed sums' selector: a token's routes' rows read at their slots and summed in route order by the
-rows' launches (`rows.gather_sum`, each output row written once by the program owning it, no atomics)
-on a GPU whose devices each hold the routes whole, else XLA's gather and reduction of the same terms: the
-routes' reverse (`routes_summed`), the combine (`moe._combined_value`) and its weights' cotangent
+    lambda case: 'xla')
+"""The routed sums' selector: XLA's gather and reduction, a token's routes' rows read at their slots and
+summed wide, no scatter; the rows' launches (`rows.gather_sum`, each output row written once by the program
+owning it, no atomics) where a call names them. A B200 timed the launches level with XLA's fusions in the
+combine's forward and the routes' reverse, and behind in the combine's reverse (433 against 355 µs): its
+weights' launch read a cotangent XLA formed apart, where XLA reduced both in its fusions. The routes'
+reverse (`routes_summed`), the combine (`moe._combined_value`) and its weights' cotangent
 (`moe._combined_pulled`)."""
 
 
