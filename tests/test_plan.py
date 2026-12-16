@@ -68,6 +68,29 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
         assert FitSearch.freed(search, "with", "without") is drop
 
 
+def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_bank():
+    """Dropping a step's narrow copies frees the casts its update makes them by (`COPIES_SCOPE`) alone: the
+    step reads each master through a cast held whole in the bank's place (`NARROW_READ`), so a miss short of
+    more than those casts is one the release cannot clear (`FitSearch.copies_short`), however large the bank
+    beside them; one the casts cover the release may clear."""
+    from types import SimpleNamespace
+
+    from dew.nn.protocols import COPIES_SCOPE
+    from dew.training.memory import LiveSet
+    from dew.training.planning import FitSearch
+
+    def short(miss: int) -> bool:
+        probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
+        search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
+        return FitSearch.copies_short(search, "start")
+
+    assert short(100), "an 800-byte bank beside 30 bytes of casts clears no 100-byte miss"
+    assert not short(20)
+
+
 def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_them():
     """A tight start's first jump, to its compute copies' release alone, misses (a GPU's step casts its
     weights whole without them): its next jump is priced from the start holding them and takes the remat place
@@ -249,13 +272,13 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
     # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), 0, None) == 600
+    assert priced(keeping, start, profile(scaled=True), None) == 600
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), 0, None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
     # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)

@@ -34,14 +34,7 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import (
-    Layout,
-    MeshSpec,
-    device_bytes,
-    explicit_axes,
-    parameter_axes,
-    placed_bytes,
-)
+from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
@@ -547,20 +540,21 @@ logits a device held and their bytes each (`dew.objectives.lm.head.HeadedObjecti
 it does not price that move."""
 
 
-def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tiled | None,
-           ratio: int = 1) -> int | None:
+def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, ratio: int = 1) -> int | None:
     """What the step at `rung` frees of the peak it held at `start`, priced over `start`'s whole schedule
     (`profile`), at `ratio` times the microbatches the profile's compile read (a microbatch's rows' buffers at
     their share, `LiveProfile.peak`): its peak less the peak of the buffers `rung` keeps (`kept_at`) with the
     logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of that call's
     whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its next-token heads
-    apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a device, in the units
-    the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose readers made a value its
-    remat saves by name inside their fusions (`Held.fused`: a short convolution fused into its projection's
-    readers at the start, which a rung saving 'conv' makes a buffer of its own) holds that value in its place,
-    made at the buffer's forward's last read and held to the buffer's end, at its share of a finer split where
-    the rows scale it by its own provenance, whole otherwise (row 15547). None where `kept_at` reads none,
-    or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or `tiled` does not price."""
+    apart); dropping the narrow copies releases no more than its schedule's buffers say, their bank's bytes
+    held again by the casts the step reads its masters through in their place (`FitSearch.copies_short`). A
+    buffer `rung` recomputes whose
+    readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution fused
+    into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own) holds
+    that value in its place, made at the buffer's forward's last read and held to the buffer's end, at its
+    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). None
+    where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or
+    `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
@@ -590,8 +584,7 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
                 return None
             added.append(Held(held, call.op_name, (), scaled=False, residual=False, trace=call.trace,
                               start=call.start, end=call.end, buffer=-1, storage=-1 - len(added)))
-    released = bank if start.narrow and not rung.narrow else 0
-    return profile.most - profile.peak(keeps, ratio, added, recomputed) + released
+    return profile.most - profile.peak(keeps, ratio, added, recomputed)
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:
@@ -2118,7 +2111,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def copies_short(self, rung: str) -> bool:
         """Would every measured split of this rung still miss after releasing its narrow copies?
-        The allocator counts their resident bank once and their temporary casts as other scratch."""
+        Dropped, they free the casts its update makes them by (`COPIES_SCOPE`) alone: their resident bank
+        goes, and the step reads each master through a cast of its own in their place (`NARROW_READ`), which
+        XLA hoists out of the layers' loop and holds whole, the bank's bytes again among the temporaries."""
         seen = False
         for probe in self.probes:
             if probe.rung_key != rung:
@@ -2126,9 +2121,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             live = self.live.get((rung, probe.split))
             if live is None or probe.headroom is None or probe.fits:
                 return False
-            bank = self.lowered[probe.split, rung].prepared.compute
-            casts = sum(size for size, op, _ in live.made if COPIES_SCOPE in op)
-            if placed_bytes(bank) + casts >= -probe.headroom:
+            if sum(size for size, op, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
                 return False
             seen = True
         return seen
@@ -2316,17 +2309,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         tiled_at = {finer: self.tiled(self.lowered.get((finer, begun))) for finer in candidates}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
-            candidate = self.lowered.get((split, begun))
-            # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
-            bank = (0 if candidate is None or candidate.prepared.compute is None
-                    else placed_bytes(candidate.prepared.compute))
             # Each split as fine as the profile's or finer, by the whole times as many microbatches. None its
             # arguments alone rule out (`ruled_out`).
             finer = [(index, finer // split) for index, finer in enumerate(candidates)
                      if finer >= split and finer % split == 0 and not self.ruled_out(finer)]
             for at, place in enumerate(places):
                 for index, ratio in finer:
-                    frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
+                    frees = priced(place, start, profile, tiled_at[candidates[index]], ratio)
                     if frees is not None and short is not None:
                         seen.add((at, index))
                     held = quotes.get((at, index))
