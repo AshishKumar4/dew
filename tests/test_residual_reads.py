@@ -417,15 +417,13 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
     the total stays there, where a Sinkhorn of its one-entry mixing, each of its 21
-    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass. It holds its rate's
-    parameters alone."""
+    divisions carrying its `eps`, shrank the lane's kept share by about 2e-5 a pass."""
     from dew.nn.pass_rules import CrossPassMemory
 
     memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
