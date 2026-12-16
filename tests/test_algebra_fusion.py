@@ -1332,6 +1332,44 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     assert gate == "per stream" or readers == ["reshape"], readers
 
 
+def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
+    """A pre-norm seam (`norms.stream_rms_normalized`, its kernel's, a residual branch beside its stream) of
+    one token's features, differentiated through its compile point (`dew.jit`) for its weight alone on a
+    compile-only B200: its reverse's first result is the weight's gradient, of the stream's own shape and no
+    stream's cotangent, so the scalar multiple of it after the reverse runs as written, never as a hook on
+    the stream's cotangent the launch would apply in its place (`hooked._spanned_pullback`: the pullback's
+    live operands)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import norms
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(x, branch, scale):
+        def loss(scale):
+            stream, normed = norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=False,
+                                                         scale_after_cast=False, fp32_statistics=True,
+                                                         implementation="pallas")
+            return jnp.sum(stream.astype(f32)) + jnp.sum(normed.astype(f32))
+
+        return jax.grad(loss)(scale) * 2.0
+
+    mesh = MeshSpec().build(compile_only_gpus("sm100", 1))
+    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
+                  for shape, dtype in (((256,), bf16), ((256,), bf16), ((256,), f32)))
+    with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
+        dew.jit(step).trace(*typed)
+    reverses = [each.arguments.arguments for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)]
+    assert reverses and not [arguments for arguments in reverses if arguments.get("cotangent")], reverses
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""
