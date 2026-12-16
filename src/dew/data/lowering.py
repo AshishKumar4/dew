@@ -2322,7 +2322,7 @@ class _Build:
         # A balanced read's maps run before its rows' work is read, which they may make (a text field).
         cut = batched_at if batch_stage.balance is not None else _elastic_cut(pipeline.stages[:batched_at])
         # Its batch and, under a ramp, the stages moving its batches kept: balanced in their delivery order.
-        moves, drop = partition.ramp and batch_stage.balance is not None, batch_stage.drop_remainder
+        moves, drop = partition.ramp and balancing.delivers(pipeline), batch_stage.drop_remainder
         placing = tuple(at for at in pipeline.after_batch
                         if moves and isinstance(pipeline.stages[at], _MOVES))
         kept = (*pipeline.stages[:cut], batch_stage, *(pipeline.stages[at] for at in placing))

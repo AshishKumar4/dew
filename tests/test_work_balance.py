@@ -552,7 +552,7 @@ def augmented(batch: dict, rng: np.random.Generator) -> dict:
     return {**batch, "augmented": np.full(len(batch["index"]), rng.integers(1, 9))}
 
 
-@pytest.mark.parametrize("case", ["taken", "kept short", "mapped"])
+@pytest.mark.parametrize("case", ["taken", "kept short", "tail taken", "mapped"])
 def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_them_as_written(case):
     """A balanced read ramped from 4 records a step (`Ramp(4, 4, 8)`: two steps of 4, then 8) through the
     steps after its batch: the order's batches the delivered order holds are those the steps leave (two of
@@ -571,6 +571,8 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
     elif case == "kept short":
         lengths = lengths[:20]
         chain = Memory(rows(20, lengths)).batch(8, drop_remainder=False, balance=balance).repeat()
+    elif case == "tail taken":
+        chain = Memory(rows(20)).repeat(1).batch(8, drop_remainder=False, balance=balance).take(3)
     else:
         chain = Memory(rows(32, lengths)).batch(8, balance=balance).random_map(augmented).shuffle(9, window=2)
     train = ramped(compile(chain, read="indexed", loading=READ), Ramp(start=4, increment=4, samples=8)).train
@@ -581,24 +583,30 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
         # The take's 16 records, two steps of 4 and one of 8, each once.
         assert [len(step) for step in given] == [4, 4, 8], given
         assert len({index for step in given for index in step}) == 16, given
-    elif case == "kept short":
-        # Two passes of 24 places: each real row twice, the short batch's 4 repeats marked twice.
-        assert [len(step) for step in given] == [4, 4, 8, 8, 8, 8, 8], given
+    elif case in ("kept short", "tail taken"):
+        # Each pass's 24 places, its short batch filled and dealt among them: each real row once a pass, the
+        # short batch's 4 repeats marked, none of the real ones it was dealt beside marked a repeat.
+        passes = 2 if case == "kept short" else 1
+        assert [len(step) for step in given] == [4, 4, 8, 8, 8, 8, 8][:1 + 3 * passes], given
         valid = np.concatenate([np.asarray(step[VALID_ROWS], bool) for step in steps])
         real = collections.Counter(np.concatenate(given)[valid].tolist())
-        assert real == dict.fromkeys(range(20), 2) and int((~valid).sum()) == 8, (real, valid)
+        assert real == dict.fromkeys(range(20), passes) and int((~valid).sum()) == 4 * passes, (real, valid)
     else:
         assert all(len(step["augmented"]) == len(step["index"]) for step in steps)
         for step in given:
             assert_strata(step, lambda index: lengths[index], 1)
 
 
-def test_an_elastic_ramped_balanced_read_drops_its_short_batch_before_its_batches_move():
-    """An elastic balanced read of 20 records in batches of 8 that drop their remainder, shuffled three at a
-    time after the batch and ramped: the short batch is dropped where the batch drops it, before the shuffle
-    moves the batches (`dew.data.balance._delivered_stream`), so the read trains the 16 records of its two
-    whole batches whatever the shuffle draws (a short batch drawn first trained its rows and dropped four of a
-    whole one)."""
+@pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
+def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
+    """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
+    ramped: its batches move whole, their short one too, through every stage after the batch
+    (`dew.data.balance._delivered_stream`). Dropping its remainder, it is dropped before the batches move,
+    so the read trains the 16 records of its two whole batches whatever the shuffle draws (a short batch
+    drawn first trained its rows and dropped four of a whole one); keeping it, a take of one batch takes one
+    of the read's batches, the short one filled with its rows' repeats, marked, whichever the shuffle draws
+    first (its rows were given row by row and batched again before the take, one batch of two)."""
+    from dew.batch import VALID_ROWS
     from dew.data.dataset import Ramp
     from dew.data.ramp import ramped
 
@@ -607,42 +615,59 @@ def test_an_elastic_ramped_balanced_read_drops_its_short_batch_before_its_batche
                for index, length in enumerate(lengths)]
     for seed in range(6):
         chain = (Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
-                 .batch(8, drop_remainder=True, balance=WorkBalance(steps=1)).shuffle(seed, window=3))
+                 .batch(8, drop_remainder=not keeps, balance=WorkBalance(steps=1)).shuffle(seed, window=3))
+        chain = chain.take(1) if keeps else chain
         train = ramped(compile(chain.elastic(), loading=READ), Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:
-            given = indices(stream, 5)
-        assert sorted(index for step in given for index in step) == list(range(16)), (seed, given)
+            steps = list(itertools.islice(stream, 5))
+        given = [index for step in steps for index in np.asarray(step["index"]).tolist()]
+        if not keeps:
+            assert sorted(given) == list(range(16)), (seed, given)
+            continue
+        valid = np.concatenate([np.asarray(step[VALID_ROWS], bool) for step in steps])
+        real = sorted(np.asarray(given)[valid].tolist())
+        assert real in (list(range(8)), list(range(8, 16)), list(range(16, 20))), (seed, given, valid)
+        assert int((~valid).sum()) == (4 if real[0] == 16 else 0), (seed, valid)
 
 
-def restarted_twice_phases():
-    """Two phases of one corpus of 24 rows, balanced and ramped from 4 records a step (the witness below)."""
+def restarted_twice_phases(*, finite: bool = False):
+    """Two phases of one corpus, balanced and ramped from 4 records a step (the witnesses below): of 24 rows
+    read pass after pass, or of 28 read once (`finite`), the second phase ending with the corpus."""
     from dew.data.dataset import Ramp
     from dew.data.pipeline import Phases
     from dew.data.ramp import ramped
 
-    lengths = np.random.default_rng(11).integers(1, 9, 24)
-    phased = [Pipeline(Memory(rows(24, lengths)), name="docs").repeat() for _ in range(2)]
+    count = 28 if finite else 24
+    lengths = np.random.default_rng(11).integers(1, 9, count)
+    corpus = Pipeline(Memory(rows(count, lengths)), name="docs")
+    phased = [corpus if finite else corpus.repeat() for _ in range(2)]
     data = compile(Pipeline(Phases(tuple(phased), (2, None))).batch(8, balance=WorkBalance(steps=1)),
                    read="memory", seed=0, loading=READ)
     return ramped(data, Ramp(start=4, increment=4, samples=8)).train
 
 
-def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_trained():
+@pytest.mark.parametrize("finite", [False, True], ids=["endless", "finite"])
+def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_trained(finite):
     """The phases below restarted at the run's step 1, in the first phase, and again at step 3, in the
     second (`PhasedStream.placed`): the first phase keeps the shift its restart opened it past, so the
     second, read again from its start, continues past the 4 rows the first trained after its restart, as it
     did after the first restart: on the stream itself, and on a fresh one restarted from the run's saved
-    position (`dew.training._fit.restarted`), as a resume whose plan changed restarts it."""
-    train = restarted_twice_phases()
+    position (`dew.training._fit.restarted`), as a resume whose plan changed restarts it. Of a corpus read
+    once, the second phase, continuing past 4 rows and not 8, holds 24 and ends with them: its end is its
+    reader's as the restart opened it (`PhasedStream.order_end`; it stopped at the unshifted reader's)."""
+    train = restarted_twice_phases(finite=finite)
     with contextlib.closing(train(DataPartition())) as stream:
         stream.set_state(stream.restarted(1))
-        whole = [sorted(step) for step in indices(stream, 3)]
+        whole = [sorted(step) for step in indices(stream, 4)]
         saved = stream.get_state()
+        if finite:
+            assert [len(step) for step in whole] == [4, 8, 8, 8], whole
+            assert len({index for step in whole for index in step}) == 28 and next(stream, None) is None
         stream.set_state(stream.restarted(3))
-        assert [sorted(step) for step in indices(stream, 2)] == whole[1:]
+        assert [sorted(step) for step in indices(stream, 3)] == whole[1:]
     with contextlib.closing(train(DataPartition())) as fresh:
         fresh.set_state(fresh.restarted(3, saved))
-        assert [sorted(step) for step in indices(fresh, 2)] == whole[1:]
+        assert [sorted(step) for step in indices(fresh, 3)] == whole[1:]
 
 
 @pytest.mark.parametrize("phased", [False, True], ids=["one order", "phases"])

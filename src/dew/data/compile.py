@@ -1672,8 +1672,8 @@ def _phased(partition: DataPartition,
     phases = [(functools.partial(global_reader, index), end) for index, end in enumerate(built)]
     return PhasedStream(phases, stop_seconds, batches=batches, staging=staging,
                         tokens=ends if tokens else None, steps=None if tokens else ends,
-                        order_records=lambda before: opened(len(phases) - 1, before, partition.ramp,
-                                                            ()).order_records)
+                        order_records=lambda before, shifts: opened(len(phases) - 1, before,
+                                                                    partition.ramp, shifts).order_records)
 
 
 class _Reads(dict[int, _Statistics]):

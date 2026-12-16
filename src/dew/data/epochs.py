@@ -12,6 +12,7 @@ import grain.python as pygrain
 from dew._records import integer
 from dew.data.analysis import ends
 from dew.data.dataset import DataPartition, Tail
+from dew.data.balance import delivers
 from dew.data.lowering import _Build, _closing
 from dew.data.mixing import Proportions
 from dew.data.pipeline import BatchStage, Mixture, Pipeline, Repeat
@@ -139,7 +140,11 @@ def order_records(train: Pipeline, build: _Build) -> int | None:
     if not count:
         # No batch to place: the read refuses an order of none, as it reads.
         return 0
-    sizes = pygrain.MapDataset.range(count).map(lambda index: stage.size if index < whole else short)
+    # A ramped balance dealing its batches as delivered fills a short one as the read fills one, its rows
+    # marked, so each holds its whole size wherever it goes (`dew.data.balance.Filled`).
+    filled = delivers(train)
+    sizes = pygrain.MapDataset.range(count).map(lambda index: stage.size if index < whole or filled
+                                                else short)
     placed = build.placed(sizes, train, DataPartition(), train.after_batch, counted=False)
     if not len(placed):
         return 0

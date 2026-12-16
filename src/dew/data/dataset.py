@@ -1633,7 +1633,7 @@ class PhasedStream(Cursored):
                                                        GlobalReader], int | None]],
                  stop_seconds: float, *, batches: Sequence[int], staging: PhaseStaging | None = None,
                  tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
-                 order_records: Callable[[tuple[int, ...]], int | None] | None = None):
+                 order_records: Callable[[tuple[int, ...], tuple[int, ...]], int | None] | None = None):
         ends = [end for _, end in phases]
         if len(batches) != len(phases):
             raise ValueError(f"phases need one batch each: {len(phases)} phases and {len(batches)} batches")
@@ -1662,10 +1662,9 @@ class PhasedStream(Cursored):
         # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
         self._steps = None if steps is None else tuple(steps)
         self._ramped = False
-        # The records the last phase's order holds, opened past the ends of the phases before it, where it
-        # ends (`order_end`): read once a ramp fixes those ends (`ramp`); None where it runs on.
+        # The records the last phase's order holds, opened past the ends of the phases before it and the
+        # shifts their restarts opened them past, where it ends (`order_end`); None where it runs on.
         self._order_records = order_records
-        self._last_records: int | None = None
 
     def ramp(self, stages: Sequence[Stage]) -> None:
         """End each phase after its steps as a batch ramp's `stages` cut them (`Ramp.stages`): at the records
@@ -1691,9 +1690,6 @@ class PhasedStream(Cursored):
         self._ramped, self._ramp = True, tuple(stages)
         for index in range(len(self._open)):
             self._stream(index)
-        last = len(self._open) - 1
-        self._last_records = (None if self._order_records is None else
-                              self._order_records(tuple(end for end in self._ends[:last] if end is not None)))
 
     @property
     def stages(self) -> tuple[Stage, ...]:
@@ -1979,12 +1975,15 @@ class PhasedStream(Cursored):
         self._records -= skip
 
     def order_end(self) -> int | None:
-        """The run's count where its last phase's order ends under a ramp (`ramp`): past the ends of the
-        phases before it and the records a restart opened it past (`_shift`); None where it runs on."""
-        if self._last_records is None:
-            return None
+        """The run's count where its last phase's order ends under a ramp (`ramp`): its records as the plan
+        its reader is opened by reads them, past the ends of the phases before it and the shifts restarts
+        opened each past (`_opened`), and past its own shift; None where it runs on."""
         last = len(self._open) - 1
-        return self._start(last) + self._shift(last) + self._last_records
+        if self._order_records is None or not self._ramped:
+            return None
+        before = tuple(end for end in self._ends[:last] if end is not None)
+        records = self._order_records(before, tuple(self._shift(index) for index in range(last)))
+        return None if records is None else self._start(last) + self._shift(last) + records
 
     def placed(self, records: int, saved: bytes | None = None) -> bytes:
         """This run's position on the step clock where its progress has read `records` records, the phase
