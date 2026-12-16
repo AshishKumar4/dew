@@ -87,12 +87,7 @@ from dew._files import is_uri, write_atomically
 from dew._records import JSON, duration, json_value, record, share, text
 from dew.batch import PARAMETER_ROOTS, Variables, under_roots
 from dew.checkpoints import _host
-from dew.checkpoints._handlers import (
-    CODEC,
-    ORDERED_DIRECTORIES,
-    CompressionSpec,
-    _handler,
-)
+from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
 from dew.checkpoints._packed import _stored, _stored_template, _unstored

@@ -12,7 +12,6 @@ from orbax.checkpoint.checkpoint_manager import AsyncOptions
 
 from dew.checkpoints.submesh import SubmeshArrays
 
-
 REPLICA_SLICE_BYTES = 1 << 20
 """The least a replica writes of an array whose copies the save's devices hold (Orbax's
 `min_slice_bytes_for_replica_parallel`); a smaller one is written whole by one replica. Orbax's standard
