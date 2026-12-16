@@ -648,7 +648,8 @@ def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_
     records = [{"index": np.asarray(index), "length": np.asarray(length)}
                for index, length in enumerate(lengths)]
     for seed in range(4 if moved else 1):
-        chain = (Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
+        # The bound reads the 20 records once (`examples=20`).
+        chain = (Pipeline(Memory(records)).filter(kept).map(texted)
                  .batch(8, drop_remainder=False, balance=WorkBalance(steps=1)))
         chain = chain.shuffle(seed, window=3) if moved else chain
         data = compile(chain.elastic(), loading=READ, examples=20)
