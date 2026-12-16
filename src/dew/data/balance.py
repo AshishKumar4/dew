@@ -22,7 +22,29 @@ import numpy as np
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows
-from dew.data.pipeline import WorkBalance
+from dew.data.ordering import read_ahead
+from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
+
+
+def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
+    """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
+    the first token field of the last pack before the batch, or of the packed source's, else the default."""
+    if balance.field is not None:
+        return balance.field
+    packs = [stage for stage in pipeline.stages[:pipeline.batch_at] if isinstance(stage, Pack)]
+    if packs:
+        return packs[-1].fields[0]
+    if isinstance(pipeline.source, PackedLayout):
+        return pipeline.source.packed_layout()[0].fields[0]
+    return TOKEN_FIELDS[0]
+
+
+def dealt(rows: int, balance: WorkBalance | None) -> int:
+    """`rows`, a share's rows a step, which a balance deals evenly among its microbatches."""
+    if balance is not None and rows % balance.split:
+        raise ValueError(f"a balance deals a share's {rows} rows a step among {balance.split} microbatches "
+                         "evenly; give a batch whose share splits so")
+    return rows
 
 
 def row_work(row: Batch, field: str) -> int:
@@ -102,17 +124,10 @@ class _WorkBalancedIterator(pygrain.DatasetIterator[Batch]):
         self._ahead: list[Batch] = []
         self._ended = self._exhausted = False
 
-    def _read_ahead(self, count: int) -> None:
-        while count > 0 and not self._ended:
-            try:
-                self._ahead.append(next(self._rows))
-            except StopIteration:
-                self._ended = True
-            count -= 1
-
     def _fill(self) -> None:
         """The window from its start, its rows read whole (those read ahead first) and put in order."""
-        self._read_ahead(self._size - len(self._ahead))
+        if not self._ended:
+            self._ended = read_ahead(self._rows, self._ahead, self._size - len(self._ahead))
         rows, self._ahead = self._ahead, []
         self._following = None if self._ended else self._rows.get_state()
         works = [row_work(row, self._field) for row in rows]
@@ -129,8 +144,8 @@ class _WorkBalancedIterator(pygrain.DatasetIterator[Batch]):
                 raise StopIteration
         given = self._window[self._given]
         self._given += 1
-        if self._following is not None:
-            self._read_ahead(1)
+        if self._following is not None and not self._ended:
+            self._ended = read_ahead(self._rows, self._ahead, 1)
         if self._given == len(self._window):
             # The window given whole: the next starts where it ended, none where the parent ended in it.
             self._exhausted = self._following is None

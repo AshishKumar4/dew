@@ -113,7 +113,6 @@ from dew.data.pipeline import (
     MEMBER,
     MEMBERS,
     POSITION,
-    TOKEN_FIELDS,
     Artifact,
     Batched,
     BatchedGroups,
@@ -134,7 +133,6 @@ from dew.data.pipeline import (
     Mixture,
     Native,
     Pack,
-    PackedLayout,
     Pipeline,
     Prefetch,
     RandomMap,
@@ -146,7 +144,6 @@ from dew.data.pipeline import (
     Stage,
     TokenSplit,
     Windows,
-    WorkBalance,
     Workers,
     accounts,
     allocation,
@@ -463,27 +460,6 @@ def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
     stages or those a memory read ran as it held its rows (`_written`), so each count waits for its
     example's every window (`dew.data.completion`)."""
     return counting and cuts(_written(pipeline.source, pipeline.stages[:at]))
-
-
-def _work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
-    """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
-    the first token field of the last pack before the batch, or of the packed source's, else the default."""
-    if balance.field is not None:
-        return balance.field
-    packs = [stage for stage in pipeline.stages[:pipeline.batch_at] if isinstance(stage, Pack)]
-    if packs:
-        return packs[-1].fields[0]
-    if isinstance(pipeline.source, PackedLayout):
-        return pipeline.source.packed_layout()[0].fields[0]
-    return TOKEN_FIELDS[0]
-
-
-def _dealt(rows: int, balance: WorkBalance | None) -> int:
-    """`rows`, a share's rows a step, which a balance deals evenly among its microbatches."""
-    if balance is not None and rows % balance.split:
-        raise ValueError(f"a balance deals a share's {rows} rows a step among {balance.split} microbatches "
-                         "evenly; give a batch whose share splits so")
-    return rows
 
 
 def _reach(pipeline: Pipeline, at: int) -> int | None:
@@ -2276,9 +2252,9 @@ class _Build:
         if self.training and (balance := batch_stage.balance) is not None:
             # Each block of the share's rows in its balanced order, by index (`WorkBalancedRows`): a resume
             # seeks into its batches as the run read them.
-            from dew.data.balance import WorkBalancedRows
+            from dew.data.balance import WorkBalancedRows, dealt, work_field
 
-            rows = WorkBalancedRows(rows, balance, _dealt(size, balance), _work_field(balance, pipeline))
+            rows = WorkBalancedRows(rows, balance, dealt(size, balance), work_field(balance, pipeline))
         batches = rows.batch(size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn))
         if not drop and fill:
             # A pool's shares of a global order that ends step together, a share past the order's last
@@ -2327,10 +2303,10 @@ class _Build:
         balance = pipeline.fixed_batch.balance
         if not self.training or balance is None:
             return rows
-        from dew.data.balance import WorkBalanced
+        from dew.data.balance import WorkBalanced, dealt, work_field
 
-        field = _work_field(balance, pipeline)
-        _dealt(batch // shares, balance)
+        field = work_field(balance, pipeline)
+        dealt(batch // shares, balance)
         if not _completes(pipeline, pipeline.batch_at, self.counting(pipeline)):
             return WorkBalanced(rows, balance, batch, field, shares=shares)
         units = Numbered(rows, reach=_reach(pipeline, pipeline.batch_at))
