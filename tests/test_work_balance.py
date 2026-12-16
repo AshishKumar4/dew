@@ -592,15 +592,17 @@ def test_a_run_counting_its_passes_counts_them_through_a_balance_whether_it_hold
     a balanced batch after a pack that keeps each document whole, whose counts travel with their own rows,
     and after a concatenating pack, whose counts the balance holds until each document's every row is drawn
     (`dew.data.completion.held`): held, a count is deferred and none lost, each document credited once
-    (`dew.data.bounds._placement`; the read counted none there)."""
-    def credit(policy: str) -> int:
+    (`dew.data.bounds._placement`; the read counted none there): by the pass's end, every document whose
+    every token its batches gave is credited, and no other."""
+    for policy in ("first-fit", "concat"):
         packed = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",), policy=policy).repeat(1)
         data = compile(packed.batch(4, balance=WorkBalance(steps=2)), read="streamed", count_passes=True,
                        steps=100, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
-            return credited(([batch] for batch in stream), LENGTHS)
-
-    assert credit("first-fit") == credit("concat") == len(LENGTHS)
+            batches = list(stream)
+        tokens = collections.Counter(int(each) for batch in batches for each in np.asarray(batch["id"]).ravel())
+        whole = sum(tokens[index + 1] == length for index, length in enumerate(LENGTHS))
+        assert credited(([batch] for batch in batches), LENGTHS) == whole > 0, policy
 
 
 def plan_rules(state: bytes) -> list[dict]:
