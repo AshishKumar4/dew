@@ -802,7 +802,7 @@ def _row_kernels() -> dict:
     rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
     return {
         "norm": (norm, (rows, weight(256)), (2, None)),
-        "seam": (joined(fused_seam(1e-6, jnp.bfloat16, False, False)),
+        "seam": (joined(fused_seam(1e-6, jnp.bfloat16, offset=False, after_cast=False)),
                  (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
         "injected": (joined(fused_injected(1e-6, jnp.bfloat16)),
                      (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)), (3, 2, None, None)),
@@ -821,8 +821,8 @@ def _row_kernels() -> dict:
 def plain_portable(x, scale):
     """The plain norm in XLA (`rms_norm`'s portable path): its rows over their root mean square times the
     weight, rounded once."""
-    return rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, fp32_statistics=True,
-                          implementation="xla")
+    return rms_normalized(x, scale, 1e-6, jnp.bfloat16, scale_offset=False, scale_after_cast=False,
+                          fp32_statistics=True, implementation="xla")
 
 
 @pytest.mark.mesh(devices=2)
@@ -878,7 +878,7 @@ def _summed_across(kernel: str, at: int, operands) -> tuple | None:
         return np.full(operands[at].shape, 8 * np.sqrt(operands[0].shape[-1]) * factor), 8
     if kernel != "blend" or at not in (1, 2):
         return None
-    lanes, mixing, rate, total = (np.abs(np.asarray(each, np.float64)) for each in operands)
+    lanes, mixing, _, total = (np.abs(np.asarray(each, np.float64)) for each in operands)
     lane_sums = np.moveaxis(lanes.sum(-1), 0, -1)  # each lane's features summed, `[..., lanes]`
     if at == 1:
         return np.abs(1 - np.asarray(operands[2], np.float64))[..., None] * lane_sums[..., None, :], \

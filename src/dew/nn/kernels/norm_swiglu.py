@@ -850,18 +850,8 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     if collapse is not None and branch is not None:
         raise ValueError("a norm's reverse reads its rows collapsed from streams or injected with a branch, "
                          "not both")
-    # The hook as its op holds it (`tuning.KernelOp.prepared`), its dtypes its source's (`_Cotangent`).
-    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
-    if stated is not None and not isinstance(stated, _Cotangent):
-        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
-    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
     collapsed = collapse is not None
-    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
-            stated is not None and len(sides) != len(side_dtypes)) or (
-            len(side_parts) != (len(sides) if collapsed else 0)):
-        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
-                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
-                         f"hook {cotangent}")
+    side_dtypes, dx_dtype = _hook_dtypes(cotangent, sides, stored_as, side_parts, collapsed=collapsed)
     parts, x_dtype = 1 if collapse is None else collapse.shape[1], x.dtype
     width, narrow = x.shape[1] // parts, dy.dtype
     reverse = functools.partial(_reverse_terms, narrow=narrow, after_cast=after_cast or rounded,
@@ -950,6 +940,24 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
+def _hook_dtypes(cotangent, sides: tuple, stored_as: tuple[str, ...], side_parts: tuple[str | None, ...], *,
+                 collapsed: bool) -> tuple[tuple[str, ...], str | None]:
+    """A norm reverse's cotangent hook's side dtypes and the dtype its consumers read the cotangent in
+    (`_Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`), `((), None)` for none. Refused
+    (ValueError) where its `sides`, their roles on collapsed rows (`side_parts`) or its outputs
+    (`stored_as`) are not its own."""
+    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
+    if stated is not None and not isinstance(stated, _Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
+    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
+            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0):
+        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
+                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
+                         f"hook {cotangent}")
+    return side_dtypes, dx_dtype
+
+
 def _typed(backward, parameters: int = 0):
     """`backward(saved, operands, cotangents)` with each operand's cotangent of the operand's varying type and
     dtype: summed over each manual axis it varies over and its operand does not (a weight replicated in a
@@ -966,7 +974,9 @@ def _typed(backward, parameters: int = 0):
         gradients, fused = (made[0], made[1]) if hooked else (made, None)
         # The first cotangent as its consumers read it: its own, or theirs where the launch stores only
         # theirs (a collapsed norm's).
-        first = gradients[0] if not hooked or gradients[0] is not None else fused[0]
+        first = gradients[0]
+        if first is None and fused:
+            first = fused[0]
         if hooked and excess_axes(first, operands[0]):
             # The first cotangent a sum over manual axes still to take, which consumers of each device's
             # partial would read unsummed: they run as written, after the sum.
@@ -1339,8 +1349,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         dpre = jnp.sum(streams.astype(jnp.float32) * read[..., None, :], axis=-1)
         return dstreams, dpre, None if scale is None else jnp.zeros_like(scale), ()
     sides, roles = ((), ()) if hook is None else _laid_sides(hook, streams.shape, parts=True)
-    cotangent = None if hook is None else _Cotangent(hook.fn, jnp.dtype(streams.dtype).name, tuple(
-        jnp.dtype(side.value.dtype).name for side in hook.sides))
+    cotangent = None if hook is None or hook.fn is None else _Cotangent(
+        hook.fn, jnp.dtype(streams.dtype).name,
+        tuple(jnp.dtype(side.value.dtype).name for side in hook.sides))
     dstreams, _, dpre, partial, *fused = _RMS_BACKWARD(
         streams.reshape(rows, parts * width), scale, None, mean_square, dy.reshape(rows, width),
         None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts), sides,
