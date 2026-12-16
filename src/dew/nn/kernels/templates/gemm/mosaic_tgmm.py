@@ -422,7 +422,7 @@ def _tgmm_declared(lhs, rhs, groups, shape: tuple[int, int, int], dtype, k_major
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'walk', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared', 'stated', 'beside', 'epilogue', 'formed', 'ranges'))
+                      'registers', 'shared', 'stated', 'beside', 'epilogue', 'formed', 'ranges', 'slots'))
 def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_dtype, formed=None,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False, ranges: int = 1,
