@@ -307,14 +307,14 @@ def test_a_runs_implicit_best_is_kept_as_its_model_alone_once_past_its_latest(tm
 
 
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):
-    """A published ranking protects the whole state even when a cadence keeps only weights."""
+    """A published ranking of the whole state protects it even when a cadence keeps only weights."""
     from dew.checkpoints import Keep
 
     keep = Keep(latest=0, every=2, weights_only=True)
     run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
                   checkpoints=Checkpoints(str(tmp_path / "run"), keep=keep))
     run.fit(dataset(train=Ending), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-            validation=two_suites())
+            validation=two_suites(), best=Best("near/loss", mode="min"))
     (kept,) = Checkpoints(str(tmp_path / "run")).kept()
     assert (kept.step, kept.kind, kept.ranked_by) == (2, "state", "near/loss")
 
