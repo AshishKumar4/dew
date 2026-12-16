@@ -114,7 +114,7 @@ def _ranged(launched) -> set:
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True)])
+@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True), (8, False)])
 def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, parts, weighted):
     """A product of rows `[rows, parts * depth]` whose prologue sums its `parts` column ranges (weighted by a
     row vector each, or not), dense and grouped, its value and every gradient (the rows', the matrix's, each
@@ -133,9 +133,7 @@ def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, par
 @INTERPRETS
 def test_sixteen_streams_summed_into_a_product_hold_check_1():
     """No cap on the ranges: sixteen streams summed into a dense product, on whichever route an sm90's
-    selector takes, its value and gradients on par with the streams split and summed (check 1). A launch
-    holds what its planner admits: an sm90's 64-deep bf16 steps hold four ranges' tiles in a consumer's 240
-    registers, not six (each range's tile 32 more), so XLA's program takes sixteen."""
+    selector takes, its value and gradients on par with the streams split and summed (check 1)."""
     _held_with_gradients(16, None, None)
 
 
@@ -293,7 +291,8 @@ def _kernel_gradient_case(rows: int, streams: int, depth: int, width: int) -> Ke
 
 
 @pytest.mark.parametrize(("name", "cases", "expected"), [
-    pytest.param("sm90", (_step_case(8192, 4, 1024, 1024), _kernel_gradient_case(8192, 4, 1024, 128)),
+    pytest.param("sm90", (_step_case(8192, 4, 1024, 1024), _kernel_gradient_case(8192, 4, 1024, 128),
+                          _step_case(8192, 8, 512, 1024)),
                  {grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm}, marks=lowers("sm90")),
     pytest.param("sm100", (_step_case(8192, 4, 1024, 1024), _kernel_gradient_case(8192, 4, 1024, 128)),
                  {grouped_matmul.MosaicGmm, grouped_matmul.MosaicTgmm}, marks=lowers("sm100")),
@@ -301,12 +300,13 @@ def _kernel_gradient_case(rows: int, streams: int, depth: int, width: int) -> Ke
                  marks=lowers("sm103"))])
 def test_a_parted_projections_launches_lower_reading_each_range_where_it_lies(name, cases, expected):
     """A step of a projection of four weighted streams of 1024 summed (8192 rows, 1024 columns), and a kernel
-    gradient of four streams by 128 columns, compiled for a compile-only `name`: no compile refuses a launch
-    of ranges (a spill, `report.refused`), the forward's and the kernel gradient's each reading its four
+    gradient of four streams by 128 columns (on sm90 a step of eight streams of 512 too, each range's tile
+    read at its first use, `hooks.lazily_called`), compiled for a compile-only `name`: no compile refuses a
+    launch of ranges (a spill, `report.refused`), the forward's and the kernel gradient's each reading its
     ranges where they lie (on sm100 and sm103 the kernel gradient's prologue its rewriting role's,
     `mosaic_tgmm._role_prologue`)."""
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
         records = compile_mosaic_kernels(list(cases), name)
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
-    ranged = {type(each.op) for each in compiled if each.arguments.arguments["hooks"].ranges == 4}
+    ranged = {type(each.op) for each in compiled if each.arguments.arguments["hooks"].ranges > 1}
     assert ranged == expected, (ranged, expected)

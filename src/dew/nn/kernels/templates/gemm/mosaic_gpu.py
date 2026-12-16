@@ -108,7 +108,7 @@ from dew.nn.kernels.templates.gemm.chained import (
     guarded_walk,
     walked_again,
 )
-from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
+from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, lazily_called, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     Walk,
     alike,
@@ -1942,11 +1942,19 @@ def _gmm_prefetch(family: mosaic.Family, matrices: dict, rows, transpose_rhs: bo
 def _transformed(prologue, axes_of: tuple, mine: jax.Array, tiles_of: dict, halved: str, half) -> jax.Array:
     """Dew: `mine`, this warpgroup's half of a stage read into registers, transformed by the prologue on its
     side tiles (`tiles_of`, by operand) cut to the same half along the `halved` launch axis, a side operand by
-    group's at each of its rows (`axes.by_rows`), in the stage's dtype."""
+    group's at each of its rows (`axes.by_rows`), each read where the prologue first uses it
+    (`hooks.lazily_called`: a sum of many ranges holds a few of their tiles at once), in the stage's dtype."""
     rows = mine.shape[0]
-    cut = [axes.by_rows(tiles_of[i].at[axes.placed(axes.held(side_axes), {halved: half})][...], side_axes,
-                        rows) for i, side_axes in enumerate(axes_of)]
-    return prologue(mine, *cut).astype(mine.dtype)
+
+    def cut(ref, side_axes) -> tuple:
+        def read(value):
+            return axes.by_rows(value, side_axes, rows)
+
+        return jax.eval_shape(read, jax.ShapeDtypeStruct(ref.shape, ref.dtype)), lambda: read(ref[...])
+
+    loads = tuple(cut(tiles_of[i].at[axes.placed(axes.held(side_axes), {halved: half})], side_axes)
+                  for i, side_axes in enumerate(axes_of))
+    return lazily_called(prologue, mine, loads).astype(mine.dtype)
 
 
 def _rewritten(family: mosaic.Issuer, prologue, axes_of: tuple, mine, tiles_of: dict, halved: str,

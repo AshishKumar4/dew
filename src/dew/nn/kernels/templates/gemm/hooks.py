@@ -117,6 +117,51 @@ def launch_parts(prologue, rows, sides: tuple, axes_of: tuple, gather=None) -> t
             prologue.parts)
 
 
+def lazily_called(fn, first, loads: tuple):
+    """`fn(first, *values)`, each of `loads` (`(aval, load)`: a value's abstract type and the call reading it)
+    read where `fn`'s program first uses it, not before the call: a prologue's side tiles each loaded from
+    shared memory at its first use, so a sum of many ranges holds a few of them at once (`held_tiles`)."""
+    closed = jax.make_jaxpr(fn)(first, *(aval for aval, _ in loads))
+    jaxpr = closed.jaxpr
+    env = dict(zip(jaxpr.constvars, closed.consts, strict=True)) | {jaxpr.invars[0]: first}
+    pending = {var: load for var, (_, load) in zip(jaxpr.invars[1:], loads, strict=True)}
+
+    def read(var):
+        if isinstance(var, jax_core.Literal):
+            return var.val
+        if var in pending:
+            env[var] = pending.pop(var)()
+        return env[var]
+
+    for eqn in jaxpr.eqns:
+        subfuns, params = eqn.primitive.get_bind_params(eqn.params)
+        with eqn.ctx.manager:
+            out = eqn.primitive.bind(*subfuns, *map(read, eqn.invars), **params)
+        env.update(zip(eqn.outvars, out if eqn.primitive.multiple_results else (out,), strict=True))
+    (result,) = map(read, jaxpr.outvars)
+    return result
+
+
+def held_tiles(fn, operands: tuple) -> int:
+    """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
+    tiles) holds at once, each from its first use (`lazily_called`'s loads; the tile from the start) or its
+    definition to its last use: what a launch's registers hold of a prologue's tiles."""
+    jaxpr = jax.make_jaxpr(fn)(*operands).jaxpr
+    shape, ends = operands[0].shape, len(jaxpr.eqns)
+    tiled = {var for var in (*jaxpr.invars, *(out for eqn in jaxpr.eqns for out in eqn.outvars))
+             if getattr(var.aval, 'shape', None) == shape}
+    first, last = {jaxpr.invars[0]: 0}, {}
+    for at, eqn in enumerate(jaxpr.eqns):
+        for var in eqn.invars:
+            if isinstance(var, jax_core.Var):
+                first.setdefault(var, at)
+                last[var] = at
+        first.update((out, at) for out in eqn.outvars)
+    last.update((var, ends) for var in jaxpr.outvars if isinstance(var, jax_core.Var))
+    spans = [(first[var], last.get(var, first[var])) for var in tiled if var in first]
+    return max((sum(start <= at <= end for start, end in spans) for at in range(ends + 1)), default=1)
+
+
 @dataclasses.dataclass(frozen=True)
 class StatedEpilogue:
     """An epilogue `fn` stating the consumers it computes (`consumers`, `consumer_form`: read off the program
