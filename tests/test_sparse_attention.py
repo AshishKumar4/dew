@@ -336,6 +336,7 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     from kernel_compile import Expected, compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import TRITON_TARGET, custom_calls, triton_kernels
     from dew.nn.kernels.templates import compiling
@@ -362,16 +363,21 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
         for mesh in (split, heads):
             assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", mesh)) == {"packed_bits": 1}
         # Two Auto data replicas beside an Explicit tensor axis (each argument replicated, two rows), and
-        # beside an Explicit fsdp axis splitting the batch (four rows): each launch on a device's one row.
+        # beside an Explicit fsdp axis splitting the batch (four rows): each launch on a device's one row,
+        # the rows placed as the attention reads its words, the layout's batch axes in its order.
         devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
-        for axis, rows, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
+        for axis, rows, placed, batch in (("tensor", 2, PartitionSpec(), "data"),
+                                          ("fsdp", 4, PartitionSpec("fsdp"), ("data", "fsdp"))):
             mixed = Mesh(devices, ("data", axis), axis_types=(AxisType.Auto, AxisType.Explicit))
+            given = tuple(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
+                          for arg in selection(rows))
             # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
             # alone, which names no device to lower for.
             with compiling_for("sm103", mixed), jax.set_mesh(mixed):
-                lowered = jax.jit(packed).trace(*(
-                    jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
-                    for arg in selection(rows))).lower()
+                traced = jax.jit(packed).trace(*given)
+                lowered = traced.lower()
+            maps = [eq for eq in programs.equations(traced.jaxpr.jaxpr) if eq.primitive.name == "shard_map"]
+            assert [eq.params["in_specs"][0][0] for eq in maps] == [batch], (axis, maps)
             calls = [call for call in custom_calls(lowered) if call.target == TRITON_TARGET]
             assert [call.operands[0][0] for call in calls] == [1], (axis, calls)
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
