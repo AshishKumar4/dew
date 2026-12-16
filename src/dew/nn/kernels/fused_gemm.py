@@ -890,8 +890,12 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
     split = (Refusal('scalar_prefetch', "the producer reads scalar prefetch") if prefetch
              else _split(producer, values))
     if isinstance(split, Widened):
-        # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`).
-        return split.base, {}, None, split.dtype
+        # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`): the
+        # launch's own stage, its selector's to take and report as a staged one's is, so a pass weighing the
+        # region reads its prologue as the kernel's (`Analysis.prologue`); in XLA where the run names it.
+        if _stage(PROLOGUE, split) is not None:
+            return split.base, {}, None, split.dtype
+        return fusion(), {}, None, None
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
         split = Refusal('gathered', "a gathered product's producer runs in its tokens' order, its derivative "
                                     "the tokens' routes summed")

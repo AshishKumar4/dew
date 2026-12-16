@@ -471,6 +471,28 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
                                   np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
+def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_product():
+    """A router's logits (`x.astype(fp32)` of bf16 rows held in batch and sequence axes, times an fp32 matrix
+    at the highest precision) through the algebra's fusion pass: the region holding the widening as its
+    prologue is taken, its widening the launch's own stage (`fused_gemm._prologue`'s `Widened`, reported as
+    the prologue's), so each launch reads the rows at their own dtype, one part against the matrix's three.
+    A B300 census's region of the widening went untaken, its stage unreported, the region without it written
+    with fp32 rows split three ways (58 GB a step, row 17085)."""
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def logits(x, w):
+        return jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+
+    shapes = (jax.ShapeDtypeStruct((4, 512, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2048, 256), jnp.float32))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.make_jaxpr(algebra.rewritten(logits, kernels=True))(*shapes)
+    rows = [(each.arguments.arguments["tokens"].shape, each.arguments.arguments["tokens"].dtype)
+            for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert rows == [((2048, 2048), jnp.bfloat16)] * 3, rows
+
+
 def test_a_region_reading_8_bit_rows_widened_multiplies_them_as_its_program_does():
     """Rows an 8-bit float widens to fp32 before a region's product are no widening its product reads at
     their own dtype (an 8-bit float's products scaled launches of their own take): the region runs them as
