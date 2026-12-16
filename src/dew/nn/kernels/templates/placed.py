@@ -445,15 +445,18 @@ class Tcgen05Placed(Tcgen05Rings):
 
     def stored(self, parts, views, *, smem, wait: bool = True) -> None:
         # Sums kept past the walk (`walks.Kept`), each in turn, read out a swizzle tile of columns at a time
-        # in the epilogue's layout (`STORED`), taken by their scale in registers (`stored_row`) into `smem`,
-        # and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where it is
-        # narrower), avoiding a full TMEM write-back and re-read; every other part as a register family's.
+        # in the epilogue's layout (`STORED`; one taking no view of its columns whole, in its own,
+        # `Accumulator.whole`, its stage holding it), taken by their scale in registers (`stored_row`) into
+        # `smem`, and stored a stage of columns at a time (the whole where `smem` holds them, sub-tiled where
+        # it is narrower), avoiding a full TMEM write-back and re-read; every other part as a register
+        # family's.
         if not any(isinstance(part, walks.Kept) for part in parts):
             return super().stored(parts, views, smem=smem, wait=wait)
         dtype, stage = smem.dtype, smem.shape[1]
-        read = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
+        tile = min(stage, swizzling.swizzle_columns(dtype, swizzling.swizzle_for(dtype, stage)))
         for index, (kept, view) in enumerate(zip(parts, views, strict=True)):
             acc = kept.acc
+            read = tile if acc.whole is None else acc.shape[1]
             for column in range(0, acc.shape[1], stage):
                 if wait or index or column:
                     # The stage's last copy out read before it is written again.
@@ -1168,28 +1171,6 @@ class Tcgen05PairedKeys64(Tcgen05PairedKeys):
             plgpu.async_store_tmem(sums.acc.ref, plgpu.layout_cast(
                 jnp.zeros(sums.acc.shape, jnp.float32), sums.acc.whole))
         plgpu.commit_tmem()
-
-    def stored(self, parts, views, *, smem, wait: bool = True) -> None:
-        # Sums kept past the walk (`walks.Kept`), each read whole in its collective layout (its tensor memory
-        # takes no view of its columns), taken by its scale and stored through `smem` whole: the launch's
-        # epilogue stage a key block's every column (`attention_mosaic_dkv`'s, over its resident keys and
-        # values once the walk's products are done); every other part as `Tcgen05Walked`'s.
-        if not any(isinstance(part, walks.Kept) for part in parts):
-            return super().stored(parts, views, smem=smem, wait=wait)
-        for index, (kept, view) in enumerate(zip(parts, views, strict=True)):
-            if wait or index:
-                # The stage's last copy out read before it is written again.
-                plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-            value = self.read(kept.acc)
-            plgpu.wait_load_tmem()
-            if kept.scale is not None:
-                value = kept.scale(value, 0)
-            smem[...] = value.astype(smem.dtype)
-            plgpu.commit_smem()
-            plgpu.copy_smem_to_gmem(smem, view)
-        if wait:
-            plgpu.wait_smem_to_gmem(0)
-        return None
 
 
 class Tcgen05QueriesFirst(Tcgen05Walked):
