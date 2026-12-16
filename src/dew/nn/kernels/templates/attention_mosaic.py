@@ -5,7 +5,7 @@ import collections
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
 import jax
@@ -152,6 +152,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.kernels.templates.attention_mosaic_registers import (
     BackwardRegisters,
     ForwardRegisters,
+    over_cap,
     prologue_columns,
     staged_prologue_for,
 )
@@ -1622,11 +1623,6 @@ def _forward_call(query: jax.Array, key: jax.Array, value: jax.Array, spans: Key
     return op, args
 
 
-def _over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
-    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more than its model's cap."""
-    return any(registers > model.cap(1) for _, registers, model in launches)
-
-
 class _LaunchScope(NamedTuple):
     """One backward launch's role (`dq` vs `dkv`), layout, effective tiles, and shared-memory scope."""
 
@@ -1847,7 +1843,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
         """The configs tcgen05's walked placements take for the call (`walked_layouts`), a CTA's and a pair's
         where one fits, which `derived` prices: the fused keys-first launch at the widest fitting query step,
-        else two at the widest walks their registers hold (`_over_cap`; else the narrowest), fewest shares."""
+        else two at the widest walks their registers hold (`over_cap`; else the narrowest), fewest shares."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1885,7 +1881,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for walked in extents for step in steps)
             first = next((config for config in configs if self.takes(ba, config, target)), None)
             taken = [c for c in dkv_launch.narrower(first, extents, steps) if self.takes(ba, c, target)]
-            return next((c for c in taken if not _over_cap(self._launch_models(ba, c, target))),
+            return next((c for c in taken if not over_cap(self._launch_models(ba, c, target))),
                         taken[-1] if taken else first)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
@@ -2028,14 +2024,22 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
                      ) -> tuple[int, float] | None:
+        """Its launches' price (`launches_priced`) and XLA's sum past a dK/dV launch's copies a query head."""
+        if (priced := self.launches_priced(ba, config, target)) is None or self.query_only:
+            return priced
+        with generation.assumed(target):
+            return priced[0], priced[1] + dkv_launch.summed_heads_seconds(config, self.score_kinds,
+                                                                           ba.arguments, target)
+
+    def launches_priced(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
+                        ) -> tuple[int, float] | None:
         """Price `config`'s backward launches on `target` as `(rank, seconds)`, or None if uncountable: rank 0
-        priced, 1 holding work `target` prices none of, 2 a launch past its register cap (`_over_cap`)."""
-        if ba.arguments["score_params"]:
-            return None
+        priced, 1 holding work `target` prices none of, 2 a launch past its register cap (`over_cap`)."""
         operands = tuning.shapes(ba.args)
         hookless = self._hookless(score_slopes=(0, 0), score_reads=(False, False))
         with generation.assumed(target):
-            if not (found := backward_price_work(hookless, ba, operands, config, target, DQ_KERNEL)):
+            if ba.arguments["score_params"] or not (
+                    found := backward_price_work(hookless, ba, operands, config, target, DQ_KERNEL)):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
@@ -2051,9 +2055,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             total = sum(cost.launch_seconds(work, programs, target, warps=warps, serial=serial[dq], resident=(
                 residency[dq] if held is None else max(1, min(residency[dq], held))))
                 for dq, work, programs, held, warps in found)
-            if not self.query_only:
-                total += dkv_launch.summed_heads_seconds(config, self.score_kinds, ba.arguments, target)
-        return 2 if _over_cap(launches) else int(unpriced), total
+        return 2 if over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
         return dkv_launch.dq_reader_planned(config, ba.arguments["query"], target)
@@ -2156,7 +2158,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         want_residing = not dq.products_overlap and (dq.budgets_registers or dq.programs(1) >= 2)
         # The accurate form's dQ launch carries its keyed sums beside dQ's, the ranking's widest tiles past
         # its cap by kilobytes of spill each compile refuses (an H100's width 128 at 128 x 64: 11456 B, then
-        # 3376 B a column share), so it walks to the first config its launches' models hold (`_over_cap`),
+        # 3376 B a column share), so it walks to the first config its launches' models hold (`over_cap`),
         # its first legal one where none does; the fast form ranks alone (`ranks_alone`).
         want_held = self.accurate and dq.budgets_registers
         first_fit: BackwardTiles | None = None
@@ -2166,7 +2168,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             if not fits(config):
                 return False
             if ((not want_residing or self.resident(ba, config, target) >= 2)
-                    and not (want_held and _over_cap(self._launch_models(ba, config, target)))):
+                    and not (want_held and over_cap(self._launch_models(ba, config, target)))):
                 return True
             if first_fit is None:
                 first_fit = config

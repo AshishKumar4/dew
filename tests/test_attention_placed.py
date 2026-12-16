@@ -716,7 +716,7 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
 def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):
     """A width-128 training backward fused over a pair of CTAs, at its derived dQ reader budgets (152 / 72 /
     128) and at a rung past them (`HELD_PAIR`, 152 / 56 / 152): the register model its admission and pricing
-    read (`_launch_models`: `_over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
+    read (`_launch_models`: `over_cap`, residency) holds its dK/dV launch's compute warpgroups at the share
     its kernel moves them to beside its reader and its lowered warpgroup (`dq_reader_budget`), not a
     quarter-weight reader's beside the least; its residency's model (`resident_model`, which deepening and
     config preference read) its lowered warpgroup's too."""

@@ -936,15 +936,15 @@ def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
 
 
 @pytest.mark.parametrize("tokens", [2048, 4096])
-def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(monkeypatch, tokens):
+def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(tokens):
     """A B200's full width-128 training backward (32 query heads over 8): a dK/dV launch whose key heads'
     CTAs fall short of its 148 multiprocessors (2048 tokens: the pair's 64 two-CTA clusters, the one-CTA
     walk's 128 CTAs) takes its query heads apart and writes a copy of dK and dV each, which XLA sums past
-    it, so its price (`MosaicBackward.price_config`) is its launches' and that pass's, its copies read and
-    its key heads' sums written at the device's rate; one whose CTAs fill them (4096 tokens: 128 pairs, 256
-    CTAs, and 256 one-CTA programs) walks each key head's group and sums it in its walk, its price its
-    launches' alone. A fused launch walking its queries first, which runs no dK/dV launch of its own, adds
-    none."""
+    it, so its price (`MosaicBackward.price_config`) is its launches' (`launches_priced`) and that pass's,
+    its copies read and its key heads' sums written at the device's rate; one whose CTAs fill them (4096
+    tokens: 128 pairs, 256 CTAs, and 256 one-CTA programs) walks each key head's group and sums it in its
+    walk, its price its launches' alone. A fused launch walking its queries first, which runs no dK/dV
+    launch of its own, adds none."""
     from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
 
     q, k = _sd(1, tokens, 32, 128), _sd(1, tokens, 8, 128)
@@ -958,11 +958,7 @@ def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(mon
         assert folded.queries_first, folded
         assert dkv_launch.summed_heads_seconds(folded, op.score_kinds, ba.arguments, target) == 0.0
         priced = [op.price_config(ba, config, target) for config in configs]
-        # Each config's launches alone, priced with no pass past them.
-        monkeypatch.setattr(dkv_launch, "summed_heads_seconds", lambda *_: 0.0)
-        launched = [op.price_config(ba, config, target) for config in configs]
+        launched = [op.launches_priced(ba, config, target) for config in configs]
     moved = sum(4 * tokens * heads * 2 * 128 for heads in (32, 8))
     passed = moved / target.memory_rate + target.fixed_seconds if tokens == 2048 else 0.0
-    assert [rank for rank, _ in priced] == [rank for rank, _ in launched], (priced, launched)
-    assert [seconds for _, seconds in priced] == pytest.approx(
-        [seconds + passed for _, seconds in launched], rel=1e-9), (priced, launched)
+    assert priced == [(rank, seconds + passed) for rank, seconds in launched], (priced, launched)
