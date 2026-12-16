@@ -498,6 +498,92 @@ def _stepped(layer, sizes, salt: int) -> None:
                         f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
 
 
+def narrowed_product(x, w):
+    """A product of bf16 operands into float32 sums, narrowed to bf16 by its one reader."""
+    return jnp.einsum("rk,ck->rc", x, w, preferred_element_type=jnp.float32).astype(jnp.bfloat16)
+
+
+def batch_summed_product(x, y):
+    """A batched product of bf16 operands into float32 sums, summed over its batch and narrowed to bf16 (a
+    transposed batched product's weight gradient)."""
+    return jnp.einsum("brk,brc->bkc", x, y, preferred_element_type=jnp.float32).sum(0).astype(jnp.bfloat16)
+
+
+@pytest.mark.parametrize(("layer", "truth", "sizes", "salt"), [
+    (narrowed_product, lambda x, w: jnp.einsum("rk,ck->rc", x, w), ((64, 96), (48, 96)), 17001),
+    (batch_summed_product, lambda x, y: jnp.einsum("brk,brc->kc", x, y), ((2, 64, 32), (2, 64, 48)), 17002)],
+    ids=["narrowed", "batch summed"])
+def test_a_product_xla_runs_takes_its_one_readers_batch_sum_and_narrowing(layer, truth, sizes, salt):
+    """A product the pass leaves to XLA, its float32 sums of bf16 operands read by one sum over its batch
+    dimension and one narrowing to bf16 (each XLA's kernel of its own beside a cuBLAS call, the custom-call
+    boundaries' census), is written at the compile point as one JAX dot: the batch dimension contracted in it
+    and its result stored in bf16 from its own preset's float32 sums (`programs.own_preset`); it holds check 1
+    against the program as written."""
+    from contract_support import normal_drawn
+    from jax.extend.core import jaxpr_as_fun
+    from reference_error import assert_as_exact
+
+    program = algebra.rewritten_program(jax.make_jaxpr(layer)(*(
+        jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in sizes)))
+    assert _dot_stages(program) == [("dot_general", "bfloat16")], _dot_stages(program)
+
+    rewritten = jaxpr_as_fun(program)
+
+    def wide(*operands):
+        return truth(*(each.astype(jnp.float64) for each in operands))
+
+    assert_as_exact(jax.jit(lambda *operands: rewritten(*operands)[0]), jax.jit(layer),
+                    normal_drawn(salt, *sizes, dtype=jnp.bfloat16),
+                    f"{layer.__name__} under the pass", seeds=8, truth_fn=wide)
+
+
+def _dot_stages(program) -> list[tuple[str, str]]:
+    """Each product, sum and convert `program` runs, with the dtype it makes, in order."""
+    from dew.algebra.forms import aval
+    from dew.nn.programs import equations
+
+    return [(equation.primitive.name, str(aval(equation.outvars[0]).dtype))
+            for equation in equations(program.jaxpr)
+            if equation.primitive in (jax.lax.dot_general_p, jax.lax.reduce_sum_p,
+                                      jax.lax.convert_element_type_p)]
+
+
+def test_a_narrowed_products_tangent_past_the_pass_rounds_its_sum_once():
+    """A narrowed product rewritten as it traces (`algebra.rewritten`: a JVP outside it differentiates the
+    rewritten program) keeps its float32 sums and their one rounding: its tangent's two products are summed
+    in float32 and rounded once, 1.015625 x 1.046875 - 1.0625 = 3/4096, where each product rounded to bf16
+    first sums to zero."""
+    x, w = (jnp.zeros((2, 2), jnp.bfloat16).at[0, 0].set(value) for value in (1.0, 1.046875))
+    dx, dw = (jnp.zeros((2, 2), jnp.bfloat16).at[0, 0].set(value) for value in (1.015625, -1.0625))
+    _, tangent = jax.jvp(algebra.rewritten(narrowed_product, kernels=True), (x, w), (dx, dw))
+    assert float(tangent[0, 0]) == 3 / 4096, tangent
+
+
+@pytest.mark.parametrize("kept", ["accurate forms", "explicit batch"])
+def test_a_batch_summed_products_sum_is_contracted_by_the_runs_forms_and_placement(kept):
+    """A batch-summed product at the compile point (`algebra.rewritten_program`) keeps its batch sum as
+    written under the accurate forms, which reorder no sums (docs/design/algebra.md §1.4); its batch split on
+    an Explicit mesh's axis on both operands, the batch contracted in its dot lands its sums where the sum
+    placed them (JAX asks a split contraction's placement), its type the program's own."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding
+
+    if kept == "accurate forms":
+        shapes = tuple(jax.ShapeDtypeStruct(size, jnp.bfloat16) for size in ((2, 64, 32), (2, 64, 48)))
+        with generation.run_precision(Numerics(forms="accurate")):
+            program = algebra.rewritten_program(jax.make_jaxpr(batch_summed_product)(*shapes))
+        assert ("reduce_sum", "float32") in _dot_stages(program), _dot_stages(program)
+        return
+    mesh = AbstractMesh((2,), ("data",), axis_types=(AxisType.Explicit,))
+    placed = NamedSharding(mesh, P("data", None, None))
+    shapes = (jax.ShapeDtypeStruct((2, 64, 32), jnp.bfloat16, sharding=placed),
+              jax.ShapeDtypeStruct((2, 64, 48), jnp.bfloat16, sharding=placed))
+    with jax.sharding.use_abstract_mesh(mesh):
+        written = jax.make_jaxpr(batch_summed_product)(*shapes)
+        program = algebra.rewritten_program(written)
+    assert not [stage for stage in _dot_stages(program) if stage[0] == "reduce_sum"], _dot_stages(program)
+    assert program.out_avals == written.out_avals, (program.out_avals, written.out_avals)
+
+
 def momentum_updates(rate, *leaves):
     """An optimizer's update of three leaves written a leaf at a time, as `jax.tree.map` writes it: each
     leaf's moment decayed and its gradient added, its parameter moved against the moment by the rate every
@@ -1407,6 +1493,30 @@ def test_a_neighbour_costing_the_launch_a_program_stays_outside_it():
             jax.jit(algebra.rewritten(one_float32_term, kernels=True)).trace(x, w, term)
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), [
             (route.choice, route.kernel) for route in found]
+
+
+def test_a_declined_regions_equations_are_named_by_the_decision_that_left_them():
+    """Under `region_names.named_decisions()`, a projection's float32 term on an H100 whose call names XLA's
+    for a product's epilogue (its launch the template's) keeps each equation of the epilogue in a name scope
+    naming that decision, `region[epilogue.xla]`, which a compiled program's op names carry past every
+    enclosing call (the custom-call boundaries' census joins its rows by it); outside it, no equation's names
+    change. One jit traced and one program rewritten at the compile point under it, outside it and under it
+    again each name as their own block asks: JAX's caches and the pass's bodies key it."""
+    from dew.algebra import region_names
+
+    x, w = jax.ShapeDtypeStruct((2048, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((2560, 9216), jnp.bfloat16)
+    term = jax.ShapeDtypeStruct((2048, 9216), jnp.float32)
+    stepped = jax.jit(algebra.rewritten(one_float32_term, kernels=True))
+    closed = jax.make_jaxpr(one_float32_term)(x, w, term)
+    with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="xla"):
+        for named in (True, False, True):
+            with region_names.named_decisions() if named else contextlib.nullcontext():
+                programs = (stepped.trace(x, w, term).jaxpr, algebra.rewritten_program(closed))
+            for program in programs:
+                scopes = [str(equation.source_info.name_stack) for equation in program.jaxpr.eqns
+                          if equation.primitive in (jax.lax.add_p, jax.lax.convert_element_type_p)]
+                assert scopes and all(("region[epilogue.xla]" in scope) == named for scope in scopes), (
+                    named, scopes)
 
 
 @lowers("sm90")
