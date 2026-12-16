@@ -47,7 +47,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             operands: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
             turns_walk: Callable | None = None, gathered: Gathered | None = None,
-            gathered_dtypes: tuple = (None, None),
+            gathered_dtypes: tuple = ((), ()),
             fits: Callable[[int, int], bool] | None = None, placed: dict | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
@@ -66,8 +66,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     `hooked`, whether a column-local epilogue's hook computes them, its tile read out a chunk at a time
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
     launch's operands' bytes and decoded forms its tiles are priced by (`_step_seconds`), else `dtype`'s;
-    `gathered_dtypes`, the dtype of each operand's elements its gathered rings fill (the left's, the
-    right's; None where none), a unit of each step its tiles are priced by (`pricing.step_seconds`');
+    `gathered_dtypes`, each operand's gathered streams' element dtypes (the left's, the right's, one a
+    stream its rings fill; none where ungathered), a unit of each step its tiles are priced by
+    (`pricing.step_seconds`');
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
     at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
