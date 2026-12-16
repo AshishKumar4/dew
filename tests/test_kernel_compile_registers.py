@@ -127,8 +127,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
         assert unread["tmem"] is None and "tensor memory columns" in unread["unread"]
         assert kc.mosaic_failures([{**record, "tmem_limit": 512, "kernels": [unread]}])
 
-    estimate = {clean.traced: "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, "
-                               "tmem_collective_scratch_cols=0)"}
+    estimate = {clean.traced: (1024, 0)}
     missing = {r.kind: r for r in kc.reports(estimate, [clean])}
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
@@ -240,13 +239,13 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     """Force a cold build. Compare the executable's own report to an independent verbose assembly."""
     native, = kc.cuda_builds()
     paths = []
-    assemble = kc._ptxas_cubin
+    assemble = kc._assembled
 
     def counted(ptx, generation, ptxas):
         paths.append(ptxas)
         return assemble(ptx, generation, ptxas)
 
-    monkeypatch.setattr(kc, "_ptxas_cubin", counted)
+    monkeypatch.setattr(kc, "_assembled", counted)
     monkeypatch.setattr(compile_evidence, "read", lambda _: None)
     monkeypatch.setattr(compile_evidence, "write", lambda *_: None)
     kc._assembly.cache_clear()

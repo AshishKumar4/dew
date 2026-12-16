@@ -2,13 +2,14 @@
 assembled the same programs train after train, 3.7 hours of attention's alone).
 
 A Mosaic GPU kernel's evidence is what JAX's CUDA build's ptxas says of its PTX and makes of it, and what
-nvdisasm lists of that: ptxas's report, the cubin and the listing. Each is a function of the PTX text, the
-target, ptxas's mode and the two tools' versions alone, so it is kept in the shared test cache
-(tools/armada/records.py's store, under `PREFIX`) by the digest of exactly those (`key`), as raw tool output:
-every check reads it afresh each run (the gate's reading of a report, a binary's SASS rules), so a change to a
-check judges kept evidence again without assembling, and only what ptxas or nvdisasm would say anew is made. A
-red is kept as faithfully as a green: a report of a refusal is evidence too. A run with no cache configured,
-or one that cannot reach it, assembles.
+nvdisasm lists of that: ptxas's report as Mosaic GPU reads it (`jax.extend.mosaic_gpu.assembly_report`:
+its entry's registers, its spilled bytes, its notes of a loss), the cubin, or its refusal, and the listing.
+Each is a function of the PTX text, the target, ptxas's mode and the two tools' versions alone, so it is kept
+in the shared test cache (tools/armada/records.py's store, under `PREFIX`) by the digest of exactly those
+(`key`), as the tools stated it: every check reads it afresh each run (the gate's reading of a report's
+notes, a binary's SASS rules), so a change to a check judges kept evidence again without assembling, and
+only what ptxas or nvdisasm would say anew is made. A red is kept as faithfully as a green: a refusal is
+evidence too. A run with no cache configured, or one that cannot reach it, assembles.
 """
 
 import base64
@@ -32,7 +33,7 @@ from dew._files import written_once
 
 records = load("records", "tools/armada")
 
-SCHEMA = 1
+SCHEMA = 2
 """The form of a kept evidence's body: a change to it takes the next, so no reader reads another's."""
 PREFIX = f"{records.CACHE_PREFIX}/compile-evidence/"
 """Where the test cache keeps compile evidence, beside rows' records."""
@@ -76,10 +77,15 @@ WRITES = Publications()
 
 
 class Evidence(NamedTuple):
-    """What ptxas said of a kernel's PTX (`text`), the cubin it made (None where it took none) and nvdisasm's
-    listing of it (None where it made none, or no disassembler is installed)."""
+    """What ptxas said of a kernel's PTX (`assembly_report`'s: the registers its entry runs at and the bytes
+    it spilled, each None where ptxas states none of one entry, and its notes of a loss as (code, message)),
+    the cubin it made, or why it made none (`refusal`, its error), and nvdisasm's listing of the cubin (None
+    where it made none, or no disassembler is installed)."""
 
-    text: str
+    registers: int | None
+    spilled: int | None
+    notes: tuple[tuple[str, str], ...]
+    refusal: str | None
     cubin: bytes | None
     listing: str | None
 
@@ -122,22 +128,35 @@ def write(key: str, body: Callable[[], dict]) -> None:
         WRITES.put(key, token, json.dumps(body()).encode())
 
 
+def _count(value: object) -> bool:
+    """Whether `value` is a kept count: null or a non-negative integer (a boolean none)."""
+    return value is None or (type(value) is int and value >= 0)
+
+
 def _read(found: object) -> Evidence | None:
     """A kept body read, None (a miss, made again) where it is not this schema's whole form: an object of
-    this schema, ptxas's report a string, its cubin present as null (a refusal, kept as one) or as strict
-    base64, and nvdisasm's listing present as null or a string, none beside a refusal (14494: a body missing
-    its cubin read as a kept refusal, and one whose cubin did not decode failed the gate)."""
-    if not (isinstance(found, dict) and found.get("schema") == SCHEMA and isinstance(found.get("text"), str)
-            and "cubin" in found and "listing" in found):
+    this schema, ptxas's registers and spilled bytes each null or a count, its notes a list of [code,
+    message] strings, and either a refusal (a string, no cubin, no listing) or its cubin as strict base64 and
+    nvdisasm's listing null or a string (14494: a body missing its cubin read as a kept refusal, and one whose
+    cubin did not decode failed the gate)."""
+    if not (isinstance(found, dict) and found.get("schema") == SCHEMA
+            and {"registers", "spilled", "notes", "refusal", "cubin", "listing"} <= found.keys()):
         return None
-    cubin, listing = found["cubin"], found["listing"]
+    registers, spilled, notes = found["registers"], found["spilled"], found["notes"]
+    refusal, cubin, listing = found["refusal"], found["cubin"], found["listing"]
+    if not (_count(registers) and _count(spilled) and isinstance(notes, list)
+            and all(isinstance(note, list) and len(note) == 2 and all(isinstance(part, str) for part in note)
+                    for note in notes)):
+        return None
+    stated = tuple(tuple(note) for note in notes)
+    if refusal is not None:
+        refused = isinstance(refusal, str) and cubin is None and listing is None
+        return Evidence(registers, spilled, stated, refusal, None, None) if refused else None
     if listing is not None and not isinstance(listing, str):
         return None
-    if cubin is None:
-        return Evidence(found["text"], None, None) if listing is None else None
     if not (isinstance(cubin, str) and len(cubin) % 4 == 0 and BASE64.fullmatch(cubin)):
         return None
-    return Evidence(found["text"], base64.b64decode(cubin, validate=True), listing)
+    return Evidence(registers, spilled, stated, None, base64.b64decode(cubin, validate=True), listing)
 
 
 def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
@@ -147,7 +166,9 @@ def evidence(stated_key: str, made: Callable[[], Evidence]) -> Evidence:
     fresh = made()
     def body():
         cubin = None if fresh.cubin is None else base64.b64encode(fresh.cubin).decode()
-        return {"schema": SCHEMA, "text": fresh.text, "listing": fresh.listing, "cubin": cubin}
+        return {"schema": SCHEMA, "registers": fresh.registers, "spilled": fresh.spilled,
+                "notes": [list(note) for note in fresh.notes], "refusal": fresh.refusal, "cubin": cubin,
+                "listing": fresh.listing}
 
     write(stated_key, body)
     return fresh

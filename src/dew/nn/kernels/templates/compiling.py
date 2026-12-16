@@ -12,7 +12,6 @@ import importlib
 import itertools
 import json
 import logging
-import re
 import threading
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
@@ -701,16 +700,16 @@ def price_settings() -> tuple[contextvars.ContextVar, ...]:
     return _FOR_DEVICES, _KERNELS_READ
 
 
-SETTLED_MARK = "__settled"
-"""The mark a kernel's name carries where it reads operands ahead of its wait (`bodies.settled`), each by its
-place among its call's operands (`settled_mark`), which its compiled call keeps in its module: what
-`settled_reads` checks."""
-_SETTLED_READ = re.compile(rb"__settled((?:_[0-9]+)+)__l[0-9a-f]{10}")
+SETTLED = "dew_settled"
+"""The frontend attribute a kernel's call declares the operands it reads ahead of its wait in
+(`bodies.settled`), each by its place among its call's operands, comma-separated (`settled_declared`), which
+its compiled call keeps: what `settled_reads` checks."""
 
 
-def settled_mark(places: Sequence[int]) -> str:
-    """The mark (`SETTLED_MARK`) of a kernel reading its call's operands at `places` ahead of its wait."""
-    return SETTLED_MARK + "".join(f"_{place}" for place in places)
+def settled_declared(places: Sequence[int]) -> dict[str, str]:
+    """The frontend attribute (`SETTLED`) a kernel's call reading its operands at `places` ahead of its wait
+    declares them in; none where it reads none so."""
+    return {SETTLED: ",".join(map(str, places))} if places else {}
 
 
 class SettledWritten(ValueError):
@@ -720,7 +719,7 @@ class SettledWritten(ValueError):
 
 def settled_reads(compiled: jax.stages.Compiled) -> None:
     """Refuses (`SettledWritten`) `compiled` where a kernel reading an operand ahead of its wait
-    (`settled_mark`) reads one that comes into the program other than as an entry parameter, through
+    (`settled_declared`) reads one that comes into the program other than as an entry parameter, through
     bitcasts, tuple elements, calls and a while loop's state it carries unchanged alone, that no output
     aliases nor donation takes: XLA may write a value a trace held unchanged before the kernel reads it (a
     layout's copy, a collective resharding it, an output over its parameter), and a launch reading before its
@@ -781,10 +780,10 @@ def settled_reads(compiled: jax.stages.Compiled) -> None:
     for each in instructions.values():
         if each.opcode != "custom-call" or each.custom_call_target != "mosaic_gpu_v2":
             continue
-        for marked in {found.group(1) for found in _SETTLED_READ.finditer(each.backend_config)}:
-            for place in map(int, marked.split(b"_")[1:]):
-                source = parameter(each.operand_ids[place])
-                if source is None or source in written:
-                    how = "computes" if source is None else f"writes over (parameter {source})"
-                    raise SettledWritten(f"{each.name} reads its operand {place} ahead of its wait, which "
-                                         f"the program {how}")
+        declared = dict(each.frontend_attributes.map).get(SETTLED)
+        for place in map(int, declared.split(",") if declared else ()):
+            source = parameter(each.operand_ids[place])
+            if source is None or source in written:
+                how = "computes" if source is None else f"writes over (parameter {source})"
+                raise SettledWritten(f"{each.name} reads its operand {place} ahead of its wait, which "
+                                     f"the program {how}")

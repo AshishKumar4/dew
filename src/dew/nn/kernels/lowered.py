@@ -11,6 +11,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import jax
 import jax.experimental.mosaic.gpu as mgpu
@@ -484,7 +485,7 @@ def _commit(operation: ir.Operation) -> tuple[ir.Value, ir.Value | None] | None:
 
 def unsynced_commits(module: bytes) -> list[str]:
     """Each tensor-core commit that can pass another warp's wait on the same barrier."""
-    return mosaic_launch(module)[1]
+    return mosaic_launch(module).unsynced
 
 
 def mosaic_grid(module: bytes) -> tuple[int, int, int]:
@@ -511,14 +512,42 @@ def mosaic_grid(module: bytes) -> tuple[int, int, int]:
     return x, y, z
 
 
-def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
-    """Read the typed launch allocation and the commit hazards from one Mosaic module.
-    An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
+class MosaicLaunch(NamedTuple):
+    """What one Mosaic module states of its launch (`mosaic_launch`)."""
+
+    allocated: int | None
+    """The dynamic shared memory its launch allocates, None where it states no constant size."""
+    unsynced: list[str]
+    """Each tensor-core commit that can pass another warp's wait on its barrier."""
+    scratch: int | None
+    """The shared memory scratch a Pallas lowering estimated it allocates (`mosaic_gpu.smem_scratch_bytes`),
+    barriers apart; None where its module states none (a kernel built without Pallas)."""
+    columns: int | None
+    """The tensor memory columns that estimate allocates, its collective scratch's beside its own
+    (`mosaic_gpu.tmem_scratch_cols`, `mosaic_gpu.tmem_collective_scratch_cols`); None where it states none."""
+
+
+def _stated_scratch(kernel: ir.Module) -> tuple[int | None, int | None]:
+    """The shared memory bytes and tensor memory columns a Pallas lowering states `kernel`'s scratch at, as
+    integers on its module (`mgpu.core.SCRATCH_ATTRS`, which its compiled kernel's record keeps), each None
+    where the module states none."""
+    attributes = kernel.operation.attributes
+    stated = {name: ir.IntegerAttr(attributes[f"mosaic_gpu.{name}"]).value
+              for name in mgpu.core.SCRATCH_ATTRS if f"mosaic_gpu.{name}" in attributes}
+    columns = (stated["tmem_scratch_cols"] + stated["tmem_collective_scratch_cols"]
+               if {"tmem_scratch_cols", "tmem_collective_scratch_cols"} <= stated.keys() else None)
+    return stated.get("smem_scratch_bytes"), columns
+
+
+def mosaic_launch(module: bytes) -> MosaicLaunch:
+    """Read the typed launch allocation, the scratch its lowering states and the commit hazards from one
+    Mosaic module. An array scratch estimate excludes the allocation for barriers. A tensor-core commit can
     pass a wait when the warpgroup does not synchronize after waiting. Check each warp's own
     paths, including conditional arms, loop back edges and callee arguments."""
     kernel = mgpu.deserialized(module)
     found: list[str] = []
     with kernel.context:
+        scratch, columns = _stated_scratch(kernel)
         functions = _functions(kernel)
         launches: list[tuple[str, gpu.LaunchOp]] = []
         commits = False
@@ -537,7 +566,7 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
         if len(launches) == 1 and (size := launches[0][1].dynamicSharedMemorySize) is not None:
             allocated = _value(size, None)
         if not commits:
-            return allocated, []
+            return MosaicLaunch(allocated, [], scratch, columns)
         for name, launch in launches:
             sizes = [_value(size, None)
                      for size in (launch.blockSizeX, launch.blockSizeY, launch.blockSizeZ)]
@@ -558,7 +587,7 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
                           f"warpgroup sync between"
                           for barrier in sorted(walk.unsynced, key=str)
                           if any(_aliases(barrier, each) for each in shared)]
-    return allocated, found
+    return MosaicLaunch(allocated, found, scratch, columns)
 
 
 @dataclass(frozen=True)
