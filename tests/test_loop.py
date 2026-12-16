@@ -1701,14 +1701,14 @@ def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints
     (`spanned.recomputed_pass`), each `[sub-blocks, rows, length, width]`, where it kept them on the device
     whatever the rung offloaded."""
     from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.nn.programs import equations, shape_of
     from dew.nn.residuals import Residual
 
     params, loss = _spanned_step(RematPolicy(offload=(Residual.GATED_PRODUCT,)), remat=True)
-    program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
-    moved = [shape_of(var) for eqn in equations(program)
-             if eqn.primitive.name == "device_put" and "pinned_host" in str(eqn.params) for var in eqn.invars]
-    assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in moved), moved
+    # What the step's linearization keeps for its backward, each residual where it lies.
+    kept = jax.eval_shape(lambda params: jax.linearize(loss, params)[1], params)
+    hosted = [leaf.shape for leaf in jax.tree.leaves(kept)
+              if jax.typeof(leaf).memory_space != jax.memory.Space.Device]
+    assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
 
 
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
