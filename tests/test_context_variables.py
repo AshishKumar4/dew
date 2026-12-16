@@ -35,7 +35,6 @@ UNSTATED = frozenset({
     "dew.interop.torchax_fallback._REACH",
     "dew.interop.torchax_fallback._SEAM",
     "dew.lora._PLANNING",
-    "dew.lora._SELECTED",
     "dew.nn.inspection._COMPONENT",
     "dew.nn.inspection._DISCOVERING",
     "dew.nn.inspection._LIVE",
