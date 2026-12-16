@@ -14,6 +14,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
+from dew.nn.programs import on_first_read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -103,18 +104,47 @@ class Parted:
         return self.fn(*jnp.split(rows, self.parts, axis=-1), *sides)
 
 
-def launch_parts(prologue, rows, sides: tuple, axes_of: tuple, gather=None) -> tuple:
+def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
     """A launch's prologue, side operands, their axes and its rows' column ranges (`Hooks.ranges`) from a
     call's: a `Parted` prologue's tile function, its rows' further ranges its first side operands (`rows`
     itself, the array the launch reads, at `('rows', 'depth')`, each read at its range by the launch), of
-    rows read where they lie (no `gather` table); any other prologue's as given, one range."""
+    rows read where they lie (gathered ones' operand formed apart, `gemm._gemm`, `gemm._gemm_t`); any other
+    prologue's as given, one range."""
     if not isinstance(prologue, Parted):
         return prologue, tuple(sides), tuple(axes_of), 1
-    if gather is not None:
-        raise ValueError("rows in column ranges are read where they lie: a launch gathers none")
     further = prologue.parts - 1
     return (prologue.fn, ((rows,) * further) + tuple(sides), (('rows', 'depth'),) * further + tuple(axes_of),
             prologue.parts)
+
+
+def lazily_called(fn, first, loads: tuple):
+    """`fn(first, *values)`, each of `loads` (`(aval, load)`: a value's abstract type and the call reading it)
+    read where `fn`'s program first uses it, not before the call (`on_first_read`): a prologue's side
+    tiles each loaded from shared memory at its first use, so a sum of many ranges holds a few of them at
+    once (`held_tiles`)."""
+    closed = jax.make_jaxpr(fn)(first, *(aval for aval, _ in loads))
+    (formed,) = on_first_read(closed.jaxpr, closed.consts, (first,), [load for _, load in loads])
+    return formed
+
+
+def held_tiles(fn, operands: tuple) -> int:
+    """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
+    tiles) holds at once, each from its first use (`lazily_called`'s loads; the tile from the start) or its
+    definition to its last use: what a launch's registers hold of a prologue's tiles."""
+    jaxpr = jax.make_jaxpr(fn)(*operands).jaxpr
+    shape, ends = operands[0].shape, len(jaxpr.eqns)
+    tiled = {var for var in (*jaxpr.invars, *(out for eqn in jaxpr.eqns for out in eqn.outvars))
+             if getattr(var.aval, 'shape', None) == shape}
+    first, last = {jaxpr.invars[0]: 0}, {}
+    for at, eqn in enumerate(jaxpr.eqns):
+        for var in eqn.invars:
+            if isinstance(var, jax_core.Var):
+                first.setdefault(var, at)
+                last[var] = at
+        first.update((out, at) for out in eqn.outvars)
+    last.update((var, ends) for var in jaxpr.outvars if isinstance(var, jax_core.Var))
+    spans = [(first[var], last.get(var, first[var])) for var in tiled if var in first]
+    return max((sum(start <= at <= end for start, end in spans) for at in range(ends + 1)), default=1)
 
 
 @dataclasses.dataclass(frozen=True)
