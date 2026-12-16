@@ -374,10 +374,13 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
     placing = [at for at in pipeline.after_batch if isinstance(pipeline.stages[at], _MOVES)]
     batched = _as_iter(rows, build.loading).batch(size, drop_remainder=drop, batch_fn=list)
     # Whole batches, so the batches the stages move hold their rows, and their marks, wherever they go.
-    rows = gx.FlatMapIterDataset(batched if drop else batched.map(_Filled(size)), _Rows(size))
+    placed = batched if drop else batched.map(_Filled(size))
     holds = [build.held(pipeline, at) for at in placing if isinstance(pipeline.stages[at], Shuffle)]
     hold = next((held for held in reversed(holds) if held is not None), None)
-    placed = (rows if hold is None else Numbered(rows, reach=hold.reach)).batch(size, batch_fn=list)
+    if hold is not None:
+        # Each row numbered before its batch moves, so the counts it carries release where it is given.
+        numbered = Numbered(gx.FlatMapIterDataset(placed, _Rows(size)), reach=hold.reach)
+        placed = numbered.batch(size, batch_fn=list)
     for at in placing:
         placed = build.stage(placed, pipeline.stages[at], pipeline, over, at, counted=False)
     rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))
