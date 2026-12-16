@@ -1009,8 +1009,8 @@ def test_a_gemm_prologue_holds_every_order(stated):
 
 
 def _paired_draws(salt: int):
-    """`assert_drawn_contract`'s inputs of a gate's and an up's `(6, 16)` rows: their draws, their tangents and
-    a cotangent, each stream salted apart from `salt` on."""
+    """`assert_drawn_contract`'s inputs of a gate's and an up's `(6, 16)` rows: their draws, their tangents
+    and a cotangent, each stream salted apart from `salt` on."""
     def inputs(seed: int, scale: float) -> tuple:
         (cotangent,) = normal_draw([salt + 2, seed], (6, 16))
         return (normal_draw([salt, seed], (6, 16), (6, 16), scale=scale),
