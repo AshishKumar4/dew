@@ -53,6 +53,29 @@ def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_resul
         assert jax.typeof(handed) == jax.typeof(own)
 
 
+def test_two_traces_computing_one_host_table_are_one_program_and_another_tables_another():
+    """A step computing a NumPy table as it traces holds it as a constant JAX hoists (`options.constants`),
+    a new array each trace: two traces of it are one program within a process (`program_key`), so a
+    relowered step takes the executable its first lowering compiled, while a table of other content is
+    another program, which a block compiling programs once (`compiling.compiled_once`) compiles apart."""
+    from dew.nn.kernels.options import constants, program_key
+    from dew.nn.kernels.templates import compiling
+
+    def step(x, scale):
+        positions = np.arange(64, dtype=np.float32)[:, None] * np.arange(32, dtype=np.float32)[None, :]
+        return x @ np.cos(positions / scale)
+
+    x = jnp.ones((8, 64))
+    first, again, other = (jax.jit(lambda a, scale=scale: step(a, scale)).lower(x) for scale in (64, 64, 32))
+    assert [len(constants(each)) for each in (first, again, other)] == [1, 1, 1], "no table hoisted"
+    assert program_key(first) == program_key(again)
+    assert program_key(first) != program_key(other)
+    with compiling.compiled_once():
+        assert compiling.xla_compiled(again, None) is compiling.xla_compiled(first, None)
+        handed = compiling.xla_compiled(other, None)(x)
+    np.testing.assert_array_equal(np.asarray(handed), np.asarray(other.compile()(x)))
+
+
 def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
     """A program closing over an array lowers it as a constant JAX hoists to an argument
     (`options.constants`), its text the same over any array of that shape and dtype: two such lowerings are

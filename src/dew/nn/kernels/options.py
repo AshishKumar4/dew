@@ -191,13 +191,26 @@ def _untold(lowered: jax.stages.Lowered) -> tuple:
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
     """The process-local program. Keep argument types and trees even where JAX prunes an argument, and
     what its text leaves untold (`_untold`). Callbacks and hoisted constants are named only by position in
-    the text, so keep their identities."""
+    the text, so keep the callbacks' identities and each constant's (`_constant_key`)."""
     held = _identity(lowered)
     if held.program is None:
         types = tuple(map(_argument_type, jax.tree.leaves(lowered.in_avals)))
         held.program = (text_digest(lowered), lowered.in_tree, lowered.out_tree, types, _untold(lowered),
-                        host_callbacks(lowered), tuple(_cache.Same(value) for value in constants(lowered)))
+                        host_callbacks(lowered), tuple(map(_constant_key, constants(lowered))))
     return held.program
+
+
+def _constant_key(value) -> Hashable:
+    """A hoisted constant (`constants`) as `program_key` holds it: a host's array (a NumPy value, which JAX
+    holds as a `TypedNdArray` as it traces) by its content, which each trace computes anew (a table of
+    positions: two traces of one step were two programs to every match), the executable running over its
+    own equal one; a device's by its identity, whose content only a transfer reads."""
+    if isinstance(value, jax.Array):
+        return _cache.Same(value)
+    from dew import _rime
+
+    host = np.ascontiguousarray(value)
+    return str(host.dtype), host.shape, _rime.blake3_domain_bytes("dew.program.constant.v1", host.tobytes())
 
 
 def known_program_key(lowered: jax.stages.Lowered) -> Hashable | None:
