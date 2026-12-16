@@ -400,6 +400,12 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         sampled = sample(denoise, x_T, self.steps, solver=self.solver, key=key)
         return sampled, jnp.any(sampled == self.process.mask_id)
 
+    @property
+    def draws_preview(self) -> bool:
+        """Whether the preview draws a row (`samples`): one of none draws nothing, so a tracked run skips it
+        (`dew.config.RunConfig.skipped_preview`)."""
+        return self.samples > 0
+
     def preview(self, params, batch, step: Step, *, scored=None):
         """Generate `samples` rows on every process, then decode them on process zero.
 
