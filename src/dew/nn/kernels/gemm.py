@@ -2220,9 +2220,9 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         if table is not None:
             options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
         # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
-        weighed = combined.weighed_at(prologue, work)
+        weighed, formed = combined.weighed_at(prologue, work)
         operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
-                               group_sizes, None if weighed is prologue else work)
+                               group_sizes, formed)
         gradient = _gemm_t(operand, d_product, sizes, None, (), (), out_dtype=matrix.dtype, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
     if plain['first'] is None:

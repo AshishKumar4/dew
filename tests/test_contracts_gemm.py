@@ -1372,6 +1372,35 @@ def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial(
         own, inverse.reshape(3, 2), weights, initial)))
 
 
+def test_a_combined_grouped_gemms_wider_route_weights_take_their_cotangent_at_their_width():
+    """`gemm.gemm` of a `combined.Combined` scatter, its rows and matrices fp32 and its routes' weights fp64
+    (x64), pulled back through a jit: each route weight's cotangent sums its slots at the weights' width on
+    every platform's arm (`combined.pulled`: both its terms at that width, so a CPU's widened reduction, which
+    rounds a float32 term's sums back to float32, never takes them, where JAX refused the platform split's
+    unequal arms), exactly the plain formula's at integer draws."""
+    from dew.nn.kernels.combined import Combined
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    rng = np.random.default_rng(17151)
+    draws = [rng.integers(-3, 4, shape) for shape in ((6, 4), (3, 4, 5), (3, 2), (3, 5))]
+    groups = np.repeat(np.arange(3), np.asarray(sizes))
+    products = np.einsum("rd,rdw->rw", draws[0], draws[1][groups])
+    want = np.einsum("tkw,tw->tk", products[np.asarray(inverse)].reshape(3, 2, 5), draws[3])
+    with jax.enable_x64(new_val=True):
+        rows, matrices, cotangent = (jnp.asarray(draws[i], jnp.float32) for i in (0, 1, 3))
+        weights = jnp.asarray(draws[2], jnp.float64)
+
+        def combined(rows, matrices, weights):
+            scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
+            out = gemm.gemm(rows, matrices, sizes, out_dtype=jnp.float32,
+                            scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+            return jnp.vdot(out, cotangent)
+
+        got = jax.jit(jax.grad(combined, argnums=(0, 1, 2)))(rows, matrices, weights)[2]
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)
 def test_a_combined_grouped_gemms_routes_weights_differentiated_alone_take_their_gradient(kernel):
     """`gemm.gemm` of a `combined.Combined` scatter, its rows and matrices held (a router's weights' gradient
