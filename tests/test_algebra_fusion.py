@@ -1298,7 +1298,7 @@ def exact_products_over_a_scalar(x, scale, *matrices):
             for w in matrices]
 
 
-@pytest.mark.parametrize("placed", ["set mesh", "map alone", "unchecked map"])
+@pytest.mark.parametrize("placed", ["set mesh", "map alone", "unchecked map", "nested map"])
 def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
@@ -1313,8 +1313,9 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     thread; each kernel a worker lowered read back by the process under that kernel's own key, and each the
     process kept already read by the worker under the process's key. On the mesh set as JAX's concrete one,
     or the map alone, or a map checking no variance (`check_vma=False`, which certification replays as its
-    call's trace recorded it), each of rows of its own (which one process names apart from another's), named
-    in the context its call's were."""
+    call's trace recorded it), or one checking none within the fsdp map's check (its operands varying over
+    fsdp still, which certification restores), each of rows of its own (which one process names apart from
+    another's), named in the context its call's were."""
     from jax.sharding import NamedSharding
     from kernel_compile import certifying_aside_afresh, compiling_for
 
@@ -1325,7 +1326,7 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
 
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
     whole = NamedSharding(mesh, P())
-    rows = {"set mesh": 128, "map alone": 192, "unchecked map": 256}[placed]
+    rows = {"set mesh": 128, "map alone": 192, "unchecked map": 256, "nested map": 320}[placed]
     typed = (jax.ShapeDtypeStruct((2, rows, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
              *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
@@ -1337,8 +1338,15 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     with (compiling_for("sm103", mesh), around,
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as found, kept_lowerings.watched() as ledger):
-        dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
-                              out_specs=P("fsdp"), check_vma=placed != "unchecked map")).lower(*typed)
+        mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
+                                   out_specs=P("fsdp"))
+        if placed == "nested map":
+            within = jax.shard_map(exact_products_over_a_scalar, in_specs=P(), out_specs=P(),
+                                   axis_names={"tensor"}, check_vma=False)
+            program = mapped(within, axis_names={"fsdp"})
+        else:
+            program = mapped(exact_products_over_a_scalar, check_vma=placed != "unchecked map")
+        dew.jit(program).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
     # Each launch past the block's first few (a later region's scalar epilogue's among them) shipped, its
     # recipe pickled, lowered by a worker: none raised, none unkeyed, none fell back to the process's own
