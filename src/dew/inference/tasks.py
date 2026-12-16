@@ -1656,15 +1656,17 @@ class _NativeTextTask(SavedRunTask, InItsForm, _HeldWeights):
             object.__setattr__(self, "_held", held)
 
     @contextlib.contextmanager
-    def traced(self) -> Iterator[None]:
-        """`InItsForm.traced` on the mesh this task's weights lie on (`mesh`), its projections' weights each
-        whole on it (`placing`, `dew.nn.sharding.FORWARD`), and its stack and sequences whole (`whole`), as
-        a server's step traces: a layer that maps its kernel over the mesh's shards (attention's
-        `on_attention_shards`) finds the mesh, where under none it mapped nothing and the partitioner placed
-        the kernel's operands apart; a mesh's stage or sequence axis pipelines or splits nothing, as a cached
-        forward, one token a step, refuses."""
+    def _on_mesh(self) -> Iterator[None]:
+        """The block a call's device program traces in: on the mesh this task's weights lie on (`mesh`), its
+        projections' weights each whole on it (`placing`, `dew.nn.sharding.FORWARD`), and its stack and
+        sequences whole (`whole`), as a scorer's pass and a server's step trace. A layer that maps its kernel
+        over the mesh's shards (attention's `on_attention_shards`) finds the mesh, where under none it mapped
+        nothing and the partitioner placed the kernel's operands apart; a mesh's stage or sequence axis
+        pipelines or splits nothing, as a cached forward, one token a step, refuses. A request's rows are
+        assembled and its outputs read outside it, each process's own (`_task_inputs`, `_decoded`), which a
+        mesh in context would place over every process."""
         mesh = self.mesh
-        with (super().traced(), contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), whole(),
+        with (contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh), whole(),
               placing(None if mesh is None else FORWARD)):
             yield
 
@@ -1958,10 +1960,11 @@ class TextGeneration(_NativeTextTask):
                                           max_length=self.max_length, key=key)
             opened = self.model.max_seq_len if isinstance(self.model, Bounded) else None
             shaped, trips, capacity = _bucketed(inputs, budget, cache_ceiling(self.model), opened)
-            generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
-                                 key=random_key, sampling=self.controls(sampling),
-                                 n=self.n if n is None else n, trips=trips, prefix=self.prefix,
-                                 progress=self.progress)
+            with self._on_mesh():
+                generated = generate(cache_sized(self.model, capacity), self.placed, shaped, budget,
+                                     key=random_key, sampling=self.controls(sampling),
+                                     n=self.n if n is None else n, trips=trips, prefix=self.prefix,
+                                     progress=self.progress)
             padding = shaped.tokens.shape[1] - inputs.tokens.shape[1]
             return self._decoded(_requested(generated, budget, padding))
 
@@ -2037,10 +2040,11 @@ class BlockGeneration(_NativeTextTask):
             inputs, budget, random_key = _task_inputs(self.processor, request, images=images, collective=True,
                                           max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
                                           max_length=self.max_length, key=key)
-            generated = (self.process if process is None else process).generate(
-                self.model, self.placed, inputs, budget, key=random_key,
-                n=self.n if n is None else n,
-                eos_token_ids=self.eos_token_ids, pad_token_id=self.pad_token_id)
+            with self._on_mesh():
+                generated = (self.process if process is None else process).generate(
+                    self.model, self.placed, inputs, budget, key=random_key,
+                    n=self.n if n is None else n,
+                    eos_token_ids=self.eos_token_ids, pad_token_id=self.pad_token_id)
             return self._decoded(generated)
 
     def decode(self, generation: CanvasGeneration) -> tuple[str, ...]:
@@ -2127,10 +2131,11 @@ class MaskedGeneration(_NativeTextTask):
             inputs, budget, random_key = _task_inputs(self.processor, request, images=images, collective=True,
                 max_new_tokens=max_new_tokens, default_tokens=self.max_new_tokens,
                 max_length=self.max_length, key=key)
-            generated = self.process.generate(self.model, self.placed, inputs, budget, key=random_key,
-                solver=self.solver, steps=self.steps if steps is None else steps,
-                n=self.n if n is None else n,
-                eos_token_ids=self.eos_token_ids, pad_token_id=self.pad_token_id, block=self.block)
+            with self._on_mesh():
+                generated = self.process.generate(self.model, self.placed, inputs, budget, key=random_key,
+                    solver=self.solver, steps=self.steps if steps is None else steps,
+                    n=self.n if n is None else n,
+                    eos_token_ids=self.eos_token_ids, pad_token_id=self.pad_token_id, block=self.block)
             return self._decoded(generated)
 
     def decode(self, generation: CanvasGeneration) -> tuple[str, ...]:
