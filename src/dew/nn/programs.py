@@ -1678,6 +1678,19 @@ def _extended(value) -> bool:
     return jnp.issubdtype(getattr(value, "dtype", None) or jnp.result_type(value), jax.dtypes.extended)
 
 
+def varying_spec(shape: Sequence[int], dtype, varying: Collection[str],
+                 held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
+    """An operand's spec of `shape` and `dtype` as a checked map's body types it, varying over the manual axes
+    `varying` of the map's mesh `held` (which a varying type names); the plain spec where it varies over none.
+    The one construction of an operand a certification casts as its call's map did (`report.lowered_launch`,
+    a lowering worker's recipe: `tuning.KernelOp.lowering`, `lowering_workers._Array`)."""
+    if not varying:
+        return jax.ShapeDtypeStruct(shape, dtype)
+    typed = ShapedArray(tuple(shape), dtype).mat.update(varying=frozenset(varying))
+    return jax.ShapeDtypeStruct(shape, dtype, sharding=jax.sharding.NamedSharding(
+        held, jax.sharding.PartitionSpec()), manual_axis_type=typed)
+
+
 @contextlib.contextmanager
 def within_map(mesh, manual: Collection[str], *, check_vma: bool) -> Iterator[None]:
     """The context a manual mesh's body is traced in (`jax.shard_map`'s staging, jax/_src/shard_map.py): its

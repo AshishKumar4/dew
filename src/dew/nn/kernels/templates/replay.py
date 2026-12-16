@@ -57,14 +57,14 @@ def _varying(aval) -> tuple[str, ...]:
     return tuple(sorted(aval.manual_axis_type.varying))
 
 
-def as_mapped(run, varies: list[tuple[str, ...]], checked: bool):
-    """`run` as its program's map ran it where that map checked variance (`checked`): each operand cast to the
-    axes it varied over there (`varies`, sorted), each output summed over the axes it varies over, so the
-    certification's own map (`jax.shard_map`'s, whose outputs it states whole) types its operands as the
-    program did and its kernels are named and keyed as the program's (`report._named`); `run` itself, traced
-    as it is, where the map checked none. The one construction both certifications of a launch in a map lower
-    (`report.lowered_launch`, `replayed`)."""
-    if not checked:
+def as_mapped(run, varies: list[tuple[str, ...]]):
+    """`run` as its program's map ran it where any operand varied there (`varies`, each operand's axes,
+    sorted), the map then checking variance: each operand cast to the axes it varied over, each output summed
+    over the axes it varies over, so the certification's own map (`jax.shard_map`'s, `check_vma` where any
+    varies; its outputs stated whole) types its operands as the program did and its kernels are named and
+    keyed as the program's (`report._named`); `run` itself, traced as it is, where none varied. The one
+    construction both certifications of a launch in a map lower (`report.lowered_launch`, `replayed`)."""
+    if not any(varies):
         return run
 
     def mapped(*values):
@@ -93,7 +93,7 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
     operands = [*map(jax.typeof, closed.consts), *closed.in_avals]
     manual = frozenset(axis for aval in _avals(closed) if getattr(aval, "sharding", None) is not None
                        for axis in aval.sharding.mesh.manual_axes)
-    checked = any(_varying(aval) for aval in _avals(closed))
+    varies = [_varying(aval) for aval in operands]
 
     def replayed(*values):
         if not reverse:
@@ -104,10 +104,10 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
                 for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
         return [*outputs, *(each for each in pullback(ones) if each.dtype != jax.dtypes.float0)]
 
-    certified = as_mapped(replayed, [_varying(aval) for aval in operands], checked)
+    certified = as_mapped(replayed, varies)
     if manual:
         certified = jax.shard_map(certified, mesh=mesh, in_specs=tuple(PartitionSpec() for _ in operands),
-                                  out_specs=PartitionSpec(), axis_names=manual, check_vma=checked)
+                                  out_specs=PartitionSpec(), axis_names=manual, check_vma=any(varies))
     certified.__name__ = certified.__qualname__ = name
     specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
         mesh, PartitionSpec() if manual or getattr(aval, "sharding", None) is None else aval.sharding.spec))

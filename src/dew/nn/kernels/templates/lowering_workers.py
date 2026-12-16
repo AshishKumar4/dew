@@ -37,7 +37,6 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
-from jax.core import ShapedArray
 
 from dew import _cache, _isolated, _pool, _records
 from dew.nn.kernels import generation
@@ -141,14 +140,11 @@ class _Array:
         return cls(tuple(leaf.shape), str(leaf.dtype), tuple(sorted(varying(leaf))))
 
     def spec(self, held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
-        """Its type as the worker's launch takes it: varying as its parent's did, on its call's map's mesh
-        `held` (its manual axes, which a varying type names); as it is where it varied over none."""
-        dtype = jax.numpy.dtype(self.dtype)
-        if not self.varying:
-            return jax.ShapeDtypeStruct(self.shape, dtype)
-        typed = ShapedArray(self.shape, dtype).mat.update(varying=frozenset(self.varying))
-        on = jax.sharding.NamedSharding(held, jax.sharding.PartitionSpec())
-        return jax.ShapeDtypeStruct(self.shape, dtype, sharding=on, manual_axis_type=typed)
+        """Its type as the worker's launch takes it, varying as its parent's did on its call's map's mesh
+        `held` (`programs.varying_spec`)."""
+        from dew.nn.programs import varying_spec
+
+        return varying_spec(self.shape, jax.numpy.dtype(self.dtype), self.varying, held)
 
 
 @dataclasses.dataclass(frozen=True)

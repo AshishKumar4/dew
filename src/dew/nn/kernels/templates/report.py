@@ -1750,9 +1750,9 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     # each operand varying as it did there (`replay.as_mapped`).
     with meshless(mesh if concrete else None):
         launch, shapes = op.lowering(arguments, config)
+        varies = [tuple(sorted(varying(shape))) for shape in shapes]
         if manual:
-            varies = [tuple(sorted(varying(shape))) for shape in shapes]
-            launch = jax.shard_map(as_mapped(launch, varies, any(varies)), mesh=mesh, in_specs=placed.spec,
+            launch = jax.shard_map(as_mapped(launch, varies), mesh=mesh, in_specs=placed.spec,
                                    out_specs=placed.spec, axis_names=manual, check_vma=any(varies))
         specs = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed) for shape in shapes]
 
@@ -1762,7 +1762,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         # Its identity as its call reads it, within the map holding its axes manual (`programs.within_map`):
         # its hooks' sides are typed there (a fused epilogue's scalar a step's map made), whose arithmetic
         # binds under the map's mesh alone, as the call's own trace took it.
-        with within_map(mesh, manual, check_vma=False) if manual else contextlib.nullcontext():
+        with within_map(mesh, manual, check_vma=any(varies)) if manual else contextlib.nullcontext():
             identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
                                                                           reverse)

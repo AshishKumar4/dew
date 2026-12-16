@@ -135,7 +135,10 @@ def watched() -> Iterator[Ledger]:
 
 
 def _noted(note: Callable[[Ledger], None]) -> None:
-    """`note` of each ledger a block watches with (`watched`)."""
+    """`note` of each ledger a block watches with (`watched`); no lock taken where none watches (every hit
+    asks)."""
+    if not _LEDGERS:
+        return
     with _WATCHING:
         for ledger in _LEDGERS:
             note(ledger)
