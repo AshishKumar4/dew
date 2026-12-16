@@ -44,7 +44,7 @@ class Referenced(Protocol):
     def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool: ...
 
 
-def referenced[LossT, EffectsT](rollout: object, objective: Objective[LossT, EffectsT]) -> bool:
+def referenced[LossT, EffectsT](rollout: Rollout, objective: Objective[LossT, EffectsT]) -> bool:
     """Whether `rollout`'s call for `objective` reads the run's reference: as it states (`Referenced`), else
     as any rollout may."""
     return not isinstance(rollout, Referenced) or rollout.reads_reference(objective)
