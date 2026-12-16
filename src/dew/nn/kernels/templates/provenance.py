@@ -48,7 +48,7 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
                 and all(not getattr(atom.aval, "shape", ()) or atom in indexed
                         for atom in equation.invars if isinstance(atom, jax_core.Var))):
             indexed.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
-    facts = _Layouts(elementwise, reductions, stated)
+    facts = _Layouts(elementwise, reductions, stated, frozenset(indexed))
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
     root.indexed = frozenset(indexed)
     return root
@@ -186,8 +186,10 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
     """A value's register layout (`layouts`), its `elementwise` operations' and `reductions`' as a count
     reads them."""
 
-    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping):
+    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping,
+                 indexed: frozenset = frozenset()):
         self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
+        self.indexed = indexed
         self.bodies: dict = {}
 
     def body(self, jaxpr, given: tuple) -> tuple[Layouts, list]:
@@ -332,7 +334,27 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
         for var, fact in zip(equation.outvars, _nested(equation, [of(atom) for atom in equation.invars],
                                                        found, facts, hint), strict=True):
             note(var, fact)
+    if isinstance(facts, _Layouts):
+        _laid_by_uses(jaxpr, found, facts.elementwise, facts.indexed)
     return [of(atom) for atom in jaxpr.outvars]
+
+
+def _laid_by_uses(jaxpr, found: MutableMapping, elementwise: frozenset, indexed: frozenset) -> None:
+    """Each array of `jaxpr` an index's arithmetic alone computes (`indexed`: a mask of a tile's rows and
+    columns), which no rule lays, laid as Mosaic GPU's inference lays it from its uses: as an elementwise
+    operation's other arrays of its shape, one layout all of them, its readers met before it (a select's of
+    a laid tile lays its mask, the mask its comparison's operands, those their iotas)."""
+    for equation in reversed(jaxpr.eqns):
+        if equation.primitive not in elementwise and equation.primitive is not lax.select_n_p:
+            continue
+        shape = getattr(equation.outvars[0].aval, "shape", ())
+        arrays = [atom for atom in (*equation.outvars, *equation.invars)
+                  if isinstance(atom, jax_core.Var) and getattr(atom.aval, "shape", ()) == shape]
+        laid = next((found[atom] for atom in arrays if found.get(atom) is not None), None)
+        if laid is not None and shape:
+            for atom in arrays:
+                if atom in indexed and found.get(atom) is None:
+                    found[atom] = laid
 
 
 def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -> list:

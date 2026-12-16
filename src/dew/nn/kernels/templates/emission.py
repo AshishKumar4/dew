@@ -1025,8 +1025,10 @@ class _Counting:
         if operation is None:
             return [False] * count
         numbering = self.shared.numbering
-        return [numbering.of((operation, index), constant=operation in numbering.constants)
-                for index in range(count)]
+        outputs = [numbering.of((operation, index), constant=operation in numbering.constants)
+                   for index in range(count)]
+        numbering.varying.update(dict.fromkeys(outputs, numbering.varying.get(operation)))
+        return outputs
 
     def number(self, atom) -> Number:
         """`atom`'s value number where the program's constants alone decide it (`_static`): a literal's its
@@ -1675,11 +1677,9 @@ class _Counting:
                         used=used if len(used) == len(inner.outvars) else None)
 
     def distinct(self, equation, number: int) -> Work:
-        """A static equation's work as its compile issues it: each value a thread computes once however many
-        of its elements hold it: the distinct indices it holds along the dimensions the value varies along
-        (`provenance.varying`, `provenance.thread_extents`), a row index's shift in an mma.sync accumulator's
-        `[64, 64]` two a thread, not its 32 (an sm90 GDN solve's doubling masks, 1600 integer operations a
-        thread by elements, about 280 in its SASS); whole where the layout or dimensions are unknown."""
+        """A static equation's work as its compile issues it, each value a thread holds once: its distinct
+        indices along the dimensions the value varies along (`provenance.varying`, `thread_extents`), a row
+        index's shift in an mma.sync accumulator's `[64, 64]` two a thread, not 32; whole where unknown."""
         work = self.shared.price(equation)
         varying = self.shared.numbering.varying.get(number)
         shape = tuple(equation.outvars[0].aval.shape)
