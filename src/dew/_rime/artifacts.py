@@ -18,12 +18,11 @@ import os
 import tempfile
 import threading
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import _rime
-
 from dew import _devices
 
 if TYPE_CHECKING:
@@ -292,7 +291,11 @@ def _installed_dist_version(dist_name: str) -> str | None:
     return None
 
 
-def resolve_cuda_tools(preferred_package: str | None = None) -> tuple[Path, Path | None]:
+def resolve_cuda_tools(
+    preferred_package: str | None = None,
+    *,
+    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
+) -> tuple[Path, Path | None]:
     """Resolves the pinned `ptxas` executable from the declared installed CUDA wheel distribution
     (`nvidia.cu13` under `dewml[cuda13]` or `nvidia.cuda_nvcc` under `dewml[cuda12]`) and discovers
     `nvdisasm` independently via Dew's shared JAX-free `dew._devices.nvdisasm()` helper.
@@ -312,7 +315,7 @@ def resolve_cuda_tools(preferred_package: str | None = None) -> tuple[Path, Path
             ptxas = bin_dir / "ptxas"
             if ptxas.is_file():
                 resolved_ptxas = ptxas.resolve()
-                return resolved_ptxas, _devices.nvdisasm()
+                return resolved_ptxas, nvdisasm_resolver()
     raise FileNotFoundError(
         "no pinned CUDA assembler distribution found (`nvidia.cu13` or `nvidia.cuda_nvcc`): "
         "install `dewml[cuda13]` or `dewml[cuda12]` for PTX assembly"
@@ -323,6 +326,7 @@ def resolve_cuda_toolchain(
     ptxas_path: str | None = None,
     *,
     require_compiler: bool = True,
+    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
 ) -> CudaToolchain:
     """Resolves ONE unified CUDA toolchain description (`identity`, `ptxas`, `nvdisasm`).
 
@@ -353,7 +357,7 @@ def resolve_cuda_toolchain(
             raise ValueError(
                 f"DEW_RIME_TOOLCHAIN={declared!r} does not match explicit ptxas identity {identity!r}"
             )
-        nvdisasm = _devices.nvdisasm()
+        nvdisasm = nvdisasm_resolver()
         if nvdisasm is None:
             sibling = explicit_path.with_name("nvdisasm")
             if sibling.is_file():
@@ -375,11 +379,13 @@ def resolve_cuda_toolchain(
                 )
             if not require_compiler:
                 return CudaToolchain(identity=identity, ptxas=None, nvdisasm=None)
-            ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(preferred_package=import_pkg)
+            ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(
+                preferred_package=import_pkg, nvdisasm_resolver=nvdisasm_resolver
+            )
             return CudaToolchain(identity=identity, ptxas=ptxas, nvdisasm=nvdisasm)
 
     if require_compiler:
-        ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools()
+        ptxas, nvdisasm = _rime_pkg.resolve_cuda_tools(nvdisasm_resolver=nvdisasm_resolver)
         identity = f"explicit_ptxas:{blake3_file(str(ptxas))}"
         if declared is not None and declared != identity:
             raise ValueError(
@@ -501,12 +507,15 @@ def compile_gemm_bf16_leaf(
     scratch_dir: str | None = None,
     *,
     with_sass: bool = False,
+    nvdisasm_resolver: Callable[[], Path | None] = _devices.nvdisasm,
 ) -> CompiledKernelImage:
     """Compiles the Vertical Slice #1 BF16 GEMM leaf to a verified CUBIN, installs it into the
     process `ImageRegistry`, and records its authenticated schedule ref under the exact resolved
     `CudaToolchain` identity."""
     sync_persistent_cache_dir()
-    toolchain = resolve_cuda_toolchain(ptxas_path=ptxas_path, require_compiler=True)
+    toolchain = resolve_cuda_toolchain(
+        ptxas_path=ptxas_path, require_compiler=True, nvdisasm_resolver=nvdisasm_resolver
+    )
     assert toolchain.ptxas is not None
     resolved_ptxas = toolchain.ptxas
     resolved_nvdisasm = toolchain.nvdisasm

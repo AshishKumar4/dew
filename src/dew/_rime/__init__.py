@@ -9,7 +9,6 @@ entry-point group in `dew.training.ahead`).
 from __future__ import annotations
 
 import _rime
-
 from dew._rime.artifacts import (
     CompiledArtifactStats,
     CompiledKernelImage,

@@ -38,60 +38,113 @@ from jaxlib._jax import PjitFunction
 from dew import _hashing, _rime, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
-from dew._rime import CANON_NODE_KINDS as _NK
-from dew._rime import facts as _rime_facts
+from dew._rime import CANON_NODE_KINDS as _NK, facts as _rime_facts
 
 _RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
 
 # NodeKind tags exported once by Rust `rime-canon::graph::NodeKind::ALL_TAGS`.
-_K_NULL = _NK["NULL"]
-_K_BOOL = _NK["BOOL"]
-_K_INT = _NK["INT"]
-_K_FLOAT_BITS = _NK["FLOAT_BITS"]
-_K_COMPLEX_BITS = _NK["COMPLEX_BITS"]
-_K_STR = _NK["STR"]
-_K_BYTES = _NK["BYTES"]
-_K_DTYPE = _NK["DTYPE"]
-_K_SCALAR_ARRAY = _NK["SCALAR_ARRAY"]
-_K_ND_ARRAY = _NK["ND_ARRAY"]
-_K_JAX_ARRAY = _NK["JAX_ARRAY"]
-_K_SEQUENCE = _NK["SEQUENCE"]
-_K_SET = _NK["SET"]
-_K_MAP = _NK["MAP"]
-_K_MAP_ENTRY = _NK["MAP_ENTRY"]
-_K_RECORD = _NK["RECORD"]
-_K_NAMED_FIELD = _NK["NAMED_FIELD"]
-_K_NAMED = _NK["NAMED"]
-_K_CLASS = _NK["CLASS"]
-_K_OWN = _NK["OWN"]
-_K_CLASS_DEF = _NK["CLASS_DEF"]
-_K_GENERATED_FIELD = _NK["GENERATED_FIELD"]
-_K_FUNCTION = _NK["FUNCTION"]
-_K_FUNCTION_READS = _NK["FUNCTION_READS"]
-_K_MODULE = _NK["MODULE"]
-_K_LOGGER = _NK["LOGGER"]
-_K_PARTIAL = _NK["PARTIAL"]
-_K_METHOD = _NK["METHOD"]
-_K_JIT = _NK["JIT"]
-_K_OUTER_PROGRAM = _NK["OUTER_PROGRAM"]
-_K_NATIVE = _NK["NATIVE"]
-_K_STATELESS = _NK["STATELESS"]
-_K_MADE_CLASS = _NK["MADE_CLASS"]
-_K_OBJECT = _NK["OBJECT"]
-_K_FORMAT = _NK["FORMAT"]
-_K_LAYOUT_AUTO = _NK["LAYOUT_AUTO"]
-_K_DEVICE = _NK["DEVICE"]
-_K_DEVICE_SHARDING = _NK["DEVICE_SHARDING"]
-_K_TRACEBACK = _NK["TRACEBACK"]
-_K_TREE_NODE = _NK["TREE_NODE"]
-_K_TREE_LEAF = _NK["TREE_LEAF"]
-_K_TREE_NONE = _NK["TREE_NONE"]
-_K_CONVERTER = _NK["CONVERTER"]
-_K_LIBRARY_SENTINEL = _NK["LIBRARY_SENTINEL"]
-_K_CUSTOM_RULE = _NK["CUSTOM_RULE"]
-_K_KNOWN_OVERRIDE = _NK["KNOWN_OVERRIDE"]
-_K_MISSING = _NK["MISSING"]
-_K_UNSPECIFIED = _NK["UNSPECIFIED"]
+(
+    _K_NULL,
+    _K_BOOL,
+    _K_INT,
+    _K_FLOAT_BITS,
+    _K_COMPLEX_BITS,
+    _K_STR,
+    _K_BYTES,
+    _K_DTYPE,
+    _K_SCALAR_ARRAY,
+    _K_ND_ARRAY,
+    _K_JAX_ARRAY,
+    _K_SEQUENCE,
+    _K_SET,
+    _K_MAP,
+    _K_MAP_ENTRY,
+    _K_RECORD,
+    _K_NAMED_FIELD,
+    _K_NAMED,
+    _K_CLASS,
+    _K_OWN,
+    _K_CLASS_DEF,
+    _K_GENERATED_FIELD,
+    _K_FUNCTION,
+    _K_FUNCTION_READS,
+    _K_MODULE,
+    _K_LOGGER,
+    _K_PARTIAL,
+    _K_METHOD,
+    _K_JIT,
+    _K_OUTER_PROGRAM,
+    _K_NATIVE,
+    _K_STATELESS,
+    _K_MADE_CLASS,
+    _K_OBJECT,
+    _K_FORMAT,
+    _K_LAYOUT_AUTO,
+    _K_DEVICE,
+    _K_DEVICE_SHARDING,
+    _K_TRACEBACK,
+    _K_TREE_NODE,
+    _K_TREE_LEAF,
+    _K_TREE_NONE,
+    _K_CONVERTER,
+    _K_LIBRARY_SENTINEL,
+    _K_CUSTOM_RULE,
+    _K_KNOWN_OVERRIDE,
+    _K_MISSING,
+    _K_UNSPECIFIED,
+) = (
+    _NK[name]
+    for name in (
+        "NULL",
+        "BOOL",
+        "INT",
+        "FLOAT_BITS",
+        "COMPLEX_BITS",
+        "STR",
+        "BYTES",
+        "DTYPE",
+        "SCALAR_ARRAY",
+        "ND_ARRAY",
+        "JAX_ARRAY",
+        "SEQUENCE",
+        "SET",
+        "MAP",
+        "MAP_ENTRY",
+        "RECORD",
+        "NAMED_FIELD",
+        "NAMED",
+        "CLASS",
+        "OWN",
+        "CLASS_DEF",
+        "GENERATED_FIELD",
+        "FUNCTION",
+        "FUNCTION_READS",
+        "MODULE",
+        "LOGGER",
+        "PARTIAL",
+        "METHOD",
+        "JIT",
+        "OUTER_PROGRAM",
+        "NATIVE",
+        "STATELESS",
+        "MADE_CLASS",
+        "OBJECT",
+        "FORMAT",
+        "LAYOUT_AUTO",
+        "DEVICE",
+        "DEVICE_SHARDING",
+        "TRACEBACK",
+        "TREE_NODE",
+        "TREE_LEAF",
+        "TREE_NONE",
+        "CONVERTER",
+        "LIBRARY_SENTINEL",
+        "CUSTOM_RULE",
+        "KNOWN_OVERRIDE",
+        "MISSING",
+        "UNSPECIFIED",
+    )
+)
 
 
 class Unestablished(ValueError):

@@ -19,6 +19,7 @@ import _rime
 if TYPE_CHECKING:
     from jax._src import core as jax_core
 
+CANON_VERSION: int = _rime.CANON_VERSION
 CanonSession = _rime.CanonSession
 RegionBuilder = _rime.RegionBuilder
 blake3_array_fingerprint = _rime.blake3_array_fingerprint
@@ -29,35 +30,70 @@ _NAN_BITS: bytes = b"\x00\x00\x00\x00\x00\x00\xf8\x7f"
 
 # NodeKind discriminants exported once by Rust `rime_canon::graph::NodeKind::ALL_TAGS`.
 _NK = _rime.CANON_NODE_KINDS
-_NK_NULL = _NK["NULL"]
-_NK_BOOL = _NK["BOOL"]
-_NK_INT = _NK["INT"]
-_NK_FLOAT = _NK["FLOAT_BITS"]
-_NK_COMPLEX = _NK["COMPLEX_BITS"]
-_NK_STR = _NK["STR"]
-_NK_BYTES = _NK["BYTES"]
-_NK_DTYPE = _NK["DTYPE"]
-_NK_NDARRAY = _NK["ND_ARRAY"]
-_NK_JAX_ARRAY = _NK["JAX_ARRAY"]
-_NK_SEQUENCE = _NK["SEQUENCE"]
-_NK_SET = _NK["SET"]
-_NK_MAP = _NK["MAP"]
-_NK_MAP_ENTRY = _NK["MAP_ENTRY"]
-_NK_RECORD = _NK["RECORD"]
-_NK_NAMED_FIELD = _NK["NAMED_FIELD"]
-_NK_NAMED = _NK["NAMED"]
-_NK_CLASS = _NK["CLASS"]
-_NK_PARTIAL = _NK["PARTIAL"]
-_NK_NATIVE = _NK["NATIVE"]
-_NK_OBJECT = _NK["OBJECT"]
-_NK_FORMAT = _NK["FORMAT"]
-_NK_LAYOUT_AUTO = _NK["LAYOUT_AUTO"]
-_NK_DEVICE = _NK["DEVICE"]
-_NK_DEVICE_SHARDING = _NK["DEVICE_SHARDING"]
-_NK_TREE_NODE = _NK["TREE_NODE"]
-_NK_TREE_LEAF = _NK["TREE_LEAF"]
-_NK_UNORDERED_SET = _NK["UNORDERED_SET"]
-_NK_UNORDERED_MAP = _NK["UNORDERED_MAP"]
+(
+    _NK_NULL,
+    _NK_BOOL,
+    _NK_INT,
+    _NK_FLOAT,
+    _NK_COMPLEX,
+    _NK_STR,
+    _NK_BYTES,
+    _NK_DTYPE,
+    _NK_NDARRAY,
+    _NK_JAX_ARRAY,
+    _NK_SEQUENCE,
+    _NK_SET,
+    _NK_MAP,
+    _NK_MAP_ENTRY,
+    _NK_RECORD,
+    _NK_NAMED_FIELD,
+    _NK_NAMED,
+    _NK_CLASS,
+    _NK_PARTIAL,
+    _NK_NATIVE,
+    _NK_OBJECT,
+    _NK_FORMAT,
+    _NK_LAYOUT_AUTO,
+    _NK_DEVICE,
+    _NK_DEVICE_SHARDING,
+    _NK_TREE_NODE,
+    _NK_TREE_LEAF,
+    _NK_UNORDERED_SET,
+    _NK_UNORDERED_MAP,
+) = (
+    _NK[name]
+    for name in (
+        "NULL",
+        "BOOL",
+        "INT",
+        "FLOAT_BITS",
+        "COMPLEX_BITS",
+        "STR",
+        "BYTES",
+        "DTYPE",
+        "ND_ARRAY",
+        "JAX_ARRAY",
+        "SEQUENCE",
+        "SET",
+        "MAP",
+        "MAP_ENTRY",
+        "RECORD",
+        "NAMED_FIELD",
+        "NAMED",
+        "CLASS",
+        "PARTIAL",
+        "NATIVE",
+        "OBJECT",
+        "FORMAT",
+        "LAYOUT_AUTO",
+        "DEVICE",
+        "DEVICE_SHARDING",
+        "TREE_NODE",
+        "TREE_LEAF",
+        "UNORDERED_SET",
+        "UNORDERED_MAP",
+    )
+)
 
 
 @dataclasses.dataclass(frozen=True)

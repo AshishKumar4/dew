@@ -801,7 +801,64 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
     assert cap_shared.param_canon_stats["edges_visited"] < 20 * n_keys, cap_shared.param_canon_stats
 
 
-def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path, monkeypatch) -> None:
+def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[int, int, int]) -> None:
+    import importlib.util
+
+    from dew._rime import capture as _rime_capture
+
+    # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
+    # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
+    if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
+        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(preferred_package="nvidia.cuda_nvcc")
+        assert cu12_nvdisasm is not None and cu12_nvdisasm.is_file()
+        cu12_img = _rime.compile_gemm_bf16_leaf(
+            "sm_103a", ptxas_path=str(cu12_ptxas), scratch_dir=str(tmp_path), with_sass=True
+        )
+        assert cu12_img.sass is not None and not cu12_img.sass.has_spills
+
+    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices`,
+    # and explicit `with_sass=True` fails loudly when no `nvdisasm` is available.
+    iso_bin = tmp_path / "isolated_bin"
+    iso_bin.mkdir()
+    iso_ptxas = iso_bin / "ptxas"
+    iso_ptxas.symlink_to(ptxas_path)
+    iso_tc = _rime.resolve_cuda_toolchain(ptxas_path=str(iso_ptxas), require_compiler=True)
+    assert iso_tc.nvdisasm is not None and iso_tc.nvdisasm.is_file()
+    iso_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
+    )
+    assert iso_img.sass is not None and not iso_img.sass.has_spills
+
+    with pytest.raises(FileNotFoundError):
+        _rime.compile_gemm_bf16_leaf(
+            "sm_90a",
+            ptxas_path=str(iso_ptxas),
+            scratch_dir=str(tmp_path),
+            with_sass=True,
+            nvdisasm_resolver=lambda: None,
+        )
+
+    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders.
+    assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
+    assert _rime.CANON_NODE_KINDS["NULL"] == _stated._K_NULL == _rime_capture._NK_NULL
+    assert _rime.CANON_NODE_KINDS["PARTIAL"] == _stated._K_PARTIAL == _rime_capture._NK_PARTIAL
+    assert _rime.CANON_NODE_KINDS["UNORDERED_MAP"] == _rime_capture._NK_UNORDERED_MAP
+
+    sem = _rime.blake3_domain_bytes("sem", b"gemm")
+    facts = _rime.blake3_domain_bytes("facts", b"sm_90a")
+    sched_a = _rime.blake3_domain_bytes("sched", b"tile=16")
+    sched_b = _rime.blake3_domain_bytes("sched", b"tile=32")
+    opts = _rime.blake3_domain_bytes("opts", b"-O3")
+    rk_a = _rime.derive_target_artifact_key(
+        sem, "sm_90a", facts, sched_a, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
+    )
+    rk_b = _rime.derive_target_artifact_key(
+        sem, "sm_90a", facts, sched_b, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
+    )
+    assert rk_a != rk_b
+
+
+def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
     # Verify TensorView + GemmLaunchPlan mechanically derive layouts (major-to-minor), dims, and grid.
     plan_nn = _rime.GemmLaunchPlan.derive(
         (_M, _K),
@@ -871,60 +928,7 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path, 
         digests[target] = assembled.image_digest
 
     assert len(set(digests.values())) == len(targets)
-
-    # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
-    # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
-    import importlib.util
-
-    from dew import _devices
-
-    if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
-        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(preferred_package="nvidia.cuda_nvcc")
-        assert cu12_nvdisasm is not None and cu12_nvdisasm.is_file()
-        cu12_img = _rime.compile_gemm_bf16_leaf(
-            "sm_103a", ptxas_path=str(cu12_ptxas), scratch_dir=str(tmp_path), with_sass=True
-        )
-        assert cu12_img.sass is not None and not cu12_img.sass.has_spills
-
-    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices`,
-    # and explicit `with_sass=True` fails loudly when no `nvdisasm` is available.
-    iso_bin = tmp_path / "isolated_bin"
-    iso_bin.mkdir()
-    iso_ptxas = iso_bin / "ptxas"
-    iso_ptxas.symlink_to(ptxas_path)
-    iso_tc = _rime.resolve_cuda_toolchain(ptxas_path=str(iso_ptxas), require_compiler=True)
-    assert iso_tc.nvdisasm is not None and iso_tc.nvdisasm.is_file()
-    iso_img = _rime.compile_gemm_bf16_leaf(
-        "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
-    )
-    assert iso_img.sass is not None and not iso_img.sass.has_spills
-
-    monkeypatch.setattr(_devices, "nvdisasm", lambda: None)
-    with pytest.raises(FileNotFoundError, match="nvdisasm"):
-        _rime.compile_gemm_bf16_leaf(
-            "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
-        )
-
-    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders.
-    from dew._rime import capture as _rime_capture
-
-    assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
-    assert _stated._K_NULL == _rime.CANON_NODE_KINDS["NULL"] == _rime_capture._NK_NULL
-    assert _stated._K_PARTIAL == _rime.CANON_NODE_KINDS["PARTIAL"] == _rime_capture._NK_PARTIAL
-    assert _rime_capture._NK_UNORDERED_MAP == _rime.CANON_NODE_KINDS["UNORDERED_MAP"]
-
-    sem = _rime.blake3_domain_bytes("sem", b"gemm")
-    facts = _rime.blake3_domain_bytes("facts", b"sm_90a")
-    sched_a = _rime.blake3_domain_bytes("sched", b"tile=16")
-    sched_b = _rime.blake3_domain_bytes("sched", b"tile=32")
-    opts = _rime.blake3_domain_bytes("opts", b"-O3")
-    rk_a = _rime.derive_target_artifact_key(
-        sem, "sm_90a", facts, sched_a, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
-    )
-    rk_b = _rime.derive_target_artifact_key(
-        sem, "sm_90a", facts, sched_b, opts, 1, 1, 1, ver, fp["build_id"], fp["binary_blake3"], ["-O3"]
-    )
-    assert rk_a != rk_b
+    _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp, ver)
 
 
 def test_abi_proof_multi_site_dedup_and_hlo_manifest(tmp_path, monkeypatch) -> None:

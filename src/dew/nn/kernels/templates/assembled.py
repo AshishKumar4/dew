@@ -10,16 +10,13 @@ import re
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
-import _rime
 import jax
 from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
 from google.protobuf.unknown_fields import UnknownFieldSet
 from jax.extend import mosaic_gpu as mosaic_gpu_records
 
-if TYPE_CHECKING:
-    from dew.nn.kernels.templates.report import Launch
-
+import _rime
 from dew.nn.kernels.templates.sass import (
     moves_of,
     reconfigured,
@@ -29,6 +26,9 @@ from dew.nn.kernels.templates.sass import (
     spilled_roles,
     uses_tmem,
 )
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates.report import Launch
 
 LAUNCH_SUFFIX = re.compile(r"__l([0-9a-f]{10})(?:__(\d+))?$")
 """The suffix a kernel's name carries within the launch that traced it (`named`): the digest of its identity
@@ -104,10 +104,10 @@ def refuses(spilled: int, codes: Collection[str]) -> bool:
 class Binary:
     """A Mosaic GPU or Pallas-Triton kernel's binary as its executable carries it (`binaries`): its name less
     the launch it carries (`LAUNCH_SUFFIX`) and that launch's digest (`named`), its registers and its stack
-    frame's bytes (spills and locals) a thread (`.nv.info` `EIATTR_REGCOUNT`, `EIATTR_FRAME_SIZE`), the dynamic shared memory
-    its launch asks for (a Mosaic kernel proto's `smem_bytes`, a custom kernel's `shared_memory_bytes`), None
-    where its proto states none, and, read `decoded`, the SASS rules its machine code breaks
-    (`sass_findings_of`), None where no disassembler read it."""
+    frame's bytes (spills and locals) a thread (`.nv.info` `EIATTR_REGCOUNT`, `EIATTR_FRAME_SIZE`), the
+    dynamic shared memory its launch asks for (a Mosaic kernel proto's `smem_bytes`, a custom kernel's
+    `shared_memory_bytes`), None where its proto states none, and, read `decoded`, the SASS rules its machine
+    code breaks (`sass_findings_of`), None where no disassembler read it."""
     kernel: str
     launch: str | None
     registers: int
@@ -126,8 +126,8 @@ class Binary:
     for its `spills` (`binaries`, certification's); empty where it spills none; None where not read, no
     disassembler listed it (`disassembler`), or it moves to a count its schedule states no role of."""
     threads: int | None = None
-    """Its threads a block, as its `.nv.info` states them (`EIATTR_MAX_THREADS`, its PTX's `.maxntid`); None where
-    it states none."""
+    """Its threads a block, as its `.nv.info` states them (`EIATTR_MAX_THREADS`, its PTX's `.maxntid`);
+    None where it states none."""
     decreased: int | None = None
     raised: int | None = None
     """The registers its lowered warpgroup (its producer's) moves to and its raised roles raise to at most, as
