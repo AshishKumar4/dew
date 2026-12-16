@@ -996,6 +996,10 @@ class ScaleSpans(NamedTuple):
         return self._asdict().get(name, 1)
 
 
+STEPPED = ScaleSpans()
+"""A step a slot of each scale ring: a family's own spans (`Family.scale_spans`)."""
+
+
 class Turns(NamedTuple):
     """Two consumers' turns on the tensor cores (FlashAttention 3's warp-scheduler barriers, CUTLASS's
     ping-pong), at `barriers` (`Family.turn_barriers`'): consumer `consumer` takes its turn at its own
@@ -1130,7 +1134,7 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """It taking `turns` accumulator turns (a tile's `turns`): itself at its own, else None."""
         return self if turns == self.turns else None
 
-    scale_spans = ScaleSpans()
+    scale_spans = STEPPED
     """The steps a slot of each of its block-scale rings holds (`spanned`): a step each."""
 
     def spanned(self, span: int, extents: tuple[int, int]) -> "Family | None":

@@ -911,7 +911,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     untuned: "Tcgen05Rings | None" = None
     """The family a turned one (`turned`) was made from; None for one at its own turns."""
 
-    scale_spans: mosaic.ScaleSpans = mosaic.ScaleSpans()
+    scale_spans: mosaic.ScaleSpans = mosaic.STEPPED
     """The steps a slot of each of its block-scale rings holds (`ScaleRing.span`), its tile's (`spanned`)."""
 
     def spanned(self, span: int, extents: tuple[int, int]) -> "Tcgen05Rings | None":
