@@ -1193,21 +1193,38 @@ def test_a_plain_programs_gradient_runs_the_template_in_either_order_through_dew
 def projected_with_a_float32_term(x, w, term):
     """A projection of rows held in batch and sequence axes, a float32 term of its product's shape added and
     the sum narrowed to bf16: a step-level product's epilogue (a hyper-connection's mixes' input gradient
-    summed with the streams' other cotangents); a term held flat laid onto the rows by its own reshape."""
+    summed with the streams' other cotangents); a term held otherwise laid onto the rows by its reshape."""
     product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
     return (product + term.reshape(product.shape)).astype(jnp.bfloat16)
 
 
+def projected_with_a_permuted_term(x, w, term):
+    """`projected_with_a_float32_term` of a matrix term transposed onto the rows by its reshape."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + jax.lax.reshape(term, product.shape, dimensions=(1, 0))).astype(jnp.bfloat16)
+
+
+def projected_with_its_matrix(x, w, term):
+    """`projected_with_a_float32_term` whose term is its own matrix laid onto the rows, the third operand
+    unread."""
+    del term
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + w.reshape(product.shape).astype(jnp.float32)).astype(jnp.bfloat16)
+
+
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat")])
+@pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
+                                                 ("Auto", "permuted"), ("Auto", "its matrix")])
 def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
     """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
     leaves to the partitioner or places Explicit (a step-level product under fully sharded data
     parallelism), which no launch reads whole (the template's `placement`), is the template's on each
     device's 128 rows with its epilogue fused (`algebra.shards`: one map over the region, its matrix whole on
-    each device, a term held flat split as the rows it is laid onto), and computes as written, bit for bit.
-    Rewritten as it traces, which a derivative may follow, it is not mapped: its transpose would round the
-    matrix's gradient on each device before pooling them, and its gradients are the program's as written."""
+    each device, a term held flat split as the rows it is laid onto), and computes as written, bit for bit;
+    so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
+    split as the rows. Rewritten as it traces, which a derivative may follow, it is not mapped: its
+    transpose would round the matrix's gradient on each device before pooling them, and its gradients are
+    the program's as written."""
     from flax import linen as nn
     from jax.extend.core import jaxpr_as_fun
     from jax.sharding import AxisType, NamedSharding
@@ -1220,26 +1237,31 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
                          devices=jax.devices()[:2])
     x, w, _, drawn = draw()
     rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
-    added = drawn.astype(jnp.float32).reshape(-1 if term == "flat" else (2, 128, 256))
-    operands = (jax.device_put(x.reshape(2, 128, 512), rows), w, jax.device_put(added, rows))
+    layer = {"permuted": projected_with_a_permuted_term,
+             "its matrix": projected_with_its_matrix}.get(term, projected_with_a_float32_term)
+    added = drawn.astype(jnp.float32)
+    if term in ("rows", "flat"):
+        added = added.reshape(-1 if term == "flat" else (2, 128, 256))
+    if term == "its matrix":
+        x, w = x[:, :256].astype(jnp.float32), drawn.astype(jnp.float32)
+    operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
           generation.chosen(grouped_matmul="mosaic")):
-        closed = jax.make_jaxpr(projected_with_a_float32_term)(*operands)
+        closed = jax.make_jaxpr(layer)(*operands)
         with generation.routes() as found, tuning.seen() as launches:
             program = algebra.rewritten_program(closed)
-        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands),
-                     jax.jit(projected_with_a_float32_term)(*operands))
+        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(layer)(*operands))
 
         def gradient(fn):
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
-        assert_equal(gradient(algebra.rewritten(projected_with_a_float32_term, kernels=True))(*operands),
-                     gradient(projected_with_a_float32_term)(*operands))
-    assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
-    assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
-                 if "tokens" in observed.arguments.arguments}
-    assert rows_read == {128}, launches
+        assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
+    if term in ("rows", "flat"):
+        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+        assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+        rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
+                     if "tokens" in observed.arguments.arguments}
+        assert rows_read == {128}, launches
 
 
 @pytest.mark.mesh(devices=2)
