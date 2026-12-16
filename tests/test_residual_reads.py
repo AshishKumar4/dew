@@ -357,7 +357,8 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     read runs: a read a layer (`DepthAttention.shifted`), a pass's sub-blocks one scan (`PeriodReads`), a
     sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
     copy of the stream for the add to read back, each later pass's every layer, and the shift held across
-    the layer another, which the add then wrote: twice the stream's bytes, twice over."""
+    the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
+    stream (a constant the reverse of a scan keeps, of no operand) hands none on."""
     from jax.core import ShapedArray
 
     from dew.nn.derivative_kinds import KernelGlue, marked_call_p
@@ -378,13 +379,17 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
                 and kind.declared is not None
                 and kind.declared.contract == "test_a_bound_launch_holds_every_order")
 
-    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
-                if launched(equation)]
-    assert launches
     stream = (*tokens.shape, looped.emb_features)
+
+    def streams(atoms, dtype=None):
+        return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
+                   and (dtype is None or atom.aval.dtype == dtype) for atom in atoms)
+
+    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
+                if launched(equation) and streams(equation.invars)]
+    assert launches
     wide = [equation.params["kind"].declared.meaning for equation in launches
-            if any(isinstance(out.aval, ShapedArray) and out.aval.shape == stream
-                   and out.aval.dtype == jnp.float32 for out in equation.outvars)]
+            if streams(equation.outvars, jnp.float32)]
     assert not wide, wide
 
 
