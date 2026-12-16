@@ -592,13 +592,11 @@ def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_s
                          epilogue=None) -> str:
     """Resolve a hyper-connection's read and its norm (`collapsed_rms_norm`) through the norm's selector
     (`NORM`): its case an injected grouped stream's (`norm_case`'s `inject`, the streams `[..., parts,
-    features]` and `pre` a value a part), placed wherever its map runs whole rows (`_per_shard`: a split
-    of the streams or their features moved onto the tokens), `axes` the read's logical axes."""
-    named = _parted_axes(axes)
-    case = norm_case(streams, scale, dtype, named, epilogue=epilogue, fp32_statistics=fp32_statistics,
-                     inject=pre)
-    placed = _placed((streams, pre, scale), _shard_spec(named, streams))
-    return _selected(NORM, dataclasses.replace(case, placed=placed), implementation)
+    features]` and `pre` a value a part: `rms_kernel`'s), placed wherever its map runs whole rows
+    (`_per_shard`: a split of the streams or their features moved onto the tokens), `axes` the read's
+    logical axes, the streams' (`_parted_axes`)."""
+    return rms_kernel(implementation, streams, scale, dtype, fp32_statistics, axes=_parted_axes(axes),
+                      epilogue=epilogue, inject=pre)
 
 
 def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None) -> str:
