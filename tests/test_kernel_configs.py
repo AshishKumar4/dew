@@ -2042,7 +2042,7 @@ def test_a_traced_staged_address_is_the_staging_rules_at_every_row_below_its_anc
 @pytest.mark.parametrize(("shape", "dtype"), [((128, 64), jnp.bfloat16), ((128, 192), jnp.bfloat16),
                                               ((64, 64), jnp.float32), ((16, 8), jnp.bfloat16)])
 def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_banks_once(shape, dtype):
-    """An mma.sync output tile's staging (`Mma.stored_swizzle`): each warp store of its accumulator
+    """An mma.sync output tile's staging (`Issuer.fragment_swizzle`): each warp store of its accumulator
     fragment (an 8-row slab by 8 columns, two elements a lane) passes shared memory's banks the fewest times
     at the staging chosen, once a phase where a swizzle's row fits its columns, by the staging's own address
     arithmetic (`swizzling.staged_address`); plain, a 64-column slab's rows share their banks (row 5271's
@@ -2058,7 +2058,7 @@ def test_an_mma_sync_output_tile_stages_where_its_accumulators_stores_pass_the_b
                      for lane in range(32)]
         return swizzling.wavefronts(addresses, 2 * itemsize)
 
-    chosen = family.stored_swizzle(shape, dtype)
+    chosen = family.fragment_swizzle(shape, dtype)
     phases = 32 * 2 * itemsize // (swizzling.BANKS * 4)
     if row_bytes % swizzling.NARROWEST_SWIZZLE_BYTES == 0:
         assert chosen != swizzling.UNSWIZZLED and passes(chosen) == phases
