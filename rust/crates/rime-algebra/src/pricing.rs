@@ -365,18 +365,15 @@ fn eval_canonical_chains_secs(target: &TargetSpec, chains: &mut Vec<Chain>) -> f
     secs
 }
 
-/// Checks whether a single `Work` + `extra` entry has strictly non-negative, non-NaN counters,
-/// monotone chains (`stages >= 1`), and zero `issue_excess` subtraction, guaranteeing exact subset
-/// monotonicity and sound lower-bound MILP coefficients.
-pub fn work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
+/// Checks whether a single `Work` + `extra` entry has strictly non-negative, finite scalar
+/// counters and zero `issue_excess` subtraction, independent of latency `Chain` entries (which
+/// are only priced under `PriceSchedule::Walk`).
+pub fn scalar_work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
     let nonneg_finite = |v: f64| v.is_finite() && v >= 0.0;
     if extra.is_nan() || extra < 0.0 {
         return false;
     }
     if w.issue_excess != 0.0 {
-        return false;
-    }
-    if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
         return false;
     }
     nonneg_finite(w.flops)
@@ -500,6 +497,66 @@ impl PreparedSchedule {
     }
 }
 
+/// Unified schedule-aware monotonicity & lower-bound certifiability shared across both B&B
+/// evaluators (`RegionRawWorkEvaluator`, `ChunkCriticalPathEvaluator`) and both MILP session
+/// constructors (`MilpSession::new_region`, `MilpSession::new_chunk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleCertifiability {
+    /// Whether B&B subset pruning and exact MILP dual lower bounds are sound for this schedule.
+    pub monotone_and_certifiable: bool,
+    /// Under `Walk`, whether every chain & target latency lies in the monotone `max_chain` domain
+    /// (`chained(parallel_chains(S)) == max_{c in S} waited(c)`). Always `true` for `Fused`/`Carry`.
+    pub chains_fast_monotone: bool,
+}
+
+fn assess_schedule_certifiability<'a>(
+    target: &TargetSpec,
+    prepared: &PreparedSchedule,
+    works: impl IntoIterator<Item = (&'a Work, f64)>,
+    mut out_chain_secs: Option<&mut Vec<f64>>,
+) -> ScheduleCertifiability {
+    let is_walk = prepared.schedule == PriceSchedule::Walk;
+    let mut scalars_ok = prepared.rates_monotone;
+    let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(target);
+    for (w, extra) in works {
+        if !scalar_work_is_monotone_and_certifiable(w, extra) {
+            scalars_ok = false;
+        }
+        if is_walk {
+            if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
+                chains_fast_monotone = false;
+            }
+            let cs = if w.chains.is_empty() {
+                0.0
+            } else {
+                chained(w, target)
+            };
+            if cs.is_nan() || cs < 0.0 {
+                chains_fast_monotone = false;
+            }
+            if let Some(ref mut dst) = out_chain_secs {
+                dst.push(cs);
+            }
+        }
+    }
+    ScheduleCertifiability {
+        monotone_and_certifiable: scalars_ok && (!is_walk || chains_fast_monotone),
+        chains_fast_monotone,
+    }
+}
+
+/// Evaluates schedule-aware monotonicity and lower-bound certifiability once for `(target, schedule)`:
+/// - `Fused` and `Carry` never price `Work.chains`, so only scalar eligibility and target rates apply.
+/// - `Walk` additionally requires finite non-negative target chain latencies and monotone chains.
+pub fn schedule_certifiability<'a>(
+    target: &TargetSpec,
+    schedule: PriceSchedule,
+    works: impl IntoIterator<Item = (&'a Work, f64)>,
+) -> ScheduleCertifiability {
+    let prepared = PreparedSchedule::new(target, schedule);
+    assess_schedule_certifiability(target, &prepared, works, None)
+}
+
 /// Zero-allocation production B&B objective evaluator for `Region` e-graphs (`Fused`, `Walk`,
 /// and `Carry` schedules). Precomputes hardware rates and per-node chain latencies once and
 /// reuses caller-owned `ExactWorkAcc` scratch across every candidate evaluation.
@@ -521,45 +578,31 @@ impl<'a> RegionRawWorkEvaluator<'a> {
         let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
         let is_walk = spec.schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
-        let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(&spec.target);
-        let mut can_prune = prepared.rates_monotone;
-        for (w, _, extra) in node_works {
-            if !work_is_monotone_and_certifiable(w, *extra) {
-                can_prune = false;
-            }
-            if is_walk {
-                if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
-                    chains_fast_monotone = false;
-                }
-                let cs = if w.chains.is_empty() {
-                    0.0
-                } else {
-                    chained(w, &spec.target)
-                };
-                if cs.is_nan() || cs < 0.0 {
-                    chains_fast_monotone = false;
-                }
-                node_chain_secs.push(cs);
-            }
-        }
-        if is_walk && !chains_fast_monotone {
-            can_prune = false;
-        }
-        let non_monotone_target = if is_walk && !chains_fast_monotone {
+        let cert = assess_schedule_certifiability(
+            &spec.target,
+            &prepared,
+            node_works.iter().map(|(w, _, ex)| (w, *ex)),
+            is_walk.then_some(&mut node_chain_secs),
+        );
+        let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
             Some(spec.target.clone())
         } else {
             None
         };
-        let overflow_cap = node_works.len().min(64);
+        let overflow_cap = if node_works.len() > 8 {
+            node_works.len().min(64)
+        } else {
+            0
+        };
         Self {
             prepared,
             node_works,
             node_chain_secs,
-            chains_fast_monotone,
+            chains_fast_monotone: cert.chains_fast_monotone,
             non_monotone_target,
             chains_scratch: Vec::new(),
             sorted_nodes_scratch: Vec::new(),
-            can_prune,
+            can_prune: cert.monotone_and_certifiable,
             main_acc: ExactWorkAcc::with_overflow_cap(overflow_cap),
             seq_acc: if spec.schedule == PriceSchedule::Carry {
                 ExactWorkAcc::with_overflow_cap(overflow_cap)
@@ -694,34 +737,21 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
         let is_walk = eff_schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
-        let mut chains_fast_monotone = !is_walk || latencies_are_finite_nonneg(&spec.target);
-        let mut can_prune = prepared.rates_monotone;
-        for (w, extra) in node_works {
-            if !work_is_monotone_and_certifiable(w, *extra) {
-                can_prune = false;
-            }
-            if is_walk {
-                if !w.chains.iter().all(chain_is_monotone_and_certifiable) {
-                    chains_fast_monotone = false;
-                }
-                let cs = if w.chains.is_empty() {
-                    0.0
-                } else {
-                    chained(w, &spec.target)
-                };
-                if cs.is_nan() || cs < 0.0 {
-                    chains_fast_monotone = false;
-                }
-                node_chain_secs.push(cs);
-            }
-        }
-        if is_walk && !chains_fast_monotone {
-            can_prune = false;
-        }
-        let non_monotone_target = if is_walk && !chains_fast_monotone {
+        let cert = assess_schedule_certifiability(
+            &spec.target,
+            &prepared,
+            node_works.iter().map(|(w, ex)| (w, *ex)),
+            is_walk.then_some(&mut node_chain_secs),
+        );
+        let non_monotone_target = if is_walk && !cert.chains_fast_monotone {
             Some(spec.target.clone())
         } else {
             None
+        };
+        let overflow_cap = if node_works.len() > 8 {
+            node_works.len().min(64)
+        } else {
+            0
         };
         let n_cls = graph.num_classes;
         Self {
@@ -729,12 +759,12 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             prepared,
             node_works,
             node_chain_secs,
-            chains_fast_monotone,
+            chains_fast_monotone: cert.chains_fast_monotone,
             non_monotone_target,
             chains_scratch: Vec::new(),
             sorted_nodes_scratch: Vec::new(),
-            can_prune,
-            acc: ExactWorkAcc::with_overflow_cap(node_works.len().min(64)),
+            can_prune: cert.monotone_and_certifiable,
+            acc: ExactWorkAcc::with_overflow_cap(overflow_cap),
             span_dp: vec![0.0; n_cls],
             seen_epoch: vec![0u32; n_cls],
             epoch: 0,

@@ -592,3 +592,54 @@ def test_gelu_exact_tangent_stays_finite_at_float32_extremes():
     assert float(dy_np[0]) == 1.0
     assert float(dy_np[1]) == 0.0
     assert float(dy_np[2]) == 0.5
+
+
+def test_fused_and_carry_forced_milp_accepts_unpriced_zero_stage_chain():
+    """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced
+    `stages=0` chains and return the exact same optimal price with or without them."""
+    header = _rime.algebra_term_header(["identities"])
+    target = setting.target("sm90")
+    zero_stage_chain = _rime.Chain(exposed=1.0, stages=0, copies=0.0, copy_bytes=0.0)
+    leaves_clean = {
+        0: {"shape": [64], "dtype": "float32", "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0)},
+        1: {"shape": [64], "dtype": "float32", "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0)},
+    }
+    leaves_chained = {
+        0: {
+            "shape": [64],
+            "dtype": "float32",
+            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0, chains=(zero_stage_chain,)),
+        },
+        1: {
+            "shape": [64],
+            "dtype": "float32",
+            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(zero_stage_chain,)),
+        },
+    }
+    program_src = (
+        '(let x (TermLeaf 0))'
+        '(let y (TermLeaf 1))'
+        '(union x y)'
+        '(set (rime_root "main") (TermBundle (vec-of x)))'
+    )
+    for schedule in ("fused", "carry"):
+        with _rime.RimeEGraph(header) as s_clean, _rime.RimeEGraph(header) as s_chained:
+            s_clean.run(program_src)
+            s_chained.run(program_src)
+            out_clean = s_clean.extract_priced(
+                target, schedule, leaves_clean, [], exact=True, exact_step_budget=0
+            )
+            out_chained = s_chained.extract_priced(
+                target, schedule, leaves_chained, [], exact=True, exact_step_budget=0
+            )
+            assert out_clean["status"] == "needs_external_milp"
+            assert out_chained["status"] == "needs_external_milp"
+            node_clean, cost_clean, _, _, _ = extract.resolve_outcome(
+                out_clean, exact=True, carry_mode=schedule == "carry"
+            )
+            node_chained, cost_chained, _, _, _ = extract.resolve_outcome(
+                out_chained, exact=True, carry_mode=schedule == "carry"
+            )
+            assert cost_clean == cost_chained
+            assert node_clean == node_chained
+            assert sum(cost_clean[0]["summed"]) > 0.0
