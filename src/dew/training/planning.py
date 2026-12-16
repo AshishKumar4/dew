@@ -1964,8 +1964,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # its base apart (frozen), which only the adapted step's view binds.
         if (not isinstance(decoder, Looped) or decoder.loop is None or decoder.loop.gathered is not False
                 or decoder.loop.blocks is not None or decoder.loop.steps < 2
-                or not gatherable(decoder.loop, variables, decoder.gathered_span(),
-                                  self.mesh.shape.get(FSDP_AXIS, 1))):
+                or not gatherable(variables, decoder.gathered_span(), self.mesh.shape.get(FSDP_AXIS, 1))):
             return None
         read = None if prepared.compute is None else self.objective.looped(prepared.compute)
         reads = {} if read is None else read[1].get("params", {})

@@ -1,6 +1,7 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
 import dataclasses
+import math
 
 import jax
 import jax.numpy as jnp
@@ -631,6 +632,58 @@ def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype,
     weights = weights.reshape(*np.shape(at)[:-1], len(values), -1)
     return sum(((dtype(start) + weights[..., index, :]) * shares[..., index, None] - dtype(start)) * value
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
+
+
+def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
+    """A read of bf16 sources (`anchored_departure`) contracts its adapters' maps (`ReadTables.adapter_a`,
+    `adapter_b`, `[rows, D, r]` and `[rows, r, D]`) as the run computes a layer's small products
+    (`precision.computed_einsum`): bf16 operands, a bf16 run's Tensor Cores, summed in float32, where each
+    took its float32 stream and maps at the run's float32 matmul level."""
+    from dew.nn.programs import dtype_of, equations, shape_of
+
+    rank = 4
+    tables = ReadTables(jnp.zeros((2, 16)), jnp.zeros((2, 2, 16)), jnp.ones((2, 16, rank)),
+                        jnp.ones((2, rank, 16)))
+    sources = tuple(jnp.ones((2, 3, 16), jnp.bfloat16) for _ in range(2))
+    program = jax.make_jaxpr(lambda sources: anchored_departure(sources, (1.0, 0.5), jnp.array([0.25, 0.75]),
+                                                                tables, norm_eps=1e-6))(sources)
+    adapters = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.dot_general_p
+                and any(rank in shape_of(var) for var in eqn.invars)]
+    assert len(adapters) == 2, adapters
+    assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
+    assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
+
+
+def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
+    """An anchored read (`DepthAttention.anchored`) is a launch of its meaning whose last operand is its
+    tables (`read_parameters`): its reverse reads them only once its cotangent has arrived, through one
+    barrier with the cotangent, so XLA holds none of them from the forward (`derivatives._launched`). Its
+    rows read where not all (`valid`) were its last operand, the tables plain inputs (row 11713's)."""
+    from dew.nn.attention_residuals import DepthAttention
+    from dew.nn.programs import bodies, shape_of
+
+    read = DepthAttention(emb_features=8, norm_eps=1e-6, sources=3, anchored=(0.0, 0.0, 1.0), scaled=True)
+    values = tuple(jnp.asarray(np.random.default_rng(11713 + source).normal(size=(2, 4, 8)), jnp.float32)
+                   for source in range(3))
+    at = jnp.ones((1,), jnp.float32)
+    params = read.init(jax.random.key(0), values, at)["params"]
+    tables = jax.eval_shape(lambda: read.apply({"params": params}, method=DepthAttention.read_parameters))
+    held = sorted(math.prod(leaf.shape) for leaf in jax.tree.leaves(tables))
+
+    def loss(params, values):
+        return jnp.sum(read.apply({"params": params}, values, at) ** 2)
+
+    def walked(jaxpr):
+        yield jaxpr
+        for eqn in jaxpr.eqns:
+            for body in bodies(eqn):
+                yield from walked(body)
+
+    program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(params, values).jaxpr
+    barriers = [sorted(math.prod(shape_of(var)) for var in eqn.invars) for jaxpr in walked(program)
+                for eqn in jaxpr.eqns if eqn.primitive is jax.lax.optimization_barrier_p]
+    cotangent = math.prod(values[0].shape)
+    assert sorted([cotangent, *held]) in barriers, (held, barriers)
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],

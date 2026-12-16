@@ -24,10 +24,12 @@ import jax.numpy as jnp
 import numpy as np
 from flax.core import lift
 from flax.linen.transforms import lift_direct_transform
+from flax.traverse_util import flatten_dict
 from jax.sharding import NamedSharding
 
 from dew.batch import Coordinates
 
+from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES
 
@@ -391,7 +393,8 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
     publications), each row's scattered into `whole` (the last pass's) where given. The call's coordinates
     gather by row (`_coordinates_of_rows`). A row in the bucket beside them runs the pass too, its state no
     output reads. A call holding a row-holding array beside them runs its passes over every row
-    (`compactable`)."""
+    (`compactable`). A messaged loop's memory lanes (`MemoryBank`) gather and scatter by their rows, their
+    second axis."""
     batch = rows.shape[0]
     sizes = _buckets(batch)
     # The rows still looping first; the smallest size that holds them.
@@ -407,12 +410,18 @@ def compacted(ran: Callable, module, carry, operands, rows: jax.Array, length: i
         def row_of(leaf):
             if _coordinates(leaf):
                 return _coordinates_of_rows(leaf, picked)
+            if isinstance(leaf, MemoryBank):
+                return MemoryBank(row_of(leaf.point), leaf.lanes[:, picked])
             return jnp.asarray(leaf)[picked] if rowed(leaf) else leaf
-        return jax.tree.map(row_of, tree, is_leaf=_coordinates)
+        return jax.tree.map(row_of, tree,
+                            is_leaf=lambda node: _coordinates(node) or isinstance(node, MemoryBank))
 
     def put(full_tree, part, picked):
-        return jax.tree.map(lambda full, each: full.at[picked].set(each) if rowed(full) else each,
-                            full_tree, part)
+        def placed(full, each):
+            if isinstance(full, MemoryBank):
+                return MemoryBank(placed(full.point, each.point), full.lanes.at[:, picked].set(each.lanes))
+            return full.at[picked].set(each) if rowed(full) else each
+        return jax.tree.map(placed, full_tree, part, is_leaf=lambda node: isinstance(node, MemoryBank))
 
     def bucket(size: int):
         def run(module, carry):
@@ -427,18 +436,25 @@ def sown_switch(index, branches, module, *operands):
     """`nn.switch` over Flax module functions whose last branch, a pass, sows what the others do not (its
     attention's statistics, its routers' loads, captures: what a pass writes beside its state): each other
     branch's collections take the pass's shape, its own entries kept and what it does not sow zero, so
-    the branches agree, as `lax.switch` asks (`_shaped_like`); a branch returning None returns the last's
-    outputs, zero. A skipped pass's sows are zero; a reader weighs them by the count it gave
-    (`looping.run_loop`'s `passes`)."""
+    the branches agree, as `lax.switch` asks (`_shaped_like`); a branch returning None, whole or in a part of
+    its outputs, returns the last's outputs there, zero, of the shapes the last branch traced to. A skipped
+    pass's sows are zero; a reader weighs them by the count it gave (`looping.run_loop`'s `passes`). Each
+    branch draws from the call's streams as it would in the
+    switch's place (`_Draws`): a held pass's dropout masks are the ones its run would draw, the masks of a
+    loop that runs every pass; draws after the switch come after the furthest branch's."""
     count = len(branches)
 
     def transform(*parts):
         functions, (scope, index, *operands) = parts[:count], parts[count:]
+        draws = _Draws(scope)
 
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             def branch(function, *operands):
+                draws.restart()
                 scope = scope_fn(variable_groups, rng_groups)
-                return function(scope, *operands), repack_fn(scope)
+                ran = function(scope, *operands), repack_fn(scope)
+                draws.reached()
+                return ran
 
             pure = [functools.partial(branch, function) for function in functions]
             shaped, sown = jax.eval_shape(pure[-1], *operands)
@@ -446,15 +462,60 @@ def sown_switch(index, branches, module, *operands):
             def agreeing(function):
                 def run(*operands):
                     out, variables = function(*operands)
-                    return (jax.tree.map(_zero_like, shaped) if out is None else out,
-                            _shaped_like(variables, sown))
+                    # Where the branch returns None, the pass's outputs there zero (a None of the pass's own
+                    # outputs, an empty tree, stays one).
+                    filled = jax.tree.map(
+                        lambda held, shape: jax.tree.map(_zero_like, shape) if held is None else held, out,
+                        shaped, is_leaf=lambda held: held is None)
+                    return filled, _shaped_like(variables, sown)
                 return run
 
-            return jax.lax.switch(index, [agreeing(function) for function in pure], *operands)
+            switched = jax.lax.switch(index, [agreeing(function) for function in pure], *operands)
+            draws.furthest()
+            return switched
 
         return lift.pack(inner, (True,), (True,), (True,), name='switch')(scope)
 
     return lift_direct_transform(transform, tuple(branches), module, index, *operands)
+
+
+class _Draws:
+    """The draws from a call's streams of the scopes a switch lifts (`Scope.rng_counters`: Flax counts each
+    scope's draws by stream in a tree beside its children's, which every scope it lifts shares), so each
+    branch draws as it would alone: Flax traces a switch's branches one after another on one count, each
+    branch's draws past the last's, a pass's dropout masks then whichever branch the switch traced it in."""
+
+    def __init__(self, scopes):
+        self.trees = [scope.rng_counters for scope in jax.tree.leaves(scopes)]
+        self.start = [flatten_dict(tree) for tree in self.trees]
+        self.ends: list[list[dict]] = []
+
+    def restart(self):
+        """Each count as it stood before the switch, for a branch about to trace."""
+        for tree, counts in zip(self.trees, self.start, strict=True):
+            _recounted(tree, counts)
+
+    def reached(self):
+        """Note where the branch just traced left each count."""
+        self.ends.append([flatten_dict(tree) for tree in self.trees])
+
+    def furthest(self):
+        """Each count past every branch's draws, so no draw after the switch repeats one of a branch's."""
+        for at, tree in enumerate(self.trees):
+            ends = [end[at] for end in self.ends]
+            _recounted(tree, {path: max(end.get(path, 0) for end in ends) for path in set().union(*ends)})
+
+
+def _recounted(tree: dict, counts: dict):
+    """`tree` (a scope's draw counts, `_Draws`) set in place to `counts` (by path), each count it lacks
+    zero (a child scope a branch first made, which Flax counts from zero), so every live scope sharing the
+    tree reads them."""
+    for path in flatten_dict(tree).keys() | counts.keys():
+        *parents, stream = path
+        held = tree
+        for parent in parents:
+            held = held.setdefault(parent, {})
+        held[stream] = counts.get(path, 0)
 
 
 def _shaped_like(value, shape):
