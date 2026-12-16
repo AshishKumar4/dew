@@ -529,9 +529,9 @@ def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_na
 
 def test_an_fp32_product_of_bf16_rows_splits_its_matrix_alone():
     """An fp32 product at the highest precision of rows arriving in bf16 (a norm's bf16 output the product
-    widens) splits its fp32 matrix alone into bf16 parts, its rows one part, exact: three terms, none of the
-    rows' zero parts stored. A B200's joined walk so reads three of its 128-deep rows' copies, not six, on par
-    with XLA's fp32 product against float64 (check 1)."""
+    widens to its `compute`) splits its fp32 matrix alone into bf16 parts, its rows one part: three terms,
+    none of the rows' zero parts stored. A B200's joined walk so reads three of its 128-deep rows' copies, not
+    six, on par with XLA's fp32 product against float64 (check 1)."""
     sizes = jnp.asarray([96, 160], jnp.int32)
 
     def draw(seed):
@@ -542,7 +542,7 @@ def test_an_fp32_product_of_bf16_rows_splits_its_matrix_alone():
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
             with generation.assumed("sm100"), generation.chosen(grouped_matmul=kernel):
-                return gemm.gemm(x, w.astype(dtype), sizes, out_dtype=dtype,
+                return gemm.gemm(x, w.astype(dtype), sizes, compute=dtype, out_dtype=dtype,
                                  precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True)
         return run
 
