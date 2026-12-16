@@ -50,6 +50,9 @@ KEYS_TILES = {
     "paired fused": attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family="mma.sync.produced",
                                                    dkv_family="tcgen05.keys.pair", dkv_consumers=2,
                                                    dkv_blocks=(64, 128)),
+    "paired 64": attention_mosaic.BackwardTiles(128, 64, 2, 1, family="tcgen05.queries",
+                                                dkv_family="tcgen05.keys.pair64", dkv_consumers=2,
+                                                dkv_blocks=(64, 64)),
 }
 
 
@@ -737,6 +740,59 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
 
 
+def test_the_64_row_paired_keys_walk_holds_every_property_in_every_interleaving():
+    """The dK/dV walk over a pair of CTAs at 64 key rows a CTA (`KEYS_TILES["paired 64"]`,
+    `placed.Tcgen05PairedKeys64`): each CTA's compute warpgroups reading a turn whole in the collective layout
+    and staging its narrowed lefts in shared memory, given to the leader's products past their stores' fence,
+    the products over both CTAs, and each sum stored through the stage its resident keys and values hold
+    (`plgpu.RefUnion`, its members aliased across the union's arms) once the walk's last products are done,
+    hold every interleaving of a step."""
+    from ring_protocol import explore, programs
+
+    query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
+    spans = template.spans(64, 256, 1)
+    threads, arrivals = programs(_placed_backward(KEYS_TILES["paired 64"], spans), query, key, query,
+                                 _residuals(query.shape), threads=3, launch=1, cluster=2)
+    assert explore(threads, arrivals) > 0
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_the_64_row_paired_keys_walk_compiles_spill_free_on_blackwell(target):
+    """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs at 64 key rows a CTA
+    (`placed.Tcgen05PairedKeys64`), as the derivation offers it, compile spill-free on a B200 and a B300: its
+    dK and dV together in one launch, its turns and sums in the collective layout within the pair's tensor
+    memory, its lefts and its output stage within its shared memory."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_attention_mosaic_compile import _fast_backward_case
+
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256)
+    tiles = _paired_offer(query, key, lambda: spans, target, family="tcgen05.keys.pair64")
+    assert not tiles.outputs, tiles
+    with generation.assumed(target):
+        case = _fast_backward_case("paired64-d256", query, key, spans, _abstract_residuals(query.shape),
+                                   tiles)
+        found = compile_mosaic_kernels([case], target)
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+
+
+@pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
+@pytest.mark.generations("sm100", "sm103")
+@pytest.mark.skipif(here() not in ("sm100", "sm103"),
+                    reason="a pair of CTAs' tensor memory is a B200's or a B300's")
+def test_the_64_row_paired_keys_walk_holds_check_1_natively():
+    """A causal width-256 training backward with its dK/dV walked over a pair of CTAs at 64 key rows a CTA as
+    the derivation offers it (`placed.Tcgen05PairedKeys64`, pinned) holds Check 1 on a B200 or a B300."""
+    tokens = 1024
+    spans = functools.partial(template.spans, tokens, tokens, 1, **CALLS["causal"])
+    tiles = _paired_offer(_sd(1, tokens, 4, 256), _sd(1, tokens, 2, 256), spans, here(),
+                          family="tcgen05.keys.pair64")
+    _check_spans("causal", spans, (1, tokens, 4, 2), [(here(), tiles)], interpret=False, backward=True,
+                 width=256, routed=False, keys=tokens)
+
+
 @pytest.mark.gpu(reason="a pair of CTAs' collective products, which no interpreter runs")
 @pytest.mark.generations("sm100", "sm103")
 @pytest.mark.skipif(here() not in ("sm100", "sm103"),
@@ -771,16 +827,17 @@ def test_the_fused_paired_keys_walk_holds_check_1_natively(without_deterministic
 
 
 def _paired_offer(query, key, spans: Callable[[], template.KeySpans], target: str, *,
-                  fused: bool = False) -> attention_mosaic.BackwardTiles:
-    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes, its
-    dQ fused or in a launch of its own: its call's `spans` built as it traces (`jax.eval_shape`), so a test
-    prepared on a compile-only device runs nothing on it eagerly (`truths_ahead`)."""
+                  fused: bool = False, family: str = "tcgen05.keys.pair") -> attention_mosaic.BackwardTiles:
+    """The derivation's offer of a training backward on `target` whose dK/dV walk a pair of CTAs takes
+    (`family`'s), its dQ fused or in a launch of its own: its call's `spans` built as it traces
+    (`jax.eval_shape`), so a test prepared on a compile-only device runs nothing on it eagerly
+    (`truths_ahead`)."""
     found = []
 
     def offer():
         op, ba = _bound_backward(query, key, spans())
         found.extend(config for config in op._offered(ba, generation.gpu_target())
-                     if config.dkv.family == "tcgen05.keys.pair" and config.fused == fused)
+                     if config.dkv.family == family and config.fused == fused)
         return jnp.zeros(())
 
     with generation.assumed(target):

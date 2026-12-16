@@ -318,13 +318,17 @@ class Accumulator:
     product's left operand a role wrote there (`Tcgen05Issuer.write`: FlashAttention 4's narrowed weights,
     16-bit, two to a column); its columns (`ref`; None for a tile that multiplies nothing, whose chunks are
     zeros), its shape and dtype, whether a product adds onto it (not at a tile's first step: tensor
-    memory starts unset), and whether every product issued into it is committed and awaited (`awaited`:
-    `Tcgen05ChunksIssuer.register_products`', read as it lies)."""
+    memory starts unset), whether every product issued into it is committed and awaited (`awaited`:
+    `Tcgen05ChunksIssuer.register_products`', read as it lies), and the register layout it reads whole in
+    where its tensor memory takes no view of its columns (`whole`: a pair's 64-row collective accumulator's,
+    `Layout.TCGEN05_M64_COLLECTIVE`, its columns split over the lanes' halves; None for a row a lane's, read
+    a span of columns at a time)."""
     ref: Ref | None
     shape: tuple[int, int]
     accumulate: jax.Array | bool = False
     dtype: Any = jnp.float32
     awaited: bool = False
+    whole: plgpu_core.SomeLayout | None = None
 
 
 class CommittedRing(rings.Ring):
@@ -571,6 +575,12 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         count = width - first if columns is None else columns
         if acc.ref is None:
             return self.zeros((rows, count))
+        if acc.whole is not None:
+            # Its tensor memory takes no view of its columns (`Accumulator.whole`): read whole, in its layout.
+            if (first, count) != (0, width):
+                raise ValueError(f"a {acc.shape} accumulator in {acc.whole} reads whole, not {count} "
+                                 f"columns from {first}")
+            return plgpu.async_load_tmem(acc.ref, layout=acc.whole)
         return plgpu.async_load_tmem(column_span(acc.ref, first, count), layout=layout)
 
     def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:

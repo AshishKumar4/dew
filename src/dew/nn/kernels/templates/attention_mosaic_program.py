@@ -280,7 +280,11 @@ def assembled_registers(family: mosaic.Family) -> bool:
 
 
 def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Family:
-    """Specialize `family` for backward `tiles` when the smaller tile or shared-key slice is `< role_rows`."""
+    """Specialize `family` for backward `tiles` when the smaller tile or shared-key slice is `< role_rows`, or
+    where its step's register layout is its walked tile's (a walk staging its lefts,
+    `placed.Tcgen05PairedKeys64`: its collective layout a step's queries')."""
+    if isinstance(family, placed.Tcgen05Walked) and family.staged_lefts:
+        return _specialized_family(family, tiles.block_k, tiles.block_q)
     rows = min(tiles.block_q, tiles.block_k)
     cols = min(rows, tiles.block_k // tiles.consumers) if tiles.shared_keys else rows
     if cols >= family.role_rows:

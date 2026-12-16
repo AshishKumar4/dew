@@ -48,6 +48,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     head_slice,
     head_unlayout,
     held_params,
+    held_walked,
     holders,
     indexed_views,
     issued_into,
@@ -104,18 +105,28 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
     # theirs summed once, in a scope of their own after the walk's (`_summed_stored`).
     # A family placing its products on a role reads its sums out of tensor memory a stage's columns at a time
     # (`placed.Tcgen05Placed.stored`, CUTLASS's sub-tiled epilogue) so fused walks fit within shared memory.
+    # A walk staging its lefts (`placed.Tcgen05PairedKeys64`) stores each sum whole, read whole in its
+    # collective layout: its output stage a key block's every column.
+    whole = _stores_whole(family)
     out_width, value_out = width // columns, value_width // columns
-    if family.places_on_role:
+    if family.places_on_role and not whole:
         out_width = value_out = stores.staged_columns(out_width, (jnp.float32,))
     outputs = [] if split else [
-        family.staged_memory((holders, max(block_q, block_k), out_width), jnp.float32),
+        family.staged_memory((holders, block_k if whole else max(block_q, block_k), out_width), jnp.float32),
         *([] if value_width == width
           else [family.staged_memory((holders, block_k, value_out), jnp.float32)]),
         *family.vector_stage((holders, block_k), jnp.float32)]
     after = outputs if stages_after_walks(family) else []
-    scoped = [family.staged_memory((holders, block_k, width), dtype, swizzle),
-              family.staged_memory((holders, block_k, value_width), dtype, swizzle),
-              *([] if after else outputs), family.load_barriers(holders), family.load_barriers(holders)]
+    resident = (family.staged_memory((holders, block_k, width), dtype, swizzle),
+                family.staged_memory((holders, block_k, value_width), dtype, swizzle))
+    if whole and outputs and not after:
+        # Its output stages over its resident keys and values (`plgpu.RefUnion`): its first compute warpgroup
+        # stores once the walk's last products, the last to read them, are done (`finished`,
+        # `placed.Tcgen05Walked.walk`), whose stage a pair's width-256 keys and values each half of.
+        resident = (plgpu.RefUnion(resident, *outputs),)
+        outputs = []
+    scoped = [*resident, *([] if after else outputs), family.load_barriers(holders),
+              family.load_barriers(holders)]
     blocks: dict[str, tuple] = {"queries": ((block_q, width), dtype),
                                 "douts": ((block_q, value_width), dtype)}
     if config.fused:
@@ -274,6 +285,13 @@ def _paired_views(views: dict, shares: tuple) -> dict:
     return {"logits": along("logits", 0), "douts": along("douts", 0),
             "queries": along("queries", 1, (q_first, q_share)),
             DOUT_COLUMNS: along("douts", 1, (v_first, v_share))}
+
+
+def _stores_whole(family: mosaic.Family) -> bool:
+    """Whether a dK/dV walk on `family` stores each of its sums whole, read whole in its collective layout (a
+    walk staging its lefts, `placed.Tcgen05PairedKeys64`): its output stage a key block's every column,
+    over its resident keys and values (`_dkv_allocations`)."""
+    return isinstance(family, placed.Tcgen05Walked) and family.staged_lefts
 
 
 def _query_tile(tile: Callable | None, index):
@@ -467,13 +485,28 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
     past it together)."""
     # A queries-first walk's launch (the dQ one, beside a dK/dV launch apart) walks whole.
     apart = tiles.outputs and family.holds_keys
-    if apart and (fused or tiles.columns != 1):
+    if apart and (fused or tiles.columns != 1 or not placed.passes(family)):
         return False
     walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
              else (family,))
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
                                                    else widths[:1])["products"]) <= (target.tmem_columns or 0)
                for each in walks)
+
+
+def launch_products(layout: mosaic.Family, tiles: BackwardTiles, widths: tuple[int, int], dtype, *,
+                     fused: bool) -> tuple | None:
+    """A backward launch's product scratch as its walk allocates it on a family placing its products on a
+    role (`placed_scratch`'s: its turns' and sums' tensor memory, its hand-offs and, where it stages its
+    lefts, their shared memory), each launch's own at its tiles' walk; None elsewhere, whose launch scope
+    takes the call's (a cooperative launch's)."""
+    if not layout.places_on_role:
+        return None
+    _, walked = held_walked(layout, tiles)
+    width, value_width = (each // tiles.columns for each in widths)
+    halves = dq_widths(layout, widths[0], walked) if fused else ()
+    kept = (width, value_width) if placed.walked(layout).holds_keys else (width,)
+    return placed_scratch(layout, walked, dtype, halves, kept)["products"]
 
 
 def dq_widths(family: mosaic.Family, width: int, step: int) -> tuple[int, ...]:
@@ -523,28 +556,29 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
     # A pass of dK alone reads its turns half a slice at a time: at `PART` a width-256 pair's (16 query heads
     # over 4, 12288 tokens in two documents) held 8 to 60 bytes past its consumers' 168 registers, which its
     # walk of both at the same tiles fits.
-    part = PART // 2 if keys and not values else PART
+    # A walk staging its lefts reads a turn whole, in its collective layout (`placed.Tcgen05PairedKeys64`).
+    part = tiles.block_q if family.staged_lefts else PART // 2 if keys and not values else PART
     q_first = _query_tile(tile, index) * tiles.block_q
     scores, cotangents = family.awaited(slots)
     weights = family.turn_of(placed.SCORES, slots.turn, narrowed=True)
     pulled = family.turn_of(placed.COTANGENTS, slots.turn, narrowed=True)
-    read = walk.places_read(masked=masked)
+    read, layout = walk.places_read(masked=masked), family.step_layout()
     for first in range(0, tiles.block_q, part):
-        s = family.read(scores, first=first, columns=part, layout=mosaic_sm100.TMEM)
-        dp = family.read(cotangents, first=first, columns=part, layout=mosaic_sm100.TMEM) if keys else None
+        s = family.read(scores, first=first, columns=part, layout=layout)
+        dp = family.read(cotangents, first=first, columns=part, layout=layout) if keys else None
         coords = coords_of(q_first + first, shape=(tiles.block_k, part), read=read)
         if dp is None:
             peak, total, *_ = rows_of(q_first + first, part)
             _, alone, _, _ = _score_weights(walk, coords, (), s, peak, total, masked=masked)
-            family.write(weights, mosaic.unscaled_part(algebra.value_parts(alone, weights.dtype)[0]),
-                         first=first)
+            family.write_left(weights, mosaic.unscaled_part(algebra.value_parts(alone, weights.dtype)[0]),
+                              first=first)
             continue
         scored = _scores(walk, coords, (), s, dp, *rows_of(q_first + first, part), masked=masked)
         (narrowed,), logits, _ = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype), one_part=False)
         if values:
-            family.write(weights, mosaic.unscaled_part(narrowed), first=first)
+            family.write_left(weights, mosaic.unscaled_part(narrowed), first=first)
         (cotangent,) = algebra.formed_parts(logits * walk.grad_scale, pulled.dtype, accurate=False, rows=True)
-        family.write(pulled, mosaic.unscaled_part(cotangent), first=first)
+        family.write_left(pulled, mosaic.unscaled_part(cotangent), first=first)
     paired = isinstance(family, placed.Tcgen05PairedKeys) and dq_added is not None
     if dq_added is not None and not paired:
         # Stage score cotangents from tensor memory in swizzled layout (`mosaic_sm100.STORED`), since
@@ -860,9 +894,10 @@ def _graded(kinds: tuple, shares: tuple, shape: tuple, keys_padded: int, params:
 
 
 def _dkv_refs(refs, treedef, leaves: int, graded: list[Kind], groups: tuple, *, widths: bool, split: bool,
-              fused: bool, after: bool, vectors: bool) -> tuple:
+              fused: bool, after: bool, vectors: bool, unioned: bool = False) -> tuple:
     """Unpack the dK/dV program's refs by role: inputs, unflattened spans/params, `(dq, dk, dv)` outputs,
-    scoped allocations (`k_smem, v_smem, dk_stage, dv_stage, rows_stage, *rest`), and grouped hook grads."""
+    scoped allocations (`k_smem, v_smem, dk_stage, dv_stage, rows_stage, *rest`; `unioned`, its output
+    stages over its resident keys and values, `_dkv_allocations`'), and grouped hook grads."""
     inputs, refs = refs[:9], refs[9:]
     unflattened, refs = treedef.unflatten(refs[:leaves]), refs[leaves:]
     dq_ref, refs = (refs[0], refs[1:]) if fused else (None, refs)
@@ -871,6 +906,11 @@ def _dkv_refs(refs, treedef, leaves: int, graded: list[Kind], groups: tuple, *, 
     dk_ref, dv_ref, *refs = refs
     keyed = tuple([ref for ref, kind in zip(views, graded, strict=True) if kind == wanted]
                   for wanted in DKV_GRADS)
+    if unioned:
+        # Its output stages over its resident keys and values (`_dkv_allocations`' union).
+        (keys, values), *stages = refs[0]
+        held = (keys, values, *_output_stages(stages, widths=widths, vectors=vectors), *refs[1:])
+        return inputs, unflattened, (dq_ref, dk_ref, dv_ref), held, keyed
     keys, values, rest = refs[0], refs[1], refs[2:]
     if split or after:
         held = (keys, values, None, None, None, *rest)
@@ -1201,7 +1241,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
     def body(*refs, streams, after=None):
         inputs, unflattened, outputs, held, (key_refs, tile_refs, band_refs) = _dkv_refs(
             refs, treedef, len(leaves), graded, groups, widths=value_width == width, split=split,
-            fused=walk.fused, after=after is not None, vectors=family.stages_vectors)
+            fused=walk.fused, after=after is not None, vectors=family.stages_vectors,
+            unioned=_stores_whole(family) and not split and after is None)
         spans_of, score_refs, drop_of, l_ref = unflattened
         banded = tuple(zip(band_refs, [origins for origins, kind in zip(band_paired(score_refs, kinds), kinds,
                                                                         strict=True) if kind is Kind.BAND],

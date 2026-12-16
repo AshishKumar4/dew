@@ -430,7 +430,30 @@ def _extent(ref, transforms) -> "tuple | frozenset[tuple] | None":
         if isinstance(taken[axis], tuple):
             break
     # An axis indexed past the prefix (past a range, or past one whole): no such tuple states it.
-    return None if len(taken) > len(found) else (ref.name, *found)
+    return None if len(taken) > len(found) else (_named(ref, transforms), *found)
+
+
+def _named(ref, transforms) -> str:
+    """`ref`'s name, a member of a `plgpu.RefUnion` (its transforms take one, an alias group's index and the
+    member's) tagged `name@group:member`, so its arm's members stay apart and another arm's alias it
+    (`_aliased`)."""
+    for transform in transforms or ():
+        if hasattr(transform, "alias_group_idx") and hasattr(transform, "idx"):
+            return f"{ref.name}@{int(transform.alias_group_idx)}:{int(transform.idx)}"
+    return ref.name
+
+
+def _aliased(one: str, other: str) -> tuple[bool, bool]:
+    """Whether two named refs (`_named`) may share memory, and whether they are the one ref, whose indices
+    then tell its parts apart: a union's members of one alias group apart, of two groups aliased whole."""
+    if one == other:
+        return True, True
+    (base, _, tag), (other_base, _, other_tag) = one.partition("@"), other.partition("@")
+    if base != other_base:
+        return False, False
+    if not tag or not other_tag:
+        return True, False
+    return tag.partition(":")[0] != other_tag.partition(":")[0], False
 
 
 def _located(ref, transforms) -> "tuple | frozenset[tuple]":
@@ -446,6 +469,7 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
         return frozenset()
     if any(_gathering(transform) for transform in transforms):
         return _reached(ref, transforms)
+    name = _named(ref, transforms)
     found = []
 
     def whole(index, extent) -> bool:
@@ -458,12 +482,12 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
             # coordinates, so the location stops at the known prefix. A tiling's,
             # a swizzle's or a bitcast's changes the trailing axes alone, the leading ones indexed as before.
             if _moves_axes(transform):
-                return (ref.name, *found) if found else (ref.name, None)
+                return (name, *found) if found else (name, None)
             continue
         indices, shape = transform.indices, getattr(transform, "shape", None)
         for axis, index in enumerate(indices):
             if index is None:
-                return (ref.name, *found) if found else (ref.name, None)
+                return (name, *found) if found else (name, None)
             if not hasattr(index, "start"):
                 found.append(int(np.asarray(index)))
                 continue
@@ -474,8 +498,8 @@ def _located(ref, transforms) -> "tuple | frozenset[tuple]":
                 break
             if index.size == 1 and index.start is not None:
                 found.append(int(np.asarray(index.start)))
-            return (ref.name, *found) if found else (ref.name, None)
-    return (ref.name, *found) if found else (ref.name, None)
+            return (name, *found) if found else (name, None)
+    return (name, *found) if found else (name, None)
 
 
 def _selects_none(transform) -> bool:
@@ -1173,8 +1197,9 @@ def cp_async_violations(program: list[Event]) -> list[str]:
                           for block in _each(_touched(event)))):
             found.append(f"event {index}: a read of {event.at}, which no landed copy wrote whole")
         elif event.kind == "cp_scope_end":
+            # A union's member (`_named`) ends with the ref its scope allocated.
             if left := [copy.at for copy in pending
-                        if {block[0] for block in _each(copy.at)} & event.argument]:
+                        if {block[0].partition("@")[0] for block in _each(copy.at)} & event.argument]:
                 found.append(f"event {index}: its scope ends with copies pending into {left}")
     return found
 
@@ -1723,9 +1748,11 @@ def _overlaps(one: "tuple | frozenset[tuple]", other: "tuple | frozenset[tuple]"
     does, its empty set nowhere."""
     if isinstance(one, frozenset) or isinstance(other, frozenset):
         return any(_overlaps(mine, theirs) for mine in _each(one) for theirs in _each(other))
-    return bool(one) and bool(other) and one[0] == other[0] and all(
-        mine is None or theirs is None or mine == theirs
-        for mine, theirs in itertools.zip_longest(one[1:], other[1:]))
+    if not one or not other:
+        return False
+    shared, same = _aliased(one[0], other[0])
+    return shared and (not same or all(mine is None or theirs is None or mine == theirs
+                                       for mine, theirs in itertools.zip_longest(one[1:], other[1:])))
 
 
 def _span(item: "int | tuple[int, int]") -> tuple[int, int]:
@@ -1752,9 +1779,13 @@ def _meets(prior: Event, where, event: Event, at) -> bool:
     mine, theirs = _extent_at(prior, where), _extent_at(event, at)
     if not mine or not theirs:
         return _overlaps(where, at)
-    return any(one[0] == other[0] and all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
-                                          for a, b in zip(one[1:], other[1:], strict=False))
-               for one in _each(mine) for other in _each(theirs))
+
+    def hits(one: tuple, other: tuple) -> bool:
+        shared, same = _aliased(one[0], other[0])
+        return shared and (not same or all(_span(a)[0] < _span(b)[1] and _span(b)[0] < _span(a)[1]
+                                           for a, b in zip(one[1:], other[1:], strict=False)))
+
+    return any(hits(one, other) for one in _each(mine) for other in _each(theirs))
 
 
 def _extent_at(event: Event, location) -> "tuple | frozenset[tuple] | None":

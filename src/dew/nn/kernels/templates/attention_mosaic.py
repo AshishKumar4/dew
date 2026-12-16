@@ -1729,7 +1729,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.score_kinds
                 or ba.arguments["drop"] is not None or self.per_span > 1 or config.staged_logits
                 or config.shared_keys or tiles.consumers != family.consumers
-                or (config.fused and (not family.holds_keys or tiles.block_q not in (64, 128)))):
+                or (config.fused and (not family.holds_keys or family.staged_lefts
+                                      or tiles.block_q not in (64, 128)))):
             return False
         held, walked = held_walked(family, tiles)
         if held != family.rows:
@@ -1864,7 +1865,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return BackwardTiles(**tiles, dkv_family=dkv.name, dkv_consumers=dkv.consumers,
                                  dkv_blocks=(step, dkv.rows))
 
-        launches = (keys, found.get(placed.PAIRED_KEYS.name))
+        launches = (keys, found.get(placed.PAIRED_KEYS.name), found.get(placed.PAIRED_KEYS_64.name))
         if base is not None:
             climbed = functools.partial(dkv_launch.dq_reader_climbed, self, ba, target=target)
             fused = (next((config for step in steps for config in (climbed(keys_first(
@@ -1884,7 +1885,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   consumers=queries.consumers, family=queries.name, columns=dq_cols,
                                   dkv_columns=None if dkv_cols == dq_cols else dkv_cols, outputs=apart)
                        for dq_cols, dkv_cols in column_pairs
-                       for apart in ((False, True) if dkv_cols == 1 else (False,))
+                       for apart in ((False, True) if dkv_cols == 1 and placed.passes(dkv) else (False,))
                        for walked in extents for step in steps)
             return next((config for config in configs if self.takes(ba, config, target)), None)
 
@@ -2291,7 +2292,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                     values = (blocks, outputs)
                 scope = launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-                    reduces=reduces, values=values, held_values=held_values, products=products)
+                    reduces=reduces, values=values, held_values=held_values,
+                    products=dkv_launch.launch_products(layout, tiles, (width, value_width), dtype,
+                                                        fused=config.fused and not is_dq) or products)
                 if siblings:
                     scope = dataclasses.replace(scope, program=(),
                                                 walks=((scope.program, *scope.walks), *siblings))
