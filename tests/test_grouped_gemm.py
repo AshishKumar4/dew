@@ -957,34 +957,27 @@ def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
         jax.grad(loss, argnums=(0, 1))(x, w)
 
 
-def test_a_dense_products_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_xla_does():
-    """Row 16796: a dense product on a B200 (interpreted) whose prologue scales its operand by its row count,
-    a constant of the whole operand's shape, its operand preformed (`gemm`'s `applied`), differentiated: the
-    rows' launch runs the pullback's whole program restricted to each tile (`pulled.launched`,
-    `locality.RowProgram`), so each gradient divides by the call's 256 rows, bitwise XLA's, where a pullback
-    traced again at a tile's rows divided by the tile's."""
+def test_a_prologue_of_its_row_count_pulls_back_on_the_rows_launch_as_its_whole_vjp():
+    """Row 16796: the rows' launch (`pulled.launched`, the pullback a down projection's input gradient runs
+    apart, or a named CUTLASS product's, whose launch takes no epilogue) of a prologue scaling its operand by
+    its row count, a constant of the whole operand's shape, on a B200 (interpreted): it runs the pullback's
+    whole program restricted to each tile (`locality.RowProgram`), so each gradient divides by the call's
+    256 rows, bitwise the whole VJP's, where a pullback traced again at a tile's rows divided by the
+    tile's."""
+    from dew.nn.kernels.templates.gemm import pulled
+
     draw = np.random.default_rng(16796)
-    x = jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16)
-    w = jnp.asarray(draw.standard_normal((128, 64)) / 8, jnp.bfloat16)
-    cotangent = jnp.asarray(draw.standard_normal((256, 64)), jnp.float32)
+    x, d = (jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16) for _ in range(2))
 
     def averaged(rows):
         return (rows.astype(jnp.float32) / rows.shape[0]).astype(rows.dtype)
 
-    def loss(x, w):
-        out = gemm.gemm(x, w, prologue=Hook(averaged), applied=jax.lax.stop_gradient(averaged(x)),
-                        out_dtype=jnp.float32)
-        return jnp.sum(out * cotangent)
-
-    found = {}
-    for named in (None, "xla"):
-        with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback=named), \
-                generation.routes() as routes:
-            found[named] = jax.grad(loss, argnums=(0, 1))(x, w)
-        taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
-        assert taken == {"pallas" if named is None else "xla"}, taken
-    for ours, theirs in zip(found[None], found["xla"], strict=True):
-        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    with generation.assumed("sm100", interpreted=True), generation.routes() as routes:
+        found = jax.jit(lambda d, x: pulled.launched(averaged, jnp.bfloat16, d, x, (), None))(d, x)
+    taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+    assert taken == {"pallas"} and found is not None, taken
+    (expected,) = jax.vjp(averaged, x)[1](d)
+    np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
 
 def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
