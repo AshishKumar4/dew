@@ -1157,13 +1157,13 @@ def test_a_reorder_by_index_states_its_rows_spec_and_reads_them_batched(kind):
     batched read gives the rows a read by each index does (row 17198: the window shuffle stated none)."""
     import grain.experimental as gx
 
-    from dew.data.balance import Delivered
-    from dew.data.ordering import PassWindows, Places, Skipping
+    from dew.data import balance, ordering
 
     rows = Stated(20)
-    placed = {"windows": lambda: PassWindows(rows, 8, 3),
-              "skipping": lambda: Skipping(rows, 0, Places.of([(2, 5)])),
-              "delivered": lambda: Delivered(rows, pygrain.MapDataset.range(5).seed(1).shuffle(), 4)}[kind]()
+    placed = {"windows": lambda: ordering.PassWindows(rows, 8, 3),
+              "skipping": lambda: ordering.Skipping(rows, 0, ordering.Places.of([(2, 5)])),
+              "delivered": lambda: balance.Delivered(rows, pygrain.MapDataset.range(5).seed(1).shuffle(), 4),
+              }[kind]()
     assert gx.get_element_spec(placed) == gx.get_element_spec(rows)
     batched = [int(row["index"]) for row in placed._getitems(list(range(len(placed))))]
     assert batched == [int(placed[index]["index"]) for index in range(len(placed))]
