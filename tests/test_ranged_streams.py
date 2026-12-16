@@ -451,10 +451,11 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
 
 def test_a_gated_sites_read_on_a_split_mesh_narrows_each_devices_product():
     """A bf16 gated site (`hyper_connections.GatedResidual`) traced for H100s under a trainer's layout on an
-    automatic data axis splitting its rows, its program rewritten by the algebra pass: the up projection's
-    product of each device's rows writes the streams' read itself (`wide.Narrowed`, a `run_columns`-th of the
-    product's width), as one device's does, where a map of the product alone hid the gating and the mean past
-    it from the pass, which wrote every column of the product and gated them apart."""
+    automatic data axis splitting its rows, its program rewritten by the algebra pass: the forward's up
+    projection's product of each device's rows writes the streams' read itself (`wide.Narrowed`, a
+    `run_columns`-th of the product's width), as one device's does, where a map of the product alone hid the
+    gating and the mean past it from the pass, which wrote every column of the product and gated them apart.
+    The reverse computes the product again whole: its pullback reads each column's derivative."""
     from flax import linen as nn
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
@@ -496,8 +497,8 @@ def test_a_gated_sites_read_on_a_split_mesh_narrows_each_devices_product():
           and each.arguments.arguments["kernel"].shape[-1] == hc * width]
     stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or () for each in up]
     shapes = [each.arguments.arguments["tokens"].shape for each in up]
-    assert up and all(any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms)
-                      for forms in stored), (shapes, stored)
+    assert any(any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms)
+               for forms in stored), (shapes, stored)
     assert all(shape[0] == 128 for shape in shapes), shapes
 
 
