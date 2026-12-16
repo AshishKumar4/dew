@@ -61,7 +61,7 @@ from dew.data.analysis import (
     position_span,
 )
 from dew.data.cache import _Mapped
-from dew.data.completion import Completed, Numbered, cuts, reach, released
+from dew.data.completion import Completed, Numbered, cuts, reach, released, reorders, splits
 from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
@@ -456,29 +456,35 @@ def _consumes(pipeline: Pipeline) -> bool:
 
 
 def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
-    """Whether a shuffle at `at` in `pipeline` draws windows holding pieces of the examples a run bounded in
-    examples counts (`_consumes`): a layout before it lays them across windows (`cuts`), among its
-    stages or those a memory read ran as it held its rows (`_written`), so each count waits for its
-    example's every window (`dew.data.completion`)."""
-    return counting and cuts(_written(pipeline.source, pipeline.stages[:at]))
+    """Whether a step at `at` in `pipeline` that gives its rows out of their order (a shuffle, a balanced
+    batch: `reorders`) draws rows holding pieces of the examples its rows count (`counting`: a run bounded
+    in examples, `_consumes`, or a mix stamping its draws): a layout before it lays them across windows
+    (`cuts`), or a step after where its counts start makes several rows of one (`splits`), the count on the
+    last, among its stages or those a memory read ran as it held its rows (`_written`), so each count waits
+    for its example's every row (`dew.data.completion`)."""
+    if not counting:
+        return False
+    written = _written(pipeline.source, pipeline.stages[:at])
+    bound = examples_bound(written)
+    return cuts(written) or splits(written if bound is None else written[bound:])
 
 
 def _reach(pipeline: Pipeline, at: int) -> int | None:
-    """How far back from a count a shuffle at `at` in `pipeline` finds its example's first window
-    (`completion.reach`): from the last layout that cut its examples across windows, where the shuffle draws
-    them in that layout's order; None where a shuffle before it drew them, or a step after the layout may
-    make several rows of a window, so a count waits for every window before its own."""
+    """How far back from a count a step at `at` in `pipeline` that reorders its rows finds its example's first
+    window (`completion.reach`): from the last layout that cut its examples across windows, where they reach
+    it in that layout's order; None where a shuffle or a balanced batch before it gave them out of that
+    order (`reorders`), or a step after the layout may make several rows of a window (`splits`) past
+    windows overlapping, so a count waits for every window before its own."""
     stages = pipeline.stages[:at]
     laid = max((index for index, stage in enumerate(stages) if cuts((stage,))), default=None)
     if laid is None:
         return None
     layout = stages[laid]
     after = stages[laid + 1:]
-    if any(isinstance(stage, Shuffle) for stage in after) or not isinstance(layout, (Pack, Windows)):
+    if reorders(after) or not isinstance(layout, (Pack, Windows)):
         return None
     reaching = reach(layout)
-    expands = any(isinstance(stage, (FlatMap, MapBatch, Native)) for stage in after)
-    return None if reaching and expands else reaching
+    return None if reaching and splits(after) else reaching
 
 
 def _bound(pipeline: Pipeline, at: int) -> int:

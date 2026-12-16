@@ -386,3 +386,78 @@ def test_a_ramped_balanced_read_resumes_inside_a_batch_only_over_the_row_shards_
             else:
                 other.set_state(state)
                 assert [sorted(step) for step in given(other, 3)] == [sorted(step) for step in whole[2:]]
+
+
+def _part(row: dict, kept: slice) -> dict:
+    """`row`, a packed window of 8 tokens, holding its `kept` slots alone, padding where the rest were."""
+    mask = np.zeros(8, bool)
+    mask[kept] = True
+    return {name: np.where(mask, value, 0) if np.shape(value) == (8,) else value
+            for name, value in row.items()}
+
+
+class Split:
+    """A packed window as two rows, its first six slots and its last two, the examples it counts carried on
+    the second (`dew.data.pipeline.CONSUMED`): a step making several rows of one (`Pipeline.flat_map`)."""
+
+    def __call__(self, row: dict) -> list[dict]:
+        return [_part(row, slice(0, 6)), _part(row, slice(6, 8))]
+
+
+class SplitColumns:
+    """`Split` as a batched step (`Pipeline.flat_map(batched=True)`): a window's columns in, its two rows'
+    columns out."""
+
+    def __call__(self, columns: dict) -> dict:
+        (row,) = [dict(zip(columns, values, strict=True)) for values in zip(*columns.values(), strict=True)]
+        parts = Split()(row)
+        return {name: [part[name] for part in parts] for name in parts[0]}
+
+
+LENGTHS = [3, 5, 2, 7, 4, 6, 1, 8, 2, 3, 5, 4, 6, 2, 7, 3]
+"""Documents' lengths, each at most a window, packed whole into windows of 8 tokens."""
+
+
+@pytest.mark.parametrize("reorder", ["balance", "shuffle"])
+@pytest.mark.parametrize("expansion", ["flat_map", "batched"])
+def test_a_read_bounded_in_examples_counts_each_once_its_every_row_is_given_past_a_step_that_splits_its_rows(
+        expansion, reorder):
+    """A read bounded in examples whose windows a step after its bound splits into two rows each, the
+    examples a window counts carried on its second (an expansion, a batched step making rows of its own),
+    then dealt by a balance or drawn by a shuffle, which give the rows out of their order: by each batch it
+    gives, it has consumed no document whose every token it has not given (`dew.data.completion`, row
+    17109: a split row's count went out before its first row), and it consumes each once."""
+    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(LENGTHS)]
+    chain = Pipeline(Memory(documents)).pack(8, fields=("id",))
+    chain = (chain.flat_map(Split()) if expansion == "flat_map"
+             else chain.flat_map(SplitColumns(), batched=True, batch_size=1))
+    chain = chain.batch(4, balance=WorkBalance(steps=2)) if reorder == "balance" else (
+        chain.shuffle(3, window=8).batch(4))
+    data = compile(chain, read="streamed", loading=READ, examples=len(LENGTHS))
+    delivered, consumed = collections.Counter(), 0
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        for batch in stream:
+            tokens = np.asarray(batch["id"]).reshape(-1)
+            delivered.update(int(identity) for identity in tokens[tokens > 0])
+            consumed += int(np.sum(batch[EXAMPLES_CONSUMED]))
+            whole = sum(delivered[index + 1] == length for index, length in enumerate(LENGTHS))
+            assert consumed <= whole, (delivered, consumed, whole)
+    assert consumed == len(LENGTHS), consumed
+
+
+def test_a_run_counting_its_passes_counts_none_through_a_balanced_batch_after_its_pack():
+    """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts none through
+    a batch whose balance deals its packed windows out of their order, as through a shuffle after its pack:
+    either would hold each count back until its example's every row was read, which a read counting none
+    does not (`dew.data.bounds._placement`); the same read batched in order counts them."""
+    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(LENGTHS)]
+    packed = Pipeline(Memory(documents)).pack(8, fields=("id",)).repeat(1)
+
+    def counts(chain) -> bool:
+        data = compile(chain, read="streamed", count_passes=True, steps=3, loading=READ)
+        with contextlib.closing(data.train(DataPartition())) as stream:
+            return EXAMPLES_CONSUMED in next(stream)
+
+    assert counts(packed.batch(4))
+    assert not counts(packed.shuffle(3, window=8).batch(4))
+    assert not counts(packed.batch(4, balance=WorkBalance(steps=2)))

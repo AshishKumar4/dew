@@ -32,9 +32,15 @@ from dew.data.pipeline import (
     DRAWN,
     MEMBERS,
     REFUSED,
+    Batched,
+    BatchStage,
     Drawn,
+    FlatMap,
+    MapBatch,
     Members,
+    Native,
     Pack,
+    Shuffle,
     Stage,
     Windows,
     accounts,
@@ -56,6 +62,21 @@ def cuts(stages: Sequence[Stage]) -> bool:
     where its windows end, or windows over a stream of them. A first-fit or best-fit pack places each whole
     in one window."""
     return any(isinstance(stage, Windows) or (isinstance(stage, Pack) and stage.policy == "concat")
+               for stage in stages)
+
+
+def splits(stages: Sequence[Stage]) -> bool:
+    """Whether `stages` may make several rows of one, its count carried to the last of them (`CONSUMED`): an
+    expansion (`FlatMap`), a batched step whose rows replace its records' (`Batched.same_rows` False), a host
+    batch step (`MapBatch`) or a Grain step Dew does not name (`Native`)."""
+    return any(isinstance(stage, (FlatMap, MapBatch, Native))
+               or (isinstance(stage, Batched) and not stage.same_rows) for stage in stages)
+
+
+def reorders(stages: Sequence[Stage]) -> bool:
+    """Whether `stages` give their rows out of the order they read them in: a shuffle, or a batch its balance
+    deals by the rows' work (`BatchStage.balance`, `dew.data.balance`)."""
+    return any(isinstance(stage, Shuffle) or (isinstance(stage, BatchStage) and stage.balance is not None)
                for stage in stages)
 
 
