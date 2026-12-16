@@ -9,6 +9,7 @@ varying casts' transposes; interpreted, a named kernel refuses it."""
 
 
 import contextlib
+import json
 
 import jax
 import jax.numpy as jnp
@@ -379,3 +380,53 @@ def test_an_interpreted_checked_maps_call_refuses_the_template_named():
         step = _training(_gated_delta, shapes, specs, mesh, Choice.GATED_DELTA_RULE, "mosaic_gpu")
         jax.jit(step)(*operands)
     assert refused.value.first.code == "varying", refused.value
+
+
+def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch, capsys):
+    """tools/benchmark_recurrence.py's commands that name no run (`selected`): JAX mode's `hand` on Mamba-3,
+    which has no kernel of its own beside the template, torch mode's `mamba_ssm` on it, and torch mode naming
+    no arm, each refused naming the valid choices before an operand is drawn (row 17189: each ran nothing and
+    exited 0); 'all' still runs each shape whose arms list the one named, the rest left out."""
+    bench = load("benchmark_recurrence")
+
+    def drawn(shape):
+        raise AssertionError(f"{shape} drawn for a refused command")
+
+    monkeypatch.setattr(bench, "operands", drawn)
+    for argv, named in ((["jax", "--shape", "mamba3-siso", "--arm", "hand"], "['template', 'mosaic', 'xla']"),
+                        (["torch", "--shape", "mamba3-siso", "--arm", "mamba_ssm"], "its arms there are []"),
+                        (["torch", "--shape", "mamba3-siso"], "['fla', 'flashqla', 'mamba_ssm']")):
+        with pytest.raises(SystemExit) as ended:
+            bench.main(argv)
+        assert ended.value.code == 2, argv
+        assert named in capsys.readouterr().err, argv
+    hands = dict(bench.selected("jax", "all", "hand"))
+    assert "mamba3-siso" not in hands and hands["qwen3.5-27b-gdn"] == ("hand",), hands
+
+
+def test_a_timed_arm_failing_at_a_stage_keeps_the_stages_before_it(monkeypatch, capsys):
+    """A scoreboard arm whose forward plus backward raises a ValueError no message prefix names (a TPU's
+    `NoKernels`, `dew.telemetry.benchmark`) after its forward was timed: its row keeps the forward's time
+    and names the stage that failed, written before the run exits nonzero (row 17192: the error escaped past
+    the row, the forward's time lost)."""
+    from dew.telemetry import benchmark
+
+    bench = load("benchmark_recurrence")
+    calls = []
+
+    class Timed:
+        def kernels(self, compiled, *operands):
+            calls.append(len(operands))
+            if len(operands) > 2:  # the forward plus backward's, its cotangents first
+                raise benchmark.NoKernels("no kernel of the call was read")
+            return [benchmark.KernelTime("short_conv", 1.5)]
+
+    monkeypatch.setattr(benchmark, "device_time", lambda: contextlib.nullcontext(Timed()))
+    with pytest.raises(SystemExit) as ended:
+        bench.main(["jax", "--shape", "qwen3.5-9b-conv", "--arm", "hand", "--length", "64", "--warmup", "1",
+                    "--repeats", "2"])
+    assert ended.value.code, "a failed arm's run exits nonzero"
+    (row,) = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert row["fwd_ms"] == 1.5 and row["fwd_bwd_ms"] is None, row
+    assert row["failed_stage"] == "fwd_bwd_ms" and row["error"].startswith("NoKernels"), row
+    assert calls == [2, 2, 2, 3], calls
