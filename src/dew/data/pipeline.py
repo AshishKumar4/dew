@@ -954,24 +954,28 @@ class Interleave:
 
 @dataclasses.dataclass(frozen=True)
 class WorkBalance:
-    """A packed read's rows dealt so each microbatch of a step holds rows of like attention work
-    (`dew.data.balance`): over each window of `steps` steps' rows, ranked by the sum of their documents'
-    squared lengths along `field` (its segment ids; the pack's first token field where None), each of the
-    `split` microbatches a step runs its rows in (the trainer's split) takes a stratum of them alike on every
-    data-parallel rank, so no rank's long documents hold the others at a microbatch's collectives. A
-    window's rows are its own, reordered; a stream's last rows short of a step are given in order. `seed`
-    draws the order a window's steps and a step's microbatches take their strata in, alike on every host,
-    so every host's strata meet at the same microbatch."""
+    """A packed read's rows dealt so each microbatch of a step holds rows of like attention work on every
+    data-parallel rank (`dew.data.balance`), so no rank's long documents hold the others at a microbatch's
+    collectives: over each window of `steps` steps' rows, ranked by the sum of their documents' squared
+    lengths along `field` (its segment ids; the pack's first token field where None), every step takes
+    rows of like work, and each place on a device's rows holds a stratum of like work on every device the
+    read's rows are sharded over (its partition's row shards). A device's microbatch is its rows at every
+    `split`th place, so every microbatch is balanced at whatever split the trainer runs. A window's rows are
+    its own, reordered; a stream's last rows short of a step are given in order. `seed` draws the order a
+    window's steps take and how each stratum is dealt among the shards, alike on every host."""
 
-    split: int = 1
     steps: int = 8
     field: str | None = None
     seed: int = 0
 
+    DEALING: ClassVar[str] = "row-shard-strata"
+    """How a balance deals a window's rows (docs/design/data.md, the rules): each step one row of each
+    `steps` of like rank, each place on a row shard a stratum of like rows. Recorded in the plan of a
+    balanced read, so a position saved under another dealing is refused, not resumed into other rows."""
+
     def __post_init__(self) -> None:
-        if self.split < 1 or self.steps < 1:
-            raise ValueError(f"a balance deals a window of at least one step's rows to at least one "
-                             f"microbatch, not steps={self.steps}, split={self.split}")
+        if self.steps < 1:
+            raise ValueError(f"a balance deals a window of at least one step's rows, not steps={self.steps}")
 
 
 @dataclasses.dataclass(frozen=True)

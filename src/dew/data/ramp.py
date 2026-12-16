@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import numpy as np
 
 from dew import _position
+from dew._records import record
 from dew.batch import VALID_ROWS, Batch
 from dew.data.dataset import (
     Closeable,
@@ -191,6 +192,8 @@ class RampedStream(Forwarding, Cursored):
             if place.skip % self._partition.count:
                 raise ValueError(f"the saved ramp's next read skips {place.skip} records, which "
                                  f"{self._partition.count} readers cannot share evenly")
+            if place.skip and (held := _position.per_share_read(place.source)[1]().get(_position.PLAN)):
+                self._dealt_alike(record(held, "saved data plan"))
             self._source.set_state(place.source)
             self._records, self._skip = place.records, place.skip
         elif self._phases is not None:
@@ -201,9 +204,13 @@ class RampedStream(Forwarding, Cursored):
             if skip % self._partition.count:
                 raise ValueError(f"the saved ramp's position is {skip} records into a batch of its phase, "
                                  f"which {self._partition.count} readers cannot share evenly")
+            if skip:
+                self._dealt_alike(_position.read(state).plan)
             self._records, self._skip = _position.read(state).records, skip
         else:
             place = _position.read(state)
+            if (place.records - place.origin) % self._stages[-1].batch:
+                self._dealt_alike(place.plan)
             self._source.set_state(_position.encode(dataclasses.replace(
                 place, records=place.records - place.origin, origin=0)))
             self._records, self._origin = place.records, place.origin
@@ -215,6 +222,22 @@ class RampedStream(Forwarding, Cursored):
                 f"{stage.records} on, so no step of it ends there: the checkpoint "
                 f"was written by a run that ramped differently"
             )
+
+    def _dealt_alike(self, plan: Mapping[str, object] | None) -> None:
+        """Refuse a position inside one of its read's batches (`plan`, the plan it was saved under) where a
+        balance dealt that batch's rows over other shares or row shards than this reader's (`balance`, its
+        plan's topology; `dew.data.balance`): the rows the batch gives past the position are others here, so
+        a resume would train some twice and skip others. A batch's rows are one set over any of them, so a
+        position at a batch's end resumes on any."""
+        topology = {} if plan is None else record(plan.get("topology", {}), "saved data plan topology")
+        dealt, here = topology.get("balance"), [self._partition.count, self._partition.row_multiple]
+        if dealt is not None and dealt != here:
+            raise _position.PlanChanged(
+                ("topology.balance",),
+                f"the saved data position stands inside a batch whose balance dealt its rows over {dealt} "
+                f"(shares, row shards each), and this run reads over {here}, which deals the rest of that "
+                "batch's rows otherwise: resume on the topology that saved it, or relaxed "
+                "(`data_resume='relaxed'`) to start the ramp's stage again")
 
     def restarted(self, steps: int) -> bytes:
         """This ramp's position where a resume starts its data again at step `steps`, the run's: the records
