@@ -317,9 +317,7 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
 
     rows, queries, entries = chosen.shape
     keys = groups.shape[-1]
-    # The words the template's walks read, the last past every key none's (`bits_words`): its kernels take
-    # them as written, no pad of them between.
-    words = bits_words(keys)
+    words = -(-keys // 32)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
     named = (entry >= 0) & (entry < entries)
@@ -339,6 +337,9 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     # The bits of a word's keys are distinct powers of two: their sum is their or.
     packed = jnp.sum(jnp.where(seen, bit, jnp.uint32(0)).reshape(rows, queries, words, 32), axis=3,
                      dtype=jnp.uint32)
+    # The words past the keys' the template's walks read too (`bits_words`), none set, laid with the keys'
+    # by the transpose that lays them, so its kernels take them as written, no pad of them between.
+    packed = jnp.pad(packed, ((0, 0), (0, 0), (0, bits_words(keys) - words)))
     return jax.lax.stop_gradient(jax.lax.bitcast_convert_type(jnp.swapaxes(packed, 1, 2), jnp.int32))
 
 
