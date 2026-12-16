@@ -1229,6 +1229,64 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     assert rows == {128}, launches
 
 
+def _hooked_launch(calls: list):
+    """A launch stating its own pullback and that pullback with a hook on its first result (a norm's dx before
+    its store, `Realization.hooked`), the hook run over the whole result, each side spread over it by its
+    dimensions as a launch spreads a side's tile, each call's stored dtypes and sides' dimensions in
+    `calls`."""
+    from dew.nn.derivatives import Realization, Statement, bind
+
+    def forward(x, w):
+        return x * w, (w + 1.0,)
+
+    def pulled(saved, operands, cotangent, live):
+        (shifted,) = saved
+        x, _ = operands
+        (arrived,) = jax.tree.leaves(cotangent)
+        found = {0: arrived * shifted, 1: arrived * x}
+        return tuple(found[index] for index in live)
+
+    def hooked(saved, operands, cotangent, live, *, hook, stored_as):
+        calls.append((tuple(sorted(stored_as)), tuple(sorted(side.axes for side in hook.sides))))
+        first, *rest = pulled(saved, operands, cotangent, live)
+        tile = first.astype(jnp.float32)
+        sides = [jax.lax.broadcast_in_dim(side.value, tile.shape, side.axes) for side in hook.sides]
+        fused = hook.fn(tile, *sides)
+        return tuple(out.astype(dtype) for out, dtype in zip(fused, stored_as, strict=True)), rest
+
+    statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
+    return bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward,
+                                       hooked=hooked))
+
+
+def test_a_pullbacks_first_results_consumers_run_in_its_hook_at_the_compile_point():
+    """A launch's pullback stating its call with a hook (a norm's backward, `Realization.hooked`), its first
+    result read by a widening, a product with a per-stream gate and a sum with a per-token branch, each spread
+    over the result's streams, narrowed to bf16 (the streams' cotangent sum after a norm's backward, sm103's
+    largest boundary row), runs them in its hook where the program lowers as rewritten (`hooked.written`):
+    the launch stores the sum in bf16 and the widened result in fp32, and the program computes as written."""
+    from jax.extend.core import jaxpr_as_fun
+
+    calls = []
+    launched = _hooked_launch(calls)
+
+    def cotangents(x, w, cotangent, gate, branch):
+        _, pull = jax.vjp(launched, x, w)
+        dx, dw = pull(cotangent)
+        wide = dx.astype(jnp.float32)
+        return (wide * gate[..., None] + branch[:, None, :]).astype(jnp.bfloat16), wide, dw
+
+    rng = np.random.default_rng(17)
+    x, w, cotangent = (jnp.asarray(rng.integers(-7, 8, (8, 4, 16)), jnp.bfloat16) for _ in range(3))
+    gate, branch = (jnp.asarray(rng.integers(-3, 4, shape), jnp.float32) for shape in ((8, 4), (8, 16)))
+    closed = jax.make_jaxpr(cotangents)(x, w, cotangent, gate, branch)
+    rewritten = algebra.rewritten_program(closed)
+    # Its gate and branch each the launch's side by the result's dimensions it spans: streams, tokens.
+    assert calls and set(calls) == {(("bfloat16", "float32"), ((0, 1), (0, 2)))}, calls
+    assert_equal(jaxpr_as_fun(rewritten)(x, w, cotangent, gate, branch),
+                 jaxpr_as_fun(closed)(x, w, cotangent, gate, branch))
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""

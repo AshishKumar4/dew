@@ -131,7 +131,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import leaves, recognize, region_names, xla_dots
+    from dew.algebra import hooked, leaves, recognize, region_names, xla_dots
     from dew.nn.kernels import launches
 
     # A body binding no product and no family's anchor at any depth holds no region of either, neither
@@ -159,13 +159,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
     dots = xla_dots.written(index, held) if launches.interpreting() is None else []
     held.update(place for region in dots for place in region.places)
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
+    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
     # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
     kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
-    return _spliced(jaxpr, [*front, *norms, *products, *dots, *maps], kept=kept, _base=base)
+    return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
