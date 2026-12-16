@@ -211,7 +211,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
         return _gemm(lhs.astype(compute), rhs, held(group_sizes), before, prologue_arrays, prologue_axes,
                      epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several, paired=paired,
                      first=first, gather=gather, scatter=scatter, beside=beside, selected=selected,
-                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None, **plain)
+                     summed_as=summed_as, visible_epilogue=not dense and epilogue is not None,
+                     rows_dtype=lhs.dtype, **plain)
 
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  applied, beside, gathered):
@@ -1736,8 +1737,11 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           precision: PrecisionLike, dense: bool = False, paired: jax.Array | None = None,
           first: jax.Array | None = None, gather: jax.Array | None = None, scatter: jax.Array | None = None,
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
-          selected: generation.Route | None = None, visible_epilogue: bool = False):
-    """`gemm`'s value, on grouped operands; `summed_as`, the outputs of the product whose accumulator it
+          selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None):
+    """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
+    widening to the product's (`lhs`'s own where None or no float `lhs`'s holds): an fp32 product's rows
+    split into the bf16 parts that dtype holds (`part_counts`: a bf16 row's one, its product three, no zero
+    parts stored); `summed_as`, the outputs of the product whose accumulator it
     recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's
     exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads
     (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs' rows they land at
@@ -1768,7 +1772,9 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = part_counts(lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
+        arrived = (rows_dtype if rows_dtype is not None and jnp.issubdtype(rows_dtype, jnp.floating)
+                   and jnp.promote_types(rows_dtype, lhs.dtype) == jnp.dtype(lhs.dtype) else lhs.dtype)
+        counts = part_counts(arrived, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         own = functools.partial(
