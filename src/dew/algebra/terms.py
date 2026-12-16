@@ -1542,29 +1542,6 @@ def equation_configs(ctx: jax_core.JaxprEqnContext) -> Mapping[str, object]:
     return dict(zip(jax_config.jaxpr_eqn_ctx_names(), ctx.configs, strict=True))
 
 
-@functools.cache
-def _config_place(name: str) -> int:
-    """Where config `name` lies in every equation context's `configs` (a process's one order, which configs
-    registered later only extend)."""
-    return jax_config.jaxpr_eqn_ctx_names().index(name)
-
-
-def equation_mesh(ctx: jax_core.JaxprEqnContext):
-    """The abstract mesh an equation was traced under (its context's `abstract_mesh_context_manager`)."""
-    return ctx.configs[_config_place("abstract_mesh_context_manager")]
-
-
-def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnContext:
-    """`ctx` with `mesh` the abstract mesh its equation binds under (`equation_mesh`), its other configs
-    and its metadata its own: a stage bound over a launch's tiles, which hold no placement of the program it
-    was traced in (a map's within the `manual_map` that runs it)."""
-    configs = list(ctx.configs)
-    configs[_config_place("abstract_mesh_context_manager")] = mesh
-    # JAX makes a context from its metadata's items (a held key), which it holds as a dict.
-    held = ctx.xla_metadata
-    return jax_core.JaxprEqnContext._create(None if not held else tuple(sorted(held.items())), tuple(configs))
-
-
 def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
     """An equation's context as plain data (`parameter_key`, a key across processes): its XLA metadata and
     each config it was traced under by name (`equation_configs`), a layout mode by its name, as an enum member
@@ -1577,7 +1554,7 @@ def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
 
 def unplaced_equation(equation: jcore.JaxprEqn) -> bool:
     """An equation seen later outside its trace may still hold explicit or manual placement."""
-    mesh = equation_mesh(equation.ctx)
+    mesh = programs.equation_mesh(equation.ctx)
     if mesh is not None and (mesh.explicit_axes or mesh.manual_axes):
         return False
     if equation.params.get("out_sharding") is not None:

@@ -1745,17 +1745,48 @@ def interpreted(jaxpr: jcore.Jaxpr, consts: Sequence, given: Sequence,
     return [read(atom) for atom in jaxpr.outvars]
 
 
-def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None) -> list:
+def bound(equation: jcore.JaxprEqn, operands: Sequence, params: Mapping | None = None, *,
+          mesh: mesh_lib.AbstractMesh | None = None) -> list:
     """`equation` bound over `operands` as JAX evaluates one (`jax.core.eval_jaxpr`): its parameters as its
     primitive binds them (`get_bind_params`: a staged custom rule's functions rebuilt from its programs) under
-    its own context; `params` in place of its own where given. Its results as a list: each evaluator of a
+    its own context; `params` in place of its own where given. Under the abstract mesh `mesh` where given (a
+    launch's tiles, which hold no placement of the program it was traced in), else under a manual map's
+    where one holds the operands and the equation was traced under another (a region a map runs on each
+    device's rows, its program traced outside the map: `dew.algebra.shards`, `fused_gemm`'s inliner), its
+    other configs and metadata its own (`meshed_context`). Its results as a list: each evaluator of a
     program's equations binds them here (`on_first_read`, `on_tile`, `dew.nn.widening`,
-    `dew.algebra.forms`)."""
+    `dew.algebra.forms`, `dew.algebra.fusion.stages_bound`)."""
     primitive = equation.primitive
     stated = primitive.get_bind_params(equation.params if params is None else params)
-    with equation.ctx.manager, typed_widths(equation):
+    if mesh is None:
+        held = jax.sharding.get_abstract_mesh()
+        mesh = held if held.manual_axes and held != equation_mesh(equation.ctx) else None
+    context = equation.ctx if mesh is None else meshed_context(equation.ctx, mesh)
+    with context.manager, typed_widths(equation):
         made = primitive.bind(*operands, **stated)
     return list(made) if primitive.multiple_results else [made]
+
+
+@functools.cache
+def _config_place(name: str) -> int:
+    """Where config `name` lies in every equation context's `configs` (a process's one order, which configs
+    registered later only extend)."""
+    return jax_config.jaxpr_eqn_ctx_names().index(name)
+
+
+def equation_mesh(ctx: jax_core.JaxprEqnContext):
+    """The abstract mesh an equation was traced under (its context's `abstract_mesh_context_manager`)."""
+    return ctx.configs[_config_place("abstract_mesh_context_manager")]
+
+
+def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnContext:
+    """`ctx` with `mesh` the abstract mesh its equation binds under (`equation_mesh`), its other configs
+    and its metadata its own (`bound`'s `mesh`)."""
+    configs = list(ctx.configs)
+    configs[_config_place("abstract_mesh_context_manager")] = mesh
+    # JAX makes a context from its metadata's items (a held key), which it holds as a dict.
+    held = ctx.xla_metadata
+    return jax_core.JaxprEqnContext._create(None if not held else tuple(sorted(held.items())), tuple(configs))
 
 
 _X64_ONLY = frozenset(map(np.dtype, (np.float64, np.int64, np.uint64, np.complex128)))

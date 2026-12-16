@@ -1815,13 +1815,10 @@ def stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[
         elif spread_scalar(equation):
             made = [jnp.broadcast_to(operands[0], tile)]
         else:
-            from dew.algebra import terms
-
             # Under the launch's own mesh, never the traced program's (a map's run within `manual_map`).
-            mesh = jax.sharding.get_abstract_mesh()
-            unplaced = equation.replace(ctx=terms.meshed_context(equation.ctx, mesh))
-            made = bound(unplaced, operands, {name: None if name == "sharding" else value
-                                              for name, value in equation.params.items()})
+            made = bound(equation, operands, {name: None if name == "sharding" else value
+                                              for name, value in equation.params.items()},
+                         mesh=jax.sharding.get_abstract_mesh())
         values.update(zip(equation.outvars, made, strict=True))
     return values
 
@@ -2095,13 +2092,10 @@ class _Laid(NamedTuple):
             return jax.make_jaxpr(evaluated)(*(forms.typed(self.aval(aval)) for aval in program.in_avals
                                                if isinstance(aval, ShapedArray)))
 
-        if self.local is not None:
-            # Under the map's own mesh, the replay's values each device's (`stages_bound`'s tiles alike).
-            from dew.algebra import terms
-
-            mesh = jax.sharding.get_abstract_mesh()
-            equation = equation.replace(ctx=terms.meshed_context(equation.ctx, mesh))
-        return bound(equation, operands, with_bodies(params, retraced))
+        # Under the map's own mesh where the region runs on each device's rows, the replay's values each
+        # device's (`stages_bound`'s tiles alike).
+        mesh = jax.sharding.get_abstract_mesh() if self.local is not None else None
+        return bound(equation, operands, with_bodies(params, retraced), mesh=mesh)
 
 
 def _laid_plan(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> _Laid | None:
