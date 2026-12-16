@@ -322,20 +322,18 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
-def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[str]]:
+def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[int]]:
     """`fn`'s launches of `name` lowered for B300s, each argument replicated: their count on two devices
     whose Auto data axis splits its rows (each argument's), on two whose tensor axis splits a layer's heads,
     and on four of an Explicit tensor axis beside two Auto data replicas; and on the four, each launch's
     first operand's leading dimension, its rows a device holds."""
-    import re
-
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
+    from dew.nn.kernels.lowered import TRITON_TARGET, custom_calls, triton_kernels
 
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
     heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
@@ -346,10 +344,9 @@ def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[str]]:
         counts = [triton_kernels(lowered_for(jax.jit(fn), args, "sm103", mesh)).get(name, 0)
                   for mesh in (split, heads)]
         with compiling_for("sm103", mixed):
-            text = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
-                                       for arg in args)).lower().as_text()
-    calls = [line for line in text.splitlines() if TRITON_TARGET in line]
-    return counts, [re.findall(r": \(tensor<(\d+)x", line)[-1] for line in calls]
+            lowered = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
+                                          for arg in args)).lower()
+    return counts, [call.operands[0][0] for call in custom_calls(lowered) if call.target == TRITON_TARGET]
 
 
 @COMPILES_ON_CPU
@@ -379,7 +376,7 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
     # One launch a device, each of the mixed mesh's on its replica's one batch row of the two.
-    assert _launched_on_meshes(packed, args, "packed_bits") == ([1, 1], ["1"])
+    assert _launched_on_meshes(packed, args, "packed_bits") == ([1, 1], [1])
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
@@ -416,7 +413,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     device's own rows."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import triton_kernels
+    from dew.nn.kernels.lowered import read_operations, triton_kernels, typed
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
@@ -448,19 +445,25 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     docs = jax.ShapeDtypeStruct((1, length), jnp.int32)
     variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype),
                                                     jnp.ones(docs.shape, docs.dtype), method=choose))
-    agreements = f"tensor<1x{length}x{spec.indexer_n_heads}x{length // 4}xf32>"
+    agreements = ((1, length, spec.indexer_n_heads, length // 4), "f32")
+
+    def formed(lowered) -> bool:
+        # Whether any operation of its program produces the heads' agreements.
+        return bool(read_operations(lowered,
+                                    lambda operation: agreements in typed(operation.results) or None))
+
     for fn in (selected, trained):
         lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
         assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
-        assert agreements not in lowered.as_text()
+        assert not formed(lowered)
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
-    assert "indexer_scores" not in triton_kernels(lowered) and agreements in lowered.as_text()
+    assert "indexer_scores" not in triton_kernels(lowered) and formed(lowered)
     on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
     assert "indexer_scores" not in triton_kernels(on_t4)
     heads = (jax.ShapeDtypeStruct((2, length, 8, 64), jnp.bfloat16),
              jax.ShapeDtypeStruct((2, length // 4, 64), jnp.bfloat16))
     assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
-                               "indexer_scores") == ([1, 1], ["1"])
+                               "indexer_scores") == ([1, 1], [1])
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
