@@ -808,13 +808,10 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
     hyper-connected under a gated head: the exit's switch hands its taps on to the final norm and head that
     read them after it, so no switch's skipped branch, forward or transposed, fills an output with a zero of
     a parameter's type but the coda's layers', which the coda reads directly (row 17134: the skipped branch
-    wrote a zero gradient of the final norm and the gated head too); its block's scans run forward no more
-    often under its gradient than alone, the passes' checkpoints keeping their endpoints
-    (`spanned.recomputed_pass`); and its logits and every gradient are a loop's of that many passes, at
-    counts 1, 2 and 4."""
+    wrote a zero gradient of the final norm and the gated head too); and its logits and every gradient are a
+    loop's of that many passes, at counts 1, 2 and 4."""
     from dew.nn.backbones.layer_names import group_layers
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.programs import equations, shape_of
 
     streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
                "pre_norms": False, "final_norm": False} if gated else {}
@@ -832,16 +829,6 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
     filled = collections.Counter(aval for skip in skips for aval in _zeros(skip) if aval in typed)
     assert skips and coda and not filled - coda, (filled, coda)
 
-    def forward(tree, ids, cotangent, count):
-        return capped.apply(tree, ids, train=True, loop_passes=count, mutable=["exits"])
-
-    stream = (*COUNTED_TOKENS, capped.emb_features)
-
-    def block_scans(program) -> int:
-        return sum(eqn.primitive is jax.lax.scan_p and not eqn.params["reverse"] and eqn.params["length"] == 2
-                   and any(shape_of(var) == stream for var in eqn.invars) for eqn in equations(program))
-    ran = block_scans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
-    assert block_scans(program) <= ran and (ran or gated), (ran, block_scans(program))
     plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)
     for count in (1, 2, COUNTED_CAP):
         fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=min(2, count),

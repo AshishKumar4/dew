@@ -26,7 +26,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import Any, ClassVar, Literal, Self
+from typing import ClassVar, Literal, Self
 
 import jax
 import jax.numpy as jnp
@@ -1514,7 +1514,11 @@ class CausalTransformer(LinearProducts):
         )
         if loop_piece is not None and loop_piece.kind != "closed":
             return residual, None
-        return residual if loop_passes is not None else self._exited(residual)
+        if loop_passes is None:
+            return self._exited(residual)
+        # What the count's exiting returned (`run_loop`): the final states and the depths' input.
+        assert isinstance(residual, tuple) and len(residual) == 2, "a counted call's exiting returns a pair"
+        return residual
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,
@@ -1598,7 +1602,7 @@ class CausalTransformer(LinearProducts):
                      reduce_fn=lambda _, value: value, init_fn=lambda: None)
         return hidden, prediction
 
-    def looped(self, x, **stack) -> Any:
+    def looped(self, x, **stack):
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
         passes under one scan, so an inference's program holds two passes whatever the loop's count, and a
         training step's each traced on its own, which stacks no pass's residuals. A subclass whose passes
