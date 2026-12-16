@@ -438,12 +438,13 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
         (words, _), held = indexer.apply(variables, x, docs, method=choose, mutable=[SELECTIONS])
         return words, held[SELECTIONS]["selection"][0]["agreements"]
 
+    def scored(module, x, docs):
+        words, query = choose(module, x, docs)
+        return jnp.sum(query.astype(jnp.float32)), words
+
     def trained(variables, x, docs):
-        # A float of the indexer's own query beside its selection, the gradient the query's alone.
-        def loss(variables):
-            words, query = indexer.apply(variables, x, docs, method=choose)
-            return jnp.sum(query.astype(jnp.float32)), words
-        return jax.grad(loss, has_aux=True)(variables)
+        # The indexer's own query's sum beside its selection: the gradient the query's alone.
+        return jax.grad(lambda held: indexer.apply(held, x, docs, method=scored), has_aux=True)(variables)
 
     x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
     docs = jax.ShapeDtypeStruct((1, length), jnp.int32)
