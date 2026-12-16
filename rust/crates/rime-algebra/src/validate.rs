@@ -1,4 +1,4 @@
-//! Aeneas-extractable pure safe solver-boundary validator (`CheckedDag`) for extracted DAGs.
+//! Pure safe sequential Rust solver-boundary validator (`CheckedDag`) for extracted DAGs.
 //!
 //! Treats external e-graph saturation (`egglog`) and external MILP solvers (`HiGHS`) as untrusted
 //! oracles: before ANY extracted `ExtractedTermArena` leaves `rime-algebra` (main, stable,
@@ -10,17 +10,15 @@
 //!   `i64`, `f64`, `String`, `I64Vec`, `TermVec`, `TermBundle`),
 //! - Valid input `TermLeaf`, `TermLiteral`, and parameter references strictly against the frozen
 //!   input contract captured BEFORE `egglog` runs (zero reliance on `egglog`'s own fact tables),
-//! - Exact operand rank, paired batch/contracted axis bounds & dimensions (`TermDot`), reduction
-//!   axis bounds & uniqueness (`TermReduce`), shape-op invariants (`broadcast_in_dim`,
-//!   `transpose`, `reshape`, `squeeze`), broadcast compatibility (`TermBinary`/`TermCompare`/
-//!   `TermSelect`/`TermClamp`), dtype propagation, and frozen output root shape/dtype preservation.
+//! - Exact operand rank, paired batch/contracted axis bounds & dimensions and operand dtypes
+//!   (`TermDot`), reduction axis bounds & uniqueness (`TermReduce`), shape-op invariants
+//!   (`broadcast_in_dim`, `transpose`, `reshape`, `squeeze`), JAX broadcast compatibility
+//!   (`TermBinary`/`TermCompare`), exact JAX `select_n`/`clamp` shape rules (`TermSelect`/
+//!   `TermClamp`), dtype propagation, and frozen output root shape/dtype preservation.
 //!
-//! Architecture for Lean 4 extraction:
-//! - The certifying core (`validate_checked_term_dag`, `validate_checked_token_dag`,
-//!   `validate_checked_chunk_dag`, `validate_checked_structural_dag`, and all shape/axis helpers)
-//!   uses `#![forbid(unsafe_code)]`, closed `Copy` opcodes, flat CSR slices, plain `while` loops,
-//!   zero `HashMap`/`BTreeMap`/`String` parsing, zero closures, zero nested-loop `break`, and
-//!   zero floating-point arithmetic so Charon + Aeneas can extract it directly to Lean 4.
+//! Structured with `#![forbid(unsafe_code)]`, closed `Copy` opcodes, flat CSR slices, plain
+//! `while` loops, and zero floating-point arithmetic as the reference semantics for Lean 4
+//! verification.
 
 use thiserror::Error;
 
@@ -38,13 +36,15 @@ pub enum ShapedOpKind {
     Other,
 }
 
-/// Trusted `dot_general` dimension-number contract for one parameter index.
+/// Trusted `dot_general` dimension-number and dtype contract for one parameter index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DotContract {
     pub lhs_contracted: Vec<usize>,
     pub rhs_contracted: Vec<usize>,
     pub lhs_batch: Vec<usize>,
     pub rhs_batch: Vec<usize>,
+    pub lhs_dtype_id: Option<u32>,
+    pub rhs_dtype_id: Option<u32>,
     pub made_dtype_id: Option<u32>,
 }
 
@@ -175,7 +175,7 @@ pub enum CheckedOp {
     ChunkSubstituted,
 }
 
-/// Flat-CSR Aeneas-friendly representation of a proposed extracted DAG.
+/// Flat-CSR representation of a proposed extracted DAG.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedDag {
     pub ops: Vec<CheckedOp>,
@@ -514,11 +514,14 @@ fn broadcast_opt_two(
     }
 }
 
-fn checked_shape_product(node: usize, shape: &[usize]) -> Result<u128, ValidationError> {
-    let mut prod: u128 = 1;
+fn checked_shape_product(node: usize, shape: &[usize]) -> Result<u64, ValidationError> {
+    let mut prod: u64 = 1;
     let mut i = 0usize;
     while i < shape.len() {
-        match prod.checked_mul(shape[i] as u128) {
+        let Ok(dim) = u64::try_from(shape[i]) else {
+            return Err(ValidationError::ShapeProductOverflow { node });
+        };
+        match prod.checked_mul(dim) {
             Some(next) => prod = next,
             None => return Err(ValidationError::ShapeProductOverflow { node }),
         }
@@ -658,7 +661,7 @@ fn validate_dot_shapes(
                 }
                 ci += 1;
             }
-            let mut out = Vec::new();
+            let mut out = Vec::with_capacity(ls.len() + rs.len());
             let mut k = 0usize;
             while k < dot.lhs_batch.len() {
                 out.push(ls[dot.lhs_batch[k]]);
@@ -948,7 +951,7 @@ fn check_expected_roots(
     }
 }
 
-/// Pure Aeneas-extractable certifying validator for one extracted `Term` `CheckedDag` against the
+/// Pure safe sequential validator for one extracted `Term` `CheckedDag` against the
 /// frozen input contract (`leaves`, `params`, `literals`, `dtypes`, `expected_roots`).
 pub fn validate_checked_term_dag(
     dag: &CheckedDag,
@@ -1094,8 +1097,26 @@ pub fn validate_checked_term_dag(
                 let (xs, xdt) = expect_term(&types, idx, ch[1])?;
                 let (ys, ydt) = expect_term(&types, idx, ch[2])?;
                 check_matching_dtypes(idx, xdt, ydt)?;
-                let xy = broadcast_opt_two(idx, xs, ys)?;
-                let shape = broadcast_opt_two(idx, cs, &xy)?;
+                // JAX `select_n` (`_select_shape_rule`): cases must have equal shapes, and `which`
+                // must be scalar `()` or equal to the case shape (no numpy broadcasting).
+                let case_shape = match (xs, ys) {
+                    (Some(x_sh), Some(y_sh)) => {
+                        if x_sh != y_sh {
+                            return Err(ValidationError::IncompatibleBroadcast { node: idx });
+                        }
+                        Some(x_sh)
+                    }
+                    (Some(x_sh), None) => Some(x_sh),
+                    (None, Some(y_sh)) => Some(y_sh),
+                    (None, None) => None,
+                };
+                if let (Some(c_sh), Some(t_sh)) = (cs, case_shape)
+                    && !c_sh.is_empty()
+                    && c_sh != t_sh
+                {
+                    return Err(ValidationError::IncompatibleBroadcast { node: idx });
+                }
+                let shape = case_shape.cloned();
                 let dtype_id = if xdt.is_some() { xdt } else { ydt };
                 NodeType::Term { shape, dtype_id }
             }
@@ -1107,8 +1128,29 @@ pub fn validate_checked_term_dag(
                 check_matching_dtypes(idx, lodt, xdt)?;
                 check_matching_dtypes(idx, xdt, hidt)?;
                 check_matching_dtypes(idx, lodt, hidt)?;
-                let lox = broadcast_opt_two(idx, los, xs)?;
-                let shape = broadcast_opt_two(idx, &lox, his)?;
+                // JAX `clamp` (`_clamp_shape_rule`): `min` and `max` must each be scalar `()` or
+                // equal to `operand.shape` (no numpy broadcasting).
+                if let Some(x_sh) = xs {
+                    if let Some(lo_sh) = los
+                        && !lo_sh.is_empty()
+                        && lo_sh != x_sh
+                    {
+                        return Err(ValidationError::IncompatibleBroadcast { node: idx });
+                    }
+                    if let Some(hi_sh) = his
+                        && !hi_sh.is_empty()
+                        && hi_sh != x_sh
+                    {
+                        return Err(ValidationError::IncompatibleBroadcast { node: idx });
+                    }
+                } else if let (Some(lo_sh), Some(hi_sh)) = (los, his)
+                    && !lo_sh.is_empty()
+                    && !hi_sh.is_empty()
+                    && lo_sh != hi_sh
+                {
+                    return Err(ValidationError::IncompatibleBroadcast { node: idx });
+                }
+                let shape = xs.clone();
                 let dtype_id = if xdt.is_some() {
                     xdt
                 } else if lodt.is_some() {
@@ -1186,10 +1228,12 @@ pub fn validate_checked_term_dag(
             CheckedOp::TermDot => {
                 expect_arity(idx, ch, 3)?;
                 let p_idx = expect_param_idx(&types, idx, ch[2], params.len())?;
-                let (ls, _) = expect_term(&types, idx, ch[0])?;
-                let (rs, _) = expect_term(&types, idx, ch[1])?;
+                let (ls, ldt) = expect_term(&types, idx, ch[0])?;
+                let (rs, rdt) = expect_term(&types, idx, ch[1])?;
                 match &params[p_idx].product {
                     Some(dot) => {
+                        check_matching_dtypes(idx, ldt, dot.lhs_dtype_id)?;
+                        check_matching_dtypes(idx, rdt, dot.rhs_dtype_id)?;
                         let shape = validate_dot_shapes(idx, dot, ls, rs)?;
                         NodeType::Term {
                             shape,
@@ -1367,7 +1411,7 @@ fn validate_token_affine_op(
     }
 }
 
-/// Pure Aeneas-extractable certifying validator for `Token`/`Affine` extracted DAGs.
+/// Pure safe sequential validator for `Token`/`Affine` extracted DAGs.
 pub fn validate_checked_token_dag(dag: &CheckedDag) -> Result<Vec<NodeType>, ValidationError> {
     validate_csr_and_topology(dag)?;
     let n = dag.ops.len();
@@ -1471,7 +1515,7 @@ fn validate_chunk_op(
     }
 }
 
-/// Pure Aeneas-extractable certifying validator for `Chunk` extracted DAGs.
+/// Pure safe sequential validator for `Chunk` extracted DAGs.
 pub fn validate_checked_chunk_dag(dag: &CheckedDag) -> Result<Vec<NodeType>, ValidationError> {
     validate_csr_and_topology(dag)?;
     let n = dag.ops.len();
@@ -1493,7 +1537,7 @@ pub fn validate_checked_chunk_dag(dag: &CheckedDag) -> Result<Vec<NodeType>, Val
     }
 }
 
-/// Pure Aeneas-extractable structural + sort validator for unpriced `EGraphSession::extract_default`
+/// Pure safe structural + sort validator for unpriced `EGraphSession::extract_default`
 /// across all closed Rime algebra languages (`Term`, `Token`/`Affine`, `Chunk`).
 pub fn validate_checked_structural_dag(dag: &CheckedDag) -> Result<Vec<NodeType>, ValidationError> {
     validate_csr_and_topology(dag)?;
@@ -1854,6 +1898,8 @@ pub fn validate_extracted_term_arena(
             rhs_contracted: prod.rhs_contracted.clone(),
             lhs_batch: prod.lhs_batch.clone(),
             rhs_batch: prod.rhs_batch.clone(),
+            lhs_dtype_id: Some(intern_dtype(&mut dtypes, &prod.lhs_dtype)),
+            rhs_dtype_id: Some(intern_dtype(&mut dtypes, &prod.rhs_dtype)),
             made_dtype_id: Some(intern_dtype(&mut dtypes, &prod.made_dtype)),
         });
         let convert_dtype_id = p
@@ -1999,6 +2045,8 @@ mod tests {
             rhs_contracted: vec![0],
             lhs_batch: vec![],
             rhs_batch: vec![],
+            lhs_dtype_id: Some(TEST_DTYPES.float32_id),
+            rhs_dtype_id: Some(TEST_DTYPES.float32_id),
             made_dtype_id: Some(TEST_DTYPES.float32_id),
         });
         let params = vec![p0];
@@ -2044,6 +2092,8 @@ mod tests {
             rhs_contracted: vec![0],
             lhs_batch: vec![],
             rhs_batch: vec![],
+            lhs_dtype_id: Some(TEST_DTYPES.float32_id),
+            rhs_dtype_id: Some(TEST_DTYPES.float32_id),
             made_dtype_id: Some(TEST_DTYPES.float32_id),
         });
         let params = vec![p0];
@@ -2299,6 +2349,125 @@ mod tests {
             ),
             Err(ValidationError::RootShapeMismatch { index: 0 })
         );
+
+        // 7. JAX exact select_n/clamp shape rules (no numpy-style broadcast on [4,1] vs [4,3])
+        //    and TermDot operand dtype check against frozen DotContract.
+        let jax_leaves = vec![
+            LeafContract {
+                leaf_index: 0,
+                shape: vec![4, 1],
+                dtype_id: TEST_DTYPES.bool_id,
+            },
+            LeafContract {
+                leaf_index: 1,
+                shape: vec![4, 3],
+                dtype_id: TEST_DTYPES.float32_id,
+            },
+            LeafContract {
+                leaf_index: 2,
+                shape: vec![4, 1],
+                dtype_id: TEST_DTYPES.float32_id,
+            },
+            LeafContract {
+                leaf_index: 3,
+                shape: vec![],
+                dtype_id: TEST_DTYPES.bool_id,
+            },
+            LeafContract {
+                leaf_index: 4,
+                shape: vec![],
+                dtype_id: TEST_DTYPES.float32_id,
+            },
+            LeafContract {
+                leaf_index: 5,
+                shape: vec![4, 3],
+                dtype_id: TEST_DTYPES.float64_id,
+            },
+        ];
+        let bad_sel = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::TermSelect, vec![1, 3, 3]),
+            ],
+            4,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_sel, &jax_leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::IncompatibleBroadcast { node: 4 })
+        );
+        let ok_sel = build_csr(
+            vec![
+                (CheckedOp::IntLit(3), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::TermSelect, vec![1, 3, 3]),
+            ],
+            4,
+        );
+        assert!(
+            validate_checked_term_dag(&ok_sel, &jax_leaves, &params, Some(&[]), TEST_DTYPES, None)
+                .is_ok()
+        );
+        let bad_clamp = build_csr(
+            vec![
+                (CheckedOp::IntLit(2), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::IntLit(4), vec![]),
+                (CheckedOp::TermLeaf, vec![4]),
+                (CheckedOp::TermClamp, vec![1, 3, 5]),
+            ],
+            6,
+        );
+        assert_eq!(
+            validate_checked_term_dag(
+                &bad_clamp,
+                &jax_leaves,
+                &params,
+                Some(&[]),
+                TEST_DTYPES,
+                None
+            ),
+            Err(ValidationError::IncompatibleBroadcast { node: 6 })
+        );
+        let mut dot_p = empty_param();
+        dot_p.product = Some(DotContract {
+            lhs_contracted: vec![1],
+            rhs_contracted: vec![1],
+            lhs_batch: vec![],
+            rhs_batch: vec![],
+            lhs_dtype_id: Some(TEST_DTYPES.float32_id),
+            rhs_dtype_id: Some(TEST_DTYPES.float32_id),
+            made_dtype_id: Some(TEST_DTYPES.float32_id),
+        });
+        let dot_params = vec![dot_p];
+        let bad_dot_dt = build_csr(
+            vec![
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(5), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermDot, vec![1, 3, 4]),
+            ],
+            5,
+        );
+        assert_eq!(
+            validate_checked_term_dag(
+                &bad_dot_dt,
+                &jax_leaves,
+                &dot_params,
+                Some(&[]),
+                TEST_DTYPES,
+                None
+            ),
+            Err(ValidationError::OperandDtypeMismatch { node: 5 })
+        );
     }
 
     #[test]
@@ -2347,16 +2516,16 @@ mod kani_proofs {
     fn kani_validate_csr_and_topology_sound_and_panic_free() {
         let n: usize = kani::any();
         kani::assume(n <= 3);
+        let m: usize = kani::any();
+        kani::assume(m <= 4);
         let mut ops = Vec::with_capacity(n);
         let mut indptr = Vec::with_capacity(n + 1);
-        let mut indices = Vec::new();
+        let mut indices = Vec::with_capacity(m);
         let mut i = 0usize;
         while i < n {
             ops.push(CheckedOp::IntLit(0));
             i += 1;
         }
-        let m: usize = kani::any();
-        kani::assume(m <= 4);
         let mut j = 0usize;
         while j <= n {
             let p: usize = kani::any();
@@ -2439,7 +2608,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(6)]
     fn kani_validate_dot_shapes_sound_and_panic_free() {
         let lr: usize = kani::any();
         let rr: usize = kani::any();
@@ -2471,6 +2640,8 @@ mod kani_proofs {
             rhs_contracted: vec![rc],
             lhs_batch: if has_b { vec![lb] } else { vec![] },
             rhs_batch: if has_b { vec![rb] } else { vec![] },
+            lhs_dtype_id: Some(1),
+            rhs_dtype_id: Some(1),
             made_dtype_id: Some(1),
         };
         let res = validate_dot_shapes(0, &dot, &Some(ls.clone()), &Some(rs.clone()));
@@ -2489,7 +2660,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(6)]
     fn kani_validate_reduce_shape_sound_and_panic_free() {
         let rank: usize = kani::any();
         kani::assume(rank <= 3);
@@ -2516,7 +2687,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    #[kani::unwind(6)]
     fn kani_validate_shaped_op_sound_and_panic_free() {
         let rank: usize = kani::any();
         kani::assume(rank <= 2);
@@ -2572,8 +2743,16 @@ mod kani_proofs {
         } else if let Ok(Some(out)) = res
             && shaped_kind == ShapedOpKind::Reshape
         {
-            assert!(out == shaped_dims);
-            assert!(checked_shape_product(0, &xs) == checked_shape_product(0, &out));
+            assert!(out.len() == shaped_dims.len());
+            let mut k = 0usize;
+            while k < out.len() {
+                assert!(out[k] == shaped_dims[k]);
+                k += 1;
+            }
+            match (checked_shape_product(0, &xs), checked_shape_product(0, &out)) {
+                (Ok(a), Ok(b)) => assert!(a == b),
+                _ => unreachable!("small reshape dimensions cannot overflow u64"),
+            }
         }
     }
 }
