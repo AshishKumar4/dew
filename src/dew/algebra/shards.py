@@ -43,8 +43,8 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     are typed on, `forms.meshed`) while its replay lays them flat (`fusion._Laid`); None where none does (a
     launch reads them whole already), where its rows are contracted (a kernel gradient's, whose sums a split
     leaves partial) or grouped (group sizes counted over every device's rows), for a narrowed read (its own
-    call), and where a value of it is held reduced or neither its rows' (led by them, or laid onto them by a
-    reshape of its own, `_rowed`) nor rowless (a scalar's or a column's), its matrix none laid so."""
+    call), and where a value of it is held reduced or laid flat though no row axes lead it, its matrix none
+    laid onto its rows."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.projections import rows_split
     from dew.nn.sharding import automatic_axes, shard_shapes
@@ -72,16 +72,21 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     rowed = _rowed(jaxpr, region, rows)
     if rowed is None or matrix in rowed:
         return None
+    # Each input by how the replay reads it (`fusion._Laid`): laid flat, led by every row axis, or laid onto
+    # the rows by a reshape of its own (`_rowed`), split as the rows are; any other read as written (the
+    # matrix, a scalar, a column's vector a broadcast spreads over the rows), whole on every device,
+    # whatever its extents (a column bias as wide as a row axis is long).
     whole = []
     for place, var in enumerate(region.inputs):
         shape = shape_of(var)
         if var in rowed:
             if shape[0] % devices:
                 return None
-        elif var is matrix or not shape or (len(shape) == 1 and shape[0] not in rows):
+        elif var in region.laid.flat:
+            if shape[:len(rows)] != rows:
+                return None
+        else:
             whole.append(place)
-        elif shape[:len(rows)] != rows:
-            return None
     return Shards(spec, tuple(whole), first.shape[0] * math.prod(rows[1:]))
 
 
