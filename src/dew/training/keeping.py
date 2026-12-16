@@ -5,6 +5,7 @@ compile it makes past a measured miss (`FitSearch.kept_walk`)."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 from collections.abc import Sequence
@@ -492,12 +493,11 @@ def saved(modules: Sequence[nn.Module]) -> frozenset[str] | None:
 
 
 def saving(modules: Sequence[nn.Module], names: Sequence[str]) -> tuple[nn.Module, ...]:
-    """`modules` with each save-list remat keeping `names` too."""
+    """`modules` with each save-list remat keeping `names` too, every other field of its policy as it was."""
     def kept(module: nn.Module) -> nn.Module:
         if not isinstance(module, Rematted) or not isinstance(module.remat, RematPolicy):
             return module
-        remat = module.remat
-        return module.clone(remat=RematPolicy(save=(*remat.save, *names), offload=remat.offload))
+        return module.clone(remat=dataclasses.replace(module.remat, save=(*module.remat.save, *names)))
 
     return tuple(kept(module) for module in modules)
 
