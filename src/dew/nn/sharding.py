@@ -67,6 +67,7 @@ from dew.mesh import (
     MeshAxes,
     axis_rules,
     bound_rules,
+    explicit_placement,
     kept_axes,
     logical_spec,
     mesh_axes,
@@ -1076,17 +1077,6 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
 
 
-def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
-    """Where the type `aval` (`jax.typeof`'s) places its value where its mesh has an Explicit axis, None
-    otherwise. A value no Explicit axis splits on such a mesh (a replicated one) still has its placement:
-    the one lookup of an Explicit placement, which `explicit_spec` narrows to a split, a reshard restores
-    (`dew.nn.aligned`), a product infers from its operands (`dew.nn.kernels.xla_products`) and a trainer
-    types its batch by (row 8838)."""
-    sharding = aval.sharding
-    explicit = isinstance(sharding, jax.sharding.NamedSharding) and sharding.mesh.explicit_axes
-    return sharding if explicit else None
-
-
 def leading_row(stacked, index: tuple[int, ...]):
     """`stacked`'s row at `index`, the indices of its leading (stacked) axes, taken where it lies: a JAX array
     an Explicit axis splits (a stage-local store's leaf on its `stage` axis, `StageLocal`) placed as its own
@@ -1309,20 +1299,6 @@ def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     if placed is None:
         return None
     return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*(None,) * ndim))
-
-
-def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
-    """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
-    results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
-    `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
-    derivation of per-token tables from a call's token ids (`dew.batch.Forks`) reads tables of the row's
-    documents beside the split ids, which no scatter, gather or selection of it could place."""
-    placed = explicit_spec(like)
-    if placed is None:
-        return function
-    # One spec for every result, its dimensions past `like`'s whole.
-    lead = jax.sharding.PartitionSpec(*tuple(placed.spec)[:like.ndim])
-    return jax.sharding.auto_axes(axes=placed.mesh.explicit_axes, out_sharding=lead)(function)
 
 
 def rows_like(x: jax.Array, like: jax.Array) -> jax.Array:

@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterator
 
 import jax
 from flax import linen as nn
+from jax.core import ShapedArray
 from flax.linen import spmd
 
 from dew import _cache
@@ -185,6 +186,32 @@ def kept_axes(spec: jax.sharding.PartitionSpec, keep: Callable[[str], bool]) -> 
         axes = tuple(axis for axis in mesh_axes(entry) if keep(axis))
         return axes if axes else None
     return spec.update(partitions=tuple(map(kept, spec.partitions)))
+
+
+def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
+    """Where the type `aval` (`jax.typeof`'s) places its value where its mesh has an Explicit axis, None
+    otherwise. A value no Explicit axis splits on such a mesh (a replicated one) still has its placement:
+    the one lookup of an Explicit placement, which `dew.nn.sharding.explicit_spec` narrows to a split, a
+    reshard restores (`dew.nn.aligned`), a product infers from its operands (`dew.nn.kernels.xla_products`)
+    and a trainer types its batch by (row 8838)."""
+    sharding = aval.sharding
+    explicit = isinstance(sharding, jax.sharding.NamedSharding) and sharding.mesh.explicit_axes
+    return sharding if explicit else None
+
+
+def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
+    """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
+    results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
+    `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
+    derivation of per-token tables from a call's token ids (`dew.batch.Forks`) reads tables of the row's
+    documents beside the split ids, which no scatter, gather or selection of it could place."""
+    placed = explicit_placement(jax.typeof(like))
+    if placed is None or not spec_axes(placed.spec) & set(placed.mesh.explicit_axes):
+        return function
+    # One spec for every result, its dimensions past `like`'s whole.
+    lead = (*placed.spec.partitions, *(None,) * like.ndim)[:like.ndim]
+    return jax.sharding.auto_axes(axes=placed.mesh.explicit_axes,
+                                  out_sharding=jax.sharding.PartitionSpec(*lead))(function)
 
 
 @contextlib.contextmanager
