@@ -7,6 +7,7 @@ process's CPU quota holds (`CompileSlots`, `compile_threads`), each attempt's ou
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import itertools
 import json
 import logging
@@ -177,6 +178,37 @@ AUTOTUNE_CACHE_REQUIRED = "https://openxla.org/gpu/autotune_cache_hit_required/"
 autotune cache, meets an instruction no device run has tuned yet (`kAutotuneCacheRequiredErrorPayloadKey`,
 autotuner_status_key.h; config_assigner.cc's, the instruction its value), kept through the configs' failure
 wrapping it, as JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`)."""
+
+
+KERNEL_RESOURCE_EXCEEDED = "https://openxla.org/gpu/kernel_resource_exceeded/"
+"""The payload XLA's ResourceExhausted carries where a kernel of a program asks more of a resource than a
+block of its GPU holds (`kKernelResourceExceededPayloadKey`; error_payloads.proto's `KernelResourceExceeded`,
+its value: the kernel as its compile names it, and each resource it needs, requested and available), as
+JAX's runtime error holds each payload by its key (`JaxRuntimeError.payloads`, `resource_asked`)."""
+
+
+@functools.cache
+def _payload_message(key: str) -> type:
+    """The message class of the payload XLA keys `key`, from the schema its bindings state
+    (`error_payloads_descriptor`, `error_payload_messages`)."""
+    from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+    from jax._src.lib import _jax
+
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(descriptor_pb2.FileDescriptorProto.FromString(_jax.error_payloads_descriptor()))
+    return message_factory.GetMessageClass(pool.FindMessageTypeByName(_jax.error_payload_messages[key]))
+
+
+def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
+    """What a kernel of the program XLA refused asked of `resource` (a `KernelResourceExceeded` need's, by
+    its name: 'SHARED_MEMORY_BYTES', 'TENSOR_MEMORY_COLUMNS') past a block's, read from the refusal's
+    payload among its error's `payloads` (`KERNEL_RESOURCE_EXCEEDED`); None where none states it."""
+    if KERNEL_RESOURCE_EXCEEDED not in payloads:
+        return None
+    exceeded = _payload_message(KERNEL_RESOURCE_EXCEEDED).FromString(payloads[KERNEL_RESOURCE_EXCEEDED])
+    return next((need.requested for need in exceeded.needs
+                 if need.DESCRIPTOR.fields_by_name["resource"].enum_type.values_by_number[need.resource].name
+                 == resource), None)
 
 
 class Untuned(RuntimeError):

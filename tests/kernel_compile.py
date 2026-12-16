@@ -451,7 +451,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
                 return None
             made = compile_records.kept(key, compiled, program=True, routed=mesh is not None)
     except jax.errors.JaxRuntimeError as error:
-        asked = report.shared_asked(error)
+        asked = report.shared_asked(error.payloads)
         if asked is None:
             record["error"] = f"XLA does not compile it: {str(error)[-800:]}"
         else:

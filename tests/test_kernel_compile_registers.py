@@ -143,6 +143,31 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
     assert len(kc.mosaic_failures([mixed])) == 1
 
 
+@COMPILES_ON_CPU
+def test_a_triton_kernels_shared_memory_past_a_block_is_read_from_xlas_refusal_payload():
+    """A Triton kernel asking more shared memory than an H100's block holds (a 512-square product of 512
+    deep, each operand staged whole in four stages), compiled for a compile-only H100: XLA refuses the
+    program, and the bytes it asked are read from the refusal's payload (`report.shared_asked`,
+    `compiling.resource_asked`), never its message's text; payloads stating none are no such refusal."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as plgpu
+
+    from dew.nn.kernels import generation, targets
+
+    def product(a_ref, b_ref, out_ref):
+        out_ref[...] = jnp.dot(a_ref[...], b_ref[...], preferred_element_type=jnp.float32)
+
+    call = pl.pallas_call(product, out_shape=jax.ShapeDtypeStruct((512, 512), jnp.float32),
+                          compiler_params=plgpu.CompilerParams(num_warps=4, num_stages=4))
+    square = jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+    lowered = kc.lowered_for(call, (square, square), "sm90")
+    with pytest.raises(jax.errors.JaxRuntimeError) as refused:
+        lowered.compile()
+    asked = report.shared_asked(refused.value.payloads)
+    assert asked is not None and asked > targets.shared_budget(generation.gpu_target("sm90")), asked
+    assert report.shared_asked({}) is None
+
+
 def test_a_build_can_reuse_a_refusal_only_when_it_steps_the_same_roles():
     """The same refused kernel steps a different rung if the producer spills instead of the consumer."""
     original = assembled.Binary("cell", None, 128, 8, "mosaic_gpu", spilled_in=(sass.PRODUCER,))
