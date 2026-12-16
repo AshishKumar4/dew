@@ -1252,53 +1252,69 @@ class Evaluator[L, E]:
     def apart(self, run: FitRun, phase: Phase, state: TrainState, shardings: Placement[TrainState],
               score: Callable[[TrainState], Evaluation], *, charged: bool = True
               ) -> tuple[Evaluation | None, TrainState]:
-        """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`,
-        its seconds charged where `charged`, `_charged`): what it made, None past its failure, and the run's
-        state back, its live weights on its devices again however the evaluation ended."""
-        restore: list[Callable[[], TrainState]] = []
-
-        def evaluate() -> Evaluation:
-            scoring, restored = self.evicted(state, shardings)
-            restore.append(restored)
-            return score(scoring)
-
+        """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`):
+        what it made, None past its failure, and the run's state back, its live weights on its devices again
+        however the evaluation ended, wherever it failed (`restored`). Where `charged`, the whole span, the
+        weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
+        branch charges its own)."""
+        began, hosted = time.perf_counter(), []
         try:
-            evaluated = (self._charged if charged else self.survived)(run, int(state.step), phase, evaluate)
+            evaluated = self.survived(run, int(state.step), phase,
+                                      lambda: score(self.evicted(state, shardings, hosted)))
         finally:
-            back = restore[0]() if restore else state
+            back = self.restored(state, shardings, hosted)
+            if charged:
+                run.other += time.perf_counter() - began
         return evaluated, back
 
-    def evicted(self, state: TrainState, shardings: Placement[TrainState]
-                ) -> tuple[TrainState, Callable[[], TrainState]]:
-        """The state an evaluation scores, and how the run has its own back after it. Where the layout keeps
-        the average in the host's memory and an evaluation scores it (not an objective's frozen reference),
-        the live leaves the average holds are copied to the host and their device buffers freed, the average
-        fetched in their place (`with_ema`), so the devices hold one copy of those weights, as a step does,
-        not the live and the averaged both (row 17030); the copies go back to the devices after. Else
-        `state` itself."""
-        if ("ema" not in self.layout.host or "variables" in self.layout.host or state.ema is None
-                or self.objective.ema_is_reference):
-            return state, lambda: state
+    def evicted(self, state: TrainState, shardings: Placement[TrainState], hosted: list[Variables]
+                ) -> TrainState:
+        """The state an evaluation scores. Where the layout keeps the average in the host's memory and an
+        evaluation scores it (not an objective's frozen reference), the live leaves the average holds are
+        copied to the host, the copies kept in `hosted` before any device buffer is freed (the rollback
+        `restored` reads, however the evaluation fails from there, on this process or another), their device
+        buffers freed, and the average fetched in their place (`with_ema`), the state's average the same
+        buffers: the devices hold one copy of those weights, as a step does, not the live and the averaged
+        both (row 17030). Else `state` itself."""
+        if not self._evicts(state):
+            return state
         from dew.batch import merge, select
 
-        held = {tuple(key.key for key in path)
-                for path, _ in jax.tree_util.tree_flatten_with_path(state.ema)[0]}
-        live = select(state.variables, lambda path: path in held)
-        placed = select(shardings.variables, lambda path: path in held)
+        live = select(state.variables, self._averaged_leaf(state))
 
-        def moved() -> tuple[Variables, Variables]:
-            # The host copies made before any device buffer is freed: a rank that fails here loses nothing.
-            hosted = jax.block_until_ready(jax.device_put(live, shardings.ema))
+        def moved() -> Variables:
+            hosted.append(jax.block_until_ready(jax.device_put(live, shardings.ema)))
             for leaf in jax.tree.leaves(live):
                 leaf.delete()
-            return hosted, merge(state.variables, fetched(state.ema, shardings.ema))
+            return fetched(state.ema, shardings.ema)
 
-        hosted, scored = agreed("evaluation weights placed apart", moved)
-        def restored() -> TrainState:
-            back = jax.device_put(hosted, placed)
-            return dataclasses.replace(state, variables=merge(state.variables, back))
+        averaged = agreed("evaluation weights placed apart", moved)
+        return dataclasses.replace(state, variables=merge(state.variables, averaged), ema=averaged)
 
-        return dataclasses.replace(state, variables=scored, ema=None), restored
+    def restored(self, state: TrainState, shardings: Placement[TrainState], hosted: list[Variables]
+                 ) -> TrainState:
+        """`state` with the live leaves `evicted` copied to the host (`hosted`) back on its devices, as
+        they were placed; `state` itself where it copied none."""
+        if not hosted:
+            return state
+        from dew.batch import merge, select
+
+        placed = select(shardings.variables, self._averaged_leaf(state))
+        return dataclasses.replace(state, variables=merge(state.variables, jax.device_put(hosted[0], placed)))
+
+    def _evicts(self, state: TrainState) -> bool:
+        """Whether an evaluation of `state` scores its average with the live leaves it holds off the devices
+        (`evicted`): the layout keeps the average in the host's memory and the variables on the devices,
+        and the objective scores the average, not its frozen reference."""
+        return ("ema" in self.layout.host and "variables" not in self.layout.host and state.ema is not None
+                and not self.objective.ema_is_reference)
+
+    @staticmethod
+    def _averaged_leaf(state: TrainState) -> Callable[[tuple[str, ...]], bool]:
+        """Whether the leaf at a path of `state`'s variables is one its average holds."""
+        held = {tuple(key.key for key in path)
+                for path, _ in jax.tree_util.tree_flatten_with_path(state.ema)[0]}
+        return lambda path: path in held
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
@@ -1311,15 +1327,6 @@ class Evaluator[L, E]:
                 raise
             self._survived(failure, run, step, phase)
             return None
-
-    def _charged(self, run: FitRun, step: int, phase: Phase,
-                 evaluate: Callable[[], Evaluation]) -> Evaluation | None:
-        """`survived`, its seconds the run's outside its steps (`FitRun.other`): a scored evaluation's own,
-        else the failed one's to its failure and past the devices' answer."""
-        began = time.perf_counter()
-        evaluated = self.survived(run, step, phase, evaluate)
-        run.other += (time.perf_counter() - began) if evaluated is None else evaluated.elapsed_seconds
-        return evaluated
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
@@ -1435,9 +1442,6 @@ class Evaluator[L, E]:
         """The averaged weights an evaluation scores beside the live ones (`with_ema`): the EMA alone brought
         to the device where the layout holds it on the host (`fetched_state`'s `fields`), none of the host's
         other fields, the optimizer's state among them, which no evaluation reads."""
-        if state.ema is None:
-            # None held, or scored in the live weights' place (`evicted`).
-            return None
         return with_ema(state.variables, fetched_state(state, shardings, ("ema",), layout=self.layout).ema)
 
     def evaluation(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],

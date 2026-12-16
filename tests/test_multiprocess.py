@@ -170,6 +170,20 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
     assert [report["step"] for report in reports] == [3, 3]
 
 
+def test_a_pool_keeping_its_average_on_the_host_trains_past_an_evaluation_failing_once_its_weights_are_apart(
+        tmp_path):
+    """A two-process fit keeping its average in the host's memory whose first evaluation fails on one rank
+    alone after every rank freed its live weights for the average (`Evaluator.evicted`): every rank puts them
+    back, the failing one and its peer that met the failure at the agreement (`Evaluator.restored`), and
+    trains on to its last step."""
+    tokens = np.arange(65, dtype=np.uint16) % 64
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
+    reports = run_pool("evicted_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                       held_tokens=train.train, seq_len=4, timeout=300,
+                       script=Path(__file__).with_name("bounded_validation_worker.py"))
+    assert [report["step"] for report in reports] == [3, 3]
+
+
 def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_path):
     # The worker's model reads 64 rows (multiprocess_worker.VOCAB); the ramp's last target is the 65th id.
     corpus = token_corpus(tmp_path / "tokens", records=16, seq_len=4, rows=64)
