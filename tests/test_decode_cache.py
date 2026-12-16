@@ -64,11 +64,12 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
 
     decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 4}, dtype="float32",
                                 tie_embeddings=False, loop=Loop(3, layers=(1, 3)))
-    ids = jax.random.randint(jax.random.key(4), (2, 9), 0, PACKED_VOCAB)
+    # Three rows, so no row count reads as the two later passes a stack of them would hold.
+    ids = jax.random.randint(jax.random.key(4), (3, 9), 0, PACKED_VOCAB)
     params = decoder.init(jax.random.key(0), ids)
     made, step = decode_steps(decoder)
-    cache = made(params, 2)
-    held = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache) if leaf.ndim}
+    cache = made(params, 3)
+    held = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache) if leaf.ndim >= 3}
     compiled = jax.jit(step, donate_argnums=1).lower(params, cache, ids[:, :1]).compile()
     stacked = [each.name for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
                if len(each.proto.shape.dimensions) > 1 and each.proto.shape.dimensions[0] == 2
