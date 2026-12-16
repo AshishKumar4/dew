@@ -1654,7 +1654,7 @@ _SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _ca
     contextvars.ContextVar("scanned_runs", default=()))
 
 
-def stored_root() -> tuple[str, ...]:
+def stored_prefix() -> tuple[str, ...]:
     """Where the module applied apart from the tree it is stored in is stored (`stored_at`), empty outside."""
     return _STORED_AT.get()
 

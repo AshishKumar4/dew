@@ -26,7 +26,7 @@ from dew.batch import PARTS, PROBES
 from dew.nn.backbones.layer_names import any_layer
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind
-from dew.nn.sharding import in_pipeline_stage, stored_root
+from dew.nn.sharding import in_pipeline_stage, stored_prefix
 
 INSPECTED = "inspected"
 """The collection watched modules sow their outputs' summaries into."""
@@ -349,7 +349,7 @@ def _named(module: nn.Module, modules: tuple[str, ...]) -> tuple[bool, bool]:
     of the stacked run it is (`layers_3_7`, a pipeline stage's `stages/layers_j`: any of the layers the
     log names its entries by, the log keeping that layer's alone, `flattened`)."""
     path = "/".join(module.path)
-    paths = (path, *("/".join((*prefix, *module.path)) for prefix in (_COMPONENT.get(), stored_root())
+    paths = (path, *("/".join((*prefix, *module.path)) for prefix in (_COMPONENT.get(), stored_prefix())
                      if prefix))
     named = any(fnmatch.fnmatchcase(name, glob)
                 for glob in modules for name in (type(module).__name__, *paths))
