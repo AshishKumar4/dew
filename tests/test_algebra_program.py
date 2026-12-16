@@ -540,6 +540,24 @@ def test_like_bodies_reading_and_writing_refs_key_alike():
     assert (digest, opaques) == (other, other_opaques)
 
 
+def test_like_bodies_holding_a_compared_protected_span_key_alike():
+    """Two traces of one body holding Dew's logistic (`activations.logistic`: a protected span stating its
+    statement, `derivative_kinds.Protected`), its kind compared as a step's trace compares it (its key then
+    held on it), key alike: the whole-body reuse key reads a span's kind by the equality it states, never
+    refuses the body for the key it holds (each later trace of a step's bodies rewrote them afresh)."""
+    from dew.nn.activations import logistic
+    from dew.nn.derivative_kinds import marked_call_p
+
+    def traced():
+        return jax.make_jaxpr(lambda x: jax.checkpoint(lambda y: logistic(y) * 2.0)(x) + x)(jnp.ones((4, 8)))
+
+    first, second = traced(), traced()
+    kinds = [equation.params["kind"] for made in (first, second)
+             for equation in programs.equations(made.jaxpr) if equation.primitive is marked_call_p]
+    assert kinds and all(kind == kinds[0] for kind in kinds), kinds
+    assert terms.body_key(first) == terms.body_key(second) is not None
+
+
 @jax.jit
 def _layer(x, w):
     """A jitted layer a model calls at each of its call sites: one body JAX shares across them."""

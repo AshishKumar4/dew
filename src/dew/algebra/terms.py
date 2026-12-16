@@ -893,8 +893,12 @@ def _dataclass_param_key(value, kind: type, seen: set[int], recurse: Callable[..
                          in_process: bool = False) -> Hashable:
     """A dataclass's structural key: its class (by name, or itself `in_process`) and each field's key
     (`recurse`), a field left unset (`init=False`, never assigned) keyed as such, never read; cycle-safe
-    (`_cycle_guard`). By identity where it compares by identity, and in process also where it holds an
-    attribute no field states, which its fields' key would not read; refused there under `reject_device`."""
+    (`_cycle_guard`). In process, by the equality it states where it compares by one of its own
+    (`_compared_as_stated`: a span's kind, `derivative_kinds.Protected.key`, whatever key it holds of it);
+    by identity where it compares by identity, and in process also where it holds an attribute no field
+    states, which its fields' key would not read; refused there under `reject_device`."""
+    if in_process and _compared_as_stated(kind, value):
+        return _opaque_parameter(_named(kind), value, opaques)
     fields = dataclasses.fields(value)
     identified = kind.__eq__ is object.__eq__
     if in_process and not identified:
@@ -911,6 +915,19 @@ def _dataclass_param_key(value, kind: type, seen: set[int], recurse: Callable[..
         "record", _opaque_parameter("class", kind, opaques) if in_process else _named(kind),
         tuple((f.name, recurse(getattr(value, f.name)) if hasattr(value, f.name) else (f.name, "unset"))
               for f in fields)))
+
+
+def _compared_as_stated(kind: type, value) -> bool:
+    """Whether a dataclass `value` compares by an equality its class writes itself (`eq=False`, its own
+    `__eq__`, hashing): a key it reads of its fields, which it may hold on itself once read (a span's kind,
+    `dew.nn.derivative_kinds.Protected.key`), every value equal by it alike to JAX's equations."""
+    if getattr(kind, "__dataclass_params__").eq or kind.__eq__ is object.__eq__:
+        return False
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
 
 
 def _in_process_param_key(value, opaques: list[Hashable] | None, *, reject_device: bool,
