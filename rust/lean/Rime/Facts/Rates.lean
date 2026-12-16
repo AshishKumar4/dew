@@ -325,7 +325,7 @@ theorem clocks_each_spec (t : catalog.TargetSpec) (device : Bool) :
 
 @[step]
 theorem tensor_rates_spec (t : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate) :
-    work.tensor_rates t device each ⦃ r => OkThen (fun p => OptRateOk p.1 ∧ OptRateOk p.2) r ⦄ := by
+    work.tensor_rates t device each ⦃ r => OkThen (fun p => OptRateOk p.tensor ∧ OptRateOk p.eight) r ⦄ := by
   unfold work.tensor_rates
   walk
   all_goals simp_all [optRateOk_or]
@@ -333,15 +333,15 @@ theorem tensor_rates_spec (t : catalog.TargetSpec) (device : Bool) (each : Optio
 @[step]
 theorem narrow_tensor_rates_spec (t : catalog.TargetSpec) (each : Option work.ratio.Rate) :
     work.narrow_tensor_rates t each
-      ⦃ r => OkThen (fun p => OptRateOk p.1 ∧ OptRateOk p.2.1 ∧ OptRateOk p.2.2) r ⦄ := by
+      ⦃ r => OkThen (fun p => OptRateOk p.tf32 ∧ OptRateOk p.nvfp4 ∧ OptRateOk p.nvfp4_k96) r ⦄ := by
   unfold work.narrow_tensor_rates
   walk
 
 @[step]
 theorem memory_rates_spec (t : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate) :
     work.memory_rates t device each
-      ⦃ r => OkThen (fun p => OptRateOk p.1 ∧ OptRateOk p.2.1 ∧ OptRateOk p.2.2.1 ∧
-        OptRateOk p.2.2.2) r ⦄ := by
+      ⦃ r => OkThen (fun p => OptRateOk p.kept ∧ OptRateOk p.shared ∧ OptRateOk p.device ∧
+        OptRateOk p.l2) r ⦄ := by
   unfold work.memory_rates
   walk
   simp_all [rateOk_unwrap_or]
@@ -350,8 +350,8 @@ theorem memory_rates_spec (t : catalog.TargetSpec) (device : Bool) (each : Optio
 theorem reduction_rates_spec [Division] [LawfulDivision] (t : catalog.TargetSpec)
     (each : Option work.ratio.Rate) :
     work.reduction_rates t each
-      ⦃ r => OkThen (fun p => OptRateOk p.1 ∧ RateOk p.2.1 ∧ RateOk p.2.2.1 ∧
-        OptRateOk p.2.2.2.1 ∧ OptRateOk p.2.2.2.2) r ⦄ := by
+      ⦃ r => OkThen (fun p => OptRateOk p.reductions ∧ RateOk p.partial ∧ RateOk p.whole ∧
+        OptRateOk p.pair ∧ OptRateOk p.bulk) r ⦄ := by
   unfold work.reduction_rates
   walk
   all_goals simp_all [rateOk_unwrap_or]
@@ -360,8 +360,8 @@ theorem reduction_rates_spec [Division] [LawfulDivision] (t : catalog.TargetSpec
 theorem vector_rates_spec [Division] [LawfulDivision] (t : catalog.TargetSpec) (device : Bool)
     (each : Option work.ratio.Rate) :
     work.vector_rates t device each
-      ⦃ r => OkThen (fun p => OptRateOk p.1 ∧ OptRateOk p.2.1 ∧ OptRateOk p.2.2.1 ∧
-        OptRateOk p.2.2.2.1 ∧ OptRateOk p.2.2.2.2.1 ∧ OptRateOk p.2.2.2.2.2) r ⦄ := by
+      ⦃ r => OkThen (fun p => OptRateOk p.cuda ∧ OptRateOk p.special ∧ OptRateOk p.integer ∧
+        OptRateOk p.multiply_adds ∧ OptRateOk p.issue ∧ OptRateOk p.fused) r ⦄ := by
   unfold work.vector_rates
   flow
 

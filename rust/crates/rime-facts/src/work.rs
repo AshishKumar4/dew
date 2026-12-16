@@ -878,43 +878,67 @@ fn clocks_each(target: &TargetSpec, device: bool) -> Result<Option<Rate>, FactsE
     }
 }
 
+/// The 16-bit and 8-bit tensor units' rates (`tensor_rates`).
+struct TensorRates {
+    tensor: Option<Rate>,
+    eight: Option<Rate>,
+}
+
 /// The 16-bit and 8-bit tensor rates: on the device, its stated peaks where no per-clock rate is
 /// stated; the 8-bit path the 16-bit one where none is stated.
 fn tensor_rates(
     target: &TargetSpec,
     device: bool,
     each: Option<Rate>,
-) -> Result<(Option<Rate>, Option<Rate>), FactsError> {
+) -> Result<TensorRates, FactsError> {
     let tensor = per_second("tensor", target.tensor_rate("16bit"), each)?;
     let eight = per_second("eight-bit tensor", target.tensor_rate("8bit"), each)?;
     if !device {
-        return Ok((tensor, eight.or(tensor)));
+        return Ok(TensorRates {
+            tensor,
+            eight: eight.or(tensor),
+        });
     }
     let tensor = tensor.or(stated("bf16 peak", target.bf16_peak())?);
     let eight = eight.or(stated("fp8 peak", target.fp8_peak())?);
-    Ok((tensor, eight.or(tensor)))
+    Ok(TensorRates {
+        tensor,
+        eight: eight.or(tensor),
+    })
 }
 
-/// The other tensor rates: TF32, NVFP4 and its 96-deep products.
+/// The other tensor units' rates: TF32, NVFP4 and its 96-deep products (`narrow_tensor_rates`).
+struct NarrowTensorRates {
+    tf32: Option<Rate>,
+    nvfp4: Option<Rate>,
+    nvfp4_k96: Option<Rate>,
+}
+
 fn narrow_tensor_rates(
     target: &TargetSpec,
     each: Option<Rate>,
-) -> Result<(Option<Rate>, Option<Rate>, Option<Rate>), FactsError> {
-    Ok((
-        per_second("tf32 tensor", target.tensor_rate("tf32"), each)?,
-        per_second("nvfp4 tensor", target.tensor_rate("nvfp4"), each)?,
-        per_second("nvfp4 k96 tensor", target.tensor_rate("nvfp4_k96"), each)?,
-    ))
+) -> Result<NarrowTensorRates, FactsError> {
+    Ok(NarrowTensorRates {
+        tf32: per_second("tf32 tensor", target.tensor_rate("tf32"), each)?,
+        nvfp4: per_second("nvfp4 tensor", target.tensor_rate("nvfp4"), each)?,
+        nvfp4_k96: per_second("nvfp4 k96 tensor", target.tensor_rate("nvfp4_k96"), each)?,
+    })
 }
 
-/// The memory rates `(kept, shared, device, l2)`: a TPU's vector memory keeps and stages its
-/// work; a GPU's shared memory stages a multiprocessor's, and its L2 and device memory bound the
-/// whole device's.
+/// The memory rates (`memory_rates`): a TPU's vector memory keeps and stages its work; a GPU's
+/// shared memory stages a multiprocessor's, and its L2 and device memory bound the whole device's.
+struct MemoryRates {
+    kept: Option<Rate>,
+    shared: Option<Rate>,
+    device: Option<Rate>,
+    l2: Option<Rate>,
+}
+
 fn memory_rates(
     target: &TargetSpec,
     device: bool,
     each: Option<Rate>,
-) -> Result<(Option<Rate>, Option<Rate>, Option<Rate>, Option<Rate>), FactsError> {
+) -> Result<MemoryRates, FactsError> {
     let is_tpu = target.is_tpu();
     let vmem = stated("vmem", target.vmem_rate)?;
     if !device {
@@ -926,27 +950,42 @@ fn memory_rates(
                 None => None,
             }
         };
-        return Ok((Some(Rate::UNLIMITED), shared, Some(Rate::UNLIMITED), Some(Rate::UNLIMITED)));
+        return Ok(MemoryRates {
+            kept: Some(Rate::UNLIMITED),
+            shared,
+            device: Some(Rate::UNLIMITED),
+            l2: Some(Rate::UNLIMITED),
+        });
     }
     let memory = stated("memory", target.memory_rate())?;
     if is_tpu {
-        return Ok((vmem, Some(Rate::UNLIMITED), memory, memory));
+        return Ok(MemoryRates {
+            kept: vmem,
+            shared: Some(Rate::UNLIMITED),
+            device: memory,
+            l2: memory,
+        });
     }
     let l2 = stated("l2", target.l2_rate())?;
-    Ok((
-        Some(Rate::UNLIMITED),
-        Some(Rate::UNLIMITED),
-        memory,
-        Some(l2.unwrap_or(Rate::UNLIMITED)),
-    ))
+    Ok(MemoryRates {
+        kept: Some(Rate::UNLIMITED),
+        shared: Some(Rate::UNLIMITED),
+        device: memory,
+        l2: Some(l2.unwrap_or(Rate::UNLIMITED)),
+    })
 }
 
-/// The reduction rates `(reductions, partial, whole, pair, bulk)`: requests at the faster of the
-/// global and whole paths, each slower path's residual beside it (`Rate::UNLIMITED` where none).
-fn reduction_rates(
-    target: &TargetSpec,
-    each: Option<Rate>,
-) -> Result<(Option<Rate>, Rate, Rate, Option<Rate>, Option<Rate>), FactsError> {
+/// The reduction rates (`reduction_rates`): requests at the faster of the global and whole paths,
+/// each slower path's residual beside it (`Rate::UNLIMITED` where none).
+struct ReductionRates {
+    reductions: Option<Rate>,
+    partial: Rate,
+    whole: Rate,
+    pair: Option<Rate>,
+    bulk: Option<Rate>,
+}
+
+fn reduction_rates(target: &TargetSpec, each: Option<Rate>) -> Result<ReductionRates, FactsError> {
     let rates = &target.architecture().rates;
     let half = stated("global reduction requests", rates.global_reduction_requests_per_clock)?;
     let whole = stated("whole reduction requests", rates.whole_reduction_requests_per_clock)?;
@@ -957,37 +996,35 @@ fn reduction_rates(
     };
     let partial = residual("partial reductions", half, fast)?;
     let filled = residual("whole reductions", whole, fast)?;
-    Ok((
-        per_second_of("reductions", fast, each)?,
-        per_second_of("partial reductions", partial, each)?.unwrap_or(Rate::UNLIMITED),
-        per_second_of("whole reductions", filled, each)?.unwrap_or(Rate::UNLIMITED),
-        per_second(
+    Ok(ReductionRates {
+        reductions: per_second_of("reductions", fast, each)?,
+        partial: per_second_of("partial reductions", partial, each)?.unwrap_or(Rate::UNLIMITED),
+        whole: per_second_of("whole reductions", filled, each)?.unwrap_or(Rate::UNLIMITED),
+        pair: per_second(
             "pair reduction requests",
             rates.pair_reduction_requests_per_clock,
             each,
         )?,
-        per_second("bulk reductions", rates.l2_reduction_bytes_per_clock, each)?,
-    ))
+        bulk: per_second("bulk reductions", rates.l2_reduction_bytes_per_clock, each)?,
+    })
 }
 
-/// The vector and integer units' rates `(cuda, special, integer, multiply_adds, issue, fused)`: a
-/// multiprocessor's vector lanes are its two pipes' halves, and it issues at its width.
-#[allow(clippy::type_complexity)]
+/// The vector and integer units' rates (`vector_rates`): a multiprocessor's vector lanes are its two
+/// pipes' halves, and it issues at its width.
+struct VectorRates {
+    cuda: Option<Rate>,
+    special: Option<Rate>,
+    integer: Option<Rate>,
+    multiply_adds: Option<Rate>,
+    issue: Option<Rate>,
+    fused: Option<Rate>,
+}
+
 fn vector_rates(
     target: &TargetSpec,
     device: bool,
     each: Option<Rate>,
-) -> Result<
-    (
-        Option<Rate>,
-        Option<Rate>,
-        Option<Rate>,
-        Option<Rate>,
-        Option<Rate>,
-        Option<Rate>,
-    ),
-    FactsError,
-> {
+) -> Result<VectorRates, FactsError> {
     let arch = target.architecture();
     let held = arch.multiprocessor;
     let vector = arch.rates.vector_per_clock;
@@ -1004,18 +1041,18 @@ fn vector_rates(
         None => per_second("vector", vector, each)?,
         Some(_) => Some(Rate::UNLIMITED),
     };
-    Ok((
-        per_second("vector", lanes, each)?,
-        per_second("exponentials", arch.rates.exponentials_per_clock, each)?,
-        per_second("integer", arch.rates.integer_per_clock, each)?,
-        per_second(
+    Ok(VectorRates {
+        cuda: per_second("vector", lanes, each)?,
+        special: per_second("exponentials", arch.rates.exponentials_per_clock, each)?,
+        integer: per_second("integer", arch.rates.integer_per_clock, each)?,
+        multiply_adds: per_second(
             "integer multiply-adds",
             arch.rates.integer_multiply_adds_per_clock,
             each,
         )?,
         issue,
         fused,
-    ))
+    })
 }
 
 /// The per-second rates of `target`'s units, on one multiprocessor or the whole device: each stated
@@ -1023,33 +1060,32 @@ fn vector_rates(
 /// `Rate::UNLIMITED` where a unit does not bound the work.
 fn derived_rates(target: &TargetSpec, device: bool) -> Result<Rates, FactsError> {
     let each = clocks_each(target, device)?;
-    let (tensor, eight) = tensor_rates(target, device, each)?;
-    let (tf32, nvfp4, nvfp4_k96) = narrow_tensor_rates(target, each)?;
-    let (kept, shared, device_rate, l2) = memory_rates(target, device, each)?;
-    let (reductions, partial_reductions, whole_reductions, pair_reductions, bulk_reductions) =
-        reduction_rates(target, each)?;
-    let (cuda, special, integer, multiply_adds, issue, fused) = vector_rates(target, device, each)?;
+    let tensor = tensor_rates(target, device, each)?;
+    let narrow = narrow_tensor_rates(target, each)?;
+    let memory = memory_rates(target, device, each)?;
+    let reduction = reduction_rates(target, each)?;
+    let vector = vector_rates(target, device, each)?;
     Ok(Rates {
-        tensor,
-        tf32,
-        eight,
-        nvfp4,
-        nvfp4_k96,
-        cuda,
-        special,
-        shared,
-        kept,
-        integer,
-        multiply_adds,
-        device: device_rate,
-        l2,
-        reductions,
-        partial_reductions,
-        whole_reductions,
-        pair_reductions,
-        bulk_reductions,
-        issue,
-        fused,
+        tensor: tensor.tensor,
+        tf32: narrow.tf32,
+        eight: tensor.eight,
+        nvfp4: narrow.nvfp4,
+        nvfp4_k96: narrow.nvfp4_k96,
+        cuda: vector.cuda,
+        special: vector.special,
+        shared: memory.shared,
+        kept: memory.kept,
+        integer: vector.integer,
+        multiply_adds: vector.multiply_adds,
+        device: memory.device,
+        l2: memory.l2,
+        reductions: reduction.reductions,
+        partial_reductions: reduction.partial,
+        whole_reductions: reduction.whole,
+        pair_reductions: reduction.pair,
+        bulk_reductions: reduction.bulk,
+        issue: vector.issue,
+        fused: vector.fused,
     })
 }
 

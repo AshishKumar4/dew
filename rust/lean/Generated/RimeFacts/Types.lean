@@ -370,8 +370,48 @@ structure work.Rates where
   issue : Option work.ratio.Rate
   fused : Option work.ratio.Rate
 
+/-- [rime_facts::work::TensorRates]
+    Source: 'crates/rime-facts/src/work.rs', lines 882:0-885:1 -/
+structure work.TensorRates where
+  tensor : Option work.ratio.Rate
+  eight : Option work.ratio.Rate
+
+/-- [rime_facts::work::NarrowTensorRates]
+    Source: 'crates/rime-facts/src/work.rs', lines 911:0-915:1 -/
+structure work.NarrowTensorRates where
+  tf32 : Option work.ratio.Rate
+  nvfp4 : Option work.ratio.Rate
+  nvfp4_k96 : Option work.ratio.Rate
+
+/-- [rime_facts::work::MemoryRates]
+    Source: 'crates/rime-facts/src/work.rs', lines 930:0-935:1 -/
+structure work.MemoryRates where
+  kept : Option work.ratio.Rate
+  shared : Option work.ratio.Rate
+  device : Option work.ratio.Rate
+  l2 : Option work.ratio.Rate
+
+/-- [rime_facts::work::ReductionRates]
+    Source: 'crates/rime-facts/src/work.rs', lines 980:0-986:1 -/
+structure work.ReductionRates where
+  reductions : Option work.ratio.Rate
+  «partial» : work.ratio.Rate
+  whole : work.ratio.Rate
+  pair : Option work.ratio.Rate
+  bulk : Option work.ratio.Rate
+
+/-- [rime_facts::work::VectorRates]
+    Source: 'crates/rime-facts/src/work.rs', lines 1014:0-1021:1 -/
+structure work.VectorRates where
+  cuda : Option work.ratio.Rate
+  special : Option work.ratio.Rate
+  integer : Option work.ratio.Rate
+  multiply_adds : Option work.ratio.Rate
+  issue : Option work.ratio.Rate
+  fused : Option work.ratio.Rate
+
 /-- [rime_facts::work::PricedTarget]
-    Source: 'crates/rime-facts/src/work.rs', lines 1075:0-1080:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1111:0-1116:1
     Visibility: public -/
 structure work.PricedTarget where
   spec : catalog.TargetSpec
@@ -380,7 +420,7 @@ structure work.PricedTarget where
   core : work.Rates
 
 /-- [rime_facts::work::UnitSeconds]
-    Source: 'crates/rime-facts/src/work.rs', lines 1134:0-1144:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1170:0-1180:1
     Visibility: public -/
 structure work.UnitSeconds where
   tensor : F64
@@ -394,7 +434,7 @@ structure work.UnitSeconds where
   unpriced : F64
 
 /-- [rime_facts::work::Latencies]
-    Source: 'crates/rime-facts/src/work.rs', lines 1311:0-1326:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1347:0-1362:1 -/
 structure work.Latencies where
   step : F64
   fixed : F64
@@ -412,14 +452,14 @@ structure work.Latencies where
   per_byte : F64
 
 /-- [rime_facts::work::Serial]
-    Source: 'crates/rime-facts/src/work.rs', lines 1566:0-1569:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1602:0-1605:1
     Visibility: public -/
 structure work.Serial where
   consumers : Std.I64
   ahead : F64
 
 /-- [rime_facts::work::ResidentWave]
-    Source: 'crates/rime-facts/src/work.rs', lines 1591:0-1603:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1627:0-1639:1 -/
 structure work.ResidentWave where
   per_program : work.Work
   «at» : work.Rates
@@ -434,19 +474,19 @@ structure work.ResidentWave where
   lone : F64
 
 /-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1727:0-1729:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1763:0-1765:1
     Visibility: public -/
 structure work.FusedSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1770:0-1772:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1806:0-1808:1
     Visibility: public -/
 structure work.WalkSchedule where
   facts : work.PricedTarget
 
 /-- [rime_facts::work::KernelFormsKind]
-    Source: 'crates/rime-facts/src/work.rs', lines 1820:0-1824:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1856:0-1860:1
     Visibility: public -/
 @[discriminant isize]
 inductive work.KernelFormsKind where

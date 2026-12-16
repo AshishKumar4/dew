@@ -2223,12 +2223,11 @@ def work.clocks_each
       (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 883:0-896:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 889:0-908:1 -/
 def work.tensor_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
-  Result (core.result.Result ((Option work.ratio.Rate) × (Option
-    work.ratio.Rate)) FactsError)
+  Result (core.result.Result work.TensorRates FactsError)
   := do
   let o ← catalog.TargetSpec.tensor_rate target (toStr "16bit")
   let r ← work.per_second (toStr "tensor") o each
@@ -2255,33 +2254,28 @@ def work.tensor_rates
           | core.ops.control_flow.ControlFlow.Continue val3 =>
             let eight ← core.option.Option.or val1 val3
             let o4 ← core.option.Option.or eight tensor
-            ok (core.result.Result.Ok (tensor, o4))
+            ok (core.result.Result.Ok { tensor, eight := o4 })
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.TensorRates (core.convert.FromSame FactsError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            ((Option work.ratio.Rate) × (Option work.ratio.Rate))
-            (core.convert.FromSame FactsError) residual
+            work.TensorRates (core.convert.FromSame FactsError) residual
       else
         let o2 ← core.option.Option.or val1 val
-        ok (core.result.Result.Ok (val, o2))
+        ok (core.result.Result.Ok { tensor := val, eight := o2 })
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        ((Option work.ratio.Rate) × (Option work.ratio.Rate))
-        (core.convert.FromSame FactsError) residual
+        work.TensorRates (core.convert.FromSame FactsError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      ((Option work.ratio.Rate) × (Option work.ratio.Rate))
-      (core.convert.FromSame FactsError) residual
+      work.TensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::narrow_tensor_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 899:0-908:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 917:0-926:1 -/
 def work.narrow_tensor_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
-  Result (core.result.Result ((Option work.ratio.Rate) × (Option
-    work.ratio.Rate) × (Option work.ratio.Rate)) FactsError)
+  Result (core.result.Result work.NarrowTensorRates FactsError)
   := do
   let o ← catalog.TargetSpec.tensor_rate target (toStr "tf32")
   let r ← work.per_second (toStr "tf32 tensor") o each
@@ -2298,28 +2292,24 @@ def work.narrow_tensor_rates
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
-        ok (core.result.Result.Ok (val, val1, val2))
+        ok (core.result.Result.Ok
+          { tf32 := val, nvfp4 := val1, nvfp4_k96 := val2 })
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+          work.NarrowTensorRates (core.convert.FromSame FactsError) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-        work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+        work.NarrowTensorRates (core.convert.FromSame FactsError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-      work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+      work.NarrowTensorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::memory_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 913:0-942:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 937:0-976:1 -/
 def work.memory_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
-  Result (core.result.Result ((Option work.ratio.Rate) × (Option
-    work.ratio.Rate) × (Option work.ratio.Rate) × (Option work.ratio.Rate))
-    FactsError)
+  Result (core.result.Result work.MemoryRates FactsError)
   := do
   let is_tpu ← catalog.TargetSpec.is_tpu target
   let r ← work.stated (toStr "vmem") target.vmem_rate
@@ -2336,7 +2326,8 @@ def work.memory_rates
         if is_tpu
         then
           let r2 ← work.ratio.Rate.UNLIMITED
-          ok (core.result.Result.Ok (val, some r2, val1, val1))
+          ok (core.result.Result.Ok
+            { kept := val, shared := (some r2), device := val1, l2 := val1 })
         else
           let o1 ← catalog.TargetSpec.l2_rate target
           let r2 ← work.stated (toStr "l2") o1
@@ -2345,28 +2336,42 @@ def work.memory_rates
           | core.ops.control_flow.ControlFlow.Continue val2 =>
             let r3 ← work.ratio.Rate.UNLIMITED
             let r4 ← lift (core.option.Option.unwrap_or val2 r3)
-            ok (core.result.Result.Ok (some r3, some r3, val1, some r4))
+            ok (core.result.Result.Ok
+              {
+                kept := (some r3),
+                shared := (some r3),
+                device := val1,
+                l2 := (some r4)
+              })
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.MemoryRates (core.convert.FromSame FactsError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-          FactsError) residual
+          work.MemoryRates (core.convert.FromSame FactsError) residual
     else
       if is_tpu
       then
         let r1 ← work.ratio.Rate.UNLIMITED
-        ok (core.result.Result.Ok (some r1, val, some r1, some r1))
+        ok (core.result.Result.Ok
+          {
+            kept := (some r1),
+            shared := val,
+            device := (some r1),
+            l2 := (some r1)
+          })
       else
         let a ← catalog.TargetSpec.architecture target
         match a.multiprocessor with
         | none =>
           let r1 ← work.ratio.Rate.UNLIMITED
-          ok (core.result.Result.Ok (some r1, none, some r1, some r1))
+          ok (core.result.Result.Ok
+            {
+              kept := (some r1),
+              shared := none,
+              device := (some r1),
+              l2 := (some r1)
+            })
         | some h =>
           let fl ←
             lift (IEEEFloat.ofIScalar binary64 h.shared_bytes_per_clock)
@@ -2375,20 +2380,22 @@ def work.memory_rates
           match cf1 with
           | core.ops.control_flow.ControlFlow.Continue val1 =>
             let r2 ← work.ratio.Rate.UNLIMITED
-            ok (core.result.Result.Ok (some r2, val1, some r2, some r2))
+            ok (core.result.Result.Ok
+              {
+                kept := (some r2),
+                shared := val1,
+                device := (some r2),
+                l2 := (some r2)
+              })
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.MemoryRates (core.convert.FromSame FactsError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-      work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-      FactsError) residual
+      work.MemoryRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::per_second_of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1057:0-1069:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1093:0-1105:1 -/
 def work.per_second_of
   (rate : Str) (per_clock : Option work.ratio.Rate)
   (each : Option work.ratio.Rate) :
@@ -2407,12 +2414,10 @@ def work.per_second_of
       | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::reduction_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 946:0-971:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 988:0-1010:1 -/
 def work.reduction_rates
   (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
-  Result (core.result.Result ((Option work.ratio.Rate) × work.ratio.Rate ×
-    work.ratio.Rate × (Option work.ratio.Rate) × (Option work.ratio.Rate))
-    FactsError)
+  Result (core.result.Result work.ReductionRates FactsError)
   := do
   let a ← catalog.TargetSpec.architecture target
   let r ←
@@ -2482,63 +2487,51 @@ def work.reduction_rates
                   let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r11
                   match cf8 with
                   | core.ops.control_flow.ControlFlow.Continue val8 =>
-                    ok (core.result.Result.Ok (val4, r7, r9, val7, val8))
+                    ok (core.result.Result.Ok
+                      {
+                        reductions := val4,
+                        «partial» := r7,
+                        whole := r9,
+                        pair := val7,
+                        bulk := val8
+                      })
                   | core.ops.control_flow.ControlFlow.Break residual =>
                     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      ((Option work.ratio.Rate) × work.ratio.Rate ×
-                      work.ratio.Rate × (Option work.ratio.Rate) × (Option
-                      work.ratio.Rate)) (core.convert.FromSame FactsError)
+                      work.ReductionRates (core.convert.FromSame FactsError)
                       residual
                 | core.ops.control_flow.ControlFlow.Break residual =>
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                    ((Option work.ratio.Rate) × work.ratio.Rate ×
-                    work.ratio.Rate × (Option work.ratio.Rate) × (Option
-                    work.ratio.Rate)) (core.convert.FromSame FactsError)
+                    work.ReductionRates (core.convert.FromSame FactsError)
                     residual
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  ((Option work.ratio.Rate) × work.ratio.Rate ×
-                  work.ratio.Rate × (Option work.ratio.Rate) × (Option
-                  work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+                  work.ReductionRates (core.convert.FromSame FactsError)
+                  residual
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate
-                × (Option work.ratio.Rate) × (Option work.ratio.Rate))
-                (core.convert.FromSame FactsError) residual
+                work.ReductionRates (core.convert.FromSame FactsError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate
-              × (Option work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.ReductionRates (core.convert.FromSame FactsError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
-            (Option work.ratio.Rate) × (Option work.ratio.Rate))
-            (core.convert.FromSame FactsError) residual
+            work.ReductionRates (core.convert.FromSame FactsError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
-          (Option work.ratio.Rate) × (Option work.ratio.Rate))
-          (core.convert.FromSame FactsError) residual
+          work.ReductionRates (core.convert.FromSame FactsError) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
-        (Option work.ratio.Rate) × (Option work.ratio.Rate))
-        (core.convert.FromSame FactsError) residual
+        work.ReductionRates (core.convert.FromSame FactsError) residual
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-      ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
-      (Option work.ratio.Rate) × (Option work.ratio.Rate))
-      (core.convert.FromSame FactsError) residual
+      work.ReductionRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::vector_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 976:0-1019:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1023:0-1056:1 -/
 def work.vector_rates
   (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
   :
-  Result (core.result.Result ((Option work.ratio.Rate) × (Option
-    work.ratio.Rate) × (Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-    (Option work.ratio.Rate) × (Option work.ratio.Rate)) FactsError)
+  Result (core.result.Result work.VectorRates FactsError)
   := do
   let arch ← catalog.TargetSpec.architecture target
   let lanes ←
@@ -2580,37 +2573,30 @@ def work.vector_rates
             let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r5
             match cf4 with
             | core.ops.control_flow.ControlFlow.Continue val4 =>
-              ok (core.result.Result.Ok (val1, val2, val3, val4, some r, val))
+              ok (core.result.Result.Ok
+                {
+                  cuda := val1,
+                  special := val2,
+                  integer := val3,
+                  multiply_adds := val4,
+                  issue := (some r),
+                  fused := val
+                })
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-                work.ratio.Rate) × (Option work.ratio.Rate))
-                (core.convert.FromSame FactsError) residual
+                work.VectorRates (core.convert.FromSame FactsError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.VectorRates (core.convert.FromSame FactsError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate))
-            (core.convert.FromSame FactsError) residual
+            work.VectorRates (core.convert.FromSame FactsError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-          FactsError) residual
+          work.VectorRates (core.convert.FromSame FactsError) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-        ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-        work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-        work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-        FactsError) residual
+        work.VectorRates (core.convert.FromSame FactsError) residual
   | some h =>
     if device
     then
@@ -2636,32 +2622,27 @@ def work.vector_rates
             let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r4
             match cf3 with
             | core.ops.control_flow.ControlFlow.Continue val3 =>
-              ok (core.result.Result.Ok (val, val1, val2, val3, some r, some
-                r))
+              ok (core.result.Result.Ok
+                {
+                  cuda := val,
+                  special := val1,
+                  integer := val2,
+                  multiply_adds := val3,
+                  issue := (some r),
+                  fused := (some r)
+                })
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-                work.ratio.Rate) × (Option work.ratio.Rate))
-                (core.convert.FromSame FactsError) residual
+                work.VectorRates (core.convert.FromSame FactsError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.VectorRates (core.convert.FromSame FactsError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate))
-            (core.convert.FromSame FactsError) residual
+            work.VectorRates (core.convert.FromSame FactsError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-          FactsError) residual
+          work.VectorRates (core.convert.FromSame FactsError) residual
     else
       let fl ← lift (IEEEFloat.ofIScalar binary64 h.issue_per_clock)
       let r ← work.per_second (toStr "issue") (some fl) each
@@ -2691,41 +2672,33 @@ def work.vector_rates
               let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r5
               match cf4 with
               | core.ops.control_flow.ControlFlow.Continue val4 =>
-                ok (core.result.Result.Ok (val1, val2, val3, val4, val, some
-                  r1))
+                ok (core.result.Result.Ok
+                  {
+                    cuda := val1,
+                    special := val2,
+                    integer := val3,
+                    multiply_adds := val4,
+                    issue := val,
+                    fused := (some r1)
+                  })
               | core.ops.control_flow.ControlFlow.Break residual =>
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-                  (Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-                  (Option work.ratio.Rate) × (Option work.ratio.Rate))
-                  (core.convert.FromSame FactsError) residual
+                  work.VectorRates (core.convert.FromSame FactsError) residual
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
-                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-                work.ratio.Rate) × (Option work.ratio.Rate))
-                (core.convert.FromSame FactsError) residual
+                work.VectorRates (core.convert.FromSame FactsError) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-              work.ratio.Rate) × (Option work.ratio.Rate))
-              (core.convert.FromSame FactsError) residual
+              work.VectorRates (core.convert.FromSame FactsError) residual
         | core.ops.control_flow.ControlFlow.Break residual =>
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-            work.ratio.Rate) × (Option work.ratio.Rate))
-            (core.convert.FromSame FactsError) residual
+            work.VectorRates (core.convert.FromSame FactsError) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
-          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
-          FactsError) residual
+          work.VectorRates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::derived_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1024:0-1054:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1061:0-1090:1 -/
 def work.derived_rates
   (target : catalog.TargetSpec) (device : Bool) :
   Result (core.result.Result work.Rates FactsError)
@@ -2738,51 +2711,44 @@ def work.derived_rates
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let (tensor, eight) := val1
       let r2 ← work.narrow_tensor_rates target val
       let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
       match cf2 with
       | core.ops.control_flow.ControlFlow.Continue val2 =>
-        let (tf32, nvfp4, nvfp4_k96) := val2
         let r3 ← work.memory_rates target device val
         let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
         match cf3 with
         | core.ops.control_flow.ControlFlow.Continue val3 =>
-          let (kept, shared, device_rate, l2) := val3
           let r4 ← work.reduction_rates target val
           let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
           match cf4 with
           | core.ops.control_flow.ControlFlow.Continue val4 =>
-            let (reductions, partial_reductions, whole_reductions,
-              pair_reductions, bulk_reductions) :=
-              val4
             let r5 ← work.vector_rates target device val
             let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
             match cf5 with
             | core.ops.control_flow.ControlFlow.Continue val5 =>
-              let (cuda, special, integer, multiply_adds, issue, fused) := val5
               ok (core.result.Result.Ok
                 {
-                  tensor,
-                  tf32,
-                  eight,
-                  nvfp4,
-                  nvfp4_k96,
-                  cuda,
-                  special,
-                  shared,
-                  kept,
-                  integer,
-                  multiply_adds,
-                  device := device_rate,
-                  l2,
-                  reductions,
-                  partial_reductions,
-                  whole_reductions,
-                  pair_reductions,
-                  bulk_reductions,
-                  issue,
-                  fused
+                  tensor := val1.tensor,
+                  tf32 := val2.tf32,
+                  eight := val1.eight,
+                  nvfp4 := val2.nvfp4,
+                  nvfp4_k96 := val2.nvfp4_k96,
+                  cuda := val5.cuda,
+                  special := val5.special,
+                  shared := val3.shared,
+                  kept := val3.kept,
+                  integer := val5.integer,
+                  multiply_adds := val5.multiply_adds,
+                  device := val3.device,
+                  l2 := val3.l2,
+                  reductions := val4.reductions,
+                  partial_reductions := val4.partial,
+                  whole_reductions := val4.whole,
+                  pair_reductions := val4.pair,
+                  bulk_reductions := val4.bulk,
+                  issue := val5.issue,
+                  fused := val5.fused
                 })
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -2804,7 +2770,7 @@ def work.derived_rates
       work.Rates (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::new]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1110:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1121:4-1146:5
     Visibility: public -/
 def work.PricedTarget.new
   (spec : catalog.TargetSpec) :
@@ -2860,14 +2826,14 @@ def work.PricedTarget.new
       work.PricedTarget (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::spec]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1112:4-1114:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1148:4-1150:5
     Visibility: public -/
 def work.PricedTarget.impl.spec
   (self : work.PricedTarget) : Result catalog.TargetSpec := do
   ok self.spec
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1117:4-1123:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1153:4-1159:5
     Visibility: public -/
 def work.PricedTarget.rates
   (self : work.PricedTarget) (device : Bool) : Result work.Rates := do
@@ -2876,14 +2842,14 @@ def work.PricedTarget.rates
   else ok self.multiprocessor
 
 /-- [rime_facts::work::{rime_facts::work::PricedTarget}::core_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1127:4-1129:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1163:4-1165:5
     Visibility: public -/
 def work.PricedTarget.core_rates
   (self : work.PricedTarget) : Result work.Rates := do
   ok self.core
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::as_array]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1147:4-1159:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1183:4-1195:5
     Visibility: public -/
 def work.UnitSeconds.as_array
   (self : work.UnitSeconds) : Result (Array F64 9#usize) := do
@@ -2894,7 +2860,7 @@ def work.UnitSeconds.as_array
       ])
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::sum]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1162:4-1172:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1198:4-1208:5
     Visibility: public -/
 def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
   ok (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
@@ -2903,7 +2869,7 @@ def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
     self.issue) self.unpriced)
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::max_unit]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1175:4-1186:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1211:4-1222:5
     Visibility: public -/
 def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   let fl ← core.f64.F64.NEG_INFINITY
@@ -2918,7 +2884,7 @@ def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   F64.Insts.Rime_factsWorkSettled.larger fl8 self.unpriced
 
 /-- [rime_facts::work::price_group]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1192:4-1206:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1228:4-1242:5 -/
 @[rust_loop_body]
 def work.price_group_loop.body
   (items : Slice (F64 × (Option work.ratio.Rate)))
@@ -2954,7 +2920,7 @@ def work.price_group_loop.body
   else ok (done (sum, unpriced_out))
 
 /-- [rime_facts::work::price_group]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1192:4-1206:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1228:4-1242:5 -/
 @[rust_loop]
 def work.price_group_loop
   (items : Slice (F64 × (Option work.ratio.Rate)))
@@ -2967,7 +2933,7 @@ def work.price_group_loop
     (unpriced_out, sum, i)
 
 /-- [rime_facts::work::price_group]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1189:0-1208:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1225:0-1244:1 -/
 @[reducible]
 def work.price_group
   (items : Slice (F64 × (Option work.ratio.Rate)))
@@ -2977,7 +2943,7 @@ def work.price_group
   work.price_group_loop items unpriced_out (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::units]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1210:0-1267:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1246:0-1303:1
     Visibility: public -/
 def work.units
   (work1 : work.Work) («at» : work.Rates) :
@@ -3052,7 +3018,7 @@ def work.units
      }, unpriced9)
 
 /-- [rime_facts::work::latency_bound]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1269:0-1290:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1305:0-1326:1
     Visibility: public -/
 def work.latency_bound
   (work1 : work.Work) («at» : work.Rates) (target : catalog.TargetSpec)
@@ -3122,7 +3088,7 @@ def work.latency_bound
           else ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1292:0-1300:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1328:0-1336:1
     Visibility: public -/
 def work.spanned
   (work1 : work.Work) (latency : Option F64) : Result (F64 × F64) := do
@@ -3134,7 +3100,7 @@ def work.spanned
     | some lat => ok (IEEEFloat.mul work1.span lat, (F64.ofBits 0#64))
 
 /-- [rime_facts::work::step_latency]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1302:0-1308:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1338:0-1344:1
     Visibility: public -/
 def work.step_latency
   (target : catalog.TargetSpec) (device : Bool) : Result (Option F64) := do
@@ -3143,7 +3109,7 @@ def work.step_latency
   else catalog.TargetSpec.kernel_step_seconds target
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1329:4-1352:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1365:4-1388:5 -/
 def work.Latencies.of
   (target : catalog.TargetSpec) : Result work.Latencies := do
   let o ← catalog.TargetSpec.product_latency target
@@ -3193,7 +3159,7 @@ def work.Latencies.of
     }
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::waited]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1355:4-1377:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1391:4-1413:5 -/
 def work.Latencies.waited
   (self : work.Latencies) (chain : work.Chain) : Result F64 := do
   let fl ←
@@ -3251,7 +3217,7 @@ def work.Latencies.waited
       chain.barriers self.barrier)) chain.exposed) fl) chain.seconds)
 
 /-- [rime_facts::work::chained]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1384:4-1387:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1420:4-1423:5
     Visibility: public -/
 @[rust_loop_body]
 def work.chained_loop.body
@@ -3272,7 +3238,7 @@ def work.chained_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::chained]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1384:4-1387:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1420:4-1423:5
     Visibility: public -/
 @[rust_loop]
 def work.chained_loop
@@ -3285,7 +3251,7 @@ def work.chained_loop
     (longest, i)
 
 /-- [rime_facts::work::chained]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1380:0-1389:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1416:0-1425:1
     Visibility: public -/
 def work.chained
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -3293,7 +3259,7 @@ def work.chained
   work.chained_loop work1 latencies (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::path]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1391:0-1395:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1427:0-1431:1
     Visibility: public -/
 def work.path
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -3303,7 +3269,7 @@ def work.path
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::waited_whole]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1407:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1437:4-1443:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waited_whole_loop.body
@@ -3326,7 +3292,7 @@ def work.waited_whole_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::waited_whole]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1407:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1437:4-1443:5
     Visibility: public -/
 @[rust_loop]
 def work.waited_whole_loop
@@ -3340,7 +3306,7 @@ def work.waited_whole_loop
     (longest, i)
 
 /-- [rime_facts::work::waited_whole]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1397:0-1409:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1433:0-1445:1
     Visibility: public -/
 def work.waited_whole
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -3351,7 +3317,7 @@ def work.waited_whole
   work.waited_whole_loop work1 copied per_byte (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::grouped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1411:0-1426:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1447:0-1462:1
     Visibility: public -/
 def work.grouped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) :
@@ -3380,7 +3346,7 @@ def work.grouped
     else ok on_units
 
 /-- [rime_facts::work::overlapped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1428:0-1435:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1464:0-1471:1
     Visibility: public -/
 def work.overlapped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) (waited : F64) :
@@ -3398,7 +3364,7 @@ def work.overlapped
   else work.UnitSeconds.max_unit issued
 
 /-- [rime_facts::work::core_computed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1437:0-1440:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1473:0-1476:1
     Visibility: public -/
 def work.core_computed
   (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
@@ -3409,7 +3375,7 @@ def work.core_computed
   F64.Insts.Rime_factsWorkSettled.larger ran.tensor ran.cuda
 
 /-- [rime_facts::work::copy_exposed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1442:0-1447:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1478:0-1483:1
     Visibility: public -/
 def work.copy_exposed
   (copied : F64) (ran : F64) (target : work.PricedTarget) : Result F64 := do
@@ -3422,7 +3388,7 @@ def work.copy_exposed
       (F64.ofBits 0#64)
 
 /-- [rime_facts::work::walked]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1449:0-1452:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1485:0-1488:1
     Visibility: public -/
 def work.walked
   (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
@@ -3434,7 +3400,7 @@ def work.walked
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1454:0-1459:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1490:0-1495:1
     Visibility: public -/
 def work.seconds
   (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
@@ -3449,7 +3415,7 @@ def work.seconds
   ok (IEEEFloat.add worked (IEEEFloat.mul work1.kernels launch))
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1462:0-1468:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1498:0-1504:1 -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -3465,7 +3431,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1472:0-1478:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1508:0-1514:1
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -3483,7 +3449,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1482:0-1486:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1518:0-1522:1
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -3506,14 +3472,14 @@ def work.spread
   ok (IScalar.cast .I64 whole1)
 
 /-- [rime_facts::work::DIGIT]
-    Source: 'crates/rime-facts/src/work.rs', lines 1489:0-1489:41 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1525:0-1525:41 -/
 @[global_simps, irreducible]
 def work.DIGIT : Result Std.U128 := do
   let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
   i + 1#u128
 
 /-- [rime_facts::work::wide_product]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1493:0-1496:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1529:0-1532:1 -/
 def work.wide_product
   (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
   let i ← work.DIGIT
@@ -3530,7 +3496,7 @@ def work.wide_product
   ok (i7, i9)
 
 /-- [rime_facts::work::ceil_quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1499:0-1501:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1535:0-1537:1 -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
   let b ← core.num.U128.is_multiple_of x d
@@ -3538,7 +3504,7 @@ def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   i + i1
 
 /-- [rime_facts::work::cheaper]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1504:0-1506:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1540:0-1542:1 -/
 def work.cheaper
   (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
   let (i, i1) := a
@@ -3550,7 +3516,7 @@ def work.cheaper
        else ok false
 
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1510:0-1519:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1546:0-1555:1 -/
 def work.spans_price
   (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
@@ -3576,7 +3542,7 @@ def work.spans_price
   work.wide_product waves i7
 
 /-- [rime_facts::work::waved_spans]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1526:4-1533:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1562:4-1569:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_loop.body
@@ -3607,7 +3573,7 @@ def work.waved_spans_loop.body
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1526:4-1533:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1562:4-1569:5
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_loop
@@ -3627,7 +3593,7 @@ def work.waved_spans_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1522:0-1535:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1558:0-1571:1
     Visibility: public -/
 def work.waved_spans
   (blocks : Std.U64) (programs : Std.U64)
@@ -3643,7 +3609,7 @@ def work.waved_spans
   work.waved_spans_loop blocks programs wave_size count count best_price
 
 /-- [rime_facts::work::sharing]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1537:0-1542:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1573:0-1578:1
     Visibility: public -/
 def work.sharing
   (programs : Std.I64) (resident : Std.I64) (target : catalog.TargetSpec) :
@@ -3659,7 +3625,7 @@ def work.sharing
     ok (core.cmp.impls.OrdI64.min resident i)
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1546:0-1554:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1582:0-1590:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)
@@ -3685,7 +3651,7 @@ def work.busiest_programs
   core.num.I64.saturating_mul i2 i3
 
 /-- [rime_facts::work::streamed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1556:0-1563:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1592:0-1599:1
     Visibility: public -/
 def work.streamed
   (per_program_bytes : F64) (busiest : Std.I64) (bandwidth : work.ratio.Rate)
@@ -3702,7 +3668,7 @@ def work.streamed
     per_program_bytes) fl1)
 
 /-- [rime_facts::work::{rime_facts::work::Serial}::hidden]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1581:4-1587:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1617:4-1623:5
     Visibility: public -/
 def work.Serial.hidden
   (self : work.Serial) (tensor : F64) (issue : F64) : Result F64 := do
@@ -3720,7 +3686,7 @@ def work.Serial.hidden
     work.ratio.Divisor.quotient d (IEEEFloat.mul fl fl1)
 
 /-- [rime_facts::work::{rime_facts::work::ResidentWave<'_0>}::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1607:4-1619:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1643:4-1655:5 -/
 def work.ResidentWave.seconds
   (self : work.ResidentWave) (held : Std.I64) : Result F64 := do
   let i ← held - 1#i64
@@ -3748,7 +3714,7 @@ def work.ResidentWave.seconds
     F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.mul fl1 fl2) self.lone
 
 /-- [rime_facts::work::streamed_busiest]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1706:0-1723:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1742:0-1759:1 -/
 def work.streamed_busiest
   (per_program : work.Work) (programs : Std.I64) (resident : Std.I64)
   (priced : work.PricedTarget) :
@@ -3771,7 +3737,7 @@ def work.streamed_busiest
         work.streamed per_program.device_bytes busiest bandwidth sms
 
 /-- [rime_facts::work::launch_seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1622:0-1698:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1658:0-1734:1
     Visibility: public -/
 def work.launch_seconds
   (work1 : work.Work) (programs : Std.I64) (priced : work.PricedTarget)
@@ -3902,7 +3868,7 @@ def work.launch_seconds
   F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add wave_secs fl6) fl7
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1732:4-1735:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1768:4-1771:5
     Visibility: public -/
 def work.FusedSchedule.pieces
   (self : work.FusedSchedule) (done1 : work.Work) :
@@ -3922,7 +3888,7 @@ def work.FusedSchedule.pieces
   ok (alloc.slice.Slice.into_vec y)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1737:4-1739:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1773:4-1775:5
     Visibility: public -/
 def work.FusedSchedule.spanned
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -3932,7 +3898,7 @@ def work.FusedSchedule.spanned
   ok fl
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1745:8-1748:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1781:8-1784:9
     Visibility: public -/
 @[rust_loop_body]
 def work.FusedSchedule.price_loop.body
@@ -3950,7 +3916,7 @@ def work.FusedSchedule.price_loop.body
   else ok (done price)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1745:8-1748:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1781:8-1784:9
     Visibility: public -/
 @[rust_loop]
 def work.FusedSchedule.price_loop
@@ -3960,7 +3926,7 @@ def work.FusedSchedule.price_loop
     (price, i)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1741:4-1750:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1777:4-1786:5
     Visibility: public -/
 def work.FusedSchedule.price
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -3969,14 +3935,14 @@ def work.FusedSchedule.price
   work.FusedSchedule.price_loop pieces price 0#usize
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::tiebreak]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1752:4-1754:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1788:4-1790:5
     Visibility: public -/
 def work.FusedSchedule.tiebreak
   (self : work.FusedSchedule) (_done : work.Work) : Result F64 := do
   ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::unpriced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1756:4-1765:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1792:4-1801:5
     Visibility: public -/
 def work.FusedSchedule.unpriced
   (self : work.FusedSchedule) (done1 : work.Work) :
@@ -3995,7 +3961,7 @@ def work.FusedSchedule.unpriced
   else alloc.vec.Vec.push out1 (F64.ofBits 0#64)
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1775:4-1778:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1811:4-1814:5
     Visibility: public -/
 def work.WalkSchedule.pieces
   (self : work.WalkSchedule) (done1 : work.Work) :
@@ -4010,7 +3976,7 @@ def work.WalkSchedule.pieces
   alloc.slice.Slice.to_vec core.clone.CloneF64 s
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1780:4-1782:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1816:4-1818:5
     Visibility: public -/
 def work.WalkSchedule.spanned
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
@@ -4018,14 +3984,14 @@ def work.WalkSchedule.spanned
   work.path done1 ts
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1784:4-1786:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1820:4-1822:5
     Visibility: public -/
 def work.WalkSchedule.price
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
   work.walked done1 self.facts
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::tiebreak]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1788:4-1790:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1824:4-1826:5
     Visibility: public -/
 def work.WalkSchedule.tiebreak
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
@@ -4034,7 +4000,7 @@ def work.WalkSchedule.tiebreak
   work.UnitSeconds.sum us
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::unpriced]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1792:4-1796:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1828:4-1832:5
     Visibility: public -/
 def work.WalkSchedule.unpriced
   (self : work.WalkSchedule) (done1 : work.Work) :
@@ -4048,7 +4014,7 @@ def work.WalkSchedule.unpriced
   alloc.vec.Vec.push out fl
 
 /-- [rime_facts::work::cheaper_values]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1810:4-1813:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1846:4-1849:5
     Visibility: public -/
 @[rust_loop_body]
 def work.cheaper_values_loop.body
@@ -4069,7 +4035,7 @@ def work.cheaper_values_loop.body
   else ok (done within)
 
 /-- [rime_facts::work::cheaper_values]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1810:4-1813:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1846:4-1849:5
     Visibility: public -/
 @[rust_loop]
 def work.cheaper_values_loop
@@ -4083,7 +4049,7 @@ def work.cheaper_values_loop
     (within, i)
 
 /-- [rime_facts::work::cheaper_values]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1799:0-1815:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1835:0-1851:1
     Visibility: public -/
 def work.cheaper_values
   (form_value : F64) (form_unpriced : Slice F64) (than_value : F64)
@@ -4100,7 +4066,7 @@ def work.cheaper_values
   else ok false
 
 /-- [rime_facts::work::mosaic_division]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1826:0-1832:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1862:0-1868:1
     Visibility: public -/
 def work.mosaic_division : Result work.Work := do
   let w ← work.Work.Insts.CoreDefaultDefault.default
@@ -4113,7 +4079,7 @@ def work.mosaic_division : Result work.Work := do
     }
 
 /-- [rime_facts::work::ieee_division]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1834:0-1840:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1870:0-1876:1
     Visibility: public -/
 def work.ieee_division : Result work.Work := do
   let w ← work.Work.Insts.CoreDefaultDefault.default
@@ -4126,7 +4092,7 @@ def work.ieee_division : Result work.Work := do
     }
 
 /-- [rime_facts::work::polynomial_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1842:0-1860:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1878:0-1896:1
     Visibility: public -/
 def work.polynomial_form (prim_name : Str) : Result (Option work.Work) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "erf")
@@ -4157,7 +4123,7 @@ def work.polynomial_form (prim_name : Str) : Result (Option work.Work) := do
     else ok none
 
 /-- [rime_facts::work::kernel_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1862:0-1934:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1898:0-1970:1
     Visibility: public -/
 def work.kernel_form
   (kind : work.KernelFormsKind) (prim_name : Str) :
@@ -4393,7 +4359,7 @@ def work.kernel_form
                     else work.polynomial_form prim_name
 
 /-- [rime_facts::work::xla_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1936:0-1975:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1972:0-2011:1
     Visibility: public -/
 def work.xla_form (prim_name : Str) : Result (Option work.Work) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp")
@@ -4489,7 +4455,7 @@ def work.xla_form (prim_name : Str) : Result (Option work.Work) := do
               else ok none
 
 /-- [rime_facts::work::conversion_form]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1977:0-2014:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2013:0-2050:1
     Visibility: public -/
 def work.conversion_form
   (src_dtype : Str) (dst_dtype : Str) : Result (Option work.Work) := do
@@ -4595,7 +4561,7 @@ def work.conversion_form
           else ok none
 
 /-- [rime_facts::work::software_division_work]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2016:0-2047:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2052:0-2083:1
     Visibility: public -/
 def work.software_division_work
   (is_cuda_mp : Bool) (kind : work.KernelFormsKind) : Result work.Work := do
@@ -4672,7 +4638,7 @@ def work.software_division_work
         }
 
 /-- [rime_facts::work::tpu_passes]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2049:0-2056:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2085:0-2092:1
     Visibility: public -/
 def work.tpu_passes (precision_name : Str) : Result (Option Std.I64) := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq precision_name (toStr "DEFAULT")
@@ -4690,7 +4656,7 @@ def work.tpu_passes (precision_name : Str) : Result (Option Std.I64) := do
       else ok none
 
 /-- [rime_facts::work::tpu_algorithm_precision]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2058:0-2065:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2094:0-2101:1
     Visibility: public -/
 def work.tpu_algorithm_precision
   (preset_name : Str) : Result (Option Str) := do
@@ -4711,7 +4677,7 @@ def work.tpu_algorithm_precision
       else ok none
 
 /-- [rime_facts::work::mode_work_field]:
-    Source: 'crates/rime-facts/src/work.rs', lines 2067:0-2075:1
+    Source: 'crates/rime-facts/src/work.rs', lines 2103:0-2111:1
     Visibility: public -/
 def work.mode_work_field (mode : Str) : Result Str := do
   let b ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "16bit")
