@@ -17,6 +17,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
+from reference_error import as_given, assert_as_exact, dew_path, with_gradients
 
 from dew._rime import facts as cost
 from dew.algebra import bits
@@ -289,6 +290,53 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
     placed = np.zeros_like(truth)
     placed[np.asarray(slots)] = truth
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
+
+
+@INTERPRETS
+def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apart():
+    """Row 16680: a grouped gated expert MLP of bf16 gate and up stacks over an NVFP4 down bank runs fused on
+    an H100's routes (interpreted here): the pair one launch, its epilogue forming the gated product, and
+    the down projection the packed product of those formed rows (`gemm.gemm`'s formed rows), the rows' and
+    the pair's gradients the gated product's pullback, the bank frozen. Its output and its gradients of the
+    rows, gate and up hold check 1 beside the projections apart (the gated product in XLA, the packed
+    product of it), from float64 truth over the bank's values."""
+    from dew.nn import moe
+
+    bank, values = nvfp4_bank(16680, 4, 256, 128)
+    sizes = jnp.asarray([40, 24, 48, 24], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng([16680, seed])
+        return (jnp.asarray(rng.normal(size=(136, 128)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(4, 128, 256)) / 8, jnp.bfloat16) for _ in range(2)),
+                jnp.asarray(rng.normal(size=(136, 128)), jnp.bfloat16))
+
+    def gated(x, gate, up):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    def fused(*operands):
+        with (generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"),
+              generation.routes() as routes):
+            out = with_gradients(gated)(*operands)
+        assert {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP} == {"fused"}
+        assert any(route.choice == generation.Choice.NVFP4 for route in routes), routes
+        return out
+
+    def apart(*operands):
+        with generation.chosen(gated_mlp="apart", grouped_matmul="xla"):
+            return with_gradients(gated)(*operands)
+
+    def truth(x, gate, up):
+        def grouped(rows, stacks):
+            return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
+                itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
+        x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(grouped(x, gate), grouped(x, up), None))
+        return grouped(hidden, jnp.asarray(values, jnp.float64))
+
+    with generation.assumed("sm90", interpreted=True):
+        assert_as_exact(as_given(fused), dew_path(apart), draw, "gated experts over an NVFP4 down bank",
+                        seeds=8, truth_fn=with_gradients(truth))
 
 
 @pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])
