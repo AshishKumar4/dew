@@ -3,6 +3,7 @@
 import dataclasses
 import math
 import re
+import zlib
 from collections.abc import Mapping
 
 import jax
@@ -469,7 +470,16 @@ def test_a_loop_memorys_every_table_trains(case):
     takes a gradient (row 17116, a messaged loop's among them)."""
     looped = decoder(MEMORIES[case]())
     tokens = ids()
-    variables = moved_reads(looped.init(jax.random.key(0), tokens), 1)
+    variables = looped.init(jax.random.key(0), tokens)
+    # Every loop-owned table drawn away from its start, a message merge's zero up projection among them, which
+    # holds a messaged memory apart from the loss at initialization.
+    def drawn(path, leaf):
+        where = jax.tree_util.keystr(path)
+        if not any(name in where for name in ("loop_", "cross_pass_")):
+            return leaf
+        return 0.5 * jax.random.normal(jax.random.key(zlib.crc32(where.encode())), leaf.shape, leaf.dtype)
+
+    variables = {**variables, "params": jax.tree_util.tree_map_with_path(drawn, variables["params"])}
 
     def loss(params):
         return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
