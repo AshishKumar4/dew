@@ -1094,19 +1094,15 @@ def own_compact(square: jax.Array) -> jax.Array:
     return found
 
 
-def own_bands(pairs: jax.Array, *, chunk: int, sub: int = SUB) -> jax.Array:
-    """the own pairs' transpose, laid an offset a row: a call's pairs `[R, H * chunk]` (each chunk's square
-    of a head's pairs) as their own pairs' bands `[H * sub, R]`, each head's row `e` the pairs `(i, i - e)` of
-    every row `i` within its sub-chunk, zero past it: an offset's band a row a backward reads whole
-    (`key_diagonal_pairs_back`'s strips), each column read out of a token's band a select and a sum an offset
-    otherwise."""
-    rows, heads = pairs.shape[0], pairs.shape[1] // chunk
-    token = jnp.arange(rows)[:, None] % chunk
-    offset = jnp.arange(sub)[None, :]
-    found = jnp.take_along_axis(pairs.reshape(rows, heads, chunk),
-                                jnp.clip(token - offset, 0, chunk - 1)[:, None, :], axis=2)
-    banded = jnp.where((offset <= token % sub)[:, None, :], found, jnp.zeros((), pairs.dtype))
-    return banded.reshape(rows, heads * sub).T
+def own_band_rows(square: jax.Array, *, sub: int = SUB) -> jax.Array:
+    """A chunk's own pairs' bands, an offset a row: `[sub, C]` of its `[C, C]` pairs `square`, row `e` each
+    token `i`'s pair `(i, i - e)` within `i`'s sub-chunk, zero past it: an offset's band a row a backward
+    reads whole (`key_diagonal_pairs_back`'s strips), each column read out of a token's band a select and a
+    sum an offset otherwise."""
+    lag = _lags(square.shape)
+    rows, _ = tile_indices(square.shape)
+    own = lag <= rows % sub
+    return jnp.stack([jnp.sum(jnp.where((lag == e) & own, square, 0.0), axis=1) for e in range(sub)])
 
 
 def write_gated(tile: jax.Array, strengths: jax.Array) -> jax.Array:
@@ -1521,7 +1517,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     """`key_diagonal_bands`' transpose on one key block, added onto its gradients so far `d_rows` (one a
     pairs' gradient) and `d_keys`: for each offset `e` the band `dP[i, i - e]` of each pairs' gradient
     `strips[p](e)` within `i`'s sub-chunk, a row's vector `[C]` (a row of the pairs' gradients' own bands
-    laid an offset a row, `own_bands`, read once a launch, not from each chunk's `[C, C]` square at every
+    laid an offset a row, `own_band_rows`, read once a launch, not from each chunk's `[C, C]` square at every
     offset and key block), and
     each pair's own decay, the product of its tokens' own formed across the offsets as the
     forward forms it (`behind(e)`: the keys and each token's own decay, each row holding the token `e`
@@ -1529,7 +1525,7 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
     the keys' `sum_p dP[i, i - e] r_i` decayed (`own[p]()` the rows, read where weighed), formed on the
     rows `i` and moved up to the keys `i - e` (`lower(e, x)`: row `i` of `x` at row `i - e`, any value
     past the tile's end, masked). Every factor at most one (fla_kda's token-parallel diagonal's gradient,
-    chunk_kda_bwd_intra's diagonal blocks). A row before its offset is zero on its strips (`own_bands`
+    chunk_kda_bwd_intra's diagonal blocks). A row before its offset is zero on its strips (`own_band_rows`
     lays them so), its terms a zero strip's: its keys and decays read below its sub-chunk finite
     (`behind`'s, the staged rows below the chunk zeroed), not every term held to its mask, which would issue
     on every pair. A read erase's rows are its reads, declared at
@@ -1545,8 +1541,8 @@ def key_diagonal_pairs_back(strips: list, own: list, behind: Callable[[jax.Array
         d_rows, d_keys, pair = carried
         keys, decays = behind(e)
         # A row before its offset reads below its sub-chunk, finite values (the staged rows below the chunk
-        # zeroed), its strip zero there (`own_bands`) its terms'. The keys' terms are moved up from the rows
-        # `e` below, each within its sub-chunk where selected.
+        # zeroed), its strip zero there (`own_band_rows`) its terms'. The keys' terms are moved up from the
+        # rows `e` below, each within its sub-chunk where selected.
         bands = [jnp.broadcast_to(strip(e)[:, None], keys.shape) for strip in strips]
         # The rows read where they are weighed, not held across the offsets, which takes registers the
         # launch's residency lacks (row 5298).
