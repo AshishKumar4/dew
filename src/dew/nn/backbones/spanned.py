@@ -95,9 +95,11 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     routers' pass weights) enters beside the reads' row weights, an operand. Outside a pass the loop
     recomputes (`recomputed_pass`), each sub-block's forward keeps its derivative's residuals as the run's
     rung keeps a layer's, its pullback the reverse's, and no sub-block runs again (rows 16972, 17070): under
-    a rung keeping named residuals, its layers' own checkpoints keep them, on device or offloaded; under none,
-    or one recomputing named residuals itself, a checkpoint of the sub-block keeps `kept`, the residuals a
-    run that recomputes nothing keeps (`decoder_stack._kept_without_a_rung`), None under any other rung."""
+    none, or one recomputing named residuals itself, a checkpoint of the sub-block keeps `kept`, the
+    residuals a run that recomputes nothing keeps (`decoder_stack._kept_without_a_rung`), None under any
+    other rung; under a rung keeping named residuals, its layers' own checkpoints keep them, on device or
+    offloaded, where its sub-blocks read no finished offsets, a later evaluation's keeping its endpoints
+    alone, as their pullbacks would hold the pass's every offset a sub-block (row 16804)."""
     held = run.variables
     weights = with_unstacked_axes(held["params"], 1)
     others = with_unstacked_axes({name: tree for name, tree in held.items() if name != "params"}, 1)
@@ -115,10 +117,14 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     # The metadata a sub-block reads that a derivative moves (a cross-attention's context).
     moving = tuple(place for place, leaf in enumerate(arrays) if _differentiable(leaf))
     # Outside a pass the loop recomputes, each sub-block's forward keeps its pullback for the reverse, its
-    # residuals the run's rung's: its layers' own checkpoints' under a rung keeping named residuals, on device
-    # or offloaded (`DecoderBlock._rematted`), or a checkpoint of its own keeping `kept` where the run names
-    # none or recomputes named residuals itself. A pass the loop recomputes keeps its endpoints alone.
-    pulled = not _RECOMPUTED.get()
+    # residuals the run's rung's: a checkpoint of its own keeping `kept` where the run names no rung or one
+    # recomputing named residuals itself, and its layers' own checkpoints under a rung keeping named
+    # residuals, on device or offloaded (`DecoderBlock._rematted`), where its sub-blocks read no finished
+    # offsets (a first pass's, a plain run's; row 17070). A later evaluation's sub-blocks read every finished
+    # offset, which their layers' checkpoints hold among their inputs, a sub-block's pullback the pass's
+    # every offset and the pass's pullbacks n times n of them (row 16804): under such a rung they keep their
+    # endpoints, as a pass the loop recomputes keeps its own, and the reverse recomputes each sub-block.
+    pulled = not _RECOMPUTED.get() and (kept is not None or initial is None)
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
 
     def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, weighing, metadata):

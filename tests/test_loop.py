@@ -1554,25 +1554,32 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
                     truth_fn=_logits_and_gradients(model(2, jnp.float64)))
 
 
-def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
+@pytest.mark.parametrize("rung", ["full", "saving", "offloading"])
+def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung):
     """A training step of a loop whose later passes read their residuals a sub-block at a time, each pass's
     sub-blocks one scan of their period (`spanned.spanned_run`), under a rung that recomputes (MaxText's
-    full, `RematPolicy()`): the scans' forwards keep, a sub-block, what does not grow with the pass's
-    sub-blocks (each one's endpoint), at four sub-blocks a pass as at six; JAX's reverse of the scan
-    carrying the finished offsets kept every source at every sub-block, n times n of them, and copied the
-    carried offsets at each write (row 16804)."""
+    full, `RematPolicy()`) or one keeping a named residual on device or offloaded: the scans' forwards keep,
+    a sub-block, what does not grow with the pass's sub-blocks (each one's endpoint), at four sub-blocks a
+    pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source at every
+    sub-block, n times n of them, and copied the carried offsets at each write (row 16804), and so would a
+    sub-block's pullback kept under a rung, whose layers' checkpoints hold every offset they read (row
+    17070)."""
     import math
 
     from jax.core import ShapedArray
 
     from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
 
     reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
+    named = (Residual.GATED_PRODUCT,)
+    remat = {"full": RematPolicy(), "saving": RematPolicy(save=named),
+             "offloading": RematPolicy(offload=named)}
 
     def kept(blocks: int) -> int:
         layers = 4 * (blocks + 1)
-        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS, remat=RematPolicy(),
+        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS, remat=remat[rung],
                      layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
                      loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
         ids = jnp.zeros((2, 8), jnp.int32)
@@ -1667,25 +1674,18 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     assert outside is not None and priced and all(context == outside for context in priced), priced
 
 
-@pytest.mark.parametrize("rung", ["none", "saving", "offloading"])
-def test_a_residual_read_pass_not_recomputed_takes_each_sub_blocks_residuals_from_its_forward(rung):
-    """A training step of a loop that does not recompute its passes (`Loop.remat` off) whose later passes
-    read their residuals a sub-block at a time (`_spanned_step`), its blocks under no rung or under one
-    keeping a named residual on device or offloaded: each span's reverse forms its sub-blocks' derivatives
-    from what their forward kept, as a run of layers keeps it (`decoder_stack._kept_without_a_rung` under no
-    rung, the rung's own checkpoints under one), computing fewer products than the span of a pass the loop
+def test_a_residual_read_pass_recomputing_nothing_takes_each_sub_blocks_residuals_from_its_forward():
+    """A training step of a loop that recomputes nothing (no rung, `Loop.remat` off) whose later passes read
+    their residuals a sub-block at a time (`_spanned_step`): each span's reverse forms its sub-blocks'
+    derivatives from the residuals their forward kept, as a run of layers keeps them
+    (`decoder_stack._kept_without_a_rung`), computing fewer products than the span of a pass the loop
     recomputes (`Loop.remat`), whose reverse recomputes each sub-block's forward from the endpoints the
     pass's checkpoint keeps. A span's reverse recomputed every sub-block whatever the run asked to keep (row
-    16972), and under a rung naming what it keeps whatever the rung kept (row 17070)."""
-    from dew.nn.backbones.decoder_block import RematPolicy
+    16972)."""
     from dew.nn.programs import equations
-    from dew.nn.residuals import Residual
-
-    kept = (Residual.GATED_PRODUCT,)
-    remat = {"none": None, "saving": RematPolicy(save=kept), "offloading": RematPolicy(offload=kept)}[rung]
 
     def reverse_products(**loop) -> int:
-        params, loss = _spanned_step(remat, **loop)
+        params, loss = _spanned_step(**loop)
         program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
         bodies = [eqn.params["jaxpr"].jaxpr for eqn in equations(program) if _span_scan(eqn, reverse=True)]
         assert bodies
