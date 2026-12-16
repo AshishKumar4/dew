@@ -1460,6 +1460,8 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
         from dew.data.balance import WorkBalancedRows, work_field
 
         rows = build.records(pipeline, DataPartition())
+        if not isinstance(rows, pygrain.MapDataset):
+            raise TypeError(f"{_name(pipeline)} is no global order, whose rows a twin of draws follows")
         if build.lowering.rooted:
             rows = _repeated(rows, None, _name(pipeline), build.loading)
         field = work_field(stage.balance, pipeline)
