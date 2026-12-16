@@ -135,10 +135,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     or not); each key read off its own window's choice (`document_windows`' sources, exact however the
     documents lie), no run list between them (`selected_bits`). Its bits hold the call's documents and key
     validity (`KeyBits.documented`), the prefix's keys of other documents and invalid ones cleared, so the
-    attention's walks read no ids beside them. Named for every rung to keep (`dew.nn.residuals.SELECTION`)
-    while they hold at most `kept` bytes (its caller's layer input, which every rung saves): integers no
-    derivative reads, so a backward replays none of the indexer; past them (a long context's words grow as
-    its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms them again."""
+    attention's walks read no ids beside them; and its causality, each window complete before the query and
+    its prefix ending at it, so they read the words as written (`KeyBits.bounded`). Named for every rung to
+    keep (`dew.nn.residuals.SELECTION`) while they hold at most `kept` bytes (its caller's layer input, which
+    every rung saves): integers no derivative reads, so a backward replays none of the indexer; past them (a
+    long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms
+    them again."""
     from .block_sparse import window_runs
 
     batch, length = query.shape[:2]
@@ -160,7 +162,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
     return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words,
-                   documented=True)
+                   documented=True, bounded=True)
 
 
 def _tail_starts(windows, ends, docs) -> jax.Array:

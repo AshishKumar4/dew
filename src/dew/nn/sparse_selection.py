@@ -361,9 +361,13 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
 
 def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
+    from dew.nn.kernels.templates.attention import bits_words
+
     rows, queries, entries = chosen.shape
     keys = groups.shape[-1]
-    words = -(-keys // 32)
+    # The words the template's walks read, the last past every key none's (`bits_words`): its kernels take
+    # them as written, no pad of them between.
+    words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
     named = (entry >= 0) & (entry < entries)
@@ -371,8 +375,12 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks
     # read them (`[W, Q]`). A read of each key's choices down the selection's columns took every query's
     # `T` entries apart (row 16974: 34 GB of traffic a call for its 268 MiB on a B300).
-    seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
-    seen = seen & named[:, None, :]  # [B, Q, 32 W]
+    if entries:
+        seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
+        seen = seen & named[:, None, :]  # [B, Q, 32 W]
+    else:
+        # A selection of no entries chooses no key, and reads no choice.
+        seen = jnp.zeros((rows, queries, 32 * words), jnp.bool_)
     if own is not None:
         at = places[None, None, :]
         seen = seen | ((at >= own[..., 0, None]) & (at < own[..., 1, None]))

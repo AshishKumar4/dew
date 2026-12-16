@@ -272,9 +272,18 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     bits = selected_bits(mask, groups, own)
     runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
                          jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
-    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32, queries)
+    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
     np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
                                   np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
+
+
+def test_a_selection_of_no_keys_packs_one_empty_word():
+    """`selected_bits` of a call with no keys reads no choice: its words are the one past its keys its
+    attention's walks read (`bits_words`), none set."""
+    from dew.nn.sparse_selection import selected_bits
+
+    bits = selected_bits(jnp.zeros((2, 4, 0), jnp.bool_), jnp.zeros((2, 0), jnp.int32))
+    np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
