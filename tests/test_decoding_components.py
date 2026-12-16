@@ -148,6 +148,8 @@ def test_a_top_k_followed_by_a_top_p_over_rows_a_mesh_splits_runs_each_row_on_it
     two keep in turn off the mesh (row 17288)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
+    from dew.telemetry import hlo
+
     rng = np.random.default_rng(17289)
     logits = jnp.asarray(rng.normal(scale=2.0, size=(8, 211)), jnp.float32)
     chained = decoding.chain((decoding.TopK(9), decoding.as_pytree(decoding.TopP(0.8))))
@@ -155,10 +157,11 @@ def test_a_top_k_followed_by_a_top_p_over_rows_a_mesh_splits_runs_each_row_on_it
     with jax.set_mesh(mesh):
         rows = jax.device_put(logits, NamedSharding(mesh, P("data")))
         step = jax.jit(lambda logits: chained(None, logits))
-        text = step.lower(rows).compile().as_text()
+        compiled = step.lower(rows).compile()
         got = step(rows)
-    collectives = ("all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter")
-    held = [name for name in collectives if f" {name}(" in text or f" {name}-start(" in text]
+    collectives = {"all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"}
+    held = [each.opcode for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+            if each.opcode.removesuffix("-start") in collectives]
     assert not held, held
     np.testing.assert_array_equal(np.asarray(got), np.asarray(_in_turn(logits, 9, 0.8)))
 
