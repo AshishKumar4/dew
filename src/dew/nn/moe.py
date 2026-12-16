@@ -1229,10 +1229,7 @@ def expert_projection(x: jax.Array | Gathered, kernel: jax.Array | formats.NvFp4
             out_dtype=compute, bias=None if bias is None else rounded_operand(bias, compute),
             tensor_scale=tensor_scale, rounded_to=compute))
     if recipe is not None:
-        if isinstance(scatter, Combined):
-            return _combined_with(recipe, scatter)
-        return recipe if scatter is None else jnp.zeros_like(recipe).at[scatter].set(recipe,
-                                                                                    unique_indices=True)
+        return _scattered(recipe, scatter)
     tokens, rows, prologue = _streamed(x, compute, hooked=not packed)
     with _named(implementation):
         # A combined call's product weighs its rows in its own launch's call but where packed, of a stacked
@@ -1305,11 +1302,12 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     down projection takes no prologue, a packed bank's NVFP4 product or a run's recipe that takes the
     experts, `expert_projection`;
     the gated product's hook lowers on no launch's epilogue, a `Situ`, an exact GELU's erfc), each
-    projection runs on its own and the gated product between them (`gated_product`). Every arm's output the
-    compute dtype's. `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's
-    delayed-scaling NVFP4 tensor scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe
-    takes the experts, which runs them apart, and `noted`, what takes the down projection's rows (their
-    gated product) as its recipe reads them."""
+    projection runs on its own and the gated product between them (`gated_product`), but where the run's
+    recipe takes all three as one chain (`_recipe_chain`). Every arm's output the compute dtype's.
+    `scatter`, `expert_projection`'s. `scales`, the gate's, up's and down's delayed-scaling NVFP4 tensor
+    scales (`ExpertLinear.history`, row 12721) where a run's delayed recipe takes the experts, which runs
+    them apart, and `noted`, what takes the down projection's rows (their gated product) as its recipe reads
+    them."""
     compute, paired = _paired(x, gate, up, dtype)
     down_stack, down_layer = (down.stack, down.layer) if isinstance(down, Layered) else (down, None)
     hook = None if isinstance(activation, Situ) else gated_hook(activation, limit)
@@ -1343,6 +1341,9 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
     if paired is None or hook is None or not fused:
+        if (hook is not None and scales is None and noted is None
+                and (chained := _recipe_chain(x, (gate, up, down), hook, group_sizes, compute)) is not None):
+            return _scattered(chained, scatter)
         gate_scale, up_scale, down_scale = scales or (None, None, None)
         gate_rows, up_rows = (_apart(x, (gate, up), group_sizes, compute, implementation, precision,
                                      (gate_scale, up_scale))
@@ -1393,19 +1394,52 @@ def _recipe_joined(x: jax.Array | Gathered, kernels: tuple, group_sizes: jax.Arr
     once for them all (an expert MLP's gate and up), the masters' values the compute dtype's where the
     quantization reads them (`rounded_to`), where the run's recipe takes them; None elsewhere (no recipe, one
     it leaves, a packed bank's own product), each then its own projection."""
-    if recipe_role() is None:
+    if recipe_role() is None or (matrices := _recipe_matrices(kernels)) is None:
         return None
+    with projection_role("experts"):
+        joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), matrices, group_sizes,
+                                           out_dtype=compute, rounded_to=compute)
+    return None if joined is None else tuple(_computed(each, compute) for each in joined)
+
+
+def _recipe_chain(x: jax.Array | Gathered, kernels: tuple, hook: Callable, group_sizes: jax.Array,
+                  compute: Dtype) -> jax.Array | None:
+    """A gated expert MLP's output of `x` through its gate, up and down `kernels` as one chain of the run's
+    recipe (`projections.recipe_chain`: the gate and up one product of the rows laid in each group's
+    blocks, the hidden activation `hook`'s, quantized in one launch reading both, then the down product),
+    the masters' values the compute dtype's where its quantizations read them (`rounded_to`), the gate's
+    and up's products kept under the names a remat policy reads, where the recipe takes the chain; None
+    elsewhere (no recipe, one taking no chain, a packed bank, a rung retaining the gated product, which
+    the chain never forms), each projection then its own (`_recipe_joined`, `expert_projection`)."""
+    if (recipe_role() is None or Residual.GATED_PRODUCT in RETAINED.value
+            or (matrices := _recipe_matrices(kernels)) is None):
+        return None
+    gate, up, down = matrices
+    with projection_role("experts"):
+        chained = projections.recipe_chain(jnp.asarray(gathered(x), compute), up, down, hook,
+                                           out_dtype=compute, gate=gate, group_sizes=group_sizes,
+                                           names=(Residual.GATE_PROJ, Residual.UP_PROJ), rounded_to=compute)
+    return None if chained is None else _computed(chained, compute)
+
+
+def _recipe_matrices(kernels: tuple) -> tuple[jax.Array, ...] | None:
+    """Each of `kernels`' matrices as a recipe's product reads them, a stack's at its layer; None where any
+    is a packed bank, its own product's."""
     matrices = []
     for kernel in kernels:
         stack = kernel.stack if isinstance(kernel, Layered) else kernel
         if isinstance(stack, formats.NvFp4):
             return None
-        layer = stack[kernel.layer] if isinstance(kernel, Layered) else stack
-        matrices.append(layer)
-    with projection_role("experts"):
-        joined = projections.recipe_joined(jnp.asarray(gathered(x), compute), tuple(matrices), group_sizes,
-                                           out_dtype=compute, rounded_to=compute)
-    return None if joined is None else tuple(_computed(each, compute) for each in joined)
+        matrices.append(stack[kernel.layer] if isinstance(kernel, Layered) else stack)
+    return tuple(matrices)
+
+
+def _scattered(rows: jax.Array, scatter: jax.Array | Combined | None) -> jax.Array:
+    """A recipe's output `rows` landed as `expert_projection`'s `scatter` says: each at its entry's row (a
+    permutation), weighed and summed into its token (`Combined`), or as they are."""
+    if isinstance(scatter, Combined):
+        return _combined_with(rows, scatter)
+    return rows if scatter is None else jnp.zeros_like(rows).at[scatter].set(rows, unique_indices=True)
 
 
 def _paired_call(paired: tuple, group_sizes: jax.Array, compute: Dtype, implementation: str,
