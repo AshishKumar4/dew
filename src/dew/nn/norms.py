@@ -204,7 +204,10 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
                                          fp32_statistics, activation, weight_first)
 
     if chosen == 'pallas':
-        return norm_swiglu.collapsed_rms_norm(streams, pre, scale, epsilon, dtype, scale_offset,
+        # The launch reads a weight a stream a token, as its rows lie; weights shared by every token broadcast
+        # over them, as `collapse_by` reads them.
+        each = jnp.broadcast_to(pre, streams.shape[:-1])
+        return norm_swiglu.collapsed_rms_norm(streams, each, scale, epsilon, dtype, scale_offset,
                                               scale_after_cast, portable, axes=axes,
                                               weight_first=weight_first, epilogue=activation)
     # The weight's gradient through the rule, as `stream_rms_normalized`'s.
