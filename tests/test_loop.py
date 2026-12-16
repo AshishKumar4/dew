@@ -1,5 +1,6 @@
 """Looped stacks share weights, retain separate decode caches and pool gradients across passes."""
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -800,6 +801,91 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
     assert skips and not filled, filled
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated hyper-connections"])
+def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_that_many(gated):
+    """A count of passes given per call over a loop scoring its first pass's exit run apart after its passes
+    (`looping._first_exit`), its passes recomputed (`Loop.remat`), plain or reading its residuals over streams
+    hyper-connected under a gated head: the exit's switch hands its taps on to the final norm and head that
+    read them after it, so no switch's skipped branch, forward or transposed, fills an output with a zero of
+    a parameter's type but the coda's layers', which the coda reads directly (row 17134: the skipped branch
+    wrote a zero gradient of the final norm and the gated head too); its spans' sub-blocks run forward once
+    under the gradient, as alone; and its logits and every gradient are a loop's of that many passes, at
+    counts 1, 2 and 4."""
+    from dew.nn.backbones.layer_names import group_layers
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.programs import equations
+
+    streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
+               "pre_norms": False, "final_norm": False} if gated else {}
+    # Streams loop under residual reads alone, which keep them whole between passes: two sub-blocks of three
+    # layers, each later pass's span (`spanned.spanned_run`), before a coda of one.
+    reads = {"rule": ResidualReads(3, TimeReads(3)), "step_norm": False, "layers": (1, 7)} if gated else {}
+    loop = Loop(COUNTED_CAP, **{**SCORED_FIRST[FIRST_EXIT], **reads}, remat=True)
+    layers = 8 if gated else 4
+    capped = tiny(num_layers=layers, loop=loop, dtype="float32", **streams)
+    counted = _scored(capped, counted=True)
+    tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)(0)
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    coda = collections.Counter((leaf.shape, leaf.dtype) for name, layer in tree["params"].items()
+                               if layers - 1 in (group_layers(name) or ()) for leaf in jax.tree.leaves(layer))
+    program = jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr
+    skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program)]
+    filled = collections.Counter(aval for skip in skips for aval in _zeros(skip) if aval in typed)
+    assert skips and coda and not filled - coda, (filled, coda)
+    if gated:
+        # Each span's sub-blocks run forward once under the gradient, as alone: the passes' checkpoints keep
+        # their endpoints, which the span's reverse reads (`spanned.recomputed_pass`).
+        def forward(tree, ids, cotangent, count):
+            return capped.apply(tree, ids, train=True, loop_passes=count, mutable=["exits"])
+
+        def spans(program) -> int:
+            return sum(_span_scan(eqn, reverse=False) for eqn in equations(program))
+        ran = spans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
+        assert ran and spans(program) == ran, (ran, spans(program))
+
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)
+    for count in (1, 2, COUNTED_CAP):
+        fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=min(2, count),
+                                                      exits=loop.exits if count > 1 else loop.exiting))
+
+        def draw(seed, count=count):
+            return (*plain(seed), jnp.int32(count))
+
+        assert_as_exact(counted, _scored(fixed, counted=False), draw,
+                        f"a first exit apart at {count} of {COUNTED_CAP} passes, gated {gated}",
+                        seeds=COUNTED_SEEDS, truth_fn=_scored(fixed.clone(dtype=jnp.float64), counted=False))
+
+
+def test_a_counted_decoders_looped_override_takes_its_stream():
+    """A decoder subclass postprocessing its looped stack's stream (`CausalTransformer.looped`), its override
+    declaring the keywords the stack is called with, under a lifted transform of its own (`nn.jit`), at a
+    count given per call over a loop scoring its first pass's exit apart: its override takes and returns the
+    stream, the first exit's taps relayed to the final norm and head beside it only where its own loop runs
+    in the caller's trace (`pass_rules.relaying`), and the call's logits, exits and every gradient are the
+    same override's over a loop of that many passes (row 17134's review: the override was handed the final
+    pair, then a keyword of the relay's own)."""
+    class Doubled(CausalTransformer):
+        def looped(self, x, *, train, decode, per_layer_input, attention_metadata, passes):
+            def doubled(module: CausalTransformer, x):
+                return 2 * CausalTransformer.looped(
+                    module, x, train=train, decode=decode, per_layer_input=per_layer_input,
+                    attention_metadata=attention_metadata, passes=passes)
+            return nn.jit(doubled)(self, x)
+
+    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT])
+    capped = Doubled(**{"vocab_size": VOCAB, **TINY_DECODER, "num_layers": 4, "tie_embeddings": False,
+                        "dtype": "float32", "loop": loop})
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C5)
+    fixed = capped.clone(loop=dataclasses.replace(loop, steps=2))
+
+    def draw(seed):
+        return (*plain(seed), jnp.int32(2))
+
+    assert_as_exact(_scored(capped, counted=True), _scored(fixed, counted=False), draw,
+                    "a doubling override's loop at 2 of 4 passes", seeds=COUNTED_SEEDS,
+                    truth_fn=_scored(fixed.clone(dtype=jnp.float64), counted=False))
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_codes():
     """A count of passes given per call over a block whose layer holds a leaf no gradient reaches (integer
@@ -876,10 +962,12 @@ its first pass's exit alone runs it after the passes, so its later passes are on
 def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_passes_alone(name):
     """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
     under one scan that differentiates nothing, every value it reads stopped, and the passes after it under
-    one of no branch (`loop_window`): its step holds one switch, the held scan's, which no backward
-    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body); and where its
-    passes exit nowhere its compiled temporaries grow by the held passes' rows alone as its cap grows, where
-    a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
+    one more (`loop_window`): its step holds the held scan's switch, which no backward transposes (row 16817:
+    a loop holding a conditional keeps its all-reduces in its body), and where its window holds several
+    passes the window's, whose skipped steps hand their carry on, the parameters' gradients riding their taps
+    (row 17108); and where its passes exit nowhere its compiled temporaries grow by the held passes' rows
+    alone as its cap grows, where a branch of every pass saved its residuals (a held pass's exit runs its
+    coda over every row,
     `held_exits`)."""
     def scored(cap: int):
         model = tiny(num_layers=4, loop=Loop(cap, **CUT[name]), dtype="float32")
@@ -890,7 +978,7 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
     switches = [eqn for eqn in _switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
                 if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert len(switches) == 1, len(switches)
+    assert len(switches) == 1 + (CUT[name]["backprop_steps"] > 1), len(switches)
     if CUT[name].get("exit_gate"):
         return
 
@@ -1711,10 +1799,12 @@ def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints
     assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
 
 
+@pytest.mark.parametrize("rung", ["minimal", "full"])
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
+def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads, rung):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
-    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`):
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
+    the full rung's empty one among them (row 17128):
     every pass's run is one span (`spanned.spanned_run`), a first pass's and a plain loop's among them, whose
     reverse recomputes each sub-block and differentiates it at once, so the step computes the products a
     step under no rung computes, one forward of every pass's layers fewer than under the list alone, whose
@@ -1724,7 +1814,7 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.programs import equations
 
-    listed = REMAT_POLICIES["minimal"]
+    listed = REMAT_POLICIES[rung]
 
     def products(rung) -> int:
         params, loss = _spanned_step(rung, reads=reads, remat=True)
@@ -2191,6 +2281,24 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
     count within its window of two passes skips the window's step before its first later pass by a switch
     (`loop_window.window_passes`), which the region's partial sums let its backward transpose with no
     reduction held inside the passes' loop."""
+    _steps_as_one_device(case, count, gathered=True)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("count", [1, 2])
+def test_a_window_reading_its_block_where_it_lies_skips_its_steps_before_the_first_later_pass(count):
+    """A loop over FSDP's four devices reading its block where it lies (`Loop.gathered` False), its gradient
+    cut to a window of two passes: at a count within the window, the window's steps before its first later
+    pass run no pass, a switch handing their carry on, the parameters' gradients riding their taps
+    (`loop_window.window_passes`), as a gathered loop's do, and its step is one device's (row 17108: a window
+    read where its block lies ran every step whatever the count)."""
+    _steps_as_one_device(FIRST_EXIT, count, gathered=False)
+
+
+def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:
+    """`test_a_gathered_loops_step_over_four_devices_is_one_devices` of a loop reading its block gathered
+    (`gathered`) or where it lies: its step on four devices on par with one device's, and a count within
+    its window of passes skipping the window's steps before its first later pass by a switch."""
     from placement_parity import layouts_agree, x64
 
     from dew.distributed.placement import Layout
@@ -2202,7 +2310,7 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
 
     def model(wide: bool) -> CausalTransformer:
         # Every expert chosen, so no near tie routes a token apart in the arms.
-        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=True),
+        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=gathered),
                     mixture=Mixture(experts=4, top_k=4, layers=(1, 2)),
                     dtype="float64" if wide else "float32")
 
@@ -2232,7 +2340,8 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
             return step(put(tree), ids, cotangent, passes)
 
     draw = with_logit_cotangent(drawn(model(wide=False), *COUNTED_TOKENS), VOCAB, 0x7C3)
-    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1),
+    read = "a gathered loop" if gathered else "a loop reading its block where it lies"
+    layouts_agree(run, draw, f"{read} over four devices, {case}", four, ((), 1),
                   seeds=GATHERED_SEEDS)
     assert model(wide=False).gathered_span() == (1, 3)
     window = GATHERED[case].get("backprop_steps")

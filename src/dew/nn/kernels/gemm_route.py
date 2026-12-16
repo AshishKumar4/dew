@@ -17,10 +17,10 @@ from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, Parted, launch_parts
+from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
-from dew.nn.precision_values import asks_default_precision
+from dew.nn.precision_values import asks_default_precision, dtype_lossless_in
 
 
 def _one_launch(reached: list, group_sizes, dtype, options: dict, *, whole: bool) -> tuple | None:
@@ -223,9 +223,6 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
-    if isinstance(prologue, Parted) and (options['gather'] or (None,))[0] is not None:
-        # Gathered rows in ranges: their operand formed apart, as `_gemm_t` forms it (`_parted_gathered`).
-        return False
     # A parted prologue's rows' further ranges its first sides (`launch_parts`), as `_gemm_t` launches it.
     fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     sides, axes, broadcast = hook_sides.launchable(ops, along)
@@ -268,6 +265,27 @@ def _formed_once(case, kernel: str, width: int) -> bool:
     return isinstance(tile, Tiles) and width <= tile.block_n
 
 
+def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
+    """The dtype a product of `lhs_dtype` and `rhs_dtype` values computes in: the one whose values hold the
+    other's every value (`dtype_lossless_in`: bf16 or an 8-bit float into fp32), else JAX's promotion of the
+    two, which promotes no 8-bit float implicitly and is asked of none it holds."""
+    lhs_dtype, rhs_dtype = jnp.dtype(lhs_dtype), jnp.dtype(rhs_dtype)
+    if dtype_lossless_in(rhs_dtype, lhs_dtype):
+        return lhs_dtype
+    return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
+
+
+def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
+    """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
+    as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
+    count then the float dtype's their values `arrived` in where the widened rows hold it (a bf16 row one
+    part: with a bf16 matrix one bf16 product, with an fp32 one three; no zero parts stored)."""
+    counts = part_counts(lhs_dtype, rhs_dtype, precision)
+    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
+        return counts
+    return bf16_part_count(arrived), counts[1]
+
+
 def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     """The bf16 parts each operand of a product is multiplied as on a family's launch, its operands' values
     `lhs_dtype`'s and `rhs_dtype`'s: where the product is fp32's and asked whole above the default precision,
@@ -276,7 +294,7 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     each pair's product exact and their sums fp32's (`_in_parts`); None where the product is the operands'
     own (a 16-bit one's, an fp32 one at the default precision TF32's, a declared algorithm's a portable
     route's)."""
-    if (jnp.promote_types(lhs_dtype, rhs_dtype) != jnp.float32
+    if (product_dtype(lhs_dtype, rhs_dtype) != jnp.float32
             or asks_default_precision(precision, configured=True)
             or not exact_products(precision, jnp.float32)):
         return None

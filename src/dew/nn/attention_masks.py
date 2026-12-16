@@ -160,10 +160,12 @@ def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: 
     packed = isinstance(key_runs, KeyBits)
     if packed:
         words = key_runs.words
-        if (jnp.ndim(words) != 3 or words.shape[2] != query_length or 32 * words.shape[1] < key_length
+        if (jnp.ndim(words) != 3 or words.shape[2] != query_length
+                or words.shape[1] < template.key_words(key_length)
                 or jnp.dtype(words.dtype) != jnp.dtype(jnp.int32)):
             raise ValueError(f"key bits of shape {jnp.shape(words)} and dtype {words.dtype} are no int32 "
-                             f"[B, W, Q] of {query_length} queries and at least {-(-key_length // 32)} words")
+                             f"[B, W, Q] of {query_length} queries and at least "
+                             f"{template.key_words(key_length)} words")
     elif key_runs is not None:
         shape = jnp.shape(key_runs)
         queries = {4: shape[1:2], 3: shape[:1], 2: (query_length,)}.get(len(shape))

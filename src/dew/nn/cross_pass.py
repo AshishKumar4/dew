@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 
 from .. import _cache
@@ -118,6 +119,26 @@ class CrossPass:
             return jnp.ones((1,), jnp.float32)
         return knot_weights(halving_time(jnp.maximum(jnp.asarray(step), 1)), self.read_at.knots)
 
+    @property
+    def memory_mixed(self) -> tuple[int, ...]:
+        """The clock's rows (`rows`) a later pass of a loop of any count updates its memory at with lanes a
+        pass moved (`CrossPassMemory.mixed`): those a pass from the second later one on weighs (`clock`), the
+        first later pass's update reading the zero lanes the first pass leaves (row 17116), so a decoder
+        drawn at one count holds every table another count trains. Found on the host, each pass's time on
+        the knots' grid by the clock's float32 product (`knot_weights`), the knots around it (one where it
+        lands on one), until its time rounds to the last knot; no array program runs where a module sets up
+        (an abstract or compile-only trace's alike)."""
+        if self.read_at is None:
+            return (0,)
+        spacing, step, time = np.float32(self.read_at.knots - 1), 2, np.float32(0)
+        rows: set[int] = set()
+        while time < 1:
+            time = np.float32(halving_time(step))
+            place = float(time * spacing)
+            rows.update((math.floor(place), math.ceil(place)))
+            step += 1
+        return tuple(sorted(rows))
+
     def merge_flops(self, lengths, width: int, blocks: int, *, trained: bool = False) -> float:
         """One merge's work (`CrossPassMerge`) over `lengths` tokens of `width` and `blocks` summaries: its
         depth mixture's (its learned score's alone where `trained` counts learned matrices' work) and its
@@ -167,7 +188,7 @@ def message_modules(model, features: int, norm_eps: float) -> None:
             anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
     if spec.memory_lanes:
         model.loop_memory = CrossPassMemory(spec.rows, spec.rows, spec.memory_lanes, features, norm_eps,
-                                            name='loop_memory')
+                                            mixed=spec.memory_mixed, name='loop_memory')
 
 
 def message_pass(module, x, bank, span: tuple[int, int], stack: Callable

@@ -1932,7 +1932,7 @@ apart (`_Counting.equation`'s, a TPU core's)."""
 
 _PURE = _ARITHMETIC | frozenset({lax.broadcast_in_dim_p, lax.reshape_p, lax.squeeze_p, lax.transpose_p,
                                  lax.bitcast_convert_type_p, gpu_core.layout_cast_p, lax.slice_p,
-                                 lax.concatenate_p, lax.rev_p, pallas.multiple_of_p})
+                                 lax.concatenate_p, lax.rev_p, tpu.roll_p, pallas.multiple_of_p})
 """What computes its outputs of its operands' values alone, nothing read of memory nor of a thread's place:
 elementwise arithmetic and a value's elements rearranged, which of static operands is static (`_static`)."""
 

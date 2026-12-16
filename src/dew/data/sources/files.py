@@ -33,7 +33,7 @@ from fsspec.utils import infer_compression
 
 from dew._records import integer, record, text
 from dew.batch import Batch
-from dew.data.dataset import Closeable, Ranges, Records
+from dew.data.dataset import Ranges, Records, closed
 from dew.data.declared import Declared, HeldFile, mirrored
 from dew.data.once import locked_cached_property
 from dew.data.pipeline import Dataset
@@ -860,8 +860,7 @@ class Files(Dataset):
         try:
             return tuple(projected[index] for index in range(len(projected)))
         finally:
-            if isinstance(projected, Closeable):
-                projected.close()
+            closed(projected)
 
     def _projected(self, rows: Records) -> Records:
         """`rows` cut to `columns`, which an Arrow source's own reader selects: each row checked to
@@ -1351,8 +1350,7 @@ class _Projected:
         return None if row is None else self.select(row)
 
     def close(self) -> None:
-        if isinstance(self.rows, Closeable):
-            self.rows.close()
+        closed(self.rows)
 
 
 @dataclass(frozen=True)

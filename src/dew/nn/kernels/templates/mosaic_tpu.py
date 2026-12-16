@@ -407,7 +407,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         del layout  # a core holds no register layout
         return _read(ref)
 
-    def columns_of(self, ref) -> jax.Array:
+    def columns_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
 
     def tile_of(self, ref, layout=None) -> jax.Array:
@@ -422,19 +423,19 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         return value
 
     def row_shifted(self, tile, shift, *, period: int, interpret: bool) -> jax.Array:
-        # No register shuffle on a core: the rows moved by a product with the shift's 0/1 matrix within each
-        # `period`-row group (a power of two), at fp32's whole precision, each row one input row exactly and
-        # zero where its source leaves its group.
-        from dew.algebra.error import mosaic_tpu_fp32_precision
-
+        # The core's own rotation of its rows (`pltpu.roll`, Mosaic's `tpu.dynamic_rotate`), exact, each row
+        # whose source leaves its `period`-row group (a power of two) zero; a 16-bit tile rotated as its fp32
+        # values. A product with the shift's 0/1 matrix at fp32's whole precision took six MXU passes a
+        # shift: Kimi delta attention's own pairs' backward, sixteen shifts a step, ran 7.6 ms of a v5e's
+        # 24.9 ms training step so.
         del interpret
         assert period & (period - 1) == 0, period
-        rows, columns = tile.shape
-        row = lax.broadcasted_iota(jnp.int32, (rows, rows), 0)
-        source = lax.broadcasted_iota(jnp.int32, (rows, rows), 1)
-        moved = ((source == row - shift) & ((source & -period) == (row & -period))).astype(jnp.float32)
-        return lax.dot(moved, tile.astype(jnp.float32),
-                       precision=mosaic_tpu_fp32_precision(rows, rows, columns)).astype(tile.dtype)
+        rows = tile.shape[0]
+        amount = shift % rows if isinstance(shift, int) else jnp.asarray(shift, jnp.int32) % rows
+        rotated = pltpu.roll(tile.astype(jnp.float32), amount, 0)
+        row = lax.broadcasted_iota(jnp.int32, tile.shape, 0)
+        kept = ((row - shift) & -period) == (row & -period)
+        return jnp.where(kept, rotated, jnp.zeros_like(rotated)).astype(tile.dtype)
 
     def scalar_of(self, ref) -> jax.Array:
         # A scalar a core's scalar unit reads: its first entry copied into SMEM.
@@ -582,7 +583,7 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
                prefetched: Callable | None = None, registers: resources.StatedRegisters = None,
                reduces: bool = True, producer: int | None = None, shared: int | None = None, tmem: int = 0,
                moves: bool | None = None, joined: tuple = (), roles: bool = False,
-               emulated: exponentials.Emulation | None = None) -> Callable:
+               emulated: exponentials.Emulation | None = None, settled: tuple[int, ...] = ()) -> Callable:
         handoffs.runs_alone(self.name, joined)
         # A program a core, its operands and outputs left in HBM for its walks' copies; no cluster, and no
         # view prefetched ahead of a wait (a GPU's dependent launch); its compiler holds its values, no
@@ -590,8 +591,8 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
         # share with its lanes (`emulated` none).
         del reducing_warpgroups, resident, registers, producer, tmem, moves, emulated
         del reduces
-        if prefetched is not None or roles:
-            raise NotImplementedError("a TPU program has no dependent launch or role waits")
+        if prefetched is not None or roles or settled:
+            raise NotImplementedError("a TPU program has no dependent launch, role waits or early reads")
         _one(consumers, clustered=cluster > 1)
         # Its VMEM limit at the bytes its own plan states its program scopes (`shared`), else its launch's
         # statement (`report.staged`).

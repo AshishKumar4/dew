@@ -66,7 +66,7 @@ from jax.extend import core as jcore
 from dew import _cache
 from dew._facts import Held
 from dew.algebra import forms, shards, step_ab
-from dew.nn import derivative_kinds
+from dew.nn import derivative_kinds, precision_values
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
 from dew.nn.programs import (
@@ -886,11 +886,13 @@ def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> list[jcore.JaxprEqn] 
 
 
 def _widens(equation: jcore.JaxprEqn) -> bool:
-    """Whether `equation` casts a floating value to a wider floating dtype, which no rounding takes."""
+    """Whether `equation` casts a floating value to a wider floating dtype, which no rounding takes
+    (`precision_values.dtype_lossless_in`: every value it holds exact in the wider one)."""
+    if equation.primitive is not jax.lax.convert_element_type_p:
+        return False
     (source,), (made,) = equation.invars, equation.outvars
     before, after = forms.aval(source).dtype, forms.aval(made).dtype
-    return (equation.primitive is jax.lax.convert_element_type_p and jnp.issubdtype(before, jnp.floating)
-            and jnp.issubdtype(after, jnp.floating) and after.itemsize > before.itemsize)
+    return before != after and precision_values.dtype_lossless_in(before, after)
 
 
 def _chained_gradient(jaxpr: jcore.Jaxpr, region: Region, chain: Sequence[jcore.JaxprEqn], fused_gemm
@@ -2277,8 +2279,11 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     launched = found.launch is None or kernel(found.launch) or (
         kernel(found.epilogue) and found.launch.forced is None)
     routes = [found.launch, *([found.prologue] if region.prologue else [])]
-    if found.epilogue is None and not region.prologue:
-        # No stage to weigh (a bare product, a kernel gradient's): its launch's selector decides alone.
+    if found.epilogue is None and (not region.prologue or found.widened):
+        # No stage to weigh (a bare product, a kernel gradient's): its launch's selector decides alone. A
+        # prologue the launch takes as a widened base (`fused_gemm.Analysis.widened`: the rows read narrow,
+        # computed at the widened dtype, their parts counted from the dtype they arrive in) is none to weigh
+        # either, and no consumer's price decides a region holding none.
         return RegionDecision(all(map(kernel, routes)), launchable, launched, found)
     # A prologue the template refuses (a row normalized from float32 to bfloat16, `dtype_changes`) is no
     # region's: the region without it is weighed instead (`fused_program`). Each stage it holds is weighed by

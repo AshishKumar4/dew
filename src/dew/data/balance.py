@@ -18,23 +18,31 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Sequence
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import grain.python as pygrain
 import numpy as np
 
 from dew.batch import Batch, token_fields, token_layout
-from dew.data.dataset import IndexedRows
+from dew.data.analysis import _written
+from dew.data.completion import Completed, Numbered, released_in_place
+from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
+
+if TYPE_CHECKING:
+    from dew.data.lowering import _Build
 
 
 def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
     """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
-    the first token field of the last pack before the batch, or of the packed source's, else the default."""
+    the first token field of the last pack before the batch (a memory read's held one among them), or of the
+    packed source's, else the default."""
     if balance.field is not None:
         return balance.field
-    packs = [stage for stage in pipeline.stages[:pipeline.batch_at] if isinstance(stage, Pack)]
+    # A memory read's packs among the stages it ran as it held its rows (`_written`).
+    packs = [stage for stage in _written(pipeline.source, pipeline.stages[:pipeline.batch_at])
+             if isinstance(stage, Pack)]
     if packs:
         return packs[-1].fields[0]
     if isinstance(pipeline.source, PackedLayout):
@@ -152,11 +160,54 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
 
     def record(self, index: int) -> Item | None:
         block, place = divmod(index, self._size)
-        if self._block is None or self._block[0] != block:
+        # One snapshot of a block's order: loading threads ask items of other blocks at once.
+        dealt = self._block
+        if dealt is None or dealt[0] != block:
             start = block * self._size
             held = range(start, min(start + self._size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
-                                                shards=self._shards)
-        return self._given[block * self._size + self._block[1][place]]
+            dealt = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
+                                          shards=self._shards)
+            self._block = dealt
+        return self._given[block * self._size + dealt[1][place]]
+
+
+def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, partition: DataPartition,
+             over: DataPartition | None) -> pygrain.IterDataset:
+    """A training stream's `rows`, dealt among each step's row shards by their work where its batch says how
+    (`BatchStage.balance`), before they are counted as delivered: its share's batch of them a step
+    (`partition`'s) over its row shards, or an elastic read's whole order's over the shares and row shards
+    of its readers' partition (`over`). Each count of the examples its rows carry is released once its every
+    row is given where the held decision says (`_Build.held`, `dew.data.completion`), as a shuffle's is."""
+    batching = pipeline.fixed_batch
+    balance = batching.balance
+    assert balance is not None, "a balanced read's batch states its balance"
+    batch, field = partition.rows(batching.size), work_field(balance, pipeline)
+    shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
+    if (hold := build.held(pipeline, pipeline.batch_at)) is None:
+        return WorkBalanced(rows, balance, batch, field, shares=shares, shards=shards)
+    units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
+    return Completed(WorkBalanced(units, balance, batch, field, shares=shares, shards=shards))
+
+
+def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
+            ) -> pygrain.MapDataset:
+    """A global order's `rows`, balanced whole by block before it is cut into shares, each share's rows dealt
+    among its row shards as it cuts them (`WorkBalancedRows`): each step one set of rows at any count of
+    readers, and a resume seeks into its batches as the run read them. The examples whose rows the balance
+    deals out of their order are credited where their last is drawn, in place (`released_in_place`)."""
+    stage = pipeline.fixed_batch
+    balance = stage.balance
+    assert balance is not None, "a balanced order's batch states its balance"
+    field = work_field(balance, pipeline)
+
+    def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
+        return WorkBalancedRows(given, rows, balance, stage.size, field, shares=partition.count,
+                                shards=partition.row_multiple)
+
+    hold = build.held(pipeline, pipeline.batch_at)
+    if hold is None:
+        return order(rows)
+    return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
+                             block=balance.steps * stage.size)

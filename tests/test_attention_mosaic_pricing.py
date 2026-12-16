@@ -935,24 +935,30 @@ def test_a_calls_keys_bits_are_read_while_its_device_holds_them():
         assert not program.reads_bits(family, runs, words, memory // (4 * words) + 1)
 
 
-def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them():
-    """A B200's full width-128 training backward (32 query heads over 8, 4096 tokens): the pair's dK/dV
-    launch, its key heads' 128 programs short of the 148 multiprocessors, takes its query heads apart and
-    writes a copy of dK and dV each, which XLA sums past it, so its price holds that pass, its copies read
-    and its key heads' sums written at the device's rate; the one-CTA walk, whose key heads' 256 programs
-    each walk their group and sum it in their walk, holds none, nor a fused launch walking its queries
-    first, which runs no dK/dV launch of its own."""
+@pytest.mark.parametrize("tokens", [2048, 4096])
+def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them(tokens):
+    """A B200's full width-128 training backward (32 query heads over 8): a dK/dV launch whose key heads'
+    CTAs fall short of its 148 multiprocessors (2048 tokens: the pair's 64 two-CTA clusters, the one-CTA
+    walk's 128 CTAs) takes its query heads apart and writes a copy of dK and dV each, which XLA sums past
+    it, so its price (`MosaicBackward.price_config`) is its launches' (`launches_priced`) and that pass's,
+    its copies read and its key heads' sums written at the device's rate; one whose CTAs fill them (4096
+    tokens: 128 pairs, 256 CTAs, and 256 one-CTA programs) walks each key head's group and sums it in its
+    walk, its price its launches' alone. A fused launch walking its queries first, which runs no dK/dV
+    launch of its own, adds none."""
     from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
 
-    q, k = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
+    q, k = _sd(1, tokens, 32, 128), _sd(1, tokens, 8, 128)
     with generation.assumed("sm100"):
         target = generation.gpu_target()
-        op, ba = _bound_backward(q, k, template.spans(4096, 4096, 1), _abstract_residuals(q.shape))
+        op, ba = _bound_backward(q, k, template.spans(tokens, tokens, 1), _abstract_residuals(q.shape))
         walks = {config.dkv_family: config for config in op.walked(ba, target)}
-        pair, keys = walks["tcgen05.keys.pair"], walks["tcgen05.keys"]
-        folded = dataclasses.replace(pair, fused=True, dkv_family=None, dkv_consumers=None, dkv_blocks=None)
+        configs = walks["tcgen05.keys.pair"], walks["tcgen05.keys"]
+        folded = dataclasses.replace(configs[0], fused=True, dkv_family=None, dkv_consumers=None,
+                                     dkv_blocks=None)
         assert folded.queries_first, folded
-        summed = [dkv_launch.summed_heads_seconds(config, op.score_kinds, ba.arguments, target)
-                  for config in (pair, keys, folded)]
-    moved = sum(4 * 4096 * heads * 2 * 128 for heads in (32, 8))
-    assert summed == [moved / target.memory_rate + target.fixed_seconds, 0.0, 0.0], summed
+        assert dkv_launch.summed_heads_seconds(folded, op.score_kinds, ba.arguments, target) == 0.0
+        priced = [op.price_config(ba, config, target) for config in configs]
+        launched = [op.launches_priced(ba, config, target) for config in configs]
+    moved = sum(4 * tokens * heads * 2 * 128 for heads in (32, 8))
+    passed = moved / target.memory_rate + target.fixed_seconds if tokens == 2048 else 0.0
+    assert priced == [(rank, seconds + passed) for rank, seconds in launched], (priced, launched)
