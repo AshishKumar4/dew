@@ -1,5 +1,6 @@
 """A packed read's rows dealt among a step's microbatches by their attention work (`dew.data.WorkBalance`)."""
 
+import collections
 import contextlib
 import itertools
 
@@ -11,6 +12,7 @@ from dew.data import Loading, Memory, WorkBalance
 from dew.data.balance import WorkBalanced, balanced_order
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
+from dew.data.pipeline import Pipeline
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
@@ -72,3 +74,23 @@ def test_a_balanced_batch_deals_each_steps_rows_among_its_microbatches_by_their_
         assert sorted(itertools.chain(*dealt)) == list(range(window * 8, window * 8 + 8)), steps
         assert all(stratum[step[0]] == stratum[step[2]] and stratum[step[1]] == stratum[step[3]]
                    for step in dealt), steps
+
+
+def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_given():
+    """A read bounded in examples whose concatenating pack lays documents across rows, its batch balanced:
+    by each batch it gives, it has counted no document whose every row it has not given
+    (`dew.data.completion`), and it counts each once."""
+    lengths = [3, 9, 5, 12, 2, 7, 11, 4, 6, 10, 8, 1, 5, 9, 3, 33]
+    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(lengths)]
+    chain = Pipeline(Memory(documents)).named("docs").pack(4, fields=("id",), policy="concat")
+    data = compile(chain.batch(4, balance=WorkBalance(split=2, steps=2)), read="streamed", loading=READ,
+                   examples=len(lengths))
+    delivered = collections.Counter()
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        for batch in stream:
+            tokens = np.asarray(batch["id"]).reshape(-1)
+            delivered.update(int(identity) for identity in tokens[tokens > 0])
+            whole = sum(delivered[index + 1] == length for index, length in enumerate(lengths))
+            assert data.statistics().get("data/rows/docs", 0) <= whole, (delivered, whole)
+        counted = data.statistics().get("data/rows/docs", 0)
+    assert counted == len(lengths), counted
