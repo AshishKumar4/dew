@@ -1079,16 +1079,17 @@ class Widened(NamedTuple):
 
 
 def _widens(jaxpr, base, out) -> bool:
-    """Whether `jaxpr` computes `out` from `base` by casts alone, each a float its result holds whole (bf16 or
-    fp16 into fp32): the value unchanged, only its dtype wider."""
+    """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`gemm.widens_exactly`: bf16 or
+    fp16 into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an
+    8-bit float's products scaled launches of their own take)."""
+    if programs.dtype_of(base).itemsize < 2:
+        return False
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
     var = out
     while var is not base:
         eqn = made.get(var)
-        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p:
-            return False
-        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
-        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, cast) != cast:
+        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p or not gemm.widens_exactly(
+                programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
             return False
         var = eqn.invars[0]
     return True
