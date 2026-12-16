@@ -11,7 +11,7 @@ import jax
 import numpy as np
 import pytest
 
-from dew.batch import EXAMPLES_CONSUMED
+from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
 from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
@@ -560,7 +560,6 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
     delivers pass after pass fills as the read fills one (`Filled`: its rows marked, each pass's real rows
     each once), never one place counted per batch of an endless order; and a batch's own random step runs on
     each batch the balance deals, in its order, never on the batches' numbers its order is drawn over."""
-    from dew.batch import VALID_ROWS
     from dew.data.dataset import Ramp
     from dew.data.ramp import ramped
 
@@ -606,7 +605,6 @@ def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     drawn first trained its rows and dropped four of a whole one); keeping it, a take of one batch takes one
     of the read's batches, the short one filled with its rows' repeats, marked, whichever the shuffle draws
     first (its rows were given row by row and batched again before the take, one batch of two)."""
-    from dew.batch import VALID_ROWS
     from dew.data.dataset import Ramp
     from dew.data.ramp import ramped
 
@@ -676,15 +674,15 @@ def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_
 
 def restarted_twice_phases(*, finite: bool = False):
     """Two phases of one corpus, balanced and ramped from 4 records a step (the witnesses below): of 24 rows
-    read pass after pass, or of 28 read once (`finite`), the second phase ending with the corpus."""
+    read pass after pass, or of 14 read twice (`finite`), the second phase ending with its second pass."""
     from dew.data.dataset import Ramp
     from dew.data.pipeline import Phases
     from dew.data.ramp import ramped
 
-    count = 28 if finite else 24
+    count = 14 if finite else 24
     lengths = np.random.default_rng(11).integers(1, 9, count)
     corpus = Pipeline(Memory(rows(count, lengths)), name="docs")
-    phased = [corpus if finite else corpus.repeat() for _ in range(2)]
+    phased = [corpus.repeat(2) if finite else corpus.repeat() for _ in range(2)]
     data = compile(Pipeline(Phases(tuple(phased), (2, None))).batch(8, balance=WorkBalance(steps=1)),
                    read="memory", seed=0, loading=READ)
     return ramped(data, Ramp(start=4, increment=4, samples=8)).train
@@ -697,16 +695,19 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
     second, read again from its start, continues past the 4 rows the first trained after its restart, as it
     did after the first restart: on the stream itself, and on a fresh one restarted from the run's saved
     position (`dew.training._fit.restarted`), as a resume whose plan changed restarts it. Of a corpus read
-    once, the second phase, continuing past 4 rows and not 8, holds 24 and ends with them: its end is its
-    reader's as the restart opened it (`PhasedStream.order_end`; it stopped at the unshifted reader's)."""
+    twice, the second phase, continuing past 4 rows and not 8, holds 24 and ends with them, its last step
+    whole: its end is its reader's as the restart opened it (`PhasedStream.order_end`; at the unshifted
+    reader's 20, its last step held 4 real rows and 4 repeats)."""
     train = restarted_twice_phases(finite=finite)
     with contextlib.closing(train(DataPartition())) as stream:
         stream.set_state(stream.restarted(1))
-        whole = [sorted(step) for step in indices(stream, 4)]
+        batches = list(itertools.islice(stream, 4))
+        whole = [sorted(np.asarray(batch["index"]).tolist()) for batch in batches]
         saved = stream.get_state()
         if finite:
             assert [len(step) for step in whole] == [4, 8, 8, 8], whole
-            assert len({index for step in whole for index in step}) == 28 and next(stream, None) is None
+            assert all(np.all(batch.get(VALID_ROWS, True)) for batch in batches)
+            assert next(stream, None) is None
         stream.set_state(stream.restarted(3))
         assert [sorted(step) for step in indices(stream, 3)] == whole[1:]
     with contextlib.closing(train(DataPartition())) as fresh:
