@@ -1031,10 +1031,19 @@ sub-chunk's decays."""
 
 def own_anchors(at: Callable[[int], tuple], shape: tuple[int, ...]) -> tuple:
     """Each row's sub-chunk's anchor, the separated prefix at its `MIDDLE` token (`at(token)`, a column's
-    vectors), laid over its rows, each half `shape` `[C, BK]` (`_laid_references`): the point both factors of
-    a sub-chunk's own pair are taken against (`own_anchored`), fla_kda's safe gate's shifted first token."""
+    vectors), laid over its rows, each half `shape` `[C, BK]`: the point both factors of a sub-chunk's own
+    pair are taken against (`own_anchored`), fla_kda's safe gate's shifted first token. Every anchor read
+    before any is laid, the sub-chunks unrolled, so a kernel's reads of them from global memory
+    (`anchored.prefix_at`) go out together and wait one load's latency a key block: laid a rolled turn a
+    sub-chunk (`_laid_references`), each turn waited out its own, 7% of a B200's Kimi own-pairs walk's
+    samples."""
     index, _ = tile_indices(shape)
-    return _laid_references(lambda s: at(s * SUB + MIDDLE), index, shape[0], SUB)
+    read = [at(s * SUB + MIDDLE) for s in range(shape[0] // SUB)]
+    laid = (jnp.zeros(index.shape, jnp.float32),) * len(read[0])
+    for s, anchor in enumerate(read):
+        laid = tuple(jnp.where(index >= s * SUB, half[None, :], under)
+                     for half, under in zip(anchor, laid, strict=True))
+    return laid
 
 
 def own_anchored(prefix: tuple, anchors: tuple) -> tuple[jax.Array, jax.Array]:
