@@ -18,7 +18,7 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import attention_algebra, mosaic, resources, swizzling
+from dew.nn.kernels.templates import attention_algebra, mosaic, placed, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     STATISTICS,
@@ -575,9 +575,14 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
         # A part's slice of the walked tile a step (`attention_mosaic_scores.PART`), a call of documents' ids
-        # its columns' beside the resident rows' (`_ids_registers`).
-        part, held = 16, (block_q if dq else block_k)
-        carried = [(held, 1, jnp.float32)] * 8 if dq else [(held, part, jnp.float32)] * 2
+        # its columns' beside the resident rows' (`_ids_registers`); a walk staging its lefts reads its turn
+        # whole (`attention_mosaic_dkv._placed_step`), its step's scores, their cotangents, weights and pulled
+        # cotangents at once, no part's statistics carried apart: a width-128 softcapped call's 128-query
+        # step spilled 3 KB at 168 registers, which a part's count put at 56, a width-256 call's 64-query
+        # step held 158 unspilled.
+        staged = placed.walked(family).staged_lefts and not dq
+        part, held = (block_q, block_k) if staged else (16, block_q if dq else block_k)
+        carried = [(held, 1, jnp.float32)] * 8 if dq else [] if staged else [(held, part, jnp.float32)] * 2
         if config.fused and family.pairs_product and not dq:
             # A fused pair's score cotangents read for its exchange, each CTA's half of the step's queries
             # held at once until they leave (`attention_mosaic_dkv._placed_step`, `exchanged`), in the 16-bit
