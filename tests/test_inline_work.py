@@ -24,9 +24,9 @@ ADD = gpu_primitives.AtomicOpType.ADD
 _ROW = jax.ShapeDtypeStruct((128,), jnp.float32)
 
 
-def _counted(body, *scalars: int) -> Work:
-    """`body` inlined over a shared fp32 tile of 128 words (and `scalars`, int32 operands the kernel passes as
-    literals), in a kernel of one warpgroup: the work its emission counts."""
+def _counted(body, *scalars: int, dtype=jnp.float32) -> Work:
+    """`body` inlined over a shared tile of 128 words of `dtype` (and `scalars`, int32 operands the kernel
+    passes as literals), in a kernel of one warpgroup: the work its emission counts."""
     def kernel(out_gmem, smem):
         del out_gmem
         scalar = plgpu.Layout.WG_SPLAT(())
@@ -34,7 +34,7 @@ def _counted(body, *scalars: int) -> Work:
             smem, *(jnp.asarray(value, jnp.int32) for value in scalars))
 
     launched = plgpu.kernel(kernel, out_type=_ROW, num_threads=1, thread_name="wg",
-                            scratch_types=[plgpu.SMEM((128,), jnp.float32)])
+                            scratch_types=[plgpu.SMEM((128,), dtype)])
     return emission.emitted(jax.make_jaxpr(launched)().jaxpr, 1, "wg").roles[0].fixed
 
 
@@ -139,6 +139,30 @@ def test_a_warps_hardware_reduction_issues_once_where_a_butterfly_shuffles_at_ea
     # Each step a shuffle and the add combining its lanes' sums, which data decides.
     assert counted(lambda value: mgpu_utils.warp_tree_reduce(value, arith.addi, 32)) == Work(
         shuffles=5 * 128, integer_operations=5 * 128)
+
+
+def test_a_sum_of_words_every_lane_reads_alike_counts_where_the_arithmetic_placing_them_is_free():
+    """Words every lane of a warpgroup reads alike from shared memory, summed (a top-k search's warp totals
+    after their exchange, `scan._ranked`'s three adds a candidate): each add runtime data decides, counted on
+    every lane; the arithmetic placing the words (each slot from the thread's warpgroup) free (row 17154: data
+    a warpgroup's lanes held alike was priced as an index)."""
+    def read(*, summed: bool, placed: bool):
+        def body(ctx, ref):
+            del ctx
+            index, i32 = ir.IndexType.get(), ir.IntegerType.get_signless(32)
+            # Each slot from the thread's warpgroup, the first for every lane of one, or a constant.
+            group = arith.index_cast(index, arith.divui(mgpu_utils.thread_idx(), arith.constant(i32, 128)))
+            slots = [arith.addi(group, arith.constant(index, slot)) if placed else arith.constant(index, slot)
+                     for slot in range(4)]
+            total, *rest = (memref.load(ref, [slot]) for slot in slots)
+            for word in rest if summed else ():
+                total = arith.addi(total, word)
+        return body
+
+    loads = _counted(read(summed=False, placed=False), dtype=jnp.int32)
+    assert _counted(read(summed=False, placed=True), dtype=jnp.int32) == loads
+    summed = _counted(read(summed=True, placed=True), dtype=jnp.int32)
+    assert summed == loads + Work(integer_operations=3 * 128)
 
 
 def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
