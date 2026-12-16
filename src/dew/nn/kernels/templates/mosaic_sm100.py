@@ -118,6 +118,10 @@ PAIRED_COLUMNS = 16
 """The columns a CTA's half of a pair's product's right operand steps by (Mosaic GPU's 2-CTA `tcgen05.mma`:
 each CTA's N a multiple of 16)."""
 
+GATHER_FILL_SHARE = 0.17
+"""The share of a multiprocessor's shared-memory rate at which tcgen05's load warps fill a step's gathered
+rows (`mosaic.Transport.gather_fill_share`): four rows an instruction, each a step's segment of one row."""
+
 
 def swizzled(dtype, contraction: int) -> tuple:
     """A stage's transforms for an operand block of `dtype` contracting `contraction` elements a step: 8-row
@@ -758,6 +762,11 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     bounds_entries = True  # its load warps' entries read within the table (`gathered.Gathers`, `filled`)
+    # A B300's 256-expert gathered gate||up pair at 128 x 64 (32768 tokens top-8, 2048 -> 512) ran 1975 us a
+    # call where its products and shared reads priced 672 and the down projection of half its FLOPs ran 497:
+    # its rows' four-row gathers fill a step at about a sixth of the shared memory's rate
+    # (`GEMM-paired-moe-tiles-b300` re-measures each tile's).
+    gather_fill_share = GATHER_FILL_SHARE
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`

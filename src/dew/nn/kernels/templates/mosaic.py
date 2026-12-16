@@ -1517,6 +1517,13 @@ class Transport[Allocated, Opened](abc.ABC):
     gathered input gradient's producer spilled past setmaxnreg's least with one; their tables extended to
     every tile's rows."""
 
+    gather_fill_share: float | None = None
+    """The share of its multiprocessor's shared-memory rate (`templates.cost.rates`' `shared`) at which its
+    gathered rings fill a step's rows (`pricing.step_seconds`' `gathered`), an overlapped unit of a step
+    beside its products and its shared reads; None where a step prices its gathered rows as any rows.
+    tcgen05's load warps' four-row TMA gathers (`gathered.Committed`): each instruction four rows of one
+    step's segment, many times a tiled copy's instructions for its bytes."""
+
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
     traced index), each step's load copying the chosen one's alone (`Ring.copied`): a ring family's; not a

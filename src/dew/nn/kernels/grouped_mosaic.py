@@ -710,6 +710,26 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
+    def _gathered_bytes(self, ba, tile: tiling.Tiles, family: mosaic.Family) -> float:
+        """The bytes of a step's rows the launch at `tile` gathers (`pricing.step_seconds`' `gathered`): a
+        product's row block at its tables' entries (its tokens', a CTA's rows by the step), a kernel
+        gradient's step of each gathered operand's rows (the rows' by the tile's depth, the cotangent's by its
+        columns); none ungathered."""
+        from .templates.gemm import pricing
+
+        gather = ba.arguments.get('gather')
+        if not jax.tree.leaves(gather):
+            return 0.0
+        if not self.STAGED_ROWS:
+            itemsize = jnp.dtype(ba.arguments['tokens'].dtype).itemsize
+            return float(pricing.tile_rows(tile, family) * tile.block_k * itemsize)
+        tables = gather if isinstance(gather, tuple) else (gather, None)
+        extents = (pricing.tile_rows(tile, family), pricing.tile_columns(tile, family))
+        operands = (ba.arguments['tokens'], ba.arguments['cotangent'])
+        return float(sum(extent * tile.block_k * jnp.dtype(operand.dtype).itemsize
+                         for table, extent, operand in zip(tables, extents, operands, strict=True)
+                         if table is not None))
+
     def _gathered(self, ba) -> derivation.Gathered | None:
         """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
         each program's apart, or a kernel gradient's steps, the contraction both programs of a pair read
@@ -1738,8 +1758,10 @@ class MosaicGmm(_Mosaic):
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
                 held = axes.whole(rows, row_tiles.TMA_ROWS)
             out_width = width
+        # A gathered call's rows filled by its gathered ring, a step's block of them (`_gathered_bytes`).
         step = pricing.step_seconds(unswapped, target, itemsizes, decoded, issued=self._operand_dtype(ba),
-                                    terms=mosaic_gpu.formed_terms(self._formed(ba)))
+                                    terms=mosaic_gpu.formed_terms(self._formed(ba)),
+                                    gathered=self._gathered_bytes(ba, unswapped, family))
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
