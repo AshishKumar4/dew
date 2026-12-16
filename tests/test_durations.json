@@ -18843,12 +18843,12 @@ null,
 16.563,
 2970443776
 ],
-"tests/test_gated_mlp.py::test_a_grouped_gated_expert_mlp_is_priced_and_honors_named_and_handoff_gates[sm103-apart]": [
+"tests/test_gated_mlp.py::test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates[sm103]": [
 1.132,
 null,
 2970443776
 ],
-"tests/test_gated_mlp.py::test_a_grouped_gated_expert_mlp_is_priced_and_honors_named_and_handoff_gates[sm90-fused]": [
+"tests/test_gated_mlp.py::test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates[sm90]": [
 1.175,
 null,
 2970443776

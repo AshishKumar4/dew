@@ -167,7 +167,7 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
     padded = grouped and not dense
     # Every cost of its tiles reads one step's price (`_step_seconds`).
     step = functools.partial(_step_seconds, target=target, dtype=dtype, operands=operands,
-                             gathered_itemsizes=gathered_itemsizes)
+                             gathered_itemsizes=gathered_itemsizes, gathered_steps=gathered is Gathered.STEPS)
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
         _tile_cost, family=family, rows=rows, width=width, padded=padded, step=step, walk=ranked))
     # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).
@@ -353,7 +353,7 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
 
 
 def _step_seconds(tile: Tiles, *, target, dtype, operands: Callable | None,
-                  gathered_itemsizes: tuple[float, float]) -> float | None:
+                  gathered_itemsizes: tuple[float, float], gathered_steps: bool) -> float | None:
     """One step of `tile` on `target` (`pricing.step_seconds`), the one step price every cost of a
     derivation's tiles reads (`_tile_cost`, `_padded_side`): its operands' bytes and decoded forms
     `operands(tile)`'s where given (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted
@@ -362,7 +362,7 @@ def _step_seconds(tile: Tiles, *, target, dtype, operands: Callable | None,
     itemsize = jnp.dtype(dtype).itemsize
     itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
     return pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype,
-                                gathered_itemsizes=gathered_itemsizes)
+                                gathered_itemsizes=gathered_itemsizes, gathered_steps=gathered_steps)
 
 
 def _tile_cost(tile: Tiles, *, family: mosaic.Family, rows: int, width: int, padded: bool, step: Callable,

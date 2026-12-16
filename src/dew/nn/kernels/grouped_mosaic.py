@@ -1754,7 +1754,7 @@ class MosaicGmm(_Mosaic):
             out_width = width
         step = pricing.step_seconds(unswapped, target, itemsizes, decoded, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)),
-                                    gathered_itemsizes=self._gathered_itemsizes(ba))
+                                    gathered_itemsizes=self._gathered_itemsizes(ba), gathered_steps=False)
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0
