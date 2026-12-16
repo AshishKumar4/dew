@@ -1436,6 +1436,9 @@ class Evaluator[L, E]:
         """The averaged weights an evaluation scores beside the live ones (`with_ema`): the EMA alone brought
         to the device where the layout holds it on the host (`fetched_state`'s `fields`), none of the host's
         other fields, the optimizer's state among them, which no evaluation reads."""
+        if state.ema is None:
+            # None held, or scored in the live weights' place (`evicted`).
+            return None
         return with_ema(state.variables, fetched_state(state, shardings, ("ema",), layout=self.layout).ema)
 
     def evaluation(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
