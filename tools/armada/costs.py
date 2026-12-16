@@ -560,16 +560,17 @@ def cut_draws(mark: Mark, rates: Mapping[bool, Cost | None], target: float, pace
     return found
 
 
-def refused_sites(marked: Mapping[str, Mapping[str, Mark]]) -> None:
-    """Refuse the marks of `marked` (each test file's sites, `sites`) whose own map tasks pass what one
-    judges' job takes (`MAX_INPUTS`): its judge reads them all in one job, which armada would refuse after
-    every map task ran, and the run would go ungraded; marks within it pass it together, armada cutting
-    their judges into jobs. A mark is refused on the run that adds it, naming its line."""
+def refused_sites(marked: Mapping[str, Mapping[str, Mark]]) -> str | None:
+    """The refusal of the marks of `marked` (each test file's sites, `sites`) whose own map tasks pass what
+    one judges' job takes (`MAX_INPUTS`), naming each one's line, or None where none does: its judge reads
+    them all in one job, which armada would refuse after every map task ran, and the run would go ungraded;
+    marks within it pass it together, armada cutting their judges into jobs. The plan raises it on the run
+    that adds the mark, as its commit's own source refused (planning's `plan`, `session.Unplannable`)."""
     over = {(name, test): count for name, held in marked.items() for test, mark in held.items()
             if (count := len(draws_of(mark))) > MAX_INPUTS}
-    if over:
-        each = "; ".join(f"{name}, line {marked[name][test].line}: {test}, {count} map tasks"
-                         for (name, test), count in sorted(over.items()))
-        raise SystemExit(f"a site marked check1_shards or shards plans more map tasks than the {MAX_INPUTS} "
-                         "tasks' artifacts its judges' job takes; give a map task more units (per_task): "
-                         f"{each}")
+    if not over:
+        return None
+    each = "; ".join(f"{name}, line {marked[name][test].line}: {test}, {count} map tasks"
+                     for (name, test), count in sorted(over.items()))
+    return (f"a site marked check1_shards or shards plans more map tasks than the {MAX_INPUTS} tasks' "
+            f"artifacts its judges' job takes; give a map task more units (per_task): {each}")
