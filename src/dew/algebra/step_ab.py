@@ -37,14 +37,16 @@ class Candidate:
     apart: float
 
 
-def candidate(index: Index, region: Region, found) -> Candidate | None:
+def candidate(index: Index, region: Region, found, rows: int | None = None) -> Candidate | None:
     """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
     decide (`fusion.RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or
     an input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
     operands' dtype storing what the region stores (`grouped_cells.timed_ratio`, the timed rows nearest its
     own: an estimate for this call; a dot summing into fp32 whose epilogue casts it to bf16 stores bf16, as a
     bf16-out receipt's product does, its sum in fp32 too), and the region fused at that ratio `r` the cheaper
-    (`found.fused_seconds * r < found.unfused_seconds`: the product and its epilogue apart)."""
+    (`found.fused_seconds * r < found.unfused_seconds`: the product and its epilogue apart). Its receipt read
+    at the `rows` its launch runs where given (a device's own, where the region runs on each's,
+    `shards.Shards.local`), as its prices weigh it."""
     from dew.nn.kernels import grouped_cells
 
     launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds
@@ -62,7 +64,7 @@ def candidate(index: Index, region: Region, found) -> Candidate | None:
         return None
     made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD
     shape = shape_of(matrix)
-    rows = math.prod(shape_of(lhs)[:-1])
+    rows = math.prod(shape_of(lhs)[:-1]) if rows is None else rows
     timed = grouped_cells.timed_ratio(launch.target, made, (shape[0], shape[1]), rows,
                                       dtype=str(operands), stored=str(stored))
     if timed is None or fused * timed[1] >= apart:
