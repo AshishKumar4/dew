@@ -887,9 +887,10 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if multicast:
             raise NotImplementedError("tcgen05's pair of CTAs shares a product, not a multicast ring "
                                       "(`PAIR`: each CTA loads its half of a step's block)")
-        if self.topology.paired and (gathered or any(count > 1 for count in (copies or {}).values())):
+        if self.topology.paired and any(count > 1 for count in (copies or {}).values()):
             raise NotImplementedError("a pair's streams are its blocks whole, each CTA's half or the whole "
-                                      "block (`PairedRing`): no gathered rows or copies in pieces")
+                                      "block (`PairedRing`), or each CTA's own gathered rows "
+                                      "(`gathered.Committed.paired`): no copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
         streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True)
                    if name in gathered else
@@ -910,9 +911,11 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
         del views
         if self.topology.paired:
+            # A gathered stream's slots each CTA's own rows (`gathered.Committed.paired`).
             return {name: (PairedScaleRing if 'tmem' in scoped else PairedRing)(**scoped,
                                                                                  topology=self.topology)
-                    for name, scoped in allocated.items()}
+                    if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
+                    else gathered.Committed(**scoped, paired=True) for name, scoped in allocated.items()}
         # A gathered stream's load barriers are shared memory of its own (`gathered.ring`).
         return {name: ScaleRing(**scoped) if 'tmem' in scoped
                 else CommittedRing(**scoped) if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
@@ -1232,14 +1235,15 @@ class Tcgen05PairRings(Tcgen05Rings):
     matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader: at 128 columns a
     CTA two accumulator turns of the pair's 256 fill tensor memory before any scale ring, so its block-scaled
     tile is 64 a CTA (`derivation.derived`'s narrower offer), an MXFP8 one; E2M1's staged unit, 128 columns,
-    leaves NVFP4 none. No gathered rows (a pair's step block is copied partitioned, whole)."""
+    leaves NVFP4 none. A product's gathered rows each CTA's own (`gathered.Committed.paired`: its load
+    warps' gathers partitioned over the pair); a kernel gradient's gathered steps, a step's rows each CTA's
+    columns of, none (`mosaic_gpu.pair_refuses`)."""
 
     name = "tcgen05.pair"
     topology = PAIRED
     cluster = PAIRED.ctas
     pairs_product = True
     widest_product = PRODUCT_COLUMNS // PAIRED.ctas
-    gathers_rows = False
     # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
     copies_in_pieces = False
 

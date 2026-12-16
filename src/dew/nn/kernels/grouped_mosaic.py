@@ -1227,13 +1227,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement
-        `gmm`, `tgmm` refuse by): its prologue, scales, gathered rows, exact sums, rewritten stage."""
+        `gmm`, `tgmm` refuse by): its prologue, scales, a kernel gradient's gathered steps, exact sums,
+        rewritten stage."""
         from .templates.gemm import mosaic_gpu
 
         return mosaic_gpu.pair_refuses(config, family, transpose_lhs=False,
                                        exact_sums=bool(ba.arguments.get('exact_sums')),
                                        scaled=self._pair_scaled,
-                                       parts=(ba.arguments['hooks'].prologue, ba.arguments.get('gather')),
+                                       parts=(ba.arguments['hooks'].prologue,
+                                              ba.arguments.get('gather') if self.STAGED_ROWS else None),
                                        rewritten=self.rewritten(ba, family))
 
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:
