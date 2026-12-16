@@ -1473,9 +1473,9 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
         field = work_field(stage.balance, pipeline)
         stepped = DataPartition(ramp=ramp)  # Dealt as the read deals it, in delivery order (`delivered`).
         # A filled batch's repeats deal as the read's do, by their rows' work, and train no place (`Repeats`).
-        places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False,
-                                  repeats="untrained")
-        rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
+        places, after, _ = delivered(build, places, pipeline, stepped, stage.size, counted=False,
+                                     repeats="untrained")
+        rows, _, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
         places = WorkBalancedRows(places, rows, stage.balance, Dealing(stage.balance.steps, stage.size, ramp),
                                   field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,

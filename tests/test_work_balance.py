@@ -596,6 +596,34 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
             assert_strata(step, lambda index: lengths[index], 1)
 
 
+def drawn_per_batch(batch, rng):
+    """`batch` with one draw of its own on every row (`draw`): what a random step written after the batch draws
+    for it."""
+    return {**batch, "draw": np.full(len(batch["index"]), int(rng.integers(1 << 30)))}
+
+
+def test_a_ramped_balanced_reads_random_step_before_its_shuffle_draws_at_each_batchs_written_place():
+    """A balanced read whose random step, written between its batch and a shuffle of its batches, draws once
+    a batch (`drawn_per_batch`): ramped from 4 records a step, its batches delivered in the shuffle's order
+    (`delivered`), each row's draw is the one the read unramped gives it, its batch drawn at the place it
+    holds before the shuffle (`Written`, row 17317: it drew at the place the shuffle delivered it to)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(3).integers(1, 9, 32)
+    chain = Memory(rows(32, lengths)).batch(8, balance=WorkBalance(steps=1)).random_map(drawn_per_batch)
+    data = compile(chain.shuffle(5), read="indexed", loading=READ)
+
+    def draws(train) -> dict[int, int]:
+        with contextlib.closing(train(DataPartition())) as stream:
+            return {index: draw for batch in stream for index, draw in
+                    zip(np.asarray(batch["index"]).tolist(), np.asarray(batch["draw"]).tolist(), strict=True)}
+
+    whole = draws(data.train)
+    assert len(whole) == 32 and len(set(whole.values())) == 4, whole
+    assert draws(ramped(data, Ramp(start=4, increment=4, samples=8)).train) == whole
+
+
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
