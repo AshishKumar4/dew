@@ -99,15 +99,17 @@ def forward_registers(lanes_: int, count: int, unrolled: int, dtype, *, normed: 
     its bias in fp32; the turn's `unrolled` inputs as loaded, `dtype`'s words (two 16-bit channels a
     register, widened as each token's products read them); at a token, its pre-activation, its sigmoid's
     denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its activation
-    and a `normed` piece's head's sum; and its scalars, its window's and turn's documents where `packed`, and
-    `WALK_SCALARS`. The forward runs as many programs a multiprocessor as a thread's share of its register
-    file holds this (`resources.thread_programs`), each thread's registers capped for that many: a program
-    walks its tokens a turn at a time, each turn's loads waited for, which the multiprocessor's other
-    programs' turns hide. Compiled uncapped, ptxas took 104 registers for Qwen3.5's conv on a B300, four
+    and a `normed` piece's head's sum; and its scalars, its window's and turns' documents where `packed`, and
+    `WALK_SCALARS`; and the next turn's inputs, loaded a turn ahead (`ahead_turns`). The forward runs as
+    many programs a multiprocessor as a thread's share of its register file holds this
+    (`resources.thread_programs`), each thread's registers capped for that many: a program walks its tokens
+    a turn at a time, the next turn's loads in flight beside it, which the multiprocessor's other programs'
+    turns hide too. Compiled uncapped, ptxas took 104 registers for Qwen3.5's conv on a B300, four
     programs a multiprocessor; its plan, 80 at six, compiles unspilled, and a ten-tap conv's at two channels a
     thread, 72 at seven, where its sigmoid's denominator uncounted planned 64, and CUDA 13's ptxas spilled."""
-    carried = (2 * count - 1 + biased) * lanes_ + unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
-    scalars = (count - 1 + unrolled) * packed + WALK_SCALARS
+    turns = 1 + ahead_turns(staged=False)
+    carried = (2 * count - 1 + biased) * lanes_ + turns * unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
+    scalars = (count - 1 + turns * unrolled) * packed + WALK_SCALARS
     return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
 
 
@@ -187,10 +189,14 @@ def _kept(kept, value: jax.Array) -> jax.Array:
 def channels_at(ref, row, token, columns, length: int):
     """`ref`'s program's channels (`columns`) at `token` of `row`, fp32, zero before the row's first and
     past its last."""
+    return _loaded_at(ref, row, token, columns, length).astype(jnp.float32)
+
+
+def _loaded_at(ref, row, token, columns, length: int):
+    """`channels_at`'s channels as loaded, in `ref`'s dtype: a 16-bit pair a register."""
     inside = (token >= 0) & (token < length)
     at = ref.at[row, jnp.clip(token, 0, length - 1), columns]
-    value = plgpu.load(at, layout=scan.blocked(columns.size), optimized=False).astype(jnp.float32)
-    return _kept(inside, value)
+    return _kept(inside, plgpu.load(at, layout=scan.blocked(columns.size), optimized=False))
 
 
 def _owner(documents_ref, row, token, length: int):
@@ -315,9 +321,29 @@ class _Piece:
             return inside
         return inside & (self.valid_ref[self.row, jnp.clip(token, 0, self.length - 1)] != 0)
 
+    def kept_inside(self, token):
+        """`kept` of a token known inside the row (an interior stage's, `_backward_walk`): `True` without a
+        validity mask, else its entry, read unclamped."""
+        return True if self.valid_ref is None else self.valid_ref[self.row, token] != 0
+
+    def owner_inside(self, token):
+        """`owner` of a token known inside the row, read unclamped."""
+        return jnp.int32(0) if self.documents_ref is None else self.documents_ref[self.row, token]
+
     def read(self, token):
         """`token`'s input and its document, as a window slides over them (`window`)."""
         return self.input(token), self.owner(token)
+
+    def loaded(self, token):
+        """`read` with its input as loaded, in its dtype (`_loaded_at`): a forward walk's next turn, carried
+        so while the turn before computes and widened as its own reads it (`widened`)."""
+        return _loaded_at(self.x_ref, self.row, token, self.columns, self.length), self.owner(token)
+
+    @staticmethod
+    def widened(loaded):
+        """A `loaded` read as `read` gives it, its input fp32."""
+        value, owner = loaded
+        return value.astype(jnp.float32), owner
 
     @property
     def packed(self) -> bool:
@@ -350,23 +376,46 @@ def _walked(piece: _Piece, *, tokens: int, activation: bool, emit: Callable,
     """A program's `tokens` in order from `first` (its block's first where None), each token's activation
     (`_activated`, fp32) given to `emit` with the token and what `fetch` loads of it (None without one), a
     turn's `unrolled` reads and fetches (`_unrolled`'s where None) loaded before its first token is
-    computed (`UNROLLED`); its inputs `read` (`_Piece.read`'s where None: a staged walk's its stage's)."""
+    computed (`UNROLLED`); its inputs `read` (`_Piece.read`'s where None: a staged walk's its stage's). A walk
+    of global memory (`read` None) loads each turn's inputs a turn ahead (`ahead_turns`), in flight while
+    the turn before computes, as loaded (`_Piece.loaded`, widened as the turn reads them), its last turn
+    walked after the loop on the inputs it carries in; a staged walk's reads are its stage's, there
+    already."""
     count, unrolled = piece.count, unrolled or _unrolled(tokens)
     first = piece.start if first is None else first
+    turns, ahead = tokens // unrolled, ahead_turns(staged=read is not None)
     read = read or piece.read
+    load, widened = (piece.loaded, piece.widened) if ahead else (read, lambda given: given)
 
-    def turn(i, held):
+    def reads_of(i):
+        return [load(first + i * unrolled + u) for u in range(unrolled)]
+
+    def turn(i, carry, *, last: bool = False):
+        held, reads = carry
         first_token = first + i * unrolled
-        reads = [read(first_token + u) for u in range(unrolled)]
+        reads, coming = (reads, None if last else reads_of(i + 1)) if ahead else (reads_of(i), reads)
         fetched = [None if fetch is None else fetch(first_token + u) for u in range(unrolled)]
         for u, (latest, given) in enumerate(zip(reads, fetched, strict=True)):
-            window = [*held, latest]
+            window = [*held, widened(latest)]
             out, _ = _activated(piece.preactivation(piece.window(window)), activation, piece.approx_math)
             emit(first_token + u, out, given)
             held = window[1:]
-        return held
+        return held, coming
 
-    lax.fori_loop(0, tokens // unrolled, turn, [read(first - count + 1 + j) for j in range(count - 1)])
+    window = [read(first - count + 1 + j) for j in range(count - 1)]
+    if not ahead:
+        lax.fori_loop(0, turns, turn, (window, []))
+        return
+    turn(turns - 1, lax.fori_loop(0, turns - 1, turn, (window, reads_of(0))), last=True)
+
+
+def ahead_turns(*, staged: bool) -> int:
+    """The turns of inputs a walk holds loaded beyond its own (`_walked`): one where it reads global memory,
+    its next turn's loads in flight while its own computes, none where it reads a stage. A turn's loads
+    waited for before it computed, a B200's Qwen3.5-9B conv forward ran 0.101 ms against its 0.050 ms of
+    HBM traffic: six programs a multiprocessor of eight 4-byte loads a thread in flight, 24 KB, where HBM's
+    latency at its bandwidth holds 43 KB (REC-conv-bwd-ab-b200)."""
+    return 0 if staged else 1
 
 
 def _dispatched(operands, given, parts, lanes_: int, walk: Callable, **piece) -> None:
@@ -595,15 +644,18 @@ def _summed(totals_ref, lanes_: int) -> list:
     return [load(2 * tap) + load(2 * tap + 1) for tap in range(taps)] + ([load(2 * taps)] if biased else [])
 
 
-def _staged_at(slot, start, token, length: int):
+def _staged_at(slot, start, token, length: int | None):
     """A stage tile's (`slot` `[chunks, rows, chunk]`, its first row the token `start`) channels at `token`,
     fp32, zero before the row's first and past its last: `channels_at` from shared memory, each thread's
-    lanes in their chunk."""
+    lanes in their chunk. A token its tile holds within the row (`length` None, an interior stage's,
+    `_backward_walk`) is read at its row unclamped, a turn's tokens' rows one base apart by constants."""
     chunks, rows, chunk = slot.shape
-    inside = (token >= 0) & (token < length)
     layout = plgpu.Layout.WG_STRIDED((chunks, chunk), vec_size=chunks * chunk // scan.THREADS)
-    value = plgpu.load(slot.at[:, jnp.clip(token - start, 0, rows - 1), :], layout=layout, optimized=False)
-    return _kept(inside, value.reshape(chunks * chunk).astype(jnp.float32))
+    at = token - start if length is None else jnp.clip(token - start, 0, rows - 1)
+    value = plgpu.load(slot.at[:, at, :], layout=layout, optimized=False).reshape(chunks * chunk)
+    if length is None:
+        return value.astype(jnp.float32)
+    return _kept((token >= 0) & (token < length), value.astype(jnp.float32))
 
 
 def _norm_sums(piece: _Piece, sums_ref, exchanged, *, head: int, first, row: Callable, read: Callable,
@@ -840,6 +892,38 @@ def _backward(x, taps, bias, valid, documents, *dys, parts: tuple, activation: b
     return dx, _joined(dw, parts, lanes_, spans, length), _joined(db, parts, lanes_, spans, length)
 
 
+def _stage_reads(piece: _Piece, dy_ref, stage_refs, first_of: Callable):
+    """A backward walk's reads of a stage (`readers`), its first token `first_of(stage)`, and its stage
+    tiles' views (`view`, the feed's, `rings.Ring.viewed`): its inputs (with their documents) and output
+    gradients from its tiles' slots where staged, their copies awaited (`rings.Ring.acquire`), else global
+    memory's; and where staged, an interior stage's of the same slots, unclamped (`_staged_at`'s,
+    `_Piece.owner_inside`)."""
+    count, length = piece.count, piece.length
+
+    def readers(stage) -> tuple[tuple[Callable, Callable], tuple[Callable, Callable] | None]:
+        if stage_refs is None:
+            return (piece.read, lambda t: channels_at(dy_ref, piece.row, t, piece.local, length)), None
+        (x0, d0), (x_slot, dy_slot) = starts(stage), (ring.acquire(ring.turn(stage)) for ring in stage_refs)
+        return (((lambda t: (_staged_at(x_slot, x0, t, length), piece.owner(t))),
+                 lambda t: _staged_at(dy_slot, d0, t, length)),
+                ((lambda t: (_staged_at(x_slot, x0, t, None), piece.owner_inside(t))),
+                 lambda t: _staged_at(dy_slot, d0, t, None)))
+
+    def starts(stage):
+        # A stage's tiles' first tokens, each tile within the row (its rows the call's tokens at most).
+        lo = first_of(stage)
+        return (jnp.clip(lo - count + 1, 0, length - stage_refs[0].block[1]),
+                jnp.clip(lo, 0, length - stage_refs[1].block[1]))
+
+    def view(tile: int, ref, columns):
+        # A tile's view: its chunks of the program's channels a copy each.
+        chunks, rows, chunk = stage_refs[tile].block
+        chunked = rings.Pieces(ref.at[:, :, pl.ds(columns.start + c * chunk, chunk)] for c in range(chunks))
+        return chunked, lambda stage: (pl.ds(piece.row, 1), pl.ds(starts(stage)[tile], rows), 0)
+
+    return readers, view
+
+
 def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool, program, unrolled: int,
                    staged: int, norm: Callable | None, sums_ref, totals_ref, interpret: bool):
     """A program's tokens' gradients, walked `staged` tokens a stage from its block's last and the K-1 past it
@@ -870,40 +954,24 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
     def first_of(stage):
         return last - (stage + 1) * staged + 1
 
-    def readers(stage) -> tuple[Callable, Callable]:
-        """`stage`'s reads of its inputs (with their documents) and its output gradients: its tiles' slots'
-        where staged, their copies awaited (`rings.Ring.acquire`), else global memory's."""
-        if stage_refs is None:
-            return piece.read, lambda t: channels_at(dy_ref, piece.row, t, piece.local, length)
-        (x0, d0), (x_slot, dy_slot) = starts(stage), (ring.acquire(ring.turn(stage)) for ring in stage_refs)
-        return ((lambda t: (_staged_at(x_slot, x0, t, length), piece.owner(t))),
-                lambda t: _staged_at(dy_slot, d0, t, length))
+    readers, view = _stage_reads(piece, dy_ref, stage_refs, first_of)
 
-    def starts(stage):
-        # A stage's tiles' first tokens, each tile within the row (its rows the call's tokens at most).
-        lo = first_of(stage)
-        return (jnp.clip(lo - count + 1, 0, length - stage_refs[0].block[1]),
-                jnp.clip(lo, 0, length - stage_refs[1].block[1]))
-
-    def view(tile: int, ref, columns):
-        # A tile's view (`rings.Ring.viewed`'s): its chunks of the program's channels a copy each.
-        chunks, rows, chunk = stage_refs[tile].block
-        chunked = rings.Pieces(ref.at[:, :, pl.ds(columns.start + c * chunk, chunk)] for c in range(chunks))
-        return chunked, lambda stage: (pl.ds(piece.row, 1), pl.ds(starts(stage)[tile], rows), 0)
-
-    def gradient(t, window, dy):
-        return _preactivation_gradient(piece, window, dy, kept=piece.kept(t), activation=activation,
+    def gradient(t, window, dy, *, interior: bool):
+        kept = piece.kept_inside(t) if interior else piece.kept(t)
+        return _preactivation_gradient(piece, window, dy, kept=kept, activation=activation,
                                        sums=None if norm is None else (sums_ref, row(t)), interpret=interpret)
 
-    def turn(i, carry, *, newest, read: Callable, fetch: Callable):
+    def turn(i, carry, *, newest, read: Callable, fetch: Callable, interior: bool):
+        # An interior stage's tokens (`interior`) are inside the row and the program's own: reads unclamped
+        # (`readers`) and stores unpredicated, no token's clamp, select or branch beside its products.
         held, later, owners, partial = carry
         tokens_ = [newest - i * unrolled - u for u in range(unrolled)]
         reads, dys = [read(t - count + 1) for t in tokens_], [fetch(t) for t in tokens_]
         for t, oldest, dy in zip(tokens_, reads, dys, strict=True):
             read_ = [oldest, *held]
             window = piece.window(read_)
-            grad, document = gradient(t, window, dy), read_[-1][1]
-            owned = (t < piece.start + tokens) & (t < length)
+            grad, document = gradient(t, window, dy, interior=interior), read_[-1][1]
+            owned = True if interior else (t < piece.start + tokens) & (t < length)
             # Each tap's product and a bias's gradient itself, the stage's plain sums, of the gradient kept
             # where the program owns its token: kept once, each tap's term a multiply-add into its sum, not a
             # product kept and then added.
@@ -915,16 +983,32 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
             shifted = enumerate(zip([grad, *later], [document, *owners], strict=True))
             dx = sum(((_kept(theirs == document, g) if piece.packed else g) * piece.taps[-1 - j]
                       for j, (g, theirs) in shifted), zero)
-            stored_where(dx_ref, (piece.row, t, piece.columns), dx, owned)
+            if interior:
+                scan.owned_store(dx_ref.at[piece.row, t, piece.columns], dx.astype(dx_ref.dtype))
+            else:
+                stored_where(dx_ref, (piece.row, t, piece.columns), dx, owned)
             held, later, owners = read_[:-1], [grad, *later[:-1]], [document, *owners[:-1]]
         return held, later, owners, partial
 
     def stage(index, carry):
-        read, fetch = readers(index)
-        if norm is not None:
-            norm(first=first_of(index), row=row, read=read, fetch=fetch)
-        walked = functools.partial(turn, newest=last - index * staged, read=read, fetch=fetch)
-        *carry, partial = lax.fori_loop(0, staged // unrolled, walked, carry)
+        (read, fetch), inside = readers(index)
+        newest = last - index * staged
+
+        def walked(carry, *, reads, interior: bool):
+            if norm is not None:  # its head's sums read as the walk reads (an interior stage's unclamped)
+                norm(first=first_of(index), row=row, read=reads[0], fetch=reads[1])
+            return lax.fori_loop(0, staged // unrolled, functools.partial(
+                turn, newest=newest, read=reads[0], fetch=reads[1], interior=interior), carry)
+
+        if inside is None:
+            *carry, partial = walked(carry, reads=(read, fetch), interior=False)
+        else:
+            # Interior: every token it reads inside the row, so its tiles start unclamped (`starts`), and
+            # every one it walks the program's own (the first stage's K-1 past the block are the next's).
+            interior = ((first_of(index) - count + 1 >= 0)
+                        & (newest < jnp.minimum(length, piece.start + tokens)))
+            *carry, partial = lax.cond(interior, functools.partial(walked, reads=inside, interior=True),
+                                       functools.partial(walked, reads=(read, fetch), interior=False), carry)
         # Its plain sums added into the running ones every `SUMMED` tokens and at the walk's end.
         added = (index % every == every - 1) | (index == stages - 1)
         pl.when(added)(functools.partial(_summed_into, totals_ref, partial, piece.lanes))
@@ -939,7 +1023,7 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
         feed = Feed(dict(zip(tiles, stage_refs, strict=True)), tiles, lo=jnp.int32(0), hi=jnp.int32(stages),
                     loads=jnp.ones((), bool))
         feed.primed()
-    read, _ = readers(0)
+    (read, _), _ = readers(0)
     held = [read(last - count + 2 + j) for j in range(count - 1)]
     carry = (held, [zero] * (count - 1), [jnp.int32(-2)] * (count - 1), [zero] * (count + biased))
     _summed_into(totals_ref, None, piece.lanes)
