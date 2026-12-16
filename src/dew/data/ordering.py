@@ -264,7 +264,9 @@ class Windowed(grain.DatasetIterator[Batch]):
                     # Let go as given, its place kept: a window holds its records but once, beside the next
                     # one's read a record a record given (row 17072: a 16k-record window held two).
                     given, self._window[self._pos_in_window] = self._window[self._pos_in_window], _GIVEN
-                    if self._next is not None:
+                    # The next window's records, no more than it holds (a balance's under a ramp vary).
+                    following = self._order.sized(self._window_index + 1)
+                    if self._next is not None and len(self._ahead) < following:
                         self._read_ahead(1)
                 self._pos_in_window += 1
                 if self._pos_in_window == self._held():
@@ -286,8 +288,14 @@ class Windowed(grain.DatasetIterator[Batch]):
                 raise StopIteration
 
     def get_state(self) -> Mapping[str, object]:
-        return {"parent_window_start_state": copy.deepcopy(self._parent_window_start_iter_state),
-                "window_index": self._window_index, "pos_in_window": self._pos_in_window}
+        start, given = self._parent_window_start_iter_state, self._pos_in_window
+        if (self._served is None and given and given == len(self._window) and self._next is not None
+                and self._order.sized(self._window_index) != given):
+            # A window given whole before one of another size: the next one's start, none of it given. Grain's
+            # state there is the last window's start, which a restore would read the next window's size of.
+            start, given = self._next, 0
+        return {"parent_window_start_state": copy.deepcopy(start), "window_index": self._window_index,
+                "pos_in_window": given}
 
     def __str__(self) -> str:
         return self._order.name

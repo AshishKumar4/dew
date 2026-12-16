@@ -77,7 +77,7 @@ class RampedStream(Forwarding, Cursored):
 
     def __init__(self, source: Resumable | PhasedStream, stages: Sequence[Stage], partition: DataPartition, *,
                  tail: Tail = "dropped", order_records: int | None = None, elastic: bool = False,
-                 opened: Callable[[int], Resumable] | None = None):
+                 opened: Callable[[int], Iterator[Batch]] | None = None):
         self._source, self._elastic = source, elastic
         # The read opened stepping by the ramp from the run's record its order's first stands at (none over
         # phases, which open each phase so themselves), and that record for the read open now.
@@ -176,7 +176,9 @@ class RampedStream(Forwarding, Cursored):
         if self._opened is None or (origin == self._dealt and not again):
             return
         closed(self._source)
-        self._source, self._dealt = self._opened(origin), origin
+        source = self._opened(origin)
+        assert isinstance(source, Resumable), "a loader opens the kind of read it opened where the ramp began"
+        self._source, self._dealt = source, origin
 
     def _elastic_state(self) -> bytes:
         """The elastic read's own position, the bytes its envelope is (`ramped` takes no other)."""

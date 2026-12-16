@@ -680,6 +680,23 @@ def test_a_read_shuffling_its_batches_past_a_split_credits_each_document_once_it
         assert credited(([batch] for batch in stream), LENGTHS) == len(LENGTHS)
 
 
+def test_a_ramped_read_shuffling_its_batches_past_a_split_credits_each_step_no_document_early():
+    """A memory read bounded in examples whose split rows are batched 4 and its batches shuffled, ramped from
+    2 records a step to 4 (`Ramp`), whose first steps each take half a batch: a batch's released counts sit
+    on its last real row (`dew.data.completion.BATCHES`), so the step holding that row credits them and no
+    step credits a document before its every token is given (a batch's first row carried them, which the
+    first half's step credited ahead of the second's rows)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    chain = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",)).flat_map(Split()).batch(4)
+    data = compile(chain.shuffle(3, window=2), read="memory", loading=READ, examples=len(LENGTHS))
+    with contextlib.closing(ramped(data, Ramp(start=2, increment=2, samples=8)).train(DataPartition())) as s:
+        steps = list(s)
+    assert {len(np.asarray(step["id"])) for step in steps[:4]} == {2}, steps[:4]
+    assert credited(([step] for step in steps), LENGTHS) == len(LENGTHS)
+
+
 def test_a_position_saved_under_another_completion_rule_is_refused_naming_it():
     """A read bounded in examples, split past its bound and shuffled, whose plan states how it holds each
     count until its example's every unit is drawn (`rules.completion`, `dew.data.completion.HOLDING`): a
@@ -715,18 +732,107 @@ def test_a_position_saved_under_another_completion_rule_is_refused_naming_it():
     assert "rules.completion" in refused.value.differs, refused.value.differs
 
 
-def test_a_run_counting_its_passes_counts_them_through_a_balance_unless_it_would_hold_them():
+def test_a_run_counting_its_passes_counts_them_through_a_balance_whether_it_holds_them_or_not():
     """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts them through
-    a balanced batch after a pack that keeps each document whole, whose counts travel with their own rows;
-    where a concatenating pack lays documents across rows, the balance would hold each count back until its
-    every row was drawn (`dew.data.completion.held`), which a read counting none does not, so it counts
-    none (`dew.data.bounds._placement`)."""
-    def counts(policy: str) -> bool:
+    a balanced batch after a pack that keeps each document whole, whose counts travel with their own rows,
+    and after a concatenating pack, whose counts the balance holds until each document's every row is drawn
+    (`dew.data.completion.held`): held, a count is deferred and none lost, each document credited once
+    (`dew.data.bounds._placement`; the read counted none there)."""
+    def credit(policy: str) -> int:
         packed = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",), policy=policy).repeat(1)
         data = compile(packed.batch(4, balance=WorkBalance(steps=2)), read="streamed", count_passes=True,
-                       steps=3, loading=READ)
+                       steps=100, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
-            return EXAMPLES_CONSUMED in next(stream)
+            return credited(([batch] for batch in stream), LENGTHS)
 
-    assert counts("first-fit")
-    assert not counts("concat")
+    assert credit("first-fit") == credit("concat") == len(LENGTHS)
+
+
+def plan_rules(state: bytes) -> list[dict]:
+    """The rules every plan a saved position holds names (`dew.data.plan.Plan.rules`)."""
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("rules"), dict):
+                found.append(value["rules"])
+            for held in value.values():
+                walk(held)
+        elif isinstance(value, list):
+            for held in value:
+                walk(held)
+
+    walk(json.loads(state))
+    return found
+
+
+def test_a_read_marking_its_examples_past_its_shuffle_holds_no_count_there_nor_names_the_rule():
+    """A read bounded in examples whose expansion makes the examples it counts, shuffled and then packed,
+    places its marks past the shuffle (`dew.data.bounds._one_example_until`): the shuffle's rows carry no
+    count, so it holds none (`_Build.held`, the marks not reached) and its plan names no completion rule,
+    which would refuse a position its read saved unchanged; each document is credited once."""
+    chain = (Pipeline(Memory(documents(LENGTHS))).flat_map(Split()).shuffle(3, window=8)
+             .pack(8, fields=("id",)).batch(4))
+    data = compile(chain, read="streamed", loading=READ, examples=2 * len(LENGTHS))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert len(list(itertools.islice(stream, 2))) == 2
+        rules = plan_rules(stream.get_state())
+    assert rules and all("completion" not in held for held in rules), rules
+
+
+def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
+    """A window shuffle of an order that ends, read by index, windows each pass alone and its plan names the
+    rule (`rules.windows`, `dew.data.ordering.PassWindows`); the same read filtered first reaches the shuffle
+    as a stream, whose windows are as they were, and names none, nor does a streamed read."""
+    rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
+
+    def named(chain, read: str) -> bool:
+        with contextlib.closing(compile(chain.batch(4), read=read, loading=READ).train(DataPartition())) as s:
+            assert len(list(itertools.islice(s, 2))) == 2
+            return any(held.get("windows") == "pass-remainder" for held in plan_rules(s.get_state()))
+
+    plain = Pipeline(Memory(rows_of)).shuffle(3, window=8).repeat()
+    filtered = Pipeline(Memory(rows_of)).filter(kept).shuffle(3, window=8).repeat()
+    assert named(plain, "indexed")
+    assert not named(filtered, "indexed")
+    assert not named(plain, "streamed")
+
+
+def test_an_endless_counted_read_taken_past_its_window_shuffle_releases_each_window_as_it_is_drawn():
+    """A run counting its passes over an endless memory read whose split rows a window shuffle reorders and a
+    take after it ends: the shuffle's prefix never ends, so it holds each count as its window is drawn
+    (`dew.data.completion.Completed`), not by reading its whole order first, which never ends."""
+    chain = (Pipeline(Memory(documents(LENGTHS))).repeat().pack(8, fields=("id",)).flat_map(Split())
+             .shuffle(3, window=8).take(40).batch(4))
+    data = compile(chain, read="memory", count_passes=True, steps=3, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        batches = list(itertools.islice(stream, 3))
+    assert len(batches) == 3 and all(EXAMPLES_CONSUMED in batch for batch in batches)
+
+
+def test_an_indexed_release_read_by_many_threads_at_once_gives_each_place_as_one_thread_does():
+    """An indexed order whose window shuffle holds its counts in place (`released_in_place`), its places
+    asked by many loading threads at once across its blocks: each place gives the row and the counts one
+    thread reading in order gives it, every thread on a block's table of its own (`HeldInPlace`)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import grain.python as pygrain
+
+    from dew.data.completion import ROWS, Held, released_in_place
+    from dew.data.ordering import PassWindows
+    from dew.data.pipeline import CONSUMED, REFUSED
+
+    source = [{"index": index, CONSUMED: int(index % 3 == 2), REFUSED: 0} for index in range(203)]
+
+    def order() -> pygrain.MapDataset:
+        return released_in_place(pygrain.MapDataset.source(source), lambda rows: PassWindows(rows, 8, 5),
+                                 Held(None), ROWS, block=8)
+
+    alone = [order()[index] for index in range(len(source))]
+    shared = order()
+    places = [index for _ in range(20) for index in range(0, len(source), 7)]
+    with ThreadPoolExecutor(8) as threads:
+        given = list(threads.map(lambda index: (index, shared[index]), places))
+    assert all(row == alone[index] for index, row in given)
+
+

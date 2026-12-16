@@ -1602,6 +1602,8 @@ class PhasedStream(Cursored):
         self._ends: list[int | None] = ends[:-1]
         self._open = [open_phase for open_phase, _ in phases]
         self._streams: dict[int, GlobalReader] = {}
+        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_dealt`).
+        self._ramp: tuple[Stage, ...] = ()
         for index in range(len(phases) if tokens is None else 1):
             self._stream(index)
         self._records = 0
@@ -1614,8 +1616,6 @@ class PhasedStream(Cursored):
         # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
         self._steps = None if steps is None else tuple(steps)
         self._ramped = False
-        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_dealt`).
-        self._ramp: tuple[Stage, ...] = ()
         # The records the last phase's order holds, opened past the ends of the phases before it, where it
         # ends (`order_end`): read once a ramp fixes those ends (`ramp`); None where it runs on.
         self._order_records = order_records

@@ -214,14 +214,17 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
 
     def record(self, index: int) -> Item | None:
         number = self._dealing.holding(index)
-        if self._window is None or self._window[0] != number:
+        # One snapshot of a window's order: loading threads ask items of other windows at once.
+        dealt = self._window
+        if dealt is None or dealt[0] != number:
             start, size, batch = self._dealing.window(number)
             held = range(start, min(start + size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._window = number, start, balanced_order(works, batch, self._balance, number,
-                                                         shares=self._shares, shards=self._shards)
-        _, start, order = self._window
+            dealt = number, start, balanced_order(works, batch, self._balance, number,
+                                                  shares=self._shares, shards=self._shards)
+            self._window = dealt
+        _, start, order = dealt
         return self._given[start + order[index - start]]
 
 

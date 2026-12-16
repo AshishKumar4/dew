@@ -34,7 +34,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import integer, integers, json_value, listed, record
-from dew.batch import DRAWS, EXAMPLES_CONSUMED, Batch, Draws
+from dew.batch import DRAWS, EXAMPLES_CONSUMED, VALID_ROWS, Batch, Draws
 from dew.data.dataset import IndexedRows
 from dew.data.pipeline import (
     CONSUMED,
@@ -168,12 +168,34 @@ class _Units:
             return released
         released = dict(unit)
         if EXAMPLES_CONSUMED in unit:
+            # On the batch's last real row, which a step that cuts the batch (a ramp's) delivers last.
             column = np.zeros_like(np.asarray(unit[EXAMPLES_CONSUMED]))
-            column.reshape(-1)[:1] = consumed
+            real = np.flatnonzero(np.asarray(unit.get(VALID_ROWS, np.ones(len(column), bool)), bool))
+            column[real[-1] if len(real) else len(column) - 1] = consumed
             released[EXAMPLES_CONSUMED] = column
         if DRAWS in unit or drawn:
             released[DRAWS] = Draws(tuple(drawn))
         return released
+
+    def facts(self, unit: Batch) -> _Facts:
+        """What a table of releases keeps of `unit` (`_tabled`): its counts and whether it counts members or
+        draws, none of its payload."""
+        consumed, refused, members, drawn = self.counts(unit)
+        return _Facts(consumed, refused, dict(members), tuple(drawn), MEMBERS in unit,
+                      DRAWN in unit or DRAWS in unit)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Facts:
+    """A unit's counts as a table of releases keeps them (`_Units.facts`): consumed, refused, a mixture's by
+    member, its draws, and whether it counts members (`counted`) or draws (`drawing`)."""
+
+    consumed: int
+    refused: int
+    members: Members
+    drawn: Drawn
+    counted: bool
+    drawing: bool
 
 
 ROWS, BATCHES = _Units(batches=False), _Units(batches=True)
@@ -357,13 +379,13 @@ def released(numbered: Numbered, window: int | None, seed: int, units: _Units = 
     numbers, which depend on its seed and how many it draws and not on what they are, place each unit: a
     unit's counts are released with the unit drawn where its span's last unit is (`_tabled`). No position
     holds more than the shuffle's own."""
-    spans = [(integer(row[UNIT], "a unit's place"), integer(row[SINCE], "a unit's first unit"), row)
-             for row in (record(held, "a numbered unit") for held in numbered)]
+    spans = [(integer(row[UNIT], "a unit's place"), integer(row[SINCE], "a unit's first unit"),
+              units.facts(row)) for row in (record(held, "a numbered unit") for held in numbered)]
     count = len(spans)
     size = window or max(count, 1)
     drawn = np.fromiter(gx.WindowShuffleIterDataset(pygrain.MapDataset.range(count).to_iter_dataset(),
                                                     window_size=size, seed=seed), np.int64, count)
-    table = _tabled(spans, drawn, units)
+    table = _tabled(spans, drawn)
     return gx.WindowShuffleIterDataset(numbered, window_size=size, seed=seed).map(_Release(table, units))
 
 
@@ -412,10 +434,13 @@ class HeldInPlace(IndexedRows[Batch]):
         epoch, local = divmod(index, size) if size != sys.maxsize else (0, index)
         first, places = self._blocks(local)
         start = epoch * size + first
-        if self._table is None or self._table[0] != start:
+        # One snapshot of a block's table: loading threads ask places of other blocks at once.
+        held = self._table
+        if held is None or held[0] != start:
             count = places if size == sys.maxsize else min(places, size - first)
-            self._table = start, *self._tabled(start, first, count)
-        _, drawn, table = self._table
+            held = start, *self._tabled(start, first, count)
+            self._table = held
+        _, drawn, table = held
         unit = int(drawn[local - first])
         return table.on(unit, record(self._rows[start + unit], "a unit of an indexed order"), self._units)
 
@@ -429,14 +454,13 @@ class HeldInPlace(IndexedRows[Batch]):
         drawn = (drawn if size == sys.maxsize else drawn % size) - first
         spans, counted = [], None
         for unit in range(count):
-            row = record(self._rows[start + unit], "a unit of an indexed order")
-            consumed, refused, *_ = self._units.counts(row)
+            facts = self._units.facts(record(self._rows[start + unit], "a unit of an indexed order"))
             since = unit
-            if consumed or refused:
+            if facts.consumed or facts.refused:
                 since = 0 if counted is None else _since(counted, self._hold.reach)
                 counted = unit
-            spans.append((unit, since, row))
-        return drawn, _tabled(spans, drawn, self._units)
+            spans.append((unit, since, facts))
+        return drawn, _tabled(spans, drawn)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -458,11 +482,11 @@ class _Table:
                         self.draws.get(unit, ()), counted=self.counted, drawing=self.drawing)
 
 
-def _tabled(spans: Sequence[tuple[int, int, Batch]], drawn: np.ndarray, units: _Units) -> _Table:
+def _tabled(spans: Sequence[tuple[int, int, _Facts]], drawn: np.ndarray) -> _Table:
     """The counts each unit's draw releases, `spans` each unit's place, the first unit of its span and its
-    contents, in their order, and `drawn` the unit each place draws: a unit's counts released with the unit
-    drawn latest of its span. The spans' first units never fall back (`Numbered`), so the units still in the
-    latest span are kept by falling place."""
+    counts (`_Units.facts`, none of its payload), in their order, and `drawn` the unit each place draws: a
+    unit's counts released with the unit drawn latest of its span. The spans' first units never fall back
+    (`Numbered`), so the units still in the latest span are kept by falling place."""
     count = len(spans)
     place_of = np.empty(count, np.int64)
     place_of[drawn] = np.arange(count)
@@ -471,9 +495,9 @@ def _tabled(spans: Sequence[tuple[int, int, Batch]], drawn: np.ndarray, units: _
     draws: dict[int, Drawn] = {}
     counted = drawing = False
     latest: collections.deque[int] = collections.deque()
-    for unit, since, row in spans:
-        consumed, refused, members, unit_draws = units.counts(row)
-        counted, drawing = counted or MEMBERS in row, drawing or DRAWN in row or DRAWS in row
+    for unit, since, facts in spans:
+        consumed, refused, members, unit_draws = facts.consumed, facts.refused, facts.members, facts.drawn
+        counted, drawing = counted or facts.counted, drawing or facts.drawing
         while latest and place_of[latest[-1]] <= place_of[unit]:
             latest.pop()
         latest.append(unit)
