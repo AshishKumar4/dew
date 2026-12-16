@@ -2039,7 +2039,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
-            unpriced = False
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2047,13 +2046,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                             target=target).products_overlap else cost.Serial()
                       for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
-            total = 0.0
-            for dq, work, programs, held, warps in found:
-                resident = residency[dq] if held is None else max(1, min(residency[dq], held))
-                total += cost.launch_seconds(work, programs, target, resident=resident,
-                                             warps=warps, serial=serial[dq])
-                unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
-                            or bool(cost.spanned(work, latency)[1]))
+            unpriced = any(any(any(cost.units(work, at)[1]) for at in rates) or cost.spanned(work, latency)[1]
+                           for _, work, *_ in found)
+            total = sum(cost.launch_seconds(work, programs, target, warps=warps, serial=serial[dq], resident=(
+                residency[dq] if held is None else max(1, min(residency[dq], held))))
+                for dq, work, programs, held, warps in found)
+            if not self.query_only:
+                total += dkv_launch.summed_heads_seconds(config.dkv, self.score_kinds, *map(
+                    ba.arguments.get, ("query", "key", "value")), target, fused=config.fused)
         return 2 if _over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
