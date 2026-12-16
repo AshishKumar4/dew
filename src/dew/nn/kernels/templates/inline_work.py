@@ -215,21 +215,21 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
     # An array operand's words are runtime data (a top-k row's keys, its threshold); in a layout spreading it
     # over the lanes, each lane's own, which its stand-in, a splat of one argument, would hold alike on every
     # lane: data its lanes hold apart.
-    data = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
-            if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)]
-    apart = [at for at in data
+    data_places = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
+                   if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)]
+    apart = [at for at in data_places
              if not isinstance(mgpu_layout(arg_types[at]), fragmented_array.WGSplatFragLayout)]
-    return _walked(capability, types, build, warp, data=data, apart=apart)
+    return _walked(capability, types, build, warp, data_places=data_places, apart=apart)
 
 
 def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
-            warp: int | None, origins: Mapping[int, int] | None = None, *, data: Sequence[int] = (),
+            warp: int | None, origins: Mapping[int, int] | None = None, *, data_places: Sequence[int] = (),
             apart: Sequence[int] = ()) -> Work:
     """The code `build` emits into a scratch module's function of `types`' arguments for `capability`
     (Mosaic GPU's dialect registered, the module's architecture its), walked over a warpgroup's lanes, or
     `warp`'s alone where a warp's role runs it (`_Lanes`); each device buffer argument at `origins` (its
     place among them) a view whose first element lies that many elements past a sector's start; each argument
-    at `data` runtime data (`_Lanes.data`), at `apart` data its lanes hold apart (`_Lanes.varying`)."""
+    at `data_places` runtime data (`_Lanes.data`), at `apart` data its lanes hold apart (`_Lanes.varying`)."""
     with jax_mlir.make_ir_context() as context, ir.Location.unknown():
         from jaxlib.mosaic.python import mosaic_gpu as dialect
 
@@ -249,7 +249,7 @@ def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callab
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
         lanes = _Lanes(aligned=origins is not None)
-        lanes.data.update(block.arguments[at] for at in data)
+        lanes.data.update(block.arguments[at] for at in data_places)
         lanes.varying.update(block.arguments[at] for at in apart)
         for at, elements in (origins or {}).items():
             if elements:
