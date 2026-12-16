@@ -267,10 +267,11 @@ class Closeable(Protocol):
     def close(self) -> None: ...
 
 
-def closed(stream: Iterator[Batch] | None) -> None:
-    """`stream` closed where it holds resources a stopped run must release (`Closeable`); nothing else."""
-    if isinstance(stream, Closeable):
-        stream.close()
+def closed[Held](held: Held) -> None:
+    """`held` (a stream, a source, a reader) closed where it holds resources a stopped run must release
+    (`Closeable`); nothing else."""
+    if isinstance(held, Closeable):
+        held.close()
 
 
 @runtime_checkable
