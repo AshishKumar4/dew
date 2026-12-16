@@ -133,6 +133,34 @@ FEATURES = 256
 quarter of its columns and whole column units (`grouped_matmul.MosaicGmm._replays`), at 256 columns."""
 
 
+def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_own():
+    """A hyper-connection read's down projection (256 wide) beside its inject (4 wide, no whole column tile
+    of the template's): each matrix padded to its own whole column tiles, one launch runs both side by side,
+    each output its own matrix's columns; small integers keep every product and sum exact, its value and its
+    rows' and matrices' gradients the products apart."""
+    draw = np.random.default_rng(16994)
+    x = jnp.asarray(draw.integers(-2, 3, (128, FEATURES)), jnp.bfloat16)
+    down, inject = (jnp.asarray(draw.integers(-2, 3, (FEATURES, width)), jnp.bfloat16) for width in (256, 4))
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (128, width)), jnp.float32) for width in (256, 4))
+
+    def together(x, down, inject):
+        return gemm.gemm(x, down, beside=(inject,), out_dtype=jnp.float32, interpret_on_cpu=True)
+
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        outs, pull = jax.vjp(together, x, down, inject)
+        dx, ddown, dinject = pull(cotangents)
+    assert any(isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)
+               and len(observed.arguments.arguments.get("beside") or ()) == 1
+               for observed in launches), launches
+    wide = [np.asarray(each, np.float32) for each in (x, down, inject)]
+    for got, want in ((outs[0], wide[0] @ wide[1]), (outs[1], wide[0] @ wide[2]),
+                      (dx, cotangents[0] @ wide[1].T + cotangents[1] @ wide[2].T),
+                      (ddown, wide[0].T @ cotangents[0]), (dinject, wide[0].T @ cotangents[1])):
+        # Each exact sum rounded once to its output's dtype (a bf16 operand's gradient's).
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(jnp.asarray(want).astype(got.dtype)))
+
+
 def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
     """Host arrays (a GPU tier's prepare computes on no device); each product's sums and the total
     (2^127) fit float32; one running sum over the joined contraction hits 2^128 at the key's first step."""
@@ -347,8 +375,9 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
 @runs("sm90")
 @pytest.mark.parametrize("width", [256, 200], ids=["whole column tiles", "padded columns"])
 def test_a_pairs_kernel_gradients_take_one_launch_where_their_cotangents_sit_side_by_side(width):
-    """`gemm`'s `_gradients_together`, the rows read once; at 200 columns each pads its own launch
-    (`beside.refusal`, not raised: `gemm_route._mosaic_route`'s optional form); small integers exact."""
+    """`gemm`'s `_gradients_together`, the rows read once, at whole column tiles and at 200 columns alike,
+    each cotangent padded to its own whole tiles in the one launch (`grouped_mosaic._beside_widths`); small
+    integers exact."""
     draw = np.random.default_rng(1958)
     x = jnp.asarray(draw.integers(-2, 3, (256, 128)), jnp.bfloat16)
     gate, up = (jnp.asarray(draw.integers(-2, 3, (128, width)), jnp.bfloat16) for _ in range(2))
@@ -368,7 +397,7 @@ def test_a_pairs_kernel_gradients_take_one_launch_where_their_cotangents_sit_sid
     # Every branch traces (`xla_products.dispatched`), so the products apart trace beside the launch taken.
     besides = {len(seen.arguments.arguments.get("beside") or ()) for seen in launches
                if isinstance(seen.op, grouped_matmul.MosaicTgmm)}
-    assert besides and (1 in besides) == (width % 128 == 0), besides
+    assert 1 in besides, besides
     with generation.assumed("sm90"):
         want = gradients("xla")
     for found, expected in zip(got, want, strict=True):

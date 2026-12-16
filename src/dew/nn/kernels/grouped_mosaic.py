@@ -105,6 +105,34 @@ def _matrix_extents(ba) -> tuple[int, int]:
     depth, width = (kernel.shape[2], kernel.shape[1]) if transposed else kernel.shape[1:]
     return depth, width + sum(each.shape[1 if transposed else 2] for each in ba.arguments.get('beside') or ())
 
+def _part(axis) -> str:
+    """The axis a padded extent's key is of: a matrix's own width beside others' (`('width', part)`, `beside`)
+    is a width, padded in its units."""
+    return axis[0] if isinstance(axis, tuple) else axis
+
+
+def _width(extents: Extents, default: int) -> int:
+    """A call's width among its padded `extents`: its own, else its matrices' side by side together (each
+    `('width', part)`), else `default`."""
+    if 'width' in extents:
+        return extents['width']
+    parts = [extent for axis, extent in extents.items() if isinstance(axis, tuple)]
+    return sum(parts) if parts else default
+
+
+def _beside_widths(widths: tuple[int, ...], config: tiling.Tiles, dtype, target) -> tuple[int, ...]:
+    """Matrices side by side of `widths` as a launch at `config` runs them: each padded to whole column tiles
+    of its own (`pricing.tile_columns`), so no tile reads or stores another's columns (`beside.refusal`)."""
+    from .templates.gemm import pricing
+
+    columns = pricing.tile_columns(config, pricing.family_of(config, dtype, target))
+    return tuple(axes.whole(width, columns) for width in widths)
+
+
+Extents = dict[str | tuple[str, int], int]
+"""A call's padded extents (`_padded_extents`), by axis: its depth and width, or each matrix's own width
+beside others' (`('width', part)`)."""
+
 _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict | tuple"]
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
 
@@ -1180,13 +1208,18 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return type(ba)(ba.op, {**ba.arguments, **padded})
 
     def _aligned_extents(self, ba, family: mosaic.Family, target, *, config: tiling.Tiles | None
-                         ) -> tuple[dict[str, int], dict[str, int]]:
+                         ) -> tuple[Extents, Extents]:
         """The call's depth and width (`_padded_extents`) and the extents `_aligned` pads to (also used
         to size split partials in `MosaicGmm._slice_bytes`): in whole units of `family`'s tiles unless
         `config` runs the last step or column tile partial (`_partial_axes`); every axis whole given no
         tile (`_aligned`'s).
         Chained products' depths run as bound."""
         extents, whole = self._whole_extents(ba, family)
+        if config is not None and (parts := [axis for axis in extents if isinstance(axis, tuple)]):
+            # Matrices side by side each its own width in whole column tiles of `config`'s (`_beside_widths`).
+            padded = _beside_widths(tuple(whole[axis] for axis in parts), config, self._operand_dtype(ba),
+                                    target)
+            whole = {**whole, **dict(zip(parts, padded, strict=True))}
         if ba.arguments.get('chained'):
             # Chained products meet at whole steps (`chained_refusal`): their depths run as bound, neither
             # padded nor partial, so selection and the launch judge the same operands (a first
@@ -1195,11 +1228,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if whole == extents or config is None:
             return extents, whole
         depth_partial, width_partial = self._partial_axes(ba, family, target, config)
-        partial = {'depth': depth_partial, 'width': width_partial}
+        partial: dict[str | tuple[str, int], bool] = {'depth': depth_partial, 'width': width_partial}
         return extents, {axis: extent if partial.get(axis) else whole[axis]
                          for axis, extent in extents.items()}
 
-    def _whole_extents(self, ba, family: mosaic.Family) -> tuple[dict[str, int], dict[str, int]]:
+    def _whole_extents(self, ba, family: mosaic.Family) -> tuple[Extents, Extents]:
         """The call's depth and width (`_padded_extents`) and each in whole units of `family`'s tiles, as
         `_aligned` pads them: its depth to the least step (`_depth_unit`), its width to whole column units
         and whole units of the call's column vectors (`_vector_units`: an mma.sync bias's 64, where its
@@ -1212,7 +1245,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if self.BLOCK_SCALED:
             units = {axis: math.lcm(unit, mosaic_sm100.BLOCK_SCALED_COLUMNS) for axis, unit in units.items()}
         extents = self._padded_extents(ba)
-        return extents, {axis: axes.whole(extent, units[axis]) for axis, extent in extents.items()}
+        return extents, {axis: axes.whole(extent, units[_part(axis)]) for axis, extent in extents.items()}
 
     def _partial_axes(self, ba, family: mosaic.Family, target, config: tiling.Tiles) -> tuple[bool, bool]:
         """Whether `config` runs the call's last step and column tile partial rather than padded
@@ -1225,7 +1258,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The unit the call's depth takes (`_aligned`)."""
 
     @abc.abstractmethod
-    def _padded_extents(self, ba) -> dict[str, int]:
+    def _padded_extents(self, ba) -> Extents:
         """The call's depth and width, as `_aligned` pads them."""
 
     @abc.abstractmethod
@@ -1545,14 +1578,23 @@ class MosaicGmm(_Mosaic):
         return type(aligned)(aligned.op, {**aligned.arguments, 'hooks': masked, 'prologue_operands': (
             *aligned.arguments['prologue_operands'], valid)})
 
-    def _padded_extents(self, ba) -> dict[str, int]:
+    def _padded_extents(self, ba) -> Extents:
         # A packed or step-scaled matrix's layout is its own: such a call is not padded. A block-scaled one's
         # codes are, their scales' tiles padded alike (`_whole_extents`).
         if self._scaled and not self.BLOCK_SCALED:
             return {}
         depth, width = _matrix_extents(ba)
-        # Matrices side by side are each whole column tiles (`_takes_beside`): their depth alone padded.
-        return {'depth': depth} if ba.arguments.get('beside') else {'depth': depth, 'width': width}
+        if ba.arguments.get('beside'):
+            # Matrices side by side each its own width (`_beside_widths`), their depth the call's.
+            return {'depth': depth, **{('width', at): each for at, each in enumerate(self._widths(ba))}}
+        return {'depth': depth, 'width': width}
+
+    @staticmethod
+    def _widths(ba) -> tuple[int, ...]:
+        """The widths of the call's matrix and of each matrix side by side with it (`gmm_call`'s `beside`), as
+        each lies (`trans_rhs`'s `[width, depth]`)."""
+        dim = 1 if ba.arguments['trans_rhs'] else 2
+        return tuple(each.shape[dim] for each in (ba.arguments['kernel'], *ba.arguments['beside']))
 
     def _padded_dims(self, ba) -> list[_PaddedArgument]:
         matrix = {1: 'width', 2: 'depth'} if ba.arguments['trans_rhs'] else {1: 'depth', 2: 'width'}
@@ -1568,10 +1610,13 @@ class MosaicGmm(_Mosaic):
         if ba.arguments.get('joined') is not None:
             dims.append(('joined', ba.arguments['joined'], {1: 'depth'}))
         if ba.arguments.get('beside'):
-            # Each matrix side by side its depth alone, as the kernel's (`_padded_extents`).
-            depth = {dim: axis for dim, axis in matrix.items() if axis == 'depth'}
-            dims = [(name, value, depth if name == 'kernel' else each) for name, value, each in dims]
-            dims.append(('beside', ba.arguments['beside'], (depth,) * len(ba.arguments['beside'])))
+            # Each matrix side by side its depth the call's and its width its own (`_padded_extents`).
+            def part(at: int) -> dict:
+                return {dim: ('width', at) if axis == 'width' else axis for dim, axis in matrix.items()}
+
+            dims = [(name, value, part(0) if name == 'kernel' else each) for name, value, each in dims]
+            dims.append(('beside', ba.arguments['beside'],
+                         tuple(part(at) for at in range(1, 1 + len(ba.arguments['beside'])))))
         if ba.arguments.get('chained'):
             # Each product's matrix its width padded as the kernel's; their depths whole steps (`legal`).
             width = {dim: axis for dim, axis in matrix.items() if axis == 'width'}
@@ -1658,7 +1703,7 @@ class MosaicGmm(_Mosaic):
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
             # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
-            depth, width = depth if chained else whole.get('depth', depth), whole.get('width', width)
+            depth, width = depth if chained else whole.get('depth', depth), _width(whole, width)
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
@@ -1735,9 +1780,7 @@ class MosaicGmm(_Mosaic):
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         width = _matrix_extents(ba)[1]
         if layouts := self._families(ba, target):
-            launched = self._aligned_extents(ba, layouts[0], target, config=config)[1]
-            if 'width' in launched:
-                width = launched['width']
+            width = _width(self._aligned_extents(ba, layouts[0], target, config=config)[1], width)
         if ba.arguments.get('scatter') is not None and not config.swapped:
             # A scattered launch declares its partials at the product's rows, unwalked
             # (`mosaic_gpu._declared`'s `stored`).
@@ -1950,8 +1993,8 @@ class MosaicGmm(_Mosaic):
         from .templates.gemm import beside, pricing
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
-        widths = tuple(each.shape[1 if arguments['trans_rhs'] else 2]
-                       for each in (arguments['kernel'], *arguments['beside']))
+        # Each width as the launch pads it (`_aligned_extents`).
+        widths = _beside_widths(self._widths(ba), config, self._operand_dtype(ba), target)
         parts = (hooks.prologue, hooks.epilogue, arguments.get('paired'), arguments.get('joined'),
                  arguments.get('gather'), arguments.get('scatter'), config.swapped or None,
                  self._scaled or None)
@@ -2009,7 +2052,9 @@ class MosaicGmm(_Mosaic):
                                              formats={**formats, **self._stated(bound, config, target)},
                                              target=target)
         if beside:
-            return out, residuals  # their columns unpadded (`_padded_extents`)
+            # Each matrix's output its own columns, padded to whole tiles as the launch ran it.
+            widths = (width, *(each.shape[1 if trans_rhs else 2] for each in beside))
+            return tuple(each[:, :own] for each, own in zip(out, widths, strict=True)), residuals
         if hooks.out_forms:
             from .templates.gemm import quantized
 
