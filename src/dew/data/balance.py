@@ -31,7 +31,7 @@ from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch, token_fields, token_
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
-from dew.data.ordering import Windowed, WindowOrder
+from dew.data.ordering import Placed, Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
 from dew.data.staging import Stage
 
@@ -191,7 +191,7 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
         return Windowed(self._rows.__iter__(), self._order)
 
 
-class WorkBalancedRows[Item](IndexedRows[Item]):
+class WorkBalancedRows[Item](Placed[Item]):
     """A global order's `given` items, each window of `balance.steps` steps where `dealing` places it (over
     `shares` shares, each cutting every `shares`-th, of `shards` row shards each) given in the balanced order
     of the `rows` at their places (`balanced_order`), each row's work read along `field`: the order's rows
@@ -210,7 +210,7 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
     def __len__(self) -> int:
         return len(self._given)
 
-    def record(self, index: int) -> Item | None:
+    def placed(self, index: int) -> int:
         number = self._dealing.holding(index)
         # One snapshot of a window's order: loading threads ask items of other windows at once.
         dealt = self._window
@@ -223,7 +223,7 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
                                                   shares=self._shares, shards=self._shards)
             self._window = dealt
         _, start, order = dealt
-        return self._given[start + order[index - start]]
+        return start + order[index - start]
 
 
 class Filled(IndexedRows[Batch]):
@@ -256,7 +256,7 @@ class Filled(IndexedRows[Batch]):
         return marked
 
 
-class Delivered[Item](IndexedRows[Item]):
+class Delivered[Item](Placed[Item]):
     """`rows`, whole batches of `size` (`Filled`), in the order the stages after their batch deliver them,
     row by row: `order`, each delivered batch's place among the batches `rows` make (a shuffle's, a slice's,
     a take's, a repeat's draws of them), as many rows as its batches hold, without end where it has none. A
@@ -270,9 +270,9 @@ class Delivered[Item](IndexedRows[Item]):
         batches = len(self._order)
         return sys.maxsize if batches == sys.maxsize else batches * self._size
 
-    def record(self, index: int) -> Item | None:
+    def placed(self, index: int) -> int:
         slot, place = divmod(index, self._size)
-        return self._rows[int(np.asarray(self._order[slot])) * self._size + place]
+        return int(np.asarray(self._order[slot])) * self._size + place
 
 
 def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: int) -> pygrain.MapDataset:

@@ -13,9 +13,10 @@ import functools
 import itertools
 import threading
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import ClassVar
 
+import grain.experimental as gx
 import grain.python as grain
 import numpy as np
 
@@ -26,7 +27,28 @@ from dew.data.plan import WINDOWS
 from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
-class BlockShuffle(IndexedRows[Batch]):
+class Placed[Row](IndexedRows[Row]):
+    """Its rows, its first parent's, at other places, each of its places one of theirs (`placed`): a shuffle,
+    a cut, an order of delivery. As Grain's own reorders state theirs, its rows' spec is theirs
+    (`grain.experimental.get_element_spec`, which a `Pipeline.grain` step reads) and a batched read reads
+    theirs at once (`_getitems`)."""
+
+    @abc.abstractmethod
+    def placed(self, index: int) -> int:
+        """The place among its rows of its `index`th."""
+
+    def record(self, index: int) -> Row | None:
+        return self.parents[0][self.placed(index)]
+
+    def _getitems(self, indices: Sequence[int]) -> Sequence[Row | None]:
+        return self.parents[0]._getitems([self.placed(index) for index in indices])
+
+    @property
+    def _element_spec(self) -> object:
+        return gx.get_element_spec(self.parents[0])
+
+
+class BlockShuffle(Placed[Batch]):
     def __init__(self, parent: grain.MapDataset[Batch], sizes: tuple[int, ...], block: int, seed: int):
         super().__init__(parent)
         if not sizes or any(size < 0 for size in sizes) or sum(sizes) == 0:
@@ -66,7 +88,7 @@ class BlockShuffle(IndexedRows[Batch]):
                     self._epochs = {**dict(list(self._epochs.items())[-1:]), epoch: cached}
         return cached
 
-    def index(self, index: int) -> int:
+    def placed(self, index: int) -> int:
         epoch, position = divmod(index, self._total)
         order, blocks = self._epoch(epoch)
         block, place = blocks.locate(position)
@@ -81,11 +103,8 @@ class BlockShuffle(IndexedRows[Batch]):
             offset -= self._sizes[member]
         raise RuntimeError("physical shard block does not cover its record index")
 
-    def record(self, index: int) -> Batch | None:
-        return self._rows[self.index(index)]
 
-
-class PassWindows(IndexedRows[Batch]):
+class PassWindows(Placed[Batch]):
     """`parent`, an indexed order, shuffled within windows of `window` places, each pass's own: a pass's last
     window holds its remainder, so each pass of a finite order draws each of its rows once. Each window draws
     as Grain's window shuffle does (window k's places by `index_shuffle` under `seed + k`, four rounds), its
@@ -105,14 +124,13 @@ class PassWindows(IndexedRows[Batch]):
     def __len__(self) -> int:
         return len(self._rows)
 
-    def record(self, index: int) -> Batch | None:
+    def placed(self, index: int) -> int:
         size = len(self._rows)
         passes, place = divmod(index, size)
         number, offset = divmod(place, self._window)
         start = number * self._window
         seed = self._seed + passes * self._windows + number
-        drawn = permuted(offset, min(self._window, size - start) - 1, seed)
-        return self._rows[passes * size + start + drawn]
+        return passes * size + start + permuted(offset, min(self._window, size - start) - 1, seed)
 
 
 class WindowOrder(abc.ABC):
@@ -491,7 +509,7 @@ class Places:
         return low
 
 
-class Skipping(IndexedRows[Batch]):
+class Skipping(Placed[Batch]):
     """`rows`, the places of a corpus from `start` on, with the places `skipped` left out, its `index`th row
     the `index`th of `rows` that is not among them: a corpus a phase of a global order continues past the
     places the run trained already (`dew.data.lowering._Build.skipped`), each counted by its rank among them,
@@ -505,6 +523,6 @@ class Skipping(IndexedRows[Batch]):
         end = self._start + len(self._rows)
         return len(self._rows) - (self._skipped.below(end) - self._skipped.below(self._start))
 
-    def record(self, index: int) -> Batch | None:
+    def placed(self, index: int) -> int:
         # The place before which `index + 1` places from `start` are not skipped is the one past it.
-        return self._rows[self._skipped.free(self._start, index + 1) - 1 - self._start]
+        return self._skipped.free(self._start, index + 1) - 1 - self._start

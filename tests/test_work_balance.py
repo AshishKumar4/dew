@@ -6,6 +6,7 @@ import functools
 import itertools
 import json
 
+import grain.python as pygrain
 import jax
 import numpy as np
 import pytest
@@ -1087,6 +1088,86 @@ def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_t
         # The position as this read names it, or as an earlier Dew saved it where they are alike.
         running.set_state(json.dumps(named(json.loads(state), drawn)).encode())
         assert indices(running, 6) == whole[2:]
+
+
+def test_a_phased_read_refusing_a_later_phases_windows_reads_on_in_the_phase_it_stands_in():
+    """A run of two phases, the second's window shuffle drawing windows of its own (`rules.windows`), one
+    step into the first and asked to restore a position in the second named by an earlier Dew (no windows
+    rule): the second phase's reader refuses it (`dew.data.plan.lowered_alike`), and the run reads on from
+    its own step, its first phase's reader never moved to the end the position gave it (row 17196: each phase
+    took its saved place as it was compared, the first's before the second refused)."""
+    from dew.data import Phase as DataPhase, Steps, phases
+    from dew.data.plan import PlanChanged
+
+    def corpus(first: int) -> list[dict]:
+        return [{"index": np.asarray(index), "text": np.ones(8, np.int32)}
+                for index in range(first, first + 20)]
+
+    data = compile(phases(DataPhase(Pipeline(Memory(corpus(0)), name="a").repeat().batch(4), Steps(2)),
+                          DataPhase(Pipeline(Memory(corpus(100)), name="b").shuffle(3, window=8).repeat()
+                                    .batch(4))), read="indexed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = indices(stream, 5)
+    with contextlib.closing(data.train(DataPartition())) as saving:
+        assert indices(saving, 3) == whole[:3]
+        state = saving.get_state()
+    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(state))
+
+    def earlier(value):
+        if isinstance(value, dict):
+            rules = value.get("rules")
+            if isinstance(rules, dict) and "identity" in rules:
+                value = {**value, "rules": {name: rule for name, rule in rules.items() if name != "windows"}}
+            return {name: earlier(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [earlier(held) for held in value]
+        return value
+
+    with contextlib.closing(data.train(DataPartition())) as running:
+        assert indices(running, 1) == whole[:1]
+        with pytest.raises(PlanChanged) as why:
+            running.set_state(json.dumps(earlier(json.loads(state))).encode())
+        assert "rules.windows" in why.value.differs, why.value.differs
+        assert indices(running, 4) == whole[1:]
+
+
+class Stated(pygrain.MapDataset):
+    """Rows of `count` records whose source states their spec, as an indexed source that exposes one does."""
+
+    def __init__(self, count: int):
+        super().__init__()
+        self._count = count
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __getitem__(self, index):
+        return {"index": np.asarray(index % self._count, np.int64)}
+
+    @property
+    def _element_spec(self) -> object:
+        return {"index": jax.ShapeDtypeStruct((), np.int64)}
+
+
+@pytest.mark.parametrize("kind", ["windows", "skipping", "delivered"])
+def test_a_reorder_by_index_states_its_rows_spec_and_reads_them_batched(kind):
+    """An order an indexed read draws its rows in (`dew.data.ordering.Placed`: a window shuffle's windows of
+    their own, a phase's skips, a balance's order of delivery), over rows whose source states their spec: its
+    spec is theirs (`grain.experimental.get_element_spec`, which a `Pipeline.grain` step reads), and a
+    batched read gives the rows a read by each index does (row 17198: the window shuffle stated none)."""
+    import grain.experimental as gx
+
+    from dew.data.balance import Delivered
+    from dew.data.ordering import PassWindows, Places, Skipping
+
+    rows = Stated(20)
+    placed = {"windows": lambda: PassWindows(rows, 8, 3),
+              "skipping": lambda: Skipping(rows, 0, Places.of([(2, 5)])),
+              "delivered": lambda: Delivered(rows, pygrain.MapDataset.range(5).seed(1).shuffle(), 4)}[kind]()
+    assert gx.get_element_spec(placed) == gx.get_element_spec(rows)
+    batched = [int(row["index"]) for row in placed._getitems(list(range(len(placed))))]
+    assert batched == [int(placed[index]["index"]) for index in range(len(placed))]
+    assert len(set(batched)) == len(placed)
 
 
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
