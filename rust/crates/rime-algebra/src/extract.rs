@@ -1445,7 +1445,7 @@ impl FlatGraphCosts {
             }
             i += 1;
         }
-        Ordering::Equal
+        a.cmp(&b)
     }
 
     /// Evaluates exact order-independent deduplicated level values directly into `out_vals`
@@ -1523,6 +1523,51 @@ impl FlatGraphCosts {
     }
 }
 
+fn sift_down_nodes(slice: &mut [usize], mut root: usize, end: usize, flat: &FlatGraphCosts) {
+    while root * 2 + 1 < end {
+        let left = root * 2 + 1;
+        let mut swap = root;
+        if flat.cmp_nodes(slice[swap], slice[left]) == Ordering::Less {
+            swap = left;
+        }
+        let right = left + 1;
+        if right < end && flat.cmp_nodes(slice[swap], slice[right]) == Ordering::Less {
+            swap = right;
+        }
+        if swap == root {
+            return;
+        }
+        slice.swap(root, swap);
+        root = swap;
+    }
+}
+
+/// Deterministic in-place `O(k log k)` heapsort for e-class candidate ordering (zero heap
+/// allocations, zero `driftsort` pointer code, Aeneas/Kani-clean).
+fn heapsort_nodes(slice: &mut [usize], flat: &FlatGraphCosts) {
+    let n = slice.len();
+    if n <= 1 {
+        return;
+    }
+    if n == 2 {
+        if flat.cmp_nodes(slice[0], slice[1]) == Ordering::Greater {
+            slice.swap(0, 1);
+        }
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down_nodes(slice, start, n, flat);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down_nodes(slice, 0, end, flat);
+    }
+}
+
 /// Core iterative dense branch-and-bound solver operating directly on fixed-capacity flat arrays
 /// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth, and zero per-step
 /// `MultiLevelCost`/`Level::valued` heap allocations during search).
@@ -1549,38 +1594,28 @@ where
     let mut cur_vals = vec![0.0f64; val_levels];
     let mut improved = false;
 
-    // Sort candidate nodes per class by precomputed flat node values ascending so optimal
-    // branches appear first with zero `Level::valued` re-evaluation.
-    let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
-    for (cls, members) in sorted_nodes.iter_mut().enumerate() {
-        let orig_len = members.len();
-        let mut write = 0usize;
-        let mut read = 0usize;
-        while read < orig_len {
-            let nid = members[read];
-            if !contains_usize(&graph.nodes[nid].unique_children, cls) {
-                members[write] = nid;
-                write += 1;
+    // Flatten non-self-loop candidates into one contiguous CSR buffer and sort each class in
+    // place by precomputed flat node values ascending so optimal branches appear first.
+    let mut class_offsets = vec![0usize; num_classes + 1];
+    let mut sorted_nodes = Vec::with_capacity(graph.nodes.len());
+    let mut cls_i = 0usize;
+    while cls_i < num_classes {
+        class_offsets[cls_i] = sorted_nodes.len();
+        let members = &graph.class_nodes[cls_i];
+        let mut mi = 0usize;
+        while mi < members.len() {
+            let nid = members[mi];
+            if !contains_usize(&graph.nodes[nid].unique_children, cls_i) {
+                sorted_nodes.push(nid);
             }
-            read += 1;
+            mi += 1;
         }
-        members.truncate(write);
-        if orig_len <= 16 {
-            let mut i = 1usize;
-            while i < orig_len && i < write {
-                let key = members[i];
-                let mut j = i;
-                while j > 0 && flat.cmp_nodes(members[j - 1], key) == Ordering::Greater {
-                    members[j] = members[j - 1];
-                    j -= 1;
-                }
-                members[j] = key;
-                i += 1;
-            }
-        } else {
-            members.sort_by(|&a, &b| flat.cmp_nodes(a, b));
-        }
+        let start = class_offsets[cls_i];
+        let end = sorted_nodes.len();
+        heapsort_nodes(&mut sorted_nodes[start..end], flat);
+        cls_i += 1;
     }
+    class_offsets[num_classes] = sorted_nodes.len();
 
     let can_prune = flat.can_prune;
 
@@ -1635,14 +1670,16 @@ where
         }
 
         let cls = frames[top_idx].cls;
-        let cands = &sorted_nodes[cls];
+        let cand_start = class_offsets[cls];
+        let cand_end = class_offsets[cls + 1];
+        let cand_len = cand_end - cand_start;
         let cand_idx = frames[top_idx].next_cand;
-        if cand_idx >= cands.len() {
+        if cand_idx >= cand_len {
             frame_sp -= 1;
             continue;
         }
         frames[top_idx].next_cand = cand_idx + 1;
-        let nid = cands[cand_idx];
+        let nid = sorted_nodes[cand_start + cand_idx];
 
         chosen[cls] = Some(nid);
         chosen_buf[chosen_len] = nid;
@@ -1659,7 +1696,7 @@ where
         if !feasible {
             chosen_len -= 1;
             chosen[cls] = None;
-            if frames[top_idx].next_cand >= cands.len() {
+            if frames[top_idx].next_cand >= cand_len {
                 frame_sp -= 1;
             }
             continue;
@@ -1671,7 +1708,7 @@ where
             if strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
                 chosen_len -= 1;
                 chosen[cls] = None;
-                if frames[top_idx].next_cand >= cands.len() {
+                if frames[top_idx].next_cand >= cand_len {
                     frame_sp -= 1;
                 }
                 continue;
@@ -1680,12 +1717,16 @@ where
         }
 
         let prev_needed_len = needed_len;
-        for &ch in &graph.nodes[nid].unique_children {
+        let chs = &graph.nodes[nid].unique_children;
+        let mut chi = 0usize;
+        while chi < num_classes && chi < chs.len() {
+            let ch = chs[chi];
             if chosen[ch].is_none() && !in_needed[ch] {
                 in_needed[ch] = true;
                 needed_buf[needed_len] = ch;
                 needed_len += 1;
             }
+            chi += 1;
         }
 
         steps += 1;
@@ -1700,7 +1741,7 @@ where
         while ni < num_classes && ni < needed_len {
             let c = needed_buf[ni];
             if chosen[c].is_none() {
-                let deg = sorted_nodes[c].len();
+                let deg = class_offsets[c + 1] - class_offsets[c];
                 if deg < pick_branch {
                     pick_branch = deg;
                     pick_cls = Some(c);
@@ -1722,7 +1763,7 @@ where
                 needed_len = prev_needed_len;
                 chosen_len -= 1;
                 chosen[cls] = None;
-                if frames[top_idx].next_cand >= cands.len() {
+                if frames[top_idx].next_cand >= cand_len {
                     frame_sp -= 1;
                 }
                 continue;
@@ -1756,7 +1797,7 @@ where
             needed_len = prev_needed_len;
             chosen_len -= 1;
             chosen[cls] = None;
-            if frames[top_idx].next_cand >= cands.len() {
+            if frames[top_idx].next_cand >= cand_len {
                 frame_sp -= 1;
             }
         }
@@ -1910,8 +1951,12 @@ fn is_partial_acyclic_dense(
     }
     let epoch = *visit_epoch;
     let mut sp = 0usize;
+    let max_pops = visited.len();
     if let Some(nid) = chosen[start_cls] {
-        for &ch in &graph.nodes[nid].unique_children {
+        let chs = &graph.nodes[nid].unique_children;
+        let mut ci = 0usize;
+        while ci < max_pops && ci < chs.len() {
+            let ch = chs[ci];
             if ch == start_cls {
                 return false;
             }
@@ -1920,9 +1965,9 @@ fn is_partial_acyclic_dense(
                 stack[sp] = ch;
                 sp += 1;
             }
+            ci += 1;
         }
     }
-    let max_pops = visited.len();
     let mut pops = 0usize;
     while sp > 0 && pops < max_pops {
         pops += 1;
@@ -1932,7 +1977,10 @@ fn is_partial_acyclic_dense(
             return false;
         }
         if let Some(nid) = chosen[cur] {
-            for &ch in &graph.nodes[nid].unique_children {
+            let chs = &graph.nodes[nid].unique_children;
+            let mut ci = 0usize;
+            while ci < max_pops && ci < chs.len() {
+                let ch = chs[ci];
                 if ch == start_cls {
                     return false;
                 }
@@ -1941,6 +1989,7 @@ fn is_partial_acyclic_dense(
                     stack[sp] = ch;
                     sp += 1;
                 }
+                ci += 1;
             }
         }
     }
