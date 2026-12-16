@@ -955,7 +955,7 @@ class KernelOp(tokamax.Op):
         then read from the context, never from a traced array: asking one for its devices raises an error."""
         def shaped(name: str, value):
             if name in self.ROWS and value is not None:
-                return bucketed(jax.ShapeDtypeStruct(value.shape, value.dtype))
+                return rows_bucketed(value)
             return shapes(value)
         return tokamax.BoundArguments(_identity(self), {name: shaped(name, value)
                                                         for name, value in ba.arguments.items()})
@@ -975,7 +975,7 @@ class KernelOp(tokamax.Op):
 
     def _get_autotuning_cache_key(self, ba: tokamax.BoundArguments) -> Mapping[str, object]:
         key = super()._get_autotuning_cache_key(ba)
-        return type(key)({name: bucketed(spec) if name in self.ROWS and spec is not None
+        return type(key)({name: rows_bucketed(spec) if name in self.ROWS and spec is not None
                           else self.identified(name, spec) if name in self.HOOKS else spec
                           for name, spec in key.items()})
 
@@ -1427,6 +1427,12 @@ def _placed_in(placed: Placement) -> Iterator[None]:
 def bucketed(spec: jax.ShapeDtypeStruct) -> jax.ShapeDtypeStruct:
     """`spec` with its leading (token) axis at the next power of two."""
     return jax.ShapeDtypeStruct((1 << max(spec.shape[0] - 1, 0).bit_length(), *spec.shape[1:]), spec.dtype)
+
+
+def rows_bucketed(value):
+    """A token-counted argument as a launch's key reads it (`KernelOp.keyed`, its cache key): its shape at
+    its key's rows (`bucketed`), each array's alike in a tuple of them (a hook's side operands)."""
+    return jax.tree.map(lambda leaf: bucketed(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)), value)
 
 
 def _resource_exhausted(error: Exception) -> bool:
