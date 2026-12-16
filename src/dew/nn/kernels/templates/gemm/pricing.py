@@ -281,7 +281,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     operand's elements (the left's, the right's) its gathered rings fill at their tables' rows, 0 where none,
     a kernel gradient's step's rows where `gathered_steps`: where its family fills them by four-row gathers
     (`mosaic.Transport.gathers_four_rows`), their instructions (`step_gathers`) a unit of their own at the
-    die's measured seconds an instruction (`targets.GpuTarget.gather_latency`), none where it states none."""
+    die's measured seconds an instruction (`targets.GpuTarget.gather_latency`; its fixed seconds a latency the
+    ring's stages overlap, as a step's copies'), none where it states none."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared
@@ -364,10 +365,10 @@ GATHER_ROWS = 4
 def step_gathers(tiles: "Tiles", gathered_itemsizes: tuple[float, float], *, steps: bool) -> float:
     """The TMA four-row gathers a CTA issues filling a step's gathered blocks of `tiles`, each operand's
     elements at its `gathered_itemsizes` (the left's, the right's; 0 where ungathered): `GATHER_ROWS` rows an
-    instruction, each row its pieces of a swizzled row's 128 bytes (`swizzling.SWIZZLE_BYTES`, the gathered
-    ring's widest swizzle, `gathered.swizzled`); a product's rows its tile's (`block_m`, each `block_k` deep),
-    a kernel gradient's (`steps`) its step's (`block_k`, each the operand's `block_m` or a CTA's `block_n`
-    wide)."""
+    instruction a piece of a row, its pieces the swizzled spans its bytes take (`gathered.Gathers`: two an
+    8-row tile, at the ring's swizzle, `gathered.swizzled`, at most `swizzling.SWIZZLE_BYTES`); a product's
+    rows its tile's (`block_m`, each `block_k` deep), a kernel gradient's (`steps`) its step's (`block_k`,
+    each the operand's `block_m` or a CTA's `block_n` wide)."""
     from dew.nn.kernels.templates import swizzling
 
     blocks = (((tiles.block_k, tiles.block_m), (tiles.block_k, tiles.block_n)) if steps
