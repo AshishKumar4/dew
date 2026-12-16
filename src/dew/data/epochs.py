@@ -11,8 +11,8 @@ import grain.python as pygrain
 
 from dew._records import integer
 from dew.data.analysis import ends
-from dew.data.dataset import DataPartition, Tail
 from dew.data.balance import delivers
+from dew.data.dataset import DataPartition, Tail
 from dew.data.lowering import _Build, _closing
 from dew.data.mixing import Proportions
 from dew.data.pipeline import BatchStage, Mixture, Pipeline, Repeat
