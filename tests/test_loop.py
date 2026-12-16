@@ -880,7 +880,8 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     a loop holding a conditional keeps its all-reduces in its body), and where its window holds several
     passes the window's, whose skipped steps hand their carry on, the parameters' gradients riding their taps
     (row 17108); and where its passes exit nowhere its compiled temporaries grow by the held passes' rows
-    alone as its cap grows, where a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
+    alone as its cap grows, where a branch of every pass saved its residuals (a held pass's exit runs its
+    coda over every row,
     `held_exits`)."""
     def scored(cap: int):
         model = tiny(num_layers=4, loop=Loop(cap, **CUT[name]), dtype="float32")
