@@ -1804,13 +1804,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
                                         visible_epilogue=visible_epilogue)
         if launch is grouped_matmul.APART:
-            matrices = (rhs, *(() if paired is None else (paired,)), *beside)
-            rows = lhs if gather is None else lhs[gather_rows(gather)]
-            return scattered(_apart(rows, matrices, group_sizes,
+            rows, read = _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, gather,
+                                     dtypes, epilogue is not None, whole=whole, transpose_rhs=transpose_rhs,
+                                     interpret=interpret, precision=precision, dense=dense, first=first,
+                                     summed_as=summed_as, formed=counts is not None)
+            return scattered(_apart(rows, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
                                      prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                      epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
-                                     precision=precision, dense=dense, first=first), scatter)
+                                     precision=precision, dense=dense, first=first, gather=read), scatter)
         if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
@@ -2245,10 +2247,28 @@ def _summed_then(epilogue, acc, prior, *sides):
     return epilogue(acc + prior, *sides)
 
 
+def _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, gather, dtypes: tuple,
+                hooked: bool, *, whole: bool, **call_options) -> tuple:
+    """The rows a paired product's products apart read (`_apart`) and the table each reads them through:
+    `lhs` and `gather`, each product reading the rows where they lie, where a launch takes one product of
+    them so (`_parts_launched` of `rhs`'s product alone, in fp32 where an epilogue (`hooked`) takes the pair's
+    accumulators, else in `dtypes`' first; an fp32 product's formed launch, which forms no pair's parts: a
+    decode step's gate and up); else the rows gathered once for every product."""
+    from dew.nn.kernels.gemm_route import _parts_launched
+
+    if gather is None:
+        return lhs, None
+    one = (at_least_fp32(lhs.dtype),) if hooked else dtypes[:1]
+    alone = _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, None, (), (), one,
+                       several=False, paired=None, gather=gather, scatter=None, **call_options)
+    return (lhs, gather) if _parts_launched(*alone, whole=whole) else (lhs[gather_rows(gather)], None)
+
+
 def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue,
            epilogue_arrays, epilogue_axes, dtypes, *, several: bool, summed_as: tuple, **options):
     """A paired product no launch takes whole (`grouped_matmul.APART`): each matrix's product through the
-    launches that take it (`_gemm`), summed as the call's outputs sum (`summed_as`), then the epilogue in
+    launches that take it (`_gemm`, each reading the rows through `options`' `gather` where given), summed as
+    the call's outputs sum (`summed_as`), then the epilogue in
     XLA on the two fp32 accumulators, as the paired launch's and XLA's program give it them (so a forward,
     its recomputation and its tangent read the same values); without an epilogue, each product its own
     output. Where XLA's ragged dot would run the pair instead, it ran far behind the launches."""
@@ -2258,7 +2278,10 @@ def _apart(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, prologu
                            (dtype,), several=False, summed_as=summed_as, **options)
                      for matrix, dtype in zip(matrices, kept, strict=True))
     if epilogue is not None:
-        sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, lhs.shape[0])
+        # The products' rows: the gathered ones where each read them where they lie (`gather`).
+        gather = options.get('gather')
+        rows = lhs.shape[0] if gather is None else gather_rows(gather).shape[0]
+        sides = hook_sides.rows(epilogue_arrays, epilogue_axes, group_sizes, rows)
         products = _tupled(epilogue, *products, *sides)
     outs = tuple(out.astype(dtype) for out, dtype in zip(products, dtypes, strict=True))
     return outs if several else outs[0]
