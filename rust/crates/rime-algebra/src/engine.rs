@@ -19,7 +19,7 @@ use thiserror::Error;
 use crate::ast::RulesetSpec;
 use crate::extract::{
     ExactExtraction, ExactSum, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK,
-    MultiLevelCost, SparseMilpBase, extract_exact_dag_monotone_slice, extract_greedy_dag,
+    Level, MultiLevelCost, SparseMilpBase, extract_exact_dag_monotone_slice, extract_greedy_dag,
     extract_greedy_dag_with, extract_greedy_dag_with_choices, extract_multiple_with,
     prune_and_check_acyclic, reconstruct_term_dag,
 };
