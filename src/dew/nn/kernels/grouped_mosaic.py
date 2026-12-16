@@ -579,9 +579,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         bundle takes the call (`bundles.groups`, its kernels stating their tiles' accumulators,
         `mosaic_gpu.gmm`'s and `tgmm`'s; `_takes`), so a call tcgen05's bundle refuses runs on mma.sync's (row
         4727), a TPU core's its MXU's (`mosaic_tpu.MXU`); of that issuer's, each bundle that takes the call (a
-        tcgen05 pair's, which gathers and scatters no rows, `Transport.gathers_rows`, not for a routed call);
-        none where no issuer's does (a CPU interprets a GPU's or a TPU's only where `generation.assumed` names
-        it)."""
+        tcgen05 pair's among them for a routed call, each CTA gathering and storing its own rows,
+        `Transport.gathers_rows`); none where no issuer's does (a CPU interprets a GPU's or a TPU's only where
+        `generation.assumed` names it)."""
         return next(iter(self._groups(ba, target)), ())
 
     def _groups(self, ba, target) -> tuple[tuple[mosaic.Family, ...], ...]:
@@ -1257,16 +1257,15 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _pair_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a pair's product refuses the call at `config` (`mosaic_gpu.pair_refuses`, the statement
-        `gmm`, `tgmm` refuse by): its prologue, scales, a kernel gradient's gathered steps, scattered rows,
-        exact sums, rewritten stage."""
+        `gmm`, `tgmm` refuse by): its prologue, scales, a kernel gradient's gathered steps, exact sums,
+        rewritten stage."""
         from .templates.gemm import mosaic_gpu
 
         return mosaic_gpu.pair_refuses(config, family, transpose_lhs=False,
                                        exact_sums=bool(ba.arguments.get('exact_sums')),
                                        scaled=self._pair_scaled,
                                        parts=(ba.arguments['hooks'].prologue,
-                                              ba.arguments.get('gather') if self.STAGED_ROWS else None,
-                                              ba.arguments.get('scatter')),
+                                              ba.arguments.get('gather') if self.STAGED_ROWS else None),
                                        rewritten=self.rewritten(ba, family))
 
     def _ran(self, ba, config: tiling.Tiles, target) -> tuple:

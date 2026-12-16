@@ -1435,13 +1435,14 @@ def _tables_refused(gather, scatter, tiles: Tiles, family: mosaic.Family, *, den
     """Dew: `gmm`'s refusal of a gathered product (`gather`) but on a family that gathers rows beside the
     matrix's whole loads (`Family.gathers_rows`, `gathers_alone`), of no transposed rows or dense call (a
     prologue runs fused on the gathered rows in the mainloop, row 5391), and of a scattered one (`scatter`)
-    but a grouped call's on such a family of one CTA (its stores `stores.staged_rows`')."""
+    but a grouped call's on such a family (its stores `stores.staged_rows`': a pair's CTAs each its own rows
+    from its row start, `_gmm_scheduled`)."""
     gathers = family.gathers_rows and family.gathers_alone
     if gather is not None and (dense or transpose_lhs or not gathers):
         raise ValueError(f"a gathered product's rows are a ring family's gather, with no "
                          f"transposed rows or dense call, not {tiles}'s")
-    if scatter is not None and (dense or not gathers or family.pairs_product):
-        raise ValueError(f"scattered rows are a grouped call's on a ring family of one CTA, not {tiles}'s")
+    if scatter is not None and (dense or not gathers):
+        raise ValueError(f"scattered rows are a grouped call's on a ring family, not {tiles}'s")
 
 
 def _tgmm_tables_refused(tables: tuple, tiles: Tiles, family: mosaic.Family, *, dense: bool,
@@ -1485,8 +1486,7 @@ def pair_refuses(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, ex
     the pair's (`_gmm_views`: a paired product's second matrix too, its accumulators beside the first's in
     tensor memory; `_tgmm_scheduled`) or a product's gathered rows each CTA's own (`gathered.Committed`'s
     `paired`), so none of `parts` (a prologue, a kernel gradient's gathered steps: each CTA's columns of a
-    step's rows, which no partitioned gather splits; scattered rows, which a pair's stores take none of,
-    `_tables_refused`), no scales `scaled`
+    step's rows, which no partitioned gather splits), no scales `scaled`
     names (a packed matrix's, step scales, a kernel gradient's block scales: a product's block scales the
     pair streams, `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
     family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares nothing,
@@ -1504,7 +1504,7 @@ def _pair_refused(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, e
     if pair_refuses(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums, scaled=scaled,
                     parts=parts, rewritten=rewritten):
         raise ValueError(f"a pair's product is a pair's tile's, of no prologue, transposed rows, gathered "
-                         f"steps, scattered rows, scales, exact sums, split or rewritten stage, not {tiles}")
+                         f"steps, scales, exact sums, split or rewritten stage, not {tiles}")
 
 
 def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dtype, columns: int,
@@ -1527,7 +1527,7 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
                                       gathered=gather is not None, scattered=scatter is not None))
     # A pair takes an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
     _pair_refused(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums,
-                  scaled=scales is not None or step_scales is not None, parts=(prologue, scatter))
+                  scaled=scales is not None or step_scales is not None, parts=(prologue,))
     _tables_refused(gather, scatter, tiles, family, dense=dense, transpose_lhs=transpose_lhs)
 
 
