@@ -290,7 +290,7 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
         if hold is None:
             rows = Delivered(rows, order, size)
         else:
-            blocks = None if window is None else evenly(window * size)
+            blocks = evenly(None if window is None else window * size)
             placing_order = functools.partial(_delivered_as, order=order, size=size)
             rows = released_in_place(rows, placing_order, hold, ROWS, blocks=blocks)
     return rows, tuple(at for at in after if at not in placing)
@@ -342,7 +342,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
         return WorkBalanced(rows, balance, dealing, field, shares=shares, shards=shards)
-    units = Numbered(rows, reach=hold.reach)
+    units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
     return Completed(WorkBalanced(units, balance, dealing, field, shares=shares, shards=shards))
 
 
@@ -366,4 +366,5 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
-    return released_in_place(rows, order, hold, blocks=dealing.block)
+    return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
+                             blocks=dealing.block)

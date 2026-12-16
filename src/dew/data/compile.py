@@ -108,7 +108,7 @@ from dew.data.lowering import (
 )
 from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
-from dew.data.ordering import PassWindows, Places
+from dew.data.ordering import Places
 from dew.data.phase_corpora import (
     _continued,
     _corpora,
@@ -1829,6 +1829,9 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
+    # Its own note of the rules its lowering takes (`_Build.noted`), which it names in its positions and
+    # compares as it restores one (`dew.data.plan.lowered_alike`).
+    build = dataclasses.replace(build, noted={})
     # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike.
     if (kept := build.loading.kept_up(partition.step)) is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
@@ -1836,37 +1839,27 @@ def _training_reader(
     opened: Iterator[Batch]
     if build.global_order:
         opened = GlobalStream(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             build.batch,
             named,
             build.loading,
             resume=resume,
             endless=build.lowering.endless,
             published=statistics.mirrored(),
+            noted=build.noted,
         )
     else:
         opened = _PerShare(
-            functools.partial(build.batches, pipeline, partition),
+            functools.partial(build.made, pipeline, partition),
             named,
             resume,
             stop_seconds=build.loading.stop_seconds,
             endless=build.lowering.endless,
             replicated=build.elastic,
+            noted=build.noted,
         )
         statistics.observe(opened)
     return _Host(opened, host) if host else opened
-
-
-def _lowered_windows(build: _Build, pipeline: Pipeline, partition: DataPartition) -> bool:
-    """Whether the read `build` lowers for `partition` windows an order that ends by index, each pass's
-    windows its own (`PassWindows`, `rules.windows`), as its lowering notes it drew them (`_Build.windows`):
-    its datasets made, with in-process loading, and none of them read."""
-    if build.read == "streamed" or not any(isinstance(stage, Shuffle) and stage.window
-                                           for stage in _steps(pipeline)):
-        return False
-    made = dataclasses.replace(build, loading=build.loading.unsized(), windows=set())
-    made.batch_order(pipeline, partition)
-    return bool(made.windows)
 
 
 def _training_plan(
@@ -1903,13 +1896,12 @@ def _training_plan(
         # record.
         dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
         plan = dataclasses.replace(plan, derived={**plan.derived, "balance_steps": dealt})
-    windows = {"windows": PassWindows.WINDOWS} if _lowered_windows(build, pipeline, partition) else {}
     if build.global_order:
-        return dataclasses.replace(plan, rules={**plan.rules, **windows})
+        return plan
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
     # holds (`GRAIN`).
     return dataclasses.replace(
-        plan, rules={**build.rules(pipeline), "grain": GRAIN, **windows},
+        plan, rules={**build.rules(pipeline), "grain": GRAIN},
         # An elastic read's order is one reader's at any count, its position every reader's.
         topology={"elastic": True} if build.elastic else {
             "shares": partition.count,
