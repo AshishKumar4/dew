@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec
+from dew.mesh import kept_axes, logical_spec, mesh_axes
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -31,6 +31,7 @@ from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32
 from dew.nn.scatter import DROPPED
 from dew.nn.sharding import (
     HEADS,
+    RESIDUAL,
     automatic_axes,
     explicit_placement,
     manual_map,
@@ -350,12 +351,55 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
     validity (`KeyBits.documented`): a key's bit set for the queries of its id alone, a key of id 0 none's.
     Each row by its own (`row_shards`); no gradient."""
+    held = (chosen, groups) if own is None else (chosen, groups, own)
     if documents is None:
-        held = (chosen, groups) if own is None else (chosen, groups, own)
         return KeyBits(row_shards(_row_selected_bits, *held))
-    # No own run an empty one, `[0, 0)`.
-    own = jnp.zeros((*chosen.shape[:2], 2), jnp.int32) if own is None else own
-    return KeyBits(row_shards(_row_selected_bits, chosen, groups, own, *documents), documented=True)
+
+    def unowned(chosen, groups, query_ids, key_ids):
+        # No own run, none built: the packing takes the documents' ids alone past the selection.
+        return _row_selected_bits(chosen, groups, None, query_ids, key_ids)
+
+    return KeyBits(row_shards(unowned if own is None else _row_selected_bits, *held, *documents),
+                   documented=True)
+
+
+def _rows_of(array) -> P:
+    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
+    selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
+    T]` row's batch): each dimension's Explicit axes its type places it on, then the Auto axes the residual
+    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit placement
+    states. An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole
+    on each of its shards, as the template takes its words (`on_attention_shards`: replicated past their
+    batch)."""
+    lead = min(array.ndim - 1, 2)
+    auto = set(jax.sharding.get_abstract_mesh().auto_axes)
+    placed = explicit_placement(jax.typeof(array))
+    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
+    laid = (*kept_axes(logical_spec(RESIDUAL[:lead], array.shape[:lead]), auto.__contains__),
+            *(None,) * lead)[:lead]
+    rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
+    return P(*(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows))
+
+
+def _packed_on_shards(chosen, entry, own, documents):
+    """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes are active, its batch
+    and queries split as they lie (`_rows_of`), the keys' entries and ids whole on each (every query
+    reads every key's); the call's own arrays where none is."""
+    from dew.nn.kernels.packed_bits import packed_bits
+
+    operands = (chosen, entry, *(() if own is None else (own,)), *(documents or ()))
+
+    def local(chosen, entry, *rest):
+        mine, ids = (None, rest) if own is None else (rest[0], rest[1:])
+        return packed_bits(chosen, entry, mine, ids or None)
+
+    if not automatic_axes():
+        return local(*operands)
+    batch, queries = _rows_of(chosen)
+    by_query, by_key = P(batch, queries), P(batch, None)
+    specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
+             *(() if documents is None else (by_query, by_key)))
+    return manual_map(local, specs, P(batch, None, queries))(*operands)
 
 
 def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
@@ -368,6 +412,12 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
+    if entries and generation.triton_runs():
+        # A GPU's packing its own launch's, its words written where the walks read them (`packed_bits`), on
+        # each shard of the rows where a mesh's automatic axes are active (`_packed_on_shards`).
+        documents = None if query_ids is None or key_ids is None else (
+            query_ids, jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys))))
+        return jax.lax.stop_gradient(_packed_on_shards(chosen, entry, own, documents))
     named = (entry >= 0) & (entry < entries)
     # Each query's choices read along its own row of the selection (`[Q, T]`, an entry's neighbours
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks
