@@ -139,11 +139,13 @@ _SCHEDULE: contextvars.ContextVar[Schedule | None] = contextvars.ContextVar(
 @contextlib.contextmanager
 def whole() -> Iterator[None]:
     """Run the model's layer stack and sequences whole: under it `pipeline_stages()` and `sequence_shards()`
-    read 1, so a model traced on a mesh with a stage or sequence axis runs every layer on every token as
-    one device does, while the mesh, its expert axis among it, stays in context for the layers that read
-    it (an expert exchange). A server decodes a run trained on such a mesh under it (`dew.inference.Server`),
-    one token a step leaving no microbatches to pipeline and no sequence to split. A JAX user context
-    (`dew._cache.WHOLE`): what a trace reads through it is part of JAX's trace context."""
+    read 1 and no logical axis takes the sequence axis (`dew.mesh.logical_spec`), so a model traced on a mesh
+    with a stage or sequence axis runs every layer on every token as one device does, no operand split over
+    the positions its attention no longer exchanges, while the mesh, its expert axis among it, stays in
+    context for the layers that read it (an expert exchange). A server decodes a run trained on such a mesh
+    under it (`dew.inference.Server`), one token a step leaving no microbatches to pipeline and no sequence
+    to split. A JAX user context (`dew._cache.WHOLE`): what a trace reads through it is part of JAX's trace
+    context."""
     with _cache.WHOLE(new_value=True):
         yield
 
