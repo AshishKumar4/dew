@@ -193,6 +193,30 @@ def test_mosaic_forward_and_certified_prologues_interpreted():
         attention_mosaic.certified(q32, k32, v32, spans, hooks(qw32, kw32, width, weighed), interpret=True)
 
 
+def test_a_tpus_forward_takes_a_normed_rotation_query_prologue_in_its_launch():
+    """A v5e's 16-bit width-128 forward under Qwen3's query prologue (its heads normed, then turned): its
+    MXU family holds no register layout, so the prologue forms in its own (`Issuer.prologue_home`, none
+    named) and its launch takes it, as a GPU's does."""
+    tokens, width = 256, 128
+    spans = template.spans(tokens, tokens, ROWS, causal=True)
+    cos, sin = _qwen3_angles(tokens, width)
+    held = []
+
+    def bound(query, key, weight):
+        hooks = template.Hooks(query=qwen3_hooks(weight, weight, cos, sin, tokens, width).query)
+        op, _ = attention_mosaic.bind_forward(query, key, key, spans, hooks, scale=None,
+                                              natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE,
+                                              in_key=False)
+        held.append(op.query_mod is not None)
+        return query
+
+    with generation.assumed("v5e"):
+        jax.eval_shape(bound, jax.ShapeDtypeStruct((ROWS, tokens, HEADS, width), jnp.bfloat16),
+                       jax.ShapeDtypeStruct((ROWS, tokens, KV_HEADS, width), jnp.bfloat16),
+                       jax.ShapeDtypeStruct((width,), jnp.float32))
+    assert held == [True]
+
+
 def test_public_attention_prologues_and_output_hooks_match_reference():
     """`scaled_dot_product_attention` under row-angled prologues and output gates matches plain JAX across
     template, reference, and xla routes (check 1)."""

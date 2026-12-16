@@ -407,7 +407,8 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
         del layout  # a core holds no register layout
         return _read(ref)
 
-    def columns_of(self, ref) -> jax.Array:
+    def columns_of(self, ref, layout=None) -> jax.Array:
+        del layout  # a core holds no register layout
         return _read(ref)
 
     def tile_of(self, ref, layout=None) -> jax.Array:
