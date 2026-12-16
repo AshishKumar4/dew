@@ -186,40 +186,43 @@ def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
         assert given(resumed, 5) == orders[1][4:]
 
 
-@pytest.mark.mesh(devices=4)
+@pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("read", ["memory", "streamed"])
 def test_a_balanced_batch_holds_like_work_in_each_microbatch_on_every_device_at_any_split(read):
-    """A read batched with a balance, which names no split, read on a mesh of four row shards as a trainer
-    reads it (its partition the mesh's, `DataPartition.of`), each step placed on the devices as a step
-    takes its batch and cut into microbatches as a step cuts it (`dew.training.distributed.microbatch`):
-    at every split the devices' rows allow, each microbatch holds rows of like work on every device, the
-    same strata of its step's ranked rows; each window's steps hold like work (`assert_dealt`), whether the
-    read reads its rows by index or as a stream."""
+    """A read batched with a balance, which names no split, read on a mesh of the run's row shards (four
+    devices where it has them, two GPUs on a pair's node) as a trainer reads it (its partition the mesh's,
+    `DataPartition.of`), each step placed on the devices as a step takes its batch and cut into microbatches
+    as a step cuts it (`dew.training.distributed.microbatch`): at every split the devices' rows allow, each
+    microbatch holds rows of like work on every device, the same strata of its step's ranked rows; each
+    window's steps hold like work (`assert_dealt`), whether the read reads its rows by index or as a
+    stream."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.mesh import batch_axes
     from dew.training.distributed import microbatch
 
+    shards = min(4, jax.device_count())
     lengths = np.random.default_rng(3).integers(1, 9, 64)
-    mesh = jax.make_mesh((4,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:4])
+    mesh = jax.make_mesh((shards,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:shards])
     partition = DataPartition.of(mesh)
-    assert (partition.count, partition.row_multiple) == (1, 4), partition
+    assert (partition.count, partition.row_multiple) == (1, shards), partition
     data = compile(Memory(rows(64, lengths)).batch(16, balance=WorkBalance(steps=2)), read=read, loading=READ)
     with contextlib.closing(data.train(partition)) as stream:
         given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
-    assert_dealt(given, lambda index: lengths[index], steps=2, shards=4)
+    assert_dealt(given, lambda index: lengths[index], steps=2, shards=shards)
     sharding = NamedSharding(mesh, PartitionSpec(batch_axes(mesh)))
+    places = 16 // shards
     for step in given:
         ranked = sorted(step, key=lambda index: (lengths[index], index))
-        stratum = {index: at // 4 for at, index in enumerate(ranked)}
+        stratum = {index: at // shards for at, index in enumerate(ranked)}
         placed = {"index": jax.make_array_from_process_local_data(sharding, np.asarray(step, np.int32))}
-        for split in (1, 2, 4):
+        for split in (split for split in range(1, places + 1) if places % split == 0):
             # The microbatch over the devices as the step's rows are, each device its block of them.
             cut = jax.jit(functools.partial(microbatch, split=split), out_shardings={"index": sharding})
             for part in range(split):
-                shards = cut(placed, part)["index"].addressable_shards
-                held = [sorted(stratum[int(index)] for index in np.asarray(shard.data)) for shard in shards]
-                assert len(held) == 4 and all(each == held[0] for each in held), (step, split, part, held)
+                held = [sorted(stratum[int(index)] for index in np.asarray(shard.data))
+                        for shard in cut(placed, part)["index"].addressable_shards]
+                assert len(held) == shards and all(each == held[0] for each in held), (step, split, part, held)
 
 
 def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_given():
