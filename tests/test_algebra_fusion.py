@@ -1295,7 +1295,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     from dew.nn import norms
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.programs import equations, ordered_reshape
+    from dew.nn.programs import equations
     from dew.nn.sharding import RESIDUAL
     from dew.training import MeshSpec
 
@@ -1327,7 +1327,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
     assert {len(roles) for roles in sides} == {2}, sides
     reshapes = [each for each in equations(rewritten.jaxpr) if each.primitive is jax.lax.reshape_p]
-    transposed = [equation for equation in reshapes if not ordered_reshape(equation)]
+    transposed = [equation for equation in reshapes if equation.params.get("dimensions") is not None]
     assert bool(transposed) == (gate == "permuted"), transposed
 
 
