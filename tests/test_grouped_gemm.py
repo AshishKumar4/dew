@@ -886,8 +886,8 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
     cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
     alike; a call naming the rows' launch, which reads no 8-bit rows, is refused, not handed to XLA (row
     17309)."""
-    from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.combined import Combined
+    from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
     tokens, top_k, hidden, width = 8, 2, 64, 32
@@ -961,6 +961,8 @@ def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
     """Row 17311: a B200 step's gated experts layers, two of one shape, their gated products' pullbacks on
     the rows' launch, lowered for the GPU: the launch lowered once (`pulled._pulled`, `tuning.lowered_once`,
     its hook a key), where each layer built and lowered a Triton kernel of its own, none keyed."""
+    import kernel_compile
+
     from dew.nn import moe
     from dew.nn.kernels import lowered
 
@@ -976,9 +978,8 @@ def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
                                       "swiglu", None) for layer in range(count)]
             return sum(jnp.sum(out.astype(jnp.float32)) for out in outs)
 
-        with generation.assumed("sm100"), generation.chosen(prologue_pullback="pallas"):
-            program = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3))).trace(*shapes).lower(
-                lowering_platforms=("cuda",))
+        with generation.chosen(prologue_pullback="pallas"):
+            program = kernel_compile.lowered_for(jax.grad(loss, argnums=(0, 1, 2, 3)), shapes, "sm100")
         return len([call for call in lowered.kernel_calls(program) if "prologue_pullback" in call.name])
 
     one = pullbacks(1)
