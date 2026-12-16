@@ -833,36 +833,36 @@ def joined(parts: Mapping[str, Variables]) -> Variables:
 class EMASpec:
     """Which leaves the EMA copy tracks, and how fast it follows them.
 
-    `decay` is a schedule over steps because some objectives ramp the
-    momentum; I-JEPA anneals it from 0.996 to 1.0. The step it reads is the
-    count of completed optimizer updates, or where `progressed` the run's
-    progress, the share of its examples bound consumed before the update, in
-    a run bounded in examples that no plan counts ahead (`TrainState.consumed`).
-    `select` picks the tracked leaves and defaults to all of them.
+    `decay` is a schedule over steps because some objectives ramp the momentum; I-JEPA anneals it from 0.996
+    to 1.0. The step it reads is the count of completed optimizer updates, or where `progressed` the run's
+    progress, the share of its examples bound consumed before the update, in a run bounded in examples that
+    no plan counts ahead (`TrainState.consumed`). `select` picks the tracked leaves, by default every one
+    that moves (`follows`).
     """
     decay: optax.Schedule
     select: PathFilter = everything
     progressed: bool = False
     stated: Hashable = None
-    """A value of its decay and selection where one states them (`constant`'s), which a trace of the
-    step that keeps the EMA is kept by (`Objective.traced_by`); None for a schedule or a selection given
-    as a function alone."""
+    """A value of its decay and selection where one states them (`constant`'s), which a trace of the step
+    keeping the EMA is kept by (`Objective.traced_by`); None for a schedule or selection a function alone."""
 
     @classmethod
     def constant(cls, decay: float | None) -> EMASpec | None:
-        """Follow what moves at a constant `decay`, never a collection that holds still (`UNFOLLOWED`); None
-        keeps no EMA."""
+        """Follow what moves at a constant `decay`; None keeps no EMA."""
         return None if decay is None else cls(optax.constant_schedule(decay),
-                                              lambda path: path[0] not in UNFOLLOWED,
                                               stated=("constant", decay, "moving"))
+
+    def follows(self, path: tuple[str, ...]) -> bool:
+        """Whether the average holds `path`'s leaf: `select`'s, never a still collection's (`UNFOLLOWED`), its
+        own average, read live (`with_ema`): a frozen base averaged was its bytes again (row 17030)."""
+        return path[0] not in UNFOLLOWED and self.select(path)
 
 
 UNFOLLOWED = frozenset({FROZEN, QUANTIZATION})
-"""The collections no EMA of `EMASpec.constant`'s follows, which hold still: the frozen base and its packed
-form (`LoRA.fp8_base`'s FP8 codes and scales, which an average promoted past their own type and refused to
-compile: row 14086). An amax history (`NVFP4_HISTORY`) and what waits to roll (`NVFP4_PENDING`) the trainer
-keeps apart from any spec (`Trainer._fresh_state`): averaged by none, a frozen reference's its start's (row
-12993)."""
+"""The collections no EMA follows (`EMASpec.follows`), which hold still: the frozen base and its packed form
+(`LoRA.fp8_base`'s FP8 codes and scales, which an average promoted past their own type and refused to compile:
+row 14086). An amax history (`NVFP4_HISTORY`) and what waits to roll (`NVFP4_PENDING`) the trainer keeps apart
+from any spec (`Trainer._fresh_state`): averaged by none, a frozen reference's its start's (row 12993)."""
 
 
 class SavedTask(Protocol):
