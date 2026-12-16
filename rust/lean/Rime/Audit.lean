@@ -7,6 +7,7 @@ import Rime.Canon.Main
 import Rime.Canon.Hex
 import Rime.Canon.Schema
 import Rime.Canon.Reach
+import Rime.Canon.Reaches
 
 /-!
 # Rime's guarantees, and the audit every build runs over them
@@ -155,6 +156,9 @@ def guarantees : List Guarantee := [
       offsets, exactly the strongly connected ones among the nodes the roots reach, in reverse \
       topological order (SccNumbering), a node in one exactly where a root reaches it"
     trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_canon.cert.reaches_cycle_of, proof := `Rime.Canon.reaches_cycle_of_marks
+    domain := "every valid graph, roots below its nodes and its Tarjan result: of the reached \
+      nodes' components, exactly those whose nodes reach a node on a cycle" },
   { entry := `rime_canon.cert.cyclic_root_digest, proof := `Rime.Canon.cyclic_root_digest_spec
     domain := "every document digest and ordinal: the digest of the cyclic-root schema's bytes"
     trusts := blake3Model },
