@@ -193,9 +193,8 @@ class _Gathered:
                 [depth] = rows.rest
                 height, width = walk.pipeline.blocks[name][0]
                 source = ref.at[:, pl.ds(depth * width, width)]
-                table = rows.table.at[pl.ds(rows.start, height)]
                 # At the swizzle its ring is staged at (`_ring`), the one decision.
-                _row_copied(source, table, ring.at[slot], swizzling.swizzle_of(ring), walk.interpret)
+                _row_copied(source, rows, height, ring.at[slot], swizzling.swizzle_of(ring), walk.interpret)
 
         if not walk.interpret:
             plgpu.inline_mgpu()(gathered_rows.CommitGroup())()
@@ -624,18 +623,21 @@ class _Walk:
         return at(steps, carry)
 
 
-def _row_copied(source, table, slot, swizzle: int, interpret: bool) -> None:
-    """`slot`'s rows (`[height, width]`), row `r` `source`'s row `table[r]`: the warpgroup's cp.async copies
-    (`gathered.row_copies`), issued and not awaited; interpreted, each row loaded and stored."""
+def _row_copied(source, rows, height: int, slot, swizzle: int, interpret: bool) -> None:
+    """`slot`'s rows (`[height, width]`), row `r` `source`'s row at the step's `r`-th entry of its table
+    (`rows`, `rings.Rows`: its run, the entry's quotient by its slots): the warpgroup's cp.async copies
+    (`gathered.row_copies`) within the table's entries (`rings.Rows.window`), issued and not awaited;
+    interpreted, each row loaded and stored."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     if interpret:
         def copied(row, _):
-            slot[pl.ds(row, 1), :] = source[pl.ds(table[row], 1), :]
+            slot[pl.ds(row, 1), :] = source[pl.ds(rows.entry(row), 1), :]
 
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
-    gathered_rows.RowCopies(swizzle).copied(source, table, slot)
+    table, remaining = rows.window(height)
+    gathered_rows.RowCopies(swizzle, rows.slots).copied(source, table, slot, remaining)
 
 
 def swizzled(shape: tuple[int, ...], dtype) -> tuple:

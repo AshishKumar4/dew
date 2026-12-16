@@ -792,7 +792,7 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     The warp's lanes are its one program: the body's warp syncs, which make a lane's fill seen by the
     others, are its own statement, not an event."""
     del extent_of
-    _, _, slot, barrier, _, *ahead = located
+    _, _, slot, barrier, _, _, *ahead = located
     # The slot's tiles: its leading axis as its allocation stages it (`swizzling.swizzle_transforms`'
     # `TILE_ROWS`-row tiles), the memref's the body reads.
     tiles = values[2].shape[1]
@@ -829,7 +829,7 @@ def _lowered(body, avals, scalars: dict[int, int]) -> list[tuple[str, int | None
 def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str, int | None]]:
     """Read each parity from the lowered load address, including reads ahead. A body's actual
     address can disagree with its input parity. The TMA copies are counted separately."""
-    source, rows, slot, barrier, _, entries, _ = avals
+    source, rows, slot, barrier, _, _, entries, _ = avals
     # One stage's slot and barrier, as a kernel hands the body its ring's step: the walk's avals hold every
     # stage's (`_gathers`' `(slot, stage)`).
     slot = jax.core.ShapedArray(slot.shape[1:], slot.dtype)
@@ -843,11 +843,12 @@ def _lowered_reads(body: gathered.Gathers, avals, parity: int) -> list[tuple[str
 
     def lowered(memories, constants):
         entries_, source_, rows_, slot_, barrier_ = memories
-        reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]), entries_,
-                _Splat(constants["parity"]))
+        reading(None, source_, rows_, slot_, barrier_, _Splat(constants["column"]),
+                _Splat(constants["remaining"]), entries_, _Splat(constants["parity"]))
 
-    return _lowering([entries, source, rows, slot, barrier], {"column": 0, "parity": parity}, lowered,
-                     shared=(0, 3, 4))
+    # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
+    return _lowering([entries, source, rows, slot, barrier],
+                     {"column": 0, "remaining": rows.shape[0], "parity": parity}, lowered, shared=(0, 3, 4))
 
 
 def _lowering(memories, constants: dict, lowered: Callable, *, shared: tuple[int, ...] = (0,)
@@ -999,14 +1000,16 @@ def _started(self: _Interpreter, body: gathered.Started, values, located, extent
     one asynchronous write of the half its copies' addresses take. Each start is the warp's next logical
     step over the entries (`entry_steps`). Fills and reads must agree on the step as well as parity."""
     del extent_of
-    entries, _, parity, held = located
+    entries, _, parity, held, _ = located
     parity, held = (int(np.asarray(_governing(value, "an entry's parity"))) for value in (parity, held))
     key = (entries[0], body.share[0])
     step = self.entry_steps.get(key, 0)
     # A tile's rows (`body.tiled`) are one step's entries held for its every step: only a fill begins one.
     if not (body.tiled and held):
         self.entry_steps[key] = step + 1
-    _entry_events(self, _lowered(body, values, {2: parity, 3: held}), entries[0], body.share[0], step)
+    # Every entry of the step's within the table (`rings.Rows.window`'s `remaining`).
+    events = _lowered(body, values, {2: parity, 3: held, 4: values[1].shape[0]})
+    _entry_events(self, events, entries[0], body.share[0], step)
 
 
 def _drain(self: _Interpreter, body: gathered.Drained, values, located, extent_of) -> None:
@@ -1037,9 +1040,9 @@ def _filled(self: _Interpreter, body: gathered.Filled, values, located, extent_o
     events its lowered ops' (`_lowered`): one asynchronous write of the parity it fills, its tiles' all, a
     cp.async group the next step awaits, tagged with that step (`entry_steps`)."""
     del extent_of
-    entries, _, parity = located
+    entries, _, parity, _ = located
     parity = int(np.asarray(_governing(parity, "an entry's parity")))
-    events = _lowered(body, values, {2: parity})
+    events = _lowered(body, values, {2: parity, 3: values[1].shape[0]})
     _entry_events(self, events, entries[0], body.share[0], self.entry_steps[(entries[0], body.share[0])])
 
 

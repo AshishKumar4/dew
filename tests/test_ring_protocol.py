@@ -552,9 +552,9 @@ def _other_half_filled(filled):
 
     from dew.nn.kernels.templates import gathered
 
-    def mutated(entries, table, parity, share):
+    def mutated(entries, table, parity, share, last=None):
         other = arith.subi(gathered.mgpu_utils.c(1, ir.IntegerType.get_signless(32)), parity)
-        return filled(entries, table, other, share)
+        return filled(entries, table, other, share, last)
 
     return mutated
 
@@ -731,7 +731,8 @@ def test_inlined_row_copies_into_a_slots_first_rows_hold_their_reads_alone(rows,
 
     def body(source_gmem, table_gmem, out_gmem):
         def scoped(ring):
-            gathered_rows.RowCopies(128).copied(source_gmem, table_gmem, ring.at[0, 0:8])
+            gathered_rows.RowCopies(128).copied(source_gmem, table_gmem, ring.at[0, 0:8],
+                                                jnp.asarray(16, jnp.int32))
             plgpu.inline_mgpu()(gathered_rows.CommitGroup())()
             plgpu.wait_gmem_to_smem(0)
             out_gmem[0] = ring[0, rows[0]:rows[1]][0, 0].astype(jnp.float32)
