@@ -490,8 +490,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return found
 
     def plain():
-        # The product with no consumer the launch takes: its prologue alone priced, where it takes one, or
-        # its rows read as their base widened (no stage of theirs).
+        # The product with no consumer the launch takes: its prologue, or its widened base, alone priced.
         if collected is None or (formed is None and compute is None):
             return bare(**prologue)
         value, resident, forms = weighed(functools.partial(bare, **prologue))
