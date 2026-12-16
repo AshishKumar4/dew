@@ -1045,7 +1045,6 @@ class MosaicForward(_Mainloop[Tiles]):
                 return picked[0] if len(picked) == 1 or choose is None else choose(picked)
         return None
 
-
     def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
         """`config` as it launches, its natural rewalk's tiles named (`_relaunched`), where that is legal
@@ -1846,11 +1845,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return Template.legal(self, ba, config, target)
 
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
-        """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
-        `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
-        which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
-        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares, a dK/dV
-        launch apart by output before columns (`outputs`). Empty where the device has none or none fits."""
+        """The configs tcgen05's walked placements take for the call (`walked_layouts`), on one CTA and over a
+        pair, each where one fits, which `derived` prices: the fused keys-first launch at the largest fitting
+        query step; else two launches (dQ queries-first, dK/dV keys-first) at the widest walk their registers
+        hold (`_over_cap`), in the fewest fitting shares apart by output before columns; none if none fits."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1886,7 +1884,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for dq_cols, dkv_cols in column_pairs
                        for apart in ((False, True) if dkv_cols == 1 and placed.passes(dkv) else (False,))
                        for walked in extents for step in steps)
-            return next((config for config in configs if self.takes(ba, config, target)), None)
+            first = next((config for config in configs if self.takes(ba, config, target)), None)
+            walks = [dataclasses.replace(first, block_k=w) for w in extents if first and w <= first.block_k]
+            return next((each for each in walks if self.takes(ba, each, target)
+                         and not _over_cap(self._launch_models(ba, each, target))), first)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
                      if config is not None)
@@ -2358,7 +2359,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # (`assembled.Binary.refused`); the accurate form's launches walk to its models' (`_two_launches`).
         del ba, target
         return True
-
 
     def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
         """The family its dQ launch takes: the device's first backward layout whose form takes the call
