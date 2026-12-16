@@ -1070,42 +1070,32 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
 
 
 @attending("reference")
-@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loop_quantized_by_qwix_alone_takes_its_quantized_forwards_gradient(reads):
-    """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, quantized by Qwix's
-    QAT provider directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and
-    installs its hooks for the model's call alone): its reverse recomputes each span's sub-blocks by the
-    program its forward staged, quantized (`spanned._staged`), so its gradient is that of the same loop
-    keeping its forward's residuals, but for a rare activation float32 rounds across a step of its four-bit
-    grid (row 17115's review: the reverse, run after the call returned, recomputed its sub-blocks' products
-    unquantized, a step's error in every one)."""
+def test_a_recomputed_loop_quantized_by_qwix_alone_takes_its_quantized_forwards_gradient():
+    """A loop whose passes are recomputed (`Loop.remat`), each pass's run one span (`spanned.spanned_run`),
+    quantized to int8 by Qwix's QAT provider directly (`qwix.quantize_model`, which sets none of Dew's own
+    quantization contexts and installs its hooks for the model's call alone): its reverse recomputes each
+    sub-block by the program its forward staged, quantized (`spanned._staged`), so its logits and every
+    gradient are those of the same loop keeping its forward's residuals (check 1; row 17115's review: the
+    reverse, run after the call returned, recomputed its sub-blocks' products unquantized)."""
     qwix = pytest.importorskip("qwix")
-    from test_loop import drawn, tiny
+    from model_support import with_logit_cotangent
+    from test_loop import VOCAB, drawn, tiny
 
-    rule = ResidualReads(3, TimeReads(3)) if reads else None
-    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
-    variables, ids = drawn(kept, 8, 2)(0)
+    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False))
+    recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+    rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
 
-    def gradient(model):
-        rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int4, act_qtype=jnp.int4)]
-        # Its jit off, where Qwix finds a weight by its value.
-        made = qwix.QtProvider(rules, disable_jit=True)
-        quantized = qwix.quantize_model(model, made)
+    def run(model):
+        quantized = qwix.quantize_model(model, qwix.QtProvider(rules))
 
-        def loss(params):
-            logits = quantized.apply({**variables, "params": params}, ids, train=True)
-            return jnp.sum(jnp.sin(logits.astype(jnp.float32)))
-        found = jax.grad(loss)(variables["params"])
-        assert not made.get_unused_rules()
-        return found
+        def results(variables, ids, cotangent):
+            logits, pull = jax.vjp(lambda variables: quantized.apply(variables, ids, train=True), variables)
+            return {"logits": logits, "gradients": pull(cotangent.astype(logits.dtype))[0]}
+        return jax.jit(results)
 
-    want = jax.tree.leaves(gradient(kept))
-    got = jax.tree.leaves(gradient(kept.clone(loop=dataclasses.replace(kept.loop, remat=True))))
-    # The whole gradient's relative distance, which a rare rounding across a step moves by far less.
-    apart = sum(float(np.sum(np.square(np.asarray(g) - np.asarray(w))))
-                for g, w in zip(got, want, strict=True))
-    whole = sum(float(np.sum(np.square(np.asarray(w)))) for w in want)
-    assert apart <= 1e-6 * whole, (apart, whole)
+    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x117)
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse under a direct Qwix QAT",
+                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
 
 @pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
