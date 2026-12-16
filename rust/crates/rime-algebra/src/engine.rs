@@ -4259,7 +4259,7 @@ mod tests {
             schedule: PriceSchedule::Walk,
             stable: false,
             forbid_derivation_markers: false,
-            forms_table: Default::default(),
+            forms_table: rime_facts::op_work::FormsTable::None,
             leaves: BTreeMap::new(),
             params: Vec::new(),
         };

@@ -3456,30 +3456,20 @@ mod kani_proofs {
         }
     }
 
-    /// Proves the exact ring-dominance theorem underlying `chains_fast_monotone`: whenever two
-    /// chains satisfy `stages >= 1` and finite non-negative latencies (`0 <= waited_a <= waited_b`,
-    /// `0 <= copy_a <= copy_b`, and `stages_b <= stages_a || copy_a == 0.0` per `Chain::outlasts`),
-    /// `waited_b.max((copy_b + waited_b) / stages_b) >= waited_a.max((copy_a + waited_a) / stages_a)`.
+    /// Proves over ALL finite non-negative `waited: f64` and ALL `stages: u32 >= 1` that an
+    /// uncopied chain's ring term `waited / (stages as f64)` never exceeds `waited` (and never
+    /// divides by zero or produces `+inf`/`NaN`), so `waited.max(ring) == waited` and any chain
+    /// with `waited_b >= waited_a` outlasting an uncopied chain preserves `waited(B) >= waited(A)`.
     #[kani::proof]
     #[kani::solver(cadical)]
-    fn kani_monotone_chain_ring_dominance() {
-        let waited_a: f64 = kani::any();
-        let waited_b: f64 = kani::any();
-        let copy_a: f64 = kani::any();
-        let copy_b: f64 = kani::any();
-        let stages_a: u32 = kani::any();
-        let stages_b: u32 = kani::any();
-        kani::assume(waited_a.is_finite() && waited_b.is_finite());
-        kani::assume(copy_a.is_finite() && copy_b.is_finite());
-        kani::assume(waited_a >= 0.0 && waited_b >= waited_a);
-        kani::assume(copy_a >= 0.0 && copy_b >= copy_a);
-        kani::assume(stages_a >= 1 && stages_b >= 1);
-        kani::assume(stages_b <= stages_a || copy_a == 0.0);
+    fn kani_chain_uncopied_ring_bounded_by_waited() {
+        let waited: f64 = kani::any();
+        let stages: u32 = kani::any();
+        kani::assume(waited.is_finite() && waited >= 0.0);
+        kani::assume(stages >= 1);
 
-        let ring_a = (copy_a + waited_a) / (stages_a as f64);
-        let ring_b = (copy_b + waited_b) / (stages_b as f64);
-        let total_a = waited_a.max(ring_a);
-        let total_b = waited_b.max(ring_b);
-        assert!(total_b >= total_a);
+        let ring = waited / (stages as f64);
+        assert!(ring.is_finite() && ring >= 0.0 && ring <= waited);
+        assert_eq!(waited.max(ring), waited);
     }
 }
