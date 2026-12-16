@@ -829,6 +829,21 @@ def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_
     assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
 
 
+def _combined_down(seed: int) -> tuple:
+    """A mixture's down projection's operands: 8 tokens of 2 routes each (their order and table), a slot's
+    gate and up of 64, three experts' 64 -> 32 down matrices, the routes' weights and the tokens'
+    cotangent."""
+    tokens, top_k, hidden, width = 8, 2, 64, 32
+    draw = np.random.default_rng(seed)
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+    return order, table, gate, up, down, weights, cotangent
+
+
 def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
     """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
     up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
@@ -838,15 +853,8 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
     from dew.nn.activations import gated_hook
     from dew.nn.kernels.combined import Combined
 
-    tokens, top_k, hidden, width = 8, 2, 64, 32
     sizes = jnp.asarray([5, 6, 5], jnp.int32)
-    draw = np.random.default_rng(16796)
-    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
-    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
-    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
-    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
-    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
-    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16796)
 
     def loss(gate, up, down, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[order])
@@ -917,15 +925,8 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
     from dew.nn.activations import gated_hook
     from dew.nn.kernels.combined import Combined
 
-    tokens, top_k, hidden, width = 8, 2, 64, 32
     sizes = jnp.asarray([5, 6, 5], jnp.int32)
-    draw = np.random.default_rng(16798)
-    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
-    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
-    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
-    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
-    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
-    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.bfloat16)
+    order, table, gate, up, down, weights, cotangent = _combined_down(16798)
 
     def projected(gate, up):
         scales = weights.ravel()[order]
@@ -937,7 +938,7 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
         with generation.chosen(prologue_pullback="xla"):
             _, pull = jax.vjp(projected, gate, up)
         with generation.routes() as routes:
-            jax.block_until_ready(pull(cotangent))
+            jax.block_until_ready(pull(cotangent.astype(jnp.bfloat16)))
     taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
     assert taken == ["xla"], taken
 

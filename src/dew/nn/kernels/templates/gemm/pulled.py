@@ -81,16 +81,20 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
                               dtypes=tuple(each.dtype for each in floating[1:]),
                               interpret=routed.interpreted(), mosaic=False)
 
+    if spec is None:
+        return launch(*floating, *active)
     # Each shard its own rows' elements, the row mask split with them (`sharding.on_shards`), each
     # cotangent placed as its operand is.
-    return launch(*floating, *active) if whole else on_shards(launch, spec, (*floating, *active))
+    return on_shards(launch, spec, (*floating, *active))
 
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
     """The one Explicit placement the pullback's `[rows, depth]` operands share (`sharding.explicit_spec`),
-    which an entrywise map's shards each take of every operand alike; None where an automatic axis splits
-    them, which no type places, or they lie apart (one split, another whole or split otherwise)."""
-    if automatic_axes():
+    which an entrywise map's shards each take of every operand alike; None where an Auto axis splits them,
+    which no type places, or they lie apart (one split, another whole or split otherwise)."""
+    mesh = jax.sharding.get_abstract_mesh()
+    if any(axis in mesh.auto_axes for axis in automatic_axes()):
         return None
     placed = {explicit_spec(each) for each in operands}
-    return None if len(placed) != 1 or None in placed else next(iter(placed)).spec
+    (only,) = placed if len(placed) == 1 else (None,)
+    return None if only is None else only.spec
