@@ -327,8 +327,9 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
     builds, lowered for B300s: their count on two devices whose Auto data axis splits the rows (two of
     them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and on four of
     Auto data replicas beside an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis
-    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s), each launch's first operand's
-    leading dimension (the rows a device holds) and its map's placement of that operand's batch."""
+    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s, then two, which the fsdp axis
+    leaves the data axis none of), each launch's first operand's leading dimension (the rows a device
+    holds) and its map's placement of that operand's batch."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
@@ -348,7 +349,8 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
     rows, batches = [], []
     with nn.logical_axis_rules(DEFAULT_RULES):
         counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
-        for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
+        for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp")),
+                                    ("fsdp", 2, PartitionSpec("fsdp"))):
             mixed = Mesh(devices, ("data", axis), axis_types=(AxisType.Auto, AxisType.Explicit))
             # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
             # alone, which names no device to lower for.
@@ -396,7 +398,7 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     # One launch a device, each of the mixed meshes' on a device's one batch row.
     # The rows placed as the attention reads its words, the layout's batch axes in its order.
     launched = _launched_on_meshes(packed, selection, TRITON_TARGET)
-    assert launched == ([1, 1], [1, 1], ["data", ("data", "fsdp")]), launched
+    assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
@@ -480,7 +482,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         assert not formed(lowered)
         # The launch reads the queries and windows as they are, its tile's lanes past 96 none of theirs.
         read = [call.signature[0] for call in kernel_calls(lowered) if call.name == "indexer_scores"]
-        assert read == [(((1, length, 8 * 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
+        assert read == [(((1, length, 8, 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
     # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
     assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
@@ -493,7 +495,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
 
     launched = _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
                                    TRITON_TARGET)
-    assert launched == ([1, 1], [1, 1], ["data", ("data", "fsdp")]), launched
+    assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
@@ -558,7 +560,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
             assembled.MOSAIC_TARGET.decode())
-        assert launched == ([1, 1], [512, 512], ["data", ("data", "fsdp")]), launched
+        assert launched == ([1, 1], [512, 512, 512], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 
 @pytest.mark.mesh(devices=4)

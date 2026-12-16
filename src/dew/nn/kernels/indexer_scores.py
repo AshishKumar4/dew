@@ -23,8 +23,9 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
     """`sum_h relu(query[:, :, h] . keys) * scale` `[B, S, T]` in fp32 of 16-bit `query` `[B, S, H, D]`
     against the keys every query shares, `keys` `[B, T, D]`: each head's product summed in fp32, as
     `index_agreements`' fp32 product of 16-bit values is, exactly, but for the order of its sums. A tile's
-    contraction the least power of two at or past `D` and 16, its lanes past `D` loaded as zeros, which
-    add nothing to a product: the operands as they are, a query's heads its lanes' runs of `D`."""
+    contraction the least power of two at or past `D` and 16, its loads indexed by rows and lanes and masked
+    past the operands' own, the lanes past `D` loaded as zeros, which add nothing to a product: the
+    operands as they are, no padded copy."""
     rows, length, heads, width = query.shape
     total = keys.shape[1]
     reach = max(16, pl.next_power_of_2(width))
@@ -40,7 +41,8 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
         asking = held[:, None] & used
         summed = jnp.zeros((QUERIES, KEYS), jnp.float32)
         for head in range(heads):
-            asked = triton.load(query_ref.at[row, at[:, None], lanes[None, :] + head * width], mask=asking,
+            # Its head a traced index, as its row is: an interpreted load reads no Python int's shape.
+            asked = triton.load(query_ref.at[row, at[:, None], jnp.int32(head), lanes[None, :]], mask=asking,
                                 other=0)
             summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
         triton.store(out_ref.at[row, pl.ds(tile * QUERIES, QUERIES), pl.ds(block * KEYS, KEYS)],
@@ -54,4 +56,4 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
         interpret=interpret,
         compiler_params=triton.CompilerParams(num_warps=4, num_stages=2),
         cost_estimate=pl.CostEstimate(flops=2 * rows * length * heads * total * width, transcendentals=0,
-                                      bytes_accessed=moved))(query.reshape(rows, length, heads * width), keys)
+                                      bytes_accessed=moved))(query, keys)
