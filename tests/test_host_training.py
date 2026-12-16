@@ -735,14 +735,15 @@ def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_
     streamed plan where its part states a host-link rate (a v6e's), priced by it, and trains its steps bit
     for bit as a run given the host layout; and a host step on the TPU is on par with its device plan's
     from float64 (check 1, `crossed`): the streamed layout the planner may now choose on a TPU, run on one.
-    A part that states none (a v5e's) cannot price the streamed step, which is no candidate: its fit is
-    refused, its layout choice naming why, never streamed unpriced (row 12117)."""
+    A part that states none (a v5e's) cannot price the streamed step, which is no candidate, never streamed
+    unpriced (row 12117): its fit keeps its Adam state in the host's memory instead, the plan its devices
+    hold there (`streaming._spilled_taken`), and trains its steps bit for bit as a run given that layout on
+    those devices, its choice naming why it streamed nothing (row 17055)."""
     from model_support import memory_limited_to
 
     from dew.nn.kernels.generation import gpu_target
     from dew.telemetry import instrumentation as memory
     from dew.training.ahead import stand_in_gpus
-    from dew.training.planning import PlanRefused
 
     def on_one(trainer: Trainer) -> Trainer:
         # One TPU, whose CPU companion a TPU host holds whatever its CPU device count.
@@ -759,10 +760,14 @@ def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_
     if gpu_target().host_link_rate is None:
         with stand_in_gpus(jax.devices()[:1], between):
             unpriced = on_one(streaming_decoder(dtype=jnp.bfloat16))
-            with pytest.raises(PlanRefused):
-                unpriced.fit(streaming_data(), steps=1, log_every=100)
+            spilled = unpriced.fit(streaming_data(), steps=2, log_every=100)
+            given = on_one(streaming_decoder(Layout(host=("opt_state",)), dtype=jnp.bfloat16))
+            expected = given.fit(streaming_data(), steps=2, log_every=100)
         choice = unpriced.layout_choice
         assert choice is not None and not choice.streams and choice.refused is not None, choice
+        assert choice.held and choice.spilled == (("opt_state",),), choice
+        assert unpriced.layout.host == ("opt_state",) and not unpriced.host_master
+        equal(spilled.variables, expected.variables)
         return
     with stand_in_gpus(jax.devices()[:1], between):
         chosen = on_one(streaming_decoder(dtype=jnp.bfloat16))
