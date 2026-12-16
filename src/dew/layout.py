@@ -591,8 +591,8 @@ def role_blocks(segments, roles, assistant: int, *, starts=None, xp=jnp):
     segment id, -1 for the rest and for padding (segment 0): a chat row's prompt, which a prefix run of
     "prompt" reads whole. `segments` and `roles` are `[B, S]`. A document opens at each of `starts`, where a
     caller's documents run on across holes (`dew.layout.document_starts`), else wherever `segments`
-    changes. The data stage `Blocks` and a language model's loss of a batch without blocks (`dew.objectives.lm`)
-    read this rule."""
+    changes. The data stage `Blocks` and a language model's loss of a batch without blocks
+    (`dew.objectives.lm`) read this rule."""
     places = xp.broadcast_to(xp.arange(segments.shape[-1], dtype=xp.int32), segments.shape)
     opens = starts if starts is not None else xp.concatenate(
         [xp.ones_like(segments[..., :1], bool), segments[..., 1:] != segments[..., :-1]], axis=-1)
