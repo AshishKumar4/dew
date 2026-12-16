@@ -212,15 +212,21 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
         fn(_Launch(), *(_stand_in(aval, kind, argument)
                         for aval, kind, argument in zip(avals, arg_types, held, strict=True)))
 
-    return _walked(capability, types, build, warp)
+    # An array in a layout spreading it over the lanes holds each lane's own words, which its stand-in, a
+    # splat of one argument, would hold alike on every lane: data a lane holds apart (a top-k row's keys).
+    apart = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
+             if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)
+             and not isinstance(mgpu_layout(kind), fragmented_array.WGSplatFragLayout)]
+    return _walked(capability, types, build, warp, apart=apart)
 
 
 def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
-            warp: int | None, origins: Mapping[int, int] | None = None) -> Work:
+            warp: int | None, origins: Mapping[int, int] | None = None, *, apart: Sequence[int] = ()) -> Work:
     """The code `build` emits into a scratch module's function of `types`' arguments for `capability`
     (Mosaic GPU's dialect registered, the module's architecture its), walked over a warpgroup's lanes, or
     `warp`'s alone where a warp's role runs it (`_Lanes`); each device buffer argument at `origins` (its
-    place among them) a view whose first element lies that many elements past a sector's start."""
+    place among them) a view whose first element lies that many elements past a sector's start; each argument
+    at `apart` data its lanes hold apart (`_Lanes.varying`)."""
     with jax_mlir.make_ir_context() as context, ir.Location.unknown():
         from jaxlib.mosaic.python import mosaic_gpu as dialect
 
@@ -240,6 +246,7 @@ def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callab
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
         lanes = _Lanes(aligned=origins is not None)
+        lanes.varying.update(block.arguments[at] for at in apart)
         for at, elements in (origins or {}).items():
             if elements:
                 # Its place every lane's, its own: what reads it reads its lanes (`relative`).
