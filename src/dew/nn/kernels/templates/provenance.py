@@ -14,6 +14,7 @@ import numpy as np
 from jax import lax
 from jax._src import core as jax_core
 from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lax import control_flow
 from jax._src.pallas import mpmd, primitives as pallas
 from jax._src.pallas.mosaic_gpu import core as gpu_core, primitives as gpu
 from jax._src.state import indexing, primitives as state
@@ -47,9 +48,14 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
                 and all(not getattr(atom.aval, "shape", ()) or atom in indexed
                         for atom in equation.invars if isinstance(atom, jax_core.Var))):
             indexed.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
+        # A body's inputs its operands bind (a jitted `where`'s mask, a loop's constants), its equations
+        # walked after its caller's (`programs.equations`).
+        indexed.update(inner for outer, inner in _bound(equation)
+                       if outer in indexed and inner not in indexed)
     facts = _Layouts(elementwise, reductions, stated)
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
     root.indexed = frozenset(indexed)
+    _laid_by_uses(jaxpr, root, elementwise, root.indexed)
     return root
 
 
@@ -59,6 +65,52 @@ def mgpu_layout(kind):
     conversion builds and canonicalizes its tiled layouts each time (an mma.sync operand's, `MMALayouts`),
     and a count meets each layout as it walks."""
     return kind.to_mgpu()
+
+
+def thread_extents(layout, shape: tuple[int, ...]) -> tuple[int, ...] | None:
+    """How many distinct indices along each dimension of an array of `shape` one thread holds in `layout`: a
+    tiled layout's (`fragments.TiledLayout`) the product of its tiled dimensions of that dimension that no
+    warp or lane splits (its registers' and its vector's), a splat's one along each; None for any other
+    layout, or none. A thread of an mma.sync accumulator's `[64, 64]` holds 2 rows of 16 columns each."""
+    if isinstance(layout, fragments.WGSplatFragLayout):
+        return (1,) * len(shape)
+    if not isinstance(layout, fragments.TiledLayout) or not shape:
+        return None
+    # Each tile splits the trailing dimensions it spans into their tiles' count and the tile's own extent,
+    # each of the same dimension of the array as the one it splits (`fragments.Tiling.tile_shape`).
+    sizes, labels = list(shape), list(range(len(shape)))
+    for tile in layout.tiling.tiles:
+        spanned = len(tile)
+        tiled = sizes[-spanned:] if spanned <= len(sizes) else ()
+        if len(tiled) != spanned or any(size % each for size, each in zip(tiled, tile, strict=True)):
+            return None
+        counts = [size // each for size, each in zip(tiled, tile, strict=True)]
+        sizes, labels = [*sizes[:-spanned], *counts, *tile], [*labels, *labels[-spanned:]]
+    split = {dim % len(sizes) for dim in (*layout.warp_dims, *layout.lane_dims) if isinstance(dim, int)}
+    return tuple(math.prod(size for at, (size, label) in enumerate(zip(sizes, labels, strict=True))
+                           if label == dim and at not in split) for dim in range(len(shape)))
+
+
+def varying(equation, operands: Sequence[frozenset[int] | None], elementwise: frozenset
+            ) -> frozenset[int] | None:
+    """The dimensions a static equation's output varies along, its `operands`' (None where unknown): an iota's
+    its own dimension, a broadcast's its operand's where they land, an elementwise operation's any of its
+    operands' (a scalar's none; `elementwise` the counting's); None for any other or any operand unknown, its
+    every element its own."""
+    primitive, params = equation.primitive, equation.params
+    if primitive is lax.iota_p:
+        return frozenset({params["dimension"]})
+    if primitive is control_flow.platform_index_p:
+        return frozenset()
+    if any(each is None for each in operands):
+        return None
+    if primitive is lax.broadcast_in_dim_p:
+        landed = params["broadcast_dimensions"]
+        return frozenset(landed[dim] for dim in operands[0] or ())
+    if primitive in elementwise or primitive in (lax.select_n_p, gpu_core.layout_cast_p,
+                                                  pallas.multiple_of_p):
+        return frozenset().union(*(each for each in operands if each is not None))
+    return None
 
 
 @functools.cache
@@ -286,6 +338,82 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
                                                        found, facts, hint), strict=True):
             note(var, fact)
     return [of(atom) for atom in jaxpr.outvars]
+
+
+def _bound(equation) -> list[tuple]:
+    """Each array a body of `equation` reads beside the array of its caller it is, one for one, of one shape:
+    a call's inputs and outputs (`programs.called`), a scope's leading inputs, a conditional's arms' inputs
+    and outputs, a loop's constants and carries (a scan's scanned arrays, of another shape, none)."""
+    primitive, params, operands = equation.primitive, equation.params, equation.invars
+    if (inner := programs.called(equation)) is not None:
+        pairs = [*zip(operands, inner.invars, strict=False),
+                 *zip(equation.outvars, inner.outvars, strict=False)]
+    elif primitive is pallas.run_scoped_p:
+        pairs = list(zip(operands, params["jaxpr"].invars, strict=False))
+    elif primitive is lax.cond_p:
+        pairs = [pair for branch in params["branches"] for pair in (
+            *zip(operands[1:], branch.jaxpr.invars, strict=True),
+            *zip(equation.outvars, branch.jaxpr.outvars, strict=True))]
+    elif primitive is lax.while_p:
+        body, start = params["body_jaxpr"].jaxpr, params["cond_nconsts"]
+        pairs = [*zip(operands[start:], body.invars, strict=True),
+                 *zip(equation.outvars, body.outvars, strict=True)]
+    elif primitive is lax.scan_p:
+        body = params["jaxpr"].jaxpr
+        pairs = [*zip(operands, body.invars, strict=True), *zip(equation.outvars, body.outvars, strict=False)]
+    else:
+        return []
+    return [(outer, inner) for outer, inner in pairs
+            if isinstance(outer, jax_core.Var) and isinstance(inner, jax_core.Var)
+            and getattr(outer.aval, "shape", None) == getattr(inner.aval, "shape", None)]
+
+
+def _laid_by_uses(jaxpr, root: Layouts, elementwise: frozenset, indexed: frozenset) -> None:
+    """Each array an index's arithmetic alone computes (`indexed`: a mask of a tile's rows and columns), which
+    no rule lays, laid as Mosaic GPU's inference lays it from its uses: one layout every array of one shape an
+    elementwise operation reads or writes, and an array a body reads beside its caller's (`_bound`); each
+    region holding the array (`Layouts.regions`, `Layouts.trips`) given the layout any array so joined holds
+    there (a select's of a laid tile lays its mask, the mask its comparison's operands, those their iotas)."""
+    homes: dict = collections.defaultdict(list)
+
+    def visit(region: Layouts) -> None:
+        for var in region:
+            homes[var].append(region)
+        for inner in (*region.regions.values(), *region.trips):
+            visit(inner)
+
+    visit(root)
+    joined: dict = {}
+
+    def find(var):
+        top = var
+        while top in joined:
+            top = joined[top]
+        while var in joined:
+            joined[var], var = top, joined[var]
+        return top
+
+    for equation in programs.equations(jaxpr):
+        pairs = _bound(equation)
+        if equation.primitive in elementwise or equation.primitive is lax.select_n_p:
+            shape = getattr(equation.outvars[0].aval, "shape", ())
+            arrays = [atom for atom in (*equation.outvars, *equation.invars) if isinstance(atom, jax_core.Var)
+                      and getattr(atom.aval, "shape", None) == shape]
+            pairs = [(arrays[0], atom) for atom in arrays[1:]] if shape else []
+        for one, other in pairs:
+            one, other = find(one), find(other)
+            if one is not other:
+                joined[other] = one
+    laid: dict = {}
+    for var, regions in homes.items():
+        found = next((region[var] for region in regions if region.get(var) is not None), None)
+        if found is not None:
+            laid.setdefault(find(var), found)
+    for var in indexed:
+        if (layout := laid.get(find(var))) is not None:
+            for region in homes.get(var, ()):
+                if region.get(var) is None:
+                    region[var] = layout
 
 
 def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -> list:

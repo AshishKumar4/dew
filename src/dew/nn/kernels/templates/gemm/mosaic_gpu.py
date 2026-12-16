@@ -71,6 +71,7 @@ from dew.nn.kernels.templates import (
     tail as tail_of,
 )
 from dew.nn.kernels.templates.gemm import (
+    Gather,
     packed as packing,
     quantized,
     row_tiles,
@@ -108,7 +109,7 @@ from dew.nn.kernels.templates.gemm.chained import (
     guarded_walk,
     walked_again,
 )
-from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, read_out
+from dew.nn.kernels.templates.gemm.hooks import NO_READ_OUT, lazily_called, read_out
 from dew.nn.kernels.templates.gemm.pricing import (
     Walk,
     alike,
@@ -151,7 +152,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         paired: jax.Array | None = None, joined: jax.Array | None = None, exact_sums: bool = False,
         transpose_lhs: bool = False, first: jax.Array | None = None,
         scales: jax.Array | None = None, step_scales: tuple | None = None, mx_scales: tuple | None = None,
-        gather: jax.Array | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
+        gather: jax.Array | Gather | None = None, scatter: jax.Array | None = None, packed_rows: bool = False,
         registers: int | None = None, shared: int | None = None, balanced: bool | tail_of.Tail = True,
         beside: tuple = (), chained: tuple = (), packed_format: str | None = None, out_forms: tuple = ()
         ) -> jax.Array | tuple[jax.Array, ...]:
@@ -177,9 +178,9 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
     partial is multiplied by its rows' scales and its group's scales of its columns, `c` columns a scale,
     before it is added (`xla_products.step_scaled`: DeepSeek-V3's blockwise FP8, row 4518); its step is 128
     deep, with no hooks, pair, packed matrix or split. With `mx_scales`, an MX product (`_mx_refused`; row
-    4519). With `gather` (int32 `[rows]`), row `i` is `lhs[gather[i]]`, read where it lies by the producer
-    (`gathered.Ring`; interpreted, `Ring.parts`); with `scatter` (int32 `[rows]`, a permutation), row `i`
-    lands at the outputs' row `scatter[i]`, once (`stores.Scattered`): a mixture of experts' sort and its
+    4519). With `gather` (int32 `[rows]` or a `Gather`, `_row_table`), row `i` is `lhs[gather[i]]`, read where
+    it lies by the producer (`gathered.Ring`; interpreted, `Ring.parts`); with `scatter` (a permutation), row
+    `i` lands at the outputs' row `scatter[i]`, once (`stores.Scattered`): a mixture of experts' sort and its
     undoing fused into the loads and the stores (row 1376), each refused as `_tables_refused` says. Dew:
     `prologue(tile, *side_tiles)` transforms each `[block_m, block_k]` tile of `lhs` (a cooperative tile's
     consumer, half its rows) in its shared memory stage before the warpgroup MMA reads it; `epilogue(acc,
@@ -236,7 +237,7 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
                        parts=(prologue, epilogue, paired, scales), transpose_rhs=transpose_rhs,
                        transpose_lhs=transpose_lhs, exact_sums=exact_sums)
     walked, unit = _gmm_walked(lhs, gather, scatter, joined, tiles, dtype, transpose_lhs, dense, interpret)
-    lhs, gather, scatter, joined, m, extent, held = walked
+    lhs, gather, gather_slots, scatter, joined, m, extent, held = walked
     row_tile = tiles.block_m * tiles.cluster
     table = None if dense else row_tiles.grouped_table(group_sizes, m, row_tile, first, unit)
     step_scales, per = scales_of.walked(step_scales, n, block_n, extent)
@@ -254,10 +255,10 @@ def gmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array, *, tiles: Tiles,
         dtypes=dtypes if tiles.splits == 1 else (jnp.dtype(jnp.float32),), interpret=interpret, dense=dense,
         paired=paired, joined=joined, exact_sums=exact_sums, transpose_lhs=transpose_lhs, scales=scales,
         step_scales=step_scales, scale_per=per, mx_scales=mx_scales, gather=gather, scatter=scatter,
-        stored=None if scatter is None else rows, packed_rows=packed_rows, registers=registers, shared=shared,
-        beside=side_by_side, beside_matrices=beside, chained=linked, packed_format=packed_format, forms=forms,
+        gather_slots=gather_slots, stored=None if scatter is None else rows, packed_rows=packed_rows,
+        registers=registers, shared=shared, beside=side_by_side, beside_matrices=beside, chained=linked,
         chained_operands=_chained_walked(chained, tiles, dtype, transpose_lhs, dense, interpret), rows=rows,
-        formed=formed, ranges=ranges)
+        formed=formed, ranges=ranges, packed_format=packed_format, forms=forms)
     outs = walk(multiprocessors=launched(fam, multiprocessors, walked, tail), settled=bodies.is_settled(rhs),
                 hooks=(prologue, prologue_axes, epilogue, epilogue_axes), tail=tail,
                 sides=(prologue_operands, epilogue_operands), flagged=linked is not None or tiles.splits > 1)
@@ -511,17 +512,18 @@ class _SideAwaits:
 @tuning.lowered_once(('shape', 'tiles', 'transpose_rhs', 'dtypes', 'multiprocessors', 'interpret', 'hooks',
                       'dense', 'tail', 'exact_sums', 'transpose_lhs', 'scale_per', 'stored', 'packed_rows',
                       'registers', 'shared', 'beside', 'chained', 'flagged', 'packed_format', 'forms',
-                      'rows', 'settled', 'ranges'))
+                      'rows', 'settled', 'ranges', 'gather_slots'))
 def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs: bool, dtypes: tuple,
                   multiprocessors: int, interpret, hooks: tuple, sides: tuple, dense: bool = False,
                   transpose_lhs: bool = False, paired: jax.Array | None = None, formed: tuple | None = None,
                   joined: jax.Array | None = None, tail=None, exact_sums: bool = False, ranges: int = 1,
                   scales: jax.Array | None = None, step_scales: tuple | None = None, scale_per: int = 1,
                   stored: int | None = None, packed_rows: bool = False, registers: int | None = None,
-                  mx_scales: tuple | None = None, gather=None, scatter=None, shared: int | None = None,
-                  beside: "Beside | None" = None, beside_matrices: tuple = (), when=None, into=None,
-                  chained=None, chained_operands: tuple = (), flagged: bool = False, settled: bool = False,
-                  packed_format: str | None = None, forms: tuple = (), rows: int | None = None) -> tuple:
+                  mx_scales: tuple | None = None, gather=None, gather_slots=1, scatter=None,
+                  shared: int | None = None, beside: "Beside | None" = None, beside_matrices: tuple = (),
+                  when=None, into=None, chained=None, chained_operands: tuple = (), flagged: bool = False,
+                  settled: bool = False, packed_format: str | None = None, forms: tuple = (),
+                  rows: int | None = None) -> tuple:
     """Dew: `gmm` on its family's bundle (`family_of`), owning the operands' streams, their staging and the
     stores (`mosaic.Family.persist`): `tiles.warpgroups` consumers, each its rows' share by all the columns,
     one MMA a step (CUTLASS's cooperative split at two), its prologue rewriting its share of the rows' slot,
@@ -566,8 +568,8 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
             transpose_rhs=transpose_rhs, axes_of={i: prologue_axes[i] for i in stepped}, traced=exact_sums,
             interpreted=bool(interpret), transpose_lhs=transpose_lhs, packed_rows=packed_rows,
             scale_gmems=scale_gmems, scale_per=scale_per, mx_gmems=mx_gmems, gather_gmem=gather_gmem,
-            when_gmem=when_gmem, chained_gmems=chained_gmems, bounded=bounded, packed_format=packed_format,
-            parts=allocations.parts)
+            gather_slots=gather_slots, when_gmem=when_gmem, chained_gmems=chained_gmems, bounded=bounded,
+            packed_format=packed_format, parts=allocations.parts)
         stepped_at = functools.partial(
             _gmm_stepped_at, family=family, tiles=tiles, dtype=dtype, prologue=(prologue, prologue_axes),
             matrices=matrices, transpose=(transpose_lhs, transpose_rhs), interpret=bool(interpret),
@@ -586,8 +588,7 @@ def _gmm_mainloop(lhs, rhs, table, shape: tuple, *, tiles: Tiles, transpose_rhs:
                     _fixed_loaded(family, prologue_gmems, prologue_axes, fixed, fixed_refs, fixed_barriers,
                                   wg=wg, rows=pl.ds(row_start, block_m))
                 awaits.issue(tile, wg, active=active, part=part, share_row=tiles.share_row(wg), g=g)
-                step, prefetch = stepped_at(
-                    wg, tile, fixed_tiles=dict(zip(fixed, fixed_refs, strict=True)),
+                step, prefetch = stepped_at(wg, tile, fixed_tiles=dict(zip(fixed, fixed_refs, strict=True)),
                     read_tiles=_reads(prologue_gmems, prologue_axes, read, group, g),
                     decoded=packing.decoding(decoded, tiles, wg, bool(interpret), weight_fmt=decode))
                 return _walked_products(family, walk, step, allocations.held, exact_sums, prefetch)
@@ -1091,9 +1092,9 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
                    transpose_rhs: bool, axes_of: dict, interpreted: bool,
                    transpose_lhs: bool = False, splits: int = 1, traced: bool = False,
                    scale_gmems=None, scale_per: int = 1, mx_gmems=None, gather_gmem=None,
-                   packed_rows: bool = False, when_gmem=None, chained_gmems: tuple | None = None,
-                   bounded: "Chained | None" = None, packed_format: str | None = None,
-                   parts: tuple | None = None) -> tuple:
+                   gather_slots: int = 1, packed_rows: bool = False, when_gmem=None,
+                   chained_gmems: tuple | None = None, bounded: "Chained | None" = None,
+                   packed_format: str | None = None, parts: tuple | None = None) -> tuple:
     """Dew: `gmm`'s tile at the persistent walk's `index` (`mosaic.Family.persist`'s schedule; its first row
     a multiple of its family's `row_unit`): whether it multiplies any row, its steps, its streams' views
     (`_gmm_views`) and its group, row block and column tile: its pair's but for this multiprocessor's row
@@ -1133,8 +1134,8 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
     views = _gmm_views(lhs_gmem, matrix_gmems, prologue_gmems, group, row_start, ni, tiles=tiles,
                        groups=groups, transpose_rhs=transpose_rhs, axes_of=axes_of, first=start,
                        transpose_lhs=transpose_lhs, scale_gmems=scale_gmems, scale_per=scale_per,
-                       mx_gmems=mx_gmems, gather_gmem=gather_gmem, packed_rows=packed_rows,
-                       chained_gmems=chained_gmems, packed_format=packed_format)
+                       mx_gmems=mx_gmems, gather_gmem=gather_gmem, gather_slots=gather_slots,
+                       packed_rows=packed_rows, chained_gmems=chained_gmems, packed_format=packed_format)
     if parts is not None:
         # The matrix's columns in parts, each its own stream's view (`MATRIX_TAIL` the rest's).
         (matrix, step), (widest, rest) = views['matrix'], parts
@@ -1342,16 +1343,18 @@ def _gathered(gather, tiles: Tiles, dtype, interpret) -> dict:
 def _gmm_walked(lhs, gather, scatter, joined, tiles: Tiles, dtype, transpose_lhs: bool, dense: bool,
                 interpret) -> tuple[tuple, int]:
     """Dew: `gmm`'s rows as its schedule walks them (`_walked_rows`), whole tiles where its family stores
-    whole tiles, `joined` rows (of `lhs`'s shape) padded as `lhs`: `(lhs, gather, scatter, joined, m, extent)`
-    and the rows' unit (`row_unit`)."""
+    whole tiles, `joined` rows (of `lhs`'s shape) padded as `lhs`: `(lhs, gather, slots, scatter, joined, m,
+    extent, held)`, `gather` the table its producer reads and `slots` each entry's divisor (`_row_table`,
+    `rings.Rows.slots`), and the rows' unit (`row_unit`)."""
     family = family_of(tiles, dtype)
     unit = row_unit(family, dtype)
     walked_rows = functools.partial(_walked_rows, tiles=tiles, transpose_lhs=transpose_lhs, dense=dense,
                                     bounded=family.bounded_loads and not interpret, family=family,
-                                    dtype=dtype)
-    lhs, gather, scatter, m, extent, held = walked_rows(lhs, gather, scatter)
+                                    dtype=dtype, interpret=bool(interpret))
+    lhs, read, scatter, m, extent, held = walked_rows(lhs, gather, scatter)
     joined = None if joined is None else walked_rows(joined, None, None)[0]
-    return (lhs, gather, scatter, joined, m, extent, held), unit
+    gather, slots = (None, 1) if read is None else (read.table, read.slots)
+    return (lhs, gather, slots, scatter, joined, m, extent, held), unit
 
 
 def windowed(family: mosaic.Family, interpret: bool, gathered: bool) -> bool:
@@ -1363,7 +1366,7 @@ def windowed(family: mosaic.Family, interpret: bool, gathered: bool) -> bool:
 
 
 def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, dense: bool,
-                 bounded: bool, family: mosaic.Family, dtype) -> tuple:
+                 bounded: bool, family: mosaic.Family, dtype, interpret: bool) -> tuple:
     """Dew: `gmm`'s rows as its schedule walks them: `lhs`, or a gathered product's table (`gather`; the
     tokens stay as they are), `m` of them, padded to `output_rows` (whole units of `row_unit`: a TMA
     descriptor's 8; a tile's rows where its family stores whole tiles), and the rows its row tiles read
@@ -1377,13 +1380,13 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
     tile's rows longer each call (an A100's 8-group 4096 x 2048 x 768 forward's rows, its peak held past
     Triton's: row 14309). A dense call's tiles start at whole row tiles, so it reads to its last tile's end
     alone, no copy where its rows fill whole tiles (on an A100 that copy was a visible share of Llama 3 8B
-    o's forward). A gathered or scattered call's table takes the extent: its gather table is
-    normalized and extended to it (`_row_table`), a pad reading row 0 of the tokens, its scatter table
-    extended with rows stored nowhere (`stores.Scattered`), so every step's plain loads of their entries lie
-    within them (a 128-row lhs of groups [120, 8] at 64-row tiles read rows 120 to 183 unpredicated on an
-    A100, cp.async's loads), and a scattered call's rows too where its loads past them read no zeros (row
-    14177: an MoE decode's down projection copied its 8 rows to 64 on a TMA family before); an in-lane clamp
-    of each entry instead spilled an H100 gathered input gradient's producer past setmaxnreg's least."""
+    o's forward). A gathered or scattered call's table takes the extent: its gather table as the launch
+    reads it (`_row_table`: its steps' entries read within it, interpreted extended to the extent), its
+    scatter table extended with rows stored nowhere (`stores.Scattered`), so every step's plain loads of its
+    entries lie within it (a 128-row lhs of groups [120, 8] at 64-row tiles read rows 120 to 183
+    unpredicated on an A100, cp.async's loads), and a scattered call's rows too where its loads past them
+    read no zeros (row 14177: an MoE decode's down projection copied its 8 rows to 64 on a TMA family
+    before)."""
     row_axis = 1 if transpose_lhs else 0
     walked, axis = (lhs, row_axis) if gather is None else (gather, 0)
     m, unit = output_rows(walked.shape[axis], tiles, family, dtype), row_unit(family, dtype)
@@ -1395,21 +1398,36 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
     if gather is None:
         lhs = rows_extended(lhs, row_axis, held)
     else:
-        gather = _row_table(gather, lhs.shape[row_axis], extent)
+        gather = _row_table(gather, lhs.shape[row_axis], extent, interpret=interpret, family=family,
+                            least=row_tile)
     if scatter is not None:
         scatter = jnp.pad(scatter.astype(jnp.int32), (0, extent - scatter.shape[0]), constant_values=-1)
     return lhs, gather, scatter, m, extent, held
 
 
-def _row_table(table: jax.Array, rows: int, extent: int) -> jax.Array:
-    """A gather table of `rows` tokens as a launch reads it, `gmm`'s and `tgmm`'s alike:
-    its signed entries normalized to `[0, rows - 1]` as `lhs[gather]` reads them (a negative one from the
-    end, every one clipped) before native row loads (`gathered.row_copies` sign-extends int32 indices to
-    int64, row 5391), and extended to `extent` entries, each pad reading the first token, so every step's
-    plain loads of its entries lie within it."""
-    indices = table.astype(jnp.int32)
-    normalized = jnp.clip(jnp.where(indices < 0, indices + rows, indices), 0, max(rows - 1, 0))
-    return rows_extended(normalized.astype(jnp.int32), 0, extent)
+def _row_table(gather, rows: int, extent: int, *, interpret: bool, family: mosaic.Family,
+               least: int) -> Gather:
+    """A gather of `rows` tokens (an int32 table or a `Gather`) as a launch on `family` reads it, `gmm`'s and
+    `tgmm`'s alike, a `Gather` in range. One stated in range its table as given where each entry's row is
+    its quotient by its slots taken as it is read (`rings.Rows.slots`: Blackwell's load warps'
+    `mosaic.Transport.bounds_entries`, or interpreted), no table of rows formed apart (a mixture of experts'
+    sorted slots); else its rows (`Gather.rows`), those of any other normalized to `[0, rows - 1]` as
+    `lhs[gather]` reads them (a negative one from the end, every one clipped) before native row loads
+    (`gathered.row_copies` sign-extends int32 indices to int64, row 5391), a slot a row. A launch reading
+    each step's entries within the table (`bounds_entries`, a past one read at its last) takes it as it is
+    but where it holds fewer than a step's rows (`least`); any other (cp.async's producers, or interpreted,
+    whose slices clamp rather than reading past) extended to `extent` entries, each pad reading the first
+    token."""
+    stated = gather if isinstance(gather, Gather) else Gather(gather)
+    bounded = family.bounds_entries and not interpret
+    if stated.in_range and (bounded or interpret):
+        table, slots = stated.table.astype(jnp.int32), stated.slots
+    elif stated.in_range:
+        table, slots = stated.rows.astype(jnp.int32), 1
+    else:
+        indices = stated.rows.astype(jnp.int32)
+        table, slots = jnp.clip(jnp.where(indices < 0, indices + rows, indices), 0, max(rows - 1, 0)), 1
+    return Gather(rows_extended(table, 0, least if bounded else extent), slots, in_range=True)
 
 
 def _tables_refused(gather, scatter, tiles: Tiles, family: mosaic.Family, *, dense: bool,
@@ -1596,7 +1614,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
                tiles: Tiles, groups: int, transpose_rhs: bool, axes_of: dict, first=0,
                transpose_lhs: bool = False,
                scale_gmems=None, scale_per: int = 1, mx_gmems=None, gather_gmem=None,
-               packed_rows: bool = False, chained_gmems: tuple | None = None,
+               gather_slots: int = 1, packed_rows: bool = False, chained_gmems: tuple | None = None,
                packed_format: str | None = None) -> dict:
     """Dew: `gmm`'s streams' views at a tile (`group`'s rows from `row_start`, `column_tile`;
     `rings.viewed`): its rows', its group's matrix's (each of `matrix_gmems`, by stream: a paired
@@ -1648,7 +1666,8 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
                 else chained_rows.view(row_block, row_step, first) if chained_rows is not None
                 else (row_block(lhs_gmem), row_step) if gather_gmem is None
                 # A gathered product's rows where its table says (a row a run), the tile's at every step.
-                else (lhs_gmem, lambda j: rings.Rows(gather_gmem, row_start, (first + j,), 1, tiled=True)))
+                else (lhs_gmem, lambda j: rings.Rows(gather_gmem, row_start, (first + j,), 1, tiled=True,
+                                                     slots=gather_slots)))
     # Each stream's view and its step's block index (`(row, column)` of a matrix, four of a scale tile's).
     matrices: dict[str, Any] = {
         name: (gmem.columns(group.matrix, column_tile, matrix_step) if isinstance(gmem, BesideRefs)
@@ -1942,11 +1961,19 @@ def _gmm_prefetch(family: mosaic.Family, matrices: dict, rows, transpose_rhs: bo
 def _transformed(prologue, axes_of: tuple, mine: jax.Array, tiles_of: dict, halved: str, half) -> jax.Array:
     """Dew: `mine`, this warpgroup's half of a stage read into registers, transformed by the prologue on its
     side tiles (`tiles_of`, by operand) cut to the same half along the `halved` launch axis, a side operand by
-    group's at each of its rows (`axes.by_rows`), in the stage's dtype."""
+    group's at each of its rows (`axes.by_rows`), each read where the prologue first uses it
+    (`hooks.lazily_called`: a sum of many ranges holds a few of their tiles at once), in the stage's dtype."""
     rows = mine.shape[0]
-    cut = [axes.by_rows(tiles_of[i].at[axes.placed(axes.held(side_axes), {halved: half})][...], side_axes,
-                        rows) for i, side_axes in enumerate(axes_of)]
-    return prologue(mine, *cut).astype(mine.dtype)
+
+    def cut(ref, side_axes) -> tuple:
+        def read(value):
+            return axes.by_rows(value, side_axes, rows)
+
+        return jax.eval_shape(read, jax.ShapeDtypeStruct(ref.shape, ref.dtype)), lambda: read(ref[...])
+
+    loads = tuple(cut(tiles_of[i].at[axes.placed(axes.held(side_axes), {halved: half})], side_axes)
+                  for i, side_axes in enumerate(axes_of))
+    return lazily_called(prologue, mine, loads).astype(mine.dtype)
 
 
 def _rewritten(family: mosaic.Issuer, prologue, axes_of: tuple, mine, tiles_of: dict, halved: str,

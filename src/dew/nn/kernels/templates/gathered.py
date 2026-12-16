@@ -55,7 +55,7 @@ class Ring(rings.Ring):
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
-        plgpu.inline_mgpu(arg_types=refs)(GatheredCopies(bytes_))(
+        plgpu.inline_mgpu(arg_types=refs)(GatheredCopies(bytes_, rows.slots))(
             source, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
             self.full.at[pl.ds(slot, 1)])
 
@@ -115,10 +115,10 @@ class Committed(Ring):
         _, rows = view
         height, _ = self.block
         splat = plgpu.Layout.WG_SPLAT(())
-        plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat))(
-            Started(self.share, rows.tiled))(self.entries, rows.table.at[pl.ds(rows.start, height)],
-                                             jnp.asarray(ahead.parity, jnp.int32),
-                                             jnp.asarray(ahead.held, jnp.int32))
+        table, remaining = rows.window(height)
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat, splat))(
+            Started(self.share, rows.tiled))(self.entries, table, jnp.asarray(ahead.parity, jnp.int32),
+                                             jnp.asarray(ahead.held, jnp.int32), remaining)
 
     def drained(self, steps: list[tuple[tuple[jax.Array, rings.Rows], rings.Ahead]]) -> None:
         """The load warp's one drain of its entries' fills for a step, after every ring's `started` and
@@ -140,14 +140,16 @@ class Committed(Ring):
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
         splat = plgpu.Layout.WG_SPLAT(())
-        operands = (tokens, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
-                    self.full.at[pl.ds(slot, 1)], jnp.asarray(depth * width, jnp.int32))
-        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat)
+        table, remaining = rows.window(height)
+        operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
+                    jnp.asarray(depth * width, jnp.int32), remaining)
+        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
         if ahead is not None:
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
             refs += (plgpu.RefType(), splat)
-        plgpu.inline_mgpu(arg_types=refs)(Gathers(bytes_, self.share, ahead is not None))(*operands)
+        plgpu.inline_mgpu(arg_types=refs)(Gathers(bytes_, self.share, ahead is not None, rows.slots))(
+            *operands)
         if ahead is not None:
             @pl.when(ahead.live)
             def _():
@@ -155,9 +157,9 @@ class Committed(Ring):
                 # resolved and its slice formed where the walk has that step (`pl.ds`, the table's own
                 # index type and stride), none past the walk's last.
                 _, following = ahead.view()
-                next_rows = following.table.at[pl.ds(following.start, height)]
-                plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat))(Filled(self.share))(
-                    self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32))
+                next_rows, next_remaining = following.window(height)
+                plgpu.inline_mgpu(arg_types=(plgpu.RefType(), READ, splat, splat))(Filled(self.share))(
+                    self.entries, next_rows, 1 - jnp.asarray(ahead.parity, jnp.int32), next_remaining)
 
     def release(self, turn: rings.Turn) -> None:
         plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)])
@@ -215,20 +217,23 @@ class Waited:
 
 @dataclasses.dataclass(frozen=True)
 class GatheredCopies:
-    """`Ring.load`'s body (`plgpu.inline_mgpu`'s), its copies at `swizzle` (`gathered_copies`): a form of its
-    own type, so a launch holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+    """`Ring.load`'s body (`plgpu.inline_mgpu`'s), its copies at `swizzle` of the rows its table's entries
+    name (their quotients by `slots`, `rings.Rows.slots`: one, cp.async's producers reading tables formed
+    of rows, `mosaic.Transport.bounds_entries`) (`gathered_copies`): a form of its own type, so a launch
+    holding it is keyed by its fields (`kept_lowerings`), not its identity."""
 
     swizzle: int
+    slots: int = 1
 
     def __call__(self, ctx, source, rows, slot, barrier) -> None:
         del ctx
-        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle)
+        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle, slots=self.slots)
 
 
-def gathered_copies(source, rows, slot, barrier, *, swizzle: int) -> None:
+def gathered_copies(source, rows, slot, barrier, *, swizzle: int, slots: int = 1) -> None:
     """The producer warpgroup's cp.async copies of the slot's rows (`Ring.load`, `row_copies`), tracked at
     `barrier` and the warpgroup's one arrival there once every thread has issued its own."""
-    row_copies(source, rows, slot, swizzle=swizzle)
+    row_copies(source, rows, slot, swizzle=swizzle, slots=slots)
     tracked = barrier_of(barrier)
     # cp.async.mbarrier.arrive is no arrival: it holds the phase open until this thread's copies land.
     mgpu_nvvm.cp_async_mbarrier_arrive(tracked.get_ptr())
@@ -296,12 +301,13 @@ class _Tiled:
         mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier, cp_size=cp_size)
 
 
-def row_copies(source, rows, slot, *, swizzle: int) -> None:
+def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1) -> None:
     """A warpgroup's cp.async copies of a slot's rows, a row a copy: row `r` of `slot` (`[height, width]`,
-    8-row tiles at `swizzle` bytes) row `rows[r]` of `source` (`[tokens, width]`, the step's columns of the
-    tokens), each thread its 16-byte pieces in the tiled copy's layout (`_Tiled`), issued and not awaited: a
-    ring's tracked at its load barrier (`gathered_copies`), an A100 pipeline's in its cp.async groups
-    (`mosaic_sm80.CpAsync`)."""
+    8-row tiles at `swizzle` bytes) row `rows[r] // slots` of `source` (`[tokens, width]`, the step's columns
+    of the tokens), each thread its 16-byte pieces in the tiled copy's layout (`_Tiled`), issued and not
+    awaited: a ring's tracked at its load barrier (`gathered_copies`), an A100 pipeline's in its cp.async
+    groups (`mosaic_sm80.CpAsync`). Its table holds every row a step reads (`mosaic.Transport.bounds_entries`
+    false: extended to every tile's rows)."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     index = mgpu_ir.IndexType.get()
     tiled = _Tiled.of(source, slot, swizzle)
@@ -309,12 +315,34 @@ def row_copies(source, rows, slot, *, swizzle: int) -> None:
     thread_row, thread_column = tiled.thread((1, 0)), tiled.thread((0, 1))
     for (row_constant, column_constant), smem_ptr in tiled.transfers():
         row = mgpu_arith.addi(thread_row, mgpu_arith.constant(i32, row_constant))
-        token = mgpu_arith.extsi(i64, mgpu_memref.load(rows, [mgpu_arith.index_cast(index, row)]))
+        token = _run_of(mgpu_memref.load(rows, [mgpu_arith.index_cast(index, row)]), slots, i64)
         column = mgpu_arith.extui(i64, mgpu_arith.addi(thread_column,
                                                        mgpu_arith.constant(i32, column_constant)))
         offset = mgpu_arith.addi(mgpu_arith.muli(token, mgpu_utils.c(row_stride, i64)),
                                  mgpu_arith.muli(column, mgpu_utils.c(column_stride, i64)))
         tiled.copied(smem_ptr, mgpu_utils.getelementptr(tiled.base, [offset], tiled.gep))
+
+
+def _last_entry(remaining):
+    """The last of a step's table entries a copy reads (`remaining` of them from its first, an i32; None,
+    a table extended to every step's)."""
+    if remaining is None:
+        return None
+    return mgpu_arith.subi(remaining, mgpu_utils.c(1, mgpu_ir.IntegerType.get_signless(32)))
+
+
+def _bounded(row, last):
+    """A step's entry `row` read at most at its `last` (`_last_entry`; as it is where None)."""
+    return row if last is None else mgpu_arith.minui(row, last)
+
+
+def _run_of(entry, slots: int, widened=None):
+    """A table's i32 `entry` as the run it names: its quotient by `slots` (`rings.Rows.slots`: an entry in
+    range, nonnegative); widened to `widened` where given (sign-extended where it is the entry itself)."""
+    if slots == 1:
+        return entry if widened is None else mgpu_arith.extsi(widened, entry)
+    run = mgpu_arith.divui(entry, mgpu_utils.c(slots, mgpu_ir.IntegerType.get_signless(32)))
+    return run if widened is None else mgpu_arith.extui(widened, run)
 
 
 def block_copies(source, slot, *, swizzle: int) -> None:
@@ -424,10 +452,11 @@ class RowCopies:
     what a checker reads its copies into `slot` from (tests/ring_protocol.py)."""
 
     swizzle: int
+    slots: int = 1
 
     def __call__(self, ctx, source, rows, slot) -> None:
         del ctx
-        row_copies(source, rows, slot, swizzle=self.swizzle)
+        row_copies(source, rows, slot, swizzle=self.swizzle, slots=self.slots)
 
     def copied(self, source, rows, slot) -> None:
         """Its copies issued, `source` and its `rows` (a launch's inputs) read alone (`READ`, as
@@ -457,6 +486,8 @@ class Gathers:
     swizzle: int
     share: tuple[int, int]
     ahead: bool = False
+    slots: int = 1
+    """Each entry's row its quotient by them (`rings.Rows.slots`), taken as the entry is read."""
 
     @property
     def expects(self) -> bool:
@@ -468,7 +499,7 @@ class Gathers:
         """The tiles of a step's `count` the warp issues (`warp_tiles`)."""
         return warp_tiles(self.share, count)
 
-    def __call__(self, ctx, source, rows, slot, barrier, column, *ahead) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *ahead) -> None:
         i32 = mgpu_ir.IntegerType.get_signless(32)
         index = mgpu_ir.IndexType.get()
         shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
@@ -488,7 +519,7 @@ class Gathers:
         held = Held.read(ahead) if self.ahead else None
         # The lanes' rows of the step, once: the entries' reads and the next step's fills take them.
         positions = _positions(self.share, len(tiles), tile_rows)
-        entries = self._entries(rows, positions, held)
+        entries = self._entries(rows, positions, held, _last_entry(splat_value(remaining)))
         for at, tile in enumerate(tiles):
             self._gathered(ctx, source, mgpu_utils.memref_slice(slot, mgpu_utils.ds(tile, 1)),
                            entries[at * tile_rows:(at + 1) * tile_rows], (start, width),
@@ -510,19 +541,21 @@ class Gathers:
                        gmem_transform=mgpu_launch.TileTransform(tile), swizzle=self.swizzle, barrier=barrier,
                        arrive=False, predicate=issuer)
 
-    def _entries(self, rows, positions: list, held: "Held | None") -> list:
+    def _entries(self, rows, positions: list, held: "Held | None", last) -> list:
         """The table entries of the warp's tiles (`rows`, a step's table in global memory: tile t's
-        `tile_rows` entries from row t * `tile_rows`) at its lanes' `positions` (`_positions`), in order,
-        each held uniformly by every lane: loaded a warp's width at a time from `rows` in global memory where
-        `held` is None, else from `held`'s prefetched shared memory (`Held.entry`), each read from its lane
+        `tile_rows` entries from row t * `tile_rows`, at most its `last`, `_last_entry`) at its lanes'
+        `positions` (`_positions`), in order, each held uniformly by every lane as the row it names
+        (`_run_of`): loaded a warp's width at a time from `rows` in global memory where `held` is None, else
+        from `held`'s prefetched shared memory (`Held.entry`), each read from its lane
         (`across.lane_value`), held by ptxas in a uniform register, where a TMA gather reads its indices
         (loaded by every thread, R2UR moves each gather4's four)."""
         index = mgpu_ir.IndexType.get()
         found = []
         for row, _, lanes in positions:
-            loaded = (mgpu_memref.load(rows, [mgpu_arith.index_cast(index, row)]) if held is None
-                      else held.entry(row))
-            found += [across.lane_value(loaded, at) for at in range(lanes)]
+            loaded = (mgpu_memref.load(rows, [mgpu_arith.index_cast(index, _bounded(row, last))])
+                      if held is None else held.entry(row))
+            run = _run_of(loaded, self.slots)
+            found += [across.lane_value(run, at) for at in range(lanes)]
         return found
 
 
@@ -590,13 +623,13 @@ class Started:
     """Whether its ring's rows are the tile's (`rings.Rows.tiled`): filled at a tile's first step, held for
     its others, no step filling the next's (the protocol checker's step count reads it)."""
 
-    def __call__(self, ctx, entries, rows, parity, held) -> None:
+    def __call__(self, ctx, entries, rows, parity, held, remaining) -> None:
         del ctx
         i32 = mgpu_ir.IntegerType.get_signless(32)
         first = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.eq, splat_value(held), mgpu_utils.c(0, i32))
         branch = mgpu_scf.IfOp(first)
         with mgpu_ir.InsertionPoint(branch.then_block):
-            filled(entries, rows, splat_value(parity), self.share)
+            filled(entries, rows, splat_value(parity), self.share, _last_entry(splat_value(remaining)))
             mgpu_scf.YieldOp([])
 
 
@@ -628,17 +661,18 @@ class Filled:
 
     share: tuple[int, int]
 
-    def __call__(self, ctx, entries, rows, parity) -> None:
+    def __call__(self, ctx, entries, rows, parity, remaining) -> None:
         del ctx
         mgpu_utils.warp_barrier()
-        filled(entries, rows, splat_value(parity), self.share)
+        filled(entries, rows, splat_value(parity), self.share, _last_entry(splat_value(remaining)))
 
 
-def filled(entries, table, parity, share: tuple[int, int]) -> None:
+def filled(entries, table, parity, share: tuple[int, int], last=None) -> None:
     """`table`'s entries of a load warp's (`share`) own tiles of a step's `entries` height (`_positions`, four
     bytes a lane a pass, the rows the lane holds), each at its address by the table's own stride (a column of
     a wider table's steps over the others), copied into `entries`' `parity` by the lanes' cp.async copies,
-    committed as one group: the one owner of a fill's geometry."""
+    committed as one group: the one owner of a fill's geometry. An entry past the table's `last`
+    (`_last_entry`) copies the last's."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     height = mgpu_ir.MemRefType(entries.type).shape[1]
     positions = _positions(share, len(warp_tiles(share, height // swizzling.TILE_ROWS)), swizzling.TILE_ROWS)
@@ -650,7 +684,7 @@ def filled(entries, table, parity, share: tuple[int, int]) -> None:
         copied = mgpu_scf.IfOp(holds)
         with mgpu_ir.InsertionPoint(copied.then_block):
             place = mgpu_arith.addi(mgpu_arith.muli(parity, mgpu_utils.c(height, i32)), row)
-            entry = mgpu_arith.muli(mgpu_arith.extui(i64, row), stride)
+            entry = mgpu_arith.muli(mgpu_arith.extui(i64, _bounded(row, last)), stride)
             mgpu_nvvm.cp_async_shared_global(
                 mgpu_utils.getelementptr(shared, [mgpu_arith.extui(i64, place)], i32),
                 mgpu_utils.getelementptr(source, [entry], i32), 4, mgpu_nvvm.LoadCacheModifierKind.CA)

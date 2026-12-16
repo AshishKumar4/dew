@@ -336,6 +336,8 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
     launch = walk.kernel(
         entry, query, out_type=out_type, grid=grid, grid_names=grid_names, name=name, widths=share[1],
         issued=width + value_width + share[1] * against_keys,
+        # Its walk's tensor memory where placed on a role, as `MosaicBackward` plans it (`_LaunchScope.tmem`).
+        tmem=family.product_columns(products.get("products")),
         tile_walk=TileWalk((queries, key.shape[1]), (block_q, block_k), consumers,
                            common=family.feeds_itself))
     query, key, value, dout = (head_layout(family, arr) for arr in (query, key, value, dout))

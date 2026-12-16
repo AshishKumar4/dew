@@ -11,10 +11,12 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import io_callback
+from process_support import fresh
 from reference_error import assert_as_exact
 
 from dew.nn import norms
 from dew.nn.kernels import formats, fused_gemm, gemm, generation
+from dew.nn.kernels.templates.gemm import Gather
 from dew.nn.numerics import ACCURATE
 
 
@@ -55,19 +57,14 @@ def _residual(rows, w, residual):
     return added(fused_gemm.product(rows, w, out_dtype=jnp.float32), residual).astype(jnp.bfloat16)
 
 
-@COMPILES_ON_CPU
-def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
+def _regions_told() -> dict:
     """Six fused regions, gated products and residual projections of six widths, certified beside their trace
-    on a compile-only sm90: each launch past a block's first few (`lowering_workers.STARTING`), its epilogue
-    among it, ships to a lowering worker (`templates.lowering_workers`), the epilogue carried as its
-    consumer's flat program (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every
-    kernel the workers lowered under its own key, lowering none here again (`unshared`). Each epilogue was a
-    closure over its program, which no pickle carries: a cold step lowered every such launch on its own
-    thread."""
+    on a compile-only sm90 past the verdicts any earlier run kept (`kernel_compile.certifying_aside_afresh`):
+    the lowering workers' and the lowerings' events it told, and its grouped launches and those of them an
+    epilogue joins."""
     import kernel_compile as kc
 
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates import report
 
     widths = (512, 640, 768, 896, 1024, 1152)
 
@@ -79,28 +76,40 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     shapes = ((4096, 1024), *(shape for width in widths for shape in ((1024, width), (4096, width))))
     operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in shapes)
-    told: dict[str, int] = {}
-
-    def heard(event, *args, **kwargs):
-        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
-            name = event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]
-            told[name] = told.get(name, 0) + 1
-
-    jax.monitoring.register_event_listener(heard)
-    try:
-        with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
-              kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
-              report.certifying_aside(), tuning.seen() as seen):
-            jax.jit(regions).trace(*operands)
-    finally:
-        jax.monitoring.unregister_event_listener(heard)
+    with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"), kc.compiling_for("sm90", mesh),
+          kc.certifying_aside_afresh(mesh.devices.flat[0]) as told, tuning.seen() as seen):
+        jax.jit(regions).trace(*operands)
     epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
                  if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert len(epilogues) == len(widths) and all(epilogue is not None for epilogue in epilogues), epilogues
-    assert told.get("workers/shipped", 0) >= 3, told
-    assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, told
-    missed = ("workers/unshipped", "workers/failed", "lowerings/unshared")
-    assert not any(told.get(each) for each in missed), told
+    return {"told": dict(told), "launches": len(epilogues),
+            "epilogues": sum(epilogue is not None for epilogue in epilogues)}
+
+
+_REGIONS_AGAIN = """
+import json
+from test_fused_gemm import _regions_told
+print(json.dumps(_regions_told()))
+"""
+
+
+@COMPILES_ON_CPU
+def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
+    """Six fused regions certified beside their trace on a compile-only sm90 (`_regions_told`), in two runs of
+    one tree over one compilation cache, beside which each keeps its verdicts: in each, each launch past a
+    block's first few (`lowering_workers.STARTING`), its epilogue among it, ships to a lowering worker
+    (`templates.lowering_workers`), the epilogue carried as its consumer's flat program
+    (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every kernel the workers
+    lowered under its own key, lowering none here again (`unshared`). Each epilogue was a closure over its
+    program, which no pickle carries: a cold step lowered every such launch on its own thread. Reading the
+    first run's verdicts from the host's store, the second had nothing to certify and shipped nothing (a CI
+    host's run over main's tree)."""
+    for run in (fresh(_REGIONS_AGAIN, cache_dir=tmp_path / "cache") for _ in range(2)):
+        told = run["told"]
+        assert run["launches"] == run["epilogues"] == 6, run
+        assert told.get("workers/shipped", 0) >= 3, run
+        assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, run
+        assert not any(told.get(each) for each in ("workers/unshipped", "workers/failed",
+                                                     "lowerings/unshared")), run
 
 
 @COMPILES_ON_CPU
@@ -336,6 +345,35 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     assert_as_exact(dew_fn, ref_fn, draw, label, truth_fn=truth, seeds=32)
 
 
+
+
+def test_a_fused_product_reads_a_gather_descriptor_as_the_rows_it_names():
+    """`fused_gemm.product`'s `gather` a `Gather` (`Combined.rows`': a sort's order of slots, its top-k): the
+    look for a region's fusible products (`fused`'s discovery) and its launch read the rows it names, its
+    value and gradients bitwise those of the region given its table of rows."""
+    tokens_n, slots, depth, width = 64, 2, 64, 64
+    rng = np.random.default_rng(17041)
+    sizes = jnp.asarray([32, 0, 48, 48], jnp.int32)
+    order = jnp.asarray(rng.permutation(tokens_n * slots), jnp.int32)
+    x = jnp.asarray(rng.normal(size=(tokens_n, depth)) / 4, jnp.bfloat16)
+    w = jnp.asarray(rng.normal(size=(4, depth, width)) / 8, jnp.bfloat16)
+    bias = jnp.asarray(rng.normal(size=(width,)) / 8, jnp.float32)
+    dy = jnp.asarray(rng.normal(size=(tokens_n * slots, width)) / 8, jnp.bfloat16)
+
+    def region(gather):
+        def run(x, w, bias):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, gather=gather, interpret_on_cpu=True)
+            return (y + bias).astype(jnp.bfloat16)
+        return run
+
+    def pulled(gather):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
+            out, pull = jax.vjp(lambda *a: fused_gemm.fused(region(gather), *a), x, w, bias)
+            return out, pull(dy)
+
+    described, tabled = pulled(Gather(order, slots, in_range=True)), pulled(order // slots)
+    for got, want in zip(jax.tree.leaves(described), jax.tree.leaves(tabled), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
 
 
 def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs():

@@ -80,6 +80,16 @@ class BlockShuffle(IndexedRows[Batch]):
         return self._rows[self.index(index)]
 
 
+def read_ahead(rows: grain.DatasetIterator[Batch], held: list[Batch], count: int) -> bool:
+    """Up to `count` of `rows`' next records added to `held`: whether `rows` ended before them."""
+    for _ in range(count):
+        try:
+            held.append(next(rows))
+        except StopIteration:
+            return True
+    return False
+
+
 class WindowShuffle(grain.IterDataset[Batch]):
     """A streamed read's records shuffled within each `window` of them, in the order Grain's window shuffle
     gives (`grain.experimental.WindowShuffleIterDataset`: window k of the parent's records drawn by
@@ -143,12 +153,8 @@ class _WindowShuffled(grain.DatasetIterator[Batch]):
         return served(self._rows, self._window_size)
 
     def _read_ahead(self, count: int) -> None:
-        while count > 0 and not self._ended:
-            try:
-                self._ahead.append(next(self._rows))
-            except StopIteration:
-                self._ended = True
-            count -= 1
+        if not self._ended:
+            self._ended = read_ahead(self._rows, self._ahead, count)
 
     def _fill_and_shuffle_window(self) -> None:
         self._served = self._indexed()

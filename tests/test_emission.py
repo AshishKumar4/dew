@@ -1054,6 +1054,29 @@ def test_a_barriered_tiles_atomic_add_counts_as_the_tiles_own():
     assert any(getattr(plain, name) for name in reductions)
 
 
+def test_a_static_masks_work_counts_each_value_a_thread_holds_once():
+    """A doubling solve's static masks (`recurrence_algebra.doubled_level`'s, of a tile's row and column
+    indices) count as the compile issues them, each value a thread holds once (`_Counting.distinct`,
+    `provenance.thread_extents`): in an mma.sync accumulator's `[64, 64]` a thread holds two rows of sixteen
+    columns, so a row index's shift is two values a thread, a column index's sixteen and their comparison
+    its 32 elements, 6400 of the warpgroup's integer operations where its elements were 12,288 (an sm90 GDN
+    solve's doubling masks: 1600 integer operations a thread by its elements, about 280 in its SASS)."""
+    from dew.nn.kernels import recurrence_algebra
+
+    tile = jax.ShapeDtypeStruct((64, 64), jnp.float32)
+
+    def integers(masked: bool) -> float:
+        def body(x_ref, o_ref):
+            x = plgpu.layout_cast(x_ref[...], plgpu.Layout.WGMMA)
+            rows, cols = recurrence_algebra.tile_indices(x.shape)
+            o_ref[...] = jnp.where((rows >> 1) == (cols >> 1), x, 0.0) if masked else x
+
+        launch = plgpu.kernel(body, out_type=tile, compiler_params=plgpu.CompilerParams())
+        return emission.work_of(_costed_kernel(launch, tile)).integer_operations
+
+    assert integers(masked=True) - integers(masked=False) == (2 + 16 + 32) * 128
+
+
 def _thread_hash(i, rounds: int = 6):
     """Integer arithmetic of a thread's index alone (`emission._static`): `rounds` of a hash's multiply-xor,
     each round's two operations reading the round before's value."""

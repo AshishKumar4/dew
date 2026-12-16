@@ -64,19 +64,26 @@ def zeroing_columns(family: mosaic.Family, dtype) -> int:
     return max(family.column_unit(dtype), swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
 
 
-def stage_rewrite(rewrites: bool, family: mosaic.Family, starts_gmem, ends_gmem, block_k: int) -> dict:
+def stage_rewrite(rewrites: bool, family: mosaic.Family, starts_gmem, ends_gmem, block_k: int,
+                  prologue: Callable | None = None) -> dict:
     """A kernel gradient's persist argument where its family rewrites its stage (`rewrites`): each step's
-    neighbouring groups' rows zeroed by the family's own role (`_rewritten_stage`); none elsewhere."""
+    rows stage through its `prologue` (`prologue(tile, index, slots)`, `mosaic_tgmm._role_prologue`) where
+    given, then its neighbouring groups' rows zeroed, by the family's own role (`_rewritten_stage`); none
+    elsewhere."""
     if not rewrites:
         return {}
-    return {'prepared': functools.partial(_rewritten_stage, family, starts_gmem, ends_gmem, block_k)}
+    return {'prepared': functools.partial(_rewritten_stage, family, starts_gmem, ends_gmem, block_k,
+                                          prologue)}
 
 
-def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int, tile, index, slots) -> None:
-    """A step's neighbouring groups' rows zeroed in both stages, whole (`zero_neighbours_of`), by its family's
-    rewriting role (`mosaic.Family.persist`'s `prepared`), in the layouts it reads them in (`rewriting`):
-    its tile's group, steps, program's first step and group's first step's first row its schedule's
-    (`mosaic_tgmm._tgmm_scheduled`)."""
+def _rewritten_stage(family: mosaic.Family, starts_gmem, ends_gmem, block_k: int, prologue, tile, index,
+                     slots) -> None:
+    """A step's rows stage through its `prologue` where given, then its neighbouring groups' rows zeroed in
+    both stages, whole (`zero_neighbours_of`), by its family's rewriting role (`mosaic.Family.persist`'s
+    `prepared`), in the layouts it reads them in (`rewriting`): its tile's group, steps, program's first step
+    and group's first step's first row its schedule's (`mosaic_tgmm._tgmm_scheduled`)."""
+    if prologue is not None:
+        prologue(tile, index, slots)
     g_i, _, _, steps, start, _, _, head = tile
     widths = [(stage, zeroing_columns(family, stage.dtype)) for stage in (slots['ring_0'], slots['ring_1'])]
     shares = [(stage.at[:, pl.ds(column, width)], None) for stage, width in widths
