@@ -331,7 +331,7 @@ def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(ge
                        jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
     [(config, arguments)] = [(each.config, each.arguments) for each in launched
                              if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-    assert arguments.get('dense'), arguments
+    assert arguments.arguments['dense'], arguments
     assert isinstance(config, tiling.Tiles), config
     assert config.scale_span > 1 and rows // config.block_k % config.scale_span == 0, config
 

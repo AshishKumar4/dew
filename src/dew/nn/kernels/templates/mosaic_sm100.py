@@ -499,8 +499,8 @@ class ScaleRing(CommittedRing):
         return self.tmem.shape[1] // columns if rows == SCALE_ROWS else self.tmem.shape[0] // rows
 
     def _step_tiles(self) -> tuple:
-        """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps, side by side along its
-        scales (`[tiles, span * step, 32, 16]`)."""
+        """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps, side by side along
+        its scales (`[tiles, span * step, 32, 16]`)."""
         tiles, scales, *tile = self.smem.shape[1:]
         return (tiles, scales // self.span, *tile)
 
@@ -1098,7 +1098,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                     tiles, step, *tile = shape
                     if not span_boxed(span, step):
                         raise ValueError(f"a span of {span} steps of {step} scale tiles is past a tensor map "
-                                         f"box's {copies.BOX_ELEMENTS} along its scales")
+                                         "box along its scales (`span_boxed`)")
                     streams[name] = rings.ring((tiles, span * step, *tile), dtype,
                                                spanned_slots(stages, span), released_by_products=True)
                 streams[name]['tmem'] = plgpu.TMEM(scale_memory(shape, stages), dtype,

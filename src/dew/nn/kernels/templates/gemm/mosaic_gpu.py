@@ -1289,7 +1289,7 @@ def span_refusal(tiles: Tiles, steps: int | None, *, step: int | None, ragged: b
     (`grouped_mosaic._Mosaic.candidate`: derivation, pins and picks) read."""
     span = tiles.scale_span
     if span > 1 and (step is None or tiles.splits != 1 or not mosaic_sm100.span_boxed(span, step)
-                     or not ragged and (steps is None or steps % span)):
+                     or (not ragged and (steps is None or steps % span))):
         return (f"{tiles}: a scale span of {span} steps a slot is a block-scaled product's, unsplit, one box "
                 f"of its scales, its tiles' walks whole spans of stated steps, not {steps}")
     return None
