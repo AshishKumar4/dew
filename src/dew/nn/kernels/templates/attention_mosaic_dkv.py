@@ -499,9 +499,18 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
         return False
     walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
              else (family,))
-    return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
-                                                   else widths[:1])["products"]) <= (target.tmem_columns or 0)
+    return all(_walk_columns(each, placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
+                                                  else widths[:1])["products"]) <= (target.tmem_columns or 0)
                for each in walks)
+
+
+@functools.cache
+def _walk_columns(family: mosaic.Family, products: tuple) -> int:
+    """`family.product_columns(products)`, the tensor memory its walk's scratch allocates, a function of the
+    two alone, formed once: a backward's derivation weighs a few walks' scratch over thousands of candidate
+    tilings (`walked_held`: 8762 forms, 18 s of a hooked B200 training step's 46 s trace, each building its
+    every turn's tensor-memory refs)."""
+    return family.product_columns(products)
 
 
 def launch_products(layout: mosaic.Family, tiles: BackwardTiles, widths: tuple[int, int], dtype, *,
