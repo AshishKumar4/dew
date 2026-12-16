@@ -931,7 +931,8 @@ class CausalSelfAttention(nn.Module):
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
                                 prefix, kv_store, segment_ids, attention_metadata, decode)
         if self.qsa is not None:
-            masking = self._selected(masking, x, rotary_positions, counted, append, decode)
+            masking = self._selected(masking, x, rotary_positions, counted, append, decode,
+                                     key_input=(call.site_inputs or {}).get('k'))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed,
                                 paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
@@ -1339,12 +1340,15 @@ class CausalSelfAttention(nn.Module):
             kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
-    def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool) -> _Masking:
+    def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
+                  key_input: jax.Array | None = None) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
-        A cache keeps raw keys and their rotary places and selects among its visible slots.
+        A cache keeps raw keys and their rotary places and selects among its visible slots. Its indexer's
+        keys read the input its layer's keys do (`key_input`, their site's where they read one of their
+        own: `input_sites`), its queries `x`.
         """
         B, S = x.shape[:2]
-        query, raw = self.indexer(x)
+        query, raw = self.indexer(x, key_input)
         # A token's rotary place, or under M-RoPE its place on each axis `[B, S, 3]`.
         rotary = jnp.asarray(rotary_positions, jnp.int32)
         rotary = jnp.broadcast_to(rotary, (B, S, *rotary.shape[2:]) if rotary.ndim == 3 else (B, S))
