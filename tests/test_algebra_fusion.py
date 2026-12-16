@@ -1311,8 +1311,11 @@ def test_a_read_norms_reverse_on_each_devices_rows_takes_its_streams_cotangents_
 
         outputs, pull = jax.vjp(read, streams)
         (dstreams,) = pull(outputs)
-        laid = (weights[..., None] if gate == "per stream"
+        # Each token's gate a stream, spread over the features as written (a broadcast of it laid onto the
+        # streams with a unit axis), or laid by a reshape that transposes the tokens and streams first.
+        unit = (weights[..., None] if gate == "per stream"
                 else jax.lax.reshape(weights, (*weights.shape, 1), dimensions=(0, 2, 1)))
+        laid = jnp.broadcast_to(unit, dstreams.shape)
         return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
 
     with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
