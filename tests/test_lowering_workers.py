@@ -243,6 +243,38 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
     assert first == after != "None"
 
 
+@COMPILES_ON_CPU
+def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
+    """A Pallas Triton launch (a row norm's, `norm_swiglu.rms_norm`) lowered within a lowering worker's hold
+    (`kept_lowerings.holding`) asks the worker's provider for its lowerings, as a Mosaic GPU launch does, so
+    the worker sends them back: held for Mosaic GPU's alone, they asked its process's own provider, which sent
+    none, and its parent lowered each again (a cold MLA step's row norms, forward and backward)."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.templates import kept_lowerings
+
+    asked: list[str] = []
+
+    def plain(rows, scale):
+        wide = rows.astype(jnp.float32)
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6)
+        return (normed * scale).astype(rows.dtype)
+
+    class Asked(kept_lowerings.PallasLowerings):
+        def lookup(self, request):
+            asked.append(type(request).__module__)
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90")[:1], ("data",))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rows = jax.ShapeDtypeStruct((88, 1000), jnp.bfloat16, sharding=placed)
+    scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=placed)
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
+          kept_lowerings.holding(Asked(None, report.kernel_identity))):
+        jax.jit(lambda rows, scale: norm_swiglu.rms_norm(rows, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                         after_cast=False, portable=plain)
+                ).trace(rows, scale).lower()
+    assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
+
+
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():
     """A process whose OS refuses it a lowering worker (no memory, no process left): a launch offered to its
     workers is told not lowered there at once, so it is lowered here, never left waiting on a worker none will
