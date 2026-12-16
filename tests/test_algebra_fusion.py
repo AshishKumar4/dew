@@ -1219,6 +1219,13 @@ def projected_over_a_scalar(x, w, scale):
     return (product * jax.jit(lambda scale: 0.5 / scale)(scale)).astype(jnp.bfloat16)
 
 
+def projected_from_widened_rows(x, w, term):
+    """A float32 projection at the highest precision of bf16 rows widened before it (a router's logits), its
+    product bare, the third operand unread."""
+    del term
+    return jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+
+
 def projected_with_its_matrix(x, w, term):
     """`projected_with_a_float32_term` whose term is its own matrix laid onto the rows, the third operand
     unread."""
@@ -1230,7 +1237,8 @@ def projected_with_its_matrix(x, w, term):
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
-                                                 ("Auto", "column bias"), ("Auto", "scalar")])
+                                                 ("Auto", "column bias"), ("Auto", "scalar"),
+                                                 ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
 def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
     """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
     leaves to the partitioner or places Explicit (a step-level product under fully sharded data
@@ -1240,11 +1248,13 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
-    region mapped; and an epilogue scaling by a traced scalar's reciprocal formed in a call, which the
-    launch's analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped. Rewritten
-    as it traces, which a derivative may follow, it is not mapped: its
-    transpose would round the matrix's gradient on each device before pooling them, and its gradients are
-    the program's as written."""
+    region mapped; an epilogue scaling by a traced scalar's reciprocal formed in a call, which the launch's
+    analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped; and a B300's bare
+    fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening
+    the launch's prologue, `fused_gemm.Analysis.widened`, its selector deciding it alone), the region
+    mapped. Rewritten
+    as it traces, which a derivative may follow, it is not mapped: its transpose would round the matrix's
+    gradient on each device before pooling them, and its gradients are the program's as written."""
     from flax import linen as nn
     from jax.extend.core import jaxpr_as_fun
     from jax.sharding import AxisType, NamedSharding
@@ -1258,8 +1268,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     x, w, _, drawn = draw()
     rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
     layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
-             "scalar": projected_over_a_scalar,
-             "column bias": projected_with_a_column_bias}.get(term, projected_with_a_float32_term)
+             "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
+             "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows
+             }.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
     if term in ("rows", "flat"):
         added = added.reshape(-1 if term == "flat" else (2, 128, 256))
@@ -1269,8 +1280,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         w, added = w[:, :128], added[0, :128]
     if term == "scalar":
         added = jnp.float32(4.0)
+    if term.startswith("widened"):
+        w = w.astype(jnp.float32)
+    if term == "widened 8-bit rows":
+        x = x.astype(jnp.float8_e5m2)
     operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
-    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
+    # Widened rows on a B300, whose launches multiply an fp32 product as its operands' bf16 parts.
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          generation.assumed("sm103" if term.startswith("widened") else "sm90"),
           generation.chosen(grouped_matmul="mosaic")):
         closed = jax.make_jaxpr(layer)(*operands)
         with generation.routes() as found, tuning.seen() as launches:
@@ -1281,7 +1298,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
             return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
-    if term in ("rows", "flat", "column bias", "scalar"):
+    if term.startswith("widened"):
+        # Each device's launches count its bf16 or 8-bit rows one part, computed in fp32: their terms walk
+        # the rows once for each of the matrix's three parts, never against a widened copy's three parts.
+        tokens = [observed.arguments.arguments["tokens"].shape for observed in launches
+                  if "tokens" in observed.arguments.arguments]
+        assert {rows for rows, _ in tokens} == {128}, tokens
+        assert sum(depth for _, depth in tokens) == 3 * x.shape[-1], tokens
+    if term in ("rows", "flat", "column bias", "scalar", "widened rows", "widened 8-bit rows"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
     if term in ("rows", "column bias"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
