@@ -113,6 +113,9 @@ class KernelGlue:
     layout: Callable | None = dataclasses.field(default=None, compare=False)
     operands: tuple = dataclasses.field(default=(), compare=False)
     kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
+    hooked: Callable | None = dataclasses.field(default=None, compare=False)
+    """A launch's pullback span's call with a hook on its first result before its store
+    (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
