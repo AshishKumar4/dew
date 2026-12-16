@@ -238,7 +238,11 @@ def _role_rows(family: mosaic.Family, dtype, held: int) -> int:
 
 
 def _fewer_hooked(score_mod, family: mosaic.Family) -> bool:
-    """Whether a backward of `score_mod` permits `fewer_rows` on `family`."""
+    """Whether a backward of `score_mod` permits `fewer_rows` on `family`: a tile whose smaller side holds
+    fewer rows than its role's (`MosaicBackward.legal`). A role-placed walk holds its role's rows whole
+    (`MosaicBackward._walked_legal`), its walked extent its products' columns, which no fewer-rows
+    specialization reads, so the rule reads no placed walk (a B200's softcapped training backward took no
+    tcgen05 walk, its walked keys 96 against its 128 rows, and ran on mma.sync)."""
     return score_mod is None or family.operands_in_registers
 
 

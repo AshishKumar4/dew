@@ -1823,7 +1823,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                          and (dq_summed(family, config.consumers)
                               or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
-        if (min(config.block_q, config.block_k) < family.role_rows
+        if (not family.places_on_role and min(config.block_q, config.block_k) < family.role_rows
                 and not _fewer_hooked(self.score_mod, family)):
             return False
         if not (_columns_legal(ba, config, family, dtype)
