@@ -1965,12 +1965,13 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
     checked = bool(manual) and jax_config._check_vma.value
     if (not placed.empty and device in placed.devices.flat
             and all(size == 1 or name in manual for name, size in placed.shape.items())):
-        return lowering_workers.Certifying(placed, manual, True, checked)
+        return lowering_workers.Certifying(placed, manual, concrete=True, checked=checked)
     if (placed.empty and manual and not held.empty
             and all(size == 1 or name in manual for name, size in held.shape.items())):
         mapped = lowering_workers.Placement.mapped(device, held, checked).mesh()
-        return lowering_workers.Certifying(mapped, manual, False, checked)
-    return lowering_workers.Certifying(jax.sharding.Mesh([device], ("launch",)), frozenset(), True, False)
+        return lowering_workers.Certifying(mapped, manual, concrete=False, checked=checked)
+    return lowering_workers.Certifying(jax.sharding.Mesh([device], ("launch",)), frozenset(), concrete=True,
+                                       checked=False)
 
 
 def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
