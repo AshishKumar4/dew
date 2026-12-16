@@ -352,7 +352,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         read = pricing.read_out_columns(family, columns, config.staging,
                                         quantized.forms_of(hooks.out_forms, stored),
                                         local=hooks.epilogue is not None and column_local(hooks.after()))
-        held_columns = min(native, read) if family.tensor_columns(columns, 1) else native
+        held_columns = min(native, read) if self._reads_out_narrow(family, columns) else native
         plain = resources.tile_registers(family, config.sharing, block, dtype,
                                          accumulator_columns=held_columns, stored=stored,
                                          rhs_transposed=self._matrix_transposed(ba),
@@ -424,6 +424,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                        rewrite_need)
         return max(plain + max(phases), rewrite_need)
 
+    def _reads_out_narrow(self, family: mosaic.Family, columns: int) -> bool:
+        """Whether the launch's finish reads its tensor-memory accumulators out at a hook's narrowed read-out
+        (`hooks.read_out`, `mosaic_gpu._finished`), which its register model then holds (row 14311): a
+        product's on a family keeping them in tensor memory; a kernel gradient's finish reads its issuer's
+        native chunks whatever its hook (`mosaic_tgmm._stored_chunks`)."""
+        return not self.STAGED_ROWS and bool(family.tensor_columns(columns, 1))
+
     def _prologue_registers(self, ba, config: tiling.Tiles, target=None) -> int:
         """A prologue's transform of a consumer's share of the rows' stage: that share and each side tile of
         its shape widened to fp32 as the hook computes them, and its result in the stage's dtype (as
@@ -475,7 +482,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         forms = quantized.forms_of(hooks.out_forms, out_dtypes)
         hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
         # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
-        sliced = columns if hooked.columns is None else hooked.columns
+        narrow = hooked.columns is not None and self._reads_out_narrow(family, columns)
+        sliced = hooked.columns if narrow and hooked.columns is not None else columns
         vectors = sum(family.column_registers(sliced, side.dtype)
                       for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                             strict=True) if held_axes(axes) == ('columns',))
