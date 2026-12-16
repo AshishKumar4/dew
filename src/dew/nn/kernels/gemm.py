@@ -727,8 +727,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             if (prologue is None or counts[0] == 1) and _parts_launched(called(
                     lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16), out_dtype=jnp.float32,
                     hooks=Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts),
-                    promoted=parted.promoted),
-                    parted, whole=whole):
+                    promoted=parted.promoted), parted, whole=whole):
                 def part(left, right, epilogue, prior, axes, dtypes):
                     # A kernel gradient takes no epilogue: the earlier parts' sum is added after.
                     del epilogue, axes, dtypes
@@ -750,8 +749,8 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             if isinstance(prologue, Parted) and tables[0] is not None:
                 formed = _formed_rows(prologue, lhs, tables[0], prologue_arrays, prologue_axes, group_sizes)
                 return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype,
-                               precision=precision, interpret_on_cpu=interpret_on_cpu, gather=(None, tables[1]),
-                               epilogue=epilogue)
+                               precision=precision, interpret_on_cpu=interpret_on_cpu,
+                               gather=(None, tables[1]), epilogue=epilogue)
             rows, columns = _gathered((lhs, rhs), tables)
             return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), interpret=interpret)
         return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
