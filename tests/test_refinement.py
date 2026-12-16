@@ -768,7 +768,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
     from test_residual_reads import _unet
 
     from dew.nn.inputs import DenoisingCondition
-    from dew.nn.pass_rules import MemoryBank
+    from dew.nn.pass_rules import MemoryBank, bank_point
     from dew.nn.protocols import REFINEMENT
     from dew.objectives.refinement import refinement_sums, walks
 
@@ -798,7 +798,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
             expected += np.sum(np.square(error))
         assert expected > 0
         assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
-                                    sum(walk.first.size for walk in ends.values()))
+                                    sum(bank_point(walk.first).size for walk in ends.values()))
 
 
 def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():

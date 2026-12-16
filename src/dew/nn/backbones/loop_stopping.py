@@ -522,12 +522,13 @@ def _recounted(tree: dict, counts: dict):
 def _shaped_like(value, shape):
     """`value` (a branch's collections) in `shape`'s tree (the pass's, `jax.eval_shape`'s): each entry
     `value` holds at a place of `shape` kept, each it lacks zeros of its shape; each container rebuilt as
-    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree."""
+    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree. A sown
+    value that is a structure of its own (a walk's `MemoryBank`) is an entry whole."""
     rebuilt: Callable[..., object] = type(shape)
     if isinstance(shape, Mapping):
         held = value if isinstance(value, Mapping) else {}
         return rebuilt({key: _shaped_like(held.get(key), each) for key, each in shape.items()})
-    if isinstance(shape, (tuple, list)):
+    if type(shape) in (tuple, list):
         held = value if isinstance(value, (tuple, list)) else ()
         return rebuilt([_shaped_like(held[index] if index < len(held) else None, each)
                         for index, each in enumerate(shape)])

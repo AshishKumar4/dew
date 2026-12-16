@@ -218,13 +218,16 @@ def walks(sown: Variables) -> dict[str, Ends]:
         if {"anchor", "first", "last"} <= set(node):
             # Flax keeps a sown value in a tuple, one an application.
             def detached(name):
-                return jax.tree.map(jax.lax.stop_gradient, node[name][0]) if name in node else None
+                return jax.tree.map(jax.lax.stop_gradient, node[name][0])
+
+            def held(name):
+                return detached(name) if name in node else None
 
             found["/".join(path)] = Ends(
-                *(detached(key) for key in ("anchor", "first", "last")),
+                detached("anchor"), detached("first"), detached("last"),
                 estimate=node["estimate"][0] if "estimate" in node else None,
-                estimates=detached("estimates"), mid=detached("mid"), mid_step=detached("mid_step"),
-                total_passes=detached("total_passes"), mid_time=detached("mid_time"))
+                estimates=held("estimates"), mid=held("mid"), mid_step=held("mid_step"),
+                total_passes=held("total_passes"), mid_time=held("mid_time"))
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
