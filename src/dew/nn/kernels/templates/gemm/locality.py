@@ -190,6 +190,10 @@ class DenseProgram(FieldHook):
     logical input tile: then and only then its *original* implementation has the same domain."""
     row: RowProgram
 
+    def __reduce__(self):
+        # Its row program alone: what it checked is this process's, under its contexts.
+        return type(self), (self.row,)
+
     @functools.cached_property
     def _checked_shapes(self):
         # Per invocation: never retain a tracer, or reuse an answer across precision/mesh contexts.

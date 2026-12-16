@@ -75,11 +75,20 @@ from ..precision import (
     rounded_to,
     twice_scaled,
 )
-from ..sharding import automatic_axes, excess_axes, explicit_spec, manual_map, on_shards, summed_to
-from . import generation, tuning
+from ..sharding import (
+    automatic_axes,
+    excess_axes,
+    explicit_spec,
+    manual_map,
+    on_shards,
+    summed_to,
+    whole_along,
+)
+from . import generation, selection, tuning
 from .generation import INHERENT, Choice
 from .selection import Kernel, Op, Requirement, select
 from .templates import layout
+from .templates.hooks import Hook
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
@@ -591,22 +600,28 @@ def packed_swiglu_kernel(implementation: str, gate_up, *, axes=None) -> str:
 @tuning.lowered_once(('row_block', 'warps', 'epsilon', 'dtype', 'offset', 'stored', 'after_cast',
                       'inverse_rounded', 'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first',
                       'rounded'))
-def _forward_rows(x, branch, scale, gate, inject=None, *, row_block: int, warps: int, epsilon: float, dtype,
-                  offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
-                  weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
+def _forward_rows(x, branch, scale, gate, inject=None, collapse=None, *, row_block: int, warps: int,
+                  epsilon: float, dtype, offset: bool, stored, after_cast: bool, inverse_rounded: bool,
+                  activation: str, weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
                   rounded: bool = False) -> tuple:
     """The norm's forward over `[rows, width]` as one row reduction (`rows.reduce_rows`): each row's sum of
     squares of the rows it normalizes, then the normed rows, the stream `x + branch` where a branch joins, and
     each row's mean square with epsilon, whose inverse root the norm multiplies by. A branch of fewer rows
     joins each of its rows to the next rows in turn, times `inject`, one value a row (`[rows]`) rounded to the
     stream's dtype before it adds: a hyper-connection's write into its streams (`injected_stream_rms_norm`).
-    Lowered once a configuration (`tuning.lowered_once`), so a model's same-shape layers call one launch."""
+    With `collapse` (`[rows, parts]`), `x` a row's `parts` streams side by side (`[rows, parts * width]`) the
+    norm reads as one, their sum at `collapse`'s weights in fp32 rounded to the streams' dtype (`_collapsed`),
+    the stream its output. Lowered once a configuration (`tuning.lowered_once`), so a model's same-shape
+    layers call one launch."""
     from dew.nn.kernels.templates import rows
 
-    width, out = x.shape[1], jnp.dtype(dtype)
+    parts = 1 if collapse is None else collapse.shape[1]
+    width, out = x.shape[1] // parts, jnp.dtype(dtype)
 
-    def terms(x, branch, gate, inject, *, weight, statistic, mask):
+    def terms(x, branch, gate, inject, collapse, *, weight, statistic, mask):
         del statistic, mask
+        if collapse is not None:
+            x = _collapsed(x, collapse, stream_dtype, interpret)
         if inject is not None:
             # The injected branch rounds to the stream's dtype first, as the write's own product does.
             branch = _round(inject * branch, stream_dtype, interpret)
@@ -644,11 +659,21 @@ def _forward_rows(x, branch, scale, gate, inject=None, *, row_block: int, warps:
 
     stream_dtype = x.dtype
     y, stream, mean_square = rows.reduce_rows(
-        (x, branch, gate, inject), terms, finish, name="rms_norm_forward",
-        dtypes=(out, None if branch is None else stream_dtype), interpret=interpret, weight=scale,
-        row_block=row_block, warps=warps,
-        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret))
+        (x, branch, gate, inject, collapse), terms, finish, name="rms_norm_forward",
+        dtypes=(out, None if branch is None and collapse is None else stream_dtype), interpret=interpret,
+        weight=scale, row_block=row_block, warps=warps,
+        mosaic=_warpgroup_lowers(epilogue, reverse=False, interpret=interpret), parts=parts,
+        parted=() if collapse is None else ("rows", None, None, None, "values"))
     return y, stream, mean_square
+
+
+def _collapsed(streams: tuple, weights: tuple, dtype, interpret: bool):
+    """A row's streams (`streams`, a tile a stream) summed at their `weights` (a value a row a stream) in
+    fp32, from the first, rounded once to `dtype`: `hyper_connections.collapse_by`'s read, in its order."""
+    total = weights[0] * streams[0]
+    for stream, weight in zip(streams[1:], weights[1:], strict=True):
+        total = total + weight * stream
+    return _round(total, dtype, interpret)
 
 
 def _offset(weight, offset: bool, stored, interpret: bool):
@@ -726,27 +751,56 @@ def _input_cotangent(m, x, multiplier, inverse, mean_square, reduced, narrow, wi
 
 
 @tuning.lowered_once(('row_block', 'programs', 'warps', 'offset', 'stored', 'after_cast', 'inverse_rounded',
-                      'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first', 'rounded'))
-def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, *, row_block: int, programs: int,
-                  warps: int, offset: bool, stored, after_cast: bool, inverse_rounded: bool, activation: str,
-                  weight_first: bool, epilogue, interpret: bool, gate_first: bool = False,
-                  rounded: bool = False) -> tuple:
+                      'activation', 'weight_first', 'epilogue', 'interpret', 'gate_first', 'rounded',
+                      'cotangent', 'stored_as'))
+def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=None, sides: tuple = (), *,
+                  row_block: int, programs: int, warps: int, offset: bool, stored, after_cast: bool,
+                  inverse_rounded: bool, activation: str, weight_first: bool, epilogue, interpret: bool,
+                  gate_first: bool = False, rounded: bool = False, cotangent=None,
+                  stored_as: tuple[str, ...] = ()) -> tuple:
     """The norm's reverse over `[rows, width]` as one row reduction (`rows.reduce_rows`, at the forward's
     mean squares): each row's reduction for its input's cotangent, then the input's cotangent with the
     stream's own `ds` added in fp32, the gate's, and each program's partial sums of the weight's (a periodic
     weight's program its residue's rows), plain fp32 sums. With `branch`, an injected branch a row of each
     group of rows (`[rows // n, width]`), each row's injection's cotangent too: its input's cotangent times
-    the branch summed along it in fp32, as the map forms it (`reduce_rows`' `along`), None without. Lowered
-    once a configuration, as the forward."""
+    the branch summed along it in fp32, as the map forms it (`reduce_rows`' `along`), None without. With
+    `collapse` (`[rows, parts]`), `x` a row's streams side by side the forward read collapsed
+    (`_forward_rows`): their cotangents (`[rows, parts * width]`) each its weight times the read's, and each
+    weight's (`[rows, parts]`, fp32) its stream times the read's summed along the row. With `cotangent`
+    (`_Cotangent`), the input's cotangent's consumers fused: `cotangent(dx, *side tiles)` on each tile of
+    it once its own `ds` is added, rounded to its stored dtype, each of `sides` (`[rows // n, width]` or
+    `[rows // n]`, laid as the row engine spreads an operand) read beside it at its tile in its own dtype,
+    its outputs stored beside the input's cotangent in `stored_as`'s dtypes, returned after the rest.
+    Lowered once a configuration, as the forward."""
     from dew.nn.kernels.templates import rows
 
-    width, narrow = x.shape[1], dy.dtype
+    if collapse is not None and branch is not None:
+        raise ValueError("a norm's reverse reads its rows collapsed from streams or injected with a branch, "
+                         "not both")
+    # The hook as its op holds it (`tuning.KernelOp.prepared`), its dtypes its source's (`_Cotangent`).
+    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
+    if stated is not None and not isinstance(stated, _Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
+    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
+            stated is not None and (collapse is not None or len(sides) != len(side_dtypes))):
+        raise ValueError(f"a norm's reverse fuses its cotangent's consumers on a plain or injected row, its "
+                         f"{len(sides)} sides and its outputs {stored_as} those of its hook {cotangent}")
+    parts, x_dtype = 1 if collapse is None else collapse.shape[1], x.dtype
+    width, narrow = x.shape[1] // parts, dy.dtype
     reverse = functools.partial(_reverse_terms, narrow=narrow, after_cast=after_cast or rounded,
                                 inverse_rounded=inverse_rounded, activation=activation,
                                 weight_first=weight_first, epilogue=epilogue, weighted=scale is not None,
                                 interpret=interpret, rounded=rounded)
 
-    def terms(x, gate, dy, ds, branch, *, weight, statistic, mask):
+    def terms(x, gate, dy, ds, branch, collapse, *read, weight, statistic, mask):
+        streams = x
+        # Each side tile in its own dtype, as the consumers it fuses read it (the row engine reads it fp32).
+        held = () if cotangent is None else tuple(
+            side.astype(dtype) for side, dtype in zip(read, side_dtypes, strict=True))
+        if collapse is not None:
+            # The read the forward normalized, formed again from its streams (`_collapsed`).
+            x = _collapsed(streams, collapse, x_dtype, interpret)
         if weight is None:
             weight = jnp.ones(x.shape[-1:], jnp.float32)
         else:
@@ -763,10 +817,12 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, *, row_block
         # The input cotangent's row reduction, a product a lane (`_input_cotangent`): `m * x` rounded where
         # `inverse_rounded`, else `m * x * inverse` (normalized, so no product overflows: ledger 2692).
         summands = (_round(m * x, narrow, interpret) if inverse_rounded else m * (x * inverse[:, None]))
-        return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first, branch)
+        return summands, (x, ds, statistic, inverse, multiplier, normalized, m, dy, dgate, first, branch,
+                          (streams, collapse) if collapse is not None else None, held)
 
     def finish(carry, total):
-        x, ds, mean_square, inverse, multiplier, normalized, m, dy, dgate, first, branch = carry
+        x, ds, mean_square, inverse, multiplier, normalized, m, dy, dgate, first, branch, collapsed, held = (
+            carry)
         dx = _input_cotangent(m, x, multiplier, inverse, mean_square, total, narrow, width, inverse_rounded,
                               interpret)
         if first is not None:
@@ -777,17 +833,33 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, *, row_block
         if ds is not None:
             # The stream's own cotangent joins in fp32, one rounding for the sum.
             dx = dx + ds
+        if collapsed is not None:
+            # The read's rounding passes its cotangent on unchanged: each stream's is its weight times the
+            # read's, a tile a stream; each weight's, its stream times the read's summed along the row.
+            streams, weights = collapsed
+            return ((tuple(weight * dx for weight in weights), dgate), dy * normalized,
+                    tuple(stream * dx for stream in streams))
+        # The cotangent's fused consumers' outputs, each side spread over its tile (`_Cotangent`).
+        fused = () if cotangent is None else tuple(cotangent(dx.astype(dx_dtype), *(
+            jnp.broadcast_to(side, dx.shape) for side in held)))
         if branch is None:
-            return (dx, dgate), dy * normalized
+            return (dx, *fused, dgate), dy * normalized
         # The injection's cotangent's summands: the input's, unrounded, times the branch it was written with.
-        return (dx, dgate), dy * normalized, (dx * branch,)
+        return (dx, *fused, dgate), dy * normalized, (dx * branch,)
 
-    dx, dgate, *injected, partial = rows.reduce_rows(
-        (x, gate, dy, ds, branch), terms, finish, name="rms_norm_backward",
-        dtypes=(x.dtype, None if gate is None else gate.dtype), interpret=interpret, weight=scale,
-        statistics=mean_square, row_block=row_block, warps=warps, programs=programs,
-        mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret), along=int(branch is not None))
-    return dx, dgate, (injected or [None])[0], partial
+    collapsed = collapse is not None
+    dx, *made = rows.reduce_rows(
+        (x, gate, dy, ds, branch, collapse, *sides), terms, finish, name="rms_norm_backward",
+        dtypes=(rows.Parted(x.dtype) if collapsed else x.dtype, *map(jnp.dtype, stored_as),
+                None if gate is None else gate.dtype),
+        interpret=interpret, weight=scale, statistics=mean_square, row_block=row_block, warps=warps,
+        programs=programs, mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
+        along=parts if collapsed else int(branch is not None), parts=parts,
+        parted=("rows", None, None, None, None, "values") if collapsed else ())
+    fused, (dgate, *summed, partial) = tuple(made[:len(stored_as)]), made[len(stored_as):]
+    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`).
+    injected = jnp.stack(summed, axis=-1) if collapsed else summed[0] if summed else None
+    return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
 def _typed(backward, parameters: int = 0):
@@ -798,37 +870,58 @@ def _typed(backward, parameters: int = 0):
     inputs' cotangents returned only with the last `parameters` operands' gradients formed (a norm's weight,
     `derivatives.with_gradients_formed`), each as its device forms it: a gradient no shards sum rounded to its
     stored dtype, a per-shard partial before its sum, so an input's cotangent waits on no cross-device sum, as
-    a projection's per-shard reverse mode ties its own."""
-    def typed(saved, operands, cotangents):
-        gradients = backward(saved, operands, cotangents)
+    a projection's per-shard reverse mode ties its own. Given a hook on the first operand's cotangent
+    (`hooked`'s `hook` and `stored_as`, `_realized`), `backward` returns its fused outputs beside the
+    cotangents, passed on as they are."""
+    def typed(saved, operands, cotangents, **hooked):
+        made = backward(saved, operands, cotangents, **hooked)
+        gradients, fused = (made[0], made[1]) if hooked else (made, None)
+        if hooked and excess_axes(gradients[0], operands[0]):
+            # The first cotangent a sum over manual axes still to take, which consumers of each device's
+            # partial would read unsummed: they run as written, after the sum.
+            raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+                "cotangent_side", f"the cotangent its consumers read is summed over the manual axes "
+                f"{excess_axes(gradients[0], operands[0])} after the launch"), iter(()))
         local = tuple(gradient if gradient is None or operand is None or excess_axes(gradient, operand)
                       else gradient.astype(jax.typeof(operand).dtype)
                       for gradient, operand in zip(gradients, operands, strict=True))
         if parameters:
             inputs, formed = with_gradients_formed(local[:-parameters], local[-parameters:])
             local = (*inputs, *formed)
-        return tuple(gradient if gradient is None or operand is None
-                     else summed_to(gradient, operand).astype(jax.typeof(operand).dtype)
-                     for gradient, operand in zip(local, operands, strict=True))
+        typed_gradients = tuple(gradient if gradient is None or operand is None
+                                else summed_to(gradient, operand).astype(jax.typeof(operand).dtype)
+                                for gradient, operand in zip(local, operands, strict=True))
+        return (typed_gradients, fused) if hooked else typed_gradients
     return typed
 
 
-def _realized(forward, backward) -> Realization:
+def _realized(forward, backward, *, hooking: bool = False) -> Realization:
     """A fused kernel's launch as the binder takes it (`derivatives.Realization`): its value and what its
     reverse reads saved (`forward(*operands)`), its first-order reverse mode the kernel's own
     (`backward(saved, operands, cotangents)`, `_typed`'s: one cotangent an operand, None for a None operand)
     at the operands' leaves a reverse pass differentiates (`live`), every higher order XLA's of the call's
     meaning. Its value is its primal too, where no derivative is taken: the span declared with its statement
-    (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue)."""
+    (`derivatives.bound_span`) a reader takes for the meaning (`norm_stage`: a product's prologue). With
+    `hooking`, its pullback hooked too (`Realization.hooked`): `backward` takes a hook on its first operand's
+    cotangent, whose consumers the algebra pass fuses into the reverse launch."""
     def pulled(saved, operands, cotangents, live):
         leaves = [gradient for gradient, operand in zip(backward(saved, operands, cotangents), operands,
                                                         strict=True) if operand is not None]
         return tuple(leaves[index] for index in live)
 
+    def hooked(saved, operands, cotangents, live, *, hook, stored_as):
+        # The pullback with its first operand's cotangent's consumers fused (`_rms_backward_call`'s hook):
+        # their outputs, then `pulled`'s other results, its first dropped (`Realization.hooked`).
+        gradients, fused = backward(saved, operands, cotangents, hook=hook, stored_as=stored_as)
+        leaves = [gradient for gradient, operand in zip(gradients, operands, strict=True)
+                  if operand is not None]
+        return fused, tuple(leaves[index] for index in live if index)
+
     def value(*operands):
         return forward(*operands)[0]
 
-    return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value)
+    return Realization(value, launch=True, forward=forward, pulled=pulled, primal=value,
+                       hooked=hooked if hooking else None)
 
 
 class _Norm(NamedTuple):
@@ -873,6 +966,13 @@ def _relieving[C: RowsConfig | ReverseConfig](config: C) -> tuple[C, ...]:
     return tuning.relieved(config, ("warps", tuning.twice, WARPS[1]), ("rows", tuning.halved, 1))
 
 
+def _row_width(ba) -> int:
+    """A norm launch's row width: its input's, or with `collapse` one of the streams side by side it reads
+    (`[rows, parts * width]`)."""
+    collapse = ba.arguments.get('collapse')
+    return ba.arguments['x'].shape[1] // (1 if collapse is None else collapse.shape[1])
+
+
 @dataclasses.dataclass(frozen=True)
 class RmsForward(_Relieved):
     """The norm's forward launch over `[rows, width]` (`_forward_rows`): the
@@ -881,7 +981,7 @@ class RmsForward(_Relieved):
 
     config_cls: ClassVar[type[RowsConfig]] = RowsConfig
 
-    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate', 'inject')
+    ROWS: ClassVar[tuple[str, ...]] = ('x', 'branch', 'gate', 'inject', 'collapse')
 
     HOOKS: ClassVar[tuple[str, ...]] = ('epilogue',)
 
@@ -889,20 +989,20 @@ class RmsForward(_Relieved):
         return _traced_epilogue(value)
 
     def _fwd(self, x: jax.Array, branch: jax.Array | None, scale: jax.Array | None, gate: jax.Array | None,
-             inject: jax.Array | None = None, *, epsilon: float, dtype: str, offset: bool, stored: str,
-             after_cast: bool, activation: str, interpret: bool, inverse_rounded: bool, weight_first: bool,
-             config: RowsConfig, epilogue=None, gate_first: bool = False, rounded: bool = False,
-             return_residuals: bool = False):
+             inject: jax.Array | None = None, collapse: jax.Array | None = None, *, epsilon: float,
+             dtype: str, offset: bool, stored: str, after_cast: bool, activation: str, interpret: bool,
+             inverse_rounded: bool, weight_first: bool, config: RowsConfig, epilogue=None,
+             gate_first: bool = False, rounded: bool = False, return_residuals: bool = False):
         return _forward_rows(
-            x, branch, scale, gate, inject, row_block=config.rows, warps=config.warps, epsilon=epsilon,
-            dtype=dtype, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
+            x, branch, scale, gate, inject, collapse, row_block=config.rows, warps=config.warps,
+            epsilon=epsilon, dtype=dtype, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
             inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
             epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
 
     def _get_heuristics_config(self, ba) -> RowsConfig:
         from dew.nn.kernels.templates import rows as row_engine
 
-        width, interpret = ba.arguments['x'].shape[1], ba.arguments['interpret']
+        width, interpret = _row_width(ba), ba.arguments['interpret']
         rows = _row_block(width)
         # An ungated norm's (a plain one or a stream's seam) one wide row a program on the masked launch at
         # its own warps (`_row_warps`) where four would take the row engine's warpgroup walk
@@ -916,7 +1016,7 @@ class RmsForward(_Relieved):
 
     def variants(self, ba) -> tuple[RowsConfig, ...]:
         # A program's rows within twice the heuristic's register tile.
-        rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(ba.arguments['x'].shape[1]))
+        rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(_row_width(ba)))
         return _neighbours(ba.heuristics_config, rows=(1, rows), warps=WARPS)
 
 
@@ -928,29 +1028,30 @@ class RmsBackward(_Relieved):
 
     config_cls: ClassVar[type[ReverseConfig]] = ReverseConfig
 
-    ROWS: ClassVar[tuple[str, ...]] = ('x', 'gate', 'mean_square', 'dy', 'ds', 'branch')
+    ROWS: ClassVar[tuple[str, ...]] = ('x', 'gate', 'mean_square', 'dy', 'ds', 'branch', 'collapse', 'sides')
 
-    HOOKS: ClassVar[tuple[str, ...]] = ('epilogue',)
+    HOOKS: ClassVar[tuple[str, ...]] = ('epilogue', 'cotangent')
 
     def traced(self, name: str, value) -> str | None:
-        return _traced_epilogue(value)
+        return _traced_cotangent(value) if name == 'cotangent' else _traced_epilogue(value)
 
     def _fwd(self, x: jax.Array, scale: jax.Array | None, gate: jax.Array | None, mean_square: jax.Array,
-             dy: jax.Array, ds: jax.Array | None, branch: jax.Array | None = None, *, offset: bool,
-             stored: str, after_cast: bool, inverse_rounded: bool, activation: str, interpret: bool,
-             config: ReverseConfig,
+             dy: jax.Array, ds: jax.Array | None, branch: jax.Array | None = None,
+             collapse: jax.Array | None = None, sides: tuple = (), *, offset: bool, stored: str,
+             after_cast: bool, inverse_rounded: bool, activation: str, interpret: bool, config: ReverseConfig,
              weight_first: bool = False, epilogue=None, gate_first: bool = False, rounded: bool = False,
-             return_residuals: bool = False):
+             cotangent=None, stored_as: tuple[str, ...] = (), return_residuals: bool = False):
         return _reverse_rows(
-            x, scale, gate, mean_square, dy, ds, branch, row_block=config.rows, programs=config.programs,
-            warps=config.warps, offset=offset, stored=jnp.dtype(stored), after_cast=after_cast,
-            inverse_rounded=inverse_rounded, activation=activation, weight_first=weight_first,
-            epilogue=epilogue, interpret=interpret, gate_first=gate_first, rounded=rounded), None
+            x, scale, gate, mean_square, dy, ds, branch, collapse, tuple(sides), row_block=config.rows,
+            programs=config.programs, warps=config.warps, offset=offset, stored=jnp.dtype(stored),
+            after_cast=after_cast, inverse_rounded=inverse_rounded, activation=activation,
+            weight_first=weight_first, epilogue=epilogue, interpret=interpret, gate_first=gate_first,
+            rounded=rounded, cotangent=cotangent, stored_as=tuple(stored_as)), None
 
     def _get_heuristics_config(self, ba) -> ReverseConfig:
         from dew.nn.kernels.templates import rows as row_engine
 
-        rows, width = ba.arguments['x'].shape
+        rows, width = ba.arguments['x'].shape[0], _row_width(ba)
         block = _row_block(width)
         programs = max(1, min(MAX_PROGRAMS, pl.cdiv(rows, block * ROW_BLOCKS)))
         scale, interpret = ba.arguments['scale'], ba.arguments['interpret']
@@ -984,9 +1085,59 @@ class RmsBackward(_Relieved):
         return ReverseConfig(block, programs, warps)
 
     def variants(self, ba) -> tuple[ReverseConfig, ...]:
-        rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(ba.arguments['x'].shape[1]))
+        rows = max(1, 2 * ROW_ELEMENTS // pl.next_power_of_2(_row_width(ba)))
         return _neighbours(ba.heuristics_config, rows=(1, rows), programs=(1, 2 * MAX_PROGRAMS),
                            warps=WARPS)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Cotangent:
+    """A norm reverse's fused consumers of its input's cotangent (`RmsBackward`'s `cotangent`): `fn(dx,
+    *sides) -> outputs`, `dx` a tile of the cotangent as its consumers read it, rounded to its stored
+    `dtype`, each side tile in its own (`sides`, one a side) at the tile's shape; the algebra pass's fill of a
+    norm's hooked reverse (`Realization.hooked`)."""
+
+    fn: Callable
+    dtype: str
+    sides: tuple[str, ...]
+
+    def __call__(self, dx, *sides):
+        return self.fn(dx, *sides)
+
+
+def _traced_cotangent(value) -> str | None:
+    """A norm reverse's fused consumers as its picks key them: what they compute (`tuning.program`) at a
+    `[2, 3]` tile of the cotangent's dtype and of each side's; a key already as it is."""
+    if value is None or isinstance(value, str):
+        return value
+    hook = value.source if isinstance(value, tuning.Prepared) else value
+    if not isinstance(hook, _Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {hook!r}")
+    tile = (2, 3)
+    return "cotangent:" + tuning.program(hook, jax.ShapeDtypeStruct(tile, hook.dtype),
+                                         *(jax.ShapeDtypeStruct(tile, dtype) for dtype in hook.sides))
+
+
+def _laid_sides(hook: Hook, shape: tuple[int, ...]) -> tuple:
+    """Each of `hook`'s sides (`Side(array, axes)`, `axes` the dimensions of the cotangent's logical `shape`
+    it spans, as `broadcast_in_dim` states them) laid on the norm reverse's rows (every dimension of `shape`
+    but its last) as the row engine spreads an operand (`rows._spread`): a side spanning the leading
+    dimensions and the features `[rows // n, width]`, the leading alone `[rows // n]`, each of its rows the
+    next `n` rows' (the dimensions it does not span after those it does). Refused (`KernelRefused`) where a
+    side spans leading dimensions not first, or is not of its dimensions' extents."""
+    lead = len(shape) - 1
+    laid = []
+    for side in hook.sides:
+        dims = tuple(side.axes)
+        spanned = tuple(dim for dim in dims if dim < lead)
+        if (spanned != tuple(range(len(spanned))) or dims not in (spanned, (*spanned, lead))
+                or tuple(side.value.shape) != tuple(shape[dim] for dim in dims)):
+            raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+                "cotangent_side", f"a side of dimensions {dims} and shape {side.value.shape} lies on none of "
+                f"the reverse's rows of a cotangent {shape}"), iter(()))
+        held = math.prod(shape[:len(spanned)])
+        laid.append(side.value.reshape((held, shape[-1]) if lead in dims else (held,)))
+    return tuple(laid)
 
 
 def _traced_epilogue(value) -> str | None:
@@ -1022,26 +1173,70 @@ def _rms_with_mean_square(x, branch, scale, gate, norm: _Norm, inject=None):
     return (x if branch is None else stream.reshape(x.shape), y.reshape(x.shape)), mean_square
 
 
-def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, branch=None):
+def _rms_backward_call(stream, scale, gate, mean_square, dy, ds, norm: _Norm, branch=None, *,
+                       hook: Hook | None = None, stored_as: tuple[str, ...] = ()):
     """The stream's cotangent (the norm's plus `ds`, None for none), the gate's and the weight's, and with an
     injected `branch` (`[..., features]`, a row of each token's groups) each group's injection's (`[...,
-    groups]`, fp32), its stream's cotangent times the branch summed along it in the launch; None without."""
+    groups]`, fp32), its stream's cotangent times the branch summed along it in the launch; None without.
+    Last, with `hook` (a `Hook` on the stream's cotangent, its sides at the cotangent's logical dimensions),
+    its outputs in `stored_as`'s dtypes, each the stream's shape, formed in the launch (`_laid_sides`);
+    none without."""
+    if hook is not None and dy is None:
+        raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+            "cotangent_side", "a reverse of no norm cotangent launches no kernel to fuse into"), iter(()))
     if dy is None:
         zeros = [None if value is None else jnp.zeros_like(value) for value in (gate, scale)]
         dx = jnp.zeros_like(stream) if ds is None else ds
         injected = None if branch is None else jnp.sum(
             dx.astype(jnp.float32) * branch.astype(jnp.float32)[..., None, :], axis=-1)
         return dx, *zeros, injected
-    dx, dgate, injected, partial = _RMS_BACKWARD(
+    if hook is not None and hook.fn is None:
+        raise ValueError("a hook of no function fuses nothing into a norm's reverse")
+    sides = () if hook is None else _laid_sides(hook, stream.shape)
+    cotangent = None if hook is None or hook.fn is None else _Cotangent(
+        hook.fn, jnp.dtype(stream.dtype).name, tuple(jnp.dtype(side.value.dtype).name for side in hook.sides))
+    dx, dgate, injected, partial, *fused = _RMS_BACKWARD(
         _by_rows(stream), scale, _by_rows(gate), mean_square, _by_rows(dy), _by_rows(ds), _by_rows(branch),
-        offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
+        None, sides, offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
         inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
         weight_first=norm.weight_first, epilogue=_logical(norm, stream.shape).epilogue,
-        gate_first=norm.gate_first, rounded=norm.rounded)
+        gate_first=norm.gate_first, rounded=norm.rounded, cotangent=cotangent, stored_as=tuple(stored_as))
     # The programs' sums summed over programs, a periodic weight's each of its rows'.
     dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
     return (dx.reshape(stream.shape), None if gate is None else dgate.reshape(gate.shape), dscale,
-            None if injected is None else injected.reshape(stream.shape[:-1]))
+            None if injected is None else injected.reshape(stream.shape[:-1]),
+            tuple(out.reshape(stream.shape) for out in fused[0]) if fused else ())
+
+
+def _collapsed_with_mean_square(streams, pre, scale, norm: _Norm):
+    """`(read, y)` and each row's mean square with epsilon: the streams `[..., parts, features]` collapsed at
+    `pre` `[..., parts]` (`_collapsed`) and the read's norm, one launch reading each stream once."""
+    *lead, parts, width = streams.shape
+    rows, shape = math.prod(lead), (*lead, width)
+    y, read, mean_square = _RMS_FORWARD(streams.reshape(rows, parts * width), None, scale, None, None,
+                                        pre.reshape(rows, parts), **_logical(norm, shape)._asdict())
+    return (read.reshape(shape), y.reshape(shape)), mean_square
+
+
+def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: _Norm):
+    """The streams' cotangent, `pre`'s (fp32) and the weight's: the read's (the norm's plus `dread`, None for
+    none) times each stream's weight, and each stream times it summed along its features, one launch."""
+    *lead, parts, width = streams.shape
+    rows = math.prod(lead)
+    if dy is None:
+        read = jnp.zeros((*lead, width), jnp.float32) if dread is None else dread.astype(jnp.float32)
+        dstreams = (pre.astype(jnp.float32)[..., None] * read[..., None, :]).astype(streams.dtype)
+        dpre = jnp.sum(streams.astype(jnp.float32) * read[..., None, :], axis=-1)
+        return dstreams, dpre, None if scale is None else jnp.zeros_like(scale)
+    dstreams, _, dpre, partial, *_ = _RMS_BACKWARD(
+        streams.reshape(rows, parts * width), scale, None, mean_square, dy.reshape(rows, width),
+        None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts),
+        offset=norm.offset, stored=norm.stored, after_cast=norm.after_cast,
+        inverse_rounded=norm.inverse_rounded, activation=norm.activation, interpret=norm.interpret,
+        weight_first=norm.weight_first, epilogue=_logical(norm, (*lead, width)).epilogue,
+        gate_first=norm.gate_first, rounded=norm.rounded)
+    dscale = None if scale is None else jnp.sum(partial.reshape(-1, *scale.shape), axis=0)
+    return dstreams.reshape(streams.shape), dpre.reshape(pre.shape), dscale
 
 
 def _cotangent(value):
@@ -1064,12 +1259,14 @@ def _widened(scale):
 class _Stored:
     """A fused norm's meaning (its launch's `Statement.meaning`): `portable` given the weight, its `at`th
     operand, in its stored dtype (a sharded call may have widened it before the map so the transpose can sum
-    its weight partials before rounding); `gated` where a gate is its second operand. Read as the norm it
-    states by a product's prologue (`norm_stage`)."""
+    its weight partials before rounding); `gated` where a gate is its second operand, `collapsed` where its
+    rows are streams it reads collapsed (`collapsed_rms_norm`). Read as the norm it states by a product's
+    prologue (`norm_stage`), a plain or seam's norm alone."""
     portable: Callable
     norm: _Norm
     at: int
     gated: bool = False
+    collapsed: bool = False
 
     def __call__(self, *operands):
         weight = operands[self.at]
@@ -1098,7 +1295,7 @@ def norm_stage(equation, shape: tuple[int, ...]) -> NormStage | None:
     if not isinstance(kind, KernelGlue) or kind.declared is None or kind.layout is None:
         return None
     layout, meaning = kind.layout, kind.declared.meaning
-    if not isinstance(meaning, _Stored) or meaning.gated or len(shape) != 2:
+    if not isinstance(meaning, _Stored) or meaning.gated or meaning.collapsed or len(shape) != 2:
         return None
     rows, given = meaning.at - 1, programs.shape_of(equation.invars[0])
     # Its rows those of the product's, every axis but the features' read as one (a `[batch, tokens, features]`
@@ -1134,18 +1331,19 @@ def stream_rms_norm(x, branch, scale, epsilon: float, dtype, offset: bool, after
         outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm)
         return outputs, (outputs[0], mean_square)
 
-    def backward(saved, operands, cotangents):
+    def backward(saved, operands, cotangents, **hooked):
         stream, mean_square = saved
         ds, dy = map(_cotangent, cotangents)
-        dstream, _, dscale, _ = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
-                                                   norm)
+        dstream, _, dscale, _, fused = _rms_backward_call(stream, operands[2], None, mean_square, dy, ds,
+                                                          norm, **hooked)
         # The sum's two addends share its cotangent: one buffer, read by both, a narrower branch's in its
         # own dtype.
-        return dstream, dstream.astype(operands[1].dtype), dscale
+        gradients = (dstream, dstream.astype(operands[1].dtype), dscale)
+        return (gradients, fused) if hooked else gradients
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 2)),
-                 _realized(forward, _typed(backward, parameters=1)))
+                 _realized(forward, _typed(backward, parameters=1), hooking=True))
     return _per_shard(local, axes, (x, branch, scale), (False, False, True))
 
 
@@ -1168,7 +1366,7 @@ def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, of
         outputs, mean_square = _rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
         return outputs, (outputs[0], mean_square)
 
-    def backward(saved, operands, cotangents):
+    def backward(saved, operands, cotangents, **hooked):
         stream, mean_square = saved
         _, branch, inject, scale = operands
         ds, dy = map(_cotangent, cotangents)
@@ -1177,15 +1375,74 @@ def injected_stream_rms_norm(x, branch, inject, scale, epsilon: float, dtype, of
         # never read back; the branch's the streams' times each group's injection summed over the groups, in
         # fp32 from the streams' cotangent. Each rounded to its operand's dtype once any shards' partials are
         # summed (`_typed`).
-        dstream, _, dscale, dinject = _rms_backward_call(stream, scale, None, mean_square, dy, ds, norm,
-                                                         branch=branch)
+        dstream, _, dscale, dinject, fused = _rms_backward_call(stream, scale, None, mean_square, dy, ds,
+                                                                norm, branch=branch, **hooked)
         dbranch = jnp.sum(dstream.astype(jnp.float32) * inject.astype(jnp.float32)[..., None], axis=-2)
-        return dstream, dbranch, dinject, dscale
+        gradients = (dstream, dbranch, dinject, dscale)
+        return (gradients, fused) if hooked else gradients
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 3)),
-                 _realized(forward, _typed(backward, parameters=1)))
+                 _realized(forward, _typed(backward, parameters=1), hooking=True))
     return _per_shard(local, axes, (x, branch, inject, scale), (False, False, False, True))
+
+
+def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool, after_cast: bool,
+                       portable, *, axes=None, weight_first: bool = False, epilogue=None):
+    """A hyper-connection's read and its norm fused: `(read, y)`, the streams `[..., parts, features]` summed
+    at `pre` `[..., parts]` in fp32 and rounded once to the streams' dtype (`hyper_connections.collapse_by`'s
+    read, each stream's term in order) and the read's RMSNorm under `scale`, `portable(streams, pre, scale)`
+    its arithmetic in XLA. The forward reads each stream once and writes the read beside its norm, no pass of
+    the read's own; the reverse takes the read's own cotangent into the norm's pass and forms the streams'
+    (each its weight times the read's) and `pre`'s (each stream times the read's, summed over the features)
+    in that launch. `axes` the read's logical axes; a mesh splitting the streams or their features runs each
+    shard on whole rows (`_on_whole_rows`). Differentiated as `stream_rms_norm` is."""
+    norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
+                                                                     epilogue=epilogue)
+
+    def forward(streams, pre, scale):
+        outputs, mean_square = _collapsed_with_mean_square(streams, pre, scale, norm)
+        return outputs, (mean_square,)
+
+    def backward(saved, operands, cotangents):
+        (mean_square,) = saved
+        streams, pre, scale = operands
+        dread, dy = map(_cotangent, cotangents)
+        return _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm)
+
+    local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
+                           meaning=_Stored(portable, norm, 2, collapsed=True)),
+                 _realized(forward, _typed(backward, parameters=1)))
+    if not automatic_axes():
+        return local(streams, pre, scale)
+    return _on_whole_rows(local, streams, pre, scale, axes)
+
+
+def _on_whole_rows(local, streams, pre, scale, axes):
+    """`local(streams, pre, scale)` on each shard of whole rows (`collapsed_rms_norm`'s): each token's streams
+    and their features whole on one device, as a row's mean square reads them. An Explicit split of either
+    moves onto the tokens' last axis (a sequence's) where it divides it, else gathers (`whole_along`), the
+    weights placed as the rows, each output placed back as XLA's read places it, the streams' tokens and
+    features as they were; an automatic one, named by the read's logical `axes`, gathers them where the map
+    reads them."""
+    lead, placed = streams.ndim - 2, explicit_spec(streams)
+    if placed is not None:
+        onto = lead - 1 if lead else None
+        streams = whole_along(whole_along(streams, lead + 1, onto=onto), lead, onto=onto)
+    spec = _shard_spec(None if not axes else (*axes[:-1], None, axes[-1]), streams)
+    if spec is None:
+        raise ValueError(f"a mesh splits a collapsed norm's streams {streams.shape} that no named logical "
+                         f"axes or explicit placement states")
+    # The map places the weights as the rows (`manual_map` reshards an operand its Explicit axes place
+    # otherwise), never a reshard of the call's own: an Auto axis beside them takes none.
+    entries = (*spec, *(None,) * streams.ndim)[:lead]
+    rows, out = jax.sharding.PartitionSpec(*entries, None, None), jax.sharding.PartitionSpec(*entries, None)
+    outputs = on_shards(local, rows, (streams, pre, _widened(scale)), {2}, out_specs=(out, out))
+    if placed is None:
+        return outputs
+    given = (*placed.spec, *(None,) * streams.ndim)[:streams.ndim]
+    back = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*given[:lead], given[-1]))
+    return tuple(jax.sharding.reshard(each, back) for each in outputs)
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
@@ -1233,7 +1490,7 @@ def _normed(norm: _Norm, portable, axes, x, gate, scale):
 
     def backward(mean_square, operands, dy):
         x, gate, scale = held(operands)
-        dx, dgate, dscale, _ = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
+        dx, dgate, dscale, _, _ = _rms_backward_call(x, scale, gate, mean_square, dy, None, norm)
         return (dx, dscale) if gate is None else (dx, dgate, dscale)
 
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",

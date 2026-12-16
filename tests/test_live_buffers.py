@@ -22,16 +22,14 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
-import pytest
 from jax import ad_checkpoint
 from jax._src.ad_checkpoint import checkpoint_key
 from live_buffers_support import empty_assignment, module_bytes
 
 from dew._cache import uncached
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import compiling
+from dew.telemetry import hlo
 from dew.telemetry.instrumentation import hlo_module
-from dew.training.ahead import compile_only_tpus
 from dew.training.live_buffers import live_intervals, peak_live
 from dew.training.memory import LiveSet
 
@@ -43,7 +41,7 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
     allocation = assignment.buffer_allocations.add()
     allocation.index, allocation.size = 0, 256 * 256 * 4
     allocation.is_entry_computation_parameter, allocation.parameter_number = True, 0
-    module = module_bytes(
+    module = hlo.module_from_text(
         "HloModule stopped\n\nENTRY main {\n  ROOT p0 = f32[256,256]{1,0} parameter(0)\n}\n")
 
     class Stopped:
@@ -57,54 +55,95 @@ def test_an_assignment_of_no_buffer_states_no_live_set():
             return self
 
         def hlo_modules(self):
-            return [self]
-
-        def as_serialized_hlo_module_proto(self):
-            return module
+            return [module]
 
     assert peak_live(Stopped()) is None
     assert live_intervals(Stopped()) is None
 
 
-@pytest.mark.usefixtures("libtpu_shared")
-def test_a_program_beyond_what_xla_serializes_holds_no_module_to_read(monkeypatch):
-    """A compiled program past the 2 GiB protobuf serializes, which a PJRT plugin's client copies its module
-    through (a large model's step on a GPU), states no module to any reader: no live set, no module, an
-    engine's settled reads refused, and a convolution left to run time read off its StableHLO where Dew
-    compiled it for a compile-only GPU, else assumed of any GPU's compile with no GPU, never of a TPU's. Any
-    other failure to fetch its module still raises (row 16549: compile-ahead of a large model's step crashed
-    reading it)."""
-    # As XLA's PJRT C API says it (pjrt_c_api_wrapper_impl.cc), of code RESOURCE_EXHAUSTED (absl's 8).
-    said = [("HLO program serialization would require more than the max supported protobuff size of 2 GiB.",
-             8)]
+def test_a_module_read_an_instruction_at_a_time_states_what_its_whole_serialization_does(monkeypatch):
+    """A compiled module is read through XLA's bindings an instruction at a time (`hlo.walk`), never
+    serialized whole, which a large program's module passes the 2 GiB one protobuf holds (rows 16549,
+    16947): a module no reader may serialize whole states its live set, instructions and settled reads as
+    before; and its computations, roots, entry, schedule and the parameters its outputs alias read as its
+    whole serialization states them, each instruction after its operands and each computation after those
+    it calls."""
+    from dew.nn.kernels.templates import compiling
+    from dew.telemetry.instrumentation import hlo_instructions
 
-    class Unserialized:
-        def __init__(self, runtime):
-            self.runtime = runtime
+    def step(state, rows):
+        def body(carry, row):
+            carry = carry + ad_checkpoint.checkpoint_name(jnp.tanh(row @ carry), "mixed")
+            return carry, carry.sum()
+
+        return jax.lax.scan(body, state, rows)
+
+    with uncached():
+        compiled = jax.jit(step, donate_argnums=0).lower(
+            jax.ShapeDtypeStruct((8, 8), jnp.float32), jax.ShapeDtypeStruct((4, 8, 8), jnp.float32)).compile()
+    live, described = peak_live(compiled), hlo_instructions(compiled)
+    runtime = jax.stages.Compiled.runtime_executable
+
+    class Held:
+        def __init__(self, held):
+            self.held = held
 
         def __getattr__(self, name):
-            return getattr(self.runtime, name)
+            return getattr(self.held, name)
 
+    class Unserialized(Held):
+        """A module that refuses to serialize whole, as one past 2 GiB does."""
+
+        def as_serialized_hlo_module_proto(self, *_, **__):
+            raise AssertionError("a reader serialized a compiled module whole")
+
+    class Executable(Held):
         def hlo_modules(self):
-            raise jax.errors.JaxRuntimeError(*said[-1])
+            return [Unserialized(each) for each in self.held.hlo_modules()]
 
-    def lowered(device):
-        on = jax.sharding.make_single_device_sharding(device)
-        return jax.jit(lambda x: x * 2).trace(jax.ShapeDtypeStruct((4,), jnp.float32, sharding=on)).lower()
+    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Executable(runtime(self)))
+    assert live and peak_live(compiled) == live
+    assert hlo_instructions(compiled) == described
+    compiling.settled_reads(compiled)
+    assert not compiling.left_at_run(compiled)
+    monkeypatch.undo()
 
-    [gpu], tpu = generation.compile_only_gpus("sm90"), compile_only_tpus("v5e:2x2")[0]
-    here, ahead, dews, tpus = (lowered(jax.devices()[0]).compile(), lowered(gpu).compile(),
-                               compiling.xla_compiled(lowered(gpu), None), lowered(tpu).compile())
-    runtime = jax.stages.Compiled.runtime_executable
-    monkeypatch.setattr(jax.stages.Compiled, "runtime_executable", lambda self: Unserialized(runtime(self)))
-    assert peak_live(here) is None and hlo_module(here) is None
-    with pytest.raises(compiling.SettledWritten):
-        compiling.settled_reads(here)
-    assert [compiling.left_at_run(each) for each in (here, ahead, dews, tpus)] == [False, True, False, False]
-    said.append((said[0][0], 13))  # the same words as an INTERNAL error: no program past serialization
-    with pytest.raises(jax.errors.JaxRuntimeError):
-        hlo_module(lowered(jax.devices()[0]).compile())  # One no read has found past it (each is tried once).
+    (module,) = hlo.compiled_modules(compiled)
+    whole: Any = hlo.message_class("xla.HloModuleProto").FromString(module.as_serialized_hlo_module_proto())
+    walked = hlo.walk(module)
 
+    def read(computations) -> dict[str, tuple[str, dict[str, tuple]]]:
+        names = {each.id: each.name for each in computations}
+        held = {}
+        for computation in computations:
+            ops = {each.id: each.name for each in computation.instructions}
+            held[computation.name] = (ops[computation.root_id], {
+                each.name: (each.opcode, [ops[operand] for operand in each.operand_ids],
+                            [names[called] for called in each.called_computation_ids])
+                for each in computation.instructions})
+        return held
+
+    assert read(walked.computations) == read(whole.computations)
+    assert walked.entry_computation_name == whole.entry_computation_name
+    named = {each.id: each.name for computation in whole.computations for each in computation.instructions}
+    # Its schedule, each live computation's sequence: the whole serialization's holds a dead one's too.
+    ordered = {next(each.name for each in whole.computations if each.id == number):
+               tuple(named[each] for each in sequence.instruction_ids)
+               for number, sequence in whole.schedule.sequences.items()}
+    scheduled = hlo.scheduled(walked)
+    assert walked.entry_computation_name in scheduled and scheduled.items() <= ordered.items(), scheduled
+    aliases = [(entry.parameter_number, list(entry.output_shape_index))
+               for entry in walked.input_output_alias.entries]
+    assert aliases and aliases == [(entry.parameter_number, list(entry.output_shape_index))
+                                   for entry in whole.input_output_alias.entries]
+    walked_before: set[int] = set()
+    for computation in walked.computations:
+        made: set[int] = set()
+        for each in computation.instructions:
+            assert set(each.operand_ids) <= made and set(each.called_computation_ids) <= walked_before, (
+                computation.name, each.name)
+            made.add(each.id)
+        walked_before.add(computation.id)
 
 
 def test_a_residual_states_the_named_values_its_readers_make_inside_their_fusions():
@@ -356,13 +395,11 @@ def _kernels_unknown(fn, specs, rows: frozenset[tuple[int, int]], **chosen) -> l
     instruction, shape and dimensions."""
     from kernel_compile import lowered_for
 
-    from dew.telemetry import hlo
-
     with generation.chosen(**chosen), uncached():
         compiled = lowered_for(fn, specs, "sm90").compile()
     intervals = live_intervals(compiled)
     assert intervals is not None
-    module: Any = hlo.module_proto(hlo_module(compiled).as_serialized_hlo_module_proto())
+    module = hlo.walk(hlo_module(compiled))
     launches = {instruction.name for computation in module.computations
                 for instruction in computation.instructions if instruction.opcode == "custom-call"
                 and instruction.custom_call_target.startswith("mosaic_gpu")}

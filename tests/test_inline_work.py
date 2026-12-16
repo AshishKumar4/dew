@@ -13,9 +13,10 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, memref, scf
 
+from dew._rime import facts as cost
+from dew._rime.facts import Work
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import cost, emission, inline_work
-from dew.nn.kernels.templates.cost import Work
+from dew.nn.kernels.templates import emission, inline_work
 
 ADD = gpu_primitives.AtomicOpType.ADD
 

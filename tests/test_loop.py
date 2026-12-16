@@ -667,6 +667,12 @@ COUNTED = {
 """The loops a count of passes runs over: every pass exiting through the final norm, a block before a coda
 each pass exits through, the cut a count's last passes leave."""
 
+FIRST_EXIT = "a block before its coda, its first pass's exit scored, its last two passes trained"
+SCORED_FIRST = {FIRST_EXIT: {"layers": (1, 3), "exits": (0,), "backprop_steps": 2}}
+"""The loop a loss scoring its first pass's exit beside its last runs (`Loop.exits` of `(0,)`, a pass weight
+of zero at every other earlier pass), its exit run once after the passes (`looping.first_exit_apart`), its
+gradient cut to a window of two passes."""
+
 
 def _scored(model, *, counted: bool):
     """`model`'s train-mode logits, each earlier pass's exit (its state and its exit-gate logit, over
@@ -707,18 +713,22 @@ def _scored(model, *, counted: bool):
 @functools.cache
 def _capped(name: str):
     """One compiled loop accepts every pass count through the cap."""
-    capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **COUNTED[name]), dtype="float32")
+    capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **{**COUNTED, **SCORED_FIRST}[name]), dtype="float32")
     return capped, _scored(capped, counted=True)
 
 
 @pytest.mark.parametrize(("name", "count"), [(name, count) for name, count in zip(
-    sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)])
+    sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)] + [
+    (FIRST_EXIT, count) for count in (1, 2, COUNTED_CAP)])
 def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, count):
-    """Check dynamic depth against a fixed loop, including skipped exits, gates and cut gradients."""
+    """Check dynamic depth against a fixed loop, including skipped exits, gates and cut gradients: a first
+    pass's exit scored alone runs once after the passes, at a count of one pass skipped as a later pass is."""
     capped, counted = _capped(name)
     loop = capped.loop
+    # A loop of one pass exits as the capped loop does, at no earlier pass (`exits=True` names none).
     fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=(
-        None if loop.backprop_steps is None else min(loop.backprop_steps, count))))
+        None if loop.backprop_steps is None else min(loop.backprop_steps, count)),
+        exits=loop.exits if count > 1 else loop.exiting))
     plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)
 
     def draw(seed):
@@ -730,8 +740,8 @@ def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, coun
     if loop.exiting:
         _, sown = jax.jit(lambda tree, ids: capped.apply(tree, ids, mutable=["exits"],
                                                          loop_passes=jnp.int32(count)))(*plain(0)[:2])
-        assert [bool(each) for each in sown["exits"]["ran"]] == [step < count for step in
-                                                                 range(1, COUNTED_CAP)]
+        exiting = [step for step in range(1, COUNTED_CAP) if loop.exits_at(step - 1)]
+        assert [bool(each) for each in sown["exits"]["ran"]] == [step < count for step in exiting]
 
 
 def _switches(jaxpr):
@@ -773,9 +783,10 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
 
 CUT = {**{name: loop for name, loop in COUNTED.items() if loop.get("backprop_steps")},
        "residual reads, its last pass trained": {"layers": (1, 3), "step_norm": False, "backprop_steps": 1,
-                                                 "rule": ResidualReads(1, TimeReads(3))}}
+                                                 "rule": ResidualReads(1, TimeReads(3))}, **SCORED_FIRST}
 """The cut loops a count of passes runs over as held passes and a window (`loop_window`): a residual-read
-loop's passes read the block's input, a value of the step's that a held pass reads stopped."""
+loop's passes read the block's input, a value of the step's that a held pass reads stopped; a loop scoring
+its first pass's exit alone runs it after the passes, so its later passes are one run (`exit_runs`)."""
 
 
 @pytest.mark.parametrize("name", sorted(CUT))
@@ -1843,6 +1854,92 @@ def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(mo
     assert all(np.isfinite(np.asarray(leaf)).all() for leaf in jax.tree.leaves(loss)), loss
     assert handed and not [path for path in handed if "A_log" in path], handed
     assert [path for path in handed if "in_proj" in path], handed
+
+
+GATHERED = {"a count of passes given per call": {"steps": 3},
+            "routers changing by pass": {"steps": 3, "step_norm": False, "router_deltas": True},
+            FIRST_EXIT: {**SCORED_FIRST[FIRST_EXIT], "steps": COUNTED_CAP, "step_norm": False,
+                         "router_deltas": True}}
+"""The gathered loops a step over four devices runs, each over a block of experts: drawn counts, whose passes
+read the block's parameters through their gradient taps (`pass_rules.gradient_taps`); routers changing by
+pass, whose rows of change a pass weighs (`Loop.router_deltas`); and a loss scoring its first pass's exit
+beside its last, its gradient cut to a window of two passes, its routers changing by pass."""
+
+GATHERED_SEEDS = 32
+"""Check 1's declared seeds for a gathered loop's step against one device's: under routers changing by pass
+its attention's norms' few scales leave their gradients' ratio undecided at `LAYOUT_SEEDS` (its interval
+over 40 draws across the bound)."""
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize(("case", "count"), [("a count of passes given per call", 2),
+                                             ("routers changing by pass", None), (FIRST_EXIT, 2),
+                                             (FIRST_EXIT, COUNTED_CAP)])
+def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
+    """A loop over a block of experts read gathered (`Loop.gathered`) over four devices splitting its
+    parameters (FSDP) steps as one device does (check 1: its logits, its scored exits and every gradient), at
+    a count of passes given per call (`count`, None for its own): its passes read every parameter the region
+    gathers through their taps, the region's own placements, and those it leaves where they lie (the
+    embedding, the head) through none; a router's rows of change by pass read as its kernel is. A first
+    pass's exit scored alone runs after the passes, outside the region, which gathers the block alone; and a
+    count within its window of two passes skips the window's step before its first later pass by a switch
+    (`loop_window.window_passes`), which the region's partial sums let its backward transpose with no
+    reduction held inside the passes' loop."""
+    from placement_parity import layouts_agree, x64
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import Mixture
+    from dew.nn.programs import equations
+    from dew.nn.sharding import placing
+    from dew.training import MeshSpec
+
+    def model(wide: bool) -> CausalTransformer:
+        # Every expert chosen, so no near tie routes a token apart in the arms.
+        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=True),
+                    mixture=Mixture(experts=4, top_k=4, layers=(1, 2)),
+                    dtype="float64" if wide else "float32")
+
+    layout, passes = Layout(min_shard=1), jnp.int32(count or 0)
+    four = ((("fsdp", 4),), 4)
+
+    @functools.cache
+    def scoring(wide: bool):
+        return _scored(model(wide), counted=count is not None)
+
+    @functools.cache
+    def stepping(wide: bool):
+        return jax.jit(scoring(wide))
+
+    @contextlib.contextmanager
+    def placed_on(placed):
+        axes, devices = placed
+        mesh = MeshSpec(**dict(axes)).build(jax.devices()[:devices])
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            yield lambda tree: jax.device_put(tree, layout.shardings(mesh, tree))
+
+    def run(placed, tree, ids, cotangent):
+        step = stepping(wide=x64())
+        if not placed[0]:
+            return step(tree, ids, cotangent, passes)
+        with placed_on(placed) as put:
+            return step(put(tree), ids, cotangent, passes)
+
+    draw = with_logit_cotangent(drawn(model(wide=False), *COUNTED_TOKENS), VOCAB, 0x7C3)
+    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1),
+                  seeds=GATHERED_SEEDS)
+    assert model(wide=False).gathered_span() == (1, 3)
+    window = GATHERED[case].get("backprop_steps")
+    if window is None or count is None:
+        return
+    tree, ids, cotangent = draw(0)
+    with placed_on(four) as put:
+        traced = jax.make_jaxpr(scoring(wide=False))(put(tree), ids, cotangent, passes)
+    windows = [eqn for eqn in equations(traced.jaxpr) if eqn.primitive is jax.lax.scan_p
+               and eqn.params["length"] == window and any(
+                   _handing_on(switch.params["branches"][0].jaxpr)
+                   for switch in _switches(eqn.params["jaxpr"].jaxpr))]
+    assert windows
 
 
 def gathered_matrices_move_once(axes: dict[str, int], devices: int) -> None:

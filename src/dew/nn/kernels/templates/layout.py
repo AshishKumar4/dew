@@ -11,6 +11,7 @@ from typing import Any
 import jax
 import jax.extend.core as jax_core
 
+from dew import _cache
 from dew.nn import programs
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Reverse, Statement, bind
@@ -225,7 +226,7 @@ def _custom(eqn, *operands, **params):
     return held(*operands)
 
 
-_HELD = contextvars.ContextVar("held", default=False)
+_HELD = _cache.outside_pricing(contextvars.ContextVar("held", default=False))
 """Whether `_run` evaluates a held program for the binder (`HeldTiles`): a custom JVP call there runs its
 program alone, its derivative the binder's own."""
 

@@ -170,10 +170,13 @@ def test_attention_terms_validation_clip_derivatives_and_relative_band_contracts
 
 
 def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_out():
-    """Template route streams `relative_band` without `[B, H, Q, K]`; forced reference stages dense."""
+    """Template route streams `relative_band` without `[B, H, Q, K]`; forced reference stages dense. Its bank
+    4 by 64: the shared 3 by 5 bank's 15 gradients sit at float32's last rounding in both arms, whose ratio
+    took 256 seeds to resolve (`seeds_for`; row 16856: Inconclusive at 40), this one's 8."""
     from dew.batch import coordinates
 
-    layer = _layer(max_seq_len=BANDED)
+    spec = dataclasses.replace(TERMS["relative_bias"], rank=4, extent=64)
+    layer = _layer(max_seq_len=BANDED).clone(relative_bias=spec)
     coords = coordinates((1, BANDED), positions=jnp.arange(BANDED)[None])
     stated = MixerCall(AttentionMetadata(coordinates=coords))
     x_shape = jax.ShapeDtypeStruct((1, BANDED, FEATURES), jnp.float32)
@@ -200,8 +203,6 @@ def test_a_layer_scored_at_its_indices_biases_through_a_band_as_it_does_written_
                 if isinstance(var.aval, ShapedArray) and jnp.issubdtype(var.aval.dtype, jnp.floating)}
 
     quadratic = (1, HEADS, BANDED, BANDED)
-    spec = TERMS["relative_bias"]
-    assert isinstance(spec, RelativeBias)
     banded = (1, HEADS, BANDED, band.band_width(spec.extent))
     with generation.chosen(attention="template"):
         assert quadratic not in staged(MixerCall()) and quadratic in staged(stated)

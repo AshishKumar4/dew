@@ -30,6 +30,7 @@ from dew.nn.kernels.templates.attention import (
     PaddedCall,
     Split,
     band_origins_of,
+    bits_words,
     block_map,
     by_power,
     interpreted_dot,
@@ -89,7 +90,7 @@ def _forward(spec: algebra.Forward, call: PaddedCall, hooks: Hooks, *, block_q: 
     start, end, query_ids, key_ids = call.start, call.end, call.query_ids, call.key_ids
     # A call of packed keys' bits (`KeySpans.bits`), within each query's interval already: a tile's words of
     # them its keys' visibility (`algebra.tile_bits`), every tile's word held (`worded`).
-    bits = None if call.bits is None else worded(call.bits, -(-key.shape[1] // 32) + 1)
+    bits = None if call.bits is None else worded(call.bits, bits_words(key.shape[1]))
     score_kinds = kinds_of(hooks.score.sides)
     initial = call.initial(hooks.initial, algebra.LEAST)
     training = residuals or spec.rounds is not None

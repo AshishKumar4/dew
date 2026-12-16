@@ -37,14 +37,20 @@ EVIDENCE = Path(os.environ.get(
     "REFERENCE_RUNS_DIR", Path.home() / ".cache/dew/verification-evidence/reference-runs"))
 
 
-# Dew's host-only records and target table, read without its backend import policy: the leaf modules
-# `generation` imports, the table's fact types (`dew.nn.kernels.multiprocessor`) and the table itself
-# (`dew.nn.kernels.targets`, which imports them), each the canonical module where a process imported it
-# already (so a loaded `generation`'s and this table's facts are one class, `_facts`' identities one), else
-# loaded under its name, so the imports read them and import no package of Dew's.
-for leaf in ("multiprocessor", "targets"):
-    if f"dew.nn.kernels.{leaf}" not in sys.modules:
-        loaded(f"dew.nn.kernels.{leaf}", SOURCE / f"nn/kernels/{leaf}.py")
+# Dew's host-only records and target table, read without its backend import policy: the native facts seam
+# (`dew._rime`, `dew._rime.facts`) and the table itself (`dew.nn.kernels.targets`, which imports them),
+# each the canonical module where a process imported it already (so a loaded `generation`'s and this
+# table's facts are one class, `_facts`' identities one), else loaded under its name, so the imports read
+# them and import no package of Dew's.
+if str(SOURCE.parent) not in sys.path:
+    sys.path.insert(0, str(SOURCE.parent))
+for name, rel in (
+    ("dew._rime", "_rime/__init__.py"),
+    ("dew._rime.facts", "_rime/facts.py"),
+    ("dew.nn.kernels.targets", "nn/kernels/targets.py"),
+):
+    if name not in sys.modules:
+        loaded(name, SOURCE / rel)
 gpu_target = loaded("dew_gpu_targets", SOURCE / "nn/kernels/generation.py").gpu_target
 if TYPE_CHECKING:
     from dew.telemetry.workload import WorkloadWork
@@ -160,8 +166,10 @@ def kernel_summary(kernels: Sequence[tuple[str, int, int, int]], steps: int) -> 
     if not kernels:
         raise ValueError("the trace holds no device kernels")
     devices = sorted({device for *_, device in kernels})
-    figures = trace.window_totals([[(name, start, end) for name, start, end, owner in kernels if owner == device]
-                             for device in devices])
+    figures = trace.window_totals([
+        [(name, start, end) for name, start, end, owner in kernels if owner == device]
+        for device in devices
+    ])
     scale = 1e-6 / steps / len(devices)
     records = [(name, start, end) for name, start, end, _ in kernels]
     by_category, _ = kernel_totals(records, kernel_category)

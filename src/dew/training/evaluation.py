@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import dataclasses
 import functools
 import itertools
+import logging
 import operator
 import os
 import sys
@@ -31,7 +33,7 @@ from dew._coordination import (
 from dew.artifacts import Artifact, Artifacts, FixedRows
 from dew.batch import VALID_ROWS, Batch, Variables
 from dew.collective import collective_host
-from dew.data.dataset import Closeable, DataPartition, Reader, row_field, rows_of, take_rows
+from dew.data.dataset import Closeable, DataPartition, Reader, row_field, rows_of, take_batch, take_rows
 from dew.data.pipeline import Dataset
 from dew.distributed.batches import (
     batch_signature,
@@ -58,8 +60,10 @@ from dew.training.transaction import with_ema
 if TYPE_CHECKING:
     from dew.inputs.spec import InputSpec
     from dew.state import TrainState
-    from dew.training._fit import FitPlan
+    from dew.training._fit import FitPlan, FitRun
     from dew.training.display import TrainingDisplay
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -247,10 +251,12 @@ class Evaluation:
             schedule_step: int | jax.Array | np.ndarray | None = None, loss: bool = False,
             training: Mapping[str, jax.Array] | None = None, warm: bool = False,
             updates: int | jax.Array | None = None,
-            scored_to: str | os.PathLike[str] | None = None) -> Evaluation:
+            scored_to: str | os.PathLike[str] | None = None, microbatch: int | None = None) -> Evaluation:
         """Evaluate the split, including real rows from every process. Ranks with fewer batches
         continue with masked copies until the longest share finishes. Metrics see only real rows.
-        Scores reach every process, previews stay on rank zero.
+        Scores reach every process, previews stay on rank zero. A batch of more rows than `microbatch` (a
+        training step's microbatch, its rows over every data share) is scored a microbatch at a time
+        (`_Microbatches`), in the shape and memory the step trains in.
 
         Pass a reader or a Dataset. Training scores are included in the event for ranking.
         The evaluation key folds in the attempted step. The schedule and committed update
@@ -264,12 +270,12 @@ class Evaluation:
         collective. An in-flight device failure requires ending the distributed runtime."""
         from dew.data.compile import held
         from dew.nn.inputs import request_key
-        key = request_key(key)
+        requested = request_key(key)
         if episodic(batches):
             # A policy flies off the mesh, reading a stage-local store as its layers (`off_stages`).
-            return cls._episodes(batches, averaged if averaged is not None else variables, key=key, step=step,
-                                 schedule_step=schedule_step, updates=updates, split=split, warm=warm,
-                                 metrics=metrics or batches.metrics, training=training)
+            return cls._episodes(batches, averaged if averaged is not None else variables, key=requested,
+                                 step=step, schedule_step=schedule_step, updates=updates, split=split,
+                                 warm=warm, metrics=metrics or batches.metrics, training=training)
         if isinstance(batches, Dataset):
             batches = held(batches, objective=objective.data())
         started = time.perf_counter()
@@ -277,16 +283,23 @@ class Evaluation:
         _agree_configuration(metrics, batches, split, loss=loss, training=training is not None, warm=warm)
         preview_enabled = bool(broadcast_from_process_zero(root and preview))
         pooled = (MeshSpec().build() if mesh is None else mesh) if jax.process_count() > 1 else None
-        if pooled is not None and not key.committed:
+
+        def placed(key: jax.Array) -> jax.Array:
+            if pooled is None or key.committed:
+                return key
             # On every device of the pass's mesh, as a run's state holds its key: the programs a pool compiles
             # alike over its folds (`_compile_scores`) are then those it runs, where an uncommitted key's fold
             # compiles placed and runs unplaced. Its words placed from the host, as JAX
             # places no device array on devices of other processes.
             words = jax.device_put(np.asarray(jax.random.key_data(key)), NamedSharding(pooled, P()))
-            key = jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
+            return jax.random.wrap_key_data(words, impl=jax.random.key_impl(key))
+
+        # Each a rank's own work, agreed before any collective after it: a failure one rank meets, the pool's.
+        key = agreed("evaluation key placement", lambda: placed(requested))
         event_step, context, event_words, training_scores = _event(
             key, step, schedule_step, averaged, training, updates)
-        score_key, preview_key = _folded(context.key, _SCORE), _folded(context.key, _PREVIEW)
+        score_key, preview_key = agreed("evaluation keys folded", lambda: (
+            _folded(context.key, _SCORE), _folded(context.key, _PREVIEW)))
         scores: dict[str, float] = {}
         previews: tuple[Artifact, ...] = ()
         scored = records = 0
@@ -300,7 +313,7 @@ class Evaluation:
                 objective, variables, batches, context, mesh if pooled is None else pooled, metrics=metrics,
                 split=split, root=root, preview_enabled=preview_enabled, score_key=score_key,
                 preview_key=preview_key, loss=loss, warm=warm, written=written if root else None,
-                kept=kept, alike=pooled is not None)
+                kept=kept, alike=pooled is not None, microbatch=microbatch)
         scores.update(training_scores)
         elapsed = time.perf_counter() - started
         scores, elapsed = broadcast_from_process_zero((scores, elapsed))
@@ -520,11 +533,13 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                  context: Step, mesh: Mesh | None, *, metrics: Sequence[Metric],
                  split: str, root: bool, preview_enabled: bool,
                  score_key: jax.Array, preview_key: jax.Array, loss: bool = False,
-                 warm: bool = False, written: Path | None = None, kept: bool = False, alike: bool = False
+                 warm: bool = False, written: Path | None = None, kept: bool = False, alike: bool = False,
+                 microbatch: int | None = None
                  ) -> tuple[dict[str, float], tuple[Artifact, ...], int, int, float | None]:
-    """Walk local batches under rank agreement. Count each data share once, and merge per-pass
-    metrics and real artifacts on rank zero. A warmed pass builds its loss reductions without
-    finalizing scores. A pooled pass compiles each new signature before first dispatch."""
+    """Walk local batches under rank agreement, each a training microbatch at a time (`microbatch`,
+    `_Microbatches`). Count each data share once, and merge per-pass metrics and real artifacts on rank
+    zero. A warmed pass builds its loss reductions without finalizing scores. A pooled pass compiles each
+    new signature before first dispatch."""
     summaries = _Accumulators()
     loss_sums = _LossSums()
     # Each pass's metrics and loss where the objective reports its passes, as many as its first report holds.
@@ -546,8 +561,9 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             # through still leaves the cleanup below what to close.
             nonlocal mesh, source, iterator
             mesh = MeshSpec().build() if mesh is None else mesh
-            source = batches(DataPartition.of(mesh))
-            iterator = iter(source)
+            partition = DataPartition.of(mesh)
+            source = batches(partition)
+            iterator = _Microbatches(iter(source), _local_rows(microbatch, partition))
 
         agreed("iterator construction", open_source)
         assert iterator is not None and mesh is not None
@@ -565,13 +581,16 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
             _admitted(objective, batch, seen)
             if not scored:
                 _metrics_read(metrics, batch, split)
-            # This rank's own real rows, counted on the host; the pool's count
-            # is summed once after the split.
-            records += int(np.sum(held[VALID_ROWS]))
-            tokens = _counted_tokens(objective, held, tokens)
+            def counted(held=held, batch=batch, tokens=tokens) -> tuple[int, list[int] | None, Batch | None]:
+                # This rank's own real rows and tokens, counted on the host (the objective's hooks), and the
+                # shapes its programs compile over: the pool's count is summed once after the split.
+                device = shapes_of(split_fields(batch)[0]) if alike else None
+                return int(np.sum(held[VALID_ROWS])), _counted_tokens(objective, held, tokens), device
+
+            real, tokens, device = agreed(f"batch {scored} counted", counted)
+            records += real
             produced = None
-            if alike:
-                device = shapes_of(split_fields(batch)[0])
+            if device is not None:
                 signature = batch_signature(device)
                 if scored == 1 or signature not in compiled:
                     compiled.add(signature)
@@ -727,9 +746,11 @@ then a later one, which the accumulators pool into it."""
 def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batches: Split | Dataset | None,
                  mesh: Mesh, *, key: jax.Array, schedule: jax.Array,
                  averaged: Variables | None, metrics: Sequence[Metric], loss: bool,
-                 kept: bool = False, admitted: list[Batch] | None = None) -> None:
-    """Collect the scoring and reduction programs over the first batches, matching the live warm pass.
-    Episodic and host-read objectives run only when their inputs are available."""
+                 kept: bool = False, admitted: list[Batch] | None = None,
+                 microbatch: int | None = None) -> None:
+    """Collect the scoring and reduction programs over the first batches, matching the live warm pass: each
+    a training microbatch at a time (`microbatch`, `_Microbatches`), its admitted shapes cut alike
+    (`_microbatch_shapes`). Episodic and host-read objectives run only when their inputs are available."""
     context = _context(key, 0, schedule, schedule, averaged)
     evaluating = bool(metrics) or kept
     if (batches is None or episodic(batches) or not (evaluating or loss)
@@ -743,14 +764,98 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
                         _folded(context.key, _SCORE))
 
     if admitted is not None:
-        prepare(admitted)
+        prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
         return
-    iterator = iter(batches(DataPartition.of(mesh)))
+    partition = DataPartition.of(mesh)
+    iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
     try:
         prefix = itertools.islice(iterator, WARM_BATCHES)
         prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
     finally:
         _close_source(iterator)
+
+
+class _Microbatches:
+    """A split's batches (`batches`) read as a training step reads its own, `rows` at a time (its
+    microbatch's rows on this data share, `_local_rows`): a batch of more rows cut along them, its last part
+    filled out to that shape with its own last row again marked no record (`VALID_ROWS` False), so the split
+    scores in the per-device shape, programs and memory the step trains in, each of its records once and its
+    metrics and loss over its real rows alone; a batch of no more rows, whole. Its loss statistics add across
+    the parts as a step's microbatches' do (`Objective.loss`): a mean over rows (`Ratio`) is the whole
+    batch's, a unit-mass scalar a term a part. Closed, it closes its batches."""
+
+    def __init__(self, batches: Iterator[Batch], rows: int | None) -> None:
+        self.batches, self.rows = batches, rows
+        self.pending: collections.deque[Batch] = collections.deque()
+
+    def __iter__(self) -> Iterator[Batch]:
+        return self
+
+    def __next__(self) -> Batch:
+        if not self.pending:
+            self.pending.extend(_cut_rows(next(self.batches), self.rows))
+        return self.pending.popleft()
+
+    def close(self) -> None:
+        if isinstance(self.batches, Closeable):
+            self.batches.close()
+
+
+def _cut_rows(batch: Batch, rows: int | None) -> list[Batch]:
+    """`batch` cut into parts of `rows` rows (`_Microbatches`), whole where it holds no more."""
+    total = rows_of(batch)
+    if rows is None or total <= rows:
+        return [batch]
+    real = np.asarray(_validated(batch)[VALID_ROWS], bool)
+    parts = []
+    for start in range(0, total, rows):
+        taken = np.arange(start, start + rows)
+        held = np.minimum(taken, total - 1)
+        parts.append({**take_batch(batch, held), VALID_ROWS: real[held] & (taken < total)})
+    return parts
+
+
+def _local_rows(microbatch: int | None, partition: DataPartition) -> int | None:
+    """A training microbatch's rows (`microbatch`, over every data share) on this one (`partition`)."""
+    return None if microbatch is None else microbatch // partition.count
+
+
+def _microbatch_shapes(batches: list[Batch], rows: int | None) -> list[Batch]:
+    """The admitted batches' shapes (`admit_split`, each over every data share) as `_Microbatches` cuts their
+    batches, `rows` rows over every share: each field of a batch's rows (`row_field`) held at `rows` rows,
+    placed as it was, and as many of each as its batch is cut into."""
+    if rows is None:
+        return batches
+
+    def cut(batch: Batch) -> list[Batch]:
+        total = rows_of(batch)
+        if total <= rows:
+            return [batch]
+        part = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct((rows, *leaf.shape[1:]), leaf.dtype,
+                                                              sharding=leaf.sharding)
+                            if row_field(leaf, total) else leaf, batch)
+        return [part] * -(-total // rows)
+
+    return [part for batch in batches for part in cut(batch)]
+
+
+def _answering(mesh: Mesh) -> None:
+    """Every device of `mesh` sums a word of its own with the others' and the sum is read back: what a
+    device whose context a failure broke, or a broken collective between them, cannot do. Its program is
+    admitted to the pool's communicators before it runs (`_admitting`), as every evaluation's is."""
+    import jax.numpy as jnp
+
+    placed, summed = NamedSharding(mesh, P(mesh.axis_names)), program(jnp.sum)
+    _admitting(mesh, "devices answering past a failed evaluation", lambda: summed.executable(
+        jax.ShapeDtypeStruct((mesh.size,), np.float32, sharding=placed)))
+
+    def answered() -> None:
+        words = np.ones(mesh.size, np.float32)
+        if (total := float(summed(jax.make_array_from_callback(words.shape, placed, words.__getitem__)))
+                != mesh.size):
+            raise RuntimeError(f"the mesh's {mesh.size} devices summed their words to {total}")
+
+    agreed("devices answered past a failed evaluation", answered)
 
 
 def _compile_scores(objective, variables, batches, context, mesh, loss, evaluate, key, *,
@@ -1092,6 +1197,73 @@ class Evaluator[L, E]:
     display: TrainingDisplay
     tracker: Tracker | None
     ranks: bool
+    microbatch: int | None = None
+    """A training step's microbatch, its rows over every data share (the run's batch over its split,
+    `Trainer._evaluator`): what each validation batch is scored a part at a time in (`Evaluation.run`); None,
+    a batch whole."""
+    survives: bool = True
+    """Whether the run trains on past a midway evaluation's failure (`midway`), the step unscored, or ends
+    there (`TrainerAdvanced(evaluation_faults="raise")`)."""
+
+    def midway(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
+               links: Mapping[str, Link], names: Sequence[str] | None, *, examples: int | None) -> bool:
+        """A step's midway evaluation (`evaluation`) into `run` (its evaluation, the suites it scored, its
+        seconds): whether it scored. A failure (`Exception`: a device refusing a program, the evaluation's
+        memory, a metric, its data), which every process meets alike, as each of an evaluation's failures is
+        agreed before its next collective, ends the run where it says so (`survives`); else the run trains on
+        once every device of the mesh still answers a collective (`_answering`; one that does not ends the
+        run, its failure the cause), the failure said whole (its traceback logged, shown, and counted to the
+        tracker, `evaluation/failures`) and the step unscored: no ranking or stopping reads a score its
+        evaluation did not make; its seconds, to its failure and past the devices' answer, the run's outside
+        its steps as a scored evaluation's are (`FitRun.other`, row 17013). A run's final evaluation and
+        `Evaluation.run` raise as they fail."""
+        began = time.perf_counter()
+        try:
+            run.evaluation = self.evaluation(plan, state, shardings, links, run.training, names,
+                                             examples=examples)
+        except Exception as failure:
+            if not self.survives:
+                raise
+            self._survived(failure, run, int(state.step))
+            run.other += time.perf_counter() - began
+            return False
+        run.scored = frozenset(plan.suites if names is None else names)
+        run.other += run.evaluation.elapsed_seconds
+        return True
+
+    def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
+               links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
+        """`warm`, whose failure (its compile's or admission's, agreed on every process as `_admitting`
+        agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
+        for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
+        process past the devices' answer (`_survived`), the evaluation then compiling its programs itself.
+        A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
+        try:
+            self.warm(plan, state, shardings, links, batches)
+        except Exception as failure:
+            if not self.survives:
+                raise
+            run.warm_failed = functools.partial(self._survived, failure, run, run.current)
+
+    def _survived(self, failure: Exception, run: FitRun, step: int) -> None:
+        """`midway`'s failure past which the run trains on, once its devices answer (`_answering`)."""
+        try:
+            _answering(self.mesh)
+        except Exception as gone:
+            raise failure from gone
+        run.evaluation_failures.append(step)
+        _log.error("the evaluation at step %d failed; the run trains on, the step unscored", step,
+                   exc_info=failure)
+
+        def said() -> None:
+            if jax.process_index() != 0:
+                return
+            self.display.note(f"Evaluation at step {step} failed ({type(failure).__name__}: {failure}); "
+                              "training continues, the step unscored", style="bold red")
+            if self.tracker is not None:
+                self.tracker.log({"evaluation/failures": float(len(run.evaluation_failures))}, step)
+
+        agreed("failed evaluation reporting", said)
 
     def admitted(self, plan: FitPlan) -> dict[str, list[Batch]] | None:
         """Validate each suite before training. Retain only the input shapes for compile-only warming."""
@@ -1107,21 +1279,21 @@ class Evaluator[L, E]:
 
     def preparable(self, plan: FitPlan) -> bool:
         """A validation executable can be built over shapes when the objective never reads results
-        on the host. Previews, episodes and host-staged models warm with their usual scoring pass."""
-        return not self.layout.host and not plan.preview and all(
+        on the host: its scoring, a preview's beside it too, whose text the first evaluation that asks for
+        it generates (a W&B run's), compiled there. Episodes and host-staged models compile at their first
+        evaluation."""
+        return not self.layout.host and all(
             not episodic(suite.data) and self.objective._reports_by_program(
                 loss=loss, evaluate=bool(suite.metrics) or plan.keep_scores)
             for _, suite, loss in self.scored(plan, plan.midway_suites()))
 
     def warm(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-             links: Mapping[str, Link], batches: Mapping[str, list[Batch]] | None) -> None:
-        """Compile an admitted pass. A pool confirms every local program before any rank runs it."""
+             links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
+        """Compile an admitted pass over its batches' shapes, beside training (`Trainer._warmed`). A pool
+        confirms every local program before any rank runs it."""
         with region("evaluate"):
-            if batches is None:
-                self.evaluation(plan, state, shardings, links, {}, plan.midway_suites(), warm=True)
-            else:
-                _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
-                    plan, state, shardings, links, batches=batches))
+            _admitting(self.mesh, "evaluation admission", lambda: self.warmed_ahead(
+                plan, state, shardings, links, batches=batches))
         noted_outside(self.mesh, "the evaluations' programs warmed")
 
     def warmed_ahead(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
@@ -1149,7 +1321,7 @@ class Evaluator[L, E]:
                 warmed_ahead(self.objective, state.variables, suite.data,
                              self.mesh, key=state.key, schedule=schedule, averaged=averaged,
                              metrics=suite.metrics, loss=loss, kept=kept,
-                             admitted=None if batches is None else batches[name])
+                             admitted=None if batches is None else batches[name], microbatch=self.microbatch)
 
     def scored(self, plan: FitPlan, names: Sequence[str] | None = None) -> list[tuple[str, EvalSuite, bool]]:
         """The suites in `names`, every suite when None, each by its split and whether an evaluation scores
@@ -1177,64 +1349,66 @@ class Evaluator[L, E]:
 
     def evaluation(self, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                    links: Mapping[str, Link], training: Mapping[str, jax.Array],
-                   names: Sequence[str] | None = None, *, warm: bool = False,
+                   names: Sequence[str] | None = None, *,
                    joined: Mapping[str, float] | None = None, examples: int | None = None,
                    cooled: bool = False) -> Evaluation:
         """Score the suites in `names`, every suite when None, as one evaluation, joined to the scores
         the step's earlier evaluation of the others recorded (`joined`).
 
         With no suite at all, the evaluation carries the training values a
-        ranking or a stopping rule reads. `warm` warms those suites instead and
-        reports nothing (`warm`)."""
+        ranking or a stopping rule reads."""
         ranks = self.ranks or plan.best or plan.stop or plan.held_best
-        reports = training if ranks and not warm else None
+        reports = training if ranks else None
         chosen = self.scored(plan, names)
         if not chosen:
             return self.evaluate(state, shardings, links, None, (), plan.preview, split="val",
-                                 training=reports, warm=warm, examples=examples, cooled=cooled)
+                                 training=reports, examples=examples, cooled=cooled)
         evaluations = []
         for split, suite, loss in chosen:
             evaluations.append(self.evaluate(state, shardings, links, suite.data, suite.metrics, plan.preview,
-                                             loss=loss, split=split, training=reports, warm=warm,
+                                             loss=loss, split=split, training=reports,
                                              scored_to=plan.scored_to, examples=examples, cooled=cooled))
         scores = {**(joined or {}),
                   **{name: value for report in evaluations for name, value in report.scores.items()}}
         # Each summary is formed once a step, here, by the evaluation that completes the splits it weighs.
-        formed = {} if warm else {name: value for summary in plan.summaries
-                                  for name, value in summary.formed(scores).items() if name not in scores}
+        formed = {name: value for summary in plan.summaries
+                  for name, value in summary.formed(scores).items() if name not in scores}
         if formed:
             replace(evaluations[0], split=Summary.SPLIT, scores=formed, previews=(),
                     coordinated_batches=0)._report(self.display, self.tracker)
-        if not warm:
-            noted_outside(self.mesh, "the evaluation")
+        noted_outside(self.mesh, "the evaluation")
         return replace(evaluations[0], scores={**scores, **formed},
                        elapsed_seconds=sum(report.elapsed_seconds for report in evaluations))
 
     def evaluate(self, state: TrainState, shardings: Placement[TrainState], links: Mapping[str, Link],
                  reader: Split | None, metrics: Sequence[Metric], preview: bool, *, loss: bool = False,
                  split: str = "val", training: Mapping[str, jax.Array] | None = None,
-                 warm: bool = False,
                  scored_to: str | None = None, examples: int | None = None,
                  cooled: bool = False) -> Evaluation:
         """Score the validation split with this state's variables and report
         it, returning the seconds it took: the run's, but not its steps', which is what the goodput fraction
-        is measured against. `warm` warms the split (`Evaluation.run`'s `warm`) and reports nothing.
+        is measured against.
 
         A CPU-owned run evaluates on the accelerator, over the same snapshot
         a step realizes, so validation reads the weights where the loss does."""
         paused = time.perf_counter()
-        if not warm:
-            self.display.status("evaluating")
-        mesh, params = self.mesh, state.variables
-        averaged = self.averaged(state, shardings)
-        key = state.key
-        if "variables" in self.layout.host:
-            from dew.training.execution import HostExecution, stack_sites
-            execution = HostExecution(self.objective, self.layout, mesh, self.state_mesh,
-                                      stack_sites(self.objective, state.variables))
-            with jax.set_mesh(self.state_mesh):
-                params, averaged = execution.snapshot(params), execution.snapshot(averaged)
-            key = execution.on_accelerator(key)
+        self.display.status("evaluating")
+        mesh = self.mesh
+
+        def weighed() -> tuple[Variables | None, Variables | None, jax.Array]:
+            # The weights each rank brings to its devices (a host EMA's, a host-owned state's snapshot), its
+            # own work, agreed before the evaluation's first collective: a rank's failure is the pool's.
+            params, averaged, key = state.variables, self.averaged(state, shardings), state.key
+            if "variables" in self.layout.host:
+                from dew.training.execution import HostExecution, stack_sites
+                execution = HostExecution(self.objective, self.layout, mesh, self.state_mesh,
+                                          stack_sites(self.objective, state.variables))
+                with jax.set_mesh(self.state_mesh):
+                    params, averaged = execution.snapshot(params), execution.snapshot(averaged)
+                key = execution.on_accelerator(key)
+            return params, averaged, key
+
+        params, averaged, key = agreed("evaluation weights placed", weighed)
         assert params is not None, "evaluation always has model variables"
         # The rules and the microbatch count; `Evaluation.run` scores under the mesh itself, and
         # previews decode outside it. The objective's schedules read steps, as training does
@@ -1244,7 +1418,7 @@ class Evaluator[L, E]:
                 self.objective, params, reader, metrics=metrics, key=key,
                 step=state.step, schedule_step=schedule_step(state, self.accumulation),
                 averaged=averaged, preview=preview, mesh=mesh, loss=loss, split=split, training=training,
-                warm=warm, updates=state.updates,
+                updates=state.updates, microbatch=self.microbatch,
                 # A cooldown branch's beside the run's at the step it branched at (`COOLDOWN`).
                 scored_to=None if scored_to is None else os.path.join(
                     scored_to, f"step-{int(state.step)}", *((COOLDOWN,) if cooled else ())))
@@ -1254,10 +1428,9 @@ class Evaluator[L, E]:
             evaluation = replace(evaluation, examples=examples)
         # A cooldown branch's scores, named under `cooldown/` as its report and its ranking read them.
         evaluation = evaluation.branched() if cooled else evaluation
-        if not warm:
-            # The training values ride along for ranking (`_ranking`); the log interval reports
-            # them, so the evaluation's own report leaves them out.
-            replace(evaluation, scores={
-                name: value for name, value in evaluation.scores.items() if name not in (training or {})}
-            )._report(self.display, self.tracker)
+        # The training values ride along for ranking (`_ranking`); the log interval reports
+        # them, so the evaluation's own report leaves them out.
+        replace(evaluation, scores={
+            name: value for name, value in evaluation.scores.items() if name not in (training or {})}
+        )._report(self.display, self.tracker)
         return replace(evaluation, elapsed_seconds=time.perf_counter() - paused)

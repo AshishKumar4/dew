@@ -131,7 +131,7 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import leaves, recognize
+    from dew.algebra import leaves, recognize, region_names, xla_dots
     from dew.nn.kernels import launches
 
     # A body binding no product and no family's anchor at any depth holds no region of either, neither
@@ -156,10 +156,16 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
+    # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
+    dots = xla_dots.written(index, held) if launches.interpreting() is None else []
+    held.update(place for region in dots for place in region.places)
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
-    return _spliced(jaxpr, [*front, *norms, *products, *maps], _base=base)
+    held.update(place for region in maps for place in region.places)
+    # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
+    kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
+    return _spliced(jaxpr, [*front, *norms, *products, *dots, *maps], kept=kept, _base=base)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -2460,11 +2466,14 @@ def _unwritten(region: Written, trace: _Trace) -> None:
 
 
 def _spliced(jaxpr: jcore.Jaxpr, regions: Sequence[Written], *,
+             kept: Mapping[int, jcore.JaxprEqn] | None = None,
              _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
     """`jaxpr` with each of `regions`' equations replaced by one nested program of its call over its inputs
-    (`_traced`), its outputs the very values the region made, written at its place."""
+    (`_traced`), its outputs the very values the region made, written at its place; each equation it keeps
+    at a place of `kept` kept as that one (`region_names.declined`'s, named anew)."""
     traces = [(region, trace) for region in regions if (trace := _traced(region, _base=_base)) is not None]
-    if not traces:
+    kept = kept or {}
+    if not traces and not kept:
         # No region written: the program itself, whose identity JAX shares its lowering by.
         return jaxpr
     removed = {place for region, _ in traces for place in region.places}
@@ -2478,6 +2487,6 @@ def _spliced(jaxpr: jcore.Jaxpr, regions: Sequence[Written], *,
     for place, equation in enumerate(jaxpr.eqns):
         equations.extend(written.get(place, []))
         if place not in removed:
-            equations.append(equation)
+            equations.append(kept.get(place, equation))
     equations.extend(written.get(len(jaxpr.eqns), []))
     return with_equations(jaxpr, equations)

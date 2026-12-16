@@ -89,20 +89,16 @@ FOREIGN |= {"dew.quantization": ("dew.training",),
 # store's, `dew._code`).
 FOREIGN |= {"dew.nn.kernels.targets": ("dew.nn.kernels.generation", "dew.nn.kernels.templates",
                                        "dew.nn.kernels.tuning", "dew.nn.projections", "dew.nn.precision")}
-# An equation's work (`templates.operation_work`) is priced by the target a caller resolves, a correctly
-# rounded division's by its stated count, without the counter, the dispatch or the division's own closure.
-FOREIGN |= {"dew.nn.kernels.templates.operation_work": ("dew.nn.kernels.templates.emission",
-                                                        "dew.nn.kernels.generation", "dew.nn.division",
-                                                        "dew.nn.derivatives", "dew.nn.precision"),
-            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives")}
-FOREIGN |= {"dew.nn.kernels.templates.cost": ("dew.nn.kernels.generation",
-                                              "dew.nn.kernels.templates.resources")}
-# A product's mode (`templates.product_modes`) is priced from the targets' facts and JAX's precision values
-# (`dew.nn.precision_values`) alone, without the precision seams or the kernels' dispatch.
-FOREIGN |= {"dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels"),
-            "dew.nn.kernels.templates.product_modes": ("dew.nn.precision", "dew.nn.kernels.generation",
-                                                       "dew.nn.kernels.templates.product",
-                                                       "dew.nn.kernels.templates.emission")}
+# Native Rust hardware facts and pricing (`dew._rime.facts`) stay JAX-free and independent of kernel
+# dispatch or templates; equation work and product modes (`dew._rime.op_work`) stay independent of the
+# counter, precision seams, division closures, and template emitters.
+FOREIGN |= {"dew._rime.facts": ("dew.nn.kernels.generation", "dew.nn.kernels.templates.resources",
+                                "dew.nn.kernels.templates", "dew.nn.kernels.tuning"),
+            "dew._rime.op_work": ("dew.nn.kernels.templates.emission", "dew.nn.kernels.generation",
+                                  "dew.nn.division", "dew.nn.derivatives", "dew.nn.precision",
+                                  "dew.nn.kernels.templates.product"),
+            "dew.nn.division_primitive": ("dew.nn.division", "dew.nn.derivatives"),
+            "dew.nn.precision_values": ("dew.nn.precision", "dew.nn.kernels")}
 # A marked span's kinds and its primitive (`dew.nn.derivative_kinds`) and the placements a walk reads as the
 # identity (`templates.placements`) are leaves of their own, read without the declarations or layout rules.
 FOREIGN |= {"dew.nn.derivative_kinds": ("dew.nn.derivatives", "dew.nn.programs", "dew.nn.kernels"),

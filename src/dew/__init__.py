@@ -8,14 +8,15 @@ decoders and datasets load what they need when they are built.
 
 `import dew` does set XLA flags, before anything it imports loads jaxlib, so
 they hold for every XLA runtime the process loads (`dew._devices.flags_hold`):
-two everywhere but a TPU's and, when JAX's CUDA plugin is installed, one more.
+two everywhere but a TPU's.
 `--xla_allow_excess_precision=false` makes XLA round values declared in a
 narrow dtype such as bf16 where the program rounds them,
 `--xla_cpu_experimental_ynn_fusion_type=-individual_dot` sums a CPU's single
 dot products with XLA's own dot, not YNNPACK's, which rounds them further
-from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). On CUDA,
-`--xla_gpu_enable_allocator_spatial_partitioning=false` keeps a preallocated
-GPU pool in one piece for a step's temporaries. Dew leaves command buffer
+from exact (not on a TPU, whose libtpu reads XLA_FLAGS too). Dew leaves a
+preallocated GPU pool spatially partitioned, XLA's default: one allocator
+serves a step's collective memory from its lower end and every other buffer
+from its upper end, all of it within the pool a plan counts. Dew leaves command buffer
 kinds at XLA's defaults, which omit loops. Capturing a loop with a conditional
 ragged all-to-all can deadlock multiple GPUs. An explicit
 `--xla_gpu_enable_command_buffer=+WHILE` runs a while loop's trips as a CUDA
@@ -66,12 +67,10 @@ from dew._devices import (
     connect_at_creation as _connect_at_creation,
     dispatch_asynchronously as _dispatch_asynchronously,
     keep_roundings as _keep_roundings,
-    unpartition_gpu_pool as _unpartition_gpu_pool,
 )
 from dew._exports import lookup as _lookup
 
 _keep_roundings()
-_unpartition_gpu_pool()
 _dispatch_asynchronously()
 _connect_at_creation()
 

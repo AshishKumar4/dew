@@ -43,7 +43,7 @@ def joins_pool(multi_host: bool | None, environment: ClusterEnvironment | None) 
 def named_platforms(platforms: str | None) -> frozenset[str]:
     """The platforms a JAX_PLATFORMS value (or JAX's `jax_platforms`) names, each as JAX reads it, its
     commas' spaces aside; none where it is unset or empty, which leaves JAX every platform it finds. The
-    one reading of it (`runs_on_gpu`, `_devices.opens_tpu`, `communicators.needs_of`, row 12083)."""
+    one reading of it (`runs_on_gpu`, `communicators.needs_of`, row 12083)."""
     return frozenset(name.strip() for name in (platforms or "").split(",") if name.strip())
 
 

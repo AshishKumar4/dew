@@ -13,7 +13,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import fed, mosaic, product, resources, ring_family, rings, swizzling
 
@@ -283,7 +283,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         return swizzling.run_scoped(run, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32) for shape in shapes))
 
 
-_AHEAD: contextvars.ContextVar = contextvars.ContextVar("wgmma_ahead", default=None)
+_AHEAD: contextvars.ContextVar = _cache.outside_pricing(contextvars.ContextVar("wgmma_ahead", default=None))
 """The role's accumulator of its products issued ahead (`WgmmaIssuer.ahead_scoped`)."""
 
 

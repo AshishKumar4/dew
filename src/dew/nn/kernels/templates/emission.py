@@ -35,24 +35,8 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments
 from jax.experimental.pallas import triton as pltriton
 from jax.experimental.xla_metadata import set_xla_metadata
 
-from dew import _records
-from dew.nn import derivative_kinds, programs
-from dew.nn.division_primitive import correctly_rounded_divide_p
-from dew.nn.kernels import generation, launches, multiprocessor, targets
-from dew.nn.kernels.templates import (
-    inline_work,
-    kept_lowerings,
-    kernel_folds,
-    liveness,
-    provenance,
-    ranges,
-    report,
-    resources,
-    scan_counts,
-    synchronous,
-    transfer_work,
-)
-from dew.nn.kernels.templates.cost import (
+from dew import _cache, _records
+from dew._rime.facts import (
     ISSUED_UNITS,
     Chain,
     Stated,
@@ -70,6 +54,35 @@ from dew.nn.kernels.templates.cost import (
     stored_bytes,
     units as unit_seconds,
 )
+from dew._rime.op_work import (
+    ACCURATE_FORMS,
+    APPROXIMATE_FORMS,
+    APPROXIMATED,
+    ELEMENTWISE,
+    IEEE_DIVISION,
+    KERNEL_FORMS,
+    REDUCTIONS,
+    elements_of,
+    is_free_primitive,
+    laid_reduction,
+    operation_work,
+)
+from dew.nn import derivative_kinds, programs
+from dew.nn.division_primitive import correctly_rounded_divide_p
+from dew.nn.kernels import generation, launches, targets
+from dew.nn.kernels.templates import (
+    inline_work,
+    kept_lowerings,
+    kernel_folds,
+    liveness,
+    provenance,
+    ranges,
+    report,
+    resources,
+    scan_counts,
+    synchronous,
+    transfer_work,
+)
 from dew.nn.kernels.templates.count_refs import (
     Arrivals,
     Barrier,
@@ -80,19 +93,6 @@ from dew.nn.kernels.templates.count_refs import (
     dma_slot,
 )
 from dew.nn.kernels.templates.emitted import Choice, Emitted, Ending, Loop, Role, mean, merged_walk
-from dew.nn.kernels.templates.operation_work import (
-    ACCURATE_FORMS,
-    APPROXIMATE_FORMS,
-    APPROXIMATED,
-    ELEMENTWISE,
-    FREE,
-    IEEE_DIVISION,
-    KERNEL_FORMS,
-    REDUCTIONS,
-    elements_of,
-    laid_reduction,
-    operation_work,
-)
 from dew.telemetry.instrumentation import BOUNDED, UNSIZED
 
 _log = logging.getLogger(__name__)
@@ -199,7 +199,7 @@ class _Shared:
     indexed: frozenset = frozenset()
     """Its arrays its threads' places and constants alone decide (`provenance.indexed`): no registers'
     array (`liveness.words`)."""
-    control: multiprocessor.Control | None = None
+    control: targets.Control | None = None
     """Its control primitives' instructions a warp as its kernel's architecture lowers them
     (`Architecture.control`, `_Counting.controlled`); None where unmeasured, or for no Mosaic GPU kernel."""
     threads: int = resources.THREADS
@@ -319,7 +319,7 @@ _TO_TENSOR_MEMORY = frozenset({gpu.async_copy_smem_to_tmem_p, gpu.async_copy_sca
 def _unread(work: Work) -> Work:
     """`work` with no copies' reads counted (`Work.device_reads`): a trip's that no bound every trip makes
     holds (`_Counting.loop`)."""
-    return dataclasses.replace(work, device_reads=())
+    return work.replace(device_reads=())
 
 
 _TRANSFORMS = ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree", "barrier_transforms_tree",
@@ -441,7 +441,7 @@ def _product(equation) -> Work:
     if equation.primitive is not gpu.wgmma_ref_p:
         return work
     instructions = -(-m // 64) * -(-n // 256) * -(-k * jnp.dtype(dtype).itemsize // 32)
-    return dataclasses.replace(work, control=instructions * resources.THREADS)
+    return work.replace(control=instructions * resources.THREADS)
 
 
 def _mma(acc, lhs, rows: int | None) -> Work:
@@ -454,7 +454,7 @@ def _mma(acc, lhs, rows: int | None) -> Work:
         m = min(m, max(0, -(-int(rows) // 16) * 16))
     depth = 8 if dtype == jnp.float64 else 32 // dtype.itemsize
     instructions = m // 16 * (n // 8) * (k // depth)
-    return dataclasses.replace(_tensor(dtype, 2 * m * n * k), control=instructions * inline_work.WARP)
+    return _tensor(dtype, 2 * m * n * k).replace(control=instructions * inline_work.WARP)
 
 
 def _columns(equation) -> float:
@@ -502,7 +502,7 @@ def _transforms(equation) -> tuple[dict, dict]:
     return trees, split
 
 
-def _called(equation, control: multiprocessor.Control, picked: Callable[[Sequence], bool]) -> float:
+def _called(equation, control: targets.Control, picked: Callable[[Sequence], bool]) -> float:
     """A warpgroup product's call's instructions a warp past its own (`Control.product`) and its tensor
     instructions (`_product`): each shared-memory operand (a ref) its step to each of the call's further
     instructions (`Control.advance`) and, where a ring's slot a walk's counter picks holds it (`picked`
@@ -541,7 +541,7 @@ def _walked_at(walk: int | None, at: int) -> int | None:
 
 def _past(work: Work, base: Work) -> Work:
     """`work`'s units past `base`'s, its paths none (a walk's ends' corrections, `Role.ends`)."""
-    return dataclasses.replace(work + repeated(base, -1), chains=())
+    return (work + repeated(base, -1)).replace(chains=())
 
 
 Number = int | bool
@@ -791,8 +791,8 @@ class _Counting:
         if not (hidden := ran.tensor + ran.issue):
             return landed
         latency = landed.whole_copies * fixed + landed.whole_copy_bytes * per_byte
-        return dataclasses.replace(landed, whole_copies=0.0, whole_copy_bytes=0.0,
-                                   exposed=landed.exposed + max(0.0, latency - hidden))
+        return landed.replace(whole_copies=0.0, whole_copy_bytes=0.0,
+                              exposed=landed.exposed + max(0.0, latency - hidden))
 
     def store_waited(self, held: float, reduced: bool, tail: Work | None) -> Chain:
         """A TMA store group of `held` bytes a wait drains (`StoreGroups.after`), past the work issued since
@@ -1190,7 +1190,7 @@ class _Counting:
                      + transfer_work.across_cluster(equation, self.place, self.shared.cluster))
         elif primitive in _CONTROLS:
             self.add(self.controlled(equation))
-        elif primitive not in FREE:
+        elif not is_free_primitive(primitive):
             raise Unpriced(f"no rule prices {primitive} in a kernel's body")
         # An access of the launch's buffers by its own operations or a region run within it: a copy (either
         # way), load, store, ref read or swap, atomic update or TPU copy.
@@ -1469,7 +1469,7 @@ class _Counting:
         self.ordered &= steady.ordered
         self.walks.extend(_unread(walk) if consulted or not runs else walk for walk in steady.walks)
         self.proven.extend([None] * len(steady.walks))
-        work = dataclasses.replace(mean([steady.loops[-1].work, odd.loops[-1].work]), device_reads=reads)
+        work = mean([steady.loops[-1].work, odd.loops[-1].work]).replace(device_reads=reads)
         found = Loop(work, steady.loops[-1].marks, steady.loops[-1].tiles, steady.loops[-1].streams,
                      tiled=mean([steady.loops[-1].tiled, odd.loops[-1].tiled]))
         # Its steps a program where every trip is its steady one, marking alike (`_proven`).
@@ -1755,7 +1755,7 @@ class _Counting:
             self.ordered = False
             arms = [merged_walk(trial.walks) for trial in trials]
             least = by_buffer(min, *(arm.device_reads for arm in arms))
-            self.walks.append(dataclasses.replace(taken(arms), device_reads=least))
+            self.walks.append(taken(arms).replace(device_reads=least))
             self.proven.append(None)
         self.tiled = self.tiled + taken([trial.tiled for trial in trials])
         self.streamed = self.streamed + taken([trial.streamed for trial in trials])
@@ -2003,7 +2003,7 @@ def _shared(arms: Sequence[Work], issued: float) -> Work:
     idle, issuing = arms
     envelope = most(arms)
     mean = repeated(idle, 1 - issued) + repeated(issuing, issued)
-    return dataclasses.replace(mean, span=envelope.span, chains=envelope.chains)
+    return mean.replace(span=envelope.span, chains=envelope.chains)
 
 
 def built_with(cost: pl.CostEstimate | Stated | None) -> pl.CostEstimate | None:
@@ -2119,20 +2119,20 @@ def _count_key(kernel, stated: Stated, forms: Mapping | None, buffers: Mapping) 
 
 def _kept(kernel, stated: Stated, key: tuple, forms: Mapping | None, buffers: Mapping) -> "Launched":
     """A named kernel's count (`_launched`) as a start before kept it in the tuning store for what decides it
-    (`_kept_key`, `tuning.stored_choice`), else counted and kept there where it read no declared fact
+    (`_kept_key`, `verdict_store.stored_choice`), else counted and kept there where it read no declared fact
     (`dew._facts.recording`, which no key states); counted each start where no key states what decides it."""
     from dew import _facts
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
     stored_key, bucket = _kept_key(kernel, key), generation.gpu_target().generation
-    if stored_key is not None and isinstance(found := tuning.stored_choice(bucket, stored_key), tuple):
+    if stored_key is not None and isinstance(found := verdict_store.stored_choice(bucket, stored_key), tuple):
         return Launched(*found)
     with _facts.recording() as reads:
         launched = _launched(kernel, stated, forms, buffers)
     if stored_key is not None and not reads:
         # A count holding a value no JSON states (a NumPy scalar of its own type, a NaN) is kept by none.
         with contextlib.suppress(TypeError, ValueError):
-            tuning.store_choice(bucket, stored_key, tuple(launched))
+            verdict_store.store_choice(bucket, stored_key, tuple(launched))
     return launched
 
 
@@ -2270,7 +2270,7 @@ def launched_from(counted: Emitted, stated: Stated, programs: int, buffers: Mapp
     # A Mosaic GPU program's warps: a core map's (`plgpu.kernel`) or a call compiled with Mosaic GPU's
     # parameters (`forms_of`); a Triton program's every warp, each issuing its one body (`triton_warps`);
     # another backend's unknown.
-    return Launched(dataclasses.replace(work, issue_excess=max(0.0, issue_slots(work) - issuing)),
+    return Launched(work.replace(issue_excess=max(0.0, issue_slots(work) - issuing)),
                     _warps(counted) if mosaic else float(warps or 0), counted.live)
 
 
@@ -2316,7 +2316,8 @@ class Launched(NamedTuple):
     """Each warpgroup's most registers a thread holds its values in at once (`Emitted.live`)."""
 
 
-_LIVE_POINTS: contextvars.ContextVar[bool] = contextvars.ContextVar("live_points", default=False)
+_LIVE_POINTS: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("live_points", default=False))
 """Whether a count keeps what its roles hold at each program point (`live_points`)."""
 _LAUNCHED: "weakref.WeakKeyDictionary[jax_core.Jaxpr, Launched]" = weakref.WeakKeyDictionary()
 """Each costed launch's count (`Launched`) by its kernel's body, as `_filled` counted it: a program a
@@ -2329,7 +2330,8 @@ least recently read past `_COUNTED_MOST` dropped."""
 _COUNTED_MOST = 4096
 _COUNTING = threading.Lock()
 """`_COUNTED`'s and `_IN_FLIGHT`'s guard: traces on several threads read and fill them."""
-_COUNTING_HERE: contextvars.ContextVar[bool] = contextvars.ContextVar("counting_here", default=False)
+_COUNTING_HERE: contextvars.ContextVar[bool] = _cache.untraced(
+    contextvars.ContextVar("counting_here", default=False))
 """Whether a count is being taken in this context (`_counted_once`): a count within it waits on none."""
 _IN_FLIGHT: "dict[Hashable, concurrent.futures.Future]" = {}
 """Each count a trace is taking (`_counted_once`), by its key, the count it settles to (None where it

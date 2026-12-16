@@ -3,9 +3,13 @@ certifying launches beside its trace ships them to lowering workers, and its cer
 kernel they lowered, lowering none of them again under the interpreter lock its trace runs under."""
 
 import collections
+import contextlib
+import dataclasses
 import subprocess
 import sys
+import tempfile
 import time
+import types
 
 import jax
 import jax.numpy as jnp
@@ -13,14 +17,16 @@ import kernel_compile as kc
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from process_support import fresh
 
-from dew.nn.kernels import gemm, generation, tuning
+from dew.nn.kernels import gemm, generation, verdict_store
 from dew.nn.kernels.templates import lowering_workers, report
 
 
-def _certified_aside(rows: int) -> collections.Counter:
+def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies a grouped up and down
-    projection's gradient over `rows` rows beside its trace on a compile-only sm90."""
+    projection's gradient over `rows` rows beside its trace on a compile-only sm90 (`portable` and
+    `assumed`, `_told`'s)."""
     def loss(lhs, up, down, sizes):
         hidden = gemm.gemm(lhs, up, sizes, out_dtype=jnp.bfloat16)
         return gemm.gemm(hidden, down, sizes, out_dtype=jnp.bfloat16).astype(jnp.float32).sum()
@@ -28,12 +34,17 @@ def _certified_aside(rows: int) -> collections.Counter:
     with generation.chosen(grouped_matmul="mosaic"):
         return _told(jax.grad(loss, argnums=(0, 1, 2)), (
             ((rows, 2048), jnp.bfloat16), ((8, 2048, 1024), jnp.bfloat16), ((8, 1024, 2048), jnp.bfloat16),
-            ((8,), jnp.int32)))
+            ((8,), jnp.int32)), portable=portable, assumed=assumed)
 
 
-def _told(gradient, shapes: tuple) -> collections.Counter:
+def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
     """The lowering workers' and the lowerings' events told as a block certifies `gradient` beside its trace
-    on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it."""
+    on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
+    for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
+    `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
+    its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept, in a
+    directory of its own (`verdict_store.verdicts_kept_in`): read from the host's store, an earlier run's
+    verdicts left the block nothing to certify, so it shipped nothing."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
@@ -45,8 +56,11 @@ def _told(gradient, shapes: tuple) -> collections.Counter:
 
     jax.monitoring.register_event_listener(heard)
     try:
-        with (kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
-              report.certifying_aside()):
+        with (tempfile.TemporaryDirectory() as verdicts, verdict_store.verdicts_kept_in(verdicts),
+              kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
+              generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
+              else contextlib.nullcontext(),
+              report.certifying(mesh.devices.flat[0]), report.certifying_aside()):
             jax.jit(gradient).trace(*operands)
     finally:
         jax.monitoring.unregister_event_listener(heard)
@@ -84,6 +98,46 @@ def test_lowering_workers_found_ended_while_idle_are_replaced_and_lower_the_next
     assert told["workers/lowered"] + told["workers/read"] >= 1 and not told["lowerings/unshared"], told
 
 
+_CERTIFIED_AGAIN = """
+import json
+from test_lowering_workers import _certified_aside
+print(json.dumps(dict(_certified_aside(4096))))
+"""
+
+
+@COMPILES_ON_CPU
+def test_a_block_certifying_aside_ships_its_launches_in_a_run_after_one_that_kept_their_verdicts(tmp_path):
+    """Two runs of one tree certifying a grouped projection's gradient beside its trace over one compilation
+    cache, beside which each keeps its verdicts: the second ships its launches to its lowering workers as the
+    first did. Reading the first run's verdicts from the host's store, it had nothing to certify and shipped
+    nothing (a CI host's second commit over main, `Counter()`)."""
+    first, second = (fresh(_CERTIFIED_AGAIN, cache_dir=tmp_path / "cache") for _ in range(2))
+    assert first.get("workers/shipped", 0) >= 2 and second.get("workers/shipped", 0) >= 2, (first, second)
+
+
+def _told_by_fresh_workers(rows: int, **modes) -> collections.Counter:
+    """`_certified_aside`'s events in `modes`, with lowering workers started afresh for it and ended after
+    it."""
+    for pool in list(lowering_workers._POOL):
+        pool.released()
+    try:
+        return _certified_aside(rows, **modes)
+    finally:
+        for pool in list(lowering_workers._POOL):
+            pool.released()
+
+
+@contextlib.contextmanager
+def _placed_alone(mesh):
+    """Within the block, a program placed on `mesh`'s compile-only GPU with none assumed, within its block of
+    shared memory (`kernel_compile.compiling_for`'s, its assumption aside)."""
+    from jax.experimental.mosaic.gpu import core as mgpu_core
+
+    shared = generation.gpu_target(mesh.devices.flat[0].device_kind).shared_limit
+    with jax.set_mesh(mesh), mgpu_core.artificial_shared_memory_limit(shared):
+        yield
+
+
 class _Kept:
     """A process's lowering workers as a test stands for them: each launch shipped kept (`taken`) and lowered
     by the process itself (`NotLowered`)."""
@@ -96,6 +150,24 @@ class _Kept:
         future.set_exception(lowering_workers.NotLowered("kept by the test"))
 
 
+def _attention_taken(monkeypatch, tmp_path, tokens: int):
+    """An attention gradient's first launch over rows of `tokens` as a block certifying it beside its trace
+    ships it (`lowering_workers._Taken`), certified afresh past the verdicts an earlier run of this tree kept,
+    which it would read alone (its tokens a test's own: a launch this process certified ships none)."""
+    from dew.nn.attention import scaled_dot_product_attention
+
+    def loss(query, key, value):
+        attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
+        return attended.astype(jnp.float32).sum()
+
+    kept = _Kept()
+    with monkeypatch.context() as shipping, verdict_store.verdicts_kept_in(str(tmp_path / "verdicts")):
+        shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
+        _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
+            ((1, tokens, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
+    return kept.taken[0]
+
+
 @COMPILES_ON_CPU
 def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trace_sets_up_its_lowerings(
         tmp_path, monkeypatch):
@@ -105,22 +177,130 @@ def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trac
     `dew._cache.keep_lowerings`), which took Mosaic GPU's lowerings from the worker's provider for its first
     launch: none sent back, the launch lowered by its parent again (a cold recurrent step's one worker
     lowered its backward's ten kernels for nothing)."""
-    from dew.nn.attention import scaled_dot_product_attention
-
-    def loss(query, key, value):
-        attended = scaled_dot_product_attention(query, key, value, causal=True, implementation="template")
-        return attended.astype(jnp.float32).sum()
-
-    kept = _Kept()
-    # Certified afresh, past the verdicts an earlier run of this tree kept, which it would read alone.
-    with monkeypatch.context() as shipping, tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
-        shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
-        _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
-            ((1, 512, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
+    taken = _attention_taken(monkeypatch, tmp_path, 512)
     monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
     with lowering_workers._started() as worker:
-        lowered = lowering_workers._sent(worker, kept.taken[0])
+        lowered = lowering_workers._sent(worker, taken)
     assert lowered.parts and not lowered.unkeyed, lowered.notes
+
+
+@COMPILES_ON_CPU
+def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_parent_names(tmp_path,
+                                                                                          monkeypatch):
+    """An attention gradient's launch sent to a worker just started from a parent whose JAX states name the
+    CUDA backend (`jax_platforms`, which a CUDA host's parent leaves to its plugins): the worker lowers it on
+    its own CPU backend (`_ON_THE_CPU`), its target assumed, never read off its devices. Taken from its
+    parent's states, its first launch opened the CUDA backend its hidden GPUs refuse ("No visible GPU
+    devices": a B300 host's workers each failed, every launch lowered by their parent)."""
+    from jax._src import config as jax_config
+
+    taken = _attention_taken(monkeypatch, tmp_path, 384)
+    taken = dataclasses.replace(taken, states=(*taken.states, (jax_config.jax_platforms, "cuda")))
+    with lowering_workers._started() as worker:
+        lowered = lowering_workers._sent(worker, taken)
+    assert lowered.parts and not lowered.unkeyed, lowered.notes
+
+
+@COMPILES_ON_CPU
+def test_a_portable_compile_aheads_lowering_workers_lower_its_kernels_under_its_own_keys():
+    """A grouped up and down projection's gradient certified beside its trace for a portable compile ahead
+    (`assumed(..., portable=True)`, `training.ahead.lowering_for`'s), its launches past its first few
+    shipped to lowering workers just started: each worker lowers them in its parent's modes, so the parent
+    reads each kernel they lowered under its own key, none told unshared. A worker assuming the recipe's
+    target afresh dropped the mode, which a kernel's identity reads, and its parent lowered them again."""
+    told = _told_by_fresh_workers(3072, portable=True)
+    assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+
+
+@COMPILES_ON_CPU
+def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
+    """A grouped up and down projection's gradient certified beside its trace by a parent with no GPU
+    assumed, its target its own device's (a CUDA host's run), its launches past its first few shipped to
+    lowering workers just started: each worker, assuming that target, names the kernels it lowers as its
+    parent does (`options._lowering_mode`), so the parent reads each under its own key, none told unshared.
+    Its unassumed context stated no mode where the worker's assumption stated one, and every kernel it was
+    sent was lowered again."""
+    told = _told_by_fresh_workers(1024, assumed=False)
+    assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+
+
+class _Attached:
+    """A GPU of a running backend as a parent's step holds it: `device`'s platform, kind and id, on another
+    host's process, its client no compile-only runtime's (`_devices.deviceless`)."""
+
+    def __init__(self, device) -> None:
+        self.platform, self.device_kind, self.id = device.platform, device.device_kind, device.id
+        self.process_index = device.process_index + 1
+        self.client = types.SimpleNamespace(runtime_type="stream_executor")
+
+
+def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_ones_its_workers_rebuild():
+    """A parent's mesh of attached GPUs, on its hosts' processes, and the mesh its lowering workers rebuild
+    of it, compile-only GPUs of their kind and ids in the worker's own process (`Placement.mesh`): one mesh
+    as a kernel's context states it (`options.price_context`'s `provenance`, `kernel_context`'s), two as a
+    program's price does, whose XLA compile tunes on an attached GPU alone. A kernel's context stated where
+    each device ran, so a parent on its own GPUs named every kernel its workers lowered apart from theirs,
+    and lowered each again."""
+    from dew.nn.kernels import options
+
+    parent = kc._device("sm90")
+    rebuilt = lowering_workers.Placement.of((parent, frozenset())).mesh()
+    attached = types.SimpleNamespace(empty=False, shape=parent.shape, axis_types=parent.axis_types,
+                                     devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
+    assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
+    assert options._price_mesh(attached) != options._price_mesh(rebuilt)
+
+
+_PRICED_AFTER = """
+import json, sys
+if sys.argv[1] == "pallas first":
+    from jax.experimental import pallas
+import dew._cache
+from jax.experimental import pallas
+from dew.nn.kernels import options
+print(json.dumps(repr(options.price_context())))
+"""
+
+
+def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_imported_first():
+    """The context a kernel is named in (`options.price_states`) in a process that imported Pallas before
+    Dew, whose states JAX placed before Dew's contexts, and in one that imported it after, as a lowering
+    worker does: one context. Each state read by its place, every kernel a worker lowered for a parent that
+    imported Pallas first was named apart from its parent's and lowered again (a cold MLA step's 42)."""
+    first, after = (fresh(_PRICED_AFTER, order) for order in ("pallas first", "dew first"))
+    assert first == after != "None"
+
+
+@COMPILES_ON_CPU
+def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
+    """A Pallas Triton launch (a row norm's, `norm_swiglu.rms_norm`) lowered within a lowering worker's hold
+    (`kept_lowerings.holding`) asks the worker's provider for its lowerings, as a Mosaic GPU launch does, so
+    the worker sends them back: held for Mosaic GPU's alone, they asked its process's own provider, which sent
+    none, and its parent lowered each again (a cold MLA step's row norms, forward and backward)."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.templates import kept_lowerings
+
+    asked: list[str] = []
+
+    def plain(rows, scale):
+        wide = rows.astype(jnp.float32)
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6)
+        return (normed * scale).astype(rows.dtype)
+
+    class Asked(kept_lowerings.PallasLowerings):
+        def lookup(self, request):
+            asked.append(type(request).__module__)
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90")[:1], ("data",))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rows = jax.ShapeDtypeStruct((88, 1000), jnp.bfloat16, sharding=placed)
+    scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=placed)
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
+          kept_lowerings.holding(Asked(None, report.kernel_identity))):
+        jax.jit(lambda rows, scale: norm_swiglu.rms_norm(rows, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                         after_cast=False, portable=plain)
+                ).trace(rows, scale).lower()
+    assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
 
 
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():

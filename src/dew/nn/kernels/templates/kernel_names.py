@@ -80,7 +80,7 @@ def _said_twice(took: str, context: "PriceContext | None") -> None:
     if first is None or context is None:
         _log.debug("kernel %s named from two contexts, one unstated: kept by none", took)
         return
-    # Each JAX state by its place and name (several share one: every user context's is "user_context"),
+    # Each JAX state by its place and name (`options.price_states`: another library's contexts share one),
     # each other part whole: the first's and this one's, where they differ.
     pairs = [*((f"{at}:{name}", (before, after)) for at, ((name, before), (_, after))
                in enumerate(zip(first.jax_states, context.jax_states, strict=False))),

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import functools
+import dataclasses
 from collections.abc import Mapping
 
 import jax
@@ -21,13 +21,13 @@ from dew.nn.copies import read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
 from dew.nn.flops import MissingFlopsCount, projection_flops
 from dew.nn.gated_mlp import named_gated_product
-from dew.nn.kernels import projections
 from dew.nn.kernels.formats import NvFp4
 from dew.nn.moe import (
     Projected,
     Routes,
     admitted_amax,
     chosen_experts,
+    delayed_scales,
     expert_compute_dtype,
     expert_dispatch,
     expert_projection,
@@ -50,6 +50,43 @@ FUSED_EXPERT_AXES: Mapping[str, LogicalAxes] = {
     "down_proj_bias": ("exp", "embed"),
 }
 """The fused expert leaves' axes, in the order `GptOssExperts` creates them."""
+
+
+@dataclasses.dataclass(frozen=True)
+class GptOssProjection:
+    """`GptOssExperts`' projections of its dispatched rows (`moe.expert_dispatch`'s `project`), a record of
+    what they read, so the dispatch's span keys every layer's alike (`moe.ExpertProjection`, row 16953): its
+    grouped products' implementation and precision, the compute dtype, and which of its two banks hold a
+    delayed-scaling NVFP4 history (row 12721), whose tensor scales the parameters it is handed hold after its
+    banks and biases."""
+
+    implementation: str
+    precision: PrecisionLike
+    dtype: Dtype
+    delayed: tuple[bool, bool]
+
+    def __call__(self, tokens: jax.Array, sizes: jax.Array, _expert_ids: jax.Array,
+                 parameters: tuple) -> Projected:
+        # Each bias is added to its expert's rows' sums before their one rounding (`expert_projection`);
+        # a slot of no expert, past the routed rows, comes back zero from the dispatch. Each bank holding a
+        # delayed-scaling NVFP4 history quantizes at its scale.
+        gate_up, gate_bias, down, down_bias, *held = parameters
+        scales = iter(held)
+        gate_scale, down_scale = (next(scales) if delayed else None for delayed in self.delayed)
+        projected = jnp.asarray(expert_projection(
+            tokens, gate_up, sizes, self.dtype, self.implementation, self.precision, bias=gate_bias,
+            tensor_scale=gate_scale))
+        # The dense MLP's residual names, the interleaved gate and up one product as a packed MLP's
+        # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS).
+        projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
+        gate, up = swiglu_clamped(projected[..., ::2], projected[..., 1::2], 7.0)
+        activated = named_gated_product((up + 1) * quick_gelu(gate))
+        output = jnp.asarray(expert_projection(
+            activated, down, sizes, self.dtype, self.implementation, self.precision, bias=down_bias,
+            tensor_scale=down_scale))
+        observed = tuple(admitted_amax(rows, sizes, self.dtype)
+                         for rows, delayed in zip((tokens, activated), self.delayed, strict=True) if delayed)
+        return checkpoint_name(output, Residual.DOWN_PROJ), observed
 
 
 class GptOssExperts(nn.Module):
@@ -111,12 +148,14 @@ class GptOssExperts(nn.Module):
                               for name, bank, shape in (
                                   ("gate_up_proj", gate_up, (self.hidden_size, 2 * self.intermediate_size)),
                                   ("down_proj", down, (self.intermediate_size, self.hidden_size))))
-        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`).
-        axes = tuple(leaf for parameter, named in zip(parameters, FUSED_EXPERT_AXES.values(), strict=True)
-                     for leaf in quantization.expert_leaf_axes(parameter, named))
+        scales = delayed_scales(histories)
+        # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
+        axes = (*(leaf for parameter, named in zip(parameters, FUSED_EXPERT_AXES.values(), strict=True)
+                  for leaf in quantization.expert_leaf_axes(parameter, named)), *((),) * len(scales))
+        project = GptOssProjection(self.implementation, self.precision, compute_dtype,
+                                   (histories[0] is not None, histories[1] is not None))
         slots, observed = expert_dispatch(
-            functools.partial(self._project, dtype=compute_dtype, histories=histories),
-            x.astype(compute_dtype), indices, parameters, axes,
+            project, x.astype(compute_dtype), indices, (*parameters, *scales), axes,
             num_experts=self.num_local_experts,
             dispatch=self.dispatch, output_dtype=compute_dtype, initializing=self.is_initializing(),
             capacity_factor=self.capacity_factor)
@@ -126,31 +165,6 @@ class GptOssExperts(nn.Module):
         for name, amax in zip(held, observed, strict=True):
             noted_amax(self, name, amax)
         return jnp.sum(slots * weights[..., None], axis=-2)
-
-    def _project(self, tokens: jax.Array, sizes: jax.Array, _expert_ids: jax.Array,
-                 parameters: tuple[jax.Array | NvFp4, jax.Array, jax.Array | NvFp4, jax.Array], *,
-                 dtype: Dtype, histories: tuple) -> Projected:
-        # Each bias is added to its expert's rows' sums before their one rounding (`expert_projection`);
-        # a slot of no expert, past the routed rows, comes back zero from the dispatch. Each bank holding a
-        # delayed-scaling NVFP4 history quantizes at its scale (row 12721).
-        gate_up, gate_bias, down, down_bias = parameters
-        gate_scale, down_scale = (None if history is None else projections.delayed_tensor_scale(history.value)
-                                  for history in histories)
-        projected = jnp.asarray(expert_projection(
-            tokens, gate_up, sizes, dtype, self.implementation, self.precision, bias=gate_bias,
-            tensor_scale=gate_scale))
-        # The dense MLP's residual names, the interleaved gate and up one product as a packed MLP's
-        # (mlp.py), so one remat policy covers every MLP (residuals.RESIDUALS).
-        projected = checkpoint_name(checkpoint_name(projected, Residual.GATE_PROJ), Residual.UP_PROJ)
-        gate, up = swiglu_clamped(projected[..., ::2], projected[..., 1::2], 7.0)
-        activated = named_gated_product((up + 1) * quick_gelu(gate))
-        output = jnp.asarray(expert_projection(
-            activated, down, sizes, dtype, self.implementation, self.precision, bias=down_bias,
-            tensor_scale=down_scale))
-        observed = tuple(admitted_amax(rows, sizes, dtype)
-                         for rows, history in ((tokens, histories[0]), (activated, histories[1]))
-                         if history is not None)
-        return checkpoint_name(output, Residual.DOWN_PROJ), observed
 
 
 class GptOssMLP(nn.Module):

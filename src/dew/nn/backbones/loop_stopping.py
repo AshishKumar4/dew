@@ -1,10 +1,12 @@
 """A loop's stops (`RowStop`): which tokens of an inference call stop its passes at an exit threshold's gate,
-and after which pass. One schedule runs a stop for every driver of passes (`Stopping`, the standard loop's
-`looping._Passes.stopping`), each handing it only its pass, its exit and what follows each pass; what the
-stop leaves (`Stopped`) is handed on by `stopped_on`. A stopping pass runs over the batch rows still looping
-alone where its call allows (`compactable`, `compacted`). A pass is skipped, or run over one bucket of rows,
-under a switch whose branches' sows agree (`sown_switch`), the switch a count of passes given per call skips
-its passes by too (`looping._Passes.counted_step`).
+and after which pass, by the gate's distribution of exits over the passes (`exit_log_distribution`), which
+its training objective weighs the passes by (`looping.exit_objective`). One schedule runs a stop for every
+driver of passes (`Stopping`, the standard loop's `looping._Passes.stopping`), each handing it only its pass,
+its exit and what follows each pass; what the stop leaves (`Stopped`) is handed on by `stopped_on`. A
+stopping pass runs over the batch rows still looping alone where its call allows (`compactable`,
+`compacted`). A pass is skipped, or run over one bucket of rows, under a switch whose branches' sows agree
+(`sown_switch`), the switch a count of passes given per call skips its passes by too
+(`looping._Passes.counted_step`).
 
 The drivers keep their callbacks and their caches and publications; the stop's state, its policy and the
 rows it compacts are this module's.
@@ -15,7 +17,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 from collections.abc import Callable, Mapping, Sequence
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -26,11 +28,15 @@ from jax.sharding import NamedSharding
 
 from dew.batch import Coordinates
 
+from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES
+
+if TYPE_CHECKING:
+    from .decoder_stack import Loop
 
 NEVER_EXITS = -1e4
 """The exit-gate logit a pass that did not run exits by: one a call's count left unrun
-(`looping.never_exiting`), or one a stop skipped (`Stopping.passes`). Its chance of exiting, `sigmoid` of
+(`never_exiting`), or one a stop skipped (`Stopping.passes`). Its chance of exiting, `sigmoid` of
 it, rounds to zero in every float a gate computes in, and so does its share of every later pass's log
 survival, so its loss and entropy terms weigh nothing and stay finite."""
 
@@ -51,7 +57,7 @@ class RowStop:
     whose count from 1 is in `after`, `rule` maps the exits read so far, in pass order (`PassExit`, whole;
     one a stop skipped, every token stopped, a zero state that never exits), the last the one just read,
     to the tokens that have stopped `[B, S]` bool. A `slotted` rule (a loop's own threshold's,
-    `looping._gate_stop`) maps one exit for each pass but the last instead, each its gate logit alone
+    `gate_stop`) maps one exit for each pass but the last instead, each its gate logit alone
     (no states; `NEVER_EXITS` where the stop has not read it), then the exit just read, whole: one tree at
     every pass, which a scan of the passes hands it (`Stopping.rolls`). The tokens stopped: a row's
     together where it stops rows (a row's exit gate, `Loop.exit_by='row'`: a decision's rows, each a
@@ -60,7 +66,7 @@ class RowStop:
     real token has not stopped, and under a row-wise stop in scoring over the batch rows still looping
     alone (`compacted`). A training step, a cached call, an initialization and a call collecting every
     pass's exit run every pass (`looping.run_loop`). A loop under an exit threshold stops at its gate's
-    (`looping._gate_stop`)."""
+    (`gate_stop`)."""
 
     rule: Callable[[Sequence[PassExit]], jax.Array]
     after: frozenset[int]
@@ -70,6 +76,69 @@ class RowStop:
         if not self.after or min(self.after) < 1:
             raise ValueError(f"a stop reads the exit after a pass, counted from 1, not after "
                              f"{sorted(self.after)}")
+
+
+def exit_log_distribution(logits: Sequence[jax.Array]) -> jax.Array:
+    """The log of each token's probability of exiting at each pass `[passes, B, S]`, from every pass's
+    exit-gate logit `[B, S, 1]`: a pass's its hazard `sigmoid(logit)` times the chance no pass before it
+    exited, the last pass's that chance after them all, its own logit read for nothing (Ouro's exit pdf,
+    OuroForCausalLM.forward). Summed from the logits' log-sigmoids in at least fp32, so a hazard that
+    rounds to one leaves the passes after it a finite log probability, whose gradient stays finite,
+    where the probability's own log would be log 0; a loop of one pass exits there surely."""
+    hazards = jnp.stack(logits)[:-1, ..., 0].astype(at_least_fp32(logits[0].dtype))
+    kept = jnp.cumsum(-softplus(hazards), axis=0)
+    before = jnp.concatenate([jnp.zeros_like(logits[0][None, ..., 0], kept.dtype), kept])
+    return before + jnp.concatenate([-softplus(-hazards), jnp.zeros_like(before[:1])])
+
+
+def never_exiting(logits: Sequence[jax.Array], ran: Sequence[jax.Array | bool]) -> tuple[jax.Array, ...]:
+    """Every pass's exit-gate `logits` (`Looped.exit_passes`), each earlier pass's at `NEVER_EXITS` where it
+    did not run (`ran`, a count of passes given per call, `looping.run_loop`'s `passes`): its share the last
+    pass's, the pass the count stops at. A gate's last logit, the stack's own output's, is that pass's,
+    which always runs."""
+    if not logits or all(each is True for each in ran):
+        return tuple(logits)
+    if len(logits) - len(ran) not in (0, 1):
+        raise ValueError(f"{len(logits)} exit-gate logits for {len(ran)} passes' exits")
+    return (*(jnp.where(valid, logit, jnp.asarray(NEVER_EXITS, logit.dtype))
+              for logit, valid in zip(logits[:len(ran)], ran, strict=True)), *logits[len(ran):])
+
+
+def exit_choice(logits: Sequence[jax.Array], threshold: float) -> jax.Array:
+    """The pass each token exits at under `threshold` (`Loop.exit_threshold`), from the exit-gate logits
+    of every pass before the last: the first whose cumulative exit probability
+    (`exit_log_distribution`) reaches it (`reached`), the last pass (`len(logits)`) where none before it does
+    (OuroForCausalLM.forward's `exit_threshold`). Each pass's reach is read from its own and the earlier
+    passes' logits alone, as a loop stopping its passes reads it (`looping._Passes.stopping`)."""
+    choice = jnp.full(logits[0].shape[:-1], len(logits))
+    for index in reversed(range(len(logits))):
+        choice = jnp.where(reached(logits[:index + 1], threshold), index, choice)
+    return choice
+
+
+def reached(logits: Sequence[jax.Array], threshold: float) -> jax.Array:
+    """Whether each token's cumulative exit probability through the last pass of `logits` (each earlier
+    pass's and its own exit-gate logit) reaches `threshold`: its chance of exiting at one of them
+    (`exit_log_distribution`, the pass after them read for nothing), summed."""
+    chances = jnp.exp(exit_log_distribution([*logits, logits[-1]]))
+    return jnp.sum(chances[:-1], axis=0) >= threshold
+
+
+def gate_stop(loop: Loop) -> RowStop:
+    """The stop a loop under an exit threshold runs at (`Loop.exit_threshold`): after every pass but the
+    last, the tokens whose cumulative exit probability through it reaches the threshold (`reached`, as
+    `exit_choice` reads it), a row's alike where its gate pools the row (`Loop.exit_by='row'`)."""
+    assert loop.exit_threshold is not None, "a gate stops at its threshold"
+    return RowStop(functools.partial(_gate_reached, threshold=loop.exit_threshold),
+                   frozenset(range(1, loop.steps)), slotted=True)
+
+
+def _gate_reached(exits: Sequence[PassExit], *, threshold: float) -> jax.Array:
+    logits = []
+    for held in exits:
+        assert held.logit is not None, "a gate's stop reads each exit's gate logit"
+        logits.append(held.logit)
+    return reached(logits, threshold)
 
 
 class Stopped(NamedTuple):

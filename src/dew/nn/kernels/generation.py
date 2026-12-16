@@ -30,6 +30,7 @@ from dew.nn.kernels.targets import (
     architecture,
     capability,
     shared_budget,
+    sku_target,
     tpu,
 )
 
@@ -107,8 +108,13 @@ def as_target(target: GpuTarget) -> contextlib.AbstractContextManager:
     """Within the block, the GPU in effect is `target` (`assumed` of it, where it is not the one in effect
     already): what a model asked for a given target reads, whatever target the call is made under (a
     register model's, `resources.register_model`; a launch's register proposal, `templates.base.Template`,
-    rows 11987 and 12000)."""
-    return contextlib.nullcontext() if target == gpu_target() else assumed(target)
+    rows 11987 and 12000), in the modes the call is made in (an assumption's `interpreted` and `portable`,
+    which a launch's price and its kernels' identity read)."""
+    if target == gpu_target():
+        return contextlib.nullcontext()
+    found = assumption()
+    return assumed(target, interpreted=found is not None and found.interpreted,
+                   portable=found is not None and found.portable)
 
 
 def _cross_compiled(value: Assumption | None) -> contextlib.AbstractContextManager:
@@ -330,6 +336,8 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         return _resolved(device, device_generation(), real)
     if identifier in TARGETS:
         return TARGETS[identifier]
+    if (sku := sku_target(identifier)) is not None:
+        return sku
     for target in TARGETS.values():
         if identifier.lower() in target.aliases:
             return target
@@ -691,7 +699,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         thread_registers=resources and resources.thread_registers,
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
-        dense_peaks=MappingProxyType(dict(target._part(target.dense_peaks) or {})),
+        dense_peaks=MappingProxyType(dict(target.peaks)),
         instruction_families=target.architecture.issuers,
         bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
 

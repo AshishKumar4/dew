@@ -290,15 +290,31 @@ def test_a_stream_ending_past_a_recovery_save_ranks_it_by_every_suites_published
     assert (Checkpoints(str(tmp_path / "run")).best, path.exists()) == (None, True)
 
 
+def test_a_runs_implicit_best_is_kept_as_its_model_alone_once_past_its_latest(tmp_path):
+    """A run of no `best` policy ranks its saves by its validation loss and keeps its best step, once no
+    longer among its latest, as its model alone (`kind="weights"`), as `restore_best` and an export read it:
+    a resume reads the latest whole state, so `Keep(latest=1)` holds one optimizer state, not a second beside
+    the best's."""
+    from dew.checkpoints import Keep
+
+    run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
+                  checkpoints=Checkpoints(str(tmp_path / "run"), keep=Keep(latest=1)))
+    # Its weight (0.2, 0.36, 0.488, 0.59, 0.67 at steps 1 to 5) is nearest validation's 0.5 at step 3.
+    run.fit(dataset(train=Training), steps=5, checkpoint_every=1, eval_every=1, log_every=1,
+            validation=two_suites())
+    kept = sorted((record.step, record.kind) for record in Checkpoints(str(tmp_path / "run")).kept())
+    assert kept == [(3, "weights"), (5, "state")], kept
+
+
 def test_a_step_a_stream_ends_past_is_kept_as_its_published_ranking_keeps_it(tmp_path):
-    """A published ranking protects the whole state even when a cadence keeps only weights."""
+    """A published ranking of the whole state protects it even when a cadence keeps only weights."""
     from dew.checkpoints import Keep
 
     keep = Keep(latest=0, every=2, weights_only=True)
     run = Trainer(Overfit(), optax.sgd(0.1), key=jax.random.key(0),
                   checkpoints=Checkpoints(str(tmp_path / "run"), keep=keep))
     run.fit(dataset(train=Ending), steps=5, checkpoint_every=2, eval_every=None, log_every=1,
-            validation=two_suites())
+            validation=two_suites(), best=Best("near/loss", mode="min"))
     (kept,) = Checkpoints(str(tmp_path / "run")).kept()
     assert (kept.step, kept.kind, kept.ranked_by) == (2, "state", "near/loss")
 

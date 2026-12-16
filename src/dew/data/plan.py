@@ -378,6 +378,18 @@ class StepIdentity:
         return {name: value for name, value in self.record().items() if name != "modules"}
 
 
+def _statement_legacy() -> Literal["whole", "shared"] | None:
+    """How `dew._stated.stated` writes a value under the plan version in force (`rule_in_force`):
+    expanded JSON before `SHARED` (18), legacy `dew._canonical.canonical` JSON under `SHARED`, and
+    Rime's canonical digest under `CANONICAL` (19) and later."""
+    version = rule_in_force()
+    if version < SHARED:
+        return "whole"
+    if version < CANONICAL:
+        return "shared"
+    return None
+
+
 def _code_digest(holder: Callable | type) -> str | Unestablished:
     """The digest of the code `holder`, a function or a class of the user's (`_held`), runs, as the one
     statement of a user's code states it (`dew._stated.stated`, which a traced program's identity reads
@@ -386,9 +398,9 @@ def _code_digest(holder: Callable | type) -> str | Unestablished:
     leaves it as it was (row 5862); where that reaches a value no statement holds, the refusal
     (`Unestablished`)."""
     try:
-        # Under a plan before `SHARED`, written whole, as the digest its positions hold was.
+        # Match the statement encoding of the plan version in force so earlier positions resume exactly.
         reached = stated(holder, f"the data step code {holder.__module__}.{holder.__qualname__}",
-                         whole=rule_in_force() < SHARED)
+                         legacy=_statement_legacy())
     except Unestablished as refusal:
         return refusal
     return hashlib.sha256(json.dumps(reached, sort_keys=True).encode()).hexdigest()
@@ -511,7 +523,7 @@ def structured(value) -> JSON:
 _RULE: contextvars.ContextVar[int] = contextvars.ContextVar("dew.data.plan._RULE")
 """The plan version whose field rule `structured` describes a generated instance by, where one is set: an
 earlier one's, as a plan rebuilt under it reads a position saved under it (`described_under`); this Dew's
-(`SHARED`) otherwise."""
+(`CANONICAL`) otherwise."""
 
 
 @contextlib.contextmanager
@@ -646,7 +658,10 @@ def _described(walk: _Described, value) -> tuple[JSON, bool]:
             from dew.algebra import terms  # read where called, as `dew._stated` reads it
 
             dtype, bits = terms.held_bits(value)
-            return {"array": content_fingerprint(bits).hex(), "key": stated(dtype, "a step's key type")}, True
+            return {
+                "array": content_fingerprint(bits).hex(),
+                "key": stated(dtype, "a step's key type", legacy=_statement_legacy()),
+            }, True
         case np.ndarray() | jax.Array():
             return {"array": content_fingerprint(np.asarray(value)).hex()}, True
         case np.generic():
@@ -1083,12 +1098,18 @@ whose lengths only its files' schema states (a raw Parquet store's) opens no fil
 packs none (row 9009); 16 recorded every store's that stated them."""
 
 SHARED = 18
-"""The plan version this Dew records: `ASKED`'s record, each part of a step's description described once and
+"""A plan version this Dew reads too: `ASKED`'s record, each part of a step's description described once and
 one met again, within itself too, a reference to the first (`structured`, `dew._canonical.canonical`), so a
 description is as long as its distinct parts; 17 described each part wherever it was met
 (`_Described.expanded`), a step's equal parts (a normalizer's equal mean and deviation) twice."""
 
-PLAN_VERSIONS = (STRUCTURED, REFERENCED, DECIDED, ASKED, SHARED)
+CANONICAL = 19
+"""The plan version this Dew records: `SHARED`'s record, with external step reached code (`_code_digest`)
+and typed PRNG key implementations (`dew._stated.stated`) stated by Rime's versioned canonical digest
+(`canon:v4:...`), where 18 stated them through `dew._canonical.canonical` JSON and plans before 18
+wrote them whole (`dew._canonical.whole`)."""
+
+PLAN_VERSIONS = (STRUCTURED, REFERENCED, DECIDED, ASKED, SHARED, CANONICAL)
 """The versions this Dew reads a plan of, the latest the one every plan records and every read reads by
 (`read_by`): the current one and those before it, whose records differ, read by a plan rebuilt under their
 field rule (`Plan.under`). A run saved under an earlier
@@ -1169,7 +1190,7 @@ class Plan:
 
     def under(self, version: int) -> Plan:
         """This plan as a plan of `version` described its steps (`described_under`, `rebuilt`), to be read
-        within that rule: itself where `version` is this Dew's (`SHARED`) or it holds no rebuild (one
+        within that rule: itself where `version` is this Dew's (`CANONICAL`) or it holds no rebuild (one
         rebuilt under an earlier rule holds none, `rule_in_force`)."""
         if version >= PLAN_VERSIONS[-1] or self.rebuilt is None:
             return self

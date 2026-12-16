@@ -43,6 +43,66 @@ def test_a_regions_price_reads_its_declared_precision_and_every_bank_of_its_matr
     assert found.fused_seconds >= 4 * 4096 * 4096 * 2 / rate, found
 
 
+def _gated(x, w, up):
+    """A gated product's region: the product's logistic gate times its side's rows."""
+    product = fused_gemm.product(x, w, out_dtype=jnp.float32)
+    return (product * jax.nn.sigmoid(product) * up.astype(jnp.float32)).astype(jnp.bfloat16)
+
+
+def _residual(rows, w, residual):
+    """A projection's region adding its residual stream, through a call of its own."""
+    added = jax.jit(lambda product, residual: product + residual.astype(jnp.float32))
+    return added(fused_gemm.product(rows, w, out_dtype=jnp.float32), residual).astype(jnp.bfloat16)
+
+
+@COMPILES_ON_CPU
+def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
+    """Six fused regions, gated products and residual projections of six widths, certified beside their trace
+    on a compile-only sm90: each launch past a block's first few (`lowering_workers.STARTING`), its epilogue
+    among it, ships to a lowering worker (`templates.lowering_workers`), the epilogue carried as its
+    consumer's flat program (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every
+    kernel the workers lowered under its own key, lowering none here again (`unshared`). Each epilogue was a
+    closure over its program, which no pickle carries: a cold step lowered every such launch on its own
+    thread."""
+    import kernel_compile as kc
+
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates import report
+
+    widths = (512, 640, 768, 896, 1024, 1152)
+
+    def regions(x, *operands):
+        return [fused_gemm.fused(_gated if at % 2 else _residual, x, w, side)
+                for at, (w, side) in enumerate(zip(operands[::2], operands[1::2], strict=True))]
+
+    mesh = kc._device("sm90")
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    shapes = ((4096, 1024), *(shape for width in widths for shape in ((1024, width), (4096, width))))
+    operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in shapes)
+    told: dict[str, int] = {}
+
+    def heard(event, *args, **kwargs):
+        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
+            name = event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]
+            told[name] = told.get(name, 0) + 1
+
+    jax.monitoring.register_event_listener(heard)
+    try:
+        with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
+              kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
+              report.certifying_aside(), tuning.seen() as seen):
+            jax.jit(regions).trace(*operands)
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
+    epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
+                 if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert len(epilogues) == len(widths) and all(epilogue is not None for epilogue in epilogues), epilogues
+    assert told.get("workers/shipped", 0) >= 3, told
+    assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, told
+    missed = ("workers/unshipped", "workers/failed", "lowerings/unshared")
+    assert not any(told.get(each) for each in missed), told
+
+
 @COMPILES_ON_CPU
 def test_a_dense_launch_is_priced_and_routed_on_a_compile_only_gpu():
     """`fused_gemm.launch_seconds` and `gemm.side_by_side` ask of a dense product's launch by its operands'
@@ -151,7 +211,7 @@ def test_a_launchs_seconds_price_its_hooks_special_functions_its_prologues_once_
     tile walks (256 columns a tile) at the device's special-function rate; a logistic epilogue at least one
     a value it stores (`MosaicGmm._hook_seconds`). Priced at none, the fusion took the prologue in and the
     launch ran 920 us, bound by its special functions."""
-    from dew.nn.kernels.templates import cost
+    from dew._rime import facts as cost
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     rows, depth, width, bf16 = 24576, 256, 8192, jnp.dtype(jnp.bfloat16)

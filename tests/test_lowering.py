@@ -133,6 +133,78 @@ def test_a_steps_kernel_report_names_its_launches_and_the_flop_count_sizes_them_
     assert flops.model == sum(entry["calls"] for entry in templated) * GMM
 
 
+@pytest.mark.parametrize("generation", ["sm80", "sm90"])
+def test_a_norms_triton_launches_state_their_work_and_the_flop_count_sizes_them(generation):
+    """A residual stream's RMSNorm over rows no warpgroup's tile divides (200 wide: a masked Triton launch),
+    its gradient lowered for the GPU: its forward and backward launches state the work they do, no matrix
+    product, so the kernel report reads each at no FLOPs and the step's FLOP count sizes every launch (a
+    Triton call stated no estimate, the fork's Pallas-Triton lowering dropping it: an H100 hybrid step counted
+    its 710 norm launches unsized)."""
+    loss, shapes = _norm_step(64, width=200)
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
+    with assumed(generation), jax.sharding.use_abstract_mesh(mesh), routes() as found:
+        lowered = jax.jit(jax.grad(loss)).trace(*shapes).lower(lowering_platforms=("cuda",))
+    record = kernel_report(found, lowered).record()
+    normed = [entry for entry in record["launches"] if entry["name"].startswith("rms_norm")]
+    assert normed and all(entry["kind"] == "triton" and entry["flops"] == 0 for entry in normed), normed
+    counted = instrumentation.hlo_flops(lowered.as_text(dialect="hlo"))
+    assert counted is not None and counted.unsized == 0 == record["unsized"], (counted, record["unsized"])
+
+
+def _stated_doubled():
+    """A Pallas-Triton launch (`launches.pallas_call`) stating its cost, 7 FLOPs a call."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import triton as pltriton
+
+    from dew.nn.kernels import launches
+
+    def kernel(source, out):
+        out[...] = source[...] * 2
+
+    return launches.pallas_call(
+        kernel, name="stated", out_shape=jax.ShapeDtypeStruct((16, 128), jnp.float32),
+        compiler_params=pltriton.CompilerParams(),
+        cost_estimate=pl.CostEstimate(flops=7, transcendentals=0, bytes_accessed=0))
+
+
+def _stated_counts(function, generation: str, *shapes) -> tuple[list[dict], instrumentation.StepFlops | None]:
+    """`function` lowered for the GPU over `shapes` on `generation`: the kernel report's entries of its stated
+    launches (`_stated_doubled`'s), and the step's FLOP count."""
+    mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ("data",)), generation)
+    with assumed(generation), jax.sharding.use_abstract_mesh(mesh), routes() as found:
+        lowered = jax.jit(function).trace(*shapes).lower(lowering_platforms=("cuda",))
+    stated = [entry for entry in kernel_report(found, lowered).record()["launches"]
+              if entry["name"].startswith("stated")]
+    return stated, instrumentation.hlo_flops(lowered.as_text(dialect="hlo"))
+
+
+@pytest.mark.parametrize("generation", ["sm80", "sm90"])
+def test_a_triton_launch_states_its_estimate_as_its_vmap_scales_it(generation):
+    """A Pallas-Triton launch stating its cost (7 FLOPs a call), vmapped over 3 rows, lowered for the GPU: its
+    call states 21 (its backend config's `cost_estimate_json`), the estimate as Pallas's batching scales it,
+    which the kernel report and the step's FLOP count read (one stated before the vmap would read 7)."""
+    (stated,), counted = _stated_counts(jax.vmap(_stated_doubled()), generation,
+                                        jax.ShapeDtypeStruct((3, 16, 128), jnp.float32))
+    assert (stated["kind"], stated["flops"]) == ("triton", 21), stated
+    assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
+
+
+@pytest.mark.parametrize("generation", ["sm80", "sm90"])
+def test_a_switch_over_triton_launches_counts_its_costliest_branch(generation):
+    """A switch whose index a run alone knows, over a stated Triton launch (7 FLOPs) and three of it in turn:
+    the kernel report counts its costliest branch, 21, as the step's FLOP count does, reading Triton's
+    statements as Mosaic GPU's to weigh its branches (each priced at none, the first was counted, 7)."""
+    doubled = _stated_doubled()
+
+    def switched(index, source):
+        return jax.lax.switch(index, (doubled, lambda held: doubled(doubled(doubled(held)))), source)
+
+    stated, counted = _stated_counts(switched, generation, jax.ShapeDtypeStruct((), jnp.int32),
+                                     jax.ShapeDtypeStruct((16, 128), jnp.float32))
+    assert sum(entry["flops"] for entry in stated) == 21, stated
+    assert counted is not None and (counted.hardware, counted.unsized) == (21, 0), counted
+
+
 def test_a_kernel_is_named_from_its_location_wherever_the_location_nests_the_name():
     """A Mosaic GPU call's kernel name and launch (`lowered._kernel_name`) from its location's name stack
     wherever the location nests it: its own, a call site's callee's, a fused location's part (a rewrite

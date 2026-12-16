@@ -9,6 +9,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import importlib
 import inspect
 import json
 import logging
@@ -49,44 +50,48 @@ def _kind(request) -> str:
 
 
 _HELD: list["PallasLowerings"] = []
-"""The provider a lowering worker gives Mosaic GPU's lowerings while it lowers a launch (`holding`), which an
-install meanwhile leaves them: the launch's trace installs its process's own at its first kernel
+"""The provider a lowering worker gives JAX's lowerings while it lowers a launch (`holding`), which an install
+meanwhile leaves them: the launch's trace installs its process's own at its first kernel
 (`dew._cache.keep_lowerings`), which took every lowering the worker made from it, none sent back."""
 
 _HOLDING = threading.Lock()
 """`_HELD`'s guard, held as a provider is given or installed, so none is given past a hold."""
 
 
+def _asking() -> tuple:
+    """The modules of JAX's lowerings that ask a provider (`_PROVIDERS`): Mosaic GPU's and Pallas Triton's."""
+    return tuple(importlib.import_module(module) for module in _PROVIDERS.values())
+
+
 def install(directory: str | None, *, identity: Callable[[str], str | None]) -> None:
     """Give each of JAX's lowerings that asks one (`_PROVIDERS`) the provider for this process's current cache
     directory, or its memory alone where none is named (`dew._cache.lowering_store`, the one registration):
-    one, its lowerings of every kind held alike, Mosaic GPU's past a lowering worker's hold (`holding`)."""
-    from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
-    from jax._src.pallas.triton import lowering_provider as triton
-
+    one, its lowerings of every kind held alike, past a lowering worker's hold (`holding`)."""
     provider = PallasLowerings(directory, identity)
     with _HOLDING:
         _INSTALLED[:] = [provider]
-        mosaic_gpu.set_provider(_HELD[-1] if _HELD else provider)
-        triton.set_provider(provider)
+        for asking in _asking():
+            asking.set_provider(_HELD[-1] if _HELD else provider)
 
 
 @contextlib.contextmanager
 def holding(provider: "PallasLowerings") -> Iterator[None]:
-    """Within the block, Mosaic GPU's lowerings ask `provider` (a lowering worker's), whatever this process
-    installs meanwhile (`install`); after it, the provider installed last, or the one given before where none
-    is."""
-    from jax._src.pallas.mosaic_gpu import lowering_provider as mosaic_gpu
-
+    """Within the block, each of JAX's lowerings that asks one (`_PROVIDERS`: Mosaic GPU's and Pallas
+    Triton's) asks `provider` (a lowering worker's), whatever this process installs meanwhile (`install`);
+    after it, the provider installed last, or the one given before where none is. Held for Mosaic GPU's alone,
+    a worker's Triton lowerings asked its process's own provider, which sent none back, and its parent lowered
+    each again (a cold MLA step's row norms, forward and backward)."""
+    asked = _asking()
     with _HOLDING:
         _HELD.append(provider)
-        previous = mosaic_gpu.set_provider(provider)
+        previous = [asking.set_provider(provider) for asking in asked]
     try:
         yield
     finally:
         with _HOLDING:
             _HELD.remove(provider)
-            mosaic_gpu.set_provider(_HELD[-1] if _HELD else _INSTALLED[0] if _INSTALLED else previous)
+            for asking, before in zip(asked, previous, strict=True):
+                asking.set_provider(_HELD[-1] if _HELD else _INSTALLED[0] if _INSTALLED else before)
 
 
 def installed_directory() -> str | None:
@@ -202,9 +207,14 @@ def hooked_program(body) -> tuple[str, bool]:
     """The actual program beside the launch's fixed-tile key. An identity-only parameter or
     callback can still have a display name, but authorizes no lowering or emission reuse. Held by its body
     either way: a local one's identities are its body's, alive while it is (each naming of its kernel
-    rekeyed it)."""
+    rekeyed it). Its values by their types but their placements (`terms.unplaced`): a body runs on each
+    device whatever mesh its values' types name, and a lowering worker typing a carried literal under no mesh
+    named a fused epilogue's kernel apart from its parent's, which typed it under its manual one."""
+    from dew.algebra import terms
+
     if (found := _PROGRAMS.get(body)) is None:
-        key, portable = _hook_key(body)
+        with terms.unplaced():
+            key, portable = _hook_key(body)
         found = _PROGRAMS[body] = hashlib.sha256(repr(key).encode()).hexdigest(), portable
     return found
 
@@ -277,7 +287,8 @@ def _local(key, why: str, eqn) -> tuple[Hashable, bool]:
     return terms.opaque(key), False
 
 
-_AXES: contextvars.ContextVar[dict[int, int] | None] = contextvars.ContextVar("hooked_axes", default=None)
+_AXES: contextvars.ContextVar[dict[int, int] | None] = _cache.outside_pricing(
+    contextvars.ContextVar("hooked_axes", default=None))
 """The mesh axes a hook's body binds by a bare object, by its identity, as `_hook_key` states them: each
 numbered in the order its programs bind them, the slot every use of it (an `axis_index`) is stated by."""
 

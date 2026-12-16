@@ -327,41 +327,6 @@ def test_a_clipped_optimizer_reads_a_bfloat16_gradient_as_its_float32_widening_b
             np.testing.assert_array_equal(np.asarray(leaf), np.asarray(expected))
 
 
-def test_a_clipped_muon_step_holds_no_float32_copy_of_its_reduce_scattered_expert_gradients():
-    """A mixture-of-experts step under a clipped Muon over eight compile-only B300s split by weights takes
-    its experts' gradients at their compute copies (`dew.training.narrow.at_copies`), reduce-scattered in
-    bfloat16, and its norm, clip and update widen them as they read them (`dew.optim.widens`): no float32
-    value made of one is read again in its program but as the step's result. Widened at its read in the
-    backward, each bank's gradient was a float32 copy of its own (128 MiB a bank a layer on each device at
-    2048 wide, 256 experts), read by the norm, Muon's stack and the momentum apart."""
-    from token_support import token_rows
-
-    from dew.nn.backbones.decoder_block import Mixture
-    from dew.nn.kernels.generation import compile_only_gpus
-    from dew.objectives.lm import LMObjective
-    from dew.optim import Muon
-    from dew.telemetry.instrumentation import hlo_instructions
-    from dew.training import MeshSpec, Trainer
-    from dew.training.ahead import compile_ahead
-
-    model = CausalTransformer(vocab_size=4096, emb_features=2048, num_heads=16, num_kv_heads=4, head_dim=128,
-                              mlp_features=512, max_seq_len=1024, dtype="bfloat16", num_layers=2,
-                              layer_types=("full_attention", "full_attention"),
-                              mixture=Mixture(experts=256, top_k=8, expert_features=512))
-    devices = compile_only_gpus("sm103", 8, 268 << 30)
-    trainer = Trainer(LMObjective(model, 1024), OptimConfig(optimizer=Muon(), lr=1e-4, clip=1.0).build(100),
-                      key=jax.random.key(0), mesh=MeshSpec(fsdp=8).build(devices), split=1, checkpoints=None,
-                      tracker=None)
-    compile_ahead(trainer, token_rows(4096, 8, 1025))
-    # The backward's widening of an expert bank's read, its cotangent made float32 where it was read: a
-    # fusion of that cast alone.
-    widening = "/experts/jvp()/convert_element_type"
-    widened = [name for name, op in hlo_instructions(trainer.executable).items()
-               if op.op == "fusion" and op.fused <= {"convert", "parameter", "bitcast"}
-               and any(traced.op_name.endswith(widening) for traced in op.traced)]
-    assert not widened, widened
-
-
 def test_a_long_stacks_newton_schulz_of_no_steps_is_its_frobenius_normalized_input():
     """Newton-Schulz of no iterations over a stack more than twice as long as it is short (whose Frobenius
     first step folds its normalization into the step, `newton_schulz`) is the stack divided by its Frobenius

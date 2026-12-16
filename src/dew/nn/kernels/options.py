@@ -13,9 +13,7 @@ import contextvars
 import dataclasses
 import enum
 import functools
-import hashlib
 import importlib
-import json
 import logging
 import threading
 import types
@@ -216,7 +214,9 @@ def text_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     with held.lock:
         if held.text is None:
-            held.text = hashlib.sha256(lowered.as_text().encode()).hexdigest()
+            from dew import _rime
+
+            held.text = _rime.blake3_domain_bytes("dew.program.text.v1", lowered.as_text().encode())
         return held.text
 
 
@@ -230,22 +230,20 @@ def program_digest(lowered: jax.stages.Lowered, options: jax.stages.CompilerOpti
     do not. Refused (`dew._stated.Unestablished`) where a tree holds a node no process names or the program
     calls a host callback (`host_callbacks`), which its text names by place alone: no file holds it, and each
     reader takes it as absent (`taken`) or, where it must keep it, refuses it naming why."""
+    from dew import _rime
     from dew.nn.kernels.templates import compiling
 
     if called := host_callbacks(lowered):
         raise Unestablished(f"the program calls {len(called)} host callbacks (`jax.pure_callback`, "
                             "`jax.debug.callback`), which no executable serializes, as JAX's persistent "
                             "cache keeps no program that calls one")
-    # Its trees node by node, each node's data by value as an identity states it (`dew._stated.stated`), never
-    # by the printed form JAX holds, which can differ by process (a checkified program's error tree holds a
-    # traceback printed by its address). A handed executable gives its results in its own output tree, so a
-    # node's data that labels its leaves is part of the program.
     types = jax.tree.map(_argument_type, lowered.in_avals)
-    trees = json.dumps([_stated.stated(lowered.in_tree, "a program's arguments' tree"),
-                        _stated.stated(lowered.out_tree, "a program's results' tree")], sort_keys=True)
-    stated = compiling.option_key(lowered, options)
+    in_tree_digest = _stated.stated(lowered.in_tree, "a program's arguments' tree")
+    out_tree_digest = _stated.stated(lowered.out_tree, "a program's results' tree")
+    stated_opts = compiling.option_key(lowered, options)
     held = "" if not constants(lowered) else f"\n{_constants_digest(lowered)}"
-    return hashlib.sha256(f"{text_digest(lowered)}\n{trees}\n{types}{stated}{held}".encode()).hexdigest()
+    payload = f"{text_digest(lowered)}\n{in_tree_digest}\n{out_tree_digest}\n{types}{stated_opts}{held}"
+    return _rime.blake3_domain_bytes("dew.program.digest.v2", payload.encode())
 
 
 def _constants_digest(lowered: jax.stages.Lowered) -> str:
@@ -255,16 +253,21 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
     held = _identity(lowered)
     if held.constants is not None:
         return held.constants
-    digest = hashlib.sha256()
+    from dew import _rime
+
+    parts: list[str] = []
     for constant in constants(lowered):
         if isinstance(constant, jax.Array) and not constant.is_fully_addressable:
             raise Unestablished("the program runs over a constant JAX hoisted out of it that spans other "
                                 "hosts' devices, whose values this process cannot read to state it")
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
         values = np.asarray(jax.random.key_data(constant) if keyed else constant)
-        digest.update(f"{constant.dtype}{values.shape}".encode())
-        digest.update(np.ascontiguousarray(values).tobytes())
-    held.constants = digest.hexdigest()
+        parts.append(_rime.blake3_array_fingerprint(
+            str(constant.dtype),
+            [int(d) for d in values.shape],
+            np.ascontiguousarray(values).tobytes(),
+        ))
+    held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
     return held.constants
 
 
@@ -1640,31 +1643,37 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices, pins or tuned picks (`generation.chosen`,
-    `tuning.pinned`, `tuning.tune`) and lowered as written (`LOWERED_AS_REWRITTEN`), which choose a
-    program's launches and their configs, each a part of its kernels' names, never a launch's body;
+    never the module a kernel lowers to; under no route choices or pins (`generation.chosen`,
+    `tuning.pinned`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
+    (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
+    kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
     block), which a trace records its launches into, the program the same under any of them; and certified
     on no device, for no run's devices, read for no binaries (`report.certifying`, `report.targeting`,
     `compiling.for_devices`, `compiling.kernels_read`), which pick the device a launch's configs are
     certified and compiled on, whose capacities its launch's identity holds (`report._identity`), never what
     a kernel's body is (a kernel named while a compile-only GPU certified it and again in a program on no
-    certifying device was two contexts, which no store keyed from then on)."""
+    certifying device was two contexts, which no store keyed from then on); and its devices stated as a
+    lowering worker rebuilds its parent's (`lowering_workers.Placement.mesh`), by their kind and ids, never
+    by where they run (`_price_device`'s `provenance`): a kernel's body is one lowered for an attached GPU
+    and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
+    lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.templates import compiling, report
 
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
-          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.KERNEL_TUNES(0), _cache.unrecorded(),
+          _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
           _records.scoped(report._TARGETED, None), _records.scoped(compiling._FOR_DEVICES, value=False),
           _records.scoped(compiling._KERNELS_READ, value=False)):
-        return price_context()
+        return price_context(provenance=False)
 
 
-def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
-    """Portable selector options and semantic placement, or None where any live state is unknown.
+def price_context(*, _trace: TraceContext | None = None, provenance: bool = True) -> PriceContext | None:
+    """Portable selector options and semantic placement, or None where any live state is unknown; its devices
+    with where they run (`_price_device`'s `provenance`), or without, as a kernel's context states them.
 
     The optional trace snapshot is the process price's already captured one; a snapshot captured
     before JAX registered additional traced states is declined (None). No refusal registry keys
@@ -1674,36 +1683,75 @@ def price_context(*, _trace: TraceContext | None = None) -> PriceContext | None:
     names = tuple(jax_config.trace_context_names())
     if len(trace[0]) != len(names):
         return None
-    return _price_context_from(trace, names)
+    return _price_context_from(trace, names, provenance)
+
+
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The context variables a price states by their values (its `selector`): whether a program lowers as
+    rewritten, its compile's options, whether a program's pass traces, and certification's
+    (`report.price_settings`). Any other set where a price is read is one it leaves out
+    (`_cache.outside_pricing`), or it states no price there (`price_context`'s None)."""
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels.templates import report
+
+    return LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings()
 
 
 @functools.lru_cache(maxsize=64)
-def _price_context_from(trace: TraceContext, names: tuple[str, ...]) -> PriceContext | None:
-    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
-    from dew.nn.kernels import generation
-    from dew.nn.kernels.templates import report
-
+def _price_context_from(trace: TraceContext, names: tuple[str, ...], provenance: bool) -> PriceContext | None:
     traced, mesh, placement, scoped, axes, environ, deterministic = trace
     # A name is not a ContextVar identity. Admit only the actual selector settings, never another
     # library's variable of the same name or a live callback in one of the settings.
-    settings = (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings())
+    settings = price_settings()
     active = dict(scoped)
     if unstated := [key.name for key in active if key not in settings and key not in _cache.OUTSIDE_PRICING]:
         _log.debug("selector context is not portable: settings %s are no price's", unstated)
         return None
-    assumed = generation.assumption()
-    assumed = None if assumed is None else (assumed.generation, assumed.interpreted, assumed.portable)
+    assumed = _lowering_mode()
     try:
-        # tokamax's unset configuration, its ops' `user_context`, configures nothing: as no user context.
-        states = tuple((name, () if name == "user_context" and unconfigured(value) else _price_state(value))
-                       for at, (name, value) in enumerate(zip(names, traced, strict=True))
-                       if at not in _cache.UNPRICED_STATES)
-        selector = tuple((setting.name, _price_state(active.get(setting))) for setting in settings)
-        return PriceContext(states, _price_mesh(mesh), tuple(map(_price_state, placement)),
-                            tuple(map(_price_state, axes)), assumed, selector, environ, deterministic)
+        priced = functools.partial(_price_state, provenance=provenance)
+        states = price_states(traced, names, provenance=provenance)
+        selector = tuple((setting.name, priced(active.get(setting))) for setting in settings)
+        return PriceContext(states, _price_mesh(mesh, provenance), tuple(map(priced, placement)),
+                            tuple(map(priced, axes)), assumed, selector, environ, deterministic)
     except Unestablished as refused:
         _log.debug("selector context is not portable: %s", refused)
         return None
+
+
+def price_states(traced: tuple, names: tuple[str, ...], *,
+                 provenance: bool = True) -> tuple[tuple[str, Hashable], ...]:
+    """JAX's trace states `traced` (named `names`) as a price states them, the same in every process whatever
+    order its modules registered them in: each named state by its name and each of Dew's contexts by its
+    label (`_cache.STATE_LABELS`), in the order of those; then each other library's context, in its order,
+    where it is configured (tokamax's unset configuration, its ops' `user_context`, configures nothing: as no
+    context); none Dew leaves unpriced (`_cache.UNPRICED_STATES`). Its devices with where they run, or
+    without (`_price_device`'s `provenance`)."""
+    named, others = [], []
+    for at, (name, value) in enumerate(zip(names, traced, strict=True)):
+        if at in _cache.UNPRICED_STATES:
+            continue
+        label = _cache.STATE_LABELS.get(at, name)
+        if label != "user_context":
+            named.append((label, _price_state(value, provenance=provenance)))
+        elif not unconfigured(value):
+            others.append((label, _price_state(value, provenance=provenance)))
+    return (*sorted(named, key=lambda state: state[0]), *others)
+
+
+def _lowering_mode() -> tuple[str, bool, bool] | None:
+    """The mode a kernel lowers in, as its price context states it (`_price_context_from`): an assumption's
+    generation, `interpreted` and `portable`, or, with none, the GPU the call is placed on, its own lowering
+    neither interpreted nor portable, as an assumption of that GPU states it; None off a GPU. A lowering
+    worker assuming the target its parent's own GPU states (`lowering_workers`) names its kernels as its
+    parent does, where the parent's unassumed context stated none and every kernel it was sent was lowered
+    again."""
+    from dew.nn.kernels import generation
+
+    found = generation.assumption()
+    if found is not None:
+        return found.generation, found.interpreted, found.portable
+    return (generation.device_generation(), False, False) if generation.backend() == "gpu" else None
 
 
 def unconfigured(value) -> bool:
@@ -1716,9 +1764,11 @@ def unconfigured(value) -> bool:
     return value is _DEFAULT
 
 
-def _price_state(value):
+def _price_state(value, *, provenance: bool = True):
     """Only typed selector data; an unknown extension value or a callable cannot name a store entry, but a
-    class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined."""
+    class its module defines (a pinned op's, `tuning.pinned`), named by where it is defined. Its devices with
+    where they run, or without (`_price_device`'s `provenance`)."""
+    priced = functools.partial(_price_state, provenance=provenance)
     if value is jax_config.config_ext.unset:
         return ("jax unset",)
     if unconfigured(value):
@@ -1733,39 +1783,46 @@ def _price_state(value):
         # Target capacities and rates have their own key; this slot states only the lowering mode.
         return ("assumption", value.generation, value.interpreted, value.portable)
     if isinstance(value, jax_core.AxisEnv):
-        return ("axis environment", _price_state(value.axis_sizes), _price_state(value.spmd_axis_names),
-                _price_state(value.explicit_mesh_axis_names))
+        return ("axis environment", priced(value.axis_sizes), priced(value.spmd_axis_names),
+                priced(value.explicit_mesh_axis_names))
     if isinstance(value, jax.Device):
-        return _price_device(value)
+        return _price_device(value, provenance)
     if isinstance(value, jax.sharding.Mesh):
-        return _price_mesh(value)
+        return _price_mesh(value, provenance)
     if isinstance(value, AbstractMesh):
         dev = value.abstract_device
         device = None if dev is None else (dev.platform, dev.device_kind, dev.num_cores)
-        return ("abstract mesh", _price_state(value.shape), _price_state(value.axis_types), device)
+        return ("abstract mesh", priced(value.shape), priced(value.axis_types), device)
     if isinstance(value, Mapping):
-        entries = ((_price_state(k), _price_state(v)) for k, v in value.items())
+        entries = ((priced(k), priced(v)) for k, v in value.items())
         return ("mapping", tuple(sorted(entries, key=repr)))
     if isinstance(value, (tuple, list)):
-        return tuple(map(_price_state, value))
+        return tuple(map(priced, value))
     if isinstance(value, (set, frozenset)):
-        return ("set", tuple(sorted(map(_price_state, value), key=repr)))
+        return ("set", tuple(sorted(map(priced, value), key=repr)))
     if isinstance(value, np.dtype):
         return "dtype", value.name
     if not callable(value) and dataclasses.is_dataclass(value) and type(value).__module__.startswith("dew."):
         return (type(value).__module__, type(value).__qualname__, tuple(
-            (field.name, _price_state(getattr(value, field.name))) for field in dataclasses.fields(value)))
+            (field.name, priced(getattr(value, field.name))) for field in dataclasses.fields(value)))
     raise Unestablished(f"cannot state {type(value).__qualname__} in a fusion price")
 
 
-def _price_mesh(mesh: jax.sharding.Mesh) -> tuple:
-    devices = () if mesh.empty else tuple(map(_price_device, mesh.devices.flat))
+def _price_mesh(mesh: jax.sharding.Mesh, provenance: bool = True) -> tuple:
+    devices = () if mesh.empty else tuple(_price_device(device, provenance) for device in mesh.devices.flat)
     return "concrete mesh", _price_state(mesh.shape), _price_state(mesh.axis_types), devices
 
 
-def _price_device(device) -> tuple:
-    location = device.platform, device.device_kind, device.process_index, device.id
-    return "device", *location, deviceless(device)
+def _price_device(device, provenance: bool = True) -> tuple:
+    """A device by its platform, kind and id; with `provenance`, by where it runs too: the process it is in
+    and whether it is compile-only (`deviceless`), as a program's price states it, whose XLA compile tunes
+    on an attached GPU alone. A kernel's context states neither (`kernel_context`): a lowering worker
+    rebuilds its parent's devices compile-only and in its own process, each of its kind and id, and lowers
+    them the body its parent would."""
+    stated = device.platform, device.device_kind
+    if provenance:
+        return "device", *stated, device.process_index, device.id, deviceless(device)
+    return "device", *stated, device.id
 
 
 def held_context() -> Hashable:
