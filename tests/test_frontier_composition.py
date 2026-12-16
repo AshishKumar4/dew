@@ -10,6 +10,7 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
 import contextlib
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -43,31 +44,33 @@ SHAPE = {"vocab_size": VOCAB, "emb_features": WIDTH, "num_heads": 4, "num_kv_hea
          "mlp_features": 2 * WIDTH, "max_seq_len": SEQ, "dtype": "float32"}
 
 
-def looped(block: tuple[int, int], *, gathered: bool) -> Loop:
+def looped(block: tuple[int, int], *, gathered: bool, recomputed: bool = False) -> Loop:
     """Four passes of `block`, the first two backpropagated, their count spread over a run's steps, each
     pass reading the earlier passes' residuals block by block (`ResidualReads`), its routers changing by
-    pass (`Loop.router_deltas`)."""
+    pass (`Loop.router_deltas`), each pass recomputed in its backward where `recomputed` (`Loop.remat`)."""
     reads = ResidualReads(block_size=4, read_at=TimeReads(knots=3, anchor_shift=True, shortcut=True),
                           adapter_rank=4, step_gate=True, memory_lanes=4)
     return Loop(4, layers=block, step_norm=False, backprop_steps=2, exits=False, sampler="spread",
-                rule=reads, gathered=gathered, router_deltas=True)
+                rule=reads, gathered=gathered, router_deltas=True, remat=recomputed)
 
 
 EXPERTS = Mixture(experts=4, top_k=2)
 """The frontier's routed experts, four a layer, two a token."""
 
 
-def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, kinds: dict = HYBRID,
-             **shape) -> CausalTransformer:
-    """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped, its
-    feed-forwards `EXPERTS`' routed experts, its mixers `kinds`, `shape` over `SHAPE`."""
+def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, recomputed: bool = False,
+             kinds: dict = HYBRID, **shape) -> CausalTransformer:
+    """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped (its
+    passes recomputed where `recomputed`), its feed-forwards `EXPERTS`' routed experts, its mixers `kinds`,
+    `shape` over `SHAPE`."""
     layers = 4 * (prelude + block + coda)
     lookup = Engram(layer_ids=(2,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
                     head_dim=8, compressed_vocab_size=VOCAB)
     return CausalTransformer(**{**SHAPE, **shape}, num_layers=layers, layer_types=PERIOD * (layers // 4),
                              kinds=kinds, mixture=EXPERTS, engram=lookup,
                              hyper_connections=HyperConnections(),
-                             loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered))
+                             loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered,
+                                         recomputed=recomputed))
 
 
 def trainer_of(model, mesh, steps: int | None = None, **given):
@@ -142,9 +145,12 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
 def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
-    (`spanned.spanned_run`). Its routers' rows of change by pass (`Loop.router_deltas`) take theirs from
-    the walk's prediction alone, which a reverse recomputing its sub-blocks outside the pass's router weights
-    left at zero (its refinement term's query, which evaluates the block apart, trained them all the same).
+    (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
+    its dropout keys drawn as its sub-blocks draw them (`dropout.drawn_keys`). Its routers' rows of change by
+    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which a reverse recomputing its
+    sub-blocks outside the pass's router weights left at zero (its refinement term's query, which evaluates
+    the block apart, trained them all the same).
     The objective is the one such a loop trains under: its prediction and its refinement term, whose query
     at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
     them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
@@ -153,13 +159,15 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
     from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec
 
-    model = frontier(1, 1, 1)
+    model = frontier(1, 1, 1, recomputed=True,
+                     remat=dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True))
     predicting, objective = LMObjective(model, SEQ), LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
     batch = token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
