@@ -48,27 +48,29 @@ from dew.nn.kernels.templates.product import declared
 from dew.nn.residuals import RECOMPUTED, RETAINED, Residual
 from dew.nn.sharding import on_shards
 
-NVFP4_DOWN_ROW = 'ledger 16680'
-"""The row tracking a prologue on an expert bank's NVFP4 or recipe-quantized down product."""
+RECIPE_DOWN_ROW = 'ledger 17087'
+"""The row tracking a prologue on a recipe-quantized down product (the activation and its block quantize in
+the launch)."""
 
 
 @dataclasses.dataclass(frozen=True)
 class GatedCase:
-    """A gated MLP's three projections (gate, up, down) as the fused MLP's selector reads them (`GATED_MLP`):
-    their `joined.Projections`, whether they agree in dtype, precision and promotion (`uniform`), the rows
-    the products multiply in the dtype they run at (`rows`, flattened,
+    """A gated MLP's three projections (gate, up, down) as the fused MLP's selector reads them
+    (`GATED_MLP`): their `joined.Projections`, whether they agree in dtype, precision and promotion
+    (`uniform`), the rows the products multiply in the dtype they run at (`rows`, flattened,
     `fused_products`'), the gate's and the down projection's kernels in it (`kernels`, `[in, hidden]` /
     `[hidden, out]` for dense or `[experts, in, hidden]` / `[experts, hidden, out]` for grouped, None where
-    unavailable), whether a launch sees the rows and kernels whole (`whole`: no automatic mesh axis splits
-    them), the products' `precision`, the gated product's elementwise `hook` (None where the activation has
-    none, e.g. `Situ`), whether the call is grouped (`grouped`: expert-sorted rows in `moe.gated_experts`),
-    whether the gate and up projections pair (`paired`), and
-    whether the down projection accepts a prologue (`down_prologue`)."""
+    unavailable; the down projection's None where it is a packed bank's launch over formed rows, alike
+    fused or apart, unweighed: `gemm.gemm`'s formed rows, row 16680), whether a launch sees the rows and
+    kernels whole (`whole`: no automatic mesh axis splits them), the products' `precision`, the gated
+    product's elementwise `hook` (None where the activation has none, e.g. `Situ`), whether the call is
+    grouped (`grouped`: expert-sorted rows in `moe.gated_experts`), whether the gate and up projections
+    pair (`paired`), and whether the down projection accepts a prologue (`down_prologue`)."""
 
     projections: Projections
     uniform: bool
     rows: jax.ShapeDtypeStruct
-    kernels: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct] | None
+    kernels: tuple[jax.ShapeDtypeStruct, jax.ShapeDtypeStruct | None] | None
     whole: bool
     precision: PrecisionLike
     hook: Callable[[jax.Array, jax.Array], jax.Array] | None
@@ -133,14 +135,13 @@ class GatedCase:
         (`_untaken`)."""
         from dew.nn.kernels import generation, grouped_matmul
 
-        if (self.grouped or self.kernels is None or self.hook is None
-                or self.kernels[0].shape[-1] % wide.GROUP):
-            return Refusal('wide_launched', "the call is outside the wide product (grouped, of no kernels or "
-                           "hook, or of an unaligned hidden width)")
+        gate, down = self.kernels or (None, None)
+        if self.grouped or gate is None or down is None or self.hook is None or gate.shape[-1] % wide.GROUP:
+            return Refusal('wide_launched', "the call is outside the wide product (grouped, of no kernels, "
+                           "a packed down bank or no hook, or of an unaligned hidden width)")
         if not self.whole:
             return Refusal('wide_launched', "a mesh axis splits the rows or kernels, which the wide product "
                            "reads whole")
-        gate, down = self.kernels
         wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
@@ -436,7 +437,7 @@ def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct,
     return None
 
 
-def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct,
+def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down: jax.ShapeDtypeStruct | None,
                     dtype: jnp.dtype, precision: PrecisionLike,
                     hook: Callable[[jax.Array, jax.Array], jax.Array], *, whole: bool, dense: bool,
                     group_sizes: jax.ShapeDtypeStruct | None, gather: jax.ShapeDtypeStruct | None,
@@ -448,17 +449,18 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     where each runs on the template, else the selector's own refusal under its row (`_untaken`). Dense down
     reads the pair's formed value. Grouped admission checks the side hook as well, so a grouped target
     without the needed prologue will not enter the fused chain. Each launch is weighed with the biases its
-    epilogue adds (`biases`, `GatedCase`'s), their sides abstract."""
+    epilogue adds (`biases`, `GatedCase`'s), their sides abstract. A packed down bank's (`down` None) is the
+    packed launch over formed rows, alike fused or apart, unweighed: a grouped call's alone."""
     from dew.nn.kernels import generation, grouped_matmul
 
     layered = layer is not None
-    if dense:
-        gate_3d = jax.ShapeDtypeStruct((1, *gate.shape), dtype)
-        down_3d = jax.ShapeDtypeStruct((1, *down.shape), dtype)
-    else:
-        gate_3d = _grouped_stack(gate, dtype, layered)
-        down_3d = _grouped_stack(down, dtype, layered)
-    if gate_3d is None or down_3d is None:
+    if dense and down is None:
+        return Refusal('launched', "a dense MLP's down projection is a packed matrix, which no fused "
+                       "MLP's dense launches multiply")
+    gate_3d = jax.ShapeDtypeStruct((1, *gate.shape), dtype) if dense else _grouped_stack(gate, dtype, layered)
+    down_3d = (None if down is None else jax.ShapeDtypeStruct((1, *down.shape), dtype) if dense
+               else _grouped_stack(down, dtype, layered))
+    if gate_3d is None or (down is not None and down_3d is None):
         return Refusal('launched', "the expert kernels stack into no grouped launch's operands")
     groups = gate.shape[1 if layered else 0] if not dense else 1
     sizes = jax.ShapeDtypeStruct((groups,) if group_sizes is None else group_sizes.shape, jnp.int32)
@@ -509,9 +511,9 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                 refused = _untaken(_route(pair_case(rows, None, epilogue.unsaved(),
                                                     output_dtypes[epilogue.residuals:])),
                                    "the paired product's recomputed form")
-            if refused is None:
+            if refused is None and down_3d is not None:
                 refused = untabled(down_case(scatter), scatter, lambda: down_case(None), "the down product")
-            if refused is None and dense:
+            if refused is None and dense and down_3d is not None:
                 refused = _gradients_refusal(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
                                              precision, whole=whole)
         except KernelRefused as error:
@@ -534,8 +536,8 @@ FUSED_SUPPORTS: tuple[Requirement[GatedCase], ...] = (
                 "the gate and up projections cannot run as one paired product (apart, or of another layer "
                 "stack than the down projection's)", row=INHERENT, kind='handoff'),
     Requirement('down_prologue', lambda case: case.down_prologue,
-                "the down projection takes no prologue (an NVFP4 bank, or a run's recipe taking the experts)",
-                row=NVFP4_DOWN_ROW, kind='handoff'),
+                "the down projection takes no prologue (a run's recipe taking the experts)",
+                row=RECIPE_DOWN_ROW, kind='handoff'),
     Requirement('hook', lambda case: case.hook is not None,
                 "the gated activation has no elementwise hook to lower on the template", row=INHERENT,
                 kind='handoff'),
@@ -824,7 +826,8 @@ def _shape_struct(value: jax.Array | jax.ShapeDtypeStruct | None,
 
 
 def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
-                 kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
+                 kernels: tuple[jax.Array | jax.ShapeDtypeStruct,
+                                jax.Array | jax.ShapeDtypeStruct | None] | None,
                  precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                  paired: bool = True, down_prologue: bool = True,
                  whole: bool | None = None,
@@ -835,7 +838,8 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
                  prologue: Hook | None = None) -> GatedCase:
     """The `GatedCase` of a grouped gated expert MLP (`moe.gated_experts`, row 12847) over `rows` in its
     compute dtype and `(gate, down)` expert kernel shapes (`[experts, in, hidden]` / `[experts, hidden, out]`
-    or stacked `[layers, experts, ...]` with `layer`, None where unavailable), its gated product `gated`'s
+    or stacked `[layers, experts, ...]` with `layer`, None where unavailable; the down's None where it is a
+    packed bank's launch over formed rows, alike fused or apart, unweighed), its gated product `gated`'s
     (the activation and the limit its hook is made from, `activations.gated_hook`; None for an activation
     with no hook, a `Situ`), plus optional `group_sizes`, `gather`, `scatter`, `layer` and `prologue` (the
     rows' scaling the pair's launch reads them through) launch descriptors. `whole`, whether the launches
@@ -845,7 +849,7 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
     flat_rows = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), dtype)
     typed_kernels = (None if kernels is None else (
         jax.ShapeDtypeStruct(kernels[0].shape, dtype),
-        jax.ShapeDtypeStruct(kernels[1].shape, dtype)))
+        None if kernels[1] is None else jax.ShapeDtypeStruct(kernels[1].shape, dtype)))
     return GatedCase(
         projections=_GROUPED_PROJECTIONS,
         uniform=True,
@@ -868,7 +872,8 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
 
 
 def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
-                  kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
+                  kernels: tuple[jax.Array | jax.ShapeDtypeStruct,
+                                 jax.Array | jax.ShapeDtypeStruct | None] | None,
                   precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                   paired: bool = True, down_prologue: bool = True,
                   whole: bool | None = None,

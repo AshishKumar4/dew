@@ -140,7 +140,7 @@ def order_records(train: Pipeline, build: _Build) -> int | None:
         # No batch to place: the read refuses an order of none, as it reads.
         return 0
     sizes = pygrain.MapDataset.range(count).map(lambda index: stage.size if index < whole else short)
-    placed = build.placed(sizes, train, DataPartition(), train.after_batch)
+    placed = build.placed(sizes, train, DataPartition(), train.after_batch, counted=False)
     if not len(placed):
         return 0
     return (len(placed) - 1) * stage.size + integer(placed[len(placed) - 1], "a batch's size")

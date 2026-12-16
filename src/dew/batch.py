@@ -1252,24 +1252,29 @@ def sown_calls(tree, *markers: str) -> list[tuple[tuple[str, ...], tuple]]:
             for call in zip(*(node[marker] for marker in markers), strict=True)]
 
 
-def sows_appended(held: Mapping, sown: Mapping) -> dict:
+def sows_appended(held: Mapping, sown: Mapping, ran: jax.Array | None = None) -> dict:
     """A collection's `held` entries with a call's `sown` ones appended (`_appended`): what a module called
     again sows after its calls before (`sown_calls`), a looped layer's pass
-    (`dew.nn.backbones.decoder_stack.PassView`), a head read at each exit, a pass of a denoiser."""
-    return {**held, **{name: _appended(held.get(name), value) for name, value in sown.items()}}
+    (`dew.nn.backbones.decoder_stack.PassView`), a head read at each exit, a pass of a denoiser. Where
+    `ran` says whether the call ran (a looped pass a count given per call reaches, whose skipped passes sow
+    zeros), a value it sows replaces a held one only where it ran, so the last report a pass made stands,
+    not a skipped pass's (row 17129); a tuple extends the held one either way, its reader weighing a
+    skipped call's entries by the count it gave."""
+    return {**held, **{name: _appended(held.get(name), value, ran) for name, value in sown.items()}}
 
 
-def _appended(held, sown):
+def _appended(held, sown, ran: jax.Array | None = None):
     """`held` with `sown` appended at each leaf: a sown tuple extends the held one, a mapping merges
-    key by key, and any other value replaces the held one, as a sow's reduction does."""
+    key by key, and any other value replaces the held one, as a sow's reduction does, where the call
+    `ran`."""
     if isinstance(sown, Mapping):
         merged: dict[str, object] = dict(held or {})
         for name, value in sown.items():
-            merged[name] = _appended(merged.get(name), value)
+            merged[name] = _appended(merged.get(name), value, ran)
         return merged
     if isinstance(sown, tuple):
         return (*(held or ()), *sown)
-    return sown
+    return sown if ran is None or held is None else jnp.where(ran, sown, held)
 
 
 __all__ = [

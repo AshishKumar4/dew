@@ -26,6 +26,7 @@ from dew.nn.kernels.templates import (
     swizzling,
     walks,
 )
+from dew.nn.kernels.templates.issuer import ACCUMULATOR_COLUMNS, RegisterHome
 from dew.nn.kernels.templates.mosaic_sm100 import (
     PAIRED,
     STORED,
@@ -101,6 +102,13 @@ class Tcgen05Placed(Tcgen05Rings):
     @property
     def column(self):
         return TMEM.reduce(0)
+
+    @property
+    def prologue_home(self) -> RegisterHome:
+        # A query prologue's 64 rows at a time in the WGMMA layout, a row across four lanes: in its own
+        # layout, a row a thread, a 128-row tile's every column a thread's, and a width's sides too.
+        wgmma = plgpu.Layout.WGMMA
+        return RegisterHome(wgmma, wgmma.reduce(1), wgmma.reduce(0), 64, ACCUMULATOR_COLUMNS)
 
     @property
     def lane_columns(self) -> int:
@@ -553,6 +561,9 @@ TURNS = 2
 warpgroup reads and the next, which the issuer issues a step ahead."""
 
 SCORES, COTANGENTS, DK, DV, DQ = "logits", "cotangents", "dk", "dv", "dq"
+PART = 16
+"""The columns of its turn a placed walk's consumer reads at once (`attention_mosaic_dq._placed_dq_step`'s
+keys, `Tcgen05Walked.step_part`'s queries)."""
 """The scratch of tcgen05's walked placements (`Tcgen05Walked.product_scratch`): the scores' and their
 cotangents' two accumulators each (keys first `Sᵀ` and `dPᵀ`, queries first `S` and `dP`), a turn a step's
 parity, the lefts their kept products read written narrowed over each turn's first half, a fused walk's
@@ -666,6 +677,15 @@ class Tcgen05Walked(Tcgen05Placed):
         """The register layout a compute warpgroup reads its turn's scores and cotangents in: tensor memory's
         own, a row a thread."""
         return TMEM
+
+    def step_part(self, block_q: int) -> int:
+        """The queries a keys-first consumer reads of its turns at once (`attention_mosaic_dkv._placed_step`,
+        its tile gradient's stage, its register model): a pass of dK alone half a `PART` (at `PART` a
+        width-256 pair's, 16 query heads over 4, 12288 tokens in two documents, held 8 to 60 bytes past its
+        consumers' 168 registers, which its walk of both at the same tiles fits), a walk staging its lefts
+        its turn whole, in its collective layout (`Tcgen05PairedKeys64`), else `PART`."""
+        alone = DK in self.kept_sums and DV not in self.kept_sums
+        return block_q if self.staged_lefts else PART // 2 if alone else PART
 
     def write_left(self, into, value: jax.Array, *, first: int = 0) -> None:
         """A step's narrowed left (`Pᵀ` or `dSᵀ`) written `into` its turn's (`turn_of(..., narrowed=True)`)
@@ -1248,6 +1268,12 @@ def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
     if not isinstance(turned, Tcgen05KeysFirst):
         raise ValueError(f"{family.name} takes {family.turns} turns, which no pass takes")
     return turned
+
+
+def launch_walks(family: mosaic.Family, *, apart: bool) -> tuple[mosaic.Family, ...]:
+    """The walks a dK/dV launch of `family` runs: its passes by output, dK's then dV's (`by_output`), where
+    `apart` (`BackwardTiles.outputs`), else the one walk."""
+    return (by_output(family, keys=True), by_output(family, keys=False)) if apart else (family,)
 
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA

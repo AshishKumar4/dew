@@ -89,13 +89,17 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     builder = ProgramBuilder()
     engine.emit_region(builder, region, include_summed=False)
     _emit_carry_products(builder, region)
-    sequential = Term.bundle(tuple(roots[index] for index in carried))
-    others = Term.bundle(tuple(roots[index] for index in emitted_indices))
+    carry_roots = tuple(roots[index] for index in carried)
+    emit_roots = tuple(roots[index] for index in emitted_indices)
+    sequential = Term.bundle(carry_roots)
+    others = Term.bundle(emit_roots)
     builder.emit_set("reads", (Term.leaf(first),), 1)
     builder.emit_root("rime_root", "carry", sequential)
     builder.emit_root("rime_root", "emit", others)
 
     leaves_payload, params_payload = cost.region_payload(region, target)
+    literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
+    _, emit_expected = cost.region_contract(region, roots=emit_roots)
     header = _rime.algebra_term_header(["carrying", "carried"])
     active = [("carried", "rs_carried")] if rules.admits(CARRIED) else []
     extracted_multi = _rime.algebra_saturate_and_extract_multi(
@@ -112,6 +116,8 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
                 "schedule": "carry",
                 "leaves": leaves_payload,
                 "params": params_payload,
+                "literals": literals_contract,
+                "expected_roots": carry_expected,
                 "exact": False,
                 "checked": checked,
             },
@@ -121,6 +127,8 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
                 "schedule": "fused",
                 "leaves": leaves_payload,
                 "params": params_payload,
+                "literals": literals_contract,
+                "expected_roots": emit_expected,
                 "exact": False,
                 "checked": checked,
             },
@@ -139,10 +147,21 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     after = carried_price.sequential.value + carried_price.parallel.value
     records.record_rewrite(engine.report_from_rust(extracted_multi["report"], began, after=after))
 
+    return _build_split_callables(region, list(closed.consts), first, reading, carry_forms, emit_forms)
+
+
+def _build_split_callables(
+    region: terms.Region,
+    consts: list,
+    first: int,
+    reading: set[int],
+    carry_forms: list[Term],
+    emit_forms: list[Term],
+) -> Split:
+    """Builds the `(prepare, carry, emit)` callables from extracted carry and emit forms."""
     prepared = list({terms.key(term): term for form in (*carry_forms, *emit_forms)
                      for term in _free(form, reading)}.values())
     emitted = {terms.key(term) for form in emit_forms for term in _free(form, reading)}
-    consts = list(closed.consts)
 
     def operand(term: Term) -> bool:
         return terms.args_of(term, Term.leaf) is not None

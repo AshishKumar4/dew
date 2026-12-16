@@ -1176,11 +1176,13 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     gate_stack = gate.stack if isinstance(gate, Layered) else gate
     # Fused where the gated MLP's selector chooses it (`gated_mlp.GATED_MLP`, row 12847):
     # the pair one product of a layer the down projection's, which takes the gated product as its prologue
-    # (no NVFP4 bank's, no recipe's that takes the experts), the hook lowering on the template's launches.
-    packed = isinstance(gate_stack, formats.NvFp4) or isinstance(down_stack, formats.NvFp4)
+    # (no recipe's that takes the experts; an NVFP4 bank's as its formed rows, `gemm.gemm`'s, row 16680),
+    # the hook lowering on the template's launches.
+    packed = isinstance(gate_stack, formats.NvFp4)
     with _named(implementation):
         # Asked of every call, one whose pair runs apart among them, so the selector reports each grouped
-        # MLP's route. A packed bank's matrices are its codes, of no product's shape a launch reads (`None`).
+        # MLP's route. A packed bank's matrices are its codes, of no product's shape a launch reads (`None`):
+        # a packed pair's no launch of the template's, a packed down bank's the packed launch fused or apart.
         # Asked of the calls the chain makes: its tokens and the gathered rows' indices, its group sizes, the
         # down projection's scatter and the layer of a stack of layers (`_paired_call`'s); whole where those
         # launches read every operand whole as placed (`launched_whole`), which their shapes cannot say: the
@@ -1195,10 +1197,11 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
         fused = fuses_grouped(
             jax.ShapeDtypeStruct(tokens.shape, compute),
             None if packed else (jax.ShapeDtypeStruct(gate_stack.shape, compute),
+                                 None if isinstance(down_stack, formats.NvFp4) else
                                  jax.ShapeDtypeStruct(down_stack.shape, compute)),
             precision, None if isinstance(activation, Situ) else (activation, limit),
             paired=paired is not None and down_layer is paired[-1],
-            down_prologue=not isinstance(down_stack, formats.NvFp4) and not _recipe_takes_experts(down_stack),
+            down_prologue=not _recipe_takes_experts(down_stack),
             whole=launched_whole(paired, down_stack, group_sizes, permutation), group_sizes=group_sizes,
             gather=rows, scatter=permutation, layer=down_layer, prologue=prologue.get('prologue'))
     # The selector fuses a pair alone, of a gated product with a hook (its `paired` and `hook` requirements).
@@ -1225,7 +1228,8 @@ def gated_experts(x: jax.Array | Gathered, gate: jax.Array | Layered, up: jax.Ar
     gate_rows, up_rows = (checkpoint_name(gate_rows, Residual.GATE_PROJ),
                           checkpoint_name(up_rows, Residual.UP_PROJ))
     with _named(implementation):
-        apart = _sums_after(scatter, down_layer is not None)
+        # A packed down bank's or a stacked layer's product takes no combine in its call (`_sums_after`).
+        apart = _sums_after(scatter, down_layer is not None or isinstance(down_stack, formats.NvFp4))
         out = gemm.gemm(gate_rows, down_stack, group_sizes, compute=compute, out_dtype=compute,
                         precision=precision, layer=down_layer, scatter=None if apart else scatter,
                         prologue=Hook(hook, (Side(up_rows, ('rows', 'depth')),)), applied=hidden,
@@ -1369,9 +1373,13 @@ def narrowed_before_dispatch(kernel: jax.Array | formats.NvFp4 | Layered, comput
             and not _recipe_takes_experts(kernel))
 
 
-def _recipe_takes_experts(matrix: jax.Array) -> bool:
+def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
     """Whether the run's low-precision recipe takes experts of `matrix`'s widths (`recipe_refusal`), in the
-    experts' role `expert_projection` multiplies them in, whatever role its caller traces in."""
+    experts' role `expert_projection` multiplies them in, whatever role its caller traces in: never a packed
+    bank's, its checkpoint's own codes, frozen, its product the NVFP4 one under any recipe (as
+    `expert_projection` multiplies one)."""
+    if isinstance(matrix, formats.NvFp4):
+        return False
     with projection_role("experts"):
         return projections.recipe_takes(*matrix.shape[-2:])
 

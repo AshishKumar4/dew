@@ -17,6 +17,7 @@ from generation_support import COMPILES_ON_CPU, INTERPRETS, lowers
 from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 from kernel_compile import lowered_for
 from low_precision_support import grouped_truth, nvfp4, routed
+from reference_error import as_given, assert_as_exact, dew_path, with_gradients
 
 from dew._rime import facts as cost
 from dew.algebra import bits
@@ -289,6 +290,171 @@ def test_gemm_takes_an_nvfp4_bank_as_its_matrix(kernel):
     placed = np.zeros_like(truth)
     placed[np.asarray(slots)] = truth
     np.testing.assert_array_equal(np.asarray(got, np.float64), placed)
+
+
+def test_a_packed_products_formed_rows_take_their_prologues_derivative_at_the_compute_dtype():
+    """`gemm.gemm` of a packed matrix over a formed prologue's rows (`applied`, row 16680), its fp32 rows
+    computed in bfloat16: the rows' and the side's gradients are the prologue's at the rows rounded to the
+    compute dtype, as a product of the rows its prologue forms there (`gemm_xla.xla_mainloop`'s), bit for
+    bit."""
+    matrix, _ = nvfp4(16680, 256, 128, scale=0.5)
+    rng = np.random.default_rng(16680)
+    x, side = (jnp.asarray(rng.standard_normal((64, 256)), jnp.float32) for _ in range(2))
+
+    def prologue(rows, side):
+        return jax.nn.silu(rows) * side
+
+    def formed(x, side):
+        return prologue(x.astype(jnp.bfloat16), side).astype(jnp.bfloat16)
+
+    def packed(x, side):
+        out = gemm.gemm(x, matrix, compute=jnp.bfloat16, out_dtype=jnp.float32,
+                        prologue=Hook(prologue, (Side(side, ("rows", "depth")),)),
+                        applied=jax.lax.stop_gradient(formed(x, side)))
+        return jnp.sum(out * out)
+
+    def reference(x, side):
+        out = gemm.nvfp4_product(formed(x, side), matrix, out_dtype=jnp.float32)
+        return jnp.sum(out * out)
+
+    got, want = (jax.grad(fn, argnums=(0, 1))(x, side) for fn in (packed, reference))
+    for mine, theirs in zip(got, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+@INTERPRETS
+def _grouped_wide(rows, stacks, sizes):
+    """`rows` by each group's matrix of `stacks` over its rows (`sizes` counting them), as JAX differentiates
+    them: a grouped product's float64 truth."""
+    return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
+        itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
+
+
+def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_their_initial():
+    """Row 16680: a grouped gated expert MLP over an NVFP4 down bank whose rows a combine weighs and sums into
+    their tokens after an initial addend (`Combined`: a mixture's routes onto its shared experts' output).
+    Fused, its down projection takes no combine in its packed call: its rows are summed after it as an
+    unfused down projection's are (`moe._combined_with`), on the routed sums' launch where its selector takes
+    it (`routed.ROUTED`, its launch named here), never as the portable gather of the routed rows; apart, the
+    same. Each arm's output and its gradients of the rows, gate, up and initial hold check 1 beside the
+    other, from float64 truth over the bank's values: the initial its sum's first term in both."""
+    from dew.nn import moe
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k = 34, 4
+    bank, values = nvfp4_bank(16680, 4, 256, 128)
+    sizes = jnp.asarray([40, 24, 48, 24], jnp.int32)
+    rng = np.random.default_rng(16680)
+    order = jnp.asarray(rng.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (tokens, top_k)), jnp.float32)
+    combined = functools.partial(Combined, order, table, weights, weights.ravel()[order])
+
+    def draw(seed):
+        rng = np.random.default_rng([16681, seed])
+        return (jnp.asarray(rng.normal(size=(tokens * top_k, 128)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(4, 128, 256)) / 8, jnp.bfloat16) for _ in range(2)),
+                *(jnp.asarray(rng.normal(size=(tokens, 128)), jnp.bfloat16) for _ in range(2)))
+
+    def gated(x, gate, up, initial):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None,
+                                 scatter=combined(initial))
+
+    def arm(kernel):
+        def run(*operands):
+            grouped = "mosaic" if kernel == "fused" else "xla"
+            with (generation.chosen(gated_mlp=kernel, grouped_matmul=grouped, routed_sum="pallas"),
+                  generation.routes() as routes):
+                out = with_gradients(gated)(*operands)
+            choices = (generation.Choice.GATED_MLP, generation.Choice.ROUTED_SUM)
+            taken = {(route.choice, route.kernel) for route in routes if route.choice in choices}
+            assert taken == set(zip(choices, (kernel, "pallas"), strict=True)), taken
+            return out
+        return run
+
+    def truth(x, gate, up, initial):
+        x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(
+            _grouped_wide(x, gate, sizes), _grouped_wide(x, up, sizes), None))
+        rows = _grouped_wide(hidden, jnp.asarray(values, jnp.float64), sizes)
+        routes = jnp.einsum("tk,tkw->tw", weights.astype(jnp.float64), rows[table])
+        return initial.astype(jnp.float64) + routes
+
+    with generation.assumed("sm90", interpreted=True):
+        for first, second in (("fused", "apart"), ("apart", "fused")):
+            assert_as_exact(as_given(arm(first)), dew_path(arm(second)), draw,
+                            f"gated experts' combine over an NVFP4 down bank, {first}", seeds=8,
+                            truth_fn=with_gradients(truth))
+
+
+def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_under_a_recipe_its_bank_never_takes():
+    """Row 16680: a grouped gated expert MLP over a frozen NVFP4 down bank under a run's blockwise FP8 recipe
+    for its experts (128-wide blocks), its gate and up 192 deep, so whole blocks of none: the pair runs plain
+    and the down bank its own NVFP4 product, which no recipe takes (`moe._recipe_takes_experts`, as
+    `expert_projection` multiplies a packed bank), so the fused route takes the step, its down projection the
+    packed product of the pair's formed rows. Its 256 x 128 bank holds whole blocks, which the recipe's
+    shape test alone had read as the recipe's, refusing the fused route."""
+    from dew.nn import moe
+
+    groups, depth, hidden, width, rows = 4, 192, 256, 128, 512
+    bank, _ = nvfp4_bank(16680, groups, hidden, width)
+    sizes = jnp.full((groups,), rows // groups, jnp.int32)
+
+    def gated(x, gate, up):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    stack = jax.ShapeDtypeStruct((groups, depth, hidden), jnp.bfloat16)
+    recipe = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                      low_precision=LowPrecision(recipe="blockwise_fp8", roles=("experts",)))
+    with (generation.assumed("sm100"), generation.run_precision(recipe), generation.routes() as routes,
+          generation.chosen(gated_mlp="fused", grouped_matmul="mosaic")):
+        jax.eval_shape(gated, jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16), stack, stack)
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP}
+    assert taken == {"fused"}, routes
+
+
+def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apart():
+    """Row 16680: a grouped gated expert MLP of bf16 gate and up stacks over an NVFP4 down bank runs fused on
+    an H100's routes (interpreted here): the pair one launch, its epilogue forming the gated product, and
+    the down projection the packed product of those formed rows (`gemm.gemm`'s formed rows), the rows' and
+    the pair's gradients the gated product's pullback, the bank frozen. Its output and its gradients of the
+    rows, gate and up hold check 1 beside the projections apart (the gated product in XLA, the packed
+    product of it), from float64 truth over the bank's values."""
+    from dew.nn import moe
+
+    bank, values = nvfp4_bank(16680, 4, 256, 128)
+    sizes = jnp.asarray([40, 24, 48, 24], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng([16680, seed])
+        return (jnp.asarray(rng.normal(size=(136, 128)), jnp.bfloat16),
+                *(jnp.asarray(rng.normal(size=(4, 128, 256)) / 8, jnp.bfloat16) for _ in range(2)),
+                jnp.asarray(rng.normal(size=(136, 128)), jnp.bfloat16))
+
+    def gated(x, gate, up):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    def fused(*operands):
+        with (generation.chosen(gated_mlp="fused", grouped_matmul="mosaic"),
+              generation.routes() as routes):
+            out = with_gradients(gated)(*operands)
+        assert {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP} == {"fused"}
+        assert any(route.choice == generation.Choice.NVFP4 for route in routes), routes
+        return out
+
+    def apart(*operands):
+        with generation.chosen(gated_mlp="apart", grouped_matmul="xla"):
+            return with_gradients(gated)(*operands)
+
+    def truth(x, gate, up):
+        x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(
+            _grouped_wide(x, gate, sizes), _grouped_wide(x, up, sizes), None))
+        return _grouped_wide(hidden, jnp.asarray(values, jnp.float64), sizes)
+
+    with generation.assumed("sm90", interpreted=True):
+        assert_as_exact(as_given(fused), dew_path(apart), draw, "gated experts over an NVFP4 down bank",
+                        seeds=8, truth_fn=with_gradients(truth))
 
 
 @pytest.mark.parametrize(("kernel", "gathered"), [("packed", False), ("packed", True), ("xla", True)])

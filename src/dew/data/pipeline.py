@@ -30,7 +30,7 @@ import numpy as np
 from dew._records import ADDED, JSON, integer, json_value, record, text
 from dew.batch import DOCUMENTS_FIELD, Batch
 from dew.data.concurrent import PoolKind
-from dew.data.dataset import WORKER_BUFFER, Closeable, Records, phase_ends
+from dew.data.dataset import WORKER_BUFFER, Records, closed, phase_ends
 
 if TYPE_CHECKING:
     import jax
@@ -1732,8 +1732,7 @@ class Dataset:
             try:
                 yield from opened
             finally:
-                if isinstance(opened, Closeable):
-                    opened.close()
+                closed(opened)
 
         if deduplicate is None:
             return export(rows(), url, format=format, rows_per_shard=rows_per_shard, metadata=drawn or None)

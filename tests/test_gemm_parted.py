@@ -9,10 +9,11 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import INTERPRETS, lowers
-from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from kernel_compile import compile_mosaic_kernels, lowered_for, mosaic_failures
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
+from dew.nn.kernels.templates.gemm import Gather
 from dew.nn.kernels.templates.gemm.hooks import Hooks, Parted, held_tiles
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import declared
@@ -106,10 +107,12 @@ def _held_with_gradients(parts: int, sizes, kernel: str | None, *, weighted: boo
     return _ranged(launched)
 
 
-def _ranged(launched) -> set:
-    """Each launch with a prologue among `launched` (`tuning.seen`'s): its kind and its rows' ranges."""
+def _ranged(launched, *, gathered: bool = False) -> set:
+    """Each launch with a prologue among `launched` (`tuning.seen`'s), of rows a table gathers where
+    `gathered`: its kind and its rows' ranges."""
     return {(type(each.op), each.arguments.arguments["hooks"].ranges) for each in launched
-            if each.arguments.arguments["hooks"].prologue is not None}
+            if each.arguments.arguments["hooks"].prologue is not None
+            and (not gathered or each.arguments.arguments.get("gather") is not None)}
 
 
 @INTERPRETS
@@ -239,7 +242,8 @@ def test_a_parted_product_of_gathered_rows_holds_check_1(shape, gpu, kernel):
     gradient (the tokens', the banks') on par with the tokens gathered, their ranges summed and multiplied
     (check 1) against float64, on an sm90's and an sm100's launches interpreted and on XLA's program: 8 rows
     of 4 by 128 a permutation gathers into one bank's 8 (`[1, 128, 256]`), and 256 rows of 200 tokens into
-    ragged banks, some tokens read twice."""
+    ragged banks, some tokens read twice; the forward's launch reading each range where its table says
+    (`mosaic_gpu.GatheredRange`), no operand formed apart."""
     tokens, banks, permuted = GATHERED[shape]
     sizes, width = jnp.asarray(banks, jnp.int32), 256 if len(banks) == 1 else WIDTH
     rows = sum(banks)
@@ -265,6 +269,9 @@ def test_a_parted_product_of_gathered_rows_holds_check_1(shape, gpu, kernel):
         return (y, *pull(cotangent))
 
     with generation.assumed(gpu):
+        with tuning.seen() as launched:
+            jax.eval_shape(dew, *draw(0))
+        assert ((grouped_matmul.MosaicGmm, 4) in _ranged(launched, gathered=True)) == (kernel == "mosaic")
         assert_as_exact(dew, jax.jit(plain), draw, f"a parted product of gathered rows: {shape} on {kernel}",
                         seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64))
 
@@ -350,6 +357,53 @@ def _kernel_gradient_case(rows: int, streams: int, depth: int, width: int) -> Ke
                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16))
     return KernelCase(f"{streams} streams' kernel gradient {rows}x{depth}x{width}",
                       lambda: (gradient, operands))
+
+
+def _gathered_case(tokens: int, slots: int, depth: int, width: int, groups: int, *,
+                   gradient: bool = False) -> KernelCase:
+    """An expert projection (`gemm.gemm`, or its kernel gradient `gemm.gemm_t` where `gradient`) of `tokens`
+    tokens' four streams of `depth` summed, each token at `slots` rows of a sort's order of them
+    (`Gather(order, slots, in_range=True)`, `Combined.rows`'), into `groups` banks of `width`."""
+    rows = tokens * slots
+    prologue = Hook(Parted(stream_sum, 4), ())
+
+    def projected(x, other, order, sizes):
+        gather = Gather(order, slots, in_range=True)
+        if gradient:
+            return gemm.gemm_t(x, other, sizes, prologue=prologue, gather=(gather, None),
+                               out_dtype=jnp.float32)
+        return gemm.gemm(x, other, sizes, gather=gather, prologue=prologue, out_dtype=x.dtype)
+
+    other = (rows, width) if gradient else (groups, depth, width)
+    operands = (jax.ShapeDtypeStruct((tokens, 4 * depth), jnp.bfloat16),
+                jax.ShapeDtypeStruct(other, jnp.bfloat16), jax.ShapeDtypeStruct((rows,), jnp.int32),
+                jax.ShapeDtypeStruct((groups,), jnp.int32))
+    kind = "kernel gradient" if gradient else "projection"
+    return KernelCase(f"gathered streams' {kind} {tokens}x{slots}x{depth}x{width}",
+                      lambda: (projected, operands))
+
+
+@pytest.mark.parametrize("name", [pytest.param(gpu, marks=lowers(gpu)) for gpu in ("sm90", "sm100", "sm103")])
+def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_says(name):
+    """An expert projection of 4096 tokens' four streams of 1024 summed, each token at eight rows of a sort's
+    order (`Combined.rows`), into eight banks of 1024, and its kernel gradient by a 128-wide cotangent,
+    compiled for a compile-only `name`: no compile refuses either (a spill, `report.refused`: a producer
+    gathering the rows and their three further ranges, `allocations.gathered_streams`), each reading every
+    range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart, nor the tokens copied
+    to the routed rows' extent (eight times theirs) for their further ranges' reads."""
+    from dew.nn.kernels.lowered import read_operations, typed
+
+    cases = [_gathered_case(4096, 8, 1024, 1024, 8), _gathered_case(4096, 8, 1024, 128, 8, gradient=True)]
+    with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
+        records = compile_mosaic_kernels(cases, name)
+        # The program the GPU runs: its launch's operands, never the portable branch's gathered rows.
+        made = {shape for values in read_operations(lowered_for(*cases[0].call(), name),
+                                                    lambda operation: typed(operation.results))
+                for shape, _ in values}
+    assert not (failed := mosaic_failures(records)), "\n".join(failed)
+    ranged = _ranged(compiled, gathered=True)
+    assert ranged == {(grouped_matmul.MosaicGmm, 4), (grouped_matmul.MosaicTgmm, 4)}, ranged
+    assert (4096 * 8, 4 * 1024) not in made, made
 
 
 @pytest.mark.parametrize(("name", "cases", "expected"), [

@@ -22,7 +22,14 @@ JOINED = 'joined'
 matrix's into the one accumulator."""
 
 GATHERED_STREAMS = ('rows',)
-"""The streams a gathered product's producer gathers (`gmm`'s `gather`): its rows'."""
+"""The streams a gathered product's producer gathers (`gmm`'s `gather`): its rows' (`gathered_streams`)."""
+
+
+def gathered_streams(gathered: bool, ranges: int = 1) -> tuple[str, ...]:
+    """Dew: the streams a gathered product's producer gathers (`gmm`'s `gather`): its rows' and their further
+    column ranges' (`hooks.launch_parts`: its first `ranges - 1` prologue sides, each read at the table's
+    entries as the rows are, `mosaic_gpu.GatheredRange`); none ungathered."""
+    return (*GATHERED_STREAMS, *(f'side_{i}' for i in range(ranges - 1))) if gathered else ()
 
 TAIL = 'ring_1_tail'
 """The stream of a kernel gradient's cotangent columns past its block's widest swizzle's whole rows
@@ -157,7 +164,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
                     whole: bool = False, parts: tuple[int, int] | None = None,
-                    read: int | None = None, formed: int | None = None) -> Allocations:
+                    read: int | None = None, formed: int | None = None, ranges: int = 1) -> Allocations:
     """Dew: `gmm`'s allocations at `tiles` (`Allocations`), for rows of `dtype` and a matrix of `rhs_dtype`
     (two with `paired`), its side operands' axes and dtypes and its outputs' dtypes: a stream for the rows,
     each matrix and each prologue side operand that follows the steps (`stepped_sides`), each epilogue side
@@ -237,7 +244,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                        quantized.outputs(part, dtypes, forms), accumulators,
                        tuple(name for name in ('matrix', MATRIX_TAIL, 'paired', *formed_streams(formed))
                              if name in blocks),
-                       GATHERED_STREAMS if gathered and not interpret else (),
+                       () if interpret else gathered_streams(gathered, ranges),
                        copied=tuple(((block_m, block_k), dtype)
                                     for name in ('rows', JOINED) if name in blocks), whole=whole,
                        exchanged=True, parts=parts)
@@ -311,7 +318,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
                      whole: bool = False, parts: tuple[int, int] | None = None,
-                     formed: int | None = None) -> Allocations:
+                     formed: int | None = None, ranges: int = 1) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
     staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
@@ -354,7 +361,7 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), *meeting),
                        ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
-                       shared, () if interpret else gathered_rings(gathered),
+                       shared, () if interpret else gathered_rings(gathered, ranges),
                        summed=True, copied=(((block_m, block_k), lhs_dtype),), whole=whole,
                        apart=not unstaged, exchanged=True, parts=parts)
 
@@ -401,7 +408,9 @@ def multicast(tiles: Tiles, family: mosaic.Family, matrices: tuple[str, ...]) ->
     return matrices if tiles.cluster > 1 and not family.pairs_product else ()
 
 
-def gathered_rings(gathered: tuple[bool, ...]) -> tuple[str, ...]:
+def gathered_rings(gathered: tuple[bool, ...], ranges: int = 1) -> tuple[str, ...]:
     """Dew: a kernel gradient's gathered rings, `ring_0` the rows', `ring_1` the cotangent's, of whether each
-    is a table's."""
-    return tuple(name for name, held in zip(('ring_0', 'ring_1'), gathered, strict=True) if held)
+    is a table's, and the rows' further column ranges' where the rows are (`ring_{2 + i}`, its first
+    `ranges - 1` stepped prologue sides, `gathered_streams`')."""
+    held = tuple(name for name, taken in zip(('ring_0', 'ring_1'), gathered, strict=True) if taken)
+    return (*held, *(f'ring_{2 + i}' for i in range(ranges - 1) if gathered[0]))

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from collections.abc import Sequence
 from typing import Protocol
 
 import jax
@@ -99,6 +100,13 @@ def region_payload(
         entrywise_fn=programs.entrywise,
         operation_work_fn=operation_work.operation_work,
     )
+
+
+def region_contract(
+    region: Region, roots: Sequence[_rime_algebra.Term] | None = None
+) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
+    """Freezes `region`'s literal and root `(shape, dtype)` contracts before `egglog` runs."""
+    return _rime_algebra.build_region_contract(region, roots=roots)
 
 
 def schedule_name(schedule: object) -> str:

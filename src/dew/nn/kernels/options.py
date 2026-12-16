@@ -1653,6 +1653,15 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
             deterministic_ops_requested())
 
 
+def program_context() -> TraceContext:
+    """This thread's context (`trace_context`) as a program's trace (`OuterProgram.trace`) reads it: its
+    function traced inside a program (`_PASSING`, which `_traced` sets) wherever the trace is asked. The key
+    of a trace held from one (`tuning.lowered_once`), made within a launch's held body, where it settles
+    nothing (`report.settled_trace`): whether a program encloses the asking reaches nothing it makes."""
+    with _records.scoped(_PASSING, value=True):
+        return trace_context()
+
+
 @dataclasses.dataclass(frozen=True)
 class PriceContext:
     """An across-process price context, not an executable key.

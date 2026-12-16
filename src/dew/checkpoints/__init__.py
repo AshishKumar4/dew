@@ -90,6 +90,7 @@ from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
+from dew.checkpoints._legacy import inverse, legacy_renames, rekeyed_fields
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -2173,10 +2174,16 @@ class Checkpoints:
         typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
         held: dict[str, dict] | None = None
+        renames: dict[tuple[str, ...], dict[str, str]] = {}
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
+            # Each leaf an earlier Dew wrote under another name asked, placed, read and decoded under the name
+            # the step holds it by (an average's byte planes among them), the whole read handed back under the
+            # template's names once (row 17119).
             state_tree = _state_tree(template, stored)
+            renames = legacy_renames(state_tree, metadata)
+            state_tree = rekeyed_fields(state_tree, renames)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2232,7 +2239,7 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = self._with_frozen(dict(restored), frozen, held)
+        restored = rekeyed_fields(self._with_frozen(dict(restored), frozen, held), inverse(renames))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:

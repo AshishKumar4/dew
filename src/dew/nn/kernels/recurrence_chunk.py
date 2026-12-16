@@ -1048,13 +1048,14 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
     Requirement('launch', lambda case: case.call is not None and case.call.eligible('mosaic_gpu'),
                 "the recurrence template's launches take no call of these dtypes or widths, or no config "
                 "fits this device or holds in its compiles (each spilling, the start's misses name them), "
-                "or no Mosaic bundle claims its instruction family", row='ledger 1294'),
+                "or no Mosaic bundle claims its instruction family", row=INHERENT),
     Requirement('backward', lambda case: case.product != 'training' or _trains(case.call),
-                "a gradient the template's fast backward does not take (`mainloop_backward."
-                "fast_backward_form`): an fp32 decay a key dimension in three bf16 parts, an fp16 call "
-                "without the delta rule, a decay a key dimension without it (but RWKV6's, `chunk_forward."
-                "erased`), or a bf16 unrounded call with a wide fp32 output; or launches past the device's "
-                "registers or shared memory at its tiles (`template.backward_holds`)", row='ledger 1294'),
+                "a gradient the template's fast backward leaves to the portable math, no recording holding "
+                "its form (`mainloop_backward.fast_backward_form`): an fp32 decay a key dimension in three "
+                "bf16 parts, an fp16 call without the delta rule, a decay a key dimension without it (but "
+                "RWKV6's, `chunk_forward.erased`), or a bf16 unrounded call with a wide fp32 output; or "
+                "launches past the device's registers or shared memory at its tiles "
+                "(`template.backward_holds`)", row=INHERENT),
     Requirement('precision', lambda case: exact_products(None, case.dtype),
                 "a dot algorithm the run declares that narrows the operands' products (TF32's, bf16 parts of "
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "

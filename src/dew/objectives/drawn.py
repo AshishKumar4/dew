@@ -17,6 +17,7 @@ from collections.abc import Callable, Hashable, Iterator, Sequence
 import jax
 import optax
 from jax._src import config as jax_config
+from jax.tree_util import Partial
 
 from dew import _facts
 from dew._cache import holding
@@ -220,6 +221,11 @@ class Weakly[Owner]:
     def __init__(self, owner: Owner, function: Callable):
         self._owner, self._function, self._identity = weakref.ref(owner), function, id(owner)
 
+    @property
+    def owner(self) -> Owner | None:
+        """The object it is bound to, None once that is gone."""
+        return self._owner()
+
     def __call__(self, *args, **kwargs):
         return self._function(self._owner(), *args, **kwargs)
 
@@ -229,6 +235,40 @@ class Weakly[Owner]:
 
     def __hash__(self) -> int:
         return hash((self._identity, self._function))
+
+
+class BoundDraw[Owner](Partial):
+    """A function bound to its owner (`Weakly`) as one value a JIT takes, a `Partial` over its keywords (its
+    children, the JIT's arguments): its structure, which every cache keyed by it holds past a fit (JAX's own;
+    a kept start's programs), holds the owner weakly; the value holds it (`owner`), as the bound method did,
+    and so does every value rebuilt from its structure and children (`jax.device_put`'s, `jax.tree.map`'s),
+    so a caller holding any one of them alone (an initializer a factory returned and placed) calls it
+    whatever else let the owner go (row 17117). A value its owner caches (in its own programs) is a cycle the
+    collector frees: no table outside them holds either."""
+
+    owner: Owner | None
+    drawn: Weakly[Owner]
+    """Its function, the weakly bound draw: its structure (`func`'s), typed."""
+
+    def __new__(cls, func: Weakly[Owner], *args, **keywords):
+        bound = super().__new__(cls, func, *args, **keywords)
+        bound.owner, bound.drawn = func.owner, func
+        return bound
+
+
+def _rebuilt[Owner](func: Weakly[Owner], children: tuple) -> BoundDraw[Owner]:
+    """A `BoundDraw` rebuilt from its structure (its weak `func`) and its children, its owner taken back."""
+    args, keywords = children
+    return BoundDraw(func, *args, **keywords)
+
+
+jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.drawn),
+                                   _rebuilt)
+
+
+def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> BoundDraw[Owner]:
+    """`function` bound to `owner` as one value a JIT takes over `keywords` (`BoundDraw`)."""
+    return BoundDraw(Weakly(owner, function), **keywords)
 
 
 def _held_in(key: Hashable | None) -> Iterator[Held]:

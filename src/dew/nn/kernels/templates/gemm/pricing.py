@@ -265,7 +265,7 @@ class Decoded(NamedTuple):
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
-                 gathered_dtypes: tuple = (None, None), gathered_steps: bool = False
+                 gathered_dtypes: tuple = ((), ()), gathered_steps: bool = False
                  ) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
@@ -277,8 +277,10 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
     the pair's columns (`tile_columns`). `terms`, the products a step issues (an fp32 product's parts', each
-    pair `product.terms` gives, `mosaic_gpu.formed_count`). `gathered_dtypes`, the dtype of each operand's
-    elements (the left's, the right's) its gathered rings fill at their tables' rows, None where none,
+    pair `product.terms` gives, `mosaic_gpu.formed_count`). `gathered_dtypes`, each operand's (the left's,
+    the right's) gathered streams' element dtypes, one a stream its rings fill at their tables' rows (a
+    product's rows and each further column range of theirs a stream, `allocations.gathered_streams`), none
+    where ungathered,
     a kernel gradient's step's rows where `gathered_steps`: where its family fills them by four-row gathers
     (`mosaic.Transport.gathers_four_rows`), their instructions (`step_gathers`) a unit of their own at the
     die's measured seconds an instruction (`targets.GpuTarget.gather_latency`; its fixed seconds a latency the
@@ -301,7 +303,7 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
         vmem = (moved + 2 * tiles.block_m * columns * 4) / shared if shared is not None else 0.0
         return max(products, dma, vmem) + (target.kernel_step_seconds or 0.0)
     staged = () if shared is None else (moved / shared,)
-    gathers = any(dtype is not None for dtype in gathered_dtypes) and family.gathers_four_rows
+    gathers = any(gathered_dtypes) and family.gathers_four_rows
     gather = target.gather_latency if gathers else None
     if gather is not None:
         staged = (*staged, step_gathers(tiles, gathered_dtypes, steps=gathered_steps) * gather[1])
@@ -365,7 +367,8 @@ GATHER_ROWS = 4
 
 def step_gathers(tiles: "Tiles", gathered_dtypes: tuple, *, steps: bool) -> float:
     """The TMA four-row gathers a CTA issues filling a step's gathered blocks of `tiles`, each operand's
-    elements of its `gathered_dtypes` (the left's, the right's; None where ungathered): `GATHER_ROWS` rows an
+    gathered streams of their `gathered_dtypes` (the left's, the right's: a dtype a stream, each stream its
+    own block of the operand's, `step_seconds`'; none where ungathered): `GATHER_ROWS` rows an
     instruction a piece of a row, its pieces the spans of the ring's own swizzle its row takes
     (`gathered.Gathers`: two an 8-row tile at the slot's swizzle, `gathered.swizzled`: a 192-byte row three
     of 64 bytes); a product's rows its tile's (`block_m`, each `block_k` deep), a kernel gradient's (`steps`)
@@ -380,8 +383,8 @@ def step_gathers(tiles: "Tiles", gathered_dtypes: tuple, *, steps: bool) -> floa
         spanned = swizzling.swizzle_columns(dtype, gathered.swizzled(block, dtype))
         return rows / GATHER_ROWS * -(-width // spanned)
 
-    return float(sum(gathers(block, dtype) for block, dtype in zip(blocks, gathered_dtypes, strict=True)
-                     if dtype is not None))
+    return float(sum(gathers(block, dtype) for block, streams in zip(blocks, gathered_dtypes, strict=True)
+                     for dtype in streams))
 
 
 def step_shared_bytes(tiles: "Tiles", family: mosaic.Family, itemsizes: tuple[float, float],

@@ -11,7 +11,7 @@ import grain.python as grain
 
 from dew._records import record
 from dew.batch import Batch
-from dew.data.dataset import Closeable, Records
+from dew.data.dataset import Records, closed
 
 from .base import Provider, Read, Shard, ShardManifest, _single_indexed_manifest, source_record
 from .codec import Value
@@ -190,8 +190,7 @@ class _Rows(Iterator[Batch]):
         self._resumed = position
 
     def close(self) -> None:
-        if isinstance(self._rows, Closeable):
-            self._rows.close()
+        closed(self._rows)
 
 
 def from_hf(dataset: datasets.Dataset | datasets.IterableDataset, identity: str | None = None) -> HF:
