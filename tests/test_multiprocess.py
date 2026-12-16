@@ -157,29 +157,19 @@ def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_eve
     assert sorted(report["refused"] for report in reports) == ["OutsideTable", "PeerFailure"]
 
 
-def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path):
-    """A two-process fit whose first two evaluations each fail on one rank alone, in work that rank does on
-    its own (its rows' token count, then the weights it brings to its devices), trains past both on every
-    rank to its last step: each rank's own work is agreed before the next collective, so both meet each
-    failure at one agreement and train on (`Evaluator.midway`) where one left its peer waiting in the next."""
+@pytest.mark.parametrize("mode", ["survived_validation", "evicted_validation"])
+def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode):
+    """A two-process fit whose evaluations fail on one rank alone, in work that rank does on its own, trains
+    past each on every rank to its last step: each rank's own work is agreed before the next collective, so
+    both meet each failure at one agreement and train on (`Evaluator.midway`) where one left its peer waiting
+    in the next. Its rows' token count, then the weights it brings to its devices (`survived_validation`);
+    or, keeping its average in the host's memory, the average as it comes to the devices after every rank
+    freed its live weights for it (`evicted_validation`): every rank, the failing one and its peer that met
+    the failure at the agreement, puts them back (`Evaluator.restored`)."""
     tokens = np.arange(65, dtype=np.uint16) % 64
     train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
-    reports = run_pool("survived_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
-                       held_tokens=train.train, seq_len=4, timeout=300,
-                       script=Path(__file__).with_name("bounded_validation_worker.py"))
-    assert [report["step"] for report in reports] == [3, 3]
-
-
-def test_a_pool_keeping_its_average_on_the_host_trains_past_an_evaluation_failing_once_its_weights_are_apart(
-        tmp_path):
-    """A two-process fit keeping its average in the host's memory whose first evaluation fails on one rank
-    alone after every rank freed its live weights for the average (`Evaluator.evicted`): every rank puts them
-    back, the failing one and its peer that met the failure at the agreement (`Evaluator.restored`), and
-    trains on to its last step."""
-    tokens = np.arange(65, dtype=np.uint16) % 64
-    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
-    reports = run_pool("evicted_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
-                       held_tokens=train.train, seq_len=4, timeout=300,
+    reports = run_pool(mode, tmp_path / "pool", 2, devices=1, tokens=train.train, held_tokens=train.train,
+                       seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
     assert [report["step"] for report in reports] == [3, 3]
 

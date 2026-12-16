@@ -224,24 +224,3 @@ def test_an_adapted_pretrained_encoder_trains_its_factors_over_one_frozen_base(m
 
 
 # --- probes ----------------------------------------------------------------
-
-
-def test_a_jepa_run_keeping_its_target_on_the_host_scores_each_validation_through_it(mask):
-    """A JEPA run keeping its average, the target encoder, in the host's memory (`Layout(host=("ema",))`)
-    scores each validation pass through that target: the evaluation holds it in the live encoder's place
-    (`Evaluator.evicted`) and hands the target branch the same buffers (`Step.ema`), and the run trains on
-    with its live weights back."""
-    import itertools
-
-    from dew.training import Layout, TrainerAdvanced
-
-    objective = JepaObjective(make_encoder(), make_predictor(), mask, sample=Field("image", (RES, RES, 3)),
-                              momentum=(0.5, 0.5), momentum_steps=1)
-    tracker = RecordingTracker()
-    trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.key(0), tracker=tracker,
-                      advanced=TrainerAdvanced(layout=Layout(host=("ema",))))
-    state = trainer.fit(dataset(image_batches, val=lambda: itertools.islice(image_batches(), 2), batch=8),
-                        steps=2, log_every=1, eval_every=1)
-    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
-    failures = [step for step, scalars in tracker.scalars if "evaluation/failures" in scalars]
-    assert int(state.step) == 2 and not failures and {1, 2} <= set(scored), (scored, failures)

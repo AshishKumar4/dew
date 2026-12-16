@@ -6,7 +6,7 @@ dew is imported inside the modes, as `multiprocess_worker`'s are, so the pool st
 
 from __future__ import annotations
 
-from multiprocess_worker import token_data, token_trainer
+from multiprocess_worker import SHARDED, VOCAB, token_data, token_trainer
 from process_support import serve_mode, worker_parser
 
 
@@ -67,15 +67,16 @@ def evicted_validation(args) -> dict:
     from dew.objectives.lm import LMObjective
     from dew.registry import models
     from dew.training import MeshSpec, Trainer, evaluation
-    from multiprocess_worker import SHARDED, VOCAB
 
     fetched, failed = evaluation.fetched, []
 
     def unfetched(tree, placement):
+        # Fetched on every rank, as every rank's transfer of its own shards is, then refused on one.
+        held = fetched(tree, placement)
         if jax.process_index() == 1 and not failed:
             failed.append("fetched")
-            raise RuntimeError("an average this rank cannot bring to its devices")
-        return fetched(tree, placement)
+            raise RuntimeError("an average this rank cannot hold on its devices")
+        return held
 
     evaluation.fetched = unfetched
     model = models.build("causal_transformer", vocab_size=VOCAB, emb_features=32, num_layers=2, num_heads=4,

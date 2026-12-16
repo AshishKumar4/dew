@@ -1127,12 +1127,22 @@ def test_a_frozen_embeddings_host_steps_run_on_its_startups_programs_alone():
 def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_the_devices():
     """A run keeping its average in the host's memory (`Layout(host=("ema",))`) scores it at each
     evaluation with the live weights it averages off the devices (`Evaluator.evicted`): the devices hold one
-    copy of them, the average's, not the live and the averaged both (row 17030); and the run trains on with
-    its live weights back, to the weights a run keeping its average on the devices ends with."""
+    copy of them, the average's, not the live and the averaged both (row 17030), the step handing the
+    average to a validation that reads it (`Step.ema`); and the run trains on with its live weights back, to
+    the weights a run keeping its average on the devices ends with."""
     from affine_run import Regression, dataset, val_batches
     from recording import RecordingTracker
 
     from dew.training import Layout, Trainer, TrainerAdvanced
+
+    class Averaged(Regression):
+        """A regression whose validation reads its average off the step (`Step.ema`), as an objective
+        scoring through a target network does."""
+
+        def _validation_report(self, variables, batch, step, *, loss, evaluate):
+            if step.ema is None:
+                raise ValueError("this validation reads the step's average")
+            return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
     drawn = jax.eval_shape(lambda: Regression().fresh_variables(jax.random.key(0), None))
     kernel = drawn["params"]["Dense_0"]["kernel"]
@@ -1148,13 +1158,14 @@ def test_an_evaluation_of_a_host_kept_average_holds_one_copy_of_its_weights_on_t
                                 for array in jax.live_arrays()))
             super().log(scalars, step)
 
-    def trained(layout: Layout, tracker=None) -> np.ndarray:
-        trainer = Trainer(Regression(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
+    def trained(layout: Layout, tracker: RecordingTracker) -> np.ndarray:
+        trainer = Trainer(Averaged(), optax.sgd(0.1), key=jax.random.key(0), tracker=tracker,
                           advanced=TrainerAdvanced(layout=layout))
         state = trainer.fit(dataset(val=val_batches(2)), steps=4, log_every=100, eval_every=2)
+        assert not [step for step, scalars in tracker.scalars if "evaluation/failures" in scalars], layout
         return np.asarray(state.variables["params"]["Dense_0"]["kernel"])
 
-    on_devices = trained(Layout())
+    on_devices = trained(Layout(), RecordingTracker())
     on_host = trained(Layout(host=("ema",)), Counting())
     assert held and all(count == 1 for count in held), held
     assert np.array_equal(on_host, on_devices)
