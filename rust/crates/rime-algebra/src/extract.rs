@@ -2996,7 +2996,7 @@ mod tests {
                         Level::new(vec![1.0], 0.0, 0.0),
                         Level::new(vec![5.0], 0.0, 0.0),
                         Level::new(vec![0.0], 0.0, 0.0),
-                        Level::new(vec![-1.0], 0.0, 0.0),
+                        Level::new(vec![], 0.0, -1.0),
                     ],
                 }
             } else {
