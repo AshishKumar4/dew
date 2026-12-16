@@ -207,10 +207,16 @@ def _constant_key(value) -> Hashable:
     own equal one; a device's by its identity, whose content only a transfer reads."""
     if isinstance(value, jax.Array):
         return _cache.Same(value)
+    host = np.asarray(value)
+    return _fingerprint(host.dtype, host)
+
+
+def _fingerprint(dtype, values: np.ndarray) -> str:
+    """An array's fingerprint by its dtype (a key's own, where `values` are its data), shape and content."""
     from dew import _rime
 
-    host = np.ascontiguousarray(value)
-    return str(host.dtype), host.shape, _rime.blake3_domain_bytes("dew.program.constant.v1", host.tobytes())
+    values = np.ascontiguousarray(values)
+    return _rime.blake3_array_fingerprint(str(dtype), [int(d) for d in values.shape], values.tobytes())
 
 
 def known_program_key(lowered: jax.stages.Lowered) -> Hashable | None:
@@ -294,12 +300,8 @@ def _constants_digest(lowered: jax.stages.Lowered) -> str:
             raise Unestablished("the program runs over a constant JAX hoisted out of it that spans other "
                                 "hosts' devices, whose values this process cannot read to state it")
         keyed = jax.numpy.issubdtype(constant.dtype, jax.dtypes.prng_key)
-        values = np.asarray(jax.random.key_data(constant) if keyed else constant)
-        parts.append(_rime.blake3_array_fingerprint(
-            str(constant.dtype),
-            [int(d) for d in values.shape],
-            np.ascontiguousarray(values).tobytes(),
-        ))
+        parts.append(_fingerprint(constant.dtype, np.asarray(jax.random.key_data(constant) if keyed
+                                                             else constant)))
     held.constants = _rime.blake3_domain_bytes("dew.program.consts.v2", "\0".join(parts).encode())
     return held.constants
 
