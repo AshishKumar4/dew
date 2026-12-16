@@ -1311,7 +1311,7 @@ def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*(None,) * ndim))
 
 
-def placed_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
+def inferred_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
     """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
     results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
     `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A

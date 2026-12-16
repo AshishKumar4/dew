@@ -14,7 +14,7 @@ import functools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import jax
 import jax.numpy as jnp
@@ -279,20 +279,20 @@ def real_bounds(segments, real, count: int, *, xp=jnp):
     return first, xp.where(first < held.shape[1], end - 1, -1)
 
 
-def _per_token[F: Callable](method: F) -> F:
+def _per_token[Out](method: Callable[..., Out]) -> Callable[..., Out]:
     """A `Forks` method deriving per-token tables `[B, S, ...]` from a call's `segments` `[B, S]`, placed as
-    the segments are where an Explicit axis splits them (`dew.nn.sharding.placed_like`: a gathered loop's
+    the segments are where an Explicit axis splits them (`dew.nn.sharding.inferred_like`: a gathered loop's
     passes), its tables of the row's documents beside them read on the mesh's automatic axes; a host
     derivation (`xp` NumPy's) as it is."""
     @functools.wraps(method)
-    def placed(self, segments, *args, **kwargs):
+    def placed(self, segments, *args, **kwargs) -> Out:
         if kwargs.get("xp", jnp) is np:
             return method(self, segments, *args, **kwargs)
-        from dew.nn.sharding import placed_like
+        from dew.nn.sharding import inferred_like
 
         segments = jnp.asarray(segments, jnp.int32)
-        return placed_like(functools.partial(method, self), segments)(segments, *args, **kwargs)
-    return cast(F, placed)
+        return inferred_like(functools.partial(method, self), segments)(segments, *args, **kwargs)
+    return placed
 
 
 @struct.dataclass
