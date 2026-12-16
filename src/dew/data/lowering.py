@@ -69,10 +69,10 @@ from dew.data.completion import (
     Completed,
     Held,
     Numbered,
+    earlier,
     held,
     released,
     released_in_place,
-    reorders,
 )
 from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
 from dew.data.dataset import (
@@ -1173,9 +1173,10 @@ class _Build:
     spans: dict[tuple[tuple[int, ...], int, TokenSplit, int], list[tuple[int, int, int]]] = dataclasses.field(
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
-    windows: set[int] = dataclasses.field(default_factory=set, compare=False, hash=False, repr=False)
-    """The windows of the shuffles of an order that ends this build and its copies drew by index, each pass's
-    windows its own (`PassWindows`): what a read's plan names (`dew.data.plan.windows_alike`)."""
+    noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
+    """The rules this build and its copies took making a read's datasets (`dew.data.plan.LOWERED`), which its
+    reader names and compares as it restores a position: a window shuffle's (`reordered`), a hold's
+    (`holding`)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1191,10 +1192,8 @@ class _Build:
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder holds its counts
-        (`completion.HOLDING`); only those the read uses (and how a window shuffle by index windows each
-        pass, as its read lowers it: `dew.data.plan.windows_alike`). A plan records them
-        (`dew.data.plan.Plan.rules`) and a resume compares them."""
+        (`dew.data.pipeline.WorkBalance.DEALING`); only those the read uses, and none its lowering takes
+        (`noted`). A plan records them (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1210,16 +1209,13 @@ class _Build:
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
         balanced = self.training and any(isinstance(stage, BatchStage) and stage.balance is not None
                                          for chain in chains(pipeline) for stage in chain.stages)
-        holding = self.training and any(self.held(pipeline, at) is not None
-                                        for at, stage in enumerate(pipeline.stages) if reorders((stage,)))
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": WorkBalance.DEALING} if balanced else {}),
-                **({"completion": HOLDING} if holding else {})}
+                **({"balance": WorkBalance.DEALING} if balanced else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -1235,13 +1231,21 @@ class _Build:
     def reordered(self, stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
         """`rows` through an order stage (`_reordered`), a window shuffle of an order that ends noted."""
         if isinstance(stage, Shuffle) and stage.window and len(rows) != sys.maxsize:
-            self.windows.add(stage.window)
+            self.noted["windows"] = PassWindows.WINDOWS
         return _reordered(stage, rows)
 
+    def holding(self, pipeline: Pipeline, at: int, hold: Held, *, apart: bool) -> Held:
+        """`hold` at `at`, noted (`HOLDING`) where it holds otherwise than a Dew before it did
+        (`completion.earlier`): in place (`apart`), a batch at a time, or by another decision."""
+        written = _written(pipeline.source, pipeline.stages[:at])
+        if apart or at > pipeline.batch_at or hold != earlier(pipeline.stages[:at], written,
+                                                             counting=self.counting(pipeline)):
+            self.noted["completion"] = HOLDING
+        return hold
+
     def held(self, pipeline: Pipeline, at: int) -> Held | None:
-        """How a reorder at `at` in `pipeline` holds the counts its units carry (`dew.data.completion.held`),
-        over the stages written before it (`_written`): counted past the bound's marks before it, or from a
-        root whose mix stamps its draws (`stamped`); a mark after it, uncounted there, holds none."""
+        """How a reorder at `at` holds its units' counts (`completion.held`) over the stages written before
+        it (`_written`): counted past the bound's marks there, or from a root whose mix stamps its draws."""
         written = _written(pipeline.source, pipeline.stages[:at])
         return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
 
@@ -1998,16 +2002,17 @@ class _Build:
             units = BATCHES if at > pipeline.batch_at else ROWS
             if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
                 order = functools.partial(self.reordered, stage)
+                hold = self.holding(pipeline, at, hold, apart=True)
                 held_rows = released_in_place(rows, order, hold, units, block=stage.window)
                 return self.skipping(held_rows, pipeline, at)
+            hold = self.holding(pipeline, at, hold, apart=False)
             numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
+            ends = not order_reach(pipeline.stages[:at], self.lowering.parts_unending)[0]
+            if self.read == "memory" and ends:  # Its stream read through once, as before, placing each count.
+                return released(numbered, stage.window, stage.seed, units)
             if stage.window is not None:  # Released as each is drawn, however far the stream reads.
                 return Completed(WindowShuffle(numbered, window=stage.window, seed=stage.seed), units)
-            ending = not order_reach(pipeline.stages[:at], self.lowering.parts_unending)[0]
-            if self.read == "memory" and ending:  # Read through once, to place each count.
-                return released(numbered, None, stage.seed, units)
-            raise ValueError(f"the shuffle of every row in {_name(pipeline)} reads an order that never ends, "
-                             "so no count waits for its example's every piece: shuffle within a window")
+            raise ValueError(f"the shuffle of every row in {_name(pipeline)} never ends: shuffle in a window")
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
             return self.skipping(self.reordered(stage, rows), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:

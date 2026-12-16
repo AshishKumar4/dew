@@ -7,7 +7,7 @@ import dataclasses
 import importlib.metadata
 import os
 import uuid
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
 import grain.python as pygrain
@@ -28,7 +28,7 @@ from dew.data.dataset import (
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
-from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged, windowed, windows_alike
+from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged, lowered, lowered_alike
 from dew.data.shared import SharedMapping
 from dew.data.storage import MIRRORED, Mirrored, PositionText, carried_mirrors
 
@@ -240,12 +240,12 @@ class _PerShare(Forwarding, Iterator[Batch]):
         stop_seconds: float,
         endless: bool = True,
         replicated: bool = False,
-        windows: Collection[int] = (),
+        noted: Mapping[str, str] | None = None,
     ):
         self._open, self._plan = open_reader, plan
-        # The window shuffles its lowering draws by index, noted as its read is made, which its positions name
-        # and a restore compares before it restores the read (`dew.data.plan.windows_alike`).
-        self._windows: Collection[int] = windows
+        # The rules its lowering takes, noted as its read is made, which its positions name and a restore
+        # compares before it restores the read (`dew.data.plan.lowered_alike`).
+        self._noted: Mapping[str, str] = {} if noted is None else noted
         self._resume: DataResume = resume
         self._stop_seconds = stop_seconds
         self._endless = endless
@@ -316,11 +316,11 @@ class _PerShare(Forwarding, Iterator[Batch]):
         return self._position_text({_position.REPLICATED: saved} if self._replicated else saved)
 
     def _planned(self) -> Mapping[str, object]:
-        """Its plan's record, naming the windows its read draws once it is made (`dew.data.plan.windowed`)."""
-        if not self._windows:
+        """Its plan's record, naming the rules its read took once it is made (`dew.data.plan.lowered`)."""
+        if not self._noted:
             return self._plan_record
         if self._drawn_record is None:
-            self._drawn_record = SharedMapping.of(dict(windowed(dict(self._plan_record), drawn=True)))
+            self._drawn_record = SharedMapping.of(dict(lowered(dict(self._plan_record), self._noted)))
         return self._drawn_record
 
     def set_state(self, state: bytes) -> None:
@@ -351,11 +351,11 @@ class _PerShare(Forwarding, Iterator[Batch]):
         otherwise than this Grain's, naming both; one they read alike resumes. The read opened before it,
         its failure (a file it cannot open) is its own, never a version's (row 12178)."""
         made = self._open()
-        # Its windows as its read draws them, compared before the read restores anything (`plan`, the saved
-        # position's plan); refused, the reader holds no position of it: a restart
+        # The rules its read takes as it is made, compared before the read restores anything (`plan`, the
+        # saved position's plan); refused, the reader holds no position of it: a restart
         # (`dew.training._fit.restarted`) reads its own position afresh.
         self._saved = None
-        windows_alike(plan, bool(self._windows))
+        lowered_alike(plan, self._noted)
         read = iter(made)
         try:
             read.set_state(saved)

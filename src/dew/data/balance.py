@@ -187,7 +187,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
         return WorkBalanced(rows, balance, batch, field, shares=shares, shards=shards)
-    units = Numbered(rows, reach=hold.reach)
+    units = Numbered(rows, reach=build.holding(pipeline, pipeline.batch_at, hold, apart=False).reach)
     return Completed(WorkBalanced(units, balance, batch, field, shares=shares, shards=shards))
 
 
@@ -209,4 +209,5 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
-    return released_in_place(rows, order, hold, block=balance.steps * stage.size)
+    return released_in_place(rows, order, build.holding(pipeline, pipeline.batch_at, hold, apart=True),
+                             block=balance.steps * stage.size)

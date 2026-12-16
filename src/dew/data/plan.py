@@ -1160,27 +1160,33 @@ def streams_parquet(source: JSON) -> bool:
 
 WINDOWS = "pass-remainder"
 """How a window shuffle a read draws by index over an order that ends windows each pass
-(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. A read's
-lowering notes the shuffles it draws so (`dew.data.lowering._Build.reordered`), and the reader names the rule
-in the positions it saves (`rules.windows`) and compares it as it restores one (`windows_alike`)."""
+(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder."""
+
+LOWERED = ("windows", "completion")
+"""The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
+shuffle by index windows each pass (`WINDOWS`), and how a reorder holds the counts of its examples where it
+holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A reader names them in the
+positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
 
 
-def windows_alike(saved: Mapping[str, object], drawn: bool) -> None:
-    """Refuse a saved plan whose `rules.windows` is not what this read's lowered datasets draw (`drawn`, a
-    window shuffle of an order that ends by index), naming it: its windows hold other rows."""
-    held = record(saved.get("rules", {}), "saved data plan rules").get("windows")
-    here = WINDOWS if drawn else None
-    if held != here:
-        raise PlanChanged(("rules.windows",), f"the saved data position read its window shuffles by "
-                          f"{held!r}, and this read draws them by {here!r}, whose windows hold other rows "
-                          f"(docs/design/data.md, the rules): {_RESUMED}")
+def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
+    """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
+    datasets took (`noted`), naming each: its rows come next otherwise."""
+    held = record(saved.get("rules", {}), "saved data plan rules")
+    differ = [name for name in LOWERED if held.get(name) != noted.get(name)]
+    if differ:
+        read = "; ".join(f"{name} {held.get(name)!r} where this read takes {noted.get(name)!r}"
+                         for name in differ)
+        raise PlanChanged(tuple(f"rules.{name}" for name in differ),
+                          f"the saved data position read by other rules ({read}), which decide other rows "
+                          f"next (docs/design/data.md, the rules): {_RESUMED}")
 
 
-def windowed(plan: Mapping[str, object], drawn: bool) -> Mapping[str, object]:
-    """`plan`, a reader's plan record, naming the windows its lowered datasets draw (`windows_alike`)."""
-    if not drawn:
+def lowered(plan: Mapping[str, object], noted: Mapping[str, str]) -> Mapping[str, object]:
+    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`)."""
+    if not noted:
         return plan
-    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), "windows": WINDOWS}}
+    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), **noted}}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1463,9 +1469,9 @@ class Plan:
     def _rules_alike(self, saved: Mapping[str, object]) -> None:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
-        compares itself (`dew.data.readers._PerShare.set_state`), and the windows a reader's lowering draws
-        (`WINDOWS`, `windows_alike`), which it compares once it is lowered, are not compared here."""
-        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", "windows"})
+        compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
+        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
                   if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).

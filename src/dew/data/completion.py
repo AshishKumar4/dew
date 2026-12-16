@@ -137,6 +137,25 @@ def held(stages: Sequence[Stage], *, counting: bool) -> Held | None:
     return Held(reach(layout))
 
 
+def earlier(stages: Sequence[Stage], written: Sequence[Stage], *, counting: bool) -> Held | None:
+    """The hold a Dew before `HOLDING` took at a reorder after `stages` (`written`, a memory read's held
+    ones first), whose run counts (`counting`, the whole chain's): where a layout before it cut its examples,
+    back to that layout's reach, unless a shuffle came after it, or a step after it made several rows of a
+    window of some reach; none past a split alone. A reorder holding so holds as it did (`HOLDING` is named
+    where one holds otherwise)."""
+    if not (counting and cuts(written)):
+        return None
+    laid = max((at for at, stage in enumerate(stages) if cuts((stage,))), default=None)
+    if laid is None:
+        return Held(None)
+    layout, after = stages[laid], stages[laid + 1:]
+    if any(isinstance(stage, Shuffle) for stage in after) or not isinstance(layout, (Pack, Windows)):
+        return Held(None)
+    reaching = reach(layout)
+    splitting = any(isinstance(stage, (FlatMap, MapBatch, Native)) for stage in after)
+    return Held(None if reaching and splitting else reaching)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Units:
     """What a reorder's units carry of the examples they count, and how a unit takes the counts its draw

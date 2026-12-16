@@ -26,7 +26,7 @@ import math
 import statistics
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, overload, runtime_checkable
 
@@ -1346,8 +1346,9 @@ class GlobalStream(Cursored):
     (or an iterator) none of them started; the stream starts it at its first
     batch. A restore uses it instead of replaying the stream, since an offset
     is just a slice bound, and makes it as it restores a position the run read
-    into: the window shuffles its lowering draws by index (`windows`, noted as
-    it is made) are compared with the position's (`dew.data.plan.windows_alike`),
+    into: the rules its lowering takes as it is made (`noted`: its window
+    shuffles' windows, how it holds counts) are compared with the position's
+    (`dew.data.plan.lowered_alike`),
     and the datasets kept for its first batch, so no worker starts twice and
     none for a position it refuses.
 
@@ -1373,12 +1374,13 @@ class GlobalStream(Cursored):
         resume: DataResume = "exact",
         endless: bool = True,
         published: Callable[[Mapping[str, object] | None], None] | None = None,
-        windows: Collection[int] = (),
+        noted: Mapping[str, str] | None = None,
     ):
         self._open = open_at
-        # The window shuffles its lowering drew by index, noted as its read is made, and the read a restore
-        # made at its offset, which its first batch starts.
-        self._windows, self._made = windows, None
+        # The rules its lowering took, noted as its read is made, and the read a restore made at its offset,
+        # which its first batch starts.
+        self._noted: Mapping[str, str] = {} if noted is None else noted
+        self._made: tuple[int, pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch]] | None = None
         # Each read's Grain position handed on as it is read, a closed reader's as None: what its loading
         # workers' positions carry beside their rows (`dew.data.readers.WorkerMirrors`, row 4339).
         self._published = published
@@ -1411,10 +1413,10 @@ class GlobalStream(Cursored):
         return batch
 
     def cursor(self) -> _position.Global:
-        from dew.data.plan import windowed
+        from dew.data.plan import lowered
 
         return _position.Global(records=self._records, order=self._order,
-                                plan=windowed(self._plan_record, bool(self._windows)))
+                                plan=lowered(self._plan_record, self._noted))
 
 
     @property
@@ -1460,12 +1462,12 @@ class GlobalStream(Cursored):
         self.close()
         self._records = saved.records
         if saved.plan is not None and saved.records:
-            # A position the run read into: its windows as its read draws them, the read made at its offset
-            # and kept for the first batch; a fresh read's, or a phase's own seek, holds none to compare.
-            from dew.data.plan import windows_alike
+            # A position the run read into: the rules its read takes as it is made at its offset, kept for the
+            # first batch; a fresh read's, or a phase's own seek, holds none to compare.
+            from dew.data.plan import lowered_alike
 
             made = self._open(saved.records)
-            windows_alike(saved.plan, bool(self._windows))
+            lowered_alike(saved.plan, self._noted)
             kept = saved.records, made
         self._made = kept
 
