@@ -562,13 +562,17 @@ pub struct ExtractGraph {
 
 impl ExtractGraph {
     pub fn new(num_classes: usize, num_levels: usize) -> Self {
+        Self::with_capacity(num_classes, 0, num_levels)
+    }
+
+    pub fn with_capacity(num_classes: usize, node_capacity: usize, num_levels: usize) -> Self {
         let mut class_nodes = Vec::with_capacity(num_classes);
         for _ in 0..num_classes {
             class_nodes.push(Vec::new());
         }
         Self {
             num_classes,
-            nodes: Vec::new(),
+            nodes: Vec::with_capacity(node_capacity),
             class_nodes,
             num_levels,
             class_sizes: vec![0usize; num_classes],
@@ -1357,8 +1361,7 @@ fn contains_usize(haystack: &[usize], needle: usize) -> bool {
 
 /// Exact lexicographic comparison of precomputed flat level-value slices over `len` levels.
 #[inline]
-fn cmp_vals_slice(a: &[f64], b: &[f64]) -> Ordering {
-    let len = a.len().max(b.len());
+fn cmp_vals_slice(a: &[f64], b: &[f64], len: usize) -> Ordering {
     let mut i = 0usize;
     while i < len {
         let va = if i < a.len() { a[i] } else { 0.0 };
@@ -1931,7 +1934,7 @@ where
             // By invariant every chosen class was added via a live root-reachable edge and
             // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
             // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-            if cmp_vals_slice(&cur_vals, &best_vals) == Ordering::Less {
+            if cmp_vals_slice(&cur_vals, &best_vals, val_levels) == Ordering::Less {
                 let mut vi = 0usize;
                 while vi < val_levels {
                     best_vals[vi] = cur_vals[vi];
@@ -2412,6 +2415,41 @@ mod tests {
             assert_eq!(vals[1], expected.levels[1].valued());
         }
     }
+    #[test]
+    fn flat_graph_costs_price_vals_exact_sum_dyadic_exhaustive() {
+        let eps = 2.0_f64.powi(-45);
+        let two = |l0: f64, l1: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::with_capacity(4, 6, 2);
+        g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
+        g.add_node(1, "d1", vec![], two(1.0 - 3.0 * eps, 7.0));
+        g.add_node(1, "u1", vec![3], two(1.0 - 2.0 * eps, 5.0));
+        g.add_node(2, "d2", vec![], two(1.0 - 1.0 * eps, 3.0));
+        g.add_node(2, "u2", vec![3], two(1.0, 15.0));
+        g.add_node(3, "s", vec![], two(3.0 * eps, 11.0));
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        let mut out = [0.0f64; 2];
+        for k in 1..=4usize {
+            for a in 0..6usize {
+                for b in 0..6usize {
+                    for c in 0..6usize {
+                        let seq = [a, b, c, (a + b + c) % 6];
+                        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+                        let mut ref0 = 0.0f64;
+                        let mut ref1 = 0.0f64;
+                        for &nid in &seq[..k] {
+                            ref0 += flat.node_summed[nid * 2];
+                            ref1 += flat.node_summed[nid * 2 + 1];
+                        }
+                        assert_eq!(out[0].to_bits(), ref0.to_bits(), "l0 mismatch k={k} seq={:?}", &seq[..k]);
+                        assert_eq!(out[1].to_bits(), ref1.to_bits(), "l1 mismatch k={k} seq={:?}", &seq[..k]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
@@ -2533,7 +2571,7 @@ mod kani_proofs {
         let two = |l0: f64, l1: f64| MultiLevelCost {
             levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
         };
-        let mut g = ExtractGraph::new(4, 2);
+        let mut g = ExtractGraph::with_capacity(4, 6, 2);
         g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
         g.add_node(1, "d1", vec![], two(1.0 - (d1_eps as f64) * eps, d1_l1 as f64));
         g.add_node(1, "u1", vec![3], two(1.0 - (u1_eps as f64) * eps, u1_l1 as f64));
@@ -2543,10 +2581,9 @@ mod kani_proofs {
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        // Pre-dirty `scratch` with a non-zero prior evaluation to prove `reset_bounded` +
-        // scratch reuse leave zero stale accumulator state.
-        let mut warmup = [0.0f64; 2];
-        flat.price_vals_into(&[1, 3, 5], 4, &mut scratch, &mut warmup);
+        // Pre-dirty `scratch` with concrete non-zero state to prove `reset_bounded` clears it.
+        scratch.summed_acc[0].add_bounded(1.5, 0);
+        scratch.summed_acc[1].add_bounded(2.5, 0);
 
         let k: usize = kani::any();
         let n0: usize = kani::any();
@@ -2590,7 +2627,7 @@ mod kani_proofs {
         let single = |v: u8| MultiLevelCost {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
         };
-        let mut g = ExtractGraph::new(4, 1);
+        let mut g = ExtractGraph::with_capacity(4, 6, 1);
         let n_root = g.add_node(0, "r", vec![1, 2], single(0));
         let n_d1 = g.add_node(1, "d1", vec![], single(d1));
         g.add_node(1, "u1", vec![3], single(u1));
@@ -2770,7 +2807,7 @@ mod kani_proofs {
         let v_u2 = 1.0 - (u2_eps as f64) * eps;
         let v_sh = (sh_eps as f64) * eps;
 
-        let mut g = ExtractGraph::new(4, 2);
+        let mut g = ExtractGraph::with_capacity(4, 6, 2);
         let n_root = g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
         let n_d1 = g.add_node(1, "d1", vec![], two(v_d1, d1_l1 as f64));
         g.add_node(1, "u1", vec![3], two(v_u1, u1_l1 as f64));
@@ -2826,11 +2863,11 @@ mod kani_proofs {
         let mut gt_best = dags[0];
         let mut di = 1usize;
         while di < 4 {
-            if cmp_vals_slice(&dags[di], &gt_best) == Ordering::Less {
+            if cmp_vals_slice(&dags[di], &gt_best, 2) == Ordering::Less {
                 gt_best = dags[di];
             }
             di += 1;
         }
-        assert_eq!(cmp_vals_slice(&exact_vals, &gt_best), Ordering::Equal);
+        assert_eq!(cmp_vals_slice(&exact_vals, &gt_best, 2), Ordering::Equal);
     }
 }
