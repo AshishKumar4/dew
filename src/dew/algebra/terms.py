@@ -1535,7 +1535,9 @@ def meshed_context(ctx: jax_core.JaxprEqnContext, mesh) -> jax_core.JaxprEqnCont
     was traced in (a map's within the `manual_map` that runs it)."""
     configs = list(ctx.configs)
     configs[_config_place("abstract_mesh_context_manager")] = mesh
-    return jax_core.JaxprEqnContext._create(ctx.xla_metadata, tuple(configs))
+    # JAX makes a context from its metadata's items (a held key), which it holds as a dict.
+    held = ctx.xla_metadata
+    return jax_core.JaxprEqnContext._create(None if not held else tuple(sorted(held.items())), tuple(configs))
 
 
 def context_key(ctx: jax_core.JaxprEqnContext) -> tuple:
