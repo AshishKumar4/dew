@@ -181,11 +181,11 @@ def _argument_type(aval) -> tuple:
 def _untold(lowered: jax.stages.Lowered) -> tuple:
     """What `lowered`'s executable is built from that its text states nowhere: the arguments its program
     reads (`kept_var_idx`: JAX prunes one it never reads, so `x * 2` and `y * 2` of `(x, y)` are one text,
-    each handed the other's executable answering the other's sum), and its results' types (a weak-typed
-    result, `1.0`'s, and a strong one, `jnp.float32(1.0)`'s, are one text too; an executable answers by
-    its own program's)."""
+    each handed the other's executable answering the other's sum), and its results' types as JAX states
+    them (a weak-typed result, `1.0`'s `~float32[]`, and a strong one, `jnp.float32(1.0)`'s, are one text
+    too; an executable answers by its own program's; a token among them)."""
     kept = tuple(sorted(lowered._lowering.compile_args["kept_var_idx"]))
-    return kept, tuple(map(_argument_type, lowered._lowering.compile_args["global_out_avals"]))
+    return kept, tuple(str(aval) for aval in lowered._lowering.compile_args["global_out_avals"])
 
 
 def program_key(lowered: jax.stages.Lowered) -> Hashable:
