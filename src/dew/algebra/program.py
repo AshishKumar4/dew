@@ -303,15 +303,17 @@ def _scope_of(accurate: bool, saturation: engine.Saturation, kernels: bool) -> _
     deriving = _deriving(accurate, saturation)
     if not kernels:
         return _Scope(deriving, None, None)
-    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
+    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS, NAMED_DECISIONS
     from dew._devices import deterministic_ops_requested
 
     base = fusion.choice_context()
     # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
-    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
+    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's; one whose
+    # regions left as written are named by their decisions (`region_names`) no unnamed one's.
     kernels_key = _Kernels(base[0], generation.assumption(), (
         generation.backend(), KERNEL_CHOICES.value, KERNEL_PINS.value, generation.draws(),
-        deterministic_ops_requested(), fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value))
+        deterministic_ops_requested(), fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value,
+        NAMED_DECISIONS.value))
     return _Scope(deriving, kernels_key, base)
 
 

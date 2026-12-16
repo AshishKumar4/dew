@@ -12,7 +12,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.nn.derivatives import Realization, Statement, bind
-from dew.nn.kernels import gemm, grouped_quantized, xla_products
+from dew.nn.kernels import gemm, gemm_words, grouped_quantized, xla_products
 from dew.nn.kernels.formats import Bf16Window
 from dew.nn.kernels.templates.gemm import grouped_spec, launched_whole
 
@@ -26,7 +26,7 @@ class MosaicWindowPackedGmm(grouped_quantized.MosaicWordPackedGmm):
     DEFAULT_FMT: ClassVar[str] = "window"
 
 
-WINDOW = gemm.word_packed_op(
+WINDOW = gemm_words.word_packed_op(
     "Mosaic's window-decoding stages", "the decoded matrix's XLA product", WINDOW_ROW,
     behind={"sm80": "an A100's ran 2-11x XLA's at decode rows and ~8x at prefill (one 64x64 tile a call, row "
                     "13647)"})
@@ -62,12 +62,12 @@ def window_product(lhs: jax.Array, window: Bf16Window, group_sizes: jax.Array | 
     rows = lhs.astype(jnp.bfloat16)
     meta = jnp.asarray(window.meta)
     launch = MosaicWindowPackedGmm()
-    dense, words, sizes, bank, mosaic = gemm.word_packed(
+    dense, words, sizes, bank, mosaic = gemm_words.word_packed(
         WINDOW, launch, window, lhs, group_sizes, grouped_spec(meta),
         lambda words, sizes: launched_whole(lhs, window, group_sizes), name="window_product",
         interpret_on_cpu=interpret_on_cpu)
     if mosaic:
-        value, pulled, portable = gemm.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense)
+        value, pulled, portable = gemm_words.word_packed_rules(launch, bank, interpret_on_cpu, dense=dense)
         product = bind(Statement("test_a_window_product_holds_every_order", meaning=portable),
                        Realization(value, launch=True, pulled=pulled))
         operands = (words, sizes, meta)

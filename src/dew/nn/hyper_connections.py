@@ -332,8 +332,10 @@ def pre_weights(mixes, scale, base, eps: float):
 
 
 def collapse_by(pre, streams):
-    """`sum_h pre[h] streams[h]` in fp32 (`at_least_fp32`), back in the streams' dtype."""
-    return jnp.sum(pre[..., None] * streams.astype(at_least_fp32(streams.dtype)), axis=2).astype(
+    """`sum_h pre[h] streams[h]` in fp32 (`at_least_fp32`), back in the streams' dtype: the streams
+    `[..., H, D]` summed over their own axis, the second to last, whatever their leading rank (a decoder's
+    `[B, S]` or rows flattened)."""
+    return jnp.sum(pre[..., None] * streams.astype(at_least_fp32(streams.dtype)), axis=-2).astype(
         streams.dtype
     )
 

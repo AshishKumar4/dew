@@ -739,7 +739,7 @@ class CausalSelfAttention(nn.Module):
         if ctx.qk_norm and (self._whole_norm or self.qk_norm_after_rotary):
             return False
         if (self.qk_clip is not None or ctx.ngpt is not None or self.temperature_tuning is not None
-                or self.qsa is not None or self._sows or not self.prologued):
+                or self._sows or not self.prologued):
             return False
         return not local
 

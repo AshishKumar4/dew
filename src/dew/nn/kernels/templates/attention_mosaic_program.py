@@ -56,6 +56,7 @@ from dew.nn.kernels.templates.attention import (
     band_origins_of,
     bits_block_map,
     bits_walk,
+    bits_words,
     block_map,
     differentiable,
     drops_in_place,
@@ -1502,7 +1503,7 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     # The bits cover every key tile's words, the last tile's past the call's keys (none set) too; a call
     # reading them passes its walks no bounds.
     batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
-    words = -(-call.key_rows // block_k) * block_k // 32 + 1
+    words = bits_words(-(-call.key_rows // block_k) * block_k)
     if call.bits is not None:
         bits = worded(call.bits, words)
     else:
