@@ -11,12 +11,12 @@ from jax.experimental.mosaic.gpu import fragmented_array, utils as mgpu_utils
 from jax.experimental.mosaic.gpu.mma import MMALayouts
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import arith, memref, scf
+from jax.extend.mlir.dialects import arith, memref, scf, vector
 
 from dew._rime import facts as cost
 from dew._rime.facts import Work
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import emission, inline_work
+from dew.nn.kernels.templates import emission, inline_work, scan
 
 ADD = gpu_primitives.AtomicOpType.ADD
 
@@ -111,6 +111,34 @@ def test_inline_ptx_counts_by_its_instructions_and_an_unknown_one_is_unpriced():
     assert _counted(_ptx("fma.rn.bf16x2")) == Work(operations=2 * 128)
     with pytest.raises(emission.Unpriced):
         _counted(_ptx("dp4a.u32.u32"))
+
+
+def test_a_warps_hardware_reduction_issues_once_where_a_butterfly_shuffles_at_each_step():
+    """A warp's sum of a word of a tile its lanes hold apart (`scan.blocked`'s layout, a top-k row's keys)
+    through its hardware reduction (`utils.redux`, `redux.sync`) issues one instruction on every lane of its
+    warps; the butterfly it replaces (`utils.warp_tree_reduce`) a shuffle and an add at each of its five
+    steps, the add on data its lanes hold (row 17107: a top-k mask fell back to the butterfly where no rule
+    priced `redux.sync`, its registers past a Blackwell's budget; the count stood the row's keys in alike on
+    every lane, its threshold search's adds free)."""
+    def summed(reduce):
+        def body(ctx, tile):
+            del ctx
+            [word] = tile.registers.flat
+            reduce(vector.extract(word, [], [0]))
+        return body
+
+    def hardware(value):
+        mask = arith.constant(ir.IntegerType.get_signless(32), -1)
+        return mgpu_utils.redux(value, mask, mgpu_utils.ReductionKind.ADD)
+
+    def counted(reduce) -> Work:
+        return inline_work.body_work(summed(reduce), (jax.ShapeDtypeStruct((128,), jnp.int32),),
+                                     (scan.blocked(128),))
+
+    assert counted(hardware) == Work(shuffles=128)
+    # Each step a shuffle and the add combining its lanes' sums, which data decides.
+    assert counted(lambda value: mgpu_utils.warp_tree_reduce(value, arith.addi, 32)) == Work(
+        shuffles=5 * 128, integer_operations=5 * 128)
 
 
 def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():

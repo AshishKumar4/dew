@@ -47,8 +47,9 @@ _INTEGER = frozenset({
     "arith.addi", "arith.subi", "arith.divui", "arith.divsi", "arith.remui", "arith.remsi", "arith.andi",
     "arith.ori", "arith.xori", "arith.shli", "arith.shrui", "arith.shrsi", "arith.minsi", "arith.maxsi",
     "arith.minui", "arith.maxui", "arith.cmpi", "arith.ceildivsi", "arith.floordivsi"})
-"""Elementwise integer operations, on the integer units where they compute a vector's lanes; a scalar's (an
-index, an address) is free, as `emission` takes a kernel's scalar index arithmetic."""
+"""Elementwise integer operations, on the integer units where they compute a vector's lanes or a scalar its
+lanes' data decides (`_Lanes.lane_data`: a shuffle's sums); an index's or an address's is free, as `emission`
+takes a kernel's scalar index arithmetic."""
 
 _SPECIAL = frozenset({"math.exp", "math.exp2", "math.log", "math.log2", "math.log1p", "math.tanh",
                       "math.rsqrt", "math.sqrt", "math.sin", "math.cos", "math.erf"})
@@ -66,7 +67,9 @@ _FREE_PREFIXES = ("llvm.mlir.", "builtin.unrealized_conversion_cast", "gpu.threa
 """Ops that move a value between registers or name a thread's place (a barrier's wait), which compute
 nothing a unit's rate prices: register moves, addresses (`llvm.getelementptr`'s arithmetic), a thread's
 indices and synchronization. A shuffle (`nvvm.shfl.sync`) issues on every lane of its warps
-(`Work.shuffles`)."""
+(`Work.shuffles`), as does a warp's hardware reduction (`nvvm.redux.sync`, `utils.redux`): one instruction a
+warp for its 32 lanes, where the butterfly it replaces (`utils.warp_tree_reduce`) shuffles at each of its five
+steps."""
 
 _FREE = frozenset({
     "arith.constant", "arith.index_cast", "arith.index_castui", "arith.extsi", "arith.extui", "arith.trunci",
@@ -209,15 +212,21 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
         fn(_Launch(), *(_stand_in(aval, kind, argument)
                         for aval, kind, argument in zip(avals, arg_types, held, strict=True)))
 
-    return _walked(capability, types, build, warp)
+    # An array in a layout spreading it over the lanes holds each lane's own words, which its stand-in, a
+    # splat of one argument, would hold alike on every lane: data a lane holds apart (a top-k row's keys).
+    apart = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
+             if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)
+             and not isinstance(mgpu_layout(kind), fragmented_array.WGSplatFragLayout)]
+    return _walked(capability, types, build, warp, apart=apart)
 
 
 def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
-            warp: int | None, origins: Mapping[int, int] | None = None) -> Work:
+            warp: int | None, origins: Mapping[int, int] | None = None, *, apart: Sequence[int] = ()) -> Work:
     """The code `build` emits into a scratch module's function of `types`' arguments for `capability`
     (Mosaic GPU's dialect registered, the module's architecture its), walked over a warpgroup's lanes, or
     `warp`'s alone where a warp's role runs it (`_Lanes`); each device buffer argument at `origins` (its
-    place among them) a view whose first element lies that many elements past a sector's start."""
+    place among them) a view whose first element lies that many elements past a sector's start; each argument
+    at `apart` data its lanes hold apart (`_Lanes.varying`)."""
     with jax_mlir.make_ir_context() as context, ir.Location.unknown():
         from jaxlib.mosaic.python import mosaic_gpu as dialect
 
@@ -237,6 +246,7 @@ def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callab
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
         lanes = _Lanes(aligned=origins is not None)
+        lanes.varying.update(block.arguments[at] for at in apart)
         for at, elements in (origins or {}).items():
             if elements:
                 # Its place every lane's, its own: what reads it reads its lanes (`relative`).
@@ -507,7 +517,7 @@ class _Lanes:
                         if active.any() and len(known) == len(places) else moving)
             moved = _bytes(value) * distinct
             return Work(shared_bytes=moved) if _shared(address.type) else Work(device_bytes=moved)
-        if name.startswith("nvvm.shfl.sync"):
+        if name.startswith(("nvvm.shfl.sync", "nvvm.redux.sync")):
             return Work(shuffles=issued)
         if name in _FREE or name.startswith(_FREE_PREFIXES):
             return Work()
@@ -533,10 +543,13 @@ class _Lanes:
         if typed is None:
             raise Uncounted(f"{name}, of no result")
         elements = _elements(typed) * issued
+        # A scalar's integer arithmetic computes where data its lanes hold decides it (a shuffle's sums, a
+        # load's ranks); an index's or an address's, its lanes' place and uniform terms decide, is free.
+        computes = isinstance(typed, ir.VectorType) or self.lane_data(op)
         if name == "arith.select":
             if _is_float(typed):
                 return Work(operations=elements)
-            return Work(integer_operations=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_operations=elements) if computes else Work()
         if name in _FLOAT:
             return Work(operations=elements)
         if name in _SPECIAL:
@@ -544,10 +557,17 @@ class _Lanes:
         if name in _CONVERSIONS:
             return Work(conversions=elements)
         if name == "arith.muli":
-            return Work(integer_multiply_adds=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_multiply_adds=elements) if computes else Work()
         if name in _INTEGER:
-            return Work(integer_operations=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_operations=elements) if computes else Work()
         raise Uncounted(f"no rule counts {name}")
+
+    def lane_data(self, op) -> bool:
+        """Whether `op` computes on data its lanes hold apart: an operand that varies between lanes, and a
+        result neither its lanes' place decides (`values`) nor an address up to a uniform term
+        (`relative`)."""
+        return (any(operand in self.varying for operand in op.operands)
+                and all(self.values.get(made) is None and made not in self.relative for made in op.results))
 
 
 # A correctly rounded division (`div.rn.f32`, `inline_forms.quotients`) one float operation, as `emission`
@@ -692,8 +712,9 @@ def _instruction(words: list[str], issued: float, moving: float) -> Work:
     mnemonic = words[0]
     elements = 2 if "x2" in mnemonic else 1
     floating = any(kind in mnemonic for kind in ("f32", "f16", "bf16", "f64"))
-    if mnemonic.startswith("shfl."):
-        # A lane exchange (`across.uniform`'s `shfl.sync.idx`): a shuffle on every lane of its warps.
+    if mnemonic.startswith(("shfl.", "redux.")):
+        # A lane exchange (`across.uniform`'s `shfl.sync.idx`) or a warp's hardware reduction (`redux.sync`):
+        # one instruction on every lane of its warps.
         return Work(shuffles=issued)
     if mnemonic.startswith(("setp.", "selp.")):
         # A compare's or a select's one issue: FSETP or FSEL on the fp32 lanes, ISETP or SEL on the ALU.
