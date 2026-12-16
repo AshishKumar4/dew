@@ -1950,6 +1950,8 @@ class _Passes:
             # rounding; a decode's exits write their codas' caches pass by pass; a capture of any method
             # keeps what no scan stacks (a method's non-array return).
             return "unrolled"
+        if self.decode and self.shared is None:
+            return "once"  # each pass's cache read and written where it lies, no scan stacking it (row 17288)
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
@@ -2330,8 +2332,7 @@ class _Passes:
     def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
         """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
         read through their carried taps (`gradient_taps`); the switch cuts gradients before the backprop."""
-        # The pass checkpointed, not its step's switch, its spans' endpoints kept (`spanned.recomputed_pass`);
-        # the pass the cut stops exits and enters stopped, where a static cut stops them (`fixed`).
+        # The pass checkpointed, not its switch (`spanned.recomputed_pass`), stopped at the cut (`fixed`).
         backprop = self.loop.backprop_steps
         at_cut = False if backprop is None else step == passes - backprop
 
@@ -2353,10 +2354,9 @@ class _Passes:
 
 
 def _draws(module: nn.Module) -> int:
-    """How many keys `module` and every module below it have drawn from the call's streams but `params`
-    (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
-    stream in a tree beside its children's, which a lifted transform shares with the scopes it lifts
-    (`flax.core.lift.pack`), so a pass that draws adds to it."""
+    """How many keys `module` and every module below it have drawn from the call's streams but `params` so
+    far (`make_rng`): Flax counts each scope's draws by stream in a tree beside its children's, which a lifted
+    transform shares with the scopes it lifts (`flax.core.lift.pack`), so a pass that draws adds to it."""
     def counted(counters) -> int:
         return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
                    for stream, held in counters.items())
