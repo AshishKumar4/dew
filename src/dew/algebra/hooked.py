@@ -159,12 +159,38 @@ def _held_pullback(equation: jcore.JaxprEqn, body) -> _Reached | None:
     if len(found) != 1 or body.constvars or len(inputs) != len(equation.invars):
         return None
     ((place, inner),) = found
-    out = [index for index, var in enumerate(body.outvars) if var is inner.first]
-    if len(out) != 1 or any(inner.first in each.invars for each in body.eqns):
+    passed = _passed(equation, body, inner.first)
+    if passed is None:
+        return None
+    path, last = passed
+    out = [index for index, var in enumerate(body.outvars) if var is last]
+    if len(out) != 1 or any(last in each.invars for each in body.eqns):
         return None
     rest = tuple(var for index, var in enumerate(equation.outvars) if index != out[0])
-    call = functools.partial(_held_call, equation, body, place, inner, out[0])
+    call = functools.partial(_held_call, equation, body, place, inner, path, out[0])
     return _Reached(equation.outvars[out[0]], rest, inputs, call, ("held", inner.identity, out[0]))
+
+
+def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
+            ) -> tuple[tuple[jcore.JaxprEqn, ...], jcore.Var] | None:
+    """The equations of `body` (`equation`'s) carrying the pullback's `first` result on unchanged to the
+    value they end in, each its one reader: a sum over a manual mesh's axes that hold one device each (a
+    replicated operand's cotangent summed over the map's unsplit axes, `pvary`'s transpose), the value
+    itself; None where another reads it."""
+    from jax._src import shard_map
+    from jax._src.lax import parallel
+
+    mesh = equation.params["mesh"] if equation.primitive is shard_map.shard_map_p else None
+    path, current = [], first
+    while (readers := [each for each in body.eqns if current in each.invars]):
+        (reader,) = readers if len(readers) == 1 else (None,)
+        sums = (jax.lax.psum_p, parallel.psum_invariant_p)
+        if (mesh is None or reader is None or reader.primitive not in sums or len(reader.invars) != 1
+                or not all(isinstance(axis, str) and mesh.shape[axis] == 1 for axis in reader.params["axes"])):
+            return None
+        path.append(reader)
+        current = reader.outvars[0]
+    return tuple(path), current
 
 
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
@@ -291,12 +317,13 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
     return (*fused, *(rest[place - 1] for place in kept))
 
 
-def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached, out: int,
-               chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
-               outputs: Sequence[jcore.Var], *values):
+def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _Reached,
+               path: Sequence[jcore.JaxprEqn], out: int, chain: Sequence[jcore.JaxprEqn], first: jcore.Var,
+               sides: Sequence[_Side], outputs: Sequence[jcore.Var], *values):
     """A call (`equation`, of `body`) with the pullback at `place` of its body (`inner`) called with its
-    hook (`_Reached.call`): the body as written, the pullback's first result (the call's at `out`) never
-    made, its hook's outputs the call's first; then the call's other results. A manual mesh's map runs it on
+    hook (`_Reached.call`): the body as written, the pullback's first result (the call's at `out`, through
+    `path`'s sums over unit axes, `_passed`) never made, its hook's outputs the call's first, each through
+    `path` as that result went; then the call's other results. A manual mesh's map runs it on
     each device's rows, its hook's outputs split as that result is and each side as the result's dimensions
     it spans are; any other call's body runs where the call stood (no derivative is taken past it,
     `LOWERED_AS_REWRITTEN`)."""
@@ -310,10 +337,16 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
         made = inner.call(chain, first, sides, outputs, *(values[var] for var in inner.inputs),
                           *arrays[count:])
         values.update(zip(inner.rest, made[len(outputs):], strict=True))
-        stages_bound(body.eqns[place + 1:], values)
+        stages_bound([each for each in body.eqns[place + 1:] if not any(each is step for step in path)],
+                     values)
         kept = (var for index, var in enumerate(body.outvars) if index != out)
-        return (*made[:len(outputs)],
+        return (*map(passed_on, made[:len(outputs)]),
                 *(var.val if isinstance(var, jcore.Literal) else values[var] for var in kept))
+
+    def passed_on(value):
+        for step in path:
+            value = stages_bound([step], {step.invars[0]: value})[step.outvars[0]]
+        return value
 
     if equation.primitive is not shard_map.shard_map_p:
         return local(*values)
