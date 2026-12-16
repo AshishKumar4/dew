@@ -1505,7 +1505,7 @@ class MosaicGmm(_Mosaic):
             step_scaled=self.STEP_SCALED,
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
-            whole=self._whole(ba, config, family), parts=self._parts(ba, config, family))
+            whole=self._whole(ba, config, family), parts=self._parts(ba, config, family), ranges=hooks.ranges)
 
     def _plain(self, ba) -> bool:
         # One product into one output, its matrix streamed as it lies (`[depth, width]`, its columns minor:
