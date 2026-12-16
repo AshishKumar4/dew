@@ -261,12 +261,13 @@ def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
         np.testing.assert_array_equal(np.asarray(held).reshape(6, 8), np.asarray(flattened))
 
 
-@pytest.mark.parametrize("split", ["features", "streams", "tokens"])
+@pytest.mark.parametrize("split", ["features", "streams", "tokens", "shared weights"])
 def test_a_collapsed_norm_on_a_split_mesh_takes_the_launch_that_runs_its_whole_rows(split):
     """`RMSNorm.collapsed` of bf16 streams `[8, 4, 256]` on an Explicit mesh splitting their features, the
     streams themselves or their tokens, traced for an H100 with the fused norm chosen: the read and its norm
     take the fused launch, which runs each shard on whole rows (`norm_swiglu.collapsed_rms_norm`), never
-    XLA's collapse and norm for a placement the launch runs (row 17034)."""
+    XLA's collapse and norm for a placement the launch runs (row 17034); weights one row shared by every token
+    (`pre` `[4]`) broadcast over the tokens as `hyper_connections.collapse_by` reads them."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels import generation
@@ -274,14 +275,15 @@ def test_a_collapsed_norm_on_a_split_mesh_takes_the_launch_that_runs_its_whole_r
     from dew.nn.norms import RMSNorm
 
     mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
-    placed = {"features": PartitionSpec(None, None, "tp"), "streams": PartitionSpec(None, "tp", None),
-              "tokens": PartitionSpec("tp", None, None)}[split]
+    features = PartitionSpec(None, None, "tp")
+    placed = {"features": features, "streams": PartitionSpec(None, "tp", None),
+              "tokens": PartitionSpec("tp", None, None), "shared weights": features}[split]
     whole = NamedSharding(mesh, PartitionSpec())
     norm = RMSNorm(dtype=jnp.bfloat16)
     variables = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
                              jax.eval_shape(norm.init, jax.random.key(0), jnp.zeros((8, 256), jnp.bfloat16)))
     streams = jax.ShapeDtypeStruct((8, 4, 256), jnp.bfloat16, sharding=NamedSharding(mesh, placed))
-    pre = jax.ShapeDtypeStruct((8, 4), jnp.float32, sharding=whole)
+    pre = jax.ShapeDtypeStruct((4,) if split == "shared weights" else (8, 4), jnp.float32, sharding=whole)
     with (jax.sharding.use_abstract_mesh(mesh), generation.assumed("sm90"),
           generation.chosen(rms_norm="pallas"), generation.routes() as taken):
         read, normed = jax.eval_shape(functools.partial(norm.apply, method=RMSNorm.collapsed), variables,
