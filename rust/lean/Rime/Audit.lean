@@ -165,7 +165,7 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.work.ratio.Rate.get, proof := `Rime.Facts.rate_get_spec
     domain := "every rate" },
   { entry := `rime_facts.work.ratio.Rate.per, proof := `Rime.Facts.rate_per_spec
-    domain := "every rate and amount: f64" },
+    domain := "every rate (RateOk) and amount: f64" },
   { entry := `rime_facts.work.ratio.Rate.times, proof := `Rime.Facts.rate_times_spec
     domain := "every two rates; Some only of a rate" },
   { entry := `rime_facts.work.ratio.Rate.count, proof := `Rime.Facts.rate_count_spec
@@ -183,11 +183,11 @@ def guarantees : List Guarantee := [
     domain := "every stages: NonZeroU32; not ±0"
     trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
   { entry := `rime_facts.work.ratio.Divisor.Insts.CoreConvertFromRate.from,
-    proof := `Rime.Facts.divisor_from_spec, domain := "every rate; not ±0" },
+    proof := `Rime.Facts.divisor_from_spec, domain := "every rate (RateOk); not ±0" },
   { entry := `rime_facts.work.ratio.Divisor.get, proof := `Rime.Facts.divisor_get_spec
     domain := "every divisor" },
   { entry := `rime_facts.work.ratio.Divisor.quotient, proof := `Rime.Facts.divisor_quotient_spec
-    domain := "every divisor and numerator: f64" },
+    domain := "every divisor (DivisorOk) and numerator: f64" },
   -- Chains and works.
   { entry := `rime_facts.work.Chain.validate, proof := `Rime.Facts.chain_validate_spec
     domain := "every chain; Ok, or InvalidRingStages"
@@ -261,13 +261,13 @@ def guarantees : List Guarantee := [
       "loaded_clock_hz", "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from,
       `core.f64.F64.INFINITY, `core.option.Option.or] },
   { entry := `rime_facts.work.PricedTarget.rates, proof := `Rime.Facts.priced_rates_spec
-    domain := "every prepared target and device: bool"
+    domain := "every prepared target (PricedOk) and device: bool"
     trusts := targetTypes },
   { entry := `rime_facts.work.PricedTarget.impl.spec, proof := `Rime.Facts.priced_spec_spec
-    domain := "every prepared target"
+    domain := "every prepared target (PricedOk)"
     trusts := targetTypes },
   { entry := `rime_facts.work.PricedTarget.core_rates, proof := `Rime.Facts.priced_core_rates_spec
-    domain := "every prepared target"
+    domain := "every prepared target (PricedOk)"
     trusts := targetTypes },
   -- Prices.
   { entry := `rime_facts.work.UnitSeconds.as_array, proof := `Rime.Facts.as_array_spec
@@ -278,10 +278,10 @@ def guarantees : List Guarantee := [
     domain := "every unit seconds"
     trusts := [`core.f64.F64.NEG_INFINITY] },
   { entry := `rime_facts.work.units, proof := `Rime.Facts.units_spec
-    domain := "every work and rates"
+    domain := "every work and rates whose every rate is a rate (RatesOk)"
     trusts := chainStages },
   { entry := `rime_facts.work.latency_bound, proof := `Rime.Facts.latency_bound_spec
-    domain := "every work, rates, target and held: f64"
+    domain := "every work, target, held: f64 and rates whose every rate is a rate (RatesOk)"
     trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture"] },
   { entry := `rime_facts.work.spanned, proof := `Rime.Facts.spanned_spec
     domain := "every work and latency: Option<f64>"
@@ -310,19 +310,19 @@ def guarantees : List Guarantee := [
     trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] ++
       [`core.f64.F64.NEG_INFINITY] },
   { entry := `rime_facts.work.core_computed, proof := `Rime.Facts.core_computed_spec
-    domain := "every work and prepared target"
+    domain := "every work and prepared target (PricedOk)"
     trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
   { entry := `rime_facts.work.copy_exposed, proof := `Rime.Facts.copy_exposed_spec
-    domain := "every copied, ran: f64 and prepared target"
+    domain := "every copied, ran: f64 and prepared target (PricedOk)"
     trusts := targetTypes },
   { entry := `rime_facts.work.walked, proof := `Rime.Facts.walked_spec
-    domain := "every work and prepared target"
+    domain := "every work and prepared target (PricedOk)"
     trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
       "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
       "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
       [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
   { entry := `rime_facts.work.seconds, proof := `Rime.Facts.seconds_spec
-    domain := "every work and prepared target"
+    domain := "every work and prepared target (PricedOk)"
     trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
       "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
       "launch_seconds", "mma_latency", "product_latency", "step_seconds", "store_latency",
@@ -331,14 +331,15 @@ def guarantees : List Guarantee := [
     domain := "every programs, resident: i64 and target"
     trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes },
   { entry := `rime_facts.work.streamed, proof := `Rime.Facts.streamed_spec
-    domain := "every bytes: f64, busiest: i64, bandwidth: Rate and multiprocessors: NonZeroU32"
+    domain := "every bytes: f64, busiest: i64, bandwidth: Rate (RateOk) and multiprocessors: \
+      NonZeroU32"
     trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
   { entry := `rime_facts.work.Serial.hidden, proof := `Rime.Facts.hidden_spec
     domain := "every serial schedule and tensor, issue: f64"
     trusts := readsNonZeroU64 ++ atLeastOne },
   { entry := `rime_facts.work.launch_seconds, proof := `Rime.Facts.launch_seconds_spec
     domain := "every work, programs, resident: i64, warps: f64, serial schedule and prepared \
-      target"
+      target (PricedOk)"
     trusts := readsNonZeroU64 ++ atLeastOne ++ widensNonZeroU32 ++ targetTypes ++
       inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture", "barrier_seconds",
       "clocks", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds", "launch_seconds",
@@ -348,22 +349,22 @@ def guarantees : List Guarantee := [
       `instInhabitedClocked.default] },
   -- Schedules.
   { entry := `rime_facts.work.FusedSchedule.pieces, proof := `Rime.Facts.fused_pieces_spec
-    domain := "every fused schedule and work"
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ reads ["fixed_seconds"] },
   { entry := `rime_facts.work.FusedSchedule.spanned, proof := `Rime.Facts.fused_spanned_spec
     domain := "every fused schedule and work"
     trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
   { entry := `rime_facts.work.FusedSchedule.price, proof := `Rime.Facts.fused_price_spec
-    domain := "every fused schedule and work"
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
   { entry := `rime_facts.work.FusedSchedule.tiebreak, proof := `Rime.Facts.fused_tiebreak_spec
     domain := "every fused schedule and work"
     trusts := targetTypes },
   { entry := `rime_facts.work.FusedSchedule.unpriced, proof := `Rime.Facts.fused_unpriced_spec
-    domain := "every fused schedule and work"
+    domain := "every fused schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ reads ["fixed_seconds", "kernel_step_seconds", "step_seconds"] },
   { entry := `rime_facts.work.WalkSchedule.pieces, proof := `Rime.Facts.walk_pieces_spec
-    domain := "every walk schedule and work"
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
   { entry := `rime_facts.work.WalkSchedule.spanned, proof := `Rime.Facts.walk_spanned_spec
     domain := "every walk schedule and work"
@@ -371,16 +372,16 @@ def guarantees : List Guarantee := [
       "fence_latency", "kernel_step_seconds", "mma_latency", "product_latency", "step_seconds",
       "store_latency", "store_reduce_latency"] ++ [`F64.Insts.CoreConvertFromU32.from] },
   { entry := `rime_facts.work.WalkSchedule.price, proof := `Rime.Facts.walk_price_spec
-    domain := "every walk schedule and work"
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
       "barrier_seconds", "copy_latency", "fence_latency", "is_tpu", "kernel_step_seconds",
       "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency"] ++
       [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.NEG_INFINITY] },
   { entry := `rime_facts.work.WalkSchedule.tiebreak, proof := `Rime.Facts.walk_tiebreak_spec
-    domain := "every walk schedule and work"
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes },
   { entry := `rime_facts.work.WalkSchedule.unpriced, proof := `Rime.Facts.walk_unpriced_spec
-    domain := "every walk schedule and work"
+    domain := "every walk schedule of a prepared target (PricedOk) and work"
     trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
   { entry := `rime_facts.work.cheaper_values, proof := `Rime.Facts.cheaper_values_spec
     domain := "every two values and their unpriced slices" },
