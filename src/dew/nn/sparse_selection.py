@@ -366,23 +366,27 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
                    documented=True)
 
 
-def _selection_rows(chosen) -> tuple:
-    """The axes a selection `[B, Q, T]`'s batch and queries lie on, each dimension's: the Explicit axes its
-    type places it on, then the Auto axes the residual stream's logical layout does (`RESIDUAL`, which a QSA
-    layer's scores keep), which no Explicit placement states. An active axis neither names (a tensor axis
-    splitting heads) holds the packing whole on each of its shards, as the template takes its words
-    (`on_attention_shards`: replicated past their batch)."""
+def _rows_of(array) -> P:
+    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
+    selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
+    T]` row's batch): each dimension's Explicit axes its type places it on, then the Auto axes the residual
+    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit placement
+    states. An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole
+    on each of its shards, as the template takes its words (`on_attention_shards`: replicated past their
+    batch)."""
+    lead = min(array.ndim - 1, 2)
     auto = set(jax.sharding.get_abstract_mesh().auto_axes)
-    placed = explicit_placement(jax.typeof(chosen))
-    stated = (*(() if placed is None else placed.spec), None, None)[:2]
-    laid = (*kept_axes(logical_spec(RESIDUAL[:2], chosen.shape[:2]), auto.__contains__), None, None)[:2]
+    placed = explicit_placement(jax.typeof(array))
+    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
+    laid = (*kept_axes(logical_spec(RESIDUAL[:lead], array.shape[:lead]), auto.__contains__),
+            *(None,) * lead)[:lead]
     rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
-    return tuple(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows)
+    return P(*(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows))
 
 
 def _packed_on_shards(chosen, entry, own, documents):
     """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes are active, its batch
-    and queries split as they lie (`_selection_rows`), the keys' entries and ids whole on each (every query
+    and queries split as they lie (`_rows_of`), the keys' entries and ids whole on each (every query
     reads every key's); the call's own arrays where none is."""
     from dew.nn.kernels.packed_bits import packed_bits
 
@@ -394,7 +398,7 @@ def _packed_on_shards(chosen, entry, own, documents):
 
     if not automatic_axes():
         return local(*operands)
-    batch, queries = _selection_rows(chosen)
+    batch, queries = _rows_of(chosen)
     by_query, by_key = P(batch, queries), P(batch, None)
     specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
              *(() if documents is None else (by_query, by_key)))
