@@ -487,6 +487,8 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
     apart = tiles.outputs and family.holds_keys
     if apart and (fused or tiles.columns != 1 or not placed.passes(family)):
         return False
+    if fused and _stores_whole(family):
+        return False  # A walk staging its lefts adds no dQ a step (its turns no dQ's).
     walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
              else (family,))
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
@@ -978,8 +980,9 @@ def _keys_last(arrays, kinds, *, transpose_kinds=TILED) -> tuple[jax.Array, ...]
 
 def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, name: str, *,
                 grid: tuple[int, int, int], grid_names: tuple[str, str, str], by_key: bool = False,
-                asymmetric: bool = False):
-    """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs."""
+                asymmetric: bool = False, tmem: int = 0):
+    """Build the keys-first dK/dV `family.kernel` with `Counted` registers, cost, and model FLOPs; `tmem`, the
+    tensor memory its walk allocates (its placed products', `MosaicBackward`'s `_LaunchScope.tmem`)."""
     _, queries, heads, width = query.shape
     keys_padded, kv_heads, value_width = key.shape[1], key.shape[2], value.shape[-1]
     family, consumers, tiles = walk.program.family, walk.consumers, walk.program.tiles
@@ -1003,7 +1006,7 @@ def _dkv_kernel(walk: _Backward, entry, query, key, value, dout, shares: tuple, 
               + (width if walk.fused else 0))
     # A fused placed walk's dQ read by a warpgroup of its own (`_PlacedDq.read`), its launch sized for it.
     return walk.kernel(entry, query, out_type=(dk, dv), grid=grid, grid_names=grid_names, name=name,
-                       tile_walk=tile_walk, widths=widths, issued=issued,
+                       tile_walk=tile_walk, widths=widths, issued=issued, tmem=tmem,
                        asymmetric=tiles.staged_logits or asymmetric,
                        group=heads // kv_heads if by_key else 1, **_reader_sized(walk, width))
 
@@ -1326,7 +1329,8 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
                 family, outputs, grads, graded, block_k, heads=kv_heads if by_key else heads, grid=grid,
                 grid_names=grid_names), consumers)
     launch = _dkv_kernel(walk, entry, query, key, value, dout, shares, name, grid=grid, grid_names=grid_names,
-                         by_key=by_key, asymmetric=group_dkv)
+                         by_key=by_key, asymmetric=group_dkv,
+                         tmem=family.product_columns(products.get("products")))
     return _dkv_launched(walk, launch, (query, key, value, dout, peak, total, anchor, delta, key_index,
                                         *leaves), graded, buffers, groups, query_first=query_first,
                          dq_shape=query.shape, dkv_heads=kv_heads if by_key else heads)
