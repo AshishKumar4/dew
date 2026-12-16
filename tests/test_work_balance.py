@@ -3,6 +3,7 @@
 import collections
 import contextlib
 import itertools
+import json
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ from dew.data import Loading, Memory, WorkBalance
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Pipeline
+from dew.data.sources import Files
 
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
@@ -43,6 +45,124 @@ def test_a_balanced_read_resumed_from_any_of_its_saved_states_gives_the_batches_
             resumed.set_state(state)
             assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 9 - at)] == (
                 whole[at:]), (read, at)
+
+
+class Rowed:
+    """A line's record made as `rows` makes a row: its index and one document of its `length` tokens."""
+
+    def __call__(self, line: dict) -> dict:
+        length = int(line["length"])
+        return {"index": np.asarray(line["index"]), "text": np.ones(8, np.int32),
+                "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32)}
+
+
+def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_both_windows_stood(tmp_path):
+    """A line file's records, which a streamed read serves by index, shuffled 6 at a time and batched with
+    a balance that reads its windows whole, both windows on one cursor (`dew.data.ordering.Windowed`):
+    saved after any of its first 12 batches (its 40 records' pass and into the next), each window part way
+    or at its end, and resumed, the read gives the batches the uninterrupted read gives after it."""
+    lines = tmp_path / "rows.jsonl"
+    lines.write_text("".join(json.dumps({"index": index, "length": (index * 5) % 8 + 1}) + "\n"
+                             for index in range(40)))
+    chain = Pipeline(Files(str(lines), format="jsonl")).map(Rowed()).shuffle(5, window=6).batch(
+        4, balance=WorkBalance(split=2, steps=2))
+    data = compile(chain, read="streamed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 12)]
+    assert set(itertools.chain(*whole)) == set(range(40))
+    for at in range(1, len(whole)):
+        with contextlib.closing(data.train(DataPartition())) as saving:
+            given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(saving, at)]
+            assert given == whole[:at], at
+            state = saving.get_state()
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            rest = itertools.islice(resumed, len(whole) - at)
+            assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
+
+
+def earlier(state: bytes) -> bytes:
+    """`state`, a read's saved position (JSON), its balance's window position (`dew.data.ordering.Windowed`'s,
+    Grain's window shuffle's keys) as the balance's own iterator saved it before that cursor: where its
+    parent stood at its window's start, its count and the rows given of it (a position inside a window, as
+    that iterator saved a window's end as the next one's start). Refused where it holds no such position."""
+    found = []
+
+    def converted(value):
+        if isinstance(value, dict):
+            if set(value) == {"parent_window_start_state", "window_index", "pos_in_window"}:
+                found.append(value)
+                return {"parent": value["parent_window_start_state"], "window": value["window_index"],
+                        "given": value["pos_in_window"]}
+            return {name: converted(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [converted(held) for held in value]
+        return value
+
+    made = json.dumps(converted(json.loads(state))).encode()
+    assert len(found) == 1, found
+    return made
+
+
+def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its_window_cursor():
+    """A streamed balanced read saved inside a window as its balance's own iterator saved it (`parent`,
+    `window`, `given`, row 17071) resumes into the batches the uninterrupted read gives after it."""
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3)), read="streamed",
+                   loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)]
+    for at in (1, 2, 4, 5, 7, 8):
+        with contextlib.closing(data.train(DataPartition())) as saving:
+            given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(saving, at)]
+            assert given == whole[:at], at
+            state = earlier(saving.get_state())
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 9 - at)] == (
+                whole[at:]), at
+
+
+def laid(row: dict) -> dict:
+    """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
+    (`text_coordinates`, a row of them), its flat segment ids gone."""
+    import jax
+
+    from dew.batch import coordinates
+
+    segments = np.asarray(row["text_segment_ids"])[None]
+    positions = np.where(segments > 0, np.arange(segments.shape[1]), 0).astype(np.int32)
+    built = coordinates(segments=segments, positions=positions, max_segments=8, right_padded=True, xp=np)
+    rest = {name: value for name, value in row.items() if name != "text_segment_ids"}
+    return {**rest, "text_coordinates": jax.tree.map(lambda leaf: leaf[0], built)}
+
+
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
+    """Rows laid out as a coordinated batch holds them (`text_coordinates`, as a prepared packed read's are
+    rebatched) are balanced by the work their documents hold, as the same rows with flat segment ids are
+    (`row_work` through `dew.batch.token_layout`): one order, each row once over whole balance windows, and
+    a laid read saved part way resumes into the rest of it."""
+    flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
+
+    def read_of(records):
+        chain = Memory(records).batch(4, balance=WorkBalance(split=2, steps=3))
+        return compile(chain, read=read, loading=READ)
+
+    def given(stream, count):
+        return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
+
+    orders = []
+    for records in (flat, [laid(row) for row in flat]):
+        with contextlib.closing(read_of(records).train(DataPartition())) as stream:
+            orders.append(given(stream, 9))
+    assert orders[0] == orders[1], orders
+    assert sorted(itertools.chain(*orders[1])) == list(range(36))
+    with contextlib.closing(read_of([laid(row) for row in flat]).train(DataPartition())) as saving:
+        assert given(saving, 4) == orders[1][:4]
+        state = saving.get_state()
+    with contextlib.closing(read_of([laid(row) for row in flat]).train(DataPartition())) as resumed:
+        resumed.set_state(state)
+        assert given(resumed, 5) == orders[1][4:]
 
 
 @pytest.mark.parametrize("read", ["memory", "streamed"])

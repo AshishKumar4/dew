@@ -6,6 +6,7 @@
 //! overwrite native driver captures or widen portable launch limits.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use crate::catalog::target_by_sku;
 use crate::{FactsError, ProvenanceKind};
@@ -265,7 +266,7 @@ pub struct NvgpuFactRow {
 pub struct NvgpuLeanFacts {
     pub part: String,
     pub target_isa: Option<String>,
-    pub sms: Option<i64>,
+    pub sms: Option<NonZeroU32>,
     pub smsps: Option<i64>,
     pub clock_mhz: Option<f64>,
     pub smem_per_cta_max: Option<i64>,
@@ -307,7 +308,17 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         .and_then(JsonVal::as_str)
         .unwrap_or("")
         .to_string();
-    let sms = obj.get("sms").and_then(JsonVal::as_f64).map(|v| v as i64);
+    let sms = obj
+        .get("sms")
+        .filter(|value| **value != JsonVal::Null)
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|v| v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(v))
+                .and_then(|v| NonZeroU32::new(v as u32))
+                .ok_or_else(|| FactsError::InvalidJson(format!("sms {value:?} is not a positive count")))
+        })
+        .transpose()?;
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
 
@@ -545,8 +556,8 @@ pub fn reconcile_facts_json(
     {
         conflicts.push(FactConflict {
             field: "sms".into(),
-            json_value: json_sms as f64,
-            catalog_value: cat_sms as f64,
+            json_value: f64::from(json_sms.get()),
+            catalog_value: f64::from(cat_sms.get()),
             measured_on: None,
             reason: "SM count differs between simulator JSON and catalog".into(),
         });
@@ -651,5 +662,18 @@ mod tests {
         let sku = target_by_sku("rtxpro6000", "sm_120a").unwrap();
         assert_eq!(sku.clock_hz, Some(2617e6));
         assert_eq!(sku.loaded_clock_hz(), Some(2377e6));
+    }
+
+    #[test]
+    fn a_stated_sm_count_is_a_positive_whole_u32_or_the_document_is_invalid() {
+        for stated in [r#""148""#, "true", "0", "148.5", "-1", "4294967296"] {
+            let doc = format!(r#"{{"part": "b300", "sms": {stated}}}"#);
+            assert!(matches!(parse_facts_json(&doc), Err(FactsError::InvalidJson(_))), "sms {stated}");
+        }
+        let counted = parse_facts_json(r#"{"part": "b300", "sms": 148}"#).unwrap();
+        assert_eq!(counted.sms, NonZeroU32::new(148));
+        for unstated in [r#"{"part": "b300"}"#, r#"{"part": "b300", "sms": null}"#] {
+            assert_eq!(parse_facts_json(unstated).unwrap().sms, None, "{unstated}");
+        }
     }
 }

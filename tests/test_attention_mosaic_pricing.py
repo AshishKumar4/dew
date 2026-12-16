@@ -568,10 +568,10 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     import kernel_compile as kc
     from fla_gdn_support import KernelCase
 
-    from dew._devices import cuda_builds
+    from dew import _devices
     from dew.nn.kernels.templates import assembled, attention_mosaic_program, emission, sass
 
-    native = tuple(cuda_builds())
+    native = tuple(_devices.cuda_builds())
     assert native
     query = _sd(1, 256, 2, 64, dtype=jnp.float16)
     spans = template.spans(256, 256, 1, causal=True)
@@ -598,8 +598,8 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
     assert stated is not None and stated["emitted"] and stated["registers"] == (
         max(emitted[0].live[:stated["consumers"]], default=0) + family.scalar_registers())
 
-    tool = sass.disassembler()
-    assert tool is not None and sass.disassembler() is tool
+    tool = _devices.nvdisasm()
+    assert tool is not None and _devices.nvdisasm() is tool
     sass._LISTINGS.clear()
     kc._assembly.cache_clear()
     monkeypatch.setattr(compile_evidence.records, "recorded", lambda *_: None)

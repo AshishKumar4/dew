@@ -65,7 +65,7 @@ from jax.extend import core as jcore
 
 from dew import _cache
 from dew._facts import Held
-from dew.algebra import forms
+from dew.algebra import forms, shards, step_ab
 from dew.nn import derivative_kinds
 from dew.nn.kernels import generation
 from dew.nn.nested import nested
@@ -77,6 +77,7 @@ from dew.nn.programs import (
     entrywise,
     inlined,
     interpreted,
+    ordered_reshape,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -131,16 +132,16 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import leaves, recognize, region_names, xla_dots
+    from dew.algebra import hooked, leaves, recognize, region_names, xla_dots
     from dew.nn.kernels import launches
 
-    # A body binding no product and no family's anchor at any depth holds no region of either, neither
-    # weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps alone, launched
-    # where Pallas Triton lowers (`leaves.leaf_maps`).
+    # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
+    # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
     # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
     # leaf's, is no update of leaves, and a launch inside it maps no shards.
     mapped = generation.triton_runs() and launches.interpreting() is None
-    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
         return _spliced(jaxpr, maps, _base=choice_context(_base)) if maps else jaxpr
     base = choice_context(_base)
@@ -159,13 +160,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
     dots = xla_dots.written(index, held) if launches.interpreting() is None else []
     held.update(place for region in dots for place in region.places)
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
+    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
     # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
     kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
-    return _spliced(jaxpr, [*front, *norms, *products, *dots, *maps], kept=kept, _base=base)
+    return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -176,21 +179,14 @@ def _written_product(index: Index, region: Region, decision: RegionDecision) -> 
     launch = None
     if _is_direct(region) and not region.form.transpose_lhs and decision.analysis is not None:
         launch = decision.analysis.launch
-    call = _fusing(index.jaxpr, region, fused_gemm, launch)
+    mapped = shards.of(index.jaxpr, region)
+    call = _fusing(index.jaxpr, region, fused_gemm, launch, mapped)
     if decision.candidate is not None and decision.analysis is not None:
-        call = _named_launch(call, decision.analysis.launch)
-    return Written(region.places, region.inputs, region.outputs, region.at, call,
-                   ("product", index.structure(region.inputs, region.replayed, region.outputs)))
-
-
-def _named_launch(call: Callable, launch) -> Callable:
-    """`call` with its product's launch the kernel `launch` (a `generation.Route`) prefers, named as an A/B's
-    arm names it (`generation.chosen`), where a measured cell gave it XLA's."""
-    def named(*inputs):
-        with generation.chosen(**{str(launch.choice): launch.preferred}):
-            return call(*inputs)
-
-    return named
+        call = step_ab.named_launch(call, decision.analysis.launch)
+    # A region on each device's rows traced at its inputs' placements (`_held_trace`), which its map reads.
+    return Written(region.places, region.inputs, region.outputs, region.at, call, (
+        "product" if mapped is None else "product on shards",
+        index.structure(region.inputs, region.replayed, region.outputs)))
 
 
 def opened_launches(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None = None) -> jcore.Jaxpr:
@@ -341,9 +337,10 @@ def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] |
     (beyond its results, a forward's saved values follow its value), or where it holds constants of its
     own."""
     kind = span.params["kind"]
+    # Its statement reads every array its span was bound over, which a pruned span hands it no longer.
     if (kind.layout is None or kind.declared is None or kind.declared.meaning is None
-            or len(kind.operands) != len(span.invars) or not all(map(_variable, span.invars))
-            or not all(map(jax_core.typematch, (forms.aval(var) for var in span.invars), kind.operands))):
+            or not all(map(_variable, span.invars)) or kind.given([forms.aval(var) for var in span.invars])
+            != tuple(range(len(kind.operands)))):
         return None
     held = _STATED.setdefault(span.params["call_jaxpr"].jaxpr, {})
     key = tuple(forms.aval(var) for var in span.invars)
@@ -436,7 +433,8 @@ def _declared_launch(equation: jcore.JaxprEqn
     operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
     outputs = list(range(len(equation.outvars)))
     current = equation
-    for _ in range(8):
+    # Each step enters a call's one equation, a program nested in the last: the walk ends with the nesting.
+    while True:
         kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
         if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
             return current, operands, outputs
@@ -456,7 +454,6 @@ def _declared_launch(equation: jcore.JaxprEqn
         outputs = [made[id(body.outvars[index])] for index in outputs]
         operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
         current = inner
-    return None
 
 
 def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
@@ -710,7 +707,7 @@ class _Program:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
         maker = self.makers.get(var) if _variable(var) else None
-        if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
+        if maker is None or not ordered_reshape(maker):
             return None
         (source,) = maker.invars
         shape, flat = shape_of(source), shape_of(var)
@@ -738,7 +735,7 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
     model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
-    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions"):
+    if not ordered_reshape(equation):
         return False
     (source,), (made,) = equation.invars, equation.outvars
     return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
@@ -775,7 +772,7 @@ def _taken(index: Index, found: Region, base: tuple[Hashable, Hashable], *,
         if decision.taken:
             return region, decision
         if report and region is found and decision.candidate is not None:
-            _listed(decision.candidate)
+            step_ab.listed(decision.candidate)
     return None
 
 
@@ -839,17 +836,18 @@ def _is_direct(region: Region) -> bool:
     return (len(region.places) == 1 and not region.prologue) or region.form.transpose_lhs
 
 
-def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None) -> Callable:
+def _fusing(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
+            mapped: shards.Shards | None = None) -> Callable:
     """A product region's call: `_replayed` directly where it needs no fuser pass (`_is_direct`), its bare
     product running the launch `selected` where given (`_written_product`), else `fused_gemm.fused` over the
-    region as the program wrote it (`_replayed`)."""
+    region as the program wrote it (`_replayed`); on each device's rows where `mapped` maps it."""
     if region.narrowed is not None:
         return _narrowed_call(jaxpr, region)
     if (chain := _gradient_chain(jaxpr, region)) is not None:
         return _chained_gradient(jaxpr, region, chain, fused_gemm)
-    replay = _replayed(jaxpr, region, fused_gemm, selected)
-    return _laid(region, replay if _is_direct(region) else (
-        lambda *inputs: fused_gemm.fused(replay, *inputs)))
+    replay = _replayed(jaxpr, region, fused_gemm, selected, mapped)
+    return _laid(region, shards.mapped(mapped, replay if _is_direct(region) else (
+        lambda *inputs: fused_gemm.fused(replay, *inputs))))
 
 
 def _gradient_chain(jaxpr: jcore.Jaxpr, region: Region) -> list[jcore.JaxprEqn] | None:
@@ -1407,16 +1405,18 @@ def analyzed(index: Index, region: Region):
     replay reads it (`_Laid`), its routes and both prices (`fused_gemm.Analysis`); a region of a program
     staged under x64 (the CPU arithmetic's float64 sums) analyzed under it, its 64-bit values as it states
     them, and under the mesh its values are typed on (`forms.meshed`: an Auto mesh's values in a pass run
-    inside an Explicit region, a gathered loop's)."""
+    inside an Explicit region, a gathered loop's); at a device's rows where it runs on each's (`shards`)."""
     from dew.nn.kernels import fused_gemm
 
     # A kernel gradient's chain weighed as the launch that runs it (`_chained_gradient`): an epilogue the
     # launch refuses refuses the region, its bare product weighed apart (`_fewer`).
     chain = _gradient_chain(index.jaxpr, region)
-    replay = (_replayed(index.jaxpr, region, fused_gemm) if chain is None
-              else _chained_gradient(index.jaxpr, region, chain, fused_gemm))
     with weighed_widths(region), forms.meshed((*region.inputs, *region.outputs)):
-        return fused_gemm.analysis(replay, *_shapes(region.inputs, region.laid))
+        mapped = shards.of(index.jaxpr, region)
+        replay = (_replayed(index.jaxpr, region, fused_gemm, mapped=mapped) if chain is None
+                  else _chained_gradient(index.jaxpr, region, chain, fused_gemm))
+        with shards.weighed(mapped, _shapes(region.inputs, region.laid)) as shapes:
+            return fused_gemm.analysis(replay, *shapes)
 
 
 @contextlib.contextmanager
@@ -1684,8 +1684,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return None
     split = jaxpr.eqns[at]
     source = split.invars[0]
-    if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
-            or not isinstance(source, jcore.Var) or source not in made):
+    if not ordered_reshape(split) or not isinstance(source, jcore.Var) or source not in made:
         return None
     before, shape = shape_of(source), shape_of(split.outvars[0])
     if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:
@@ -1991,11 +1990,14 @@ def window(jaxpr: jcore.Jaxpr, inputs: Sequence, places: Sequence[int], outputs:
     return jcore.Jaxpr([], list(inputs), list(outputs), equations, debug_info=debug)
 
 
-def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None):
-    """Run a product's region with the template product and the tile's layout rules."""
+def _replayed(jaxpr: jcore.Jaxpr, region: Region, fused_gemm, selected=None,
+              mapped: shards.Shards | None = None):
+    """Run a product's region with the template product and the tile's layout rules, on a device's rows where
+    `mapped` maps it (`_Laid.local`)."""
     body = window(jaxpr, region.inputs, region.replayed, region.outputs)
     product = jaxpr.eqns[region.product]
-    issue = bound if region.laid is None else region.laid.bound
+    plan = region.laid if mapped is None or region.laid is None else region.laid._replace(local=mapped.local)
+    issue = bound if plan is None else plan.bound
 
     def stage(equation, operands):
         if equation is product:
@@ -2032,12 +2034,24 @@ class _Laid(NamedTuple):
 
     rows: tuple[int, ...]
     flat: frozenset[jcore.Var]
+    local: int | None = None
+    """Where the region runs on each device's rows (`shards.Shards`), their flat extent on one device, which
+    each value led by every row axis holds, placed by no sharding of its own; None elsewhere."""
+
+    def shape(self, shape: tuple[int, ...]) -> tuple[int, ...] | None:
+        """`shape` laid flat (`_flat_shape`), on one device's rows where the region runs on each's."""
+        laid = _flat_shape(shape, self.rows)
+        if laid is None or self.local is None or tuple(shape[:len(self.rows)]) != self.rows:
+            return laid
+        return (self.local, *laid[1:])
 
     def aval(self, aval: ShapedArray) -> ShapedArray:
-        """`aval` laid flat: its shape `_flat_shape`'s, its sharding's spec its first row axis's and its
-        last's (`_placeable`: no other row axis is placed), its manual axes, reduced and unreduced ones its
-        own."""
-        laid = _flat_shape(aval.shape, self.rows)
+        """`aval` laid flat: its shape `shape`'s, its sharding's spec its first row axis's and its last's
+        (`_placeable`: no other row axis is placed), its manual axes, reduced and unreduced ones its own; a
+        device's own value's where the region runs on each's."""
+        laid = self.shape(aval.shape)
+        if self.local is not None:
+            return ShapedArray(laid, aval.dtype, weak_type=aval.weak_type)
         return aval if laid == aval.shape else aval.update(shape=laid,
                                                             sharding=self.sharding(aval.sharding, aval.shape))
 
@@ -2057,10 +2071,11 @@ class _Laid(NamedTuple):
         params = dict(equation.params)
         for key in ("shape", "new_sizes"):
             if isinstance(params.get(key), tuple):
-                params[key] = _flat_shape(tuple(params[key]), self.rows)
+                params[key] = self.shape(tuple(params[key]))
         if isinstance(params.get("sharding"), jax.sharding.NamedSharding):
             (out,) = equation.outvars
-            params["sharding"] = self.sharding(params["sharding"], shape_of(out))
+            params["sharding"] = None if self.local is not None else self.sharding(params["sharding"],
+                                                                                    shape_of(out))
         if equation.primitive is jax.lax.broadcast_in_dim_p:
             (laid, *_), (operand,) = _reads(equation, self.rows) or (False,), operands
             columns = (len(params["shape"]) - 1,) if jnp.ndim(operand) else ()
@@ -2080,6 +2095,12 @@ class _Laid(NamedTuple):
             return jax.make_jaxpr(evaluated)(*(forms.typed(self.aval(aval)) for aval in program.in_avals
                                                if isinstance(aval, ShapedArray)))
 
+        if self.local is not None:
+            # Under the map's own mesh, the replay's values each device's (`stages_bound`'s tiles alike).
+            from dew.algebra import terms
+
+            mesh = jax.sharding.get_abstract_mesh()
+            equation = equation.replace(ctx=terms.meshed_context(equation.ctx, mesh))
         return bound(equation, operands, with_bodies(params, retraced))
 
 
@@ -2193,32 +2214,12 @@ class RegionDecision(NamedTuple):
     """What the region was weighed by (`analyzed`: each stage's route, both prices, residency, a refusal),
     held with the decision, so a search reading it prices no region again; None for no region's (`fewer`'s
     walk of every variant)."""
-    candidate: Candidate | None = None
-    """Where the region is a whole step's A/B to decide (`_candidate`), what priced it so: its launch XLA's by
-    a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its product and its
-    epilogue apart; None for every other region. Taken (its ratio within `BEHIND`), it is written with its
-    launch named the template's (`_written_product`); not taken, the pass reports it (`_listed`), a step's
-    routes listing it."""
-
-
-BEHIND = 1.15
-"""How far behind XLA's dot a template's product may run on its own, its receipt's ratio, and still take a
-region its fused price at that ratio wins (`_takes`; kernel-templates.md §6: a template behind its reference
-past parity takes the default where its fused region's price beats the reference's region, up to about 15%
-behind, the whole step's A/B confirming it)."""
-
-
-@dataclasses.dataclass(frozen=True)
-class Candidate:
-    """A region a whole step's A/B decides (`RegionDecision.candidate`): the template's ratio to XLA's dot its
-    matrix's nearest receipt timed (`grouped_cells.timed_ratio`, of its operands' and stored dtypes: an
-    estimate for this call, timed at `timed_rows`, no measurement of its own cell), and the region's prices
-    in seconds, fused at that ratio and its product and epilogue apart."""
-
-    ratio: float
-    timed_rows: int
-    fused: float
-    apart: float
+    candidate: step_ab.Candidate | None = None
+    """Where the region is a whole step's A/B to decide (`step_ab.candidate`), what priced it so: its launch
+    XLA's by a measured cell, its nearest receipt's ratio still pricing it fused cheaper than its product and
+    its epilogue apart; None for every other region. Taken (its ratio within `step_ab.BEHIND`), it is written
+    with its launch named the template's (`_written_product`); not taken, the pass reports it
+    (`step_ab.listed`), a step's routes listing it."""
 
 
 _held: collections.OrderedDict[Hashable, Held[RegionDecision]] = collections.OrderedDict()
@@ -2265,8 +2266,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     favour fusion more than measurement does, so a region whose launch the selector gives XLA is never fused
     by price alone; a call naming the template (an A/B's arm) fuses it. Where that measured cell's receipt
     states the template's ratio `r` to XLA's dot and the region at it weighs cheaper fused
-    (`found.fused_seconds * r < found.unfused_seconds`, `_candidate`), the template takes it while it runs at
-    most `BEHIND` behind XLA's dot (`r <= BEHIND`), its launch named the template's where it is written
+    (`found.fused_seconds * r < found.unfused_seconds`, `step_ab.candidate`), the template takes it while it
+    runs at most `step_ab.BEHIND` behind XLA's dot, its launch named the template's where it is written
     (`_fusing`): the whole step's A/B then confirms it. Further behind, it stays XLA's, a candidate for that
     A/B, its fusions counted."""
     if region.narrowed is not None:
@@ -2297,55 +2298,10 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     taken = all(map(kernel, stages)) and found.cheaper and found.resident
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
-    candidate = _candidate(index, region, found)
-    return RegionDecision(candidate is not None and candidate.ratio <= BEHIND, launchable, launched, found,
-                          candidate=candidate)
-
-
-def _candidate(index: Index, region: Region, found) -> Candidate | None:
-    """Whether `region`, its epilogue the kernel's and its residency kept with it, is a whole step's A/B to
-    decide (`RegionDecision.candidate`): its product's launch XLA's by a measured cell (a forward's or an
-    input gradient's, `grouped_matmul.DECLARED`) whose matrix a receipt timed as a bare product of its
-    operands' dtype storing what the region stores (`grouped_cells.timed_ratio`, the timed rows nearest its
-    own: an estimate for this call; a dot summing into fp32 whose epilogue casts it to bf16 stores bf16, as a
-    bf16-out receipt's product does, its sum in fp32 too), and the region fused at that ratio `r` the cheaper
-    (`found.fused_seconds * r < found.unfused_seconds`: the product and its epilogue apart)."""
-    from dew.nn.kernels import grouped_cells
-
-    launch, fused, apart = found.launch, found.fused_seconds, found.unfused_seconds
-    refusal = None if launch is None else launch.refusal
-    if (launch is None or refusal is None or refusal.code != "measured" or launch.forced is not None
-            or not found.resident or region.form.grouped or region.form.transpose_lhs or fused is None
-            or apart is None):
-        return None
-    product = index.jaxpr.eqns[region.product]
-    lhs, matrix = product.invars[:2]
-    written = {dtype_of(var) for var in region.outputs}
-    operands = dtype_of(lhs)
-    stored = written.pop() if len(written) == 1 else dtype_of(product.outvars[0])
-    if operands is None or stored is None:
-        return None
-    made = grouped_cells.Made.INPUT_GRADIENT if region.form.transpose_rhs else grouped_cells.Made.FORWARD
-    shape = shape_of(matrix)
-    rows = math.prod(shape_of(lhs)[:-1])
-    timed = grouped_cells.timed_ratio(launch.target, made, (shape[0], shape[1]), rows,
-                                      dtype=str(operands), stored=str(stored))
-    if timed is None or fused * timed[1] >= apart:
-        return None
-    return Candidate(timed[1], timed[0], fused * timed[1], apart)
-
-
-def _listed(candidate: Candidate) -> None:
-    """The route a region not fused reports where it is a whole step's A/B candidate
-    (`RegionDecision.candidate`): its epilogue XLA's beside the fused launch it prefers, refused for that A/B
-    with its receipt's ratio and both prices, so the step's routes list it (`generation.routes`)."""
-    from dew.nn.kernels.selection import Refusal
-
-    generation.route(generation.Choice.GEMM_EPILOGUE, kernel="xla", preferred="fused", refusal=Refusal(
-        "step_ab", f"estimated from its matrix's nearest receipt ({candidate.timed_rows} rows: the template "
-        f"{candidate.ratio:.3f}x XLA's dot), fused {candidate.fused * 1e6:.1f} us against "
-        f"{candidate.apart * 1e6:.1f} us apart: a whole step's A/B to decide",
-        row="kernel-templates.md §6: a template behind its reference past parity", kind="measured"))
+    mapped = shards.of(index.jaxpr, region)
+    candidate = step_ab.candidate(index, region, found, None if mapped is None else mapped.local)
+    return RegionDecision(candidate is not None and candidate.ratio <= step_ab.BEHIND, launchable, launched,
+                          found, candidate=candidate)
 
 
 def _xla_whatever_its_prologue(launch) -> bool:
@@ -2419,7 +2375,8 @@ def _held_trace(region: Written, _base: tuple[Hashable, Hashable] | None) -> _Tr
     (`_cache.holding`); nothing reported (`_traced` reports where it writes it)."""
     # A family's call (a recognized attention's) places its own values on the mesh they are typed on, its
     # shard map's specs read from the mesh's rules, so it traces at them as typed: unplaced under that mesh
-    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`).
+    # they read as replicated and its shard map refused them. A product's replay places none (`_shapes`), but
+    # one on each device's rows (`shards`), whose map reads its inputs' placements.
     product = isinstance(region.key, tuple) and region.key[0] == "product"
     placed = not product and forms.mesh_named(region.inputs) is not None
 

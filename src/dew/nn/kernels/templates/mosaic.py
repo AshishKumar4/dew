@@ -1310,6 +1310,12 @@ class Issuer[Accumulator](abc.ABC):
         """A tile read from `ref` (`[rows, columns]`) in the accumulator's layout, or `layout` where given."""
         return plgpu.load(ref, layout=self.layout if layout is None else layout, optimized=False)
 
+    def fragment_swizzle(self, shape: tuple[int, int], dtype) -> int:
+        """The swizzle a `[rows, columns]` tile of `dtype` written and read in the accumulator's layout stages
+        at (`written`, `tile_of`): its 8 x 8 fragments' fewest bank passes (`swizzling.fragment_swizzle`),
+        every GPU issuer's read-out alike; a TPU core's VMEM takes none (`Transport.staged_memory`)."""
+        return swizzling.fragment_swizzle(*shape, jnp.dtype(dtype).itemsize)
+
     def strided(self, shape: tuple[int, ...], vec_size: int) -> plgpu_core.SomeLayout | None:
         """A row-major layout over `shape` (a scratch tile's rows, a vector's lanes): on a GPU each thread's
         runs of `vec_size` elements (`plgpu.Layout.WG_STRIDED`), on a TPU core none."""
@@ -2066,10 +2072,12 @@ class Transport[Allocated, Opened](abc.ABC):
         several parts still waits for each part's reads, every earlier store group with it, before writing the
         next."""
 
-    def store_wait(self, pending: int) -> None:
+    def store_wait(self, pending: int, *, landed: bool = False) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read
-        their shared tiles: a family that stores through registers has none."""
-        del pending
+        their shared tiles, with `landed` until their writes to global memory have landed too (a store waits
+        for its reads alone, `stores.stored`), as a reduction into what they stored (`added`) and a read of
+        it (`visible`) need first: a family that stores through registers has none."""
+        del pending, landed
 
     def kept(self, parts, views, interpret: bool, *, smem) -> None:
         """Each of `parts` written to its view of `views` in global memory for the program's own loads to read

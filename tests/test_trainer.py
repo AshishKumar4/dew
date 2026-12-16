@@ -121,42 +121,40 @@ class RowMeanRegression(Regression):
         return self.row_mean(errors, batch), Aux({"probe": jnp.asarray(1.0)})
 
 
-def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch):
+class Microbatched(RowMeanRegression):
+    """`RowMeanRegression` whose loss traces no batch of more than eight rows: a 16-row step's microbatch at
+    `split=2`, as every validation program of its run must read too."""
+
+    def loss(self, variables, batch, step):
+        assert batch["x"].shape[0] <= 8, batch["x"].shape
+        return super().loss(variables, batch, step)
+
+
+def test_a_run_scores_its_validation_a_training_microbatch_at_a_time():
     """A run whose step reads its 16-row batch in two microbatches (`split=2`) scores each 16-row validation
-    batch a microbatch at a time (`Evaluator.microbatch`), in the shape its step trains in: every program a
-    validation pass dispatches reads eight rows; its loss is the whole batches', every row once, as a run
-    scoring each batch whole reads it. An 8 x B300 run's validation read twice a microbatch's rows a
-    device."""
-    from dew.data.dataset import rows_of
-    from dew.training import evaluation
-    from dew.training._candidates import RunShape
-
-    def scored(*, cut: bool) -> tuple[set[int], list[float]]:
-        seen, tracker, dispatched = set(), RecordingTracker(), evaluation._dispatched
-
-        def recorded(objective, variables, batch, *arguments, **keywords):
-            seen.add(rows_of(batch))
-            return dispatched(objective, variables, batch, *arguments, **keywords)
-
-        with monkeypatch.context() as patched:
-            patched.setattr(evaluation, "_dispatched", recorded)
-            if not cut:
-                patched.setattr(RunShape, "microbatch", property(lambda shape: None))
-            data = dataset(train=lambda: Counting(16), val=validated, batch=16)
-            make_trainer(objective=RowMeanRegression(), tracker=tracker, split=2).fit(
-                data, steps=4, log_every=1, eval_every=2)
-        return seen, [scalars["val/loss"] for _, scalars in tracker.scalars if "val/loss" in scalars]
-
+    batch, and a last one of 12 rows, a microbatch at a time (`Evaluator.microbatch`), in the shape its step
+    trains in: its objective traces no batch of more than eight rows; its loss is the whole pass's, every row
+    once, as float64 reads it from the weights the pass scores (the step's average). An 8 x B300 run's
+    validation read twice a microbatch's rows a device."""
     def validated():
         source = Counting(16)
         for _ in range(3):
             yield next(source)
+        tail = next(source)
+        yield {name: column[:12] for name, column in tail.items()}
 
-    (cut, losses), (whole, given) = scored(cut=True), scored(cut=False)
-    assert cut == {8} and whole == {16}, (cut, whole)
-    # Each loss a mean over three 16-row batches' rows of their squared errors: two orders of one sum.
-    assert len(losses) == len(given) == 2
-    assert_fp32_reduction_bound(losses, given, np.abs(given), terms=3 * 16 * 2)
+    tracker = RecordingTracker()
+    state = make_trainer(objective=Microbatched(), tracker=tracker, split=2).fit(
+        dataset(train=lambda: Counting(16), val=validated, batch=16), steps=4, log_every=1, eval_every=2)
+    (loss,) = [scalars["val/loss"] for at, scalars in tracker.scalars if at == 4 and "val/loss" in scalars]
+    dense = {name: np.asarray(value, np.float64)
+             for name, value in state.averaged["params"]["Dense_0"].items()}
+    errors = np.concatenate([
+        np.mean((np.asarray(batch["x"], np.float64) @ dense["kernel"] + dense["bias"]
+                 - np.asarray(batch["y"], np.float64)) ** 2, axis=-1) for batch in validated()])
+    assert errors.shape == (60,)
+    assert_fp32_reduction_bound([loss], [float(np.mean(errors))], [float(np.mean(np.abs(errors)))],
+                                terms=60 * 2)
 
 
 class FailingOnce(Regression):

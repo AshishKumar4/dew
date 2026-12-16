@@ -140,6 +140,13 @@ RETAINED = _cache.RETAINED
 """Names a checkpoint rung explicitly saves or offloads, including values a fused route may not write."""
 
 
+def chain_names() -> tuple[str, ...]:
+    """The names a gated MLP's recipe chain keeps its products under (`projections.recipe_chain`'s `names`):
+    its gate's and up's, and its hidden activation's where the rung retains the gated product, which the
+    chain then keeps as a residual its backward reads (an MXFP8 chain's gated launch forms it)."""
+    kept = (Residual.GATED_PRODUCT,) if Residual.GATED_PRODUCT in RETAINED.value else ()
+    return (Residual.GATE_PROJ, Residual.UP_PROJ, *kept)
+
 
 def recurrence_output(x):
     """A recurrence's output `x` under both names a remat policy reads it by: `Residual.SCAN`, the

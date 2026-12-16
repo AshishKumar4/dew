@@ -1433,12 +1433,6 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
             raise ValueError("a pipelined family's streams take their views where they open (its walk loads)")
         return Streams(allocated, views)
 
-    def stored_swizzle(self, shape: tuple[int, int], dtype) -> int:
-        """The swizzle an output tile of `shape` in `dtype` stages at (`output_staging`): plain where its
-        issuer states none (`Mma.stored_swizzle`)."""
-        del shape, dtype
-        return swizzling.UNSWIZZLED
-
     def stream(self, streams, views, lo, hi, *, again=None) -> None:
         # No producer role: a decided walk's consumers feed their second pass themselves.
         del streams, views, lo, hi, again
@@ -1478,8 +1472,8 @@ class CpAsync(mosaic.Family[Pipeline, Streams, jax.Array]):
 
             def copied(smem):
                 plgpu.store(smem, value.astype(smem.dtype), optimized=False)
-                swizzle = swizzling.UNSWIZZLED if len(smem.shape) != 2 else self.stored_swizzle(smem.shape,
-                                                                                                   smem.dtype)
+                swizzle = (swizzling.UNSWIZZLED if len(smem.shape) != 2
+                           else self.fragment_swizzle(smem.shape, smem.dtype))
                 if interpret or swizzle == swizzling.UNSWIZZLED:
                     # The row-copy ladder needs strided layouts, not optimized-only transfers.
                     stores.store_rows(smem, ref, *place, copy=swizzling.copied,
@@ -1796,44 +1790,15 @@ class Mma(MmaIssuer, CpAsync):
         del whole  # its stores read no window back
         plain = mosaic.refuse_staging(self, chunks, outputs)
         # Each output tile staged at the swizzle its accumulator's stores pass the banks fewest times at
-        # (`stored_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s store,
-        # `stores.swizzled_rows_out`); two consumers' rows of it side by side (`persist`), one output a tile:
-        # their staging opens together once a tile, each output's beside the others', which a launch's plan
-        # charges one output at a time (`resources.scratch_bytes`' tiles after its walks).
+        # (`Issuer.fragment_swizzle`), copied out a 16-byte piece a thread over whole tiles (`persist`'s
+        # store, `stores.swizzled_rows_out`); two consumers' rows of it side by side (`persist`), one output a
+        # tile: their staging opens together once a tile, each output's beside the others', which a launch's
+        # plan charges one output at a time (`resources.scratch_bytes`' tiles after its walks).
         if consumers > 1 and len(plain) > 1:
             raise NotImplementedError(f"two {self.name} consumers stage one output a tile, not {len(plain)}")
         side = () if consumers == 1 else (consumers,)
-        return [swizzling.staged((*side, *shape), dtype, self.stored_swizzle(shape, dtype)) if len(shape) == 2
-                else plgpu.SMEM((*side, *shape), dtype) for shape, dtype in plain]
-
-    def stored_swizzle(self, shape: tuple[int, int], dtype) -> int:
-        """The swizzle an output tile of `shape` in `dtype` stages at: of the swizzles its rows fill whole
-        (`swizzling.SWIZZLE_BYTES` down to the narrowest) and plain, the one its accumulator's stores pass
-        shared memory's banks fewest times at (`swizzling.wavefronts`, by the staging's address arithmetic),
-        the widest on a tie. A warp stores mma.sync's accumulator fragment an 8-row slab by 8 columns at a
-        time, lane `l` two adjacent elements of row `l // 4` at column `2 (l % 4)`: plain, 64 16-bit columns
-        put a slab's 8 rows in the same banks, 8 passes a store, where a 128-byte swizzle gives each row's
-        piece its own banks, one pass (row 5271)."""
-        rows, columns = shape
-        return _stored_swizzle(rows, columns, jnp.dtype(dtype).itemsize)
-
-
-@functools.cache
-def _stored_swizzle(rows: int, columns: int, itemsize: int) -> int:
-    """`Mma.stored_swizzle` of a `rows` x `columns` tile of `itemsize`-byte elements, once a tile's shape: a
-    derivation asks it of the same few tiles at every candidate (an sm80 GEMM's derivation spent most of its
-    time here)."""
-    stagings = [swizzle for swizzle in (swizzling.SWIZZLE_BYTES, 64, swizzling.NARROWEST_SWIZZLE_BYTES)
-                if (columns * itemsize) % swizzle == 0 and rows % swizzling.TILE_ROWS == 0]
-    stagings.append(swizzling.UNSWIZZLED)
-
-    def passes(swizzle: int) -> int:
-        return sum(swizzling.wavefronts(
-            [swizzling.staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * itemsize,
-                                      columns * itemsize, swizzle) for lane in range(32)], 2 * itemsize)
-            for slab in range(0, rows, swizzling.TILE_ROWS) for block in range(0, columns, 8))
-
-    return min(stagings, key=lambda swizzle: (passes(swizzle), -swizzle))
+        return [swizzling.staged((*side, *shape), dtype, self.fragment_swizzle(shape, dtype))
+                if len(shape) == 2 else plgpu.SMEM((*side, *shape), dtype) for shape, dtype in plain]
 
 
 def _dispatched(segments: tuple) -> Callable:

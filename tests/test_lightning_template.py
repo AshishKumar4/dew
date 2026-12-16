@@ -318,7 +318,9 @@ def test_delta_held_decay_omits_decay_outputs_and_holds_check1(decay):
     if decay == 'scalar':
         assert held_outs["recurrence_scores_back"] == [1] and live_outs["recurrence_scores_back"] == [2]
         assert held_outs["recurrence_query_key"] == [3] and live_outs["recurrence_query_key"] == [6]
-        assert held_outs["recurrence_keys_back"] == [2] and live_outs["recurrence_keys_back"] == [4]
+        # The keys' and queries' finished gradients and beta's (`wy_backward._finishes_queries`), live the
+        # decay's two besides.
+        assert held_outs["recurrence_keys_back"] == [3] and live_outs["recurrence_keys_back"] == [5]
     else:
         assert held_outs["recurrence_reverse"] == [3] and live_outs["recurrence_reverse"] == [4]
         assert held_outs["recurrence_key_memory_back"] == [4]
@@ -363,7 +365,7 @@ def test_fused_norm_route_keeps_frozen_decay_symbolic():
     held_outs = _launch_outputs(functools.partial(pulled, held), q, k, v, beta, z, weight)
     live_outs = _launch_outputs(functools.partial(pulled, with_decay), q, k, v, g, beta, z, weight)
     assert held_outs["recurrence_scores_back"] == [1] and live_outs["recurrence_scores_back"] == [2]
-    assert held_outs["recurrence_keys_back"] == [2] and live_outs["recurrence_keys_back"] == [4]
+    assert held_outs["recurrence_keys_back"] == [3] and live_outs["recurrence_keys_back"] == [5]
 
 HELD_DECAY_STEP = """
 import json

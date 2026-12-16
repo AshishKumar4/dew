@@ -860,6 +860,14 @@ def token_validity(fields: Mapping[str, jax.Array | np.ndarray | Coordinates]):
     return laid.valid if laid is not None else flat_field(fields, VALIDITY_FIELD)
 
 
+def token_fields(batch: Batch, field: str) -> dict[str, jax.Array | np.ndarray | Coordinates]:
+    """`field`'s token layout fields in `batch` (or a row of one), by their own names: its `Coordinates`
+    (`<field>_coordinates`), else its flat validity, `segment_ids` and `positions`, as the readers of a row's
+    token fields take them (`token_layout`, `real_slots`, `field_coordinates`)."""
+    return {name: batch[f"{field}_{name}"] for name in (COORDINATES_FIELD, *TOKEN_LAYOUT_FIELDS)
+            if f"{field}_{name}" in batch}
+
+
 def token_layout(fields: Mapping[str, jax.Array | np.ndarray | Coordinates], *, xp=jnp):
     """The validity `[B, S]` and documents `[B, S]` of a row's token fields as the decoder reads them:
     their `Coordinates`' where the fields carry them (`laid_coordinates`), else the validity field and
@@ -1287,6 +1295,7 @@ __all__ = [
     "sown_nodes",
     "sows_appended",
     "thaw",
+    "token_fields",
     "token_id",
     "token_ids",
     "token_layout",

@@ -1,75 +1,31 @@
-"""A kernel's machine code as nvdisasm lists it (`assembled.binaries` reads it where it decodes a binary): the
-disassembler, a cubin's listing, the roles a spill stands in, the registers its roles reconfigure to, whether
-it issues tensor-memory ops, and what it breaks of the SASS rules."""
+"""A kernel's machine code as nvdisasm lists it (`assembled.binaries` reads it where it decodes a binary): a
+cubin's listing (the disassembler `dew._devices.nvdisasm`'s), the roles a spill stands in, the registers its
+roles reconfigure to, whether it issues tensor-memory ops, and what it breaks of the SASS rules."""
 
 import bisect
 import collections
-import functools
 import hashlib
-import importlib.util
-import logging
 import re
-import shutil
 import subprocess
 import tempfile
 import threading
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
-_log = logging.getLogger(__name__)
+from dew import _devices
 
 _LISTINGS: collections.OrderedDict[tuple[Path, bytes], str] = collections.OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
 _MAX_LISTINGS = 512
 
 
-_RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
-
-
-@functools.cache
-def disassembler() -> Path | None:
-    """NVIDIA's nvdisasm, which the SASS rules read a kernel's machine code through (`sass_listing`): the
-    newest release among an nvdisasm wheel's (`nvidia/cu13/bin`, which the `ci` extra installs in every lock
-    the suite runs on), JAX's CUDA directory's and the PATH's, which reads every architecture an older one
-    does (a host's older toolkit on the PATH reads no Blackwell Ultra cubin), passing over one that states
-    no release (logged); None where none is installed, a user's install among them. Where every one
-    installed fails to state its release, the first's failure is raised."""
-    from jax._src.lib import cuda_path
-
-    spec = importlib.util.find_spec("nvidia")
-    roots = [Path(root) for root in (spec.submodule_search_locations or ())] if spec else []
-    found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
-             *([Path(cuda_path) / "bin" / "nvdisasm"] if cuda_path else []),
-             *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
-    released: dict[Path, tuple[int, ...]] = {}
-    failed: list[Exception] = []
-    for tool in dict.fromkeys(tool.resolve() for tool in found if tool.is_file()):
-        try:
-            released[tool] = _release(tool)
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
-            failed.append(error)
-    if failed and not released:
-        raise failed[0]
-    return max(released, key=released.__getitem__, default=None)
-
-
-def _release(tool: Path) -> tuple[int, ...]:
-    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`); a ValueError where it runs
-    stating none."""
-    stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
-                            check=True).stdout
-    if (release := _RELEASE.search(stated)) is None:
-        raise ValueError(f"{tool} --version states no CUDA release: {stated.strip()!r}")
-    return tuple(map(int, release[1].split(".")))
-
-
 def sass_listing(elf: bytes) -> str | None:
     """nvdisasm's listing of the machine code of the cubin `elf` without dataflow analysis (`--no-dataflow`),
-    memoized per process by cubin digest; None where no disassembler is installed (`disassembler`). One that
-    cannot read it raises (`subprocess.CalledProcessError`): every lock installs a release that reads every
-    architecture Dew compiles for (the `ci` extra's, the `cuda13` extra's), a host's older one passed over."""
-    tool = disassembler()
+    memoized per process by cubin digest; None where no disassembler is installed (`_devices.nvdisasm`). One
+    that cannot read it raises (`subprocess.CalledProcessError`): every lock installs a release that reads
+    every architecture Dew compiles for (the `ci` extra's, the `cuda13` extra's), a host's older one passed
+    over."""
+    tool = _devices.nvdisasm()
     if tool is None:
         return None
     key = (tool, hashlib.blake2b(elf, digest_size=16).digest())

@@ -515,8 +515,7 @@ def consumed_where_made(optimizer: optax.GradientTransformation, state: TrainSta
         return False
     if window > 1:
         return shared and state.accumulation is not None and in_device(state.accumulation.gradient)
-    params, opt_state = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
-                                     (state.variables["params"], state.opt_state))
+    params, opt_state = snapshot_shapes((state.variables["params"], state.opt_state))
     return leaf_local(optimizer, params, opt_state, progressed=progressed)
 
 
@@ -1012,6 +1011,16 @@ def example_fields(state, slot, split: int, batch, slots: int = 1, part=None, re
     return {"example_key": key, "example_index": placed_as_rows(index, batch), "example_count": slots * rows}
 
 
+def snapshot_shapes[T](tree: T) -> T:
+    """`tree`'s leaves as their shapes and dtypes alone, in no memory space of their own: the snapshot a
+    step's realization reads, in one space, as a trace of the step's loss alone takes it (`traced_loss`,
+    `loss_arguments`, `batch_statistics_shapes`). A resident frozen leaf, or an EMA a layout keeps in pinned
+    host memory (`Transaction.resting`, which the step fetches whole before its loss reads it,
+    `Transaction.fetched`), sits in another space than the moving leaves, and a trace over it would read
+    that space (a JEPA target encoder's convolution refused its host weight beside a device input)."""
+    return jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype), tree)
+
+
 def attempt_step(state, variables, ema, batch, *, split: int, slots: int, attempt, part, slot,
                  microstep=None, record: bool = False, watched: Watched | None = None,
                  batch_statistics: tuple[jax.Array, ...] | None = None) -> Step:
@@ -1039,7 +1048,7 @@ def batch_statistics_shapes[LossT, EffectsT](
     `split` is 1 or the objective states none."""
     if split <= 1 or type(objective).batch_statistics is Objective.batch_statistics:
         return None
-    variables = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), state.variables)
+    variables = snapshot_shapes(state.variables)
 
     def traced(variables, compute, ema, micro_batch, step_count, microstep, key, updates):
         current = dataclasses.replace(state, step=step_count, microstep=microstep, key=key,
@@ -1055,8 +1064,8 @@ def batch_statistics_shapes[LossT, EffectsT](
 
         return objective.batch_statistics(read, part_at, split)
 
-    return jax.eval_shape(traced, variables, state.compute, state.ema, micro, state.step, state.microstep,
-                          state.key, state.updates)
+    return jax.eval_shape(traced, variables, snapshot_shapes(state.compute), snapshot_shapes(state.ema),
+                          micro, state.step, state.microstep, state.key, state.updates)
 
 
 def placed_as_rows(index: jax.Array | jax.ShapeDtypeStruct, batch: Batch) -> jax.Array | jax.ShapeDtypeStruct:
@@ -2323,7 +2332,7 @@ def traced_loss[LossT, EffectsT](objective: Objective[LossT, EffectsT], state: T
     and dtypes only: a resident frozen leaf sits in another memory space than the moving ones, and
     the loss the realization runs reads a snapshot in one space. The step's key is drawn inside the
     trace, so an abstract state compiles a step as a placed one does."""
-    variables = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), state.variables)
+    variables = snapshot_shapes(state.variables)
 
     def loss(variables, batch, microstep, key, step, ema, updates):
         shared = batch_statistics_shapes(objective, state, batch, window, split)
@@ -2331,7 +2340,8 @@ def traced_loss[LossT, EffectsT](objective: Objective[LossT, EffectsT], state: T
         return objective._loss(variables, batch, _first_attempt(state, window, split, None, variables, batch,
                                                                 microstep, key, step, ema, updates, stats))
 
-    return loss, (variables, state.microstep, state.key, state.step, state.ema, state.updates)
+    return loss, (variables, state.microstep, state.key, state.step, snapshot_shapes(state.ema),
+                  state.updates)
 
 
 def _first_attempt(state, window: int, split: int, watched: Watched | None, variables, batch, microstep, key,
@@ -2353,11 +2363,12 @@ def loss_arguments[LossT, EffectsT](objective: Objective[LossT, EffectsT], state
     its outputs (`Trainer.inspection`), every value a step varies (its key, its microstep, its examples, its
     pooled batch statistics) among its leaves, shapes and dtypes alone: what a step's loss is compiled over
     apart from the step (a streamed step's priced program, `dew.training.streaming`)."""
-    variables = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), state.variables)
+    variables = snapshot_shapes(state.variables)
     shared = batch_statistics_shapes(objective, state, batch, window, split)
     attempted = functools.partial(_first_attempt, state, window, split, watched)
-    abstract = jax.eval_shape(attempted, variables, batch, state.microstep, state.key, state.step, state.ema,
-                              state.updates, None if shared is None else tuple(shared))
+    abstract = jax.eval_shape(attempted, variables, batch, state.microstep, state.key, state.step,
+                              snapshot_shapes(state.ema), state.updates,
+                              None if shared is None else tuple(shared))
     return variables, abstract
 
 

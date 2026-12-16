@@ -22,9 +22,6 @@ from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.product import MXFP8
 
-TILE, WARPS = (64, 128), 4
-"""A program's tile of the source (rows, columns: whole 32-value blocks along either axis) and its warps."""
-
 DTYPES = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16), jnp.dtype(jnp.float32))
 """The sources the launch reads, each exact in float32, its arithmetic's width."""
 
@@ -114,10 +111,11 @@ def interpreted() -> bool:
     return generation.placed_platform() != 'gpu'
 
 
-def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
-           warps: int = WARPS, live: jax.Array | None = None, rounded_to=None,
+def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] | None = None,
+           warps: int | None = None, live: jax.Array | None = None, rounded_to=None,
            tiled: bool = False) -> tuple[jax.Array, jax.Array]:
-    """The launch over `x` (`[..., rows, depth]`) at `tile` and `warps`: codes float8_e4m3fn and scales
+    """The launch over `x` (`[..., rows, depth]`) at `tile` and `warps`, where None the tile the register
+    budget holds (`rows.block_shape`) on a warpgroup: codes float8_e4m3fn and scales
     float8_e8m0fnu, `x`'s shape and `[..., depth / 32]`, or with `transpose` blocked along its rows,
     `[..., depth, rows]` and `[..., depth, rows / 32]`; interpreted by Pallas where `interpret`. `live`, an
     int32 scalar: each group's rows from it on read as zeros, every row read where None. `rounded_to`, a
@@ -152,7 +150,7 @@ def gated(joined: jax.Array, activation, *, out_dtype, tiled: bool = False, kept
 
 
 def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, tiled: bool = False,
-                 tile: tuple[int, int] = TILE, warps: int = WARPS, kept: bool = False
+                 tile: tuple[int, int] | None = None, warps: int | None = None, kept: bool = False
                  ) -> tuple[jax.Array, ...]:
     """`launch`'s quantization of `activation(gate, up)`, each value the activation of the joined product's
     gate and up columns (`joined`, `[..., rows, 2 * width]`) in `out_dtype` (a gated MLP's hidden activation
@@ -176,8 +174,8 @@ def gated_launch(joined: jax.Array, activation, *, out_dtype, interpret: bool, t
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale), *hidden
 
 
-def decoded_launch(x: jax.Array, *, transpose: bool, interpret: bool, dtype, tile: tuple[int, int] = TILE,
-                   warps: int = WARPS) -> jax.Array:
+def decoded_launch(x: jax.Array, *, transpose: bool, interpret: bool, dtype,
+                   tile: tuple[int, int] | None = None, warps: int | None = None) -> jax.Array:
     """`launch`'s quantization of `x`, its values stored in `x`'s layout in `dtype` (`MxFp8.decoded`'s
     arithmetic, each code times its block's scale) in place of its codes and scales."""
     from dew.nn.kernels.templates import rows
