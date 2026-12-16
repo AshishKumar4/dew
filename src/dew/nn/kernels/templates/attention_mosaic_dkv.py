@@ -69,7 +69,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 )
 from dew.nn.kernels.templates.attention_mosaic_scores import (
     KEY_ROWS,
-    PART,
     _Backward,
     _dq_added,
     _query_tile_loaded,
@@ -154,9 +153,9 @@ def _dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, v
         blocks = _paired_blocks(blocks, family.cluster, columns)
     if tiled:
         # A tile's or a band's gradient its walk stores a step at a time, a placed walk's a part of its step
-        # at a time (`placed_part`), as its consumer forms it.
+        # at a time (`placed.Tcgen05Walked.step_part`), as its consumer forms it.
         query_first = _query_first_grad(family, tuple(kind for kind, _ in params))
-        stored = placed_part(family, block_q) if family.places_on_role else rows
+        stored = placed.walked(family).step_part(block_q) if family.places_on_role else rows
         dims = (stored, block_k) if query_first else (block_k, stored)
         scoped.append(family.staged_memory((consumers, *dims), jnp.float32))
     scoped += _relay_tiles(family, consumers, block_k, rows, dtype)
@@ -559,28 +558,17 @@ def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
                  or (product.into == placed.COTANGENTS and placed.DK in kept))
 
 
-def placed_part(family: mosaic.Family, block_q: int) -> int:
-    """The queries a placed keys-first walk's consumer reads of its turns at once (`_placed_step`): a pass of
-    dK alone half a slice (at `PART` a width-256 pair's, 16 query heads over 4, 12288 tokens in two
-    documents, held 8 to 60 bytes past its consumers' 168 registers, which its walk of both at the same
-    tiles fits), a walk staging its lefts its turn whole, in its collective layout
-    (`placed.Tcgen05PairedKeys64`), else `PART`; a tile parameter's gradient stored that part at a time."""
-    walked = placed.walked(family)
-    keys, values = (name in kept_outputs(walked) for name in (placed.DK, placed.DV))
-    return block_q if walked.staged_lefts else PART // 2 if keys and not values else PART
-
-
 def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, store_tiles, index, slots, carry,
                  accumulators, *, keyed: bool, masked: bool = True, tile: Callable | None = None):
-    """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices, its
+    """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over TMEM slices (`step_part`), its
     hook's parameters read a slice's queries at a time (`_score_params`), a key parameter's slopes summed in
-    `carry` (`_dkv_step`'s) and a tile's or a band's gradient stored a slice at a time (`store_tiles`) where
+    `carry` (`_dkv_step`'s) and a tile's or a band's gradient stored a part at a time (`store_tiles`) where
     its column share holds them (`keyed`, the first's)."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
     # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
     keys, values = (name in kept_outputs(family) for name in (placed.DK, placed.DV))
-    part = placed_part(family, tiles.block_q)
+    part = family.step_part(tiles.block_q)
     q_first = _query_tile(tile, index) * tiles.block_q
     scores, cotangents = family.awaited(slots)
     weights = family.turn_of(placed.SCORES, slots.turn, narrowed=True)

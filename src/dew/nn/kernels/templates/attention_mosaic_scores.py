@@ -60,7 +60,6 @@ from dew.nn.kernels.templates.attention_mosaic_registers import BackwardRegister
 from dew.nn.precision import scalar_power2
 
 KEY_ROWS = MappingProxyType({Kind.KEY: lambda entries: entries.sum(axis=-1)})
-PART = 16
 
 
 def column_launches(columns: int, widths: tuple[int, ...], name: str,

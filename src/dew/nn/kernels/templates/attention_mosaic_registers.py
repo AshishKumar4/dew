@@ -579,14 +579,15 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     whose steps read their tiles' ids (`_ids_registers`) beside the ids their walk holds."""
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
-        # A part's slice of the walked tile a step (`attention_mosaic_scores.PART`), a call of documents' ids
-        # its columns' beside the resident rows' (`_ids_registers`); a walk staging its lefts reads its turn
-        # whole (`attention_mosaic_dkv._placed_step`), its step's scores, their cotangents, weights and pulled
-        # cotangents at once, no part's statistics carried apart: a width-128 softcapped call's 128-query
-        # step spilled 3 KB at 168 registers, which a part's count put at 56, a width-256 call's 64-query
-        # step held 158 unspilled.
-        staged = placed.walked(family).staged_lefts and not dq
-        part, held = (block_q, block_k) if staged else (16, block_q if dq else block_k)
+        # A part's slice of the walked tile a step (`placed.PART` of a dQ walk's keys, `step_part` of a dK/dV
+        # walk's queries), a call of documents' ids its columns' beside the resident rows' (`_ids_registers`);
+        # a walk staging its lefts reads its turn whole (`attention_mosaic_dkv._placed_step`), its step's
+        # scores, their cotangents, weights and pulled cotangents at once, no part's statistics carried apart:
+        # a width-128 softcapped call's 128-query step spilled 3 KB at 168 registers, which a part's count put
+        # at 56, a width-256 call's 64-query step held 158 unspilled.
+        walked = placed.walked(family)
+        staged = walked.staged_lefts and not dq
+        part, held = (placed.PART, block_q) if dq else (walked.step_part(block_q), block_k)
         carried = [(held, 1, jnp.float32)] * 8 if dq else [] if staged else [(held, part, jnp.float32)] * 2
         if config.fused and family.pairs_product and not dq:
             # A fused pair's score cotangents read for its exchange, each CTA's half of the step's queries

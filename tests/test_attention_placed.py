@@ -962,9 +962,11 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
     """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
     head slopes (BLOOM's), a key's bias, a query's temperature, at width 64 a softcap, sinks and ALiBi at
     once, or at width 128 a tile's or a band's bias (4 query heads over 2, 4096 causal tokens) on a B200 and a
-    B300: its backward's tcgen05 walks, a hook applied and its parameters read a part at a time, lower and
-    compile with no launch refused and every kernel unspilled. (At width 128 the three at once spilled at
-    every placed dQ walk on a B200, 64 to 572 bytes, its launch stepping down at its first compile.)
+    B300: its backward takes tcgen05's walks, its dK and dV keys first and its dQ, apart, queries first (a
+    tile's bias took mma.sync's, a band's did not lower), a hook applied, its parameters read and a tile's
+    gradient stored a part at a time, and they lower and compile with no launch refused and every kernel
+    unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572 bytes,
+    its launch stepping down at its first compile.)
     Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
     tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
     width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ
@@ -984,12 +986,15 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
         _, *saved = attention_mosaic.forward(query, key, key, spans, hooked, residuals=template.Kept.SPLIT)
         grads = attention_mosaic.backward(query, key, key, spans, hooked, dout, residuals=tuple(saved),
                                           accurate=False)
-        return grads.query, grads.key, grads.value
+        return grads.query, grads.key, grads.value, grads.score_params
 
-    with generation.assumed(target), report.refusals():
+    with generation.assumed(target), report.refusals(), tuning.seen() as seen:
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (q, k, q), target), None)
         refused = report.refused_launches()
     assert refused == (), refused
+    taken = [each.config for each in seen if isinstance(each.config, attention_mosaic.BackwardTiles)]
+    assert taken and all(config.dkv.family.startswith("tcgen05.keys")
+                         and (config.fused or config.family == "tcgen05.queries") for config in taken), taken
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
 
