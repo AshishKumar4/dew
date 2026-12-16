@@ -348,8 +348,9 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
     half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
-    if halved:
-        return [block_n for block_n in range(min(widest, swizzled - 1) // half * half, 0, -half)
+    if halved:  # the half swizzle's own rows, below the family's column unit where that is the whole's
+        step = swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2)
+        return [block_n for block_n in range(min(widest, swizzled - 1) // step * step, 0, -step)
                 if width % block_n == 0 and block_n % unit_of_call == 0]
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
