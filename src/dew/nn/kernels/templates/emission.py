@@ -1093,6 +1093,8 @@ class _Counting:
         place (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
         values."""
         primitive, params = equation.primitive, equation.params
+        if primitive not in _HELD:
+            return None
         if primitive is lax.axis_index_p:
             return [self.place(params["axis_name"])]
         if primitive is lax.convert_element_type_p and values[0] is _ISSUED:
@@ -1847,6 +1849,12 @@ def _placed(primitive, values: list):
         return dataclasses.replace(place, plus=place.plus + 1)
     return place.compared(primitive, other) if place is values[0] else None
 
+
+_HELD = frozenset({lax.axis_index_p, control_flow.platform_index_p, pallas.multiple_of_p, lax.select_n_p,
+                   *programs.SCALAR_FOLDED})
+"""The primitives whose outputs a count may hold (`_Counting.held_values`): a place, a platform's branch, a
+divisibility hint, a choice, and the scalar folds (`programs.SCALAR_FOLDED`: a conversion, a negation and
+the operations a step's place reads, `_placed`, among them); any other's it holds none of."""
 
 _MARKS = (derivative_kinds.Rare, derivative_kinds.WalkStep, derivative_kinds.Streamed,
           derivative_kinds.TileVisit, derivative_kinds.Issued, derivative_kinds.Taken)

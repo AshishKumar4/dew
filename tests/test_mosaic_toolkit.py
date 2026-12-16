@@ -2176,3 +2176,27 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
                      if equation.primitive in programs.NATIVE_KERNELS)
         (role,) = emission.emitted_of(launch, cost.Stated(steps=1, tiles=tiles)).roles
     assert role.tiled.device_bytes == 128 * 4, role.tiled
+
+
+def test_a_bounded_search_prices_only_candidates_that_can_win_and_chooses_as_pricing_all_does():
+    """`base.cheapest_bounded` chooses the candidate pricing every one chooses (least price, list order
+    breaking ties, an unpriced one after every priced one), pricing in the order of each one's lower bound
+    and none past the least price found: a derivation traces and counts only the candidates that can win."""
+    import random
+
+    from dew.nn.kernels.templates import base
+
+    prices, bounds, asked = [5, 3, 9, 3, 7], [4, 2, 8, 3, 6], []
+
+    def price(at):
+        asked.append(at)
+        return prices[at]
+
+    assert base.cheapest_bounded(range(5), price, bounds.__getitem__) == 1 and asked == [1, 3]
+    draws = random.Random(0)
+    for _ in range(2000):
+        count = draws.randint(1, 8)
+        prices = [None if draws.random() < 0.2 else draws.randint(0, 6) for _ in range(count)]
+        bounds = [draws.randint(0, 9) if each is None else draws.randint(0, each) for each in prices]
+        every = min(range(count), key=lambda at: (prices[at] is None, prices[at] or 0))
+        assert base.cheapest_bounded(range(count), prices.__getitem__, bounds.__getitem__) == every
