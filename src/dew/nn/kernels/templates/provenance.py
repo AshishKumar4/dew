@@ -48,14 +48,14 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
                 and all(not getattr(atom.aval, "shape", ()) or atom in indexed
                         for atom in equation.invars if isinstance(atom, jax_core.Var))):
             indexed.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
-        if (inner := programs.called(equation)) is not None:
-            # A callee's inputs its operands, one for one (a jitted `where`'s mask); its equations walked
-            # after its caller's (`programs.equations`).
-            indexed.update(var for atom, var in zip(equation.invars, inner.invars, strict=False)
-                           if isinstance(atom, jax_core.Var) and atom in indexed)
-    facts = _Layouts(elementwise, reductions, stated, frozenset(indexed))
+        # A body's inputs its operands bind (a jitted `where`'s mask, a loop's constants), its equations
+        # walked after its caller's (`programs.equations`).
+        indexed.update(inner for outer, inner in _bound(equation)
+                       if outer in indexed and inner not in indexed)
+    facts = _Layouts(elementwise, reductions, stated)
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
     root.indexed = frozenset(indexed)
+    _laid_by_uses(jaxpr, root, elementwise, root.indexed)
     return root
 
 
@@ -191,10 +191,8 @@ class _Layouts(_Facts[fragments.FragmentedLayout]):
     """A value's register layout (`layouts`), its `elementwise` operations' and `reductions`' as a count
     reads them."""
 
-    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping,
-                 indexed: frozenset = frozenset()):
+    def __init__(self, elementwise: frozenset, reductions: frozenset, stated: Mapping):
         self.elementwise, self.reductions, self.stated = elementwise, reductions, stated
-        self.indexed = indexed
         self.bodies: dict = {}
 
     def body(self, jaxpr, given: tuple) -> tuple[Layouts, list]:
@@ -339,36 +337,83 @@ def _propagated(jaxpr, given: Sequence, found: MutableMapping, facts: _Facts) ->
         for var, fact in zip(equation.outvars, _nested(equation, [of(atom) for atom in equation.invars],
                                                        found, facts, hint), strict=True):
             note(var, fact)
-    if isinstance(facts, _Layouts):
-        _laid_by_uses(jaxpr, found, facts.elementwise, facts.indexed)
     return [of(atom) for atom in jaxpr.outvars]
 
 
-def _laid_by_uses(jaxpr, found: MutableMapping, elementwise: frozenset, indexed: frozenset) -> None:
-    """Each array of `jaxpr` an index's arithmetic alone computes (`indexed`: a mask of a tile's rows and
-    columns), which no rule lays, laid as Mosaic GPU's inference lays it from its uses: as an elementwise
-    operation's other arrays of its shape, one layout all of them, its readers met before it (a select's of
-    a laid tile lays its mask, the mask its comparison's operands, those their iotas); an operand of a call
-    (a jitted `where`'s) as its callee's input is laid in the call's region (`_nested`)."""
-    for equation in reversed(jaxpr.eqns):
-        inner, region = programs.called(equation), found.regions.get(id(equation)) if isinstance(
-            found, Layouts) else None
-        if inner is not None and region is not None:
-            for atom, var in zip(equation.invars, inner.invars, strict=False):
-                if (isinstance(atom, jax_core.Var) and atom in indexed and found.get(atom) is None
-                        and region.get(var) is not None):
-                    found[atom] = region[var]
-            continue
-        if equation.primitive not in elementwise and equation.primitive is not lax.select_n_p:
-            continue
-        shape = getattr(equation.outvars[0].aval, "shape", ())
-        arrays = [atom for atom in (*equation.outvars, *equation.invars)
-                  if isinstance(atom, jax_core.Var) and getattr(atom.aval, "shape", ()) == shape]
-        laid = next((found[atom] for atom in arrays if found.get(atom) is not None), None)
-        if laid is not None and shape:
-            for atom in arrays:
-                if atom in indexed and found.get(atom) is None:
-                    found[atom] = laid
+def _bound(equation) -> list[tuple]:
+    """Each array a body of `equation` reads beside the array of its caller it is, one for one, of one shape:
+    a call's inputs and outputs (`programs.called`), a scope's leading inputs, a conditional's arms' inputs
+    and outputs, a loop's constants and carries (a scan's scanned arrays, of another shape, none)."""
+    primitive, params, operands = equation.primitive, equation.params, equation.invars
+    if (inner := programs.called(equation)) is not None:
+        pairs = [*zip(operands, inner.invars, strict=False),
+                 *zip(equation.outvars, inner.outvars, strict=False)]
+    elif primitive is pallas.run_scoped_p:
+        pairs = list(zip(operands, params["jaxpr"].invars, strict=False))
+    elif primitive is lax.cond_p:
+        pairs = [pair for branch in params["branches"] for pair in (
+            *zip(operands[1:], branch.jaxpr.invars, strict=True),
+            *zip(equation.outvars, branch.jaxpr.outvars, strict=True))]
+    elif primitive is lax.while_p:
+        body, start = params["body_jaxpr"].jaxpr, params["cond_nconsts"]
+        pairs = [*zip(operands[start:], body.invars, strict=True),
+                 *zip(equation.outvars, body.outvars, strict=True)]
+    elif primitive is lax.scan_p:
+        body = params["jaxpr"].jaxpr
+        pairs = [*zip(operands, body.invars, strict=True), *zip(equation.outvars, body.outvars, strict=False)]
+    else:
+        return []
+    return [(outer, inner) for outer, inner in pairs
+            if isinstance(outer, jax_core.Var) and isinstance(inner, jax_core.Var)
+            and getattr(outer.aval, "shape", None) == getattr(inner.aval, "shape", None)]
+
+
+def _laid_by_uses(jaxpr, root: Layouts, elementwise: frozenset, indexed: frozenset) -> None:
+    """Each array an index's arithmetic alone computes (`indexed`: a mask of a tile's rows and columns), which
+    no rule lays, laid as Mosaic GPU's inference lays it from its uses: one layout every array of one shape an
+    elementwise operation reads or writes, and an array a body reads beside its caller's (`_bound`); each
+    region holding the array (`Layouts.regions`, `Layouts.trips`) given the layout any array so joined holds
+    there (a select's of a laid tile lays its mask, the mask its comparison's operands, those their iotas)."""
+    homes: dict = collections.defaultdict(list)
+
+    def visit(region: Layouts) -> None:
+        for var in region:
+            homes[var].append(region)
+        for inner in (*region.regions.values(), *region.trips):
+            visit(inner)
+
+    visit(root)
+    joined: dict = {}
+
+    def find(var):
+        top = var
+        while top in joined:
+            top = joined[top]
+        while var in joined:
+            joined[var], var = top, joined[var]
+        return top
+
+    for equation in programs.equations(jaxpr):
+        pairs = _bound(equation)
+        if equation.primitive in elementwise or equation.primitive is lax.select_n_p:
+            shape = getattr(equation.outvars[0].aval, "shape", ())
+            arrays = [atom for atom in (*equation.outvars, *equation.invars) if isinstance(atom, jax_core.Var)
+                      and getattr(atom.aval, "shape", None) == shape]
+            pairs = [(arrays[0], atom) for atom in arrays[1:]] if shape else []
+        for one, other in pairs:
+            one, other = find(one), find(other)
+            if one is not other:
+                joined[other] = one
+    laid: dict = {}
+    for var, regions in homes.items():
+        found = next((region[var] for region in regions if region.get(var) is not None), None)
+        if found is not None:
+            laid.setdefault(find(var), found)
+    for var in indexed:
+        if (layout := laid.get(find(var))) is not None:
+            for region in homes.get(var, ()):
+                if region.get(var) is None:
+                    region[var] = layout
 
 
 def _nested(equation, given: list, found: MutableMapping, facts: _Facts, hint) -> list:
