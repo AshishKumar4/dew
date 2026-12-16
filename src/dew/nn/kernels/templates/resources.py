@@ -306,21 +306,25 @@ def product_phases(family: "Family", dtype, *products: Product, lhs_swizzle: int
 
 
 def tile_registers(family: "Family", consumers: int, block: tuple[int, int, int], dtype, *,
-                   stored=(), rhs_transposed: bool = False, lhs_retained: bool = False) -> int:
+                   accumulator_columns: int | None = None, stored=(), rhs_transposed: bool = False,
+                   lhs_retained: bool = False) -> int:
     """The registers a consumer thread holds at a `(rows, columns, depth)` GEMM tile of `consumers` roles
     of `family` (`live_registers`): its share of the fp32 accumulator carried, and a step's operand
     fragments where its products read registers (`Family.operands_in_registers`; the right operand's in
     each of its replicating warps: `lhs_copies`, `rhs_copies`), the right one's a sub-step deep where
     it loads it so (`Family.rhs_fragment_depth`), or held whole when its transposed storage requires it.
     Where the family copies its outputs out through its registers (`Family.stores_through_registers`),
-    its epilogue holds one copy's rows (`copied_rows`) in the widest `stored` dtype beside the accumulator."""
+    its epilogue holds one copy's rows (`copied_rows`) in the widest `stored` dtype beside the accumulator.
+    `accumulator_columns`, where given, the columns of a tensor-memory accumulator its consumer reads out at
+    once (a hook's narrowed read-out, `hooks.read_out`), in place of the issuer's native chunk."""
     rows, columns, depth = block
     share = rows // consumers
     fragments = operand_fragments(family, share, depth, columns, OperandRead(dtype, retained=lhs_retained),
                                   OperandRead(dtype, transposed=rhs_transposed))
     # The accumulator's columns its consumer holds at once: all of them, or an epilogue's chunk of one held
-    # in tensor memory (`Issuer.chunk_columns`).
-    accumulator = (share, family.chunk_columns(columns), jnp.float32)
+    # in tensor memory (`Issuer.chunk_columns`, or the narrower read-out its caller states).
+    held = family.chunk_columns(columns) if accumulator_columns is None else accumulator_columns
+    accumulator = (share, held, jnp.float32)
     walk = live_registers(family, [accumulator], fragments)
     if not (family.stores_through_registers and stored):
         return walk

@@ -35,6 +35,7 @@ from dew.nn.kernels.templates import (
     bodies,
     corrections,
     handoffs,
+    issuer,
     mosaic,
     mosaic_sm90,
     persistent,
@@ -692,7 +693,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         `topology`'s CTAs; `released`, where given, a barrier the product arrives at once it has read its
         operands (a stage's release, which a walk of its own gives back by it: attention's on Blackwell)."""
         mosaic.whole_products(self, support)
-        mosaic.issuing()
+        issuer.issuing()
         left = _tensor_memory(lhs) if isinstance(lhs, Accumulator) else lhs
         plgpu.tcgen05_mma(_tensor_memory(acc), left, rhs, released,
                           accumulate=acc.accumulate if accumulate else False, **self.topology.issued())
@@ -707,7 +708,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         @pl.when(issuing)
         def _():
             # Into tensor memory in place; its returned accumulator no branch's value.
-            mosaic.predicated(issue)
+            issuer.predicated(issue)
 
         return acc
 
@@ -721,7 +722,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         and their tensor memory: both copied in, then the products read them (`tcgen05_mma`'s `a_scale`,
         `b_scale`)."""
         (a_tiles, a_scale), (b_tiles, b_scale) = scales
-        mosaic.issuing()
+        issuer.issuing()
         # Over a pair, each copy is the leader's collective one: every CTA's tiles into its own tensor memory.
         plgpu.async_copy_scales_to_tmem(a_tiles, a_scale, **self.topology.issued())
         plgpu.async_copy_scales_to_tmem(b_tiles, b_scale, **self.topology.issued())
@@ -768,6 +769,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     bounds_entries = True  # its load warps' entries read within the table (`gathered.Gathers`, `filled`)
+    gathers_four_rows = True  # its load warps' TMA four-row gathers (`gathered.Gathers`)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`
@@ -931,12 +933,12 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                                       "sums, rewritten steps or pair (the launch control claims a CTA's)")
         rewriting = (handoffs.Role("rewrite", 1),) if rewrites else ()
         roles = (handoffs.Role("epilogue", consumers), *rewriting, *((CLAIMING,) if claims else ISSUING))
-        issuer = CLAIMING.name if claims else PRODUCTS.name
-        claimed = ((handoffs.HandOff("claims", persistent.claims(claims), issuer, ("epilogue",)),)
+        claimant = CLAIMING.name if claims else PRODUCTS.name
+        claimed = ((handoffs.HandOff("claims", persistent.claims(claims), claimant, ("epilogue",)),)
                    if claims else ())
-        return handoffs.Schedule(roles, (handoffs.HandOff(
-            "accumulators", Accumulators(self.turns, self.rows, width, self.topology, running=summed), issuer,
-            ("epilogue",)), *claimed), floor=producer)
+        accumulators = handoffs.HandOff("accumulators", Accumulators(
+            self.turns, self.rows, width, self.topology, running=summed), claimant, ("epilogue",))
+        return handoffs.Schedule(roles, (accumulators, *claimed), floor=producer)
 
     def persist_scratch(self, consumers: int, rewrites: tuple[int, ...] = (), *, pingpong: bool = False,
                         exchanged: bool = False, claimed: tuple = ()) -> tuple[tuple, int]:
@@ -1475,7 +1477,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
                 issues[i](Accumulator(tmem, (rows, width), accumulate=False))
             if apart:
                 self._waited(self._done())
-            readers[i] = mosaic.then_read(functools.partial(_read, tmem), None if then is None else then[i])
+            readers[i] = issuer.then_read(functools.partial(_read, tmem), None if then is None else then[i])
         if taken and not apart:
             self._waited(self._done())
         return tuple(readers)
@@ -1610,7 +1612,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
 
     def _issued(self, acc: Accumulator, lhs, rhs, *, accumulate: bool = True) -> Accumulator:
         """`lhs @ rhs` issued into tensor memory's `acc` (`products`), not yet awaited."""
-        mosaic.issuing()
+        issuer.issuing()
         left = _tensor_memory(lhs) if isinstance(lhs, Accumulator) else lhs
         if rhs.shape[1] < PADDED:
             rhs = self._padded(rhs)

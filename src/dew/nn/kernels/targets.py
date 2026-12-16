@@ -134,6 +134,7 @@ class Clocked:
     fence: tuple[float, float] | None = None
     store: tuple[float, float] | None = None
     store_reduce: tuple[float, float] | None = None
+    gather: tuple[float, float] | None = None
 
 
 UNCLOCKED = Clocked()
@@ -260,6 +261,7 @@ class GpuTarget:
                     c.fence,
                     c.store,
                     c.store_reduce,
+                    c.gather,
                 )
                 for k, c in self.clocked.items()
             },
@@ -380,6 +382,12 @@ class GpuTarget:
         """A waited TMA reduction's fixed seconds and seconds a byte on this die at its clock
         (`Clocked.store_reduce`); None where unmeasured."""
         return self.clocks.store_reduce
+
+    @property
+    def gather_latency(self) -> tuple[float, float] | None:
+        """A TMA gather4's fixed seconds and seconds an instruction on one multiprocessor of this die at
+        its clock (`Clocked.gather`); None where unmeasured."""
+        return self.clocks.gather
 
     @property
     def fence_latency(self) -> tuple[float, float] | None:

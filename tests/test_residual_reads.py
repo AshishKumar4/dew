@@ -1,6 +1,7 @@
 """Residual reads across decoder, diffusion and spatial transformer loops."""
 
 import dataclasses
+import math
 
 import jax
 import jax.numpy as jnp
@@ -194,7 +195,7 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
     np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
-    start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
+    start = MemoryBank(end["mid"][0], end["lanes_mid"][0], end["pending_mid"][0])
 
     def query(step):
         updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
@@ -232,7 +233,7 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
     assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
-    start = MemoryBank(walk["last"][0], walk["lanes_last"][0])
+    start = MemoryBank(walk["last"][0], walk["lanes_last"][0], walk["pending_last"][0])
 
     def query(tau) -> MemoryBank:
         updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
@@ -348,6 +349,70 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 
 
+@pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
+                         ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
+def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, layers):
+    """A bf16 residual-read loop's training step, its stream in bf16: each read's launch adds its departure to
+    the stream inside it and hands the stream on in bf16 (`attention_residuals.AppliedShift`), wherever the
+    read runs: a read a layer (`DepthAttention.shifted`), a pass's sub-blocks one scan (`PeriodReads`), a
+    sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
+    copy of the stream for the add to read back, each later pass's every layer, and the shift held across
+    the layer another, which the add then wrote: twice the stream's bytes, twice over. A launch reading no
+    stream (a constant the reverse of a scan keeps, of no operand) hands none on."""
+    from jax.core import ShapedArray
+
+    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+    from dew.nn.programs import equations
+
+    rule = ResidualReads(block, TimeReads(3), adapter_rank=4)
+    looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
+        num_layers=8, emb_features=96, dtype=jnp.bfloat16, residual_in_fp32=False)
+    tokens = ids(length=12)
+    tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+
+    def loss(params):
+        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
+
+    def launched(equation) -> bool:
+        kind = equation.params.get("kind")
+        return (equation.primitive is marked_call_p and isinstance(kind, KernelGlue)
+                and kind.declared is not None
+                and kind.declared.contract == "test_a_bound_launch_holds_every_order")
+
+    stream = (*tokens.shape, looped.emb_features)
+
+    def streams(atoms, dtype=None):
+        return any(isinstance(atom.aval, ShapedArray) and atom.aval.shape == stream
+                   and (dtype is None or atom.aval.dtype == dtype) for atom in atoms)
+
+    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
+                if launched(equation) and streams(equation.invars)]
+    assert launches
+    wide = [equation.params["kind"].declared.meaning for equation in launches
+            if streams(equation.outvars, jnp.float32)]
+    assert not wide, wide
+
+
+@pytest.mark.parametrize("steps", [2, 3], ids=["one later pass alone", "later passes one scan"])
+def test_a_watched_read_site_reports_its_read(steps):
+    """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
+    `Inspection(modules=("loop_read_*",))`): its later passes, traced alone (`_Passes.form`'s `unrolled`,
+    as a loop's one later pass is) or under one scan of them, which carries the watch's reports as it
+    carries captured intermediates (`_Passes.pass_stack`; row 17096: Flax refused a sow into the collection
+    it broadcast), report each read through the site's own call, which a watch intercepts, though its shift
+    is otherwise one launch with the read (`DepthAttention.shifted`)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    looped = decoder(Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    tokens = ids()
+    variables = looped.init(jax.random.key(0), tokens)
+    with watching(("loop_read_*",)):
+        _, sown = looped.apply(variables, tokens, mutable=[INSPECTED])
+    watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
+    reported = [jax.tree_util.keystr(path) for path, _ in watched]
+    assert any("loop_read_0" in path for path in reported), reported
+
+
 def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
@@ -356,11 +421,11 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     parameters alone."""
     from dew.nn.pass_rules import CrossPassMemory
 
-    memory = CrossPassMemory(rows=1, lanes=1, features=64)
+    memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
+    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
@@ -631,6 +696,58 @@ def _numpy_departure(values, at, queries, bias, identities, keys, starts, dtype,
     weights = weights.reshape(*np.shape(at)[:-1], len(values), -1)
     return sum(((dtype(start) + weights[..., index, :]) * shares[..., index, None] - dtype(start)) * value
                for index, (value, start) in enumerate(zip(values, starts, strict=True)))
+
+
+def test_a_bf16_reads_adapters_contract_its_sources_bf16_into_float32():
+    """A read of bf16 sources (`anchored_departure`) contracts its adapters' maps (`ReadTables.adapter_a`,
+    `adapter_b`, `[rows, D, r]` and `[rows, r, D]`) as the run computes a layer's small products
+    (`precision.computed_einsum`): bf16 operands, a bf16 run's Tensor Cores, summed in float32, where each
+    took its float32 stream and maps at the run's float32 matmul level."""
+    from dew.nn.programs import dtype_of, equations, shape_of
+
+    rank = 4
+    tables = ReadTables(jnp.zeros((2, 16)), jnp.zeros((2, 2, 16)), jnp.ones((2, 16, rank)),
+                        jnp.ones((2, rank, 16)))
+    sources = tuple(jnp.ones((2, 3, 16), jnp.bfloat16) for _ in range(2))
+    program = jax.make_jaxpr(lambda sources: anchored_departure(sources, (1.0, 0.5), jnp.array([0.25, 0.75]),
+                                                                tables, norm_eps=1e-6))(sources)
+    adapters = [eqn for eqn in equations(program.jaxpr) if eqn.primitive is jax.lax.dot_general_p
+                and any(rank in shape_of(var) for var in eqn.invars)]
+    assert len(adapters) == 2, adapters
+    assert all(dtype_of(var) == jnp.bfloat16 for eqn in adapters for var in eqn.invars), adapters
+    assert all(dtype_of(var) == jnp.float32 for eqn in adapters for var in eqn.outvars), adapters
+
+
+def test_an_anchored_reads_reverse_holds_its_tables_with_its_cotangent():
+    """An anchored read (`DepthAttention.anchored`) is a launch of its meaning whose last operand is its
+    tables (`read_parameters`): its reverse reads them only once its cotangent has arrived, through one
+    barrier with the cotangent, so XLA holds none of them from the forward (`derivatives._launched`). Its
+    rows read where not all (`valid`) were its last operand, the tables plain inputs (row 11713's)."""
+    from dew.nn.attention_residuals import DepthAttention
+    from dew.nn.programs import bodies, shape_of
+
+    read = DepthAttention(emb_features=8, norm_eps=1e-6, sources=3, anchored=(0.0, 0.0, 1.0), scaled=True)
+    values = tuple(jnp.asarray(np.random.default_rng(11713 + source).normal(size=(2, 4, 8)), jnp.float32)
+                   for source in range(3))
+    at = jnp.ones((1,), jnp.float32)
+    params = read.init(jax.random.key(0), values, at)["params"]
+    tables = jax.eval_shape(lambda: read.apply({"params": params}, method=DepthAttention.read_parameters))
+    held = sorted(math.prod(leaf.shape) for leaf in jax.tree.leaves(tables))
+
+    def loss(params, values):
+        return jnp.sum(read.apply({"params": params}, values, at) ** 2)
+
+    def walked(jaxpr):
+        yield jaxpr
+        for eqn in jaxpr.eqns:
+            for body in bodies(eqn):
+                yield from walked(body)
+
+    program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(params, values).jaxpr
+    barriers = [sorted(math.prod(shape_of(var)) for var in eqn.invars) for jaxpr in walked(program)
+                for eqn in jaxpr.eqns if eqn.primitive is jax.lax.optimization_barrier_p]
+    cotangent = math.prod(values[0].shape)
+    assert sorted([cotangent, *held]) in barriers, (held, barriers)
 
 
 @pytest.mark.parametrize("scaled, mixture", [(True, False), (False, False), (False, True)],

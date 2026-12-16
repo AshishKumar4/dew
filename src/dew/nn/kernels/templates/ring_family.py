@@ -15,15 +15,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import after_walk, bodies, persistent, resources, stores, swizzling
-from dew.nn.kernels.templates.mosaic import (
-    Family,
-    Product,
-    Turns,
-    ahead_streams,
-    commits,
-    stepped,
-    sure_commits,
-)
+from dew.nn.kernels.templates.issuer import Product, commits, sure_commits
+from dew.nn.kernels.templates.mosaic import Family, Turns, ahead_streams, stepped
 from dew.nn.kernels.templates.rings import (
     JOINED,
     JoinedRing,

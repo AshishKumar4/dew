@@ -58,6 +58,7 @@ from dew.nn.programs import (
     with_bodies,
     with_bodies_of,
     with_equations,
+    within_map,
 )
 
 
@@ -916,12 +917,7 @@ def _manual(params: Mapping) -> Iterator[None]:
     newly manual axes bound, its abstract mesh with them manual, and its variance checked as the map checks
     it. A body rewritten in it (`_within`) traces its new values, a written region's call among them, as the
     map traced the body's own."""
-    from jax._src import shard_map
-
-    mesh, manual = params["mesh"], params["newly_manual_axes"]
-    with (shard_map._extend_axis_env(mesh, manual),
-          jax.sharding.use_abstract_mesh(shard_map._as_manual_mesh(mesh, manual)),
-          jax_config._check_vma(params["check_vma"])):
+    with within_map(params["mesh"], params["newly_manual_axes"], check_vma=params["check_vma"]):
         yield
 
 

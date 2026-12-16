@@ -557,6 +557,34 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     assert dict(zip(paths, same, strict=True)) == dict.fromkeys(paths, True)
 
 
+def test_a_mixtures_shared_experts_join_its_routes_in_one_sum():
+    """A mixture with shared experts (`SparseMLP.shared`) hands their output to its routes' combine as each
+    token's sum's first term (`expert_dispatch`'s `initial`), the routes' rows added to it in the combine's
+    one wide sum and rounded once: its step holds no bf16 `[tokens, width]` sum after the combine, where the
+    shared output was added to the rounded routes apart, a second rounding and a pass over the tokens."""
+    import functools
+
+    from dew.nn import programs
+    from dew.nn.mlp import GatedMLP
+    from dew.nn.moe import SparseMLP
+
+    rng = np.random.default_rng(11700)
+    layer = SparseMLP(num_experts=4, top_k=2, hidden_features=32, out_features=64, dtype=jnp.bfloat16,
+                      shared=functools.partial(GatedMLP, hidden_features=32, out_features=64,
+                                               dtype=jnp.bfloat16))
+    x = jnp.asarray(rng.normal(size=(2, 6, 64)), jnp.bfloat16)
+    params = layer.init(jax.random.key(0), x)["params"]
+
+    def loss(params, x):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x), jnp.float32) ** 2)
+
+    program = jax.make_jaxpr(jax.grad(loss, argnums=(0, 1)))(params, x)
+    added = [eqn for eqn in programs.equations(program.jaxpr) if eqn.primitive is jax.lax.add_p
+             and programs.shape_of(eqn.outvars[0])[-2:] in ((6, 64), (12, 64))
+             and programs.dtype_of(eqn.outvars[0]) == jnp.bfloat16]
+    assert not added, added
+
+
 TOKENS, WIDTH = 512, 256
 """An expert layer's tokens and width in its launches' witnesses (`_launched_step`)."""
 
