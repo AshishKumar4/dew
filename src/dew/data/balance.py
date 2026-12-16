@@ -23,7 +23,7 @@ import numpy as np
 
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows
-from dew.data.ordering import WindowOrder, Windowed
+from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
 
 
@@ -101,11 +101,11 @@ class Balanced(WindowOrder):
     batch: int
     field: str
     shares: int = 1
+    size: int = dataclasses.field(init=False)
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
-    @property
-    def size(self) -> int:
-        return self.balance.steps * self.batch
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "size", self.balance.steps * self.batch)
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         works = [row_work(row, self.field) for row in records]
