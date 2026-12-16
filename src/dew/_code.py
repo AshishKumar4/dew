@@ -76,6 +76,10 @@ REVIEWED = {
         "worker imports to set it: it reaches a kernel's body only as a state its launch's identity holds",
     "dew.nn.kernels.templates.lowering_workers:_variable_names:sys.modules":
         "a module already imported: the context variables its namespace holds, which a recipe names",
+    "dew.nn.programs:_bound_primitive:module":
+        "the module binding a primitive a pickled program names (`programs.pickled`), JAX's or Dew's, "
+        "imported where the program was traced: what the primitive computes is keyed by the program's own "
+        "digest (its jaxpr, each primitive by name), which its launch's records key on",
     "dew.registry:imported:module":
         "a class a record names, a model's: it reaches a kernel's launch only as its op's fields and hooks, "
         "whose code a launch's records key on (`report.launch_code`)",
@@ -111,6 +115,7 @@ REVIEWED = {
         "dew._stated:_named:sys.modules", "dew._stated:_stateless:sys.modules",
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
         "dew.data.pipeline:_main_importable:sys.modules", "dew.nn.dense:providing:sys.modules",
+        "dew.nn.programs:_primitive_places:sys.modules",
         "dew.nn.kernels.templates.kept_lowerings:_stated_code:sys.modules",
         "dew.quantization:_quantized_array:sys.modules",
         "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),

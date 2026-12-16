@@ -1021,10 +1021,13 @@ def test_a_fused_gemm_epilogue_holds_every_order():
 
     shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
     treedef = jax.tree.structure((shape,))
-    written, inlined, _ = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
-    epilogue = fused_gemm._declared(
-        lambda acc, *tiles: inlined(jax.tree.unflatten(treedef, list(tiles)), acc), written, treedef,
-        jax.tree.structure(shape), shape, (shape,), ((0, 1),))
+    rewritten = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
+
+    def tiled(acc, *tiles):
+        return rewritten.inlined(jax.tree.unflatten(treedef, list(tiles)), acc)
+
+    epilogue = fused_gemm._declared(tiled, rewritten.written, treedef, jax.tree.structure(shape), shape,
+                                    (shape,), ((0, 1),))
 
     def plain(gate, up):
         return jax.nn.silu(gate) * up
