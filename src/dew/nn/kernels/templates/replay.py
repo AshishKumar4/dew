@@ -11,7 +11,6 @@ import numpy as np
 from jax._src import config as jax_config
 from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
-from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report
 
 if TYPE_CHECKING:
@@ -24,7 +23,10 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     GPUs of `device`'s generation do (a trace under an abstract mesh alone, `jax.sharding.use_abstract_mesh`),
     `device` itself for a mesh of one; `device` alone for a launch placed on no mesh. Each axis is of the
     type its values were placed under, whatever the mesh held types it: `Explicit` where any value is placed
-    on it so (beside another's `Auto` placement). None where its values are placed on meshes of two shapes."""
+    on it so (beside another's `Auto` placement). None where its values are placed on meshes of two shapes.
+    Compile-only GPUs are `device`'s own, its kind and multiprocessors kept (`Placement.mapped`, as a
+    lowering worker rebuilds them): a kernel's name states its abstract device, never the generation's
+    canonical one in its place."""
     from jax._src import mesh as mesh_lib
     from jax.sharding import AxisType
 
@@ -48,9 +50,11 @@ def replay_mesh(closed, device) -> jax.sharding.Mesh | None:
     if found is not None:
         return found if found.axis_types == kinds else jax.sharding.Mesh(
             found.devices, found.axis_names, axis_types=kinds)
-    devices = ([device] if abstract.size == 1 else
-               generation.compile_only_gpus(generation.device_target(device).generation, abstract.size))
-    return jax.sharding.Mesh(np.array(devices).reshape(abstract.axis_sizes), abstract.axis_names,
+    from dew.nn.kernels.templates.lowering_workers import Placement
+
+    devices = (np.array([device]) if abstract.size == 1 else
+               Placement.mapped(device, abstract, checked=False).mesh().devices)
+    return jax.sharding.Mesh(devices.reshape(abstract.axis_sizes), abstract.axis_names,
                              axis_types=kinds)
 
 
