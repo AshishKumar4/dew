@@ -1143,16 +1143,14 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
               q_smem, q_loaded, out_stage: Callable, row_smem, streams, views: dict, turn, streamed: tuple,
               first, spans: _Spans | None, hooked: _Hooked, place: tuple, *, hooks: Hooks, training: bool,
               anchors: tuple | None = None, interpret: bool, certified: tuple | None = None, kept=None,
-              relay=None, codes: _Codes | None = None, value_width: int,
-              first_at: Callable | None = None, decided: after_walk.Decided | None = None,
-              past_walks: Callable | None = None, segmented: bool = False, walking=None,
-              reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None, column_offset=None,
-              ready: Callable[[], None] | None = None):
+              relay=None, codes: _Codes | None = None, value_width: int, first_at: Callable | None = None,
+              decided: after_walk.Decided | None = None, past_walks: Callable | None = None, walking=None,
+              segmented: bool = False, reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None,
+              column_offset=None, ready: Callable[[], None] | None = None):
     """A consumer's query block walk (`algebra.plain_step` or anchored `training` step) over its streamed key
     tiles, storing outputs/residuals (`out_stage`, `row_smem`), optional certified steps (`certified`),
     in-place masked rows (`kept`), relayed weights (`relay`), quantized codes (`codes`), decided rescaling
-    (`decided`), persistent walks (`walking`, `reach`), paired deferred turns (`pingpong`), and its query's
-    prologue formed before its issuer reads the query (`ready`, `_query_of`)."""
+    (`decided`), persistent walks (`walking`, `reach`), paired turns (`pingpong`), its issuer's `ready`."""
     row, head, _ = place
     family, tiles = program.family, program.tiles
     if relay is not None:

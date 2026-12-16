@@ -1459,9 +1459,8 @@ class MosaicForward(_Mainloop[Tiles]):
         weights alone, the values' tiles the issuer's, so no walk whose weights read a value tile (a dropping,
         scaled, bounded or rounded one) or splits its keys, and its sums start empty in tensor memory, so no
         initial state holding values (sinks' valueless one its walk starts from); a score hook, an output hook
-        (entry by entry, its launch's legality), a query prologue (its consumer's, formed in place before its
-        issuer reads the query, `_prologued`), kept output rows, an anchored training walk (its peaks another
-        family's, `peaks_tiles`) and an fp32 output its own."""
+        (entry by entry, its launch's legality), a query prologue (its consumer's, `_prologued`), kept output
+        rows, an anchored training walk (its peaks another family's, `peaks_tiles`) and an fp32 output."""
         arguments = ba.arguments
         value, initial = arguments["value"], arguments.get("initial")
         given = (None if initial is None or initial.valueless else initial, hooks.drop,

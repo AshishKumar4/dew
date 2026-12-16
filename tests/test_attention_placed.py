@@ -62,10 +62,11 @@ def _walked_warpgroups(tiles: attention_mosaic.BackwardTiles) -> int:
     return tiles.dkv_consumers + len(dq_joined(tiles.fused)) + 1
 
 
-def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans):
+def _placed_forward(tiles: attention_mosaic.Tiles, spans: template.KeySpans,
+                    hooks: template.Hooks | None = None):
     def forward(query, key):
         with generation.assumed("sm100"), _pinned(tiles):
-            return attention_mosaic.forward(query, key, key, spans, interpret=False)
+            return attention_mosaic.forward(query, key, key, spans, hooks, interpret=False)
 
     return forward
 
@@ -192,14 +193,9 @@ def test_a_rows_forwards_query_prologue_releases_its_issuer_once_formed_in_every
 
     weight = Side(jnp.ones((1, 128), jnp.float32), template.Kind.WIDTH)
     hooks = template.Hooks(query=Hook(lambda x, _positions, w: (x * w).astype(x.dtype), (weight,)))
-    spans = template.spans(256, 256, 1)
-
-    def forward(query, key):
-        with generation.assumed("sm100"), _pinned(ROWS_TILES):
-            return attention_mosaic.forward(query, key, key, spans, hooks, interpret=False)
-
     query = key = jnp.ones((1, 256, 1, 128), jnp.bfloat16)
-    threads, arrivals = programs(forward, query, key, threads=ROWS_TILES.consumers + 1)
+    threads, arrivals = programs(_placed_forward(ROWS_TILES, template.spans(256, 256, 1), hooks), query, key,
+                                 threads=ROWS_TILES.consumers + 1)
     assert explore(threads, arrivals) > 0
     consumer = list(threads[0])
     written = next(pos for pos, ev in enumerate(consumer)

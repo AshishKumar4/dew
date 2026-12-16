@@ -202,12 +202,8 @@ def _prologue_released(program: _Program, barriers, index: int) -> Callable[[], 
 def _query_ready(program: _Program, barriers, index: int):
     """The barrier a placed walk's issuer reads consumer `index`'s query tile past: its load's, or where its
     consumer forms the query's prologue in place (`fwd._query_of`), the one the consumer then arrives at,
-    past every consumer's loads' (`fwd._forward_allocations`); None where its consumers read it themselves."""
-    if not program.family.places_on_role:
-        return None
-    if program.query_program is None:
-        return _query_barriers(barriers, index, 1)
-    return barriers.at[program.tiles.consumers + index]
+    past every consumer's loads' (`fwd._forward_allocations`)."""
+    return barriers.at[index + (program.tiles.consumers if program.query_program is not None else 0)]
 
 
 def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts: int, heads: int,
