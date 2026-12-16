@@ -21,6 +21,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import struct, traverse_util
 
+from dew.mesh import inferred_like
+
 if TYPE_CHECKING:
     from dew._records import JSON
 from flax.core import FrozenDict, meta
@@ -281,15 +283,13 @@ def real_bounds(segments, real, count: int, *, xp=jnp):
 
 def _per_token[Out](method: Callable[..., Out]) -> Callable[..., Out]:
     """A `Forks` method deriving per-token tables `[B, S, ...]` from a call's `segments` `[B, S]`, placed as
-    the segments are where an Explicit axis splits them (`dew.nn.sharding.inferred_like`: a gathered loop's
+    the segments are where an Explicit axis splits them (`dew.mesh.inferred_like`: a gathered loop's
     passes), its tables of the row's documents beside them read on the mesh's automatic axes; a host
     derivation (`xp` NumPy's) as it is."""
     @functools.wraps(method)
     def placed(self, segments, *args, **kwargs) -> Out:
         if kwargs.pop("xp", jnp) is np:
             return method(self, segments, *args, xp=np, **kwargs)
-        from dew.nn.sharding import inferred_like
-
         # The forks themselves an argument, so their tables read on the automatic axes too.
         segments = jnp.asarray(segments, jnp.int32)
         return inferred_like(method, segments)(self, segments, *args, **kwargs)
