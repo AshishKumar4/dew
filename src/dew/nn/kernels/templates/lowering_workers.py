@@ -82,7 +82,8 @@ left out: a worker imports no module but these and the ones their values name.""
 class Placement:
     """The devices a launch is certified on (`report._certifying_placement`) as a worker stands for them: the
     generation, kind and multiprocessors of their GPU, which its kernels' abstract devices state, the mesh's
-    device ids, shape, axes and their types, and the axes its call holds manual."""
+    device ids, shape, axes and their types, the axes its call holds manual, and whether its call's trace
+    held the mesh as JAX's concrete one, which its kernels' names state (`report.lowered_launch`)."""
 
     generation: str
     device_kind: str
@@ -92,14 +93,15 @@ class Placement:
     axis_names: tuple[str, ...]
     axis_types: tuple
     manual: frozenset[str]
+    concrete: bool
 
     @classmethod
-    def of(cls, placement: tuple[jax.sharding.Mesh, frozenset]) -> "Placement":
-        mesh, manual = placement
+    def of(cls, placement: tuple[jax.sharding.Mesh, frozenset, bool]) -> "Placement":
+        mesh, manual, concrete = placement
         device = mesh.devices.flat[0]
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(int(at) for at in mesh.device_ids.flat), tuple(mesh.devices.shape),
-                   tuple(mesh.axis_names), tuple(mesh.axis_types), frozenset(manual))
+                   tuple(mesh.axis_names), tuple(mesh.axis_types), frozenset(manual), concrete)
 
     @classmethod
     def mapped(cls, device, held: jax.sharding.AbstractMesh) -> "Placement":
@@ -111,7 +113,7 @@ class Placement:
         return cls(generation._generation(device), device.device_kind, generation._multiprocessors(device),
                    tuple(range(held.size)), tuple(held.axis_sizes), tuple(held.axis_names),
                    tuple(jax.sharding.AxisType.Auto if kind == manual else kind for kind in held.axis_types),
-                   frozenset(held.manual_axes))
+                   frozenset(held.manual_axes), concrete=False)
 
     def mesh(self) -> jax.sharding.Mesh:
         """Its mesh over compile-only devices of its GPU, each by its own device id."""
@@ -138,11 +140,15 @@ class _Array:
 
         return cls(tuple(leaf.shape), str(leaf.dtype), tuple(sorted(varying(leaf))))
 
-    def spec(self) -> jax.ShapeDtypeStruct:
-        """Its type as the worker's launch takes it, varying as its parent's did."""
+    def spec(self, held: jax.sharding.AbstractMesh) -> jax.ShapeDtypeStruct:
+        """Its type as the worker's launch takes it: varying as its parent's did, on its call's map's mesh
+        `held` (its manual axes, which a varying type names); as it is where it varied over none."""
         dtype = jax.numpy.dtype(self.dtype)
+        if not self.varying:
+            return jax.ShapeDtypeStruct(self.shape, dtype)
         typed = ShapedArray(self.shape, dtype).mat.update(varying=frozenset(self.varying))
-        return jax.ShapeDtypeStruct(self.shape, dtype, manual_axis_type=typed)
+        on = jax.sharding.NamedSharding(held, jax.sharding.PartitionSpec())
+        return jax.ShapeDtypeStruct(self.shape, dtype, sharding=on, manual_axis_type=typed)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -178,7 +184,7 @@ class _Taken:
     config: Hashable
     reverse: bool
     target: "GpuTarget"
-    placement: tuple[jax.sharding.Mesh, frozenset]
+    placement: tuple[jax.sharding.Mesh, frozenset, bool]
     states: tuple
     context: contextvars.Context
     axes: Sequence
@@ -228,8 +234,8 @@ def tally() -> dict[str, int]:
         return dict(_TALLY)
 
 
-def shipped(op, arguments, config: Hashable, reverse: bool, target, placement: tuple[jax.sharding.Mesh,
-            frozenset], asked: int) -> Future | None:
+def shipped(op, arguments, config: Hashable, reverse: bool, target,
+            placement: tuple[jax.sharding.Mesh, frozenset, bool], asked: int) -> Future | None:
     """Send the launch certification asks for (`report.certified`) to this process's lowering workers, the
     `asked`th of its block, started here at a block's `STARTING`th: the future of what a worker made of it
     (`Lowered`), which its certification waits on as it lowers it (`awaited`); None where it is lowered here
@@ -608,8 +614,10 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     from dew.nn.kernels.templates import report
 
     mesh = recipe.placement.mesh()
+    held = mesh.abstract_mesh.update_axis_types(dict.fromkeys(recipe.placement.manual,
+                                                              jax.sharding.AxisType.Manual))
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
-        lambda leaf: leaf.spec() if isinstance(leaf, _Array) else leaf, recipe.arguments))
+        lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
     provider = _Making(recipe.directory, report.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
@@ -628,7 +636,8 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
             restored = generation.assumption()
             stack.enter_context(generation.assumed(recipe.target) if restored is None
                                 else generation.as_target(recipe.target))
-            report.lowered_launch(recipe.op, arguments, recipe.config, (mesh, recipe.placement.manual),
+            report.lowered_launch(recipe.op, arguments, recipe.config,
+                                  (mesh, recipe.placement.manual, recipe.placement.concrete),
                                   recipe.reverse, _facts(recipe.inputs, mesh))
 
     noted = _Noted()
