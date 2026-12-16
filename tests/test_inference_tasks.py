@@ -181,8 +181,10 @@ def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
     seen = []
 
     def observed(next_fun, args, kwargs, context):
-        # The decoder's own calls, which a generation's prefill and each decode step trace.
-        if isinstance(context.module, type(model)):
+        # The decoder's own calls a generation's prefill and each decode step trace, of traced values; a
+        # question of its configuration asked before them (its layers' kinds, a refusal) traces nothing.
+        traced = any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves((args, kwargs)))
+        if isinstance(context.module, type(model)) and traced:
             seen.append(jax.sharding.get_abstract_mesh())
         return next_fun(*args, **kwargs)
 
