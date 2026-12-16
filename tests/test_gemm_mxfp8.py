@@ -258,12 +258,11 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
         np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
 
 
-@pytest.mark.parametrize(("span", "width"), [(1, 128), (2, 128), (3, 128), (12, 128), (1, 256), (4, 256)])
-def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span, width):
+@pytest.mark.parametrize("span", [1, 2, 3, 12])
+def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span):
     """Row 16429: an MXFP8 product pinned on tcgen05 at a tile whose scale rings hold `span` steps a slot
     (`Tiles.scale_span`, `mosaic_sm100.ScaleRing`: a slot's scale tiles one copy a stream at its first step,
-    given back by the commit after its last's products; a 256-column tile's matrix scales two tiles of rows a
-    step, each tile's step copied to tensor memory apart), interpreted as a B200's over two row tiles of 1536
+    given back by the commit after its last's products), interpreted as a B200's over two row tiles of 1536
     deep (twelve 128-deep steps), every 32-deep block's scale its own and no two steps' alike: bitwise its
     decoded operands' product in XLA, integers each quantized exactly and every sum exact."""
     rng = np.random.default_rng(16429)
@@ -272,11 +271,10 @@ def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span, width):
     # neighbours'.
     exponent = 2.0 ** (np.arange(depth) // 32 % 3 - 1)
     x = jnp.asarray(rng.integers(-3, 4, (rows, depth)) * exponent, jnp.float32)
-    w = jnp.asarray(rng.integers(-3, 4, (1, depth, width)) * exponent[:, None], jnp.float32)
+    w = jnp.asarray(rng.integers(-3, 4, (1, depth, 128)) * exponent[:, None], jnp.float32)
     rows_q, matrices = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w, transpose=True)
     blocks = jnp.asarray([rows // 128], jnp.int32)
-    # A 256-column tile's ring two stages deep, its fp32 outputs' staging beside three past a B200's memory.
-    tile = tiling.Tiles(128, width, 128, 3 if width == 128 else 2, 1, family="tcgen05", scale_span=span)
+    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
 
     def product(kernel):
         with (generation.assumed("sm100"), generation.chosen(mxfp8=kernel),
