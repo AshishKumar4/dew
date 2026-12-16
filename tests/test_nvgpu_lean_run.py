@@ -2,6 +2,7 @@
 machines share at once, and of its CUDA plugin's cuDNN into this machine's own cache where the environment
 lacks it."""
 
+import base64
 import hashlib
 import io
 import os
@@ -24,31 +25,34 @@ def bundle(files: dict[str, str]) -> bytes:
     return out.getvalue()
 
 
-CUDNN = ("nvidia-cudnn-cu12=={version} ; sys_platform == 'linux' \\\n"
+CUDNN = ("nvidia-cudnn-cu{major}=={version} ; sys_platform == 'linux' \\\n"
          "    --hash=sha256:06e9b0026f3bad97d2b58666330fabec04fe1672f776661ecb0ce0029c27f142\n"
-         "    # via jax-cuda12-plugin\n")
-"""The cuda12 lock's cuDNN entry, as uv's export writes it: its hashes, then the line saying what needs it."""
+         "    # via jax-cuda{major}-plugin\n")
+"""A CUDA lock's cuDNN entry, as uv's export writes it: its hashes, then the line saying what needs it."""
 
 
 def installed(site: Path, name: str, version: str, files: tuple[str, ...] = ()) -> None:
     """Distribution `name` at `version` in `site`, as a wheel installs it: its .dist-info's METADATA and the
-    RECORD of its `files`, which it lays out empty."""
+    RECORD of its `files` with their hashes, each written holding the distribution's name (a later one at the
+    same path replaces it, as a second wheel installed there does)."""
     info = site / f"{name.replace('-', '_')}-{version}.dist-info"
     info.mkdir(parents=True, exist_ok=True)
     (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
-    (info / "RECORD").write_text("".join(f"{file},,\n" for file in files))
+    content = f"{name}\n".encode()
+    digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+    (info / "RECORD").write_text("".join(f"{file},sha256={digest},{len(content)}\n" for file in files))
     for file in files:
         (site / file).parent.mkdir(parents=True, exist_ok=True)
-        (site / file).touch()
+        (site / file).write_bytes(content)
 
 
 def checkout(tmp_path: Path, version: str = "9.27.0.42",
              distributions: tuple[str, ...] = ("jax-cuda12-plugin",)) -> tuple[Path, dict[str, str]]:
-    """A checkout holding tools/nvgpu_lean_run.sh and a cuda12 lock whose cuDNN is `version`, and the
-    environment it runs in: an interpreter of its own whose packages are `distributions` alone (the CPU lock's
-    CUDA 12 plugin by default), this machine's cache under `tmp_path`, and a stand-in uv on the PATH that lays
-    out the wheel it is asked for (its libraries under nvidia/cudnn/lib, recorded) and logs each call (uv.log)
-    with its requirements (uv-<n>.txt)."""
+    """A checkout holding tools/nvgpu_lean_run.sh and cuda12 and cuda13 locks whose cuDNN is `version`, and
+    the environment it runs in: an interpreter of its own whose packages are `distributions` alone (the CPU
+    lock's CUDA 12 plugin by default), this machine's cache under `tmp_path`, and a stand-in uv on the PATH
+    that lays out the wheel it is asked for (its libraries under nvidia/cudnn/lib, recorded) and logs each
+    call (uv.log) with its requirements (uv-<n>.txt)."""
     tools, locks, bin_, env = tmp_path / "tools", tmp_path / "locks", tmp_path / "bin", tmp_path / "env"
     for made in (tools, locks, bin_):
         made.mkdir(exist_ok=True)
@@ -59,7 +63,9 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
         installed(site, name, "1")
     shutil.copy(Path(__file__).parents[1] / "tools/nvgpu_lean_run.sh", tools)
     neighbours = "absl-py==2.5.1 \\\n    --hash=sha256:00\n", "numpy==2.3.0 \\\n    --hash=sha256:11\n"
-    (locks / "cuda12.txt").write_text(neighbours[0] + CUDNN.format(version=version) + neighbours[1])
+    for major in (12, 13):
+        (locks / f"cuda{major}.txt").write_text(
+            neighbours[0] + CUDNN.format(major=major, version=version) + neighbours[1])
     (bin_ / "uv").write_text(f"""#!/bin/sh
 echo "$@" >> {tmp_path}/uv.log
 while [ $# -gt 0 ]; do case "$1" in --target) target=$2; shift ;; -r) req=$2; shift ;; esac; shift; done
@@ -130,46 +136,102 @@ def test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library
     calls = (tmp_path / "uv.log").read_text().splitlines()
     assert len(calls) == 2, calls
     assert all("--no-deps" in call and "--require-hashes" in call for call in calls), calls
-    assert (tmp_path / "uv-1.txt").read_text() == CUDNN.format(version="9.27.0.42").split("    #")[0]
+    entry = CUDNN.format(major=12, version="9.27.0.42")
+    assert (tmp_path / "uv-1.txt").read_text() == entry.split("    #")[0]
     assert first == again and first.endswith(":/elsewhere") and bumped != first
     for path in (first, bumped):
         lib = Path(path.split(":")[0])
         assert lib.is_relative_to(tmp_path / "home") and (lib / "libcudnn.so.9").is_file(), path
 
 
-def runs_with(tmp_path: Path, distributions: tuple[str, ...]) -> str:
-    """The library path the runner gives its command in an environment of `distributions` (each installed with
-    a cuDNN library where it is a cuDNN wheel), the pinned bundle in place."""
+LIB = "nvidia/cudnn/lib/libcudnn.so.9"
+"""Where each cuDNN wheel (cu12, cu13) lays its core library."""
+
+LOADER = ("import importlib, importlib.util, pathlib; m = importlib.import_module('nvidia.cudnn'); "
+          "print(pathlib.Path(m.__path__[0]) / 'lib'); "
+          "print(importlib.util.find_spec('nvidia.cublas') is not None)")
+"""The library directory JAX's CUDA plugin preloads cuDNN from (jax_plugins' `_load`: nvidia.cudnn's first
+path's lib/, loaded by absolute path), and whether a host's other nvidia package still imports."""
+
+
+def loaded(tmp_path: Path, populate) -> tuple[str, Path, bool]:
+    """In an environment of its own that `populate` lays out (given its site-packages, where a host's packages
+    would be), the pinned bundle in place: the library path the runner gives its command, the directory the
+    plugin's preload takes cuDNN from, and whether nvidia.cublas imports."""
     home = tmp_path / "bundle"
     home.mkdir(exist_ok=True)
     (home / "accel.sh").write_text("")
     (home / "env.sh").write_text("")
     script, environ = checkout(tmp_path, distributions=())
     site, = (tmp_path / "env").glob("lib/python*/site-packages")
-    for name in distributions:
-        cudnn = name.startswith("nvidia-cudnn")
-        lib = (f"nvidia/{name.rpartition('-')[2]}/lib/libcudnn.so.9",) if cudnn else ()
-        installed(site, name, "9.27.0.42", lib)
+    populate(site)
     environ.update(NVGPU_LEAN_HOME=str(home), NVGPU_LEAN_CACHE=str(tmp_path / "cache"),
                    LD_LIBRARY_PATH="/elsewhere")
-    done = subprocess.run(["bash", str(script), "sh", "-c", "echo $LD_LIBRARY_PATH"], env=environ,
-                          capture_output=True, text=True, check=False)
+    command = ["sh", "-c", 'echo "$LD_LIBRARY_PATH"; python3 -c "$0"', LOADER]
+    done = subprocess.run(["bash", str(script), *command], env=environ, capture_output=True, text=True,
+                          check=False)
     assert done.returncode == 0, done.stderr
-    return done.stdout.strip()
+    path, preload, cublas = done.stdout.split()
+    return path, Path(preload), cublas == "True"
 
 
 def test_a_cuda13_environment_runs_on_its_own_cudnn_and_installs_none(tmp_path):
     """The main tier's emulated runs on a Colab L4 run in the cuda13 lock's environment, which installs cuDNN
-    with its plugin: the runner adds no other (row 17097: the cuda12 wheel first on the path aborted XLA)."""
-    assert runs_with(tmp_path, ("jax-cuda13-plugin", "nvidia-cudnn-cu13")) == "/elsewhere"
+    with its plugin: the plugin preloads that one and the runner adds no other (row 17097: the cuda12 wheel
+    first on the path aborted XLA)."""
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB,))
+
+    path, preload, _ = loaded(tmp_path, populate)
+    site, = (tmp_path / "env").glob("lib/python*/site-packages")
+    assert path == "/elsewhere" and preload == site / "nvidia/cudnn/lib"
     assert not (tmp_path / "uv.log").exists()
 
 
+def given_its_own(tmp_path: Path, path: str, preload: Path, major: int) -> None:
+    """The runner installed the plugin's cuDNN (the CUDA `major` lock's entry) into this machine's cache and
+    put it first on both paths: the plugin preloads the very directory the library path finds first."""
+    assert path.endswith(":/elsewhere") and Path(path.split(":")[0]) == preload
+    assert preload.is_relative_to(tmp_path / "home") and (preload / "libcudnn.so.9").is_file()
+    assert f"nvidia-cudnn-cu{major}==9.27.0.42" in (tmp_path / "uv-1.txt").read_text()
+
+
 def test_a_cuda12_plugin_beside_a_cuda13_cudnn_is_given_its_own(tmp_path):
-    """Another CUDA's cuDNN in reach (a host's, through system site packages) is not the plugin's: the runner
-    installs the cuda12 lock's entry and puts it first, as for an environment that has none."""
-    path = runs_with(tmp_path, ("jax-cuda12-plugin", "nvidia-cudnn-cu13"))
-    lib = Path(path.split(":")[0])
-    assert path.endswith(":/elsewhere") and lib.is_relative_to(tmp_path / "home")
-    assert (lib / "libcudnn.so.9").is_file()
-    assert "nvidia-cudnn-cu12==9.27.0.42" in (tmp_path / "uv-1.txt").read_text()
+    """Another CUDA's cuDNN in reach is not the plugin's: the runner installs the cuda12 lock's entry and puts
+    it first, as for an environment that has none."""
+    def populate(site):
+        installed(site, "jax-cuda12-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB,))
+
+    given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 12)
+
+
+def test_a_hosts_regular_nvidia_package_cannot_put_its_cudnn_under_the_plugins_preload(tmp_path):
+    """A cuda13 plugin whose environment lacks its cuDNN, on a host whose packages hold the cuda12 one in a
+    regular `nvidia` package (a Colab runtime's has nvidia/__init__.py), which Python imports ahead of any
+    namespace portion: the preload takes the installed cuda13 wheel, not the host's (row 17157: the host's
+    cuda12 core preloaded beside cuda13 engines on the library path), and the host's other nvidia packages
+    still import."""
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu12", "9.27.0.42", (LIB,))
+        (site / "nvidia/__init__.py").write_text("")
+        (site / "nvidia/cublas").mkdir()
+        (site / "nvidia/cublas/__init__.py").write_text("")
+
+    path, preload, cublas = loaded(tmp_path, populate)
+    given_its_own(tmp_path, path, preload, 13)
+    assert cublas
+
+
+def test_a_cudnn_another_wheel_overwrote_is_not_the_plugins(tmp_path):
+    """Both CUDAs' cuDNN wheels installed into one place (a Colab runtime's packages hold both) share the
+    core's path, and the file there is the one installed last: the cuda13 distribution is present, but the
+    library the preload would take is the cuda12 wheel's, so the runner installs the cuda13 one."""
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.24.0.43", (LIB,))
+        installed(site, "nvidia-cudnn-cu12", "9.29.0.40", (LIB,))
+
+    given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
