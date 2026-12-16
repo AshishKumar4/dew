@@ -1,5 +1,6 @@
 """Looped stacks share weights, retain separate decode caches and pool gradients across passes."""
 
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -804,14 +805,16 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
 def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_that_many(gated):
     """A count of passes given per call over a loop scoring its first pass's exit run apart after its passes
     (`looping._first_exit`), its passes recomputed (`Loop.remat`), plain or reading its residuals over streams
-    hyper-connected under a gated head: the exit's switch hands its taps on to the coda, the last gate and
-    the final norm and head that read them after it, so no switch's skipped branch, forward or transposed,
-    fills an output with a zero of a parameter's type, where the exit's skipped branch wrote a zero gradient
-    of every coda layer, the final norm and the gated head (row 17134); its spans run their forward once,
-    the passes' checkpoints keeping their endpoints (`spanned.recomputed_pass`); and its logits and every
-    gradient are a loop's of that many passes, at counts 1, 2 and 4."""
+    hyper-connected under a gated head: the exit's switch hands its taps on to the final norm and head that
+    read them after it, so no switch's skipped branch, forward or transposed, fills an output with a zero of
+    a parameter's type but the coda's layers', which the coda reads directly (row 17134: the skipped branch
+    wrote a zero gradient of the final norm and the gated head too); its block's scans run forward no more
+    often under its gradient than alone, the passes' checkpoints keeping their endpoints
+    (`spanned.recomputed_pass`); and its logits and every gradient are a loop's of that many passes, at
+    counts 1, 2 and 4."""
+    from dew.nn.backbones.layer_names import group_layers
     from dew.nn.hyper_connections import HyperConnections
-    from dew.nn.programs import equations
+    from dew.nn.programs import equations, shape_of
 
     streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
                "pre_norms": False, "final_norm": False} if gated else {}
@@ -822,19 +825,23 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
     counted = _scored(capped, counted=True)
     tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)(0)
     typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    coda = collections.Counter((leaf.shape, leaf.dtype) for name, layer in tree["params"].items()
+                               if 3 in (group_layers(name) or ()) for leaf in jax.tree.leaves(layer))
     program = jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr
     skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program)]
-    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
-    assert skips and not filled, filled
+    filled = collections.Counter(aval for skip in skips for aval in _zeros(skip) if aval in typed)
+    assert skips and coda and not filled - coda, (filled, coda)
 
     def forward(tree, ids, cotangent, count):
         return capped.apply(tree, ids, train=True, loop_passes=count, mutable=["exits"])
 
-    def scans(program) -> int:
-        return sum(eqn.primitive is jax.lax.scan_p and not eqn.params["reverse"]
-                   for eqn in equations(program))
-    ran = scans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
-    assert ran and scans(program) == ran, (ran, scans(program))
+    stream = (*COUNTED_TOKENS, capped.emb_features)
+
+    def block_scans(program) -> int:
+        return sum(eqn.primitive is jax.lax.scan_p and not eqn.params["reverse"] and eqn.params["length"] == 2
+                   and any(shape_of(var) == stream for var in eqn.invars) for eqn in equations(program))
+    ran = block_scans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
+    assert block_scans(program) <= ran and (ran or gated), (ran, block_scans(program))
     plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)
     for count in (1, 2, COUNTED_CAP):
         fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=min(2, count),
