@@ -14,8 +14,8 @@ from collections.abc import Callable, Iterator
 
 import jax
 from flax import linen as nn
-from jax.core import ShapedArray
 from flax.linen import spmd
+from jax.core import ShapedArray
 
 from dew import _cache
 
