@@ -172,6 +172,8 @@ def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
     scorer's passes do: a layer that maps its kernel over the mesh's shards (attention's
     `on_attention_shards`) found no mesh in a generation's trace and mapped nothing, the partitioner then
     placing the kernel's query apart from its cache (cuDNN's attention refused them)."""
+    from jax.core import Tracer
+
     from dew.inference.loading import place
     from dew.training import Layout, MeshSpec
 
@@ -183,7 +185,7 @@ def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
     def observed(next_fun, args, kwargs, context):
         # The decoder's own calls a generation's prefill and each decode step trace, of traced values; a
         # question of its configuration asked before them (its layers' kinds, a refusal) traces nothing.
-        traced = any(isinstance(leaf, jax.core.Tracer) for leaf in jax.tree.leaves((args, kwargs)))
+        traced = any(isinstance(leaf, Tracer) for leaf in jax.tree.leaves((args, kwargs)))
         if isinstance(context.module, type(model)) and traced:
             seen.append(jax.sharding.get_abstract_mesh())
         return next_fun(*args, **kwargs)
