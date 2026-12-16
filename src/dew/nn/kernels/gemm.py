@@ -743,7 +743,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
-    dense, compute = group_sizes is None, jnp.promote_types(lhs.dtype, rhs.dtype)
+    dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
 
@@ -904,7 +904,7 @@ def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, *, out_dtype, precision:
     if (part_counts(lhs.dtype, first.dtype, precision) is not None
             or any(each.dtype != first.dtype or each.shape[0] != first.shape[0] for each in cotangents)):
         return apart(lhs, sizes, *cotangents)
-    compute = jnp.promote_types(lhs.dtype, first.dtype)
+    compute = product_dtype(lhs.dtype, first.dtype)
     product = declared(compute, precision, outputs=(out_dtype,), operands=(lhs.dtype, first.dtype))
 
     def together(lhs, sizes, *cotangents, interpret):
@@ -1802,7 +1802,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # An fp32 product above the default precision runs as its operands' bf16 parts: whole where its launch
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
-        holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
+        holds = product_dtype(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
         counts = _parts_counted(rows_dtype, lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
@@ -2264,6 +2264,16 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     whole = functools.partial(_summed_then, epilogue) if epilogue is not None else _added
     return product(left[i], right[j], whole, (total, *epilogue_arrays), (('rows', 'columns'), *epilogue_axes),
                    dtypes)
+
+
+def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
+    """The dtype a product of `lhs_dtype` and `rhs_dtype` values computes in: the one whose values hold the
+    other's every value (`dtype_lossless_in`: bf16 or an 8-bit float into fp32), else JAX's promotion of the
+    two, which promotes no 8-bit float implicitly and is asked of none it holds."""
+    lhs_dtype, rhs_dtype = jnp.dtype(lhs_dtype), jnp.dtype(rhs_dtype)
+    if dtype_lossless_in(rhs_dtype, lhs_dtype):
+        return lhs_dtype
+    return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
 
 
 def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:

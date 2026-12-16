@@ -15,7 +15,7 @@ import jax.numpy as jnp
 
 from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
-from dew.nn.kernels.gemm import _gemm_call
+from dew.nn.kernels.gemm import _gemm_call, product_dtype
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
 from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
@@ -273,7 +273,7 @@ def part_counts(lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     each pair's product exact and their sums fp32's (`_in_parts`); None where the product is the operands'
     own (a 16-bit one's, an fp32 one at the default precision TF32's, a declared algorithm's a portable
     route's)."""
-    if (jnp.promote_types(lhs_dtype, rhs_dtype) != jnp.float32
+    if (product_dtype(lhs_dtype, rhs_dtype) != jnp.float32
             or asks_default_precision(precision, configured=True)
             or not exact_products(precision, jnp.float32)):
         return None

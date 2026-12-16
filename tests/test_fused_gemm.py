@@ -449,27 +449,29 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
     attention projection's at the highest precision) reads the rows at their own dtype, the product
     computing in fp32 (`fused_gemm.Widened`): the rows one bf16 part, none of their all-zero parts split off
     and stored, its terms the matrix's three, where the widened rows' six took a B300's joined walk through
-    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085). Rows an
-    8-bit float widens are no such widening (an 8-bit float's products scaled launches of their own take):
-    the region runs them as its program does, bit for bit, its analysis never asking JAX's lattice, which
-    promotes no 8-bit float implicitly, to promote them."""
+    six copies of them; and so an 8-bit float's rows (`dtype_lossless_in`, never JAX's lattice, which
+    promotes no 8-bit float implicitly: row 17101), their kernel gradient reading them as they are. On
+    XLA's launch it is the program's own product, bit for bit (row 17085)."""
     from dew.nn.kernels import grouped_matmul, tuning
 
     rng = np.random.default_rng(17085)
-    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
 
     def region(x, w):
         return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
                                   precision=jax.lax.Precision.HIGHEST)
 
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
-        jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
-    rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
-            for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert rows == [(3 * 128, jnp.bfloat16)], rows
+    def loss(x, w):
+        return jnp.sum(fused_gemm.fused(region, x, w))
+
     for rows_dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
-        x = x.astype(rows_dtype)
+        x = jnp.asarray(rng.standard_normal((256, 128)), rows_dtype)
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+            jax.eval_shape(jax.grad(loss, argnums=1), x, w)
+        rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+                for each in seen if type(each.op) is grouped_matmul.MosaicGmm]
+        assert rows[:1] == [(3 * 128, jnp.bfloat16)], (rows_dtype, rows)
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
             fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
         np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),

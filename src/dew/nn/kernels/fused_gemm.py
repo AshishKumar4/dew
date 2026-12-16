@@ -1086,10 +1086,9 @@ class Widened(NamedTuple):
 
 
 def _cast_from(jaxpr) -> int | None:
-    """The input `jaxpr`'s one output is cast from alone, each cast exact (`dtype_lossless_in`: bf16 or fp16
-    into fp32), by its place among the inputs: its value unchanged, only its dtype wider. None where the
-    output is computed, or cast from an input of fewer than 16 bits (an 8-bit float's products scaled
-    launches of their own take) or of its own dtype."""
+    """The input `jaxpr`'s one output is cast from alone, each cast exact (`dtype_lossless_in`: bf16, fp16
+    or an 8-bit float into fp32), by its place among the inputs: its value unchanged, only its dtype wider.
+    None where the output is computed, or cast from an input of its own dtype."""
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
     if len(jaxpr.outvars) != 1 or not isinstance(var := jaxpr.outvars[0], jax_core.Var):
         return None
@@ -1100,7 +1099,7 @@ def _cast_from(jaxpr) -> int | None:
             return None
         var = eqn.invars[0]
     base = programs.dtype_of(var) if var in jaxpr.invars else None
-    if base is None or base.itemsize < 2 or base == programs.dtype_of(jaxpr.outvars[0]):
+    if base is None or base == programs.dtype_of(jaxpr.outvars[0]):
         return None
     return jaxpr.invars.index(var)
 
