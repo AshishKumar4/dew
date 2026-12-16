@@ -658,7 +658,7 @@ def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_
             steps = list(itertools.islice(stream, 2))
             state = stream.get_state()
             steps += list(itertools.islice(stream, 4))
-        named = any(held.get("balance_order") for held in plan_derived(state))
+        named = any(held.get("balance_order") for held in plan_rules(state, "derived"))
         assert named == moved, (seed, state)
         if not moved:
             continue
@@ -666,34 +666,12 @@ def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_
         valid = np.concatenate([np.asarray(step[VALID_ROWS], bool) for step in steps])
         assert int(consumed.sum()) == 20 and not consumed[~valid].any(), (seed, consumed, valid)
 
-        def earlier(value):
-            if isinstance(value, dict):
-                return {name: earlier(held) for name, held in value.items() if name != "balance_order"}
-            if isinstance(value, list):
-                return [earlier(held) for held in value]
-            return value
-
+        # The position an earlier dealing saved, naming no order of delivery.
+        earlier = json.loads(state, object_hook=lambda held: {name: value for name, value in held.items()
+                                                                 if name != "balance_order"})
         with contextlib.closing(train(DataPartition())) as refused, pytest.raises(PlanChanged) as why:
-            refused.set_state(json.dumps(earlier(json.loads(state))).encode())
+            refused.set_state(json.dumps(earlier).encode())
         assert any("balance_order" in name for name in why.value.differs), why.value.differs
-
-
-def plan_derived(state: bytes) -> list[dict]:
-    """The derived facts every plan a saved position holds names (`dew.data.plan.Plan.derived`)."""
-    found = []
-
-    def walk(value):
-        if isinstance(value, dict):
-            if isinstance(value.get("derived"), dict):
-                found.append(value["derived"])
-            for held in value.values():
-                walk(held)
-        elif isinstance(value, list):
-            for held in value:
-                walk(held)
-
-    walk(json.loads(state))
-    return found
 
 
 def restarted_twice_phases(*, finite: bool = False):
@@ -1062,14 +1040,15 @@ def test_a_run_counting_its_passes_counts_them_through_a_balance_whether_it_hold
             assert credited(([batch] for batch in stream), WHOLE) == len(WHOLE), policy
 
 
-def plan_rules(state: bytes) -> list[dict]:
-    """The rules every plan a saved position holds names (`dew.data.plan.Plan.rules`)."""
+def plan_rules(state: bytes, field: str = "rules") -> list[dict]:
+    """The rules every plan a saved position holds names (`dew.data.plan.Plan.rules`), or another of its
+    records (`field`: its derived facts, `Plan.derived`)."""
     found = []
 
     def walk(value):
         if isinstance(value, dict):
-            if isinstance(value.get("rules"), dict):
-                found.append(value["rules"])
+            if isinstance(value.get(field), dict):
+                found.append(value[field])
             for held in value.values():
                 walk(held)
         elif isinstance(value, list):

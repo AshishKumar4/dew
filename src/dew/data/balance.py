@@ -257,7 +257,7 @@ def marked(row: Batch, *, real: bool) -> Batch:
     real = real and bool(np.all(row.get(VALID_ROWS, True)))
     held = {**row, VALID_ROWS: np.asarray(real)}
     if not real and CONSUMED in row:
-        held = ROWS.on(held, 0, 0, {}, (), counted=False, drawing=False)
+        held = dict(ROWS.on(held, 0, 0, {}, (), counted=False, drawing=False))
     if not real and EXAMPLES_CONSUMED in row:
         held[EXAMPLES_CONSUMED] = np.zeros_like(np.asarray(row[EXAMPLES_CONSUMED]))
     return held
