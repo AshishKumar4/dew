@@ -207,8 +207,10 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
     devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
     mixed = Mesh(devices, ("data", "fsdp"), axis_types=(AxisType.Auto, AxisType.Explicit))
     with nn.logical_axis_rules(DEFAULT_RULES), compiling_for("sm103", mixed), jax.set_mesh(mixed):
-        placed = NamedSharding(mixed, PartitionSpec("fsdp"))
-        traced = jax.jit(lambda *args: indexer.apply(variables, *args, method=step)).trace(*(
+        placed, whole = NamedSharding(mixed, PartitionSpec("fsdp")), NamedSharding(mixed, PartitionSpec())
+        weights = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=whole),
+                               variables)
+        traced = jax.jit(lambda held, *args: indexer.apply(held, *args, method=step)).trace(weights, *(
             jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes))
         traced.lower()
     maps = [eq.params["in_specs"][0][0] for eq in programs.equations(traced.jaxpr.jaxpr)
