@@ -1467,7 +1467,7 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
         field = work_field(stage.balance, pipeline)
         places = WorkBalancedRows(places, rows, stage.balance, stage.size, field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
-                           pipeline.after_batch)
+                           pipeline.after_batch, counted=False)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]
