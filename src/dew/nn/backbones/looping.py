@@ -56,6 +56,7 @@ from dew import _cache, _records
 from dew.batch import FROZEN, merge, part, sows_appended, thaw, unboxed
 from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh_axes, spec_axes
 from dew.nn.dense import captures_any_method, watched_or_owned
+from dew.nn.inspection import INSPECTED
 
 from .. import programs
 from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
@@ -2193,9 +2194,10 @@ class _Passes:
             views = [ExitingPass(view, PassView(exit_offset(loop, layers, step - 1), end, layers - end))
                      if self.exits_before(step) else view for view, step in zip(views, steps, strict=True)]
         # The collections a pass sows into beside those a stack writes, which an unrolled pass appended
-        # to: those the first pass made, and captured intermediates, which a capture of a module only the
-        # later passes call first makes inside the scan (the final norm `_preamble` reads by).
-        appended = frozenset(collection for collection in (*model.variables, 'intermediates')
+        # to: those the first pass made, and captured intermediates and a watch's reports, which a module
+        # only the later passes call first makes inside the scan (the final norm `_preamble` reads by, a
+        # residual read's site, row 17096).
+        appended = frozenset(collection for collection in (*model.variables, 'intermediates', INSPECTED)
                              if model.is_mutable_collection(collection)) - {*WRITTEN, 'params', 'constants'}
         stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked)
         return stack, (*WRITTEN, *sorted(appended))
