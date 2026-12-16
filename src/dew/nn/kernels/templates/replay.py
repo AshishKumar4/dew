@@ -125,14 +125,14 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
     """A captured launch (`capture`) lowered alone where its call was taken (`placed`: on its mesh, JAX's
     concrete one only where its call's trace held it so, checking variance as its call's map recorded it),
     inside a shard_map of the manual axes its program typed it over, each operand of its type there
-    (`typed_map`), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback
-    of a unit cotangent), named `name`."""
+    (`typed_map`), as a gradient-free call runs it or, `reverse`, as reverse mode does on a device's own
+    values (`report.reversed_run`), as a worker's certification builds it (`report.lowered_launch`), named
+    `name`."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
 
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
-    from dew.nn.sharding import varying_like
 
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).
     launch = jax_core.jaxpr_as_fun(type(closed)(pe.convert_constvars_jaxpr(closed.jaxpr), ()))
@@ -141,23 +141,19 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
     manual = frozenset(axis for aval in _avals(closed) if getattr(aval, "sharding", None) is not None
                        for axis in aval.sharding.mesh.manual_axes)
 
-    def replayed(*values):
-        if not reverse:
-            return list(launch(*values))
-        outputs, pullback = jax.vjp(launch, *values)
-        # A unit cotangent varying as its output does, as the program's checked map typed it.
-        ones = [each if isinstance(each, np.ndarray) else varying_like(each, output)
-                for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
-        return [*outputs, *(each for each in pullback(ones) if each.dtype != jax.dtypes.float0)]
-
+    run = report.reversed_run(launch) if reverse else launch
     if manual:
-        typed = typed_map(replayed, operands, mesh, manual, placed.checked)
-        certified, specs = typed.program, typed.arguments
+        typed = typed_map(run, operands, mesh, manual, placed.checked)
+        program, specs = typed.program, typed.arguments
     else:
-        certified = replayed
+        program = run
         specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
             mesh, PartitionSpec() if getattr(aval, "sharding", None) is None else aval.sharding.spec))
             for aval in operands]
+
+    def certified(*values):
+        return program(*values)
+
     certified.__name__ = certified.__qualname__ = name
     # Trace under the caller's settings. During lowering Triton may query the architecture with
     # no active mesh, so bind the launch target even on hosts whose default backend is CPU.

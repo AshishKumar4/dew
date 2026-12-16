@@ -1745,17 +1745,18 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
     mesh, manual, concrete, checked = placement
     # A program of its own (`meshless`) on its call's mesh (`_certifying_placement`, JAX's concrete one where
-    # the call's was), operands whole on each device, in its call's map, each of its type there (`typed_map`).
+    # the call's was), operands whole on each device: the launch as its call runs it on a device's own values
+    # (`reversed_run`), in its call's map, each of its type there (`typed_map`), as `replay.replayed` too.
     with meshless(mesh if concrete else None):
         launch, shapes = op.lowering(arguments, config)
+        run = reversed_run(launch) if reverse else launch
         whole = NamedSharding(mesh, PartitionSpec())
-        mapped = typed_map(launch, list(map(jax.typeof, shapes)), mesh, manual, checked) if manual else None
-        launch = launch if mapped is None else mapped.program
-        specs = ([jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=whole) for shape in shapes]
-                 if mapped is None else mapped.arguments)
+        mapped = typed_map(run, list(map(jax.typeof, shapes)), mesh, manual, checked) if manual else None
+        program, specs = (mapped.program, mapped.arguments) if mapped else (run, [
+            jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=whole) for shape in shapes])
 
         def certified(*operands):
-            return (reversed_run(launch) if reverse else launch)(*operands)
+            return program(*operands)
 
         # Its identity as its call reads it, in its call's map (`programs.within_map`): its hooks' sides typed
         # there (a fused epilogue's scalar a step's map made), as the call's own trace took them.
@@ -1773,11 +1774,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
 
 
 def reversed_run(launch: Callable) -> Callable:
-    """`launch` as reverse mode runs it, the one construction certification compiles (`lowered_launch`) and
-    the tuner times (`tuning._measured`) a launch whose call carries its derivative by: its forward and its
-    pullback at unit cotangents, differentiated along its inexact operands alone, the others closed over.
-    Its outputs too, as a step reads them: dropped, the kernels writing only them would be dead code to XLA
-    and go uncertified."""
+    """`launch` as reverse mode runs it, the one construction certification compiles (`lowered_launch`,
+    `replay.replayed`: on a device's own values, in its call's typed map) and the tuner times
+    (`tuning._measured`) a launch whose call carries its derivative by: its forward and its pullback at unit
+    cotangents typed as its outputs, differentiated along its inexact operands alone, the others closed over.
+    Its outputs too, as a step reads them: dropped, their kernels would be dead code to XLA, uncertified."""
     def run(*operands):
         inexact = [jnp.issubdtype(jnp.result_type(operand), jnp.inexact) for operand in operands]
 
@@ -1973,9 +1974,11 @@ def _certifying_placement(device) -> lowering_workers.Certifying:
 
 
 def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
-    """A cotangent of ones for `out`, float0's zeros for an integer output."""
+    """Ones for `out`, varying as it does (`sharding.varying_like`), float0's zeros for an integer output."""
+    from dew.nn.sharding import varying_like
+
     if jnp.issubdtype(out.dtype, jnp.inexact):
-        return jnp.ones_like(out)
+        return varying_like(jnp.ones_like(out), out)
     return np.zeros(out.shape, jax.dtypes.float0)
 
 
