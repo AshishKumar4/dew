@@ -30,6 +30,24 @@ fi
 # This GPU's accelerated mode first: accel.sh asks the host's nvidia-smi, which env.sh then shadows.
 . "$NVGPU_LEAN_HOME/accel.sh" "$NVGPU_LEAN_TOOLS"
 . "$NVGPU_LEAN_HOME/env.sh"
+# cuDNN, which a GPU's convolutions run as, from the cuda12 lock's own pinned wheel: the suite's environment,
+# which an emulated task runs in, is the CPU lock's, whose CUDA plugin comes without it, and XLA compiling a
+# convolution at the highest precision dereferences the missing library (a segfault). Installed once a machine
+# into the user's cache, keyed by its lock entry, its libraries first on the library path.
+entry=$(awk '/^nvidia-cudnn-cu12==/ { held = 1 } held { print; if (!/\\$/) exit }' \
+  "$(dirname "$(readlink -f "$0")")/../locks/cuda12.txt")
+key=$(printf '%s %s' "$entry" "$(uname -m)" | sha256sum | cut -c1-16)
+cudnn=${XDG_CACHE_HOME:-$HOME/.cache}/dew/cudnn-$key
+if [ ! -d "$cudnn" ]; then
+  mkdir -p "$(dirname "$cudnn")"
+  tmp=$(mktemp -d "$cudnn.XXXXXX")
+  printf '%s\n' "$entry" > "$tmp.txt"
+  uv pip install -q --no-deps --require-hashes --target "$tmp" --python python3 -r "$tmp.txt"
+  rm "$tmp.txt"
+  # A task on this machine that installed it first installed it whole: it is kept.
+  mv -T "$tmp" "$cudnn" 2>/dev/null || rm -rf "$tmp"
+fi
+export LD_LIBRARY_PATH=$cudnn/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export NVGPU_LEAN_GPU=${NVGPU_LEAN_GPU:-h100x2} JAX_PLATFORMS=cuda,cpu NVGPU_LEAN_CACHE
 # A lifted kernel that does not finish fails its launch, naming it, rather than holding the part.
 export NVGPU_LEAN_ACCEL_TIMEOUT=${NVGPU_LEAN_ACCEL_TIMEOUT:-300}
