@@ -921,7 +921,7 @@ def _compared_as_stated(kind: type, value) -> bool:
     """Whether a dataclass `value` compares by an equality its class writes itself (`eq=False`, its own
     `__eq__`, hashing): a key it reads of its fields, which it may hold on itself once read (a span's kind,
     `dew.nn.derivative_kinds.Protected.key`), every value equal by it alike to JAX's equations."""
-    if getattr(kind, "__dataclass_params__").eq or kind.__eq__ is object.__eq__:
+    if kind.__dataclass_params__.eq or kind.__eq__ is object.__eq__:
         return False
     try:
         hash(value)
