@@ -262,11 +262,15 @@ def document_spans(segments, count: int, *, xp=jnp):
         np.minimum.at(first, (rows[held], number[held]), slots[held])
         np.maximum.at(end, (rows[held], number[held]), slots[held] + 1)
     else:
-        rows = jnp.arange(batch)[:, None]
-        first = jnp.full((batch, count), length, jnp.int32).at[rows, number].min(
-            jnp.where(held, slots, length))
-        end = jnp.zeros((batch, count), jnp.int32).at[rows, number].max(
-            jnp.where(held, slots + 1, 0))
+        from dew.nn.sharding import rows_like, rows_put
+
+        # Each row's spans placed as its slots' rows are, where an Explicit axis splits them (a gathered
+        # loop's passes, `dew.nn.backbones.looping`), which a scatter by row number does not infer.
+        index = (jnp.arange(batch)[:, None], number)
+        first = rows_put(rows_like(jnp.full((batch, count), length, jnp.int32), segments), index,
+                         jnp.where(held, slots, length), op="min")
+        end = rows_put(rows_like(jnp.zeros((batch, count), jnp.int32), segments), index,
+                       jnp.where(held, slots + 1, 0), op="max")
     return first, xp.where(end > 0, end, length)
 
 

@@ -252,7 +252,7 @@ def _unrolled(looped, dtype):
     pytest.param(("streams", {"steps": 3}), id="streams",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
     pytest.param(("clocked", {"steps": 3}), id="clocked",
-                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("clocked", {"steps": 4, "backprop_steps": 2}), id="clocked-cut",
                  marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
     pytest.param(("scanned", {"steps": 3}), id="scanned-layers",

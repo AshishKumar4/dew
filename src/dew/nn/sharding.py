@@ -43,7 +43,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -1279,14 +1279,14 @@ def rows_read(table: jax.Array, index: tuple[jax.Array, ...]) -> jax.Array:
     return table[index] if placed is None else table.at[index].get(out_sharding=placed)
 
 
-def rows_put(target: jax.Array, index: tuple[jax.Array, ...], values, *, mode: str | None = None
-             ) -> jax.Array:
-    """`target.at[index].set(values, mode=mode)`, each row writing its own entries (`index` led by the rows'
+def rows_put(target: jax.Array, index: tuple[jax.Array, ...], values, *, mode: str | None = None,
+             op: Literal["set", "add", "min", "max"] = "set") -> jax.Array:
+    """`target.at[index].<op>(values, mode=mode)`, each row writing its own entries (`index` led by the rows'
     numbers), its result placed as `target` is where an Explicit axis splits it (`explicit_spec`), which
     JAX's scatter does not infer beside a replicated row number."""
     placed = explicit_spec(target)
-    held = target.at[index]
-    return held.set(values, mode=mode) if placed is None else held.set(values, mode=mode, out_sharding=placed)
+    scatter = getattr(target.at[index], op)
+    return scatter(values, mode=mode) if placed is None else scatter(values, mode=mode, out_sharding=placed)
 
 
 def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
