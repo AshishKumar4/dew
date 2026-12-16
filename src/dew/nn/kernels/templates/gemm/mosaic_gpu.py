@@ -1403,29 +1403,36 @@ def _walked_rows(lhs, gather, scatter, tiles: Tiles, *, transpose_lhs: bool, den
     if gather is None:
         lhs = rows_extended(lhs, row_axis, held)
     else:
-        gather = _row_table(gather, lhs.shape[row_axis], extent, interpret=interpret, least=row_tile)
+        gather = _row_table(gather, lhs.shape[row_axis], extent, interpret=interpret, family=family,
+                            least=row_tile)
     if scatter is not None:
         scatter = jnp.pad(scatter.astype(jnp.int32), (0, extent - scatter.shape[0]), constant_values=-1)
     return lhs, gather, scatter, m, extent, held
 
 
-def _row_table(gather, rows: int, extent: int, *, interpret: bool, least: int) -> Gather:
-    """A gather of `rows` tokens (an int32 table or a `Gather`) as a launch reads it, `gmm`'s and `tgmm`'s
-    alike, a `Gather` in range: one stated in range its table as given, each entry's row its quotient by its
-    slots taken in the producer's lanes (`rings.Rows.slots`), no table of rows formed apart (a mixture of
-    experts' sorted slots); any other's rows (`Gather.rows`) normalized to `[0, rows - 1]` as
+def _row_table(gather, rows: int, extent: int, *, interpret: bool, family: mosaic.Family,
+               least: int) -> Gather:
+    """A gather of `rows` tokens (an int32 table or a `Gather`) as a launch on `family` reads it, `gmm`'s and
+    `tgmm`'s alike, a `Gather` in range. One stated in range its table as given where each entry's row is
+    its quotient by its slots taken as it is read (`rings.Rows.slots`: Blackwell's load warps'
+    `mosaic.Transport.bounds_entries`, or interpreted), no table of rows formed apart (a mixture of experts'
+    sorted slots); else its rows (`Gather.rows`), those of any other normalized to `[0, rows - 1]` as
     `lhs[gather]` reads them (a negative one from the end, every one clipped) before native row loads
-    (`gathered.row_copies` sign-extends int32 indices to int64, row 5391), a slot a row. A compiled launch
-    reads each step's entries within the table (`rings.Rows.window`: those past it read its last), so it
-    stays as it is but where it holds fewer than a step's rows (`least`); interpreted, whose slices clamp
-    rather than reading past, it is extended to `extent` entries, each pad reading the first token."""
+    (`gathered.row_copies` sign-extends int32 indices to int64, row 5391), a slot a row. A launch reading
+    each step's entries within the table (`bounds_entries`, a past one read at its last) takes it as it is
+    but where it holds fewer than a step's rows (`least`); any other (cp.async's producers, or interpreted,
+    whose slices clamp rather than reading past) extended to `extent` entries, each pad reading the first
+    token."""
     stated = gather if isinstance(gather, Gather) else Gather(gather)
-    if stated.in_range:
+    bounded = family.bounds_entries and not interpret
+    if stated.in_range and (bounded or interpret):
         table, slots = stated.table.astype(jnp.int32), stated.slots
+    elif stated.in_range:
+        table, slots = stated.rows.astype(jnp.int32), 1
     else:
         indices = stated.rows.astype(jnp.int32)
         table, slots = jnp.clip(jnp.where(indices < 0, indices + rows, indices), 0, max(rows - 1, 0)), 1
-    return Gather(rows_extended(table, 0, extent if interpret else least), slots, in_range=True)
+    return Gather(rows_extended(table, 0, least if bounded else extent), slots, in_range=True)
 
 
 def _tables_refused(gather, scatter, tiles: Tiles, family: mosaic.Family, *, dense: bool,

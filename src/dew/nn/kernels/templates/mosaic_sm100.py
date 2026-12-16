@@ -757,6 +757,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
+    bounds_entries = True  # its load warps' entries read within the table (`gathered.Gathers`, `filled`)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`

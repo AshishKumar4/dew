@@ -242,26 +242,34 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
-def test_a_gathered_products_table_is_read_as_given_but_where_its_slices_clamp():
-    """`mosaic_gpu._row_table`, the table a gathered product's producer reads: compiled, a table stated in
-    range (`Gather.in_range`) as given, its slots' quotients the producer's, and any other's rows
-    normalized, neither extended (the producer's copies read a step's entries within it, those past it at
-    its last, `rings.Rows.window`: read past by plain loads, which no TMA bounds, a GH200 faulted,
-    CUDA_ERROR_ILLEGAL_ADDRESS), but where it holds fewer entries than a tile's rows; interpreted, whose
-    slices clamp rather than read past, extended to every tile its schedule walks (`row_tiles.row_extent`)."""
-    tiles = tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma')
+def _walked(name: str, tiles: tiling.Tiles):
+    """`mosaic_gpu._walked_rows` of 200 tokens of 128 at `tiles` on `name`'s family."""
     tokens = jnp.zeros((200, 128), jnp.bfloat16)
-    family = pricing.family_of(tiles, tokens.dtype, generation.gpu_target("sm90"))
-    walked = functools.partial(mosaic_gpu._walked_rows, scatter=None, tiles=tiles, transpose_lhs=False,
-                               dense=False, bounded=True, family=family, dtype=tokens.dtype)
+    family = pricing.family_of(tiles, tokens.dtype, generation.gpu_target(name))
+    return functools.partial(mosaic_gpu._walked_rows, tokens, scatter=None, tiles=tiles, transpose_lhs=False,
+                             dense=False, bounded=True, family=family, dtype=tokens.dtype)
+
+
+def test_a_gathered_products_table_is_as_given_where_its_load_warps_bound_its_entries():
+    """`mosaic_gpu._row_table`, the table a gathered product's producer reads. On Blackwell's load warps
+    (`mosaic.Transport.bounds_entries`: a step's entries read within it, one past it at its last,
+    `rings.Rows.window`), a table stated in range (`Gather.in_range`) as given, its slots' quotients the
+    load warps', any other's rows normalized, neither extended but where it holds fewer entries than a
+    tile's rows. A producer indexing plain loads at its entries (Hopper's cp.async: read past a table, which
+    no TMA bounds, a GH200 faulted, CUDA_ERROR_ILLEGAL_ADDRESS), and an interpreted launch, whose slices
+    clamp rather than read past, read it extended to every tile its schedule walks (`row_tiles.row_extent`),
+    the rows formed of a compiled one's."""
     order = jnp.arange(256 * 8, dtype=jnp.int32)[::8]
+    blackwell = _walked("sm100", tiling.Tiles(128, 128, 64, 4, 1, family='tcgen05'))
     for gather, slots in ((Gather(order, 8, in_range=True), 8), (order // 8, 1)):
-        _, read, _, m, extent, _ = walked(tokens, gather, interpret=False)
+        _, read, _, m, extent, _ = blackwell(gather, interpret=False)
         assert (read.table.shape[0], read.slots, m < extent) == (256, slots, True)
-    _, read, _, m, extent, _ = walked(tokens, order // 8, interpret=True)
-    assert read.table.shape[0] == extent == row_tiles.row_extent(m, tiles.block_m) > m
-    _, read, _, _, _, _ = walked(tokens, order[:8] // 8, interpret=False)
-    assert read.table.shape[0] == tiles.block_m * tiles.cluster
+    _, read, _, _, _, _ = blackwell(order[:8] // 8, interpret=False)
+    assert read.table.shape[0] == 128
+    hopper = _walked("sm90", tiling.Tiles(128, 128, 64, 2, 1, warpgroups=2, family='wgmma'))
+    for interpret, slots in ((False, 1), (True, 8)):
+        _, read, _, m, extent, _ = hopper(Gather(order, 8, in_range=True), interpret=interpret)
+        assert (read.table.shape[0], read.slots) == (extent, slots) and extent > m
 
 
 SLOT_SIZES = (70, 0, 129, 57)
@@ -275,7 +283,7 @@ def _sorted_slots(seed):
     return (jnp.asarray(rng.integers(-2, 3, size=(64, 128)), jnp.bfloat16),
             jnp.asarray(rng.integers(-2, 3, size=(4, 128, 128)), jnp.bfloat16),
             jnp.asarray(rng.permutation(256), jnp.int32),
-            jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.bfloat16))
+            jnp.asarray(rng.integers(-2, 3, size=(256, 128)), jnp.float32))
 
 
 def _slots_product(gather):
@@ -339,13 +347,13 @@ def _sorted_slots_step(gather) -> KernelCase:
     return KernelCase("8 sorted slots' gathered step", lambda: (step, operands))
 
 
-@pytest.mark.parametrize("name", [pytest.param("sm90", marks=lowers("sm90")),
-                                  pytest.param("sm100", marks=lowers("sm100"))])
+@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
+                                  pytest.param("sm103", marks=lowers("sm103"))])
 def test_a_launch_reads_a_sorts_order_as_its_tokens_with_no_table_formed(name):
     """A gathered step over a router's sorted slots (`Gather(order, slots=8, in_range=True)`), compiled for a
-    compile-only `name`: its forward's launch reads the order as the sort left it, no int32 table of its
-    entries formed between (the same step gathering `order // 8` forms one), and no compile of its
-    launches refuses (a spill, `report.refused`: each producer bounding and dividing its entries)."""
+    compile-only Blackwell `name`: its forward's launch reads the order as the sort left it, no int32 table
+    of its entries formed between (the same step gathering `order // 8` forms one), and no compile of its
+    launches refuses (a spill, `report.refused`: each load warp bounding and dividing its entries)."""
     in_range = _sorted_slots_step(lambda order: Gather(order, 8, in_range=True))
     operands = in_range.call()[1][:3]
 

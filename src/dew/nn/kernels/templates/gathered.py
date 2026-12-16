@@ -54,10 +54,10 @@ class Ring(rings.Ring):
         source = tokens.at[:, pl.ds(depth * width, width)]
         bytes_ = swizzled(self.block, tokens.dtype)
         swizzle = swizzling.swizzle_transforms(tokens.dtype, bytes_)
-        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), plgpu.Layout.WG_SPLAT(()))
-        table, remaining = rows.window(height)
+        refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType())
         plgpu.inline_mgpu(arg_types=refs)(GatheredCopies(bytes_, rows.slots))(
-            source, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)], remaining)
+            source, rows.table.at[pl.ds(rows.start, height)], self.smem.at[slot],
+            self.full.at[pl.ds(slot, 1)])
 
     def acquire(self, turn: rings.Turn):
         slot = rings.opaque(turn.slot)
@@ -218,23 +218,22 @@ class Waited:
 @dataclasses.dataclass(frozen=True)
 class GatheredCopies:
     """`Ring.load`'s body (`plgpu.inline_mgpu`'s), its copies at `swizzle` of the rows its table's entries
-    name (their quotients by `slots`, `rings.Rows.slots`), within the entries `remaining` from the step's
-    first (`gathered_copies`): a form of its own type, so a launch holding it is keyed by its fields
-    (`kept_lowerings`), not its identity."""
+    name (their quotients by `slots`, `rings.Rows.slots`: one, cp.async's producers reading tables formed
+    of rows, `mosaic.Transport.bounds_entries`) (`gathered_copies`): a form of its own type, so a launch
+    holding it is keyed by its fields (`kept_lowerings`), not its identity."""
 
     swizzle: int
     slots: int = 1
 
-    def __call__(self, ctx, source, rows, slot, barrier, remaining) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier) -> None:
         del ctx
-        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle, slots=self.slots,
-                        remaining=splat_value(remaining))
+        gathered_copies(source, rows, slot, barrier, swizzle=self.swizzle, slots=self.slots)
 
 
-def gathered_copies(source, rows, slot, barrier, *, swizzle: int, slots: int = 1, remaining=None) -> None:
+def gathered_copies(source, rows, slot, barrier, *, swizzle: int, slots: int = 1) -> None:
     """The producer warpgroup's cp.async copies of the slot's rows (`Ring.load`, `row_copies`), tracked at
     `barrier` and the warpgroup's one arrival there once every thread has issued its own."""
-    row_copies(source, rows, slot, swizzle=swizzle, slots=slots, remaining=remaining)
+    row_copies(source, rows, slot, swizzle=swizzle, slots=slots)
     tracked = barrier_of(barrier)
     # cp.async.mbarrier.arrive is no arrival: it holds the phase open until this thread's copies land.
     mgpu_nvvm.cp_async_mbarrier_arrive(tracked.get_ptr())
@@ -302,23 +301,21 @@ class _Tiled:
         mgpu_nvvm.cp_async_shared_global(smem_ptr, gmem_ptr, self.width, modifier, cp_size=cp_size)
 
 
-def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1, remaining=None) -> None:
+def row_copies(source, rows, slot, *, swizzle: int, slots: int = 1) -> None:
     """A warpgroup's cp.async copies of a slot's rows, a row a copy: row `r` of `slot` (`[height, width]`,
     8-row tiles at `swizzle` bytes) row `rows[r] // slots` of `source` (`[tokens, width]`, the step's columns
     of the tokens), each thread its 16-byte pieces in the tiled copy's layout (`_Tiled`), issued and not
     awaited: a ring's tracked at its load barrier (`gathered_copies`), an A100 pipeline's in its cp.async
-    groups (`mosaic_sm80.CpAsync`). Where `remaining` (an i32: the table's entries from the step's first,
-    `rings.Rows.window`), a row past them reads the last's."""
+    groups (`mosaic_sm80.CpAsync`). Its table holds every row a step reads (`mosaic.Transport.bounds_entries`
+    false: extended to every tile's rows)."""
     i32, i64 = mgpu_ir.IntegerType.get_signless(32), mgpu_ir.IntegerType.get_signless(64)
     index = mgpu_ir.IndexType.get()
     tiled = _Tiled.of(source, slot, swizzle)
     row_stride, column_stride = tiled.strides
     thread_row, thread_column = tiled.thread((1, 0)), tiled.thread((0, 1))
-    last = _last_entry(remaining)
     for (row_constant, column_constant), smem_ptr in tiled.transfers():
         row = mgpu_arith.addi(thread_row, mgpu_arith.constant(i32, row_constant))
-        token = _run_of(mgpu_memref.load(rows, [mgpu_arith.index_cast(index, _bounded(row, last))]), slots,
-                        i64)
+        token = _run_of(mgpu_memref.load(rows, [mgpu_arith.index_cast(index, row)]), slots, i64)
         column = mgpu_arith.extui(i64, mgpu_arith.addi(thread_column,
                                                        mgpu_arith.constant(i32, column_constant)))
         offset = mgpu_arith.addi(mgpu_arith.muli(token, mgpu_utils.c(row_stride, i64)),
@@ -457,18 +454,15 @@ class RowCopies:
     swizzle: int
     slots: int = 1
 
-    def __call__(self, ctx, source, rows, slot, remaining) -> None:
+    def __call__(self, ctx, source, rows, slot) -> None:
         del ctx
-        row_copies(source, rows, slot, swizzle=self.swizzle, slots=self.slots,
-                   remaining=splat_value(remaining))
+        row_copies(source, rows, slot, swizzle=self.swizzle, slots=self.slots)
 
-    def copied(self, source, rows, slot, remaining) -> None:
+    def copied(self, source, rows, slot) -> None:
         """Its copies issued, `source` and its `rows` (a launch's inputs) read alone (`READ`, as
-        `BlockCopies.copied`'s), `slot` written at its swizzle, `remaining` the table's entries from the
-        step's first (`rings.Rows.window`)."""
+        `BlockCopies.copied`'s), `slot` written at its swizzle."""
         transforms = swizzling.swizzle_transforms(slot.dtype, self.swizzle)
-        plgpu.inline_mgpu(arg_types=(READ, READ, plgpu.RefType(transforms), plgpu.Layout.WG_SPLAT(())))(
-            self)(source, rows, slot, remaining)
+        plgpu.inline_mgpu(arg_types=(READ, READ, plgpu.RefType(transforms)))(self)(source, rows, slot)
 
 
 @dataclasses.dataclass(frozen=True)

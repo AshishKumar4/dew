@@ -626,8 +626,7 @@ class _Walk:
 def _row_copied(source, rows, height: int, slot, swizzle: int, interpret: bool) -> None:
     """`slot`'s rows (`[height, width]`), row `r` `source`'s row at the step's `r`-th entry of its table
     (`rows`, `rings.Rows`: its run, the entry's quotient by its slots): the warpgroup's cp.async copies
-    (`gathered.row_copies`) within the table's entries (`rings.Rows.window`), issued and not awaited;
-    interpreted, each row loaded and stored."""
+    (`gathered.row_copies`), issued and not awaited; interpreted, each row loaded and stored."""
     from dew.nn.kernels.templates import gathered as gathered_rows  # it builds on the toolkit's rings
 
     if interpret:
@@ -636,8 +635,8 @@ def _row_copied(source, rows, height: int, slot, swizzle: int, interpret: bool) 
 
         lax.fori_loop(0, slot.shape[0], copied, None)
         return
-    table, remaining = rows.window(height)
-    gathered_rows.RowCopies(swizzle, rows.slots).copied(source, table, slot, remaining)
+    table = rows.table.at[pl.ds(rows.start, height)]
+    gathered_rows.RowCopies(swizzle, rows.slots).copied(source, table, slot)
 
 
 def swizzled(shape: tuple[int, ...], dtype) -> tuple:

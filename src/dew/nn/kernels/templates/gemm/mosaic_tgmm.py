@@ -172,7 +172,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     row_axis = 1 if k_major else 0
     lhs, rhs, beside, tables = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=row_axis,
                                                  multiple=multiple, block_k=block_k, origin=origin,
-                                                 interpret=bool(interpret))
+                                                 interpret=bool(interpret), family=family)
     # Each table as its producer reads it, each entry's row its quotient by its slots (`rings.Rows.slots`).
     slots = tuple(1 if table is None else table.slots for table in tables)
     tables = tuple(None if table is None else table.table for table in tables)
@@ -248,18 +248,19 @@ def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prolo
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,
-                      block_k: int, origin: int, interpret: bool) -> tuple:
+                      block_k: int, origin: int, interpret: bool, family: mosaic.Family) -> tuple:
     """Dew: `tgmm`'s rows (`lhs`, its cotangent and those `beside` it) padded to whole `multiple`s, an
-    operand a table gathers as it came, and each table as its launch reads it (`mosaic_gpu._row_table`, a
-    `Gather`: interpreted, extended to every entry a step reads past the last group's end within the
-    table's extent): `(lhs, rhs, beside, tables)`."""
+    operand a table gathers as it came, and each table as its launch on `family` reads it
+    (`mosaic_gpu._row_table`, a `Gather`: but where its loads read a step's entries within it, extended to
+    every entry a step reads past the last group's end within the table's extent): `(lhs, rhs, beside,
+    tables)`."""
     lhs, rhs = (rows_padded(operand, row_axis, multiple) if table is None else operand
                 for operand, table in zip(operands, tables, strict=True))
     tables = tuple(
         None if table is None else _row_table(table, operand.shape[row_axis],
                                               axes.whole(table.shape[0], math.lcm(8, block_k))
                                               + (block_k if origin < block_k else 0),
-                                              interpret=interpret, least=block_k)
+                                              interpret=interpret, family=family, least=block_k)
         for operand, table in zip((lhs, rhs), tables, strict=True))
     return lhs, rhs, tuple(rows_padded(operand, row_axis, multiple) for operand in beside), tables
 
