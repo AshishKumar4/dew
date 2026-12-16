@@ -38,14 +38,7 @@ from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
 from .. import in_backward
-from ..attention_residuals import (
-    PassRead,
-    PeriodReads,
-    ReadBank,
-    SpanCarry,
-    SpanReads,
-    bank_shifted,
-)
+from ..attention_residuals import PassRead, PeriodReads, ReadBank, SpanCarry, SpanReads, bank_shifted
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
 from ..host_memory import fetched, fetched_at, on_host

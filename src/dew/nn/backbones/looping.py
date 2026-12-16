@@ -58,13 +58,7 @@ from dew.mesh import FSDP_AXIS, LogicalAxisRules, axis_rules, logical_spec, mesh
 from dew.nn.dense import captures_any_method, watched_or_owned
 
 from .. import programs
-from ..attention_residuals import (
-    LayerRows,
-    PassRead,
-    ReadBank,
-    SpanReads,
-    SpanState,
-)
+from ..attention_residuals import LayerRows, PassRead, ReadBank, SpanReads, SpanState
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis

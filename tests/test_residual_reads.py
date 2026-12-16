@@ -370,7 +370,7 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
 
     def loss(params):
-        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True).astype(jnp.float32))
+        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True))
 
     def launched(equation) -> bool:
         kind = equation.params.get("kind")
