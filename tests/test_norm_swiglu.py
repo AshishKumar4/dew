@@ -728,36 +728,108 @@ def test_a_collapsed_norms_selector_takes_every_split_its_map_runs_on_whole_rows
         assert chosen(mesh, spec) == "pallas", (mesh, spec)
 
 
+def _row_kernels() -> dict:
+    """Each row kernel a mesh may split along the dimensions it holds whole, with operands of 8 tokens of
+    2 x 4 rows and the dimension of each operand the split takes (None: whole on every device): a row's
+    features (a norm's, its seam's and gate's alike, a hyper-connection's injected and collapsed streams'),
+    a matrix's (Sinkhorn's), a memory's features (its lanes' and total's)."""
+    keys = iter(jax.random.split(jax.random.key(17025), 32))
+
+    def normal(shape, dtype=jnp.bfloat16):
+        return jax.random.normal(next(keys), shape).astype(dtype)
+
+    def weight(*shape):
+        return 1 + 0.1 * normal(shape, jnp.float32)
+
+    def norm(x, scale):
+        return norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, False, False, plain_portable)
+
+    rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
+    return {
+        "norm": (norm, (rows, weight(256)), (2, None)),
+        "seam": (joined(fused_seam(1e-6, jnp.bfloat16, False, False)),
+                 (rows, normal((2, 4, 256)), weight(256)), (2, 2, None)),
+        "injected": (joined(fused_injected(1e-6, jnp.bfloat16)),
+                     (streams, normal((2, 4, 256)), normal((2, 4, 4)), weight(4, 256)), (3, 2, None, None)),
+        "gated": (fused_gated(1e-6, jnp.bfloat16, "silu"), (rows, normal((2, 4, 256)), weight(256)),
+                  (2, 2, None)),
+        "collapsed": (joined(fused_collapsed(1e-6, jnp.bfloat16)),
+                      (streams, jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), weight(256)),
+                      (3, None, None)),
+        "sinkhorn": (fused_sinkhorn(), (normal((2, 4, 4, 4), jnp.float32),), (3,)),
+        "blend": (fused_blend(), (normal((4, 2, 4, 256)), jax.nn.softmax(normal((2, 4, 4, 4), jnp.float32)),
+                                  jax.nn.sigmoid(normal((2, 4, 4), jnp.float32)), normal((2, 4, 256))),
+                  (3, None, None, 2)),
+    }
+
+
+def plain_portable(x, scale):
+    """The plain norm in XLA (`rms_norm`'s portable path): its rows over their root mean square times the
+    weight, rounded once."""
+    return rms_normalized(x, scale, 1e-6, jnp.bfloat16, False, False, fp32_statistics=True,
+                          implementation="xla")
+
+
 @pytest.mark.mesh(devices=2)
-def test_a_collapsed_norm_split_along_its_features_computes_as_on_one_device():
-    """The read and its norm, and every gradient, on two devices whose Explicit mesh splits the streams'
-    features: what one device computes, each row normalized by its whole mean square (row 17025), bitwise
-    but the weight's gradient, whose rows' terms the two devices sum in another order."""
+@pytest.mark.parametrize("kernel", ["norm", "seam", "injected", "gated", "collapsed", "sinkhorn", "blend"])
+def test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device(kernel):
+    """Each row kernel, its value and every gradient, on two devices whose Explicit mesh splits the dimension
+    it holds whole (a row's features, a matrix's, a memory's; row 822): each shard runs whole rows, the split
+    moved onto the tokens, and every output placed back as given; bitwise what one device computes, but a
+    weight's gradient, whose rows' terms the two devices sum in another order (within the fp32 reduction
+    bound)."""
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
 
-    (streams, pre, scale), seed = collapsed_operands((1, 8, 4, 256), jnp.bfloat16)
-    fused = joined(fused_collapsed(1e-6, jnp.bfloat16))
+    fn, operands, splits = _row_kernels()[kernel]
+    out = jax.eval_shape(fn, *operands)
+    seed = jax.tree.map(lambda leaf: jnp.ones(leaf.shape, leaf.dtype), out)
 
-    def step(streams, pre, scale):
-        out, pull = jax.vjp(fused, streams, pre, scale)
-        return out, pull(seed)
+    def step(*operands):
+        value, pull = jax.vjp(fn, *operands)
+        return value, pull(seed)
 
-    alone = jax.jit(step)(streams, pre, scale)
+    alone = jax.jit(step)(*operands)
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+
+    def spec(operand, split):
+        return PartitionSpec() if split is None else PartitionSpec(*(
+            "tp" if dim == split else None for dim in range(operand.ndim)))
+
     with jax.set_mesh(mesh):
-        split = jax.jit(step)(
-            jax.device_put(streams, NamedSharding(mesh, PartitionSpec(None, None, None, "tp"))),
-            jax.device_put(pre, NamedSharding(mesh, PartitionSpec())),
-            jax.device_put(scale, NamedSharding(mesh, PartitionSpec())))
-    (out, (dstreams, dpre, dscale)), (out_alone, (dstreams_alone, dpre_alone, dscale_alone)) = split, alone
-    for got, want in ((out, out_alone), (dstreams, dstreams_alone), (dpre, dpre_alone)):
+        together = jax.jit(step)(*(jax.device_put(operand, NamedSharding(mesh, spec(operand, split)))
+                                   for operand, split in zip(operands, splits, strict=True)))
+    (value, gradients), (value_alone, gradients_alone) = together, alone
+    for got, want in zip(jax.tree.leaves(value), jax.tree.leaves(value_alone), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
-    # Each row's term summed on its device, then across the two: fp32 sums of eight rows' terms, each the
-    # norm's cotangent times its normalized read, reassociated.
-    read = np.asarray(out_alone[..., :256], np.float64).reshape(-1, 256)
-    normalized = read / np.sqrt(np.mean(read ** 2, axis=-1, keepdims=True) + 1e-6)
-    terms = np.asarray(seed[..., 256:], np.float64).reshape(-1, 256) * normalized
-    assert_fp32_reduction_bound(dscale, dscale_alone, np.sum(np.abs(terms), axis=0), terms=len(terms))
+    for at, (got, want) in enumerate(zip(gradients, gradients_alone, strict=True)):
+        summed = _summed_across(kernel, at, operands)
+        if summed is None:
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+        else:
+            assert_fp32_reduction_bound(got, want, *summed)
+
+
+def _summed_across(kernel: str, at: int, operands) -> tuple | None:
+    """`(magnitudes, terms)` of a row kernel's gradient of its operand `at` whose sums the two devices of
+    `test_a_row_kernel_split_along_its_whole_dimension_computes_as_on_one_device` reassociate (None for one
+    each device computes as one does, its rows' own): a norm's weight's, each of its 8 rows' terms the
+    normalized row (each value at most the root of its width) times the cotangent of ones and a gate's
+    activation, summed on each device then across the two; a memory blend's matrix's and rates', XLA's sums
+    over the features of the lanes (and the total less the mixed lanes), its products' magnitudes bounded in
+    float64."""
+    if kernel in ("norm", "seam", "injected", "gated", "collapsed") and at == len(operands) - 1:
+        gate = np.abs(np.asarray(jax.nn.silu(operands[1].astype(jnp.float32)), np.float64))
+        factor = gate.max() if kernel == "gated" else 1.0
+        return np.full(operands[at].shape, 8 * np.sqrt(operands[0].shape[-1]) * factor), 8
+    if kernel != "blend" or at not in (1, 2):
+        return None
+    lanes, mixing, rate, total = (np.abs(np.asarray(each, np.float64)) for each in operands)
+    lane_sums = np.moveaxis(lanes.sum(-1), 0, -1)  # each lane's features summed, `[..., lanes]`
+    if at == 1:
+        return np.abs(1 - np.asarray(operands[2], np.float64))[..., None] * lane_sums[..., None, :], \
+            total.shape[-1]
+    return total.sum(-1)[..., None] + np.einsum('...ij,...j->...i', mixing, lane_sums), \
+        total.shape[-1] + lanes.shape[0]
 
 
 def test_a_collapsed_norms_wide_rows_are_read_once_staged():
@@ -875,39 +947,6 @@ def test_a_hyper_connections_reverse_sums_its_injections_cotangent_in_the_norms_
     summed = [operation for operation in _operations(lowered)
               if operation[0] == "stablehlo.reduce" and operation[2][0][0] == streams.shape]
     assert len(summed) == 1, summed
-
-
-def test_an_injected_seam_refuses_a_mesh_that_splits_its_streams_groups():
-    """The injected seam's kernel runs on shards that hold each token's groups whole: a mesh splitting the
-    streams' group axis would hand each shard part of the groups and the whole branch row, laid as its
-    features were split, so the selector refuses the placement (`norm_case`'s `placed`), whether the weight
-    is a row a group or one row; a split of the tokens alone it takes."""
-    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
-
-    mesh = AbstractMesh((2,), ("tp",), axis_types=(AxisType.Explicit,))
-
-    def placed(spec, scale_shape):
-        def typed(shape, dtype, spec):
-            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
-
-        streams = typed((8, 4, 256), jnp.bfloat16, spec)
-        branch = typed((8, 256), jnp.bfloat16, PartitionSpec(spec[0], None))
-        inject = typed((8, 4), jnp.bfloat16, PartitionSpec(*spec[:2]))
-        scale = typed(scale_shape, jnp.float32, PartitionSpec())
-        found = []
-
-        def case(streams, branch, inject, scale):
-            found.append(norm_swiglu.norm_case(streams, scale, jnp.bfloat16, None, branch=branch,
-                                               inject=inject).placed)
-            return streams
-
-        with jax.sharding.use_abstract_mesh(mesh):
-            jax.eval_shape(case, streams, branch, inject, scale)
-        return found[0]
-
-    for scale_shape in ((4, 256), (256,)):
-        assert not placed(PartitionSpec(None, "tp", None), scale_shape), scale_shape
-        assert placed(PartitionSpec("tp", None, None), scale_shape), scale_shape
 
 
 def fused_sinkhorn(*, axes=None):
