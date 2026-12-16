@@ -787,6 +787,23 @@ def same_rows(dataset):
     return dataset.map(lambda row: row)
 
 
+def shaped(dataset):
+    """A Grain step of its own that reads its dataset's first row to configure itself, as a real hook may."""
+    width = np.asarray(dataset[0]["text"]).shape[0]
+    return dataset.map(lambda row: {**row, "width": np.int32(width)})
+
+
+def test_a_grain_step_reading_its_rows_before_a_window_shuffle_and_a_take_is_never_run_on_other_data():
+    """A Grain step of its own that reads its dataset's first row, before a window shuffle and a take, runs on
+    the read's own rows alone: no decision of the read's windows hands it other data (the read's lowered
+    datasets decide them, `dew.data.compile._windowed`), and each row it gives holds the width it read."""
+    rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
+    chain = Pipeline(Memory(rows_of)).grain(shaped).shuffle(3, window=8).take(5).batch(1)
+    with contextlib.closing(compile(chain, read="indexed", loading=READ).train(DataPartition())) as stream:
+        widths = [int(np.asarray(batch["width"]).reshape(-1)[0]) for batch in stream]
+    assert widths == [8] * 5, widths
+
+
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
     """A window shuffle of an order that ends, read by index, windows each pass alone and its plan names the
     rule (`rules.windows`, `dew.data.ordering.PassWindows`), after a Grain step of its own that keeps the

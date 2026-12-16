@@ -374,19 +374,32 @@ class _CompletedIterator(pygrain.DatasetIterator):
 
 def released(numbered: Numbered, window: int | None, seed: int, units: _Units = ROWS) -> pygrain.IterDataset:
     """`numbered`, a memory read's numbered units (`Numbered`), shuffled `window` at a time with `seed` (all
-    of them, `window` None), each with the counts released where it is drawn. The read can draw its units
-    twice, so a first pass reads each unit's counts and span (`SINCE`), and the shuffle's draws of as many
-    numbers, which depend on its seed and how many it draws and not on what they are, place each unit: a
-    unit's counts are released with the unit drawn where its span's last unit is (`_tabled`). No position
-    holds more than the shuffle's own."""
-    spans = [(integer(row[UNIT], "a unit's place"), integer(row[SINCE], "a unit's first unit"),
-              units.facts(row)) for row in (record(held, "a numbered unit") for held in numbered)]
-    count = len(spans)
-    size = window or max(count, 1)
-    drawn = np.fromiter(gx.WindowShuffleIterDataset(pygrain.MapDataset.range(count).to_iter_dataset(),
-                                                    window_size=size, seed=seed), np.int64, count)
-    table = _tabled(spans, drawn)
-    return gx.WindowShuffleIterDataset(numbered, window_size=size, seed=seed).map(_Release(table, units))
+    of them, `window` None), each with the counts released where it is drawn (`Released`)."""
+    return Released(numbered, window, seed, units)
+
+
+class Released(pygrain.IterDataset):
+    """`numbered` shuffled `window` at a time with `seed` (all of them, `window` None), each unit with the
+    counts released where it is drawn. The read can draw its units twice, so as it is read a first pass reads
+    each unit's counts and span (`SINCE`), and the shuffle's draws of as many numbers, which depend on its
+    seed and how many it draws and not on what they are, place each unit: a unit's counts are released with
+    the unit drawn where its span's last unit is (`_tabled`). Made, it reads nothing; no position holds more
+    than the shuffle's own."""
+
+    def __init__(self, numbered: Numbered, window: int | None, seed: int, units: _Units):
+        super().__init__(numbered)
+        self._numbered, self._window, self._seed, self._units = numbered, window, seed, units
+
+    def __iter__(self) -> pygrain.DatasetIterator:
+        rows = (record(held, "a numbered unit") for held in self._numbered)
+        spans = [(integer(row[UNIT], "a unit's place"), integer(row[SINCE], "a unit's first unit"),
+                  self._units.facts(row)) for row in rows]
+        count = len(spans)
+        size = self._window or max(count, 1)
+        drawn = np.fromiter(gx.WindowShuffleIterDataset(pygrain.MapDataset.range(count).to_iter_dataset(),
+                                                        window_size=size, seed=self._seed), np.int64, count)
+        shuffled = gx.WindowShuffleIterDataset(self._numbered, window_size=size, seed=self._seed)
+        return shuffled.map(_Release(_tabled(spans, drawn), self._units)).__iter__()
 
 
 type Blocks = Callable[[int], tuple[int, int]]
@@ -420,7 +433,7 @@ class HeldInPlace(IndexedRows[Batch]):
 
     def __init__(self, rows: pygrain.MapDataset, drawn: pygrain.MapDataset, hold: Held, units: _Units,
                  blocks: Blocks):
-        super().__init__(rows)
+        super().__init__([rows, drawn])
         self._rows, self._drawn, self._hold, self._units, self._blocks = rows, drawn, hold, units, blocks
         self._table: tuple[int, np.ndarray, _Table] | None = None
 

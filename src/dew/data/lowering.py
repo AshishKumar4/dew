@@ -60,7 +60,6 @@ from dew.data.analysis import (
     indexable,
     position_span,
     reach as order_reach,
-    streams,
 )
 from dew.data.balance import ordered as balance_ordered, streamed as balance_streamed
 from dew.data.cache import _Mapped
@@ -1104,15 +1103,13 @@ def _for_read(pipeline: Pipeline, read: Read) -> Pipeline:
         stage.streaming() if isinstance(stage, Shuffle) else stage for stage in pipeline.stages))
 
 
-def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset, *, passes: bool
-               ) -> pygrain.MapDataset:
-    """An order stage over an indexed dataset, a window shuffle's windows each pass's where `passes`."""
+def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
+    """An order stage over an indexed dataset, a window shuffle's windows each pass's own (`PassWindows`,
+    Grain's alike where they divide it or it never ends)."""
     if isinstance(stage, Shuffle):
         if stage.window is None:
             return rows.shuffle(stage.seed)
-        if passes:
-            return PassWindows(rows, stage.window, stage.seed)
-        return gx.WindowShuffleMapDataset(rows, window_size=stage.window, seed=stage.seed)
+        return PassWindows(rows, stage.window, stage.seed)
     if isinstance(stage, Slice):
         return rows.slice(stage.selection)
     return rows[: min(stage.count, len(rows))]
@@ -1193,9 +1190,10 @@ class _Build:
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`), how a reorder holds its counts (`completion.HOLDING`)
-        and how a window shuffle by index windows each pass (`PassWindows.WINDOWS`); only those the read
-        uses. A plan records them (`dew.data.plan.Plan.rules`) and a resume compares them."""
+        (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder holds its counts
+        (`completion.HOLDING`); only those the read uses (and how a window shuffle by index windows each
+        pass, as its read lowers it: `dew.data.compile._windowed`). A plan records them
+        (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1220,8 +1218,7 @@ class _Build:
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
                 **({"balance": WorkBalance.DEALING} if balanced else {}),
-                **({"completion": HOLDING} if holding else {}),
-                **({"windows": PassWindows.WINDOWS} if self.windowed(pipeline) else {})}
+                **({"completion": HOLDING} if holding else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -1241,24 +1238,6 @@ class _Build:
         written = _written(pipeline.source, pipeline.stages[:at])
         return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
 
-    def windows(self, pipeline: Pipeline, at: int) -> bool:
-        """Whether a window shuffle at `at` in `pipeline` draws an order that ends by index (`PassWindows`,
-        `rules.windows`): a global order's rows reach it indexed, a share's from an indexed root through no
-        step that streams them (`analysis.streams`). The lowering windows by it and the plan records it."""
-        before = pipeline.stages[:at]
-        if self.read == "streamed" or order_reach(before, self.lowering.parts_unending)[0]:
-            return False
-        cached = self.lowering.cache is None or self.lowering.one_to_one
-        return self.global_order or (not isinstance(pipeline.source, Combined) and cached
-                                     and not any(streams(stage) for stage in before))
-
-    def windowed(self, pipeline: Pipeline) -> bool:
-        """Whether a window shuffle in `pipeline`'s tree windows each pass (`windows`)."""
-        return (any(isinstance(stage, Shuffle) and stage.window and self.windows(pipeline, at)
-                    for at, stage in enumerate(pipeline.stages))
-                or any(self.child(index).windowed(child) for index, child in enumerate(children(pipeline))))
-
-    @property
     def global_order(self) -> bool:
         return not self.lowering.per_share
 
@@ -2008,7 +1987,7 @@ class _Build:
             # before the batch, a batch after it; an indexed order's in place, a window's table at a time.
             units = BATCHES if at > pipeline.batch_at else ROWS
             if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
-                order = functools.partial(_reordered, stage, passes=self.windows(pipeline, at))
+                order = functools.partial(_reordered, stage)
                 blocks = None if stage.window is None else evenly(stage.window)
                 held_rows = released_in_place(rows, order, hold, units, blocks=blocks)
                 return self.skipping(held_rows, pipeline, at)
@@ -2021,7 +2000,7 @@ class _Build:
             raise ValueError(f"the shuffle of every row in {_name(pipeline)} reads an order that never ends, "
                              "so no count waits for its example's every piece: shuffle within a window")
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
-            return self.skipping(_reordered(stage, rows, passes=self.windows(pipeline, at)), pipeline, at)
+            return self.skipping(_reordered(stage, rows), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:
             rows = WindowShuffle(_as_iter(rows, self.loading), window=stage.window, seed=stage.seed)
         elif isinstance(stage, (Shuffle, Slice)):
