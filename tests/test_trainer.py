@@ -8,6 +8,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Barrier
@@ -20,7 +21,7 @@ import pytest
 from affine_run import Counting, Features, Regression, dataset, raw_leaf, val_batches
 from flax.core import freeze as frozen_dict
 from recording import RecordingTracker
-from reference_error import as_given, assert_as_exact
+from reference_error import as_given, assert_as_exact, assert_fp32_reduction_bound
 from token_support import write_token_corpus
 
 from dew.data import presets
@@ -109,6 +110,130 @@ def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_it
     names = {name for _, scalars in tracker.scalars for name in scalars}
     assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
     assert any(name.startswith("val/") for name in names), sorted(names)
+
+
+class RowMeanRegression(Regression):
+    """`Regression` whose loss is a mean over the batch's real rows (`Objective.row_mean`), which adds across
+    a batch's parts as across a step's microbatches."""
+
+    def loss(self, variables, batch, step):
+        errors = jnp.mean((self.model.apply(variables, batch["x"]) - batch["y"]) ** 2, axis=-1)
+        return self.row_mean(errors, batch), Aux({"probe": jnp.asarray(1.0)})
+
+
+def test_a_run_scores_its_validation_a_training_microbatch_at_a_time(monkeypatch):
+    """A run whose step reads its 16-row batch in two microbatches (`split=2`) scores each 16-row validation
+    batch a microbatch at a time (`Evaluator.microbatch`), in the shape its step trains in: every program a
+    validation pass dispatches reads eight rows; its loss is the whole batches', every row once, as a run
+    scoring each batch whole reads it. An 8 x B300 run's validation read twice a microbatch's rows a
+    device."""
+    from dew.data.dataset import rows_of
+    from dew.training import evaluation
+    from dew.training._candidates import RunShape
+
+    def scored(*, cut: bool) -> tuple[set[int], list[float]]:
+        seen, tracker, dispatched = set(), RecordingTracker(), evaluation._dispatched
+
+        def recorded(objective, variables, batch, *arguments, **keywords):
+            seen.add(rows_of(batch))
+            return dispatched(objective, variables, batch, *arguments, **keywords)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(evaluation, "_dispatched", recorded)
+            if not cut:
+                patched.setattr(RunShape, "microbatch", property(lambda shape: None))
+            data = dataset(train=lambda: Counting(16), val=validated, batch=16)
+            make_trainer(objective=RowMeanRegression(), tracker=tracker, split=2).fit(
+                data, steps=4, log_every=1, eval_every=2)
+        return seen, [scalars["val/loss"] for _, scalars in tracker.scalars if "val/loss" in scalars]
+
+    def validated():
+        source = Counting(16)
+        for _ in range(3):
+            yield next(source)
+
+    (cut, losses), (whole, given) = scored(cut=True), scored(cut=False)
+    assert cut == {8} and whole == {16}, (cut, whole)
+    # Each loss a mean over three 16-row batches' rows of their squared errors: two orders of one sum.
+    assert len(losses) == len(given) == 2
+    assert_fp32_reduction_bound(losses, given, np.abs(given), terms=3 * 16 * 2)
+
+
+class FailingOnce(Regression):
+    """A regression whose first live validation batch fails as a device refusing a program would."""
+
+    failed = False
+    seconds = 0.0
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        if not self.failed and not any(isinstance(leaf, jax.ShapeDtypeStruct)
+                                       for leaf in jax.tree.leaves(variables)):
+            type(self).failed = True
+            time.sleep(self.seconds)
+            raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
+class SlowlyFailing(FailingOnce):
+    """`FailingOnce`, its failing batch failing seconds after it is read."""
+
+    seconds = 5.0
+
+
+def test_a_run_trains_past_a_midway_evaluation_that_fails_unscored():
+    """A midway evaluation that fails (`Evaluator.midway`) ends no run: it trains on to its last step, the
+    failed evaluation's step unscored and counted to the tracker (`evaluation/failures`), a later one scored,
+    and its seconds counted outside the run's steps (`goodput/step_fraction`, row 17013); with
+    `evaluation_faults="raise"` the failure ends the run."""
+    tracker = RecordingTracker()
+    SlowlyFailing.failed = False
+    began = time.perf_counter()
+    state = make_trainer(objective=SlowlyFailing(), tracker=tracker).fit(
+        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+    wall = time.perf_counter() - began
+    assert int(state.step) == 6
+    failures = [(step, scalars["evaluation/failures"]) for step, scalars in tracker.scalars
+                if "evaluation/failures" in scalars]
+    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
+    assert failures == [(2, 1.0)] and 2 not in scored and 4 in scored, (failures, scored)
+    # The steps' seconds (the fraction of a wall within the test's) hold none of the failed evaluation's.
+    fraction = next(scalars["goodput/step_fraction"] for _, scalars in tracker.scalars
+                    if "goodput/step_fraction" in scalars)
+    assert fraction * wall < SlowlyFailing.seconds, (fraction, wall)
+    FailingOnce.failed = False
+    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    strict = make_trainer(objective=FailingOnce(), advanced=raising)
+    with pytest.raises(RuntimeError):
+        strict.fit(dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+
+
+class FailingWarm(Regression):
+    """A regression whose validation programs fail to compile over shapes (a warm's), as a device refusing a
+    program would, and score as any do over the live weights."""
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        if any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables)):
+            raise RuntimeError("CUDA_ERROR_INVALID_VALUE at a validation graph's build")
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
+def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluations():
+    """A run whose validation warm beside training fails (`Evaluator.warmed`) ends no run: the failure is
+    said where the run next waits for its evaluations, counted once to the tracker (`evaluation/failures`),
+    and every evaluation then compiles its programs itself and scores; with `evaluation_faults="raise"` the
+    warm's failure ends the run."""
+    tracker = RecordingTracker()
+    state = make_trainer(objective=FailingWarm(), tracker=tracker).fit(
+        dataset(val=val_batches(3)), steps=6, log_every=1, eval_every=2)
+    assert int(state.step) == 6
+    failures = [scalars["evaluation/failures"] for _, scalars in tracker.scalars
+                if "evaluation/failures" in scalars]
+    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
+    assert failures == [1.0] and 2 in scored and 4 in scored, (failures, scored)
+    raising = dataclasses.replace(LOOSE, evaluation_faults="raise")
+    with pytest.raises(RuntimeError):
+        make_trainer(objective=FailingWarm(), advanced=raising).fit(dataset(val=val_batches(3)), steps=6,
+                                                                    log_every=1, eval_every=2)
 
 
 def test_a_runs_start_reports_each_phase_it_took_once(monkeypatch, tmp_path):

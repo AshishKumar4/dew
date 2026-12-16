@@ -277,6 +277,9 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     """How a resume treats its data: "relaxed" starts it again where its plan differs, "exact" refuses."""
     skip_nonfinite: bool = False
     """Skip a step that is not finite, which a run otherwise takes and stops at (training.md)."""
+    evaluation_faults: Literal["continue", "raise"] = "continue"
+    """A midway evaluation's failure: "continue" trains on past it, said, the step unscored; "raise" ends the
+    run (`dew.training.evaluation.Evaluator.midway`). A final evaluation's failure ends it either way."""
     step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None
     """Replaces the built-in transaction. A custom step then owns the clocks, the scaler, the EMA and the
     mutable writes, and the compiled wrapper owns only the attempted-step counter; it passes a model that
@@ -416,7 +419,7 @@ class Trainer(Generic[Loss, Effects]):
         self.split = stated = fit.stated_split
         # How a resume treats its data (`DataResume`): relaxed starts it again where its plan differs.
         self.data_resume: DataResume = data_resume
-        self.skip_nonfinite = advanced.skip_nonfinite
+        self.skip_nonfinite, self.survives = advanced.skip_nonfinite, advanced.evaluation_faults == "continue"
         self._microbatches, self._loss_scale = fit.microbatches, loss_scale(dynamic_scale)
         self.dynamic_scale = self._loss_scale is not None
         # A loss scale stated by a flag alone is a value a step's trace can be kept by (`_step_key`).
@@ -1045,7 +1048,7 @@ class Trainer(Generic[Loss, Effects]):
         run.warmed = rung
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
-        warm = functools.partial(self._evaluator().warm, plan, state, shardings,
+        warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
         with contextlib.nullcontext() if background else run.held():
@@ -1385,8 +1388,7 @@ class Trainer(Generic[Loss, Effects]):
         """Join the state read and release its future and snapshot before the first donation."""
         with scope:
             with run.startup.phase("start", "tracing the state's start"):
-                current, position, placed, abstract, fresh = self._starting(
-                    run, plan.dataset, initial, scope)
+                current, position, placed, abstract, fresh = self._starting(run, plan.dataset, initial, scope)
             run.last_checkpoint = time.perf_counter()
             interval = self._interval(run, current, self.checkpoints, abstract)
             placed_state = self._opened(
@@ -1801,8 +1803,7 @@ class Trainer(Generic[Loss, Effects]):
                                                                                    current),
             sum(leaf.size for leaf in jax.tree.leaves(state.variables["params"])), mesh.devices.size,
             jax.devices()[0].device_kind, jax.process_count(), dict(mesh.shape),
-            split_share(state.variables),
-            seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
+            split_share(state.variables), seed=self.seed, tokens=plan.tokens, examples=self._shape.examples,
             cadences=plan.recorded(self._config, self.accumulation, clocked=self._shape.examples is not None),
             groups=self._groups(state), compilation_cache=run.compilation_cache)
         _cache.cold_resume(run.compilation_cache, resumed=bool(run.resumed and run.resumed.step is not None))
@@ -2053,11 +2054,9 @@ class Trainer(Generic[Loss, Effects]):
             with run.outside_window(), run.held(), region("evaluate"):
                 ranked = plan.saved_suites(paused=paused) if scored else ()
                 names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-                run.evaluation = self._evaluator().evaluation(
-                    plan, state, shardings, self._compiler.links(self.device_mesh), run.training, names,
-                    examples=self._consumed(interval))
-                run.scored = frozenset(plan.suites if names is None else names)
-                run.other += run.evaluation.elapsed_seconds
+                evaluation_due = self._evaluator().midway(
+                    run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
+                    examples=self._consumed(interval)) and evaluation_due
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
@@ -2357,7 +2356,8 @@ class Trainer(Generic[Loss, Effects]):
     def _evaluator(self) -> Evaluator:
         """The run's evaluations (`Evaluator`), over what this trainer states of them."""
         return Evaluator(self.objective, self.layout, self.device_mesh, self.state_mesh, self.microbatches,
-                         self.accumulation, self._display, self.tracker, self.checkpoints is not None)
+                         self.accumulation, self._display, self.tracker, self.checkpoints is not None,
+                         self._shape.microbatch, self.survives)
 
     def _consumed(self, *intervals: Interval) -> int | None:
         """The examples a run on the examples clock had consumed, as its host counted them over `intervals`
