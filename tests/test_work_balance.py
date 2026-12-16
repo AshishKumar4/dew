@@ -33,9 +33,10 @@ def assert_strata(step: list[int], length, shards: int = 1) -> None:
     """`step`, the rows (by index) of a step a share's balanced read gave over `shards` row shards (each its
     consecutive rows), of rows whose work grows with `length(index)`: each place on a shard holds a stratum
     of like work, the step's `shards` rows of that rank (one shard: the step's rows given by rank)."""
-    order, places = sorted(step, key=lambda index: (length(index), index)), len(step) // shards
-    assert all({step[shard * places + at] for shard in range(shards)}
-               == set(order[at * shards:(at + 1) * shards]) for at in range(places)), (step, shards)
+    works, places = sorted(map(length, step)), len(step) // shards
+    # Rows of like work are one stratum whichever of them a shard holds: compared by their work.
+    assert all(sorted(length(step[shard * places + at]) for shard in range(shards))
+               == works[at * shards:(at + 1) * shards] for at in range(places)), (step, shards)
 
 
 def assert_dealt(given: list[list[int]], length, steps: int, shards: int = 1) -> None:
