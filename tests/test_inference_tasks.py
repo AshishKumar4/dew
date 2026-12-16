@@ -193,6 +193,22 @@ def test_a_task_on_a_mesh_traces_its_generation_on_that_mesh():
     assert all(mesh.axis_names == held.axis_names and mesh.shape == held.shape for mesh in seen), seen
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_task_on_a_stage_mesh_generates_its_stack_whole():
+    """A task whose weights lie on a mesh with a stage axis generates what the task off the mesh does, its
+    stack run whole (`sharding.whole`), as a server decodes: one token a step leaves nothing to pipeline,
+    and a cached forward refuses a pipeline, which the mesh in context would otherwise run."""
+    from dew.inference.loading import place
+    from dew.training import Layout, MeshSpec
+
+    model = decoder().clone(num_layers=2)
+    variables = model.init(jax.random.key(0), jnp.ones((1, 2), jnp.int32))
+    task = TextGeneration(model, variables, sampling=SAMPLING)
+    staged = task.bind(place(task.variables, MeshSpec(stage=2), Layout()))
+    rows = [[1, 2, 3], [4, 5, 6]]
+    assert_same_draws(staged(rows, 3, key=jax.random.key(1)), task(rows, 3, key=jax.random.key(1)))
+
+
 @attending("xla")
 @pytest.mark.mesh
 def test_a_placed_diffusion_gemma_task_keeps_its_rows_sharded_and_draws_the_same_canvases():
