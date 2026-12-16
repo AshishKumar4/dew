@@ -331,15 +331,13 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     on each, its words whole as the template takes them; on four whose Explicit tensor axis sits beside two
     Auto data replicas, each launch on its replica's own batch row; on a T4, whose compiler Pallas Triton
     does not take, XLA's."""
-    import re
-
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
+    from dew.nn.kernels.lowered import TRITON_TARGET, custom_calls, triton_kernels
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
@@ -363,11 +361,11 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
                      axis_types=(AxisType.Auto, AxisType.Explicit))
         whole = NamedSharding(mixed, PartitionSpec())
         with compiling_for("sm103", mixed):
-            text = jax.jit(packed).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
-                                           for arg in args)).lower().as_text()
+            lowered = jax.jit(packed).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
+                                              for arg in args)).lower()
     # Each launch's selection operand (its first) a replica's one batch row of the two.
-    calls = [line for line in text.splitlines() if TRITON_TARGET in line]
-    assert [re.findall(r": \(tensor<(\d+)x", line)[-1] for line in calls] == ["1"], calls
+    calls = [call for call in custom_calls(lowered) if call.target == TRITON_TARGET]
+    assert [call.operands[0][0] for call in calls] == [1], calls
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
