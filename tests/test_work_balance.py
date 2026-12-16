@@ -18,12 +18,13 @@ from dew.data.pipeline import Pipeline
 READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
 
 
-def rows(count: int) -> list[dict]:
-    """`count` rows of 8 tokens, row `i` one document of `i % 8 + 1` of them, the rest padding: its work
-    `(i % 8 + 1) ** 2`."""
+def rows(count: int, lengths=None) -> list[dict]:
+    """`count` rows of 8 tokens, row `i` one document of `lengths[i]` of them (`i % 8 + 1` where None), the
+    rest padding: its work that length squared."""
+    held = [index % 8 + 1 for index in range(count)] if lengths is None else [int(each) for each in lengths]
     return [{"index": np.asarray(index), "text": np.ones(8, np.int32),
-             "text_segment_ids": np.asarray([1] * (index % 8 + 1) + [0] * (7 - index % 8), np.int32)}
-            for index in range(count)]
+             "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32)}
+            for index, length in enumerate(held)]
 
 
 def test_a_balanced_window_gives_each_microbatch_one_stratum_and_each_step_alike_work():
@@ -101,7 +102,9 @@ def test_a_balanced_global_order_holds_each_steps_rows_at_any_count_of_readers()
     """A global order batched with a balance is balanced whole before its readers cut it
     (`WorkBalancedRows`): each step holds one set of rows whether one reader reads it or two, so a run
     saved on two readers resumes on one training the steps it would have."""
-    data = compile(Memory(rows(32)).batch(4, balance=WorkBalance(split=2, steps=2)), read="indexed",
+    # Lengths of no order of the rows', so no reader's share ranks its rows as the whole order ranks them.
+    lengths = np.random.default_rng(1).integers(1, 9, 32)
+    data = compile(Memory(rows(32, lengths)).batch(4, balance=WorkBalance(split=2, steps=2)), read="indexed",
                    loading=READ)
 
     def steps(partition: DataPartition) -> list[list[int]]:
@@ -137,7 +140,8 @@ def texted(row: dict) -> dict:
 
 def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it():
     """An elastic read whose last steps are maps of each record alone that make the field its balance reads:
-    the maps run before the rows' work is read, and two readers' rows of a step are the step one reader
+    the maps run before the rows' work is read, each step's two microbatches (its even rows and its odd
+    ones) each one stratum of its window's work, and two readers' rows of a step are the step one reader
     reads."""
     records = [{"index": np.asarray(index), "length": np.asarray(index % 8 + 1)} for index in range(32)]
     chain = Pipeline(Memory(records)).repeat().map(texted).batch(4, balance=WorkBalance(split=2, steps=2))
@@ -146,6 +150,12 @@ def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it
         with contextlib.closing(compile(chain.elastic(), loading=READ).train(partition)) as stream:
             return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
 
-    whole = [sorted(step) for step in steps(DataPartition())]
+    read = steps(DataPartition())
+    for window in range(2):
+        held = sorted(range(window * 8, window * 8 + 8), key=lambda index: (index % 8, index))
+        stratum = {index: at // 2 for at, index in enumerate(held)}
+        assert all(stratum[step[0]] == stratum[step[2]] and stratum[step[1]] == stratum[step[3]]
+                   for step in read[window * 2:window * 2 + 2]), read
     first, second = steps(DataPartition(0, 2)), steps(DataPartition(1, 2))
-    assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole
+    assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == [
+        sorted(step) for step in read]

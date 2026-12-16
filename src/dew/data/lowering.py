@@ -2305,10 +2305,11 @@ class _Build:
         share's batch of them a step (`partition`'s), or an elastic read's whole order's over its `shares`.
         A run bounded in examples whose layout lays them across rows releases each example's count once its
         every row is given (`dew.data.completion`), as a shuffle after the layout does. A global order's
-        indexed rows are balanced by block as they are batched (`batch_order`)."""
+        indexed rows are balanced whole by block as they are batched (`batch_order`); an elastic read's are
+        read as a stream here."""
         batching = pipeline.batching
         if (not isinstance(batching, BatchStage) or (balance := batching.balance) is None or not self.training
-                or isinstance(rows, pygrain.MapDataset)):
+                or (isinstance(rows, pygrain.MapDataset) and self.global_order)):
             return rows
         from dew.data.balance import WorkBalanced, dealt, work_field
 
