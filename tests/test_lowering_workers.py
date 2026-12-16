@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import jax
 import jax.numpy as jnp
@@ -221,6 +222,33 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     sent was lowered again."""
     told = _told_by_fresh_workers(1024, assumed=False)
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
+
+
+class _Attached:
+    """A GPU of a running backend as a parent's step holds it: `device`'s platform, kind and id, on another
+    host's process, its client no compile-only runtime's (`_devices.deviceless`)."""
+
+    def __init__(self, device) -> None:
+        self.platform, self.device_kind, self.id = device.platform, device.device_kind, device.id
+        self.process_index = device.process_index + 1
+        self.client = types.SimpleNamespace(runtime_type="stream_executor")
+
+
+def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_ones_its_workers_rebuild():
+    """A parent's mesh of attached GPUs, on its hosts' processes, and the mesh its lowering workers rebuild
+    of it, compile-only GPUs of their kind and ids in the worker's own process (`Placement.mesh`): one mesh
+    as a kernel's context states it (`options.price_context`'s `provenance`, `kernel_context`'s), two as a
+    program's price does, whose XLA compile tunes on an attached GPU alone. A kernel's context stated where
+    each device ran, so a parent on its own GPUs named every kernel its workers lowered apart from theirs,
+    and lowered each again."""
+    from dew.nn.kernels import options
+
+    parent = kc._device("sm90")
+    rebuilt = lowering_workers.Placement.of((parent, frozenset())).mesh()
+    attached = types.SimpleNamespace(empty=False, shape=parent.shape, axis_types=parent.axis_types,
+                                     devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
+    assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
+    assert options._price_mesh(attached) != options._price_mesh(rebuilt)
 
 
 _PRICED_AFTER = """
