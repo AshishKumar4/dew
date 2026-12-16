@@ -275,19 +275,28 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
 
     assert losses(lost) == ("C7512",)
     assert not losses(dataclasses.replace(lost, spilled=None))
-    # The assembler's added flags are part of its assembly (`kc.assembly_flags`, in both caches' keys): under
-    # -O0 the module assembles afresh, neither cache reading back the default assembly kept in it, and once,
-    # read back after from the store under its own key, as the default one is under its.
+    # The assembler's added flags are part of its assembly (`kc.assembly_flags`), in both caches' keys. With
+    # this process's memo warm with the default assembly, -O0 assembles each module afresh, once, and the
+    # default flags then read the default assembly back.
     assembled_before = len(paths)
-    kc._assemblies(modules.values(), "sm90", native, decoded=False)
-    kc._assembly.cache_clear()
+
+    def assemblies() -> dict:
+        return kc._assemblies(modules.values(), "sm90", native, decoded=False)
+
+    default = assemblies()
+    assert len(paths) == assembled_before
     monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
     assert not losses(lost)
-    kc._assembly.cache_clear()
-    assert not losses(lost)
+    unoptimized = assemblies()
+    assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
     monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    assert assemblies() == default
+    # The store alone, the memo cleared before each read: each flags' assembly read back under its own key.
     kc._assembly.cache_clear()
-    kc._assemblies(modules.values(), "sm90", native, decoded=False)
+    assert assemblies() == default
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    kc._assembly.cache_clear()
+    assert assemblies() == unoptimized
     assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
     # Its arguments as the fork forwards them: split at spaces alone.
     monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", " -O0  --fmad=false\t-v ")
