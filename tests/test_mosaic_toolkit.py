@@ -695,7 +695,7 @@ def test_a_stored_tile_waits_for_its_reads_alone_and_a_kept_tile_for_its_writes(
         def body(o_ref, smem):
             value = plgpu.layout_cast(jnp.full(tile.shape, 1.0, tile.dtype), plgpu.Layout.WGMMA)
             if kept:
-                mosaic_sm100.RINGS.kept([value], [o_ref], False, smem=smem)
+                mosaic_sm100.RINGS.kept([value], [o_ref], interpret=False, smem=smem)
             else:
                 stores.stored([value], [o_ref], smem=smem)
 
