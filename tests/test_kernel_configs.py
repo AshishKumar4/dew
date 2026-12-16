@@ -2080,8 +2080,47 @@ def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_is
     for block_n, pieces in ((96, 3), (128, 2), (64, 1)):
         tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
         step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
-                                    gathered_dtypes=(None, jnp.dtype(jnp.bfloat16)), gathered_steps=True)
+                                    gathered_dtypes=((), (jnp.dtype(jnp.bfloat16),)), gathered_steps=True)
         assert step == 64 / pricing.GATHER_ROWS * pieces * per, block_n
+
+
+def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers():
+    """Row 17137: an expert projection of tokens' four streams summed (a parted prologue's four column
+    ranges), its rows at a sort's order, on a B200 stating a gather fact: each range is a gathered stream of
+    its own (`allocations.gathered_streams`, the launch's `mosaic_gpu.GatheredRange` rings), so its step
+    issues four streams' four-row gathers where the one range's call issues one's, its walk priced by them
+    all (the launch's walk at one tile, the gather fact the step's longest unit)."""
+    from test_gemm_parted import stream_sum
+
+    from dew.nn.kernels.templates.gemm import Gather
+    from dew.nn.kernels.templates.gemm.hooks import Parted
+    from dew.nn.kernels.templates.hooks import Hook
+
+    b200 = targets.TARGETS["sm100"]
+    clocks = dataclasses.replace(b200.clocks, gather=(0.0, 1e-6))
+    stated = dataclasses.replace(b200, clocked={**b200.clocked, b200.device_kind: clocks})
+    tokens, slots, depth, width, groups = 4096, 8, 1024, 1024, 8
+    order = jax.ShapeDtypeStruct((tokens * slots,), jnp.int32)
+    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
+    matrix = jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16)
+
+    def walked(streams: int) -> float:
+        def projected(x, w, order, sizes):
+            prologue = Hook(Parted(stream_sum, streams), ()) if streams > 1 else None
+            return gemm.gemm(x, w, sizes, gather=Gather(order, slots, in_range=True), prologue=prologue,
+                             out_dtype=x.dtype)
+
+        rows = jax.ShapeDtypeStruct((tokens, streams * depth), jnp.bfloat16)
+        with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            jax.eval_shape(projected, rows, matrix, order, sizes)
+        [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+        tile = tiling.Tiles(128, 128, 64, 4, 8, family="tcgen05")
+        return launch.op._walk_seconds(launch.arguments, tile, stated)
+
+    one, four = walked(1), walked(4)
+    assert 3.5 < four / one <= 4.0, (one, four)
+
+
 
 
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():

@@ -482,6 +482,39 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
                                       np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
+def test_a_gathered_regions_8bit_tokens_widened_take_their_gradient_summed_over_their_routes():
+    """Row 17136: a gathered grouped region whose fp8 tokens its program widens to fp32 (`x.astype(fp32)`,
+    at the highest precision: a widened read, `fused_gemm.Widened`) differentiates its tokens: each route's
+    cotangent through its matrix at the compute dtype, summed into its token wide and rounded once to fp8,
+    as the program's own transpose of the widening rounds it. JAX's lattice promotes no 8-bit float, so the
+    pullback's dtypes are a product's (`gemm_route.product_dtype`), never the lattice's."""
+    tokens_n, rows, depth, width = 64, 128, 64, 64
+    rng = np.random.default_rng(17136)
+    sizes = jnp.asarray([64, 64], jnp.int32)
+    gather = jnp.asarray(rng.integers(0, tokens_n, rows), jnp.int32)
+    x = jnp.asarray(rng.standard_normal((tokens_n, depth)), jnp.float8_e4m3fn)
+    w = jnp.asarray(rng.standard_normal((2, depth, width)) / 8, jnp.float32)
+    highest = jax.lax.Precision.HIGHEST
+
+    def region(x, w):
+        return fused_gemm.product(x.astype(jnp.float32), w, sizes, out_dtype=jnp.float32, precision=highest,
+                                  gather=gather, interpret_on_cpu=True)
+
+    def loss(product, x, w):
+        return jnp.sum(jnp.square(product(x, w)))
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        fused = jax.jit(jax.grad(functools.partial(loss, functools.partial(fused_gemm.fused, region))))(x, w)
+
+    def program(x, w):
+        return jax.lax.ragged_dot(x.astype(jnp.float32)[gather], w, sizes, precision=highest)
+
+    plain = jax.jit(jax.grad(functools.partial(loss, program)))(x, w)
+    assert fused.dtype == plain.dtype == jnp.float8_e4m3fn
+    # One fp8 rounding of sums alike to fp32's last bits: within one code of each other.
+    np.testing.assert_allclose(np.asarray(fused, np.float32), np.asarray(plain, np.float32), rtol=2.0 ** -3)
+
+
 def test_a_region_reading_its_bf16_matrix_widened_multiplies_it_as_one_part():
     """A region's product whose matrix its program widens from bf16 first (`x @ w.astype(fp32)` at the highest
     precision) reads the matrix at its own dtype (`fused_gemm._matrix`): its one bf16 part, the rows' three
