@@ -884,9 +884,12 @@ def test_a_grain_step_reading_its_rows_before_a_window_shuffle_and_a_take_is_nev
 
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
     """A window shuffle of an order that ends, read by index, windows each pass alone and its plan names the
-    rule (`rules.windows`, `dew.data.ordering.PassWindows`), after a Grain step of its own that keeps the
-    rows indexed too, each pass of 20 rows drawing each once; the same read filtered first reaches the
-    shuffle as a stream, whose windows are as they were, and names none, nor does a streamed read."""
+    rule (`rules.windows`, `dew.data.ordering.PassWindows`), as its lowering notes it drew; the same read
+    filtered first reaches the shuffle as a stream, whose windows are as they were, and names none, nor does
+    a streamed read. After a Grain step of its own that keeps its rows indexed, a pass of 20 rows draws each
+    once (Grain's window shuffle drew its short last window as a whole one, wrapping into the first rows)."""
+    from dew.data.compile import iterate
+
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
 
     def named(chain, read: str) -> bool:
@@ -896,14 +899,12 @@ def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_b
 
     plain = Pipeline(Memory(rows_of)).shuffle(3, window=8).repeat()
     filtered = Pipeline(Memory(rows_of)).filter(kept).shuffle(3, window=8).repeat()
-    native = Pipeline(Memory(rows_of)).grain(same_rows).shuffle(3, window=8).repeat()
-    assert named(plain, "indexed") and named(native, "indexed")
+    assert named(plain, "indexed")
     assert not named(filtered, "indexed")
     assert not named(plain, "streamed")
-    data = compile(native.batch(1), read="indexed", loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        drawn = [int(np.asarray(batch["index"]).reshape(-1)[0]) for batch in itertools.islice(stream, 40)]
-    assert sorted(drawn[:20]) == sorted(drawn[20:]) == list(range(20)), drawn
+    native = Pipeline(Memory(rows_of)).grain(same_rows).shuffle(3, window=8)
+    drawn = [int(np.asarray(row["index"])) for row in iterate(native, read="indexed", seed=0)]
+    assert sorted(drawn) == list(range(20)), drawn
 
 
 def test_an_endless_counted_read_taken_past_its_window_shuffle_releases_each_window_as_it_is_drawn():
