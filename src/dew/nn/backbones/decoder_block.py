@@ -10,7 +10,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, overload, runtime_checkable
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, Self, overload, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -620,6 +620,16 @@ class RematPolicy:
         if save:
             return jax.checkpoint_policies.save_only_these_names(*save)
         return None
+
+
+@runtime_checkable
+class Rematted(Protocol):
+    """A module recomputing its backward by a remat policy (`RematPolicy`), None for none: a decoder's, read
+    by a fit's walk (`dew.training.keeping`) and by a loop recomputing its passes (`spanned.offloads`)."""
+
+    remat: RematPolicy | None
+
+    def clone(self, **updates) -> Self: ...
 
 
 _SCANNED_REMAT: contextvars.ContextVar[bool] = _cache.outside_pricing(

@@ -9,7 +9,7 @@ import dataclasses
 import json
 import math
 from collections.abc import Sequence
-from typing import Protocol, Self, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 import jax.extend.core as jcore
 import numpy as np
@@ -18,7 +18,7 @@ from jax._src.state import types as state_types
 from jax.core import ShapedArray
 
 from dew.nn import programs
-from dew.nn.backbones.decoder_block import RematPolicy
+from dew.nn.backbones.decoder_block import RematPolicy, Rematted
 from dew.nn.kernels.templates.outputs import OUTPUT_DIMS
 from dew.nn.protocols import RecomputeStatement, StatesRecompute
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, RESIDUALS, Residual
@@ -471,15 +471,6 @@ class _Provenance:
 def _token(values: dict[jcore.Var, Value], var: jcore.Var | jcore.Literal) -> Value:
     """`var`'s value in one invocation (`values`), a fresh one where nothing outside it made it."""
     return values.setdefault(var, Value()) if isinstance(var, jcore.Var) else Value()
-
-
-@runtime_checkable
-class Rematted(Protocol):
-    """A module recomputing its backward by a remat policy (`RematPolicy`), None for none."""
-
-    remat: RematPolicy | None
-
-    def clone(self, **updates) -> Self: ...
 
 
 def saved(modules: Sequence[nn.Module]) -> frozenset[str] | None:

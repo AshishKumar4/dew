@@ -36,7 +36,7 @@ from ..derivatives import Realization, Statement, bind
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..sharding import scanned_run, stored_at, with_stacked_axes, with_unstacked_axes
-from .decoder_block import RematPolicy, local_period_remat, scanned_remat
+from .decoder_block import RematPolicy, Rematted, local_period_remat, scanned_remat
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -78,8 +78,7 @@ def offloads(model: nn.Module) -> bool:
     """Whether `model`'s rung offloads residuals to the host (`RematPolicy.offload`; a DiT's or a fallback's
     remat choice names none), so a pass its loop recomputes offloads its spans' endpoints too
     (`recomputed_pass`)."""
-    remat = getattr(model, "remat", None)
-    return isinstance(remat, RematPolicy) and bool(remat.offload)
+    return isinstance(model, Rematted) and isinstance(model.remat, RematPolicy) and bool(model.remat.offload)
 
 
 def in_recomputed_pass() -> bool:
@@ -260,7 +259,7 @@ def _pulled(differentiated, count: int, moving: tuple[int, ...], saved, operands
                                 is_leaf=lambda leaf: leaf is None)
         d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i = pull(
             (d_out + d_endpoint.astype(sdt) + own, d_sown_i))
-        if d_read is not None:
+        if before is not None:
             d_finished = d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read))
             d_initial = d_initial + jnp.where(before, jnp.zeros_like(d_read), d_read)
         carried = (d_opened - own, d_finished, d_initial,
