@@ -273,8 +273,7 @@ class MosaicTgmm(_Mosaic):
         itemsizes = (_rows_bytes(ba), ba.arguments['cotangent'].dtype.itemsize)
         step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)),
-                                    gathered=self._gathered_bytes(ba, tile, pricing.family_of(
-                                        tile, self._operand_dtype(ba), target)))
+                                    gathered=self._gathered_operands(ba))
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
         groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))
