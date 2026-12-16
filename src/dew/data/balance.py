@@ -21,7 +21,7 @@ from typing import ClassVar
 import grain.python as pygrain
 import numpy as np
 
-from dew.batch import Batch
+from dew.batch import Batch, token_fields, token_layout
 from dew.data.dataset import IndexedRows
 from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
@@ -49,12 +49,16 @@ def dealt(rows: int, balance: WorkBalance | None) -> int:
 
 
 def row_work(row: Batch, field: str) -> int:
-    """`row`'s attention work: the sum of its documents' squared lengths along `field`, read off its segment
-    ids (`{field}_segment_ids`, 0 a padding slot); its whole length squared where it names no documents."""
-    ids = row.get(f"{field}_segment_ids")
-    if ids is None:
-        return int(np.size(row[field])) ** 2
-    ids = np.asarray(ids).reshape(-1)
+    """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
+    through its token layout as the decoder reads it (`dew.batch.token_layout`: the row's `Coordinates`, a
+    laid row's, else its flat validity and segment ids), segment 0 and invalid slots no document's; its real
+    tokens squared where it names no documents, every slot real where nothing marks one invalid."""
+    valid, segments = token_layout(token_fields(row, field), xp=np)
+    if segments is None:
+        real = np.size(row[field]) if valid is None else int(np.count_nonzero(valid))
+        return int(real) ** 2
+    held = segments if valid is None else np.where(valid, segments, 0)
+    ids = np.asarray(held).reshape(-1)
     lengths = np.bincount(ids[ids > 0]).astype(np.int64)
     return int(lengths @ lengths)
 

@@ -11,6 +11,7 @@ import dataclasses
 import functools
 import itertools
 import threading
+import types
 from collections.abc import Iterable, Mapping
 from typing import ClassVar
 
@@ -133,6 +134,10 @@ class WindowShuffle(grain.IterDataset[Batch]):
         return Windowed(self._rows.__iter__(), self._order)
 
 
+_GIVEN: Batch = types.MappingProxyType({})
+"""What a window holds in a record's place once it is given (`Windowed.__next__`)."""
+
+
 def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
     """`records` in Grain's window shuffle's order under `seed` (`WindowShuffleIterDataset`'s: each place's
     record at its place in `index_shuffle`'s permutation, four rounds, `shuffled`)."""
@@ -220,7 +225,9 @@ class Windowed(grain.DatasetIterator[Batch]):
                     given = self._served[self._order.place(self._pos_in_window, self._served.held,
                                                            self._window_index)]
                 else:
-                    given = self._window[self._pos_in_window]
+                    # Let go as given, its place kept: a window holds its records but once, beside the next
+                    # one's read a record a record given (row 17072: a 16k-record window held two).
+                    given, self._window[self._pos_in_window] = self._window[self._pos_in_window], _GIVEN
                     if self._next is not None:
                         self._read_ahead(1)
                 self._pos_in_window += 1
@@ -250,6 +257,12 @@ class Windowed(grain.DatasetIterator[Batch]):
         return self._order.name
 
     def set_state(self, state: Mapping[str, object]) -> None:
+        if "parent" in state:
+            # A streamed balance's position as its own iterator saved it before this cursor (row 17071):
+            # where its parent stood at its window's start, its count and the rows given of it, its next
+            # window's start, count and none given once one is given whole: Grain's state of that place.
+            state = {"parent_window_start_state": state["parent"], "window_index": state["window"],
+                     "pos_in_window": state["given"]}
         self._ended, self._ahead, self._next, self._served = False, [], None, None
         # Grain's own restore: its window filled again from its start (`_fill`), the records it gave passed
         # over; a served one gives on from its position (`WindowOrder.place`).
