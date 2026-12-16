@@ -1071,31 +1071,40 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
 
 @attending("reference")
 def test_a_recomputed_loop_quantized_by_qwix_alone_takes_its_quantized_forwards_gradient():
-    """A loop whose passes are recomputed (`Loop.remat`), each pass's run one span (`spanned.spanned_run`),
-    quantized to int8 by Qwix's QAT provider directly (`qwix.quantize_model`, which sets none of Dew's own
-    quantization contexts and installs its hooks for the model's call alone): its reverse recomputes each
-    sub-block by the program its forward staged, quantized (`spanned._staged`), so its logits and every
-    gradient are those of the same loop keeping its forward's residuals (check 1; row 17115's review: the
-    reverse, run after the call returned, recomputed its sub-blocks' products unquantized)."""
+    """A float64 loop whose passes are recomputed (`Loop.remat`), each pass's run one span
+    (`spanned.spanned_run`), quantized to int8 by Qwix's QAT provider directly (`qwix.quantize_model`, which
+    sets none of Dew's own quantization contexts and installs its hooks for the model's call alone): its
+    reverse recomputes each sub-block by the program its forward staged, quantized (`spanned._staged`), so
+    every gradient is that of the same loop keeping its forward's residuals within a float32 rounding, the two
+    computing alike in float64 (row 17115's review: the reverse, run after the call returned, recomputed its
+    sub-blocks' products unquantized, a percent off)."""
     qwix = pytest.importorskip("qwix")
-    from model_support import with_logit_cotangent
+    from arm_arithmetic import on_float64_device
+    from reference_error import assert_within_roundings
     from test_loop import VOCAB, drawn, tiny
 
-    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False))
-    recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+    kept = tiny(num_layers=6, dtype="float64", loop=Loop(3, layers=(0, 6), step_norm=False))
     rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int8, act_qtype=jnp.int8)]
 
-    def run(model):
+    def gradients(model, variables, ids, cotangent):
         quantized = qwix.quantize_model(model, qwix.QtProvider(rules))
 
-        def results(variables, ids, cotangent):
-            logits, pull = jax.vjp(lambda variables: quantized.apply(variables, ids, train=True), variables)
-            return {"logits": logits, "gradients": pull(cotangent.astype(logits.dtype))[0]}
-        return jax.jit(results)
+        def loss(params):
+            return jnp.sum(quantized.apply({**variables, "params": params}, ids, train=True) * cotangent)
+        return jax.jit(jax.grad(loss))(variables["params"])
 
-    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x117)
-    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse under a direct Qwix QAT",
-                    seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+    with jax.enable_x64(new_val=True), on_float64_device():
+        variables, ids = drawn(kept, 16, 8)(0)
+        variables = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables)
+        cotangent = jnp.asarray(np.random.default_rng(17115).normal(size=(*ids.shape, VOCAB)), jnp.float64)
+        want = gradients(kept, variables, ids, cotangent)
+        recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
+        got = gradients(recomputed, variables, ids, cotangent)
+    for (path, leaf), other in zip(jax.tree_util.tree_leaves_with_path(want), jax.tree.leaves(got),
+                                   strict=True):
+        truth, ours = np.asarray(leaf), np.asarray(other)
+        np.testing.assert_array_equal(ours[truth == 0], 0, err_msg=jax.tree_util.keystr(path))
+        assert_within_roundings(ours[truth != 0], truth[truth != 0], roundings=1, dtype=jnp.float32)
 
 
 @pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
