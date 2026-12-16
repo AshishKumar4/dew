@@ -1237,8 +1237,7 @@ class _Build:
         return _reordered(stage, rows)
 
     def holding(self, pipeline: Pipeline, at: int, hold: Held, *, apart: bool) -> Held:
-        """`hold` at `at`, noted (`HOLDING`) where it holds otherwise than a Dew before it did
-        (`completion.earlier`): in place (`apart`), a batch at a time, or by another decision."""
+        """`hold` at `at`, noted (`HOLDING`) where it holds otherwise than before (`completion.earlier`)."""
         written = _written(pipeline.source, pipeline.stages[:at])
         if apart or at > pipeline.batch_at or hold != earlier(pipeline.stages[:at], written,
                                                              counting=self.counting(pipeline)):
@@ -2184,6 +2183,11 @@ class _Build:
                             streak=streak, rows=_counts_rows(pipeline, at + len(run)),
                             members=self.counted_members(pipeline))
         return rows
+
+    def batches(self, pipeline: Pipeline, partition: DataPartition, *, fill: bool = True
+                ) -> pygrain.DatasetIterator[Batch]:
+        """This share's batches, through the stages after the batch."""
+        return iter(self.made(pipeline, partition, fill=fill).read)
 
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
              ) -> Lowered:
