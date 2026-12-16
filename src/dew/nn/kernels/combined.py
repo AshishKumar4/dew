@@ -23,7 +23,7 @@ from jax.custom_derivatives import zero_from_primal
 from dew.nn.kernels.routed import gather_sum, routed_launch
 from dew.nn.kernels.templates.gemm import Gather, rows_permuted
 from dew.nn.kernels.templates.gemm.hooks import Parted
-from dew.nn.precision import at_least_fp32
+from dew.nn.precision import at_least_fp32, widened_reduction
 
 
 class Combined(NamedTuple):
@@ -111,11 +111,18 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     """From the input gradient's `product` (each slot's token's cotangent through the matrix, `[slots,
     depth]`) and the forward's `operand` rows: the operand's cotangent, each row times its slot's weight,
     and each route's weight's cotangent (`[tokens, top_k]`), its slot's row of `product` against the
-    operand's, summed at least fp32 and rounded once to the weights' dtype."""
+    operand's, summed at least fp32 and rounded once to the weights' dtype, as Dew's products sum: a CPU's
+    over the terms widened exactly and rounded once (`precision.widened_reduction`), where its loop over the
+    row rounded each step, a route weight's cotangent past twice the plain formula's error."""
     wide = at_least_fp32(product.dtype, operand.dtype, combined.weights.dtype)
-    per_slot = jnp.sum(product.astype(wide) * operand.astype(wide), axis=-1)
+    (per_slot,) = widened_reduction(_slot_sums, product.astype(wide), operand)
     weights = per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
     return scaled(product, combined.scales), weights
+
+
+def _slot_sums(product: jax.Array, operand: jax.Array) -> tuple[jax.Array]:
+    """Each slot's row of `product` against its row of `operand`, in the product's dtype (`pulled`'s)."""
+    return (jnp.sum(product * operand.astype(product.dtype), axis=-1),)
 
 
 def weighed(scatter, live: set, start: int) -> bool:
