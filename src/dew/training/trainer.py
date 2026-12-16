@@ -1025,31 +1025,32 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm once per rung after the first result. Only shape-only programs with no device
-        autotuning, profiler or outstanding rank agreements may overlap training."""
-        if not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed:
+        """Warm validation over its shapes once a rung: beside training where it may, else once the first
+        checkpoint is saved; one with no shapes, or no save before its first evaluation, compiles there."""
+        if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
+                or (batches := run.validation_shapes) is None):
             return
         from dew.nn.kernels.templates.compiling import autotuned
         from dew.telemetry.profile import active_profile
 
-        evaluator = self._evaluator()
-        shapes = run.validation_shapes is not None
         devices = list(self.device_mesh.devices.flat)
-        background = (shapes and jax.process_count() == 1 and self.rollout is None
+        background = (jax.process_count() == 1 and self.rollout is None
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs()
                       and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
+        if not background and run.saved is None:
+            return
+        if not background and self.checkpoints is not None:
+            self.checkpoints.wait()  # The first save lands before a warm that may fail takes the step.
+        run.warmed = rung
+        state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
+                                              compute=None, inner=None))
+        warm = functools.partial(self._evaluator().warm, plan, state, shardings,
+                                 self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
-        if shapes:
-            state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
-                                                  compute=None, inner=None))
-        warm = functools.partial(evaluator.warm, plan, state, shardings,
-                                 self._compiler.links(self.device_mesh), run.validation_shapes)
         with contextlib.nullcontext() if background else run.held():
             run.startup.warm.start(warm, background=background)
-        run.warmed = rung
-        blocked = time.perf_counter() - began
-        run.other += blocked
+        run.other += (blocked := time.perf_counter() - began)
         interval.compiling += blocked
 
     def _planned_afresh(self) -> None:
@@ -1488,8 +1489,7 @@ class Trainer(Generic[Loss, Effects]):
                     if not waited:
                         loss.block_until_ready()
                     run.first_step = run.startup.first_step(run.started)
-            if compiled.made > known or seen == 1:
-                self._warmed(plan, run, state, shardings, interval)
+            self._warmed(plan, run, state, shardings, interval)
             # The step row is complete once its scope exits; the window's last step closes it before the work
             # after it, whose evaluations, saves and cooldowns run outside it (`FitRun.outside_window`).
             if run.tracing and profile is not None:
