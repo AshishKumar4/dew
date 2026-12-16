@@ -797,7 +797,8 @@ def _row_kernels() -> dict:
         return 1 + 0.1 * normal(shape, jnp.float32)
 
     def norm(x, scale):
-        return norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, False, False, plain_portable)
+        return norm_swiglu.rms_norm(x, scale, 1e-6, jnp.bfloat16, offset=False, after_cast=False,
+                                    portable=plain_portable)
 
     rows, streams = normal((2, 4, 256)), normal((2, 4, 4, 256))
     return {
