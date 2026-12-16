@@ -161,7 +161,8 @@ def test_a_sum_of_words_every_lane_reads_alike_counts_where_the_arithmetic_placi
 
     loads = _counted(read(summed=False, placed=False), dtype=jnp.int32)
     assert _counted(read(summed=False, placed=True), dtype=jnp.int32) == loads
-    summed = _counted(read(summed=True, placed=True), dtype=jnp.int32)
+    # At constant slots, as a search reads its warps' totals: no lane's place reaches the words.
+    summed = _counted(read(summed=True, placed=False), dtype=jnp.int32)
     assert summed == loads + Work(integer_operations=3 * 128)
 
 
