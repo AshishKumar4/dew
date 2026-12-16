@@ -642,12 +642,15 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_zero_stage_chain():
             )
             assert out_clean["status"] == "needs_external_milp"
             assert out_chained["status"] == "needs_external_milp"
-            node_clean, cost_clean, _, _, _ = extract.resolve_outcome(
+            node_clean, cost_clean, work_clean, _, _ = extract.resolve_outcome(
                 out_clean, exact=True, carry_mode=schedule == "carry"
             )
-            node_chained, cost_chained, _, _, _ = extract.resolve_outcome(
+            node_chained, cost_chained, work_chained, _, _ = extract.resolve_outcome(
                 out_chained, exact=True, carry_mode=schedule == "carry"
             )
             assert cost_clean == cost_chained
             assert node_clean == node_chained
-            assert sum(cost_clean[0]["summed"]) > 0.0
+            assert work_clean.operations == 1024.0
+            assert work_chained.operations == 1024.0
+            active_level = 2 if schedule == "carry" else 0
+            assert sum(cost_clean[active_level]["summed"]) > 0.0
