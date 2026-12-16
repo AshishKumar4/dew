@@ -61,7 +61,11 @@ from dew.data.analysis import (
     position_span,
     reach as order_reach,
 )
-from dew.data.balance import ordered as balance_ordered, streamed as balance_streamed
+from dew.data.balance import (
+    delivered as balance_delivered,
+    ordered as balance_ordered,
+    streamed as balance_streamed,
+)
 from dew.data.cache import _Mapped
 from dew.data.completion import (
     BATCHES,
@@ -2264,6 +2268,8 @@ class _Build:
         elif self.training and not (self.lowering.records_unending or self.lowering.rooted) and drop:
             rows = rows[: len(rows) // batch_stage.size * batch_stage.size]
         if self.training and batch_stage.balance is not None:
+            # Dealt in the order its batches are delivered, where a ramp's steps cut them.
+            rows, after = balance_delivered(self, rows, pipeline, partition, batch_stage.size)
             rows = balance_ordered(self, rows, pipeline, partition)
         whole = rows
         # The records after a resume's count go to the shares in turn from the first of them on
@@ -2301,15 +2307,19 @@ class _Build:
         batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
         # A balanced read's maps run before its rows' work is read, which they may make (a text field).
         cut = batched_at if batch_stage.balance is not None else _elastic_cut(pipeline.stages[:batched_at])
-        # Its batch kept, so the whole order is balanced as it is read, each share's rows as it cuts them.
-        rows = self.records(dataclasses.replace(pipeline, stages=(*pipeline.stages[:cut], batch_stage)),
-                            DataPartition(), over=partition)
+        # Its batch kept, so the whole order is balanced as it is read, each share's rows as it cuts them;
+        # under a ramp, after the stages that place its batches, in their delivery order (`dew.data.balance`).
+        ramped = partition.ramp and batch_stage.balance is not None
+        placing = tuple(at for at in pipeline.after_batch
+                        if ramped and not isinstance(pipeline.stages[at], _UNPLACED))
+        kept = (*pipeline.stages[:cut], batch_stage, *(pipeline.stages[at] for at in placing))
+        rows = self.records(dataclasses.replace(pipeline, stages=kept), DataPartition(), over=partition)
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
         drop = batch_stage.drop_remainder
         stream = _ElasticBatches(_as_iter(rows, self.loading), maps, partition, batch_stage.size, drop=drop,
                                  fill=fill and not drop, batch_fn=_Batched(batch_stage.batch_fn),
                                  threads=self.loading.threads)
-        return stream, pipeline.after_batch
+        return stream, tuple(at for at in pipeline.after_batch if at not in placing)
 
     def placed[Item](self, batches: pygrain.MapDataset[Item], pipeline: Pipeline, partition: DataPartition,
                      after: tuple[int, ...], *, counted: bool = True) -> pygrain.MapDataset[Item]:

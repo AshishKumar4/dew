@@ -1456,12 +1456,12 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
     places = _drawn_records(build, pipeline)
     if build.lowering.rooted:
         places = _repeated(places, None, _name(pipeline), build.loading)
-    stage = pipeline.fixed_batch
+    stage, after = pipeline.fixed_batch, pipeline.after_batch
     if stage.balance is not None:
         # Each window of the order as its batch balances it, by the work of the rows the read holds there
         # (`WorkBalancedRows`): a step's set of rows is one at any count of readers, and a phase ends at a
         # step, so the rows it trained are the twin's whatever readers dealt them.
-        from dew.data.balance import Dealing, WorkBalancedRows, work_field
+        from dew.data.balance import Dealing, WorkBalancedRows, delivered, work_field
 
         rows = build.records(pipeline, DataPartition())
         if not isinstance(rows, pygrain.MapDataset):
@@ -1469,10 +1469,13 @@ def _drawn_order(build: _Build, pipeline: Pipeline, ramp: tuple[RampStage, ...]
         if build.lowering.rooted:
             rows = _repeated(rows, None, _name(pipeline), build.loading)
         field = work_field(stage.balance, pipeline)
+        stepped = DataPartition(ramp=ramp)  # Dealt as the read deals it, in delivery order (`delivered`).
+        places, after = delivered(build, places, pipeline, stepped, stage.size, counted=False)
+        rows, _ = delivered(build, rows, pipeline, stepped, stage.size, counted=False)
         places = WorkBalancedRows(places, rows, stage.balance, Dealing(stage.balance.steps, stage.size, ramp),
                                   field)
-    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
-                           pipeline.after_batch, counted=False)
+    batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(), after,
+                           counted=False)
 
     def record(index: int) -> tuple[tuple[int, ...], int]:
         held = batches[index // stage.size]

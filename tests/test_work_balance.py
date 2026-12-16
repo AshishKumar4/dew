@@ -504,6 +504,83 @@ def test_a_ramped_balanced_phased_read_trains_each_row_once_and_resumes_at_any_s
                 assert [sorted(step) for step in indices(resumed, 6 - at)] == whole[at:], (at, saver, resumer)
 
 
+@pytest.mark.parametrize("elastic", [False, True], ids=["global", "elastic"])
+def test_a_ramped_balanced_read_shuffling_its_batches_deals_each_step_it_delivers(elastic):
+    """A balanced read of batches of 8 shuffled two at a time after the batch, ramped from 4 records a step
+    (`Ramp(4, 4, 12)`: three steps of 4, then 8): its balance deals the rows in the order the shuffle
+    delivers its batches (`dew.data.balance.delivered`), so each step's places are strata over the reader's
+    row shards, and a position saved at any step resumes over one row shard or two into the rows of the
+    steps the uninterrupted read gives (an 8-row step cut a batch's deal part way where the shuffle moved
+    it)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(9).integers(1, 9, 48)
+    balance = WorkBalance(steps=1)
+    if elastic:
+        records = [{"index": np.asarray(index), "length": np.asarray(length)}
+                   for index, length in enumerate(lengths)]
+        chain = Pipeline(Memory(records)).repeat().filter(kept).map(texted).batch(8, balance=balance)
+        data = compile(chain.shuffle(9, window=2).elastic(), loading=READ)
+    else:
+        chain = Memory(rows(len(lengths), lengths)).batch(8, balance=balance).shuffle(9, window=2)
+        data = compile(chain, read="indexed", loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=12)).train
+    reads = []
+    for partition in SHARDS:
+        with contextlib.closing(train(partition)) as stream:
+            reads.append(indices(stream, 6))
+        assert [len(step) for step in reads[-1]] == [4, 4, 4, 8, 8, 8], reads[-1]
+        for step in reads[-1]:
+            assert_strata(step, lambda index: lengths[index], partition.row_multiple)
+    whole = [sorted(step) for step in reads[0]]
+    assert [sorted(step) for step in reads[1]] == whole
+    for at in range(1, 6):
+        for saver, resumer in itertools.product(SHARDS, SHARDS):
+            with contextlib.closing(train(saver)) as saving:
+                assert len(indices(saving, at)) == at
+                state = saving.get_state()
+            with contextlib.closing(train(resumer)) as resumed:
+                resumed.set_state(state)
+                assert [sorted(step) for step in indices(resumed, 6 - at)] == whole[at:], (at, saver, resumer)
+
+
+def test_a_ramped_balanced_phased_read_restarted_in_its_first_phase_resumes_its_own_position_past_it():
+    """Two phases of one corpus of 24 rows, balanced and ramped from 4 records a step, whose data a resume
+    starts again at the run's step 1 (`PhasedStream.restarted`: the first phase's order at its start, the
+    run's 4th record): the second phase continues the corpus past the 4 rows the first trained after the
+    restart, not past its 8, so the run's first 28 rows after it hold all 24; and a position the run saves
+    in its second phase names each phase's shift (`dew._position.Global.shifts`), so it resumes exactly
+    into the rows the uninterrupted run gives (row 17112: the first phase was reopened unshifted, its plan
+    refusing the run's own position, and the second skipped the rows it never trained)."""
+    from dew.data.dataset import Ramp
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(11).integers(1, 9, 24)
+    phased = [Pipeline(Memory(rows(24, lengths)), name="docs").repeat() for _ in range(2)]
+    data = compile(Pipeline(Phases(tuple(phased), (2, None))).batch(8, balance=WorkBalance(steps=1)),
+                   read="memory", seed=0, loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+
+    def restarted(stream) -> None:
+        stream.set_state(stream.restarted(1))
+
+    with contextlib.closing(train(DataPartition())) as stream:
+        restarted(stream)
+        whole = indices(stream, 4)
+    assert [len(step) for step in whole] == [4, 8, 8, 8], whole
+    assert len({index for step in whole for index in step}) == 24, whole
+    with contextlib.closing(train(DataPartition())) as saving:
+        restarted(saving)
+        assert indices(saving, 2) == whole[:2]
+        state = saving.get_state()
+    for partition in SHARDS:
+        with contextlib.closing(train(partition)) as resumed:
+            resumed.set_state(state)
+            assert [sorted(step) for step in indices(resumed, 2)] == [sorted(step) for step in whole[2:]]
+
+
 def test_a_ramped_balanced_position_dealt_by_other_steps_is_refused_naming_them():
     """A balanced global order ramped from 4 records a step names the steps its balance deals in its plan
     (`derived.balance_steps`): a position saved by a read whose plan named none (one that dealt the run's
