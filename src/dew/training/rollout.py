@@ -7,7 +7,7 @@ import contextlib
 import dataclasses
 import time
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -33,6 +33,21 @@ if TYPE_CHECKING:
     from dew.state import TrainState
     from dew.training._fit import FitRun
     from dew.training.interval import Interval
+
+
+@runtime_checkable
+class Referenced(Protocol):
+    """A rollout that states whether its call reads the run's reference, the average `TrainState.ema`
+    holds (`dew.objectives.rl.RolloutScheduler.reads_reference`), which the trainer copies onto the devices
+    it samples on only where it does (`on_devices`); a rollout stating none is handed it, as any may."""
+
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool: ...
+
+
+def referenced[LossT, EffectsT](rollout: object, objective: Objective[LossT, EffectsT]) -> bool:
+    """Whether `rollout`'s call for `objective` reads the run's reference: as it states (`Referenced`), else
+    as any rollout may."""
+    return not isinstance(rollout, Referenced) or rollout.reads_reference(objective)
 
 
 class Rollout(Protocol):
@@ -129,9 +144,7 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
     consumed = _Consumed(batch)
     further = {"further": consumed.reading(run.further(interval))} if _draws_further(rollout) else {}
     with run.held():
-        from dew.objectives.rl.scheduler import reads_reference
-
-        policy, key, held = on_devices(state, key, mesh, reference=reads_reference(objective))
+        policy, key, held = on_devices(state, key, mesh, reference=referenced(rollout, objective))
         # The copy's bytes on a device, each call's (`Interval.rollout_copied`): what a run that keeps its
         # variables on the host moves to sample, the step aside.
         interval.rollout_copied += max((copy for copy, _ in held.values()), default=0)

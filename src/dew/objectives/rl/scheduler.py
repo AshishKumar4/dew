@@ -1010,6 +1010,12 @@ class RolloutScheduler:
             raise RuntimeError(f"no group of batch {home.serial} completed: every one was abandoned")
         return home.complete[:self._target(home)]
 
+    def reads_reference[LossT, EffectsT](self, objective: Objective[LossT, EffectsT]) -> bool:
+        """Whether a call for `objective` reads its reference (`reads_reference`, the average a run's state
+        holds), which the trainer copies onto the devices it samples on for it alone
+        (`dew.training.rollout.Referenced`)."""
+        return reads_reference(objective)
+
     def __call__[LossT, EffectsT](self, state: TrainState, batch: Batch, key: jax.Array,
                                   further: Callable[[], Batch | None] | None = None, *,
                                   objective: Objective[LossT, EffectsT]) -> dict[str, np.ndarray]:
