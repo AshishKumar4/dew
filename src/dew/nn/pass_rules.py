@@ -31,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
+from .. import _cache
 from .._records import ADDED
 from .activations import logistic
 from .derivative_kinds import Protected
@@ -978,10 +979,11 @@ def taps_relayed(taps: dict | None) -> dict | None:
     return None if taps is None else jax.tree.map(_relayed, taps)
 
 
-_RELAYED: contextvars.ContextVar[tuple[Any, list] | None] = contextvars.ContextVar("relayed_taps",
-                                                                                 default=None)
+_RELAYED: contextvars.ContextVar[tuple[Any, list] | None] = _cache.untraced(
+    contextvars.ContextVar("relayed_taps", default=None))
 """The scope of the decoder whose call opened `relaying`, and the taps its loop's counted first exit
-relays."""
+relays: the decoder's own trace reads it, no kernel's, so a kernel's trace keeps no key of it, its live scope
+in none (`_cache.untraced`, row 17166: each apply's scope keyed its kernels' traces and prices apart)."""
 
 
 @contextlib.contextmanager
