@@ -9,27 +9,14 @@
 #   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
 #                                     # pinning lake-manifest.json), then build
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
-# and its nightly from the Aeneas release pinned here (tools/rust_toolchain.sh's rustup); Aeneas built from that
-# release's commit with rust/lean/aeneas-ieee754.patch (Rust floats as rust/lean/Rime/Float/Model.lean's IEEE
-# 754 data); elan, which installs the Lean that rust/lean/lean-toolchain names; and Lake's packages, Mathlib's
-# downloaded build among them.
+# and its nightly from the Aeneas release of the revision Lake's dependency pins (tools/rust_toolchain.sh's
+# rustup); Aeneas built from that revision with rust/lean/aeneas-ieee754.patch (Rust floats as
+# rust/lean/Rime/Float/Model.lean's IEEE 754 data); elan, which installs the Lean that rust/lean/lean-toolchain
+# names; and Lake's packages, Mathlib's downloaded build among them.
 set -eu
-aeneas_rev=b89ab1eb38812ae8d668fae9974bbb92ca3eb37f
-aeneas_tag=nightly-2026.12.15-b89ab1e
 opam_version=2.6.1
 ocaml_version=5.3.0
 elan_version=v4.5.0
-case $(uname -m) in
-  x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
-    aeneas_sha=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
-    opam_sha=b533d393a6967150d6ef41cb3d71e147e93ecbabeb59e921aa412c0ae79ebe3d
-    elan_sha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 ;;
-  aarch64) arch=aarch64 opam_arch=arm64 elan_triple=aarch64-unknown-linux-gnu
-    aeneas_sha=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3
-    opam_sha=8b24ef2f3f44a31763f54878454fb52afa1f2db7e00abed58b8d4e7ee7e290a6
-    elan_sha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695 ;;
-  *) echo "aeneas_lean.sh: no toolchains pinned for $(uname -m)" >&2; exit 2 ;;
-esac
 write=false
 case "${1:-}" in
   --write) write=true ;;
@@ -39,6 +26,38 @@ esac
 tools=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$tools")
 lean=$root/rust/lean
+# The Aeneas revision is Lake's: the one rust/lean/lakefile.toml requires, which lake-manifest.json must
+# resolve to (--write updates it). The extractor is that revision's release, each archive's SHA-256 pinned
+# here a revision at a time: a revision with no release pinned, or a manifest resolving another, fails.
+aeneas_rev=$(awk '/^\[\[require\]\]/ {req = 0} /^name = "aeneas"$/ {req = 1}
+  req && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$lean/lakefile.toml")
+case $aeneas_rev in
+  b89ab1eb38812ae8d668fae9974bbb92ca3eb37f)
+    aeneas_tag=nightly-2026.12.15-b89ab1e
+    aeneas_sha_x86_64=a1362b9955f1cd5540984419cb855776828a4ff938abc87139e9030473c2bbc2
+    aeneas_sha_aarch64=a326434eb3eae1569f3a213f6d2fc1280d50d020741f149b610f5bf471ddc1c3 ;;
+  *) echo "aeneas_lean.sh: no Aeneas release pinned for lakefile.toml's revision '$aeneas_rev'" >&2; exit 2 ;;
+esac
+case $aeneas_tag in
+  *-"$(echo "$aeneas_rev" | cut -c1-7)") ;;
+  *) echo "aeneas_lean.sh: release $aeneas_tag is not of revision $aeneas_rev" >&2; exit 2 ;;
+esac
+if ! $write && ! grep -A6 '"url": "https://github.com/AeneasVerif/aeneas"' "$lean/lake-manifest.json" \
+    | grep -q "\"rev\": \"$aeneas_rev\""; then
+  echo "aeneas_lean.sh: lake-manifest.json does not resolve Aeneas to $aeneas_rev (run --write)" >&2
+  exit 2
+fi
+case $(uname -m) in
+  x86_64) arch=x86_64 opam_arch=x86_64 elan_triple=x86_64-unknown-linux-gnu
+    aeneas_sha=$aeneas_sha_x86_64
+    opam_sha=b533d393a6967150d6ef41cb3d71e147e93ecbabeb59e921aa412c0ae79ebe3d
+    elan_sha=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4 ;;
+  aarch64) arch=aarch64 opam_arch=arm64 elan_triple=aarch64-unknown-linux-gnu
+    aeneas_sha=$aeneas_sha_aarch64
+    opam_sha=8b24ef2f3f44a31763f54878454fb52afa1f2db7e00abed58b8d4e7ee7e290a6
+    elan_sha=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695 ;;
+  *) echo "aeneas_lean.sh: no toolchains pinned for $(uname -m)" >&2; exit 2 ;;
+esac
 home=${DEW_VERIFY_HOME:-$HOME/.cache/dew/verify}
 rust_home=${DEW_RUST_HOME:-$HOME/.cache/dew/rust}
 patch=$lean/aeneas-ieee754.patch
@@ -77,7 +96,7 @@ export ELAN_HOME="$home/elan"
     echo "$said" >&2
     exit 1
   fi
-  # Aeneas, built from the release's commit with the float patch, once per patch.
+  # Aeneas, built from Lake's revision with the float patch, once per patch.
   if [ ! -x "$build/aeneas" ]; then
     fetch "https://github.com/ocaml/opam/releases/download/$opam_version/opam-$opam_version-$opam_arch-linux" \
       "$opam_sha" "$home/opam-$opam_version"
