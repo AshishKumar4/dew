@@ -234,13 +234,20 @@ def forward_stream_blocks(family: mosaic.Family, tiles: Tiles, width: int, value
     return blocks, keyed, hooked
 
 
+def released_barriers(family: mosaic.Family, consumers: int, *, prologue: bool) -> int:
+    """The barriers a placed walk's consumers release its issuer at, each once it forms its query's prologue
+    in place (`attention_mosaic_launch._query_ready`), past its loads' (`_forward_allocations`): one a
+    consumer, none where its consumers read the query themselves."""
+    return consumers if prologue and family.places_on_role else 0
+
+
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
                          residuals: bool, stages: int, *, peaks: bool = False, out_dtype=None,
                          page: int | None = None, certified: bool = False, codes=None, parts: int = 1,
                          interpret: bool = False, params: tuple = (), in_key: bool = False,
                          decides: bool = False, deferred: bool = False, short_query: bool = False,
-                         prologue: bool = False) -> tuple[list, dict, list]:
-    """`(scoped, streams, after_walks)` allocations for a forward launch (`prologue`: its query's)."""
+                         released: int = 0) -> tuple[list, dict, list]:
+    """`(scoped, streams, after_walks)` allocations for a forward launch (`released`, `released_barriers`)."""
     consumers, block_q, block_k = tiles.consumers, tiles.block_q, tiles.block_k
     q_swizzle = (_short_query_swizzle(family, parts * block_q, width, dtype) if short_query
                  else query_swizzle(family))
@@ -287,10 +294,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
         # The weights' way to the values' product where the family's warps split them (`Family.relaying`).
         scoped.append(family.staged_memory((consumers, *family.relay_shape(block_q, block_k)), dtype,
                                            family.relay_swizzle))
-    # Each consumer's query loads' barriers and, where a placed walk's consumer forms its query's prologue in
-    # place, the ones it releases its issuer at once it has (`attention_mosaic_launch._query_ready`).
-    readied = consumers if prologue and family.places_on_role else 0
-    scoped += [family.load_barriers(consumers * parts + readied),
+    # Each consumer's query loads' barriers, past them those its consumers release its issuer at.
+    scoped += [family.load_barriers(consumers * parts + released),
                turn_barriers(family, tiles, deferred=deferred, interpret=interpret)]
     if decides:
         # A decided walk's verdicts, a word a consumer, and their barrier (`after_walk.Decided`).
@@ -1111,6 +1116,14 @@ def _prologued(family: mosaic.Family, staged: tuple, hooks: Hooks, refs: tuple, 
     home, rows = family.prologue_home, prologue_rows(family, q_smem.shape[0])
     program, read = staged
     assert not has_trig(program.jaxpr), "unrewritten trigonometric op reached _prologued"
+    # Its chunks' stores published once, together (`Family.staged_together`), before any reader past them.
+    with family.staged_together():
+        _chunks_prologued(family, program, read, hooks, refs, (row, head), first, q_smem, rows, home, power)
+
+
+def _chunks_prologued(family: mosaic.Family, program, read, hooks: Hooks, refs: tuple, place: tuple, first,
+                      q_smem, rows: int, home, power: float) -> None:
+    row, head = place
     for start in range(0, q_smem.shape[0], rows):
         chunk = q_smem if rows == q_smem.shape[0] else q_smem.at[pl.ds(start, rows)]
         at = first + start

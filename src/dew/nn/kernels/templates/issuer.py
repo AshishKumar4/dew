@@ -57,11 +57,12 @@ staged chunk of 4 columns, whole TMA stores, is still none (`gemm.tiling.Tiles.s
 
 class RegisterHome(NamedTuple):
     """The register layouts a tile formed outside its products' accumulators lives in
-    (`Issuer.prologue_home`): its tile's, its rows' and its columns', the rows it forms at once (None: its
-    tile's whole) and the columns a slice of it takes whole (`Issuer.sliced_columns`)."""
-    layout: plgpu_core.SomeLayout
-    row: plgpu_core.SomeLayout
-    column: plgpu_core.SomeLayout
+    (`Issuer.prologue_home`): its tile's, its rows' and its columns' (None: its family's own, `tile_of`'s,
+    `rows_of`' and `columns_of`' defaults), the rows it forms at once (None: its tile's whole) and the columns
+    a slice of it takes whole (`Issuer.sliced_columns`)."""
+    layout: plgpu_core.SomeLayout | None
+    row: plgpu_core.SomeLayout | None
+    column: plgpu_core.SomeLayout | None
     rows: int | None
     sliced_columns: int
 
@@ -566,10 +567,10 @@ class Issuer[Accumulator](abc.ABC):
     @property
     def prologue_home(self) -> "RegisterHome":
         """Where a tile formed before its walk's products lives in registers (a forward's staged query
-        prologue, `attention_mosaic_forward._prologued`): its accumulator's layouts, a tile whole. A home
-        whose accumulators live in tensor memory forms it in a register layout of its own
-        (`placed.Tcgen05Placed`'s)."""
-        return RegisterHome(self.layout, self.row, self.column, None, self.sliced_columns)
+        prologue, `attention_mosaic_forward._prologued`): its family's own layouts (a TPU core's, which holds
+        none, as a GPU accumulator's), a tile whole. A home whose accumulators live in tensor memory forms it
+        in a register layout of its own (`placed.Tcgen05Placed`'s)."""
+        return RegisterHome(None, None, None, None, self.sliced_columns)
 
     def right_swizzle(self, dtype, columns: int) -> int:
         """The widest swizzle, in bytes, a product's right operand of `columns` columns of `dtype` may be

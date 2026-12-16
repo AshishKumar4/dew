@@ -96,6 +96,7 @@ from dew.nn.kernels.templates.attention_mosaic_forward import (
     forward_stream_blocks,
     forward_walk,
     logits_ahead,
+    released_barriers,
     ring_stages,
     scaled_forward,
     scales_into,
@@ -1252,18 +1253,17 @@ class MosaicForward(_Mainloop[Tiles]):
         out_dtype = None if self.out_dtype is None else jnp.dtype(self.out_dtype)
         plan = forward_block_plan((config.block_q, full_v), config.columns, out_dtype, self._output,
                                   training=training)
-        page = _page(ba)
-        deciding = self.deciding(ba, config, target=target) if decides is None else decides
+        page, deciding = _page(ba), self.deciding(ba, config, target=target) if decides is None else decides
         stages = ring_stages(family, config, self.keys)
         codes = _codes_of(arguments["key"], arguments.get("scales"))
         in_key = self.reads_key_slot(family)
+        released = released_barriers(family, config.consumers, prologue=self.query_mod is not None)
         cached = self.cached(arguments.get("table"), arguments.get("sources"), arguments.get("scales"))
         scaled = self.scales_in_kernel(ba)
         reduced = reducing(family, config.consumers, self.score_reduces or plan.output_hook,
                            magnitudes=(cached and scaled) or deciding)
 
-        tpu_spec = None
-        span_runs = 1
+        tpu_spec, span_runs = None, 1
         dropped = arguments.get("drop") is not None
         if not family.budgets_registers:
             fwd_spec, _ = self._folded(query, arguments.get("residuals"))
@@ -1277,10 +1277,10 @@ class MosaicForward(_Mainloop[Tiles]):
             span_runs = start.shape[-1] if start is not None and start.ndim == 3 else 1
 
         def build() -> tuple[resources.Scope, int]:
-            allocations = _forward_allocations(family, config, width, value_width, dtype, training,
-                                               stages, out_dtype=plan.out_dtype, page=page, codes=codes,
+            allocations = _forward_allocations(family, config, width, value_width, dtype, training, stages,
+                                               out_dtype=plan.out_dtype, page=page, codes=codes,
                                                parts=self.parts, params=self.score_types, in_key=in_key,
-                                               decides=deciding, prologue=self.query_mod is not None)
+                                               decides=deciding, released=released)
             if tpu_spec is None:
                 tpu_values, tpu_held = None, ()
             else:
@@ -1301,7 +1301,7 @@ class MosaicForward(_Mainloop[Tiles]):
         tpu_key: Hashable = None if tpu_spec is None else (tpu_spec, span_runs, scaled, dropped)
         scope_key = (target.generation, target.shared_limit, config, dtype, width, value_width, training,
                      plan.out_dtype, plan.output_hook, page, codes, self.parts, self.score_types, in_key,
-                     deciding, stages, reduced, products, tpu_key)
+                     deciding, stages, reduced, products, tpu_key, released)
         return _cache.holding(_FORWARD_SCOPES, scope_key, build, DERIVATIONS_HELD)
 
     def _products(self, ba: tokamax.BoundArguments, config: Tiles,

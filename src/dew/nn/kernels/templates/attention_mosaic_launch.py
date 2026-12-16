@@ -464,7 +464,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
                                          deferred=program.deferred, short_query=short_query,
-                                         prologue=query_staged is not None)
+                                         released=fwd.released_barriers(family, consumers,
+                                                                        prologue=query_staged is not None))
     heads_flat = head_flat(family, out_dtype, value_width)
     heads_first = head_first(family, out_dtype, value_width)
     query_in = jnp.swapaxes(query, 1, 2) if short_query else head_layout(family, query)
