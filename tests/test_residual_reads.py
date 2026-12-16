@@ -393,14 +393,17 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     assert not wide, wide
 
 
-def test_a_watched_read_site_reports_its_read():
+@pytest.mark.parametrize("steps", [2, 3], ids=["one later pass alone", "later passes one scan"])
+def test_a_watched_read_site_reports_its_read(steps):
     """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
-    `Inspection(modules=("loop_read_*",))`): its later pass, traced alone (`_Passes.form`'s `unrolled`,
-    as a loop's one later pass is), reports each read through the site's own call, which a watch
-    intercepts, though its shift is otherwise one launch with the read (`DepthAttention.shifted`)."""
+    `Inspection(modules=("loop_read_*",))`): its later passes, traced alone (`_Passes.form`'s `unrolled`,
+    as a loop's one later pass is) or under one scan of them, which carries the watch's reports as it
+    carries captured intermediates (`_Passes.pass_stack`; row 17096: Flax refused a sow into the collection
+    it broadcast), report each read through the site's own call, which a watch intercepts, though its shift
+    is otherwise one launch with the read (`DepthAttention.shifted`)."""
     from dew.nn.inspection import INSPECTED, watching
 
-    looped = decoder(Loop(2, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    looped = decoder(Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
     with watching(("loop_read_*",)):
