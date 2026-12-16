@@ -55,9 +55,9 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
     """A checkout holding tools/nvgpu_lean_run.sh and cuda12 and cuda13 locks whose cuDNN is `version`, and
     the environment it runs in: an interpreter of its own whose packages are `distributions` alone (the CPU
     lock's CUDA 12 plugin by default), the user's cache unwritable (a file where it goes: a launch writes in
-    its own caches alone, row 17205), and a stand-in uv on the PATH that lays out the wheel it is asked for
-    (its libraries under nvidia/cudnn/lib, recorded) and logs each call (uv.log) with its requirements
-    (uv-<n>.txt)."""
+    its own caches alone, row 17205), and a stand-in uv on the PATH that opens its cache as uv does (the
+    user's, unless told none or another), lays out the wheel it is asked for (its libraries under
+    nvidia/cudnn/lib, recorded) and logs each call (uv.log) with its requirements (uv-<n>.txt)."""
     tools, locks, bin_, env = tmp_path / "tools", tmp_path / "locks", tmp_path / "bin", tmp_path / "env"
     for made in (tools, locks, bin_):
         made.mkdir(exist_ok=True)
@@ -76,6 +76,9 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
             neighbours[0] + CUDNN.format(major=major, version=version) + neighbours[1])
     (bin_ / "uv").write_text(f"""#!/bin/sh
 echo "$@" >> {tmp_path}/uv.log
+# uv's cache, as uv opens it: the user's (XDG_CACHE_HOME/uv) unless a command says none or another.
+case " $* " in *" --no-cache "*|*" --cache-dir "*) ;; *) [ -n "${{UV_CACHE_DIR:-}}" ] ||
+  mkdir -p "${{XDG_CACHE_HOME:-$HOME/.cache}}/uv" || exit 2 ;; esac
 while [ $# -gt 0 ]; do case "$1" in --target) target=$2; shift ;; -r) req=$2; shift ;; esac; shift; done
 cp "$req" {tmp_path}/uv-$(wc -l < {tmp_path}/uv.log).txt
 spec=$(head -1 "$req" | cut -d' ' -f1)
@@ -89,7 +92,7 @@ echo 'nvidia/cudnn/lib/libcudnn.so.9,,' > "$info/RECORD"
     (tmp_path / "user-cache").write_text("")
     environ = {**os.environ, "PATH": f"{bin_}:{env / 'bin'}:{os.environ['PATH']}",
                "XDG_CACHE_HOME": str(tmp_path / "user-cache"), "NVGPU_LEAN_TOOLS": str(tmp_path / "cuda")}
-    for name in ("NVGPU_LEAN_HOME", "PYTHONPATH", "VIRTUAL_ENV"):
+    for name in ("NVGPU_LEAN_HOME", "PYTHONPATH", "VIRTUAL_ENV", "UV_CACHE_DIR"):
         environ.pop(name, None)
     return tools / "nvgpu_lean_run.sh", environ
 
