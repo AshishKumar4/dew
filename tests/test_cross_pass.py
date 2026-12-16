@@ -751,9 +751,11 @@ def test_a_message_clocks_rows_are_the_knots_its_clock_weighs_at_any_count_with_
 def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it():
     """A loop passing messages on a clock of five knots (`CrossPass.read_at`), its tables a row a knot some
     count of passes reaches (`CrossPass.clock_rows`: every knot but the second, which the halving walk's jump
-    from 0 to 1/2 passes over), over five passes, which reach them all: every row of every merge's clock, of
-    its core read's queries and biases, and of its memory's rates, reads and mixers takes a nonzero gradient
-    (row 17181: the tables held a row a knot, the second trained by no count)."""
+    from 0 to 1/2 passes over), at every count of passes up to five, which reach them all, each pass the
+    last of one (its core read moves the last pass's output alone, the passes before handing on their
+    summaries): every row of every merge's clock, of its core read's queries and biases, and of its memory's
+    rates, reads and mixers takes a nonzero gradient (row 17181: the tables held a row a knot, the second
+    trained by no count)."""
     import re
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
@@ -763,7 +765,8 @@ def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it():
     cotangent = jnp.asarray(np.random.default_rng(17181).normal(size=(*ids.shape, VOCAB)), jnp.float32)
 
     def loss(params):
-        return jnp.sum(model.apply({**variables, "params": params}, ids) * cotangent)
+        return sum(jnp.sum(model.apply({**variables, "params": params}, ids, loop_passes=jnp.int32(count))
+                           * cotangent) for count in range(1, 6))
 
     moved = {}
     for path, leaf in jax.tree_util.tree_leaves_with_path(jax.jit(jax.grad(loss))(variables["params"])):

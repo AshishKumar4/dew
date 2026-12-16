@@ -90,7 +90,7 @@ from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
-from dew.checkpoints._legacy import Migration, asked, migrated, migration
+from dew.checkpoints._legacy import Migration, asked, asked_fields, migrated, migrated_fields, migration
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -2188,7 +2188,7 @@ class Checkpoints:
             # (rows 17119, 17181).
             state_tree = _state_tree(template, stored)
             legacy = migration(state_tree, metadata)
-            state_tree = asked(state_tree, legacy)
+            state_tree = asked_fields(state_tree, legacy)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2244,7 +2244,7 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = migrated(self._with_frozen(dict(restored), frozen, held), legacy)
+        restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy)
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:

@@ -103,6 +103,17 @@ def migrated(tree, held: Migration):
     return jax.tree_util.tree_map_with_path(kept, named)
 
 
+def asked_fields(fields: dict, held: Migration) -> dict:
+    """`fields` (a restore's tree, by state field) as the step holds each (`asked`)."""
+    return {name: asked(tree, _below(held, name)) for name, tree in fields.items()}
+
+
+def migrated_fields(fields: dict, held: Migration) -> dict:
+    """`fields` (a restore's tree, by state field), read as the step holds each, as the template holds it
+    (`migrated`)."""
+    return {name: migrated(tree, _below(held, name)) for name, tree in fields.items()}
+
+
 def named_as(tree, template):
     """`tree`, read as a step holds it, as `template` (the run's model's tree, its shapes) holds its leaves
     (`migration`, `migrated`): a saved model's read named as a resume names it (row 17204)."""
@@ -122,6 +133,14 @@ def holds_legacy(tree) -> bool:
             return True
         held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
     return any(holds_every_knot(names) for names in held.values())
+
+
+def _below(held: Migration, name: str) -> Migration:
+    """`held`'s entries below a restore's field `name`, their paths from it."""
+    def below[Value](entries: Mapping[Path, Value]) -> dict[Path, Value]:
+        return {path[1:]: value for path, value in entries.items() if path[:1] == (name,)}
+
+    return Migration(below(held.renames), below(held.rows), below(held.dropped))
 
 
 def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,
