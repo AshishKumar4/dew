@@ -68,7 +68,7 @@ import datetime
 import json
 import math
 import threading
-from collections.abc import Callable, Mapping, Sequence, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from types import TracebackType
 from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, overload
 
@@ -957,7 +957,7 @@ class Checkpoints:
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
-        self._writing = 0
+        self._writing, self._storing = 0, False
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
         self._pending: int | None = None
@@ -1416,8 +1416,9 @@ class Checkpoints:
         until the write lands: 12 bytes a parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
         hosts that keep the state there because device memory is short.
         """
-        # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them).
-        self._writing = 0
+        # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them),
+        # and whether a failure came from a write to storage (`_storage`).
+        self._writing, self._storing = 0, False
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
                     or artifact is not None or rollout is not None or tokenizer is not None):
@@ -1460,11 +1461,8 @@ class Checkpoints:
                                    tuple(name for name in (*ROLES, ONE_ITEM) if name in payloads))
         held, self._provisional = self._provisional, step if provisional else None
         try:
-            with region("checkpoint.submit"):
-                persistent.save(step, args=ocp.args.Composite(**{
-                    name: ocp.args.PyTreeSave(tree, save_args=save_args(tree, _laid.held_apart))
-                    for name, tree in payloads.items()}),
-                                metrics=scores, force=True, custom_metadata=custom)
+            with region("checkpoint.submit"), self._storage():
+                self._submit(persistent, step, payloads, scores, custom, _laid.held_apart)
         except BaseException:
             self._staged.pop(step)
             self._provisional = held
@@ -1473,7 +1471,24 @@ class Checkpoints:
         self._pending, self._unlanded = step, (step, self._writing)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
-        _landed_in_place(persistent, state_tree)
+        with self._storage():
+            _landed_in_place(persistent, state_tree)
+
+    def _submit(self, persistent: ocp.CheckpointManager, step: int, payloads: Mapping[str, object],
+                scores: Mapping[str, float], custom: Mapping[str, object], held_apart: bool) -> None:
+        """Hand Orbax step `step`'s `payloads` to write, its `scores` and `custom` metadata beside them."""
+        persistent.save(step, args=ocp.args.Composite(**{
+            name: ocp.args.PyTreeSave(tree, save_args=save_args(tree, held_apart))
+            for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=custom)
+
+    @contextlib.contextmanager
+    def _storage(self) -> Iterator[None]:
+        """The span of a save's writes to storage, past every check of its own: a failure raised in it is a
+        storage write's (`_storing`, which `_room.attempted` reads), one raised before it, a save's own
+        refusal (a ranking's direction, a leaf it cannot hold), never reads as a full disk."""
+        self._storing = True
+        yield
+        self._storing = False
 
     def scored(self, step: int, metrics: Mapping[str, float], ranking: Sequence[Ranking] = (),
                control: Mapping[str, object] | None = None) -> None:
@@ -1603,7 +1618,8 @@ class Checkpoints:
         apart = sum(need(value) for values in held.values() for value in values.values())
         self._writing = need(state_tree) - apart + sum(need(value) for value in anew.values())
         for digest, value in anew.items():
-            self._store(root / digest, value, held_apart)
+            with self._storage():
+                self._store(root / digest, value, held_apart)
             self._writing -= need(value)
         kept_tree: Mapping[str, object] = state_tree
         for path, collections in trees.items():

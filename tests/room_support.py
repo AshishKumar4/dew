@@ -68,10 +68,10 @@ def wrapped(step: int) -> BaseException:
 
 class Quoted(Checkpoints):
     """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`, `size` the bytes the save
-    still writes, `Checkpoints._writing`) where it would refuse a write: the step's arrays (`at="payload"`),
-    past the frozen collections it stores anew and before any of the step is written, or the first frozen
-    collection it stores anew (`at="frozen"`). Each refusal raises `failure(step)` and keeps its step in
-    `refused`, in order."""
+    still writes, `Checkpoints._writing`) where it would refuse a write, at the save's storage boundary
+    (`Checkpoints._storage`): the step's arrays as they are handed to Orbax (`at="payload"`, `_submit`), past
+    the frozen collections it stores anew, or the first frozen collection it stores anew (`at="frozen"`,
+    `_store`). Each refusal raises `failure(step)` and keeps its step in `refused`, in order."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
                  failure: Callable[[int], BaseException], *, at: str = "payload", **options):
@@ -93,6 +93,6 @@ class Quoted(Checkpoints):
         self._refused("frozen")
         super()._store(path, value, held_apart)
 
-    def _ranked(self, rankings, scores):
+    def _submit(self, persistent, step, payloads, scores, custom, held_apart):
         self._refused("payload")
-        return super()._ranked(rankings, scores)
+        super()._submit(persistent, step, payloads, scores, custom, held_apart)

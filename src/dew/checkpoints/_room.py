@@ -188,14 +188,20 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     any process's found its directory full for the bytes the save writes (`agreed_short`,
     `Checkpoints._writing`, which the save counts as it writes them), the attempt then forgotten and its
     partial write cleared; any other failure raised."""
-    failed = None
+    failed, stored = None, True
     try:
         write()
-        if landed:
-            checkpoints._open().wait_until_finished()
     except Exception as failure:
-        failed = failure
-    lacking = agreed_short(checkpoints, failed, checkpoints._writing)
+        # A storage write's failure (`Checkpoints._storage`) where the save had reached one, else the save's
+        # own refusal, which no room explains.
+        failed, stored = failure, checkpoints._storing
+    else:
+        if landed:
+            try:
+                checkpoints._open().wait_until_finished()
+            except Exception as failure:
+                failed = failure
+    lacking = agreed_short(checkpoints, failed, checkpoints._writing if stored else 0)
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
