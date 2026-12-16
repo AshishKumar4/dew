@@ -687,13 +687,14 @@ def _scored(model, *, counted: bool):
     the last pass's gate logit, and the gradient of the logits along `cotangent` beside the exits' states'
     mean squares and gate logits' means: a call of a draw's arguments and its count of passes, which the
     model runs where `counted` (`loop_passes`) and a loop of a fixed count, the oracle, reads none of, at the
-    cap too (the review of loop-scan: the cap's oracle took the counted path)."""
+    cap too (the review of loop-scan: the cap's oracle took the counted path); under the dropout stream a
+    training objective hands every step (`objectives.base`), whether or not the model drops masks."""
     def run(tree, ids, cotangent, count):
         given = {"loop_passes": count} if counted else {}
 
         def loss(params):
             logits, sown = model.apply({**tree, "params": params}, ids, train=True, mutable=["exits"],
-                                       rngs={"dropout": jax.random.key(16973)} if model.drops_masks else None,
+                                       rngs={"dropout": jax.random.key(16973)},
                                        **given)
             exits = sown.get("exits", {})
             states, gates = tuple(exits.get("states", ())), tuple(exits.get("logits", ()))
@@ -877,7 +878,9 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
     under one scan that differentiates nothing, every value it reads stopped, and the passes after it under
     one of no branch (`loop_window`): its step holds one switch, the held scan's, which no backward
-    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body); and where its
+    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body), a first pass
+    drawing nothing from the dropout stream its step is handed reading as one (`dropout.drawn_keys`: a span's
+    eager draw kept every pass a switch); and where its
     passes exit nowhere its compiled temporaries grow by the held passes' rows alone as its cap grows, where
     a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
     `held_exits`)."""
@@ -1606,12 +1609,14 @@ def _span_scan(eqn, *, reverse: bool) -> bool:
     return len(shapes) >= 2 and shapes[1] == (2, *shapes[0])
 
 
-def _spanned_step(rung=None, **loop):
+def _spanned_step(rung=None, *, reads: bool = True, **loop):
     """A decoder whose six attention layers loop three passes, each later pass reading its residuals three
-    layers at a time (a span of two sub-blocks, `spanned.spanned_run`), its blocks under `rung` and the loop
-    as `loop` says; its parameters' shapes and a training step's loss of them."""
+    layers at a time (a span of two sub-blocks, `spanned.spanned_run`), or reading none (a plain loop) where
+    not `reads`, its blocks under `rung` and the loop as `loop` says; its parameters' shapes and a training
+    step's loss of them."""
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
     model = tiny(num_layers=6, dtype="float32", remat=rung,
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), **loop))
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, **loop))
     ids = jnp.zeros((2, 8), jnp.int32)
     tree = jax.eval_shape(model.init, jax.random.key(0), ids)
 
@@ -1684,6 +1689,31 @@ def test_a_residual_read_pass_recomputing_nothing_takes_each_sub_blocks_residual
 
     keeping, recomputing = reverse_products(), reverse_products(remat=True)
     assert 0 < keeping < recomputing, (keeping, recomputing)
+
+
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
+    """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`):
+    every pass's run is one span (`spanned.spanned_run`), a first pass's and a plain loop's among them, whose
+    reverse recomputes each sub-block and differentiates it at once, so the step computes the products a
+    step under no rung computes, one forward of every pass's layers fewer than under the list alone, whose
+    checkpoint recomputes each layer again inside the reverse. A first pass's run and a plain loop's were
+    their layers' scan, which the pass's checkpoint replayed whole and whose reverse recomputed each layer
+    under the list once more."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.programs import equations
+
+    listed = REMAT_POLICIES["minimal"]
+
+    def products(rung) -> int:
+        params, loss = _spanned_step(rung, reads=reads, remat=True)
+        program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
+        return sum(eqn.primitive is jax.lax.dot_general_p for eqn in equations(program))
+
+    alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
+                          products(None))
+    assert local == none < alone, (alone, local, none)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
