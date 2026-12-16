@@ -1508,6 +1508,15 @@ class Transport[Allocated, Opened](abc.ABC):
     of one row: `gathered.Ring`, its threads' cp.async copies; a ring family's producer, or a consumer that
     feeds its rings; mma.sync's one warpgroup beside its pipeline, `mosaic_sm80._Gathered`)."""
 
+    bounds_entries: bool = False
+    """Whether its gathered rings read a step's table entries within the table (`rings.Rows.window`, an entry
+    past it read at its last, each entry's run its quotient by its slots, `rings.Rows.slots`): tcgen05's load
+    warps' (`gathered.Committed`), so a gather's table reaches its launch as given
+    (`mosaic_gpu._row_table`). Not cp.async's producers (`gathered.Ring`, mma.sync's walk), whose threads
+    index plain loads at their rows' entries, a clamp and a quotient each beside its copies: an H100's
+    gathered input gradient's producer spilled past setmaxnreg's least with one; their tables extended to
+    every tile's rows."""
+
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
     traced index), each step's load copying the chosen one's alone (`Ring.copied`): a ring family's; not a

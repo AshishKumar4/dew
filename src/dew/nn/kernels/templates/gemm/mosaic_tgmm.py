@@ -170,8 +170,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # steps wherever its loads past them do not read zeros (an interpreted slice clamps).
     multiple = tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=bool(interpret))
     row_axis = 1 if k_major else 0
-    lhs, rhs, beside, tables = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=row_axis,
-                                                 multiple=multiple, block_k=block_k, origin=origin)
+    lhs, rhs, beside, tables, slots = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=row_axis,
+        multiple=multiple, block_k=block_k, origin=origin, interpret=bool(interpret), family=family)
     # The steps the groups' walks take together over the padded rows: whole ones where no group starts within
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
@@ -203,7 +203,7 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
         prologue_axes=prologue_axes, exact_sums=exact_sums, tail=tail, k_major=k_major,
         step_scales=step_scales, mx_scales=mx_scales, unstaged=unstaged, registers=registers, shared=shared,
         walk=walk, origin=origin, beside=side_by_side, beside_operands=beside, epilogue=epilogue,
-        formed=formed, ranges=ranges)
+        formed=formed, ranges=ranges, slots=slots)
 
 
 def _tgmm_family(tiles: Tiles, lhs, rhs, exact_sums: bool, parts: tuple) -> tuple:
@@ -244,18 +244,23 @@ def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prolo
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,
-                      block_k: int, origin: int) -> tuple:
+                      block_k: int, origin: int, interpret: bool, family: mosaic.Family) -> tuple:
     """Dew: `tgmm`'s rows (`lhs`, its cotangent and those `beside` it) padded to whole `multiple`s, an
-    operand a table gathers as it came, and each table extended to every entry a step reads past the last
-    group's end within the table's extent: `(lhs, rhs, beside, tables)`."""
+    operand a table gathers as it came, and each table as its launch on `family` reads it
+    (`mosaic_gpu._row_table`: but where its loads read a step's entries within it, extended to every entry a
+    step reads past the last group's end within the table's extent) and each one's entries' divisor
+    (`rings.Rows.slots`): `(lhs, rhs, beside, tables, slots)`."""
     lhs, rhs = (rows_padded(operand, row_axis, multiple) if table is None else operand
                 for operand, table in zip(operands, tables, strict=True))
     tables = tuple(
         None if table is None else _row_table(table, operand.shape[row_axis],
                                               axes.whole(table.shape[0], math.lcm(8, block_k))
-                                              + (block_k if origin < block_k else 0))
+                                              + (block_k if origin < block_k else 0),
+                                              interpret=interpret, family=family, least=block_k)
         for operand, table in zip((lhs, rhs), tables, strict=True))
-    return lhs, rhs, tuple(rows_padded(operand, row_axis, multiple) for operand in beside), tables
+    slots = tuple(1 if table is None else table.slots for table in tables)
+    tables = tuple(None if table is None else table.table for table in tables)
+    return lhs, rhs, tuple(rows_padded(operand, row_axis, multiple) for operand in beside), tables, slots
 
 
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
@@ -416,13 +421,14 @@ def _tgmm_declared(lhs, rhs, groups, shape: tuple[int, int, int], dtype, k_major
 
 @tuning.lowered_once(('shape', 'tiles', 'out_dtype', 'multiprocessors', 'interpret', 'prologue',
                       'prologue_axes', 'exact_sums', 'walk', 'origin', 'tail', 'k_major', 'unstaged',
-                      'registers', 'shared', 'stated', 'beside', 'epilogue', 'formed', 'ranges'))
+                      'registers', 'shared', 'stated', 'beside', 'epilogue', 'formed', 'ranges', 'slots'))
 def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_dtype, formed=None,
                    multiprocessors: int, interpret, prologue, prologue_operands: tuple, prologue_axes: tuple,
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False, ranges: int = 1,
                    step_scales=None, mx_scales=None, unstaged: bool = False, registers: int | None = None,
                    shared: int | None = None, stated: int | None = None, beside: Beside | None = None,
-                   beside_operands: tuple = (), epilogue=None) -> jax.Array | tuple[jax.Array, ...]:
+                   beside_operands: tuple = (), epilogue=None,
+                   slots=(1, 1)) -> jax.Array | tuple[jax.Array, ...]:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its depth share by all
     the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its family's bundle
     (`family_of`), its streams running across the persistent loop's tiles where the family streams so. Each
@@ -436,7 +442,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     `shape` its unpadded rows' and output's extents; `stated`, the steps every tile walks, stated to its
     schedule (`tgmm_stated`: a dense call's, or a split's alike runs'); `beside`, cotangents side by side,
     `beside_operands` past `rhs`; `mx_scales`, block scales its products read; `epilogue`, each tile stored
-    through it, `formed` its operands' parts (`tgmm`'s)."""
+    through it, `formed` its operands' parts, `slots` its tables' entries' divisors (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     rewritten = rewrites(family, k_major, unstaged)
@@ -461,12 +467,11 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
             typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides, ranged=(ranges, m))
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
-            _tgmm_scheduled, groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem),
-            operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
-            tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
-            k_major=k_major, scale_gmems=scale_gmems, mx_gmems=mx_gmems, table_gmems=table_gmems,
-            origin=origin, dense_steps=stated,
-            beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)), parts=parts)
+            _tgmm_scheduled, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)),
+            groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem), prologue_axes=prologue_axes,
+            operands=(lhs_gmem, rhs_gmem, side_gmems), interpreted=bool(interpret), scale_gmems=scale_gmems,
+            table_gmems=table_gmems, dense_steps=stated, mx_gmems=mx_gmems, table_slots=slots, origin=origin,
+            k_major=k_major, stepped=stepped, programs=pairs, tiles=tiles, parts=parts, tail=tail, grid=grid)
 
         def scope(fixed_smems, fixed_barriers, parted, *meeting, streams):
             halves = meeting[0] if meeting else None
@@ -782,7 +787,8 @@ def _tgmm_gathered(tables: tuple, blocks: dict, interpret: bool) -> dict:
 def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail | None, programs: int,
                     grid: tuple, tiles: Tiles, stepped: tuple, prologue_axes: tuple,
                     interpreted: bool, origin: int, k_major: bool = False, scale_gmems=None,
-                    mx_gmems=None, table_gmems: tuple = (None, None), dense_steps: int | None = None,
+                    mx_gmems=None, table_gmems: tuple = (None, None), table_slots: tuple = (1, 1),
+                    dense_steps: int | None = None,
                     beside: tuple | None = None, parts: tuple[int, int] | None = None) -> tuple:
     """Dew: a streamed kernel gradient's tile at the persistent walk's `index` (`mosaic.Family.persist`'s
     schedule): whether its program walks any of its rows, how many steps, its streams' views (step `j` its
@@ -791,7 +797,8 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     program and its group's first step's first row (a multiple of `origin`, `boundaries.step_origin`).
     `groups` are the group sizes', block counts', first blocks' and walking order's references, `operands` the
     rows', cotangent's and side operands', and `table_gmems` each operand's gather table (a gathered operand's
-    step its rows at the table's entries, `rings.Rows` of one row). A dense call's one group (`dense_steps`,
+    step its rows at the table's entries, `rings.Rows` of one row, each entry's its quotient by that table's
+    `table_slots`). A dense call's one group (`dense_steps`,
     its steps) starts at row 0 and walks every tile's steps, stated, so its walk's trips are known
     (`mosaic_sm80._Walk.rotates`: its ring's slots constants), the walk's as priced (`pricing.tgmm_walk`).
     `beside`, cotangents side by side and their refs, the first `rhs`'s: a column tile reads its own's;
@@ -834,8 +841,8 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
         # A step's one row of scales: a rows-contiguous call's steps are whole steps of its rows.
         return first // tiles.block_k + j, 0
 
-    def gathered_rows(table, block):
-        return lambda j: rings.Rows(table, first + j * tiles.block_k, (block,), 1)
+    def gathered_rows(table, block, slots):
+        return lambda j: rings.Rows(table, first + j * tiles.block_k, (block,), 1, slots=slots)
 
     # A pair's step: both CTAs' blocks of an operand, each CTA loading its own along the features
     # (`rings.Paired`, as `gmm`'s pair views its operands): their minor axis, a rows-contiguous call's major.
@@ -854,10 +861,10 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
              # A gathered operand's block this program's own, as its view's extent (`depth`, `columns`: a
              # pair's program's half of the pair's rows).
              {name: (gmem.at[:, extent], row_block) if table is None
-              else (gmem, gathered_rows(table, extent.start // width_of))
-              for name, gmem, table, extent, width_of in zip(('ring_0', 'ring_1'), (lhs_gmem, rhs_gmem),
-                                                             table_gmems, (depth, columns),
-                                                             (tiles.block_m, width), strict=True)})
+              else (gmem, gathered_rows(table, extent.start // width_of, slots))
+              for name, gmem, table, slots, extent, width_of in zip(
+                  ('ring_0', 'ring_1'), (lhs_gmem, rhs_gmem), table_gmems, table_slots, (depth, columns),
+                  (tiles.block_m, width), strict=True)})
     if beside is not None:
         # Cotangents side by side (`Beside.stepped`): the column tile's own cotangent's block.
         side_by_side, cotangent_gmems = beside
