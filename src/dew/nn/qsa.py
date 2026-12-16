@@ -148,10 +148,11 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     validity (`KeyBits.documented`), the prefix's keys of other documents and invalid ones cleared, so the
     attention's walks read no ids beside them; and its causality, each window complete before the query and
     its prefix ending at it, so they read the words as written (`KeyBits.bounded`). Named for every rung to
-    keep (`dew.nn.residuals.SELECTION`) while they hold at most `kept` bytes (its caller's layer input, which
-    every rung saves): integers no derivative reads, so a backward replays none of the indexer; past them (a
-    long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms
-    them again."""
+    keep (`dew.nn.residuals.SELECTION`) while its keys' bits hold at most `kept` bytes (its caller's layer
+    input, which every rung saves), the one word past them `bits_words` appends riding along so its walks
+    take them with no pad copy: integers no derivative reads, so a backward replays none of the indexer; past
+    them (a long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and
+    forms them again."""
     from .block_sparse import window_runs
 
     batch, length = query.shape[:2]
