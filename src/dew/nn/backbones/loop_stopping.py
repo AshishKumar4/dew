@@ -441,13 +441,13 @@ def sown_switch(index, branches, module, *operands):
     its outputs, returns the last's outputs there, zero, of the shapes the last branch traced to. A skipped
     pass's sows are zero; a reader weighs them by the count it gave (`looping.run_loop`'s `passes`). Each
     branch draws from the call's streams as it would in the
-    switch's place (`_Draws`): a held pass's dropout masks are the ones its run would draw, the masks of a
+    switch's place (`Draws`): a held pass's dropout masks are the ones its run would draw, the masks of a
     loop that runs every pass; draws after the switch come after the furthest branch's."""
     count = len(branches)
 
     def transform(*parts):
         functions, (scope, index, *operands) = parts[:count], parts[count:]
-        draws = _Draws(scope)
+        draws = Draws(scope)
 
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
             def branch(function, *operands):
@@ -480,7 +480,7 @@ def sown_switch(index, branches, module, *operands):
     return lift_direct_transform(transform, tuple(branches), module, index, *operands)
 
 
-class _Draws:
+class Draws:
     """The draws from a call's streams of the scopes a switch lifts (`Scope.rng_counters`: Flax counts each
     scope's draws by stream in a tree beside its children's, which every scope it lifts shares), so each
     branch draws as it would alone: Flax traces a switch's branches one after another on one count, each
@@ -508,7 +508,7 @@ class _Draws:
 
 
 def _recounted(tree: dict, counts: dict):
-    """`tree` (a scope's draw counts, `_Draws`) set in place to `counts` (by path), each count it lacks
+    """`tree` (a scope's draw counts, `Draws`) set in place to `counts` (by path), each count it lacks
     zero (a child scope a branch first made, which Flax counts from zero), so every live scope sharing the
     tree reads them."""
     for path in flatten_dict(tree).keys() | counts.keys():

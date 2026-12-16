@@ -56,7 +56,6 @@ from ..sharding import (
     pipeline_stage,
     pipeline_stages,
     scanned_run,
-    stored_at,
     tied_at_layer,
     weights_apart,
     with_stacked_axes,
@@ -75,7 +74,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
-from .spanned import in_recomputed_pass, spanned_run
+from .spanned import applied_in_place, in_recomputed_pass, spanned_run
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -1170,28 +1169,28 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     # are, which the layer's call takes as the ordinary scan's does.
     updated = {"params", in_backward.MASTERS, in_backward.NORMS, *current.moments}
     constants = {name: tree for name, tree in held.items() if name not in updated}
-    alone = run.clone(parent=None)
 
-    def applied(weights_i, carry, own, metadata, held):
-        key, constants_i = own
-        rngs = None if key is None else {"dropout": key}
-        # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`, the layers from `first` of its `period`), under what the model's own
-        # context held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies
-        # each layer again after that context closed.
-        with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
-              ambient_as(held)):
-            return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
-                               kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
+    def updating(apply):
+        def applied(weights_i, carry, own, metadata, held):
+            key, constants_i = own
+            # Applied over its own row in the run's own scope (`spanned.applied_in_place`), at its layers
+            # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
+            # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
+            # layer again after that context closed.
+            with scanned_remat(), scanned_run(run.path, first, period), ambient_as(held):
+                return apply({"params": weights_i, **constants_i}, key, carry, train=True, decode=False,
+                             kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
-    layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
-        fixed_remat(applied),
-        policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)), prevent_cse=False)
+        layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
+            fixed_remat(applied),
+            policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)),
+            prevent_cse=False)
+        return in_backward.scanned_run(
+            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
+            {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
+            (keys, constants), (attention_metadata, ambient()))
 
-    return in_backward.scanned_run(
-        (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
-        {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-        (keys, constants), (attention_metadata, ambient()))
+    return applied_in_place(run, updating, sowing=False)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],

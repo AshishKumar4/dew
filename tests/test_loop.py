@@ -1631,6 +1631,45 @@ def _spanned_step(rung=None, *, reads: bool = True, **loop):
     return tree["params"], loss
 
 
+@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
+    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
+    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
+    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
+    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
+    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
+    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115): its layers
+    now apply in the run's own scope (`spanned.applied_in_place`)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
+    ids = tokens(jax.random.key(3), length=8)
+    variables = model.init(jax.random.key(0), ids)
+
+    def met(*collections) -> set:
+        if watcher == "a watch":
+            with watching(("layers_*/mlp",)):
+                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
+            return {jax.tree_util.keystr(path)
+                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
+        paths = set()
+
+        def seen(call, args, kwargs, context):
+            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
+                paths.add(context.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(seen):
+            model.apply(variables, ids, train=True, mutable=list(collections))
+        return paths
+
+    scoped = met("intermediates")
+    assert scoped and met() == scoped, (met(), scoped)
+
+
 @pytest.mark.parametrize("loop", [{}, {"backprop_steps": 1}], ids=["every pass", "a window"])
 def test_a_recomputed_passs_spans_run_their_sub_blocks_forward_once(loop):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`) and read their
