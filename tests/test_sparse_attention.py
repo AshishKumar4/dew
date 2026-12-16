@@ -322,11 +322,13 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
-def _launched_on_meshes(fn, args, target: str) -> tuple[list[int], list[int]]:
-    """`fn`'s launches (custom calls of `target`, its program's one kernel) lowered for B300s, each argument
-    replicated: their count on two devices whose Auto data axis splits its rows (each argument's), on two
-    whose tensor axis splits a layer's heads, and on four of an Explicit tensor axis beside two Auto data
-    replicas; and on the four, each launch's first operand's leading dimension, the rows a device holds."""
+def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int]]:
+    """`fn`'s launches (custom calls of `target`, its program's one kernel) of the arguments `args_of(rows)`
+    builds, lowered for B300s: their count on two devices whose Auto data axis splits the rows (two of
+    them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and each
+    launch's first operand's leading dimension, the rows a device holds, on four of Auto data replicas beside
+    an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis splitting the batch
+    (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s)."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
@@ -338,19 +340,23 @@ def _launched_on_meshes(fn, args, target: str) -> tuple[list[int], list[int]]:
     def launches(lowered) -> list:
         return [call for call in custom_calls(lowered) if call.target == target]
 
+    args = args_of(2)
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
     heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
-    mixed = Mesh(np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2), ("data", "tensor"),
-                 axis_types=(AxisType.Auto, AxisType.Explicit))
-    whole = NamedSharding(mixed, PartitionSpec())
+    devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
+    rows = []
     with nn.logical_axis_rules(DEFAULT_RULES):
         counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
-        # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
-        # alone, which names no device to lower for.
-        with compiling_for("sm103", mixed), jax.set_mesh(mixed):
-            lowered = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
-                                          for arg in args)).lower()
-    return counts, [call.operands[0][0] for call in launches(lowered)]
+        for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
+            mixed = Mesh(devices, ("data", axis), axis_types=(AxisType.Auto, AxisType.Explicit))
+            # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
+            # alone, which names no device to lower for.
+            with compiling_for("sm103", mixed), jax.set_mesh(mixed):
+                lowered = jax.jit(fn).trace(*(
+                    jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
+                    for arg in args_of(batch))).lower()
+            rows += [call.operands[0][0] for call in launches(lowered)]
+    return counts, rows
 
 
 @COMPILES_ON_CPU
@@ -368,10 +374,14 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
-    rows, queries, entries = 2, 4096, 1024
-    args = (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
-            *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
-                                                                     (rows, queries))))
+    queries, entries = 4096, 1024
+
+    def selection(rows):
+        return (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
+                *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
+                                                                         (rows, queries))))
+
+    args = selection(2)
 
     def packed(chosen, groups, own, docs):
         return selected_bits(chosen, groups, own, (docs, docs)).words
@@ -379,8 +389,8 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
-    # One launch a device, each of the mixed mesh's on its replica's one batch row of the two.
-    assert _launched_on_meshes(packed, args, TRITON_TARGET) == ([1, 1], [1])
+    # One launch a device, each of the mixed meshes' on a device's one batch row.
+    assert _launched_on_meshes(packed, selection, TRITON_TARGET) == ([1, 1], [1, 1])
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
@@ -529,9 +539,11 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
     if entries == 8192:
-        # One launch a device, each of the mixed mesh's on its replica's 512 rows (a batch row's queries).
-        launched = _launched_on_meshes(chosen, (scores, keep), assembled.MOSAIC_TARGET.decode())
-        assert launched == ([1, 1], [512]), launched
+        # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
+        launched = _launched_on_meshes(chosen, lambda rows: tuple(
+            jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
+            assembled.MOSAIC_TARGET.decode())
+        assert launched == ([1, 1], [512, 512]), launched
 
 
 @pytest.mark.mesh(devices=4)

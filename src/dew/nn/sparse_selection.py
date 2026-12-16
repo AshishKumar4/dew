@@ -365,9 +365,14 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     trip).
     `documents`, the queries' and keys' ids `([B, Q], [B, K])` where given, the call's own documents and
     validity (`KeyBits.documented`): a key's bit set for the queries of its id alone, a key of id 0 none's.
-    Each row by its own (`row_shards`); no gradient."""
+    On a GPU whose Pallas Triton runs, a launch of its own on each shard of the selection's rows, the one map
+    over them (`_packed_on_shards`); elsewhere XLA's, each row by its own (`row_shards`). No gradient."""
+    documented = documents is not None
+    if chosen.shape[-1] and generation.triton_runs():
+        return KeyBits(jax.lax.stop_gradient(_packed_on_shards(chosen, groups, own, documents)),
+                       documented=documented)
     held = (chosen, groups) if own is None else (chosen, groups, own)
-    if documents is None:
+    if not documented:
         return KeyBits(row_shards(_row_selected_bits, *held))
 
     def unowned(chosen, groups, query_ids, key_ids):
@@ -376,6 +381,18 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
     return KeyBits(row_shards(unowned if own is None else _row_selected_bits, *held, *documents),
                    documented=True)
+
+
+def _laid_keys(values, rows: int, fill: int) -> jax.Array:
+    """Each key's `values` `[B, K]` (or one row every row shares) as the words the template's walks read lay
+    the keys (`bits_words`: `32 W` of them, the last word past every key's `fill`), int32 `[rows, 32 W]`: its
+    kernels take the words as written, no pad of them between."""
+    from dew.nn.kernels.templates.attention import bits_words
+
+    keys = values.shape[-1]
+    padded = jnp.pad(values.astype(jnp.int32), ((0, 0), (0, 32 * bits_words(keys) - keys)),
+                     constant_values=fill)
+    return jnp.broadcast_to(padded, (rows, padded.shape[-1]))
 
 
 def _rows_of(array) -> P:
@@ -396,13 +413,16 @@ def _rows_of(array) -> P:
     return P(*(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows))
 
 
-def _packed_on_shards(chosen, entry, own, documents):
-    """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes are active, its batch
-    and queries split as they lie (`_rows_of`), the keys' entries and ids whole on each (every query
-    reads every key's); the call's own arrays where none is."""
+def _packed_on_shards(chosen, groups, own, documents):
+    """`packed_bits` of a selection (`selected_bits`' operands) on each shard of its rows where a mesh's
+    automatic axes are active, its batch and queries split as they lie on Explicit and Auto axes alike
+    (`_rows_of`), the one map over them, the keys' entries and ids whole on each (every query reads every
+    key's); the call's own arrays where none is."""
     from dew.nn.kernels.packed_bits import packed_bits
 
-    operands = (chosen, entry, *(() if own is None else (own,)), *(documents or ()))
+    rows = chosen.shape[0]
+    ids = () if documents is None else (documents[0], _laid_keys(documents[1], rows, 0))
+    operands = (chosen, _laid_keys(groups, rows, -1), *(() if own is None else (own,)), *ids)
 
     def local(chosen, entry, *rest):
         mine, ids = (None, rest) if own is None else (rest[0], rest[1:])
@@ -418,21 +438,10 @@ def _packed_on_shards(chosen, entry, own, documents):
 
 
 def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
-    from dew.nn.kernels.templates.attention import bits_words
-
     rows, queries, entries = chosen.shape
-    keys = groups.shape[-1]
-    # The words the template's walks read, the last past every key none's (`bits_words`): its kernels take
-    # them as written, no pad of them between.
-    words = bits_words(keys)
+    entry = _laid_keys(groups, rows, -1)
+    words = entry.shape[-1] // 32
     places = jnp.arange(32 * words, dtype=jnp.int32)
-    entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
-    if entries and generation.triton_runs():
-        # A GPU's packing its own launch's, its words written where the walks read them (`packed_bits`), on
-        # each shard of the rows where a mesh's automatic axes are active (`_packed_on_shards`).
-        documents = None if query_ids is None or key_ids is None else (
-            query_ids, jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys))))
-        return jax.lax.stop_gradient(_packed_on_shards(chosen, entry, own, documents))
     named = (entry >= 0) & (entry < entries)
     # Each query's choices read along its own row of the selection (`[Q, T]`, an entry's neighbours
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks
@@ -448,7 +457,7 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
         at = places[None, None, :]
         seen = seen | ((at >= own[..., 0, None]) & (at < own[..., 1, None]))
     if query_ids is not None and key_ids is not None:
-        ids = jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)))[:, None, :]
+        ids = _laid_keys(key_ids, rows, 0)[:, None, :]
         seen = seen & (ids == query_ids.astype(jnp.int32)[..., None]) & (ids != 0)
     bit = jax.lax.shift_left(jnp.uint32(1), (places % 32).astype(jnp.uint32))
     # The bits of a word's keys are distinct powers of two: their sum is their or.
