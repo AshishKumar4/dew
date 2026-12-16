@@ -385,8 +385,8 @@ class GpuTarget:
 
     @property
     def gather_latency(self) -> tuple[float, float] | None:
-        """A TMA gather4's fixed seconds and seconds a row on this die at its clock (`Clocked.gather`);
-        None where unmeasured."""
+        """A TMA gather4's fixed seconds and seconds an instruction on one multiprocessor of this die at
+        its clock (`Clocked.gather`); None where unmeasured."""
         return self.clocks.gather
 
     @property

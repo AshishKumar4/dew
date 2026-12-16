@@ -219,7 +219,8 @@ pub struct Clocked {
     pub fence: Option<(f64, f64)>,
     pub store: Option<(f64, f64)>,
     pub store_reduce: Option<(f64, f64)>,
-    /// A TMA `gather4`'s fixed seconds and seconds a row; None where unmeasured.
+    /// A TMA `gather4`'s fixed seconds and seconds an instruction on one multiprocessor; None where
+    /// unmeasured.
     pub gather: Option<(f64, f64)>,
 }
 
