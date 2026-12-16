@@ -41,6 +41,7 @@ from dew.nn.kernels.templates import (
     product,
     report,
     resources,
+    sass,
     swizzling,
 )
 from dew.nn.kernels.templates.bodies import role_waited
@@ -103,7 +104,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     counting = None if model is None else model.counting(took)
     return checked(built if interpret else emission.costed(built, cost, counting), name or family,
                    compiled.min_blocks_per_sm, model_flops, moves=model is None or model.moves,
-                   out_type=out_type)
+                   out_type=out_type, took=took)
 
 
 def model_declared(model_flops: int | None) -> dict[str, str]:
@@ -113,9 +114,11 @@ def model_declared(model_flops: int | None) -> dict[str, str]:
 
 
 def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | None = None, *,
-            moves: bool = True, out_type=None) -> Callable:
+            moves: bool = True, out_type=None, took: str | None = None) -> Callable:
     """Keep the call's metadata and role budget with its launch. In-place updates of two
-    equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180)."""
+    equal zero refs need a single stacked buffer so XLA cannot alias the outputs (row 3180). The roles its
+    schedule moves registers for (`bodies.MOVED`) are its kernel's, by its traced name `took`
+    (`sass.moved_roles`)."""
     declared = model_declared(model_flops)
 
     def launch(*operands):
@@ -127,8 +130,13 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
                              "into one ref (`stacked.zeros`)")
         stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
         metadata = set_xla_metadata(**stated) if stated else contextlib.nullcontext()
-        with metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves):
-            return built(*operands)
+        moved: dict[int, set[str]] = {}
+        with (metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves),
+              _records.scoped(bodies.MOVED, moved)):
+            made = built(*operands)
+        if moved and took is not None:
+            sass.moved_roles(took, moved)
+        return made
 
     return launch
 

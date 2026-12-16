@@ -685,6 +685,29 @@ def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, h
 
 
 @COMPILES_ON_CPU
+def test_the_fused_pairs_machine_code_names_each_register_move_by_its_role():
+    """A width-128 training backward fused over a pair of CTAs at its derived budgets on a B200: its compute
+    warpgroups raised to 152, its dQ reader dropped to 72 below the entry share and its lowered warpgroup
+    (its issuer's) at the entry's 128. Its kernel's machine code names each move by the role its schedule
+    moves to that count (`sass.roles_moved`): its lowered warpgroup's 128 and its raised roles' most, 152
+    (`Binary.decreased`, `raised`), never by the way it moves, which took the reader's drop for the
+    producer's and laid a spill in the issuer's code to the consumers' ladder (row 16946)."""
+    from kernel_compile import compile_mosaic_kernels
+    from test_attention_mosaic_compile import _fast_backward_case
+
+    tokens = 512
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    query, key = _sd(1, tokens, 4, 128), _sd(1, tokens, 2, 128)
+    offered = _paired_offer(query, key, lambda: spans, "sm100", fused=True)
+    with generation.assumed("sm100"):
+        case = _fast_backward_case("paired-fused-d128-derived", query, key, spans,
+                                   _abstract_residuals(query.shape), offered)
+        (found,) = compile_mosaic_kernels([case], "sm100")
+    paired = [kernel for kernel in found["kernels"] if 72 in (kernel["moved"] or ())]
+    assert [(kernel["decreased"], kernel["raised"]) for kernel in paired] == [(128, 152)], found["kernels"]
+
+
+@COMPILES_ON_CPU
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 @pytest.mark.parametrize("rung", ["reader", "none"])
 def test_the_fused_paired_keys_walk_compiles_spill_free_on_blackwell(target, rung):
