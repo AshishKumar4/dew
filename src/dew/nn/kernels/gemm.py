@@ -97,6 +97,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
 from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -2202,9 +2203,11 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
     names a product's matrix's depth and its bytes pay, one walk of its terms joined along it (row 16795)."""
     left, right = _bf16_parts(lhs, counts[0]), _bf16_parts(rhs, counts[1])
     pairs = terms(*counts)
-    # Joined, a part is written and read once a term takes it; a launch a term writes its `outputs` entries'
+    # Joined, a part is written and read once a term takes it, past the parts a split writes anyway (a lone
+    # part the operand itself, written by none: a bf16 row's); a launch a term writes its `outputs` entries'
     # fp32 sums and reads them back but the first's (256 deep into 2048 columns: the output six times over).
-    repeated = 2 * ((len(pairs) - counts[0]) * lhs.size + (len(pairs) - counts[1]) * rhs.size)
+    split = [0 if count == 1 else count for count in counts]
+    repeated = 2 * ((len(pairs) - split[0]) * lhs.size + (len(pairs) - split[1]) * rhs.size)
     if depth_axis is not None and repeated < 8 * (len(pairs) - 1) * outputs:
         return product(jnp.concatenate([left[a] for a, _ in pairs], axis=1),
                        jnp.concatenate([right[b] for _, b in pairs], axis=depth_axis),
@@ -2230,10 +2233,9 @@ def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] 
     from dew.nn.kernels.gemm_route import part_counts
 
     counts = part_counts(lhs_dtype, rhs_dtype, precision)
-    if counts is None or arrived is None or not jnp.issubdtype(arrived, jnp.floating):
+    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
         return counts
-    held = jnp.promote_types(arrived, lhs_dtype) == jnp.dtype(lhs_dtype)
-    return (bf16_part_count(arrived), counts[1]) if held else counts
+    return bf16_part_count(arrived), counts[1]
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
