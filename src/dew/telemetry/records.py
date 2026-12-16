@@ -191,9 +191,11 @@ class CheckpointRequested:
 @dataclasses.dataclass(frozen=True)
 class CheckpointSkipped:
     """Step `step`'s save, which its directory had no room for past the room its recovery made, skipped
-    mid-run: the run trained on, its last known-good checkpoint as it was (`dew.checkpoints.Checkpoints`)."""
+    mid-run: the run trained on, its last known-good checkpoint as it was (`dew.checkpoints.Checkpoints`).
+    `needed` is the bytes the save still had to write when it failed."""
     directory: str
     step: int
+    needed: int
 
 
 @dataclasses.dataclass(frozen=True)

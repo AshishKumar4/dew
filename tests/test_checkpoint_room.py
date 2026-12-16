@@ -138,6 +138,22 @@ def test_a_save_short_of_room_is_sized_by_what_it_writes_not_by_a_stored_frozen_
     assert len(list((Path(directory) / "frozen").iterdir())) == 1
 
 
+def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write(tmp_path):
+    """A run whose first save fails with no space as it stores its mebibyte frozen base, before its own arrays:
+    the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the base and
+    the step's arrays, which a retry writes, not the base's alone; its next save stores the base and lands."""
+    tracker = RecordingTracker()
+    checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen", room=Stated(1 << 60),
+                         keep=10)
+    trainer = Trainer(Based(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                      tracker=tracker)
+    trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=1)
+    base = need({"w": jnp.ones((256, 1024), jnp.float32)})
+    (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
+    assert (skip.step, checkpoints.refused, checkpoints.committed()) == (1, [1], [2])
+    assert skip.needed > base, (skip.needed, base)
+
+
 def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tmp_path):
     """A run's last save refused for its quota (EDQUOT) while its filesystem states room to spare, as a
     quota leaves it: its wait for room is not ended by the stated room, which never grew, so within a

@@ -123,11 +123,12 @@ def settled(checkpoints: Checkpoints, failed: BaseException | None,
 
 def skip(checkpoints: Checkpoints, step: int, size: int, failed: BaseException,
          say: Callable[[str], None]) -> None:
-    """Step `step`'s save, `size` bytes, skipped for room (`Checkpoints.skipped`), said; raised where the
-    checkpoints' `faults` is "raise"."""
+    """Step `step`'s save, `size` bytes still to write, skipped for room (`Checkpoints.skipped`, its bytes in
+    `Checkpoints.needed`), said; raised where the checkpoints' `faults` is "raise"."""
     if checkpoints.faults == "raise":
         raise failed
     checkpoints.skipped.append(step)
+    checkpoints.needed[step] = size
     say(f"The checkpoint of step {step} finds {checkpoints.directory} full ({_free(checkpoints)} bytes free "
         f"of the {size} it needs): skipped, the last known-good step as it was, and the run trains on")
 

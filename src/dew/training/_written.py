@@ -97,7 +97,8 @@ def saved_checkpoint[L, E](
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
             for skipped in checkpoints.unsaid():
-                trainer._report(CheckpointSkipped(checkpoints.directory, skipped), step)
+                skip = CheckpointSkipped(checkpoints.directory, skipped, checkpoints.needed[skipped])
+                trainer._report(skip, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
         if local:

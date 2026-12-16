@@ -67,15 +67,16 @@ def wrapped(step: int) -> BaseException:
 
 
 class Quoted(Checkpoints):
-    """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`) where it would refuse the
-    step's arrays: past the save's count of the bytes it writes (`Checkpoints._writing`: the frozen
-    collections it stored anew and its payloads), before any of the step is written. Each refusal raises
-    `failure(step)` and keeps its step in `refused`, in order."""
+    """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`, `size` the bytes the save
+    still writes, `Checkpoints._writing`) where it would refuse a write: the step's arrays (`at="payload"`),
+    past the frozen collections it stores anew and before any of the step is written, or the first frozen
+    collection it stores anew (`at="frozen"`). Each refusal raises `failure(step)` and keeps its step in
+    `refused`, in order."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
-                 failure: Callable[[int], BaseException], **options):
+                 failure: Callable[[int], BaseException], *, at: str = "payload", **options):
         super().__init__(directory, **options)
-        self.refuses, self.failure = refuses, failure
+        self.refuses, self.failure, self.at = refuses, failure, at
         self.refused: list[int] = []
         self._saving = 0
 
@@ -83,8 +84,15 @@ class Quoted(Checkpoints):
         self._saving = step
         super().save(step, state, *args, **kwargs)
 
-    def _ranked(self, rankings, scores):
-        if self.refuses(self._saving, self._writing):
+    def _refused(self, at: str) -> None:
+        if self.at == at and self.refuses(self._saving, self._writing):
             self.refused.append(self._saving)
             raise self.failure(self._saving)
+
+    def _store(self, path, value, held_apart):
+        self._refused("frozen")
+        super()._store(path, value, held_apart)
+
+    def _ranked(self, rankings, scores):
+        self._refused("payload")
         return super()._ranked(rankings, scores)

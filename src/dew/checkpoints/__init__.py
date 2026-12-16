@@ -996,9 +996,10 @@ class Checkpoints:
         # reads the directory's room; `skipped` holds the steps whose saves were skipped, in order.
         self.faults, self.wait_seconds, self.room = faults, wait, room or Room()
         self.skipped: list[int] = []
+        self.needed: dict[int, int] = {}
         self._said = 0
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
-        # the bytes the save being made writes: its payloads' and the frozen collections it stores anew.
+        # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
         self._writing = 0
         self._rank_limits: dict[str, int] = {}
@@ -1458,7 +1459,7 @@ class Checkpoints:
         until the write lands: 12 bytes a parameter for fp32 Adam moments and EMA, 84 GB at 7B parameters, on
         hosts that keep the state there because device memory is short.
         """
-        # The bytes it writes, counted as it comes to write them (`_room.written` sizes room by them).
+        # The bytes it writes, counted before its first write (`_frozen`; `_room.written` sizes room by them).
         self._writing = 0
         if isinstance(state, Mapping):
             if (saved is not None or share is not None or weights_only or _laid != NOT_LAID
@@ -1467,6 +1468,7 @@ class Checkpoints:
                                  "weights-only split, rung, artifact, training record or rollout, "
                                  "which a train state's save records")
             snapshot = _Snapshot(_stored(dict(state)))
+            self._writing = need(snapshot.tree)
         else:
             snapshot = self._stage_item(step, state, saved, share, rollout, _laid, weights_only=weights_only)
         persistent = self._open()
@@ -1482,7 +1484,6 @@ class Checkpoints:
             held, frozen = self._frozen(snapshot.tree, _laid.held_apart)
             state_tree, deltas = _with_ema_deltas(held) if any(frozen.values()) else snapshot.encoded
             payloads = _in_payloads(state_tree, None if profiles is None else profiles[0])
-        self._writing += need(payloads)
         profile_metadata = None if profiles is None else {**_profile_record(profiles[1]),
                                                           'at': _named(profiles[0])}
         self._metadata = None
@@ -1637,22 +1638,27 @@ class Checkpoints:
                     path.rmtree()
         listed = root.exists() and jax.process_index() == 0
         stored = set(broadcast_from_process_zero([path.name for path in root.iterdir()] if listed else []))
-        written: set[str] = set()
-        for tree, values in held.items():
-            for name, value in values.items():
-                digest = digests[tree][name]
-                if digest not in written and digest not in stored:
-                    self._writing += need(value)
-                    with region("checkpoint.frozen"), ocp.Checkpointer(_handler()) as checkpointer:
-                        checkpointer.save(root / digest, args=ocp.args.PyTreeSave(
-                            value, save_args=save_args(value, held_apart)))
-                    written.add(digest)
+        anew = {digests[tree][name]: value for tree, values in held.items() for name, value in values.items()
+                if digests[tree][name] not in stored}
+        # What the save still writes, before its first write (`_room.written` sizes room by it): every leaf of
+        # the step but the collections held apart, and each of those the store lacks once, less each as it
+        # lands in the store.
+        apart = sum(need(value) for values in held.values() for value in values.values())
+        self._writing = need(state_tree) - apart + sum(need(value) for value in anew.values())
+        for digest, value in anew.items():
+            self._store(root / digest, value, held_apart)
+            self._writing -= need(value)
         kept_tree: Mapping[str, object] = state_tree
         for path, collections in trees.items():
             values = held[_named(path)]
             kept_tree = _with(kept_tree, path, {name: value for name, value in collections.items()
                                                 if name not in values})
         return kept_tree, digests
+
+    def _store(self, path: epath.Path, value: Mapping[str, object], held_apart: bool) -> None:
+        """One collection held apart written into the frozen store at `path` (`_frozen`)."""
+        with region("checkpoint.frozen"), ocp.Checkpointer(_handler()) as checkpointer:
+            checkpointer.save(path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart)))
 
     def _with_frozen(self, restored: dict, frozen: Mapping[str, Mapping[str, str]],
                      held: Mapping[str, Mapping] | None, *, on_host: bool = False) -> dict:
