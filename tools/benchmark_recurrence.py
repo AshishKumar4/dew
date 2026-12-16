@@ -54,6 +54,7 @@ import statistics
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -64,7 +65,8 @@ class Shape:
     """A model's recurrent layer at one row of `length` tokens: `kind` 'gdn' (a decay a head),
     'kda' (a decay a key dimension), 'ssd' (Mamba2's, `key_heads` its groups, `key_width` its state,
     `value_width` its head width), 'loglinear' (log-linear attention on Mamba2's backbone, its fields the
-    SSD's), 'lightning' (MiniMax's lightning attention: a decay a head, no delta rule, no write gate) or
+    SSD's), 'lightning' (MiniMax's lightning attention: a decay a head, no delta rule, no write gate),
+    'mamba3' (Mamba-3's SISO recurrence, its fields the SSD's: its state's key pairs turned a token) or
     'conv' (the short conv over the gated delta net's projection)."""
     kind: str
     key_heads: int
@@ -95,6 +97,9 @@ SHAPES = {
     # fla's LogLinearMamba2Config (Mamba2Config's defaults): hidden 2048, expand 2, heads of 64, state 128,
     # one group: 64 heads (row 1446).
     'log-linear-mamba2': Shape('loglinear', 1, 64, 128, 64),
+    # mamba_ssm's Mamba3 module defaults (modules/mamba3.py: d_state 128, expand 2, headdim 64, ngroups 1,
+    # rope_fraction 0.5, chunk_size 64, SISO) at Mamba2Config's hidden 2048: 64 heads (row 7940).
+    'mamba3-siso': Shape('mamba3', 1, 64, 128, 64),
     # tests/fixtures/hf/minimax-text-01/config.json: its lightning layers' 64 heads of 128 (M1's alike).
     'minimax-text-01-lightning': Shape('lightning', 64, 64, 128, 128),
     # Mamba-1 2.8B (mamba_ssm's mamba-2.8b: d_model 2560, expand 2, d_state 16): its selective scan over
@@ -107,10 +112,45 @@ ARMS = {'gdn': ('template', 'mosaic', 'hand', 'xla', 'fla', 'flashqla'),
         'kda': ('template', 'mosaic', 'hand', 'xla', 'fla'),
         'ssd': ('template', 'mosaic', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
         'loglinear': ('template', 'mosaic', 'xla', 'fla'), 'lightning': ('template', 'mosaic', 'xla', 'fla'),
+        'mamba3': ('template', 'mosaic', 'xla'),
         'selective': ('template', 'mosaic', 'xla', 'mamba_ssm')}
 
 JAX_ARMS = ('template', 'mosaic', 'hand', 'xla', 'native')
 """The arms `jax` mode runs (`jax_arms`), each on the shapes whose `ARMS` list it."""
+
+TORCH_ARMS = ('fla', 'flashqla', 'mamba_ssm')
+"""The arms `torch` mode runs (`torch_arm`), one a process, each on the shapes whose `ARMS` list it."""
+
+MODE_ARMS = {'jax': JAX_ARMS, 'torch': TORCH_ARMS}
+
+
+class Unselected(ValueError):
+    """A command whose shape and arm name no run (`selected`)."""
+
+
+def selected(mode: str, shape: str, arm: str | None) -> list[tuple[str, tuple[str, ...]]]:
+    """The shapes `mode` runs for `--shape shape` and `--arm arm`, each beside the arms it runs there: its
+    `ARMS` that are the mode's (`MODE_ARMS`), `arm` alone where one is named. Every shape for 'all', each
+    listing none of them left out; a command that runs none refused (`Unselected`), naming the valid
+    choices, before anything is imported or allocated: an unknown shape, torch mode without an arm, which
+    names one, an arm of the other mode (`jax --arm fla`, `torch --arm xla`), and a shape listing none of the
+    mode's arms or not the one named (`jax --shape mamba3-siso --arm hand`). Each ran nothing and exited 0."""
+    if shape != 'all' and shape not in SHAPES:
+        raise Unselected(f"no shape {shape!r}: one of {sorted(SHAPES)} or 'all'")
+    if mode == 'torch' and arm is None:
+        raise Unselected(f"torch mode names its arm: one of {list(TORCH_ARMS)}")
+    if arm is not None and arm not in MODE_ARMS[mode]:
+        raise Unselected(f"{mode} mode runs no arm {arm!r}: its arms are {list(MODE_ARMS[mode])}")
+    runs = []
+    for name in sorted(SHAPES) if shape == 'all' else [shape]:
+        valid = tuple(each for each in ARMS[SHAPES[name].kind] if each in MODE_ARMS[mode])
+        if arms := tuple(each for each in valid if arm in (None, each)):
+            runs.append((name, arms))
+        elif shape != 'all':
+            raise Unselected(f"{mode} mode runs no arm {arm!r} on {name}: its arms there are {list(valid)}")
+    if not runs:
+        raise Unselected(f"{mode} mode runs no arm {arm!r} on any shape")
+    return runs
 
 
 def flops(shape: Shape) -> float:
@@ -123,7 +163,7 @@ def flops(shape: Shape) -> float:
     if shape.kind == 'conv':
         channels = 2 * shape.key_heads * shape.key_width + shape.value_heads * shape.value_width
         return model.conv_flops(lengths, channels, channels, shape.taps, groups=channels)
-    if shape.kind in ('ssd', 'lightning'):
+    if shape.kind in ('ssd', 'lightning', 'mamba3'):
         return model.ssd_flops(lengths, shape.value_heads, shape.key_width, shape.value_width)
     if shape.kind == 'selective':
         # Each channel a head of one value column: its state's write and read, `4 D N` a token.
@@ -156,6 +196,18 @@ def operands(shape: Shape, seed: int = 0) -> dict[str, np.ndarray]:
                 'A': -np.exp(rng.uniform(0.0, np.log(16.0), (channels, state))).astype(np.float32),
                 'B': normal(batch, length, state), 'C': normal(batch, length, state), 'D': normal(channels),
                 'dy': normal(batch, length, channels)}
+    if shape.kind == 'mamba3':
+        # A rank a token (SISO): `x` `[B, S, 1, H, P]`, `B` and `C` `[B, S, 1, G, N]`, the trapezoid's
+        # `lambda` in (0, 1) and the angles' rates in (-pi, pi) over half the state's pairs (`theta`).
+        heads, groups, state = shape.value_heads, shape.key_heads, shape.key_width
+        return {'x': normal(batch, length, 1, heads, shape.value_width),
+                'dt': np.log1p(np.exp(normal(batch, length, heads) - 2.0)),
+                'A': -np.exp(rng.uniform(0.0, np.log(16.0), heads)).astype(np.float32),
+                'B': normal(batch, length, 1, groups, state), 'C': normal(batch, length, 1, groups, state),
+                'lam': 1 / (1 + np.exp(-normal(batch, length, heads))),
+                'theta': np.pi * np.tanh(normal(batch, length, groups, state // 4)),
+                'dy': normal(batch, length, 1, heads, shape.value_width),
+                'dfinal': normal(batch, heads, shape.value_width, state)}
     if shape.kind == 'ssd':
         heads, groups = shape.value_heads, shape.key_heads
         return {'x': normal(batch, length, heads, shape.value_width),
@@ -235,7 +287,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
         inputs, cotangents = (x, taps), given['dy'].astype(bf16)
     else:
         builder = {'ssd': _ssd_parts, 'loglinear': _loglinear_parts, 'lightning': _lightning_parts,
-                   'selective': _selective_parts}.get(shape.kind, _gated_parts)
+                   'mamba3': _mamba3_parts, 'selective': _selective_parts}.get(shape.kind, _gated_parts)
         inputs, template, hands, refusals, cotangents = builder(shape, given)
 
         def xla(*args):
@@ -325,6 +377,27 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
     return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16),)
 
 
+def _mamba3_parts(shape: Shape, given: dict) -> tuple:
+    """A Mamba-3 shape's (`_ssd_parts`'s): its recurrence as its layer calls it (`mamba3.chunk_mamba3`, its
+    state's key pairs turned a token, `Hooks.turns`), `x`, `B` and `C` in bf16 and the rest fp32, its output
+    (fp32, as the call returns it) and final state differentiated. No kernel of its own beside the
+    template's, which the delta rule's selector routes it to on a GPU (`recurrence_chunk.GATED_DELTA`), and
+    on a TPU the TPU's Pallas scan (`recurrence_chunk.TPU_PORT`), its automatic route there (row 7940)."""
+    import jax.numpy as jnp
+
+    from dew.nn.mixers.mamba3 import chunk_mamba3
+
+    bf16 = jnp.bfloat16
+    inputs = (given['x'].astype(bf16), given['dt'], given['A'], given['B'].astype(bf16),
+              given['C'].astype(bf16), given['lam'], given['theta'])
+
+    def template(x, dt, A, B, C, lam, theta):
+        out, carried = chunk_mamba3(x, dt, A, B, C, lam, theta, chunk_size=shape.chunk)
+        return out, carried.state
+
+    return inputs, template, {}, {}, (given['dy'], given['dfinal'])
+
+
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
     """A lightning shape's (`_ssd_parts`'s): no kernel of its own beside the template's, fla's port taking no
     form without the delta rule. Its decay a constant of the call, as the layer's slopes are
@@ -401,8 +474,6 @@ def forward_backward(fn):
 def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> list[dict]:
     """The JAX arm `only`'s times and peak memory on `shape`, forward and forward plus backward, its peak
     the process's after each (`_jax_peak`), which `main` gives the arm alone."""
-    import jax
-
     from dew.nn.kernels.options import program
     from dew.telemetry.benchmark import device_time
 
@@ -425,12 +496,15 @@ def jax_arms(name: str, shape: Shape, warmup: int, repeats: int, only: str) -> l
                 kept = [_named(call) for call in measured[warmup:]]
                 row[part] = statistics.fmean(sum(call.values()) for call in kept)
                 row[part.replace('_ms', '_kernels')] = _by_kernel(kept)
-            except (jax.errors.JaxRuntimeError, ValueError) as error:
-                # A TPU's out-of-memory a ValueError of the runtime's status (OpusLittleFish-2's v5e run of
-                # 11-29), the shape's row failed, not the process: any other ValueError a defect raised.
-                if isinstance(error, ValueError) and not str(error).startswith('RESOURCE_EXHAUSTED'):
-                    raise
-                row[part], row['error'] = None, _failure(error)
+            except Exception as error:
+                # Whatever a timed stage raised (an out-of-memory, a TPU's call of no kernel the device time
+                # reads, `NoKernels`), the arm's row keeps the stages it measured before and names the one
+                # that failed, which fails the run once every row is written (`main`), its traceback on the
+                # process's stderr: raised past the row, a measured forward went unwritten.
+                traceback.print_exc()
+                row.update({part: None, 'failed_stage': part, 'error': _failure(error)})
+                row[part.replace('_ms', '_peak_mb')] = _jax_peak()
+                break
             row[part.replace('_ms', '_peak_mb')] = _jax_peak()
     return rows
 
@@ -688,7 +762,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument('mode', choices=('jax', 'torch', 'row'))
     parser.add_argument('runs', nargs='?', help="row mode: the JSON lines the other modes wrote")
     parser.add_argument('--shape', default='all', help=f"one of {sorted(SHAPES)} or 'all'")
-    parser.add_argument('--arm', choices=('fla', 'flashqla', 'mamba_ssm', *JAX_ARMS),
+    parser.add_argument('--arm', choices=(*TORCH_ARMS, *JAX_ARMS),
                         help="torch mode's kernels; jax mode's one arm (else each in its own process)")
     parser.add_argument('--warmup', type=int, default=5)
     parser.add_argument('--repeats', type=int, default=20)
@@ -700,13 +774,16 @@ def main(argv: list[str] | None = None) -> None:
         rows = [json.loads(line) for line in Path(args.runs).read_text().splitlines() if line.strip()]
         print('\n'.join(markdown(rows, args.sha)))
         return
-    names = sorted(SHAPES) if args.shape == 'all' else [args.shape]
+    try:
+        runs = selected(args.mode, args.shape, args.arm)
+    except Unselected as refused:
+        parser.error(str(refused))
     failed = []
-    for name in names:
+    for name, arms in runs:
         shape = SHAPES[name] if args.length is None else dataclasses.replace(SHAPES[name], length=args.length)
         if args.mode == 'jax' and args.arm is None:
             # Every arm runs in its process however another ended; one ending without its row fails the run.
-            for arm in (arm for arm in ARMS[shape.kind] if arm in JAX_ARMS):
+            for arm in arms:
                 command = [sys.executable, __file__, 'jax', '--shape', name, '--arm', arm, '--warmup',
                            str(args.warmup), '--repeats', str(args.repeats), '--sha', args.sha,
                            *(['--out', args.out] if args.out else []),
@@ -720,10 +797,8 @@ def main(argv: list[str] | None = None) -> None:
             found = jax_arms(name, shape, args.warmup, args.repeats, args.arm)
             for row in found:
                 row['device'] = jax.devices()[0].device_kind
-        elif args.arm in ARMS[shape.kind]:
-            found = [torch_arm(name, shape, args.arm, args.warmup, args.repeats)]
         else:
-            continue
+            found = [torch_arm(name, shape, args.arm, args.warmup, args.repeats)]
         for row in found:
             row.update(time=time.time(), length=shape.length)
             line = json.dumps(row)

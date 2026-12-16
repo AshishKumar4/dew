@@ -882,7 +882,9 @@ def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes()
     (`take(100).repeat()`), then whole: what the compile holds of the first phase's places, to continue the
     second from, takes no more memory over ten million records than over ten thousand, one run of passes
     for them all (row 15589: a place apiece, ten million of them, built and sorted where the compile staged
-    the second phase)."""
+    the second phase). Both measured past a process's first compile, which reads once what every later one
+    reuses (`dew.data.plan._locked`, 1.8 MB of distributions' metadata), so a run of this test alone compares
+    what the steps take (row 17159: the larger count's compile came first, and held that read)."""
     rows = Memory(Indexed(1, 1000))
 
     def held(steps: int) -> int:
@@ -895,6 +897,7 @@ def test_a_prefix_read_pass_after_pass_is_continued_from_one_run_of_its_passes()
         finally:
             tracemalloc.stop()
 
+    held(1_000)
     assert held(1_000_000) < held(1_000) + 2**20
 
 

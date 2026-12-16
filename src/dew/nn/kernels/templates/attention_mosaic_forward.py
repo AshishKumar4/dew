@@ -92,7 +92,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     walk_held,
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters
-from dew.nn.kernels.templates.attention_mosaic_trig import has_trig
+from dew.nn.kernels.templates.attention_mosaic_trig import has_trig, prologue_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Side
 from dew.nn.kernels.templates.rings import Ref
@@ -234,13 +234,20 @@ def forward_stream_blocks(family: mosaic.Family, tiles: Tiles, width: int, value
     return blocks, keyed, hooked
 
 
+def released_barriers(family: mosaic.Family, consumers: int, *, prologue: bool) -> int:
+    """The barriers a placed walk's consumers release its issuer at, each once it forms its query's prologue
+    in place (`attention_mosaic_launch._query_ready`), past its loads' (`_forward_allocations`): one a
+    consumer, none where its consumers read the query themselves."""
+    return consumers if prologue and family.places_on_role else 0
+
+
 def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_width: int, dtype,
                          residuals: bool, stages: int, *, peaks: bool = False, out_dtype=None,
                          page: int | None = None, certified: bool = False, codes=None, parts: int = 1,
                          interpret: bool = False, params: tuple = (), in_key: bool = False,
-                         decides: bool = False, deferred: bool = False,
-                         short_query: bool = False) -> tuple[list, dict, list]:
-    """`(scoped, streams, after_walks)` allocations for a forward launch."""
+                         decides: bool = False, deferred: bool = False, short_query: bool = False,
+                         released: int = 0) -> tuple[list, dict, list]:
+    """`(scoped, streams, after_walks)` allocations for a forward launch (`released`, `released_barriers`)."""
     consumers, block_q, block_k = tiles.consumers, tiles.block_q, tiles.block_k
     q_swizzle = (_short_query_swizzle(family, parts * block_q, width, dtype) if short_query
                  else query_swizzle(family))
@@ -287,7 +294,8 @@ def _forward_allocations(family: mosaic.Family, tiles: Tiles, width: int, value_
         # The weights' way to the values' product where the family's warps split them (`Family.relaying`).
         scoped.append(family.staged_memory((consumers, *family.relay_shape(block_q, block_k)), dtype,
                                            family.relay_swizzle))
-    scoped += [family.load_barriers(consumers * parts),
+    # Each consumer's query loads' barriers, past them those its consumers release its issuer at.
+    scoped += [family.load_barriers(consumers * parts + released),
                turn_barriers(family, tiles, deferred=deferred, interpret=interpret)]
     if decides:
         # A decided walk's verdicts, a word a consumer, and their barrier (`after_walk.Decided`).
@@ -1073,7 +1081,10 @@ def _status_stored(family: mosaic.Family, spec: algebra.Forward, state: algebra.
     family.stored(tuple(map(family.as_row, status)), status_views, smem=row_smem)
 
 def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded, hooks: Hooks,
-              hooked: _Hooked, place: tuple, first, *, interpret: bool = False):
+              hooked: _Hooked, place: tuple, first, *, interpret: bool = False,
+              ready: Callable[[], None] | None = None):
+    # `ready`: where its issuer reads the query (a placed walk's), its release once its prologue is formed in
+    # place.
     family, block_q = program.family, program.tiles.block_q
     if program.parts == 1:
         family.loaded(((q_view, q_smem, q_loaded),))
@@ -1081,6 +1092,8 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
             assert program.query_program is not None, "query prologue must be staged before _prologued"
             _prologued(family, program.query_program, hooks, hooked.query, place, first, q_smem,
                        spec.prescale)
+            if ready is not None:
+                ready()
         elif spec.prescale != 1.0 and powered_in_kernel(
                 family, q_smem.dtype, has_query_mod=hooks.query.fn is not None, parts=program.parts):
             swizzle = query_swizzle(family)
@@ -1097,47 +1110,60 @@ def _query_of(program: _Program, spec: algebra.Forward, q_view, q_smem, q_loaded
 
 def _prologued(family: mosaic.Family, staged: tuple, hooks: Hooks, refs: tuple, place: tuple, first, q_smem,
                power: float) -> None:
-    """Apply staged query prologue in place on `q_smem`, then scale by `power`."""
+    """Apply staged query prologue in place on `q_smem`, then scale by `power`: in its family's register home
+    (`Issuer.prologue_home`), its staged rows (`prologue_rows`) at a time."""
     row, head = place[:2]
-    rows = q_smem.shape[0]
-    tile = family.tile_of(q_smem)
-
-    def loader(ref, kind: Kind) -> Callable[[], jax.Array]:
-        # Its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
-        if kind is Kind.HEAD:
-            return lambda: ref[head]
-        if kind is Kind.WIDTH:
-            return lambda: algebra.across(family.columns_of(ref.at[head if ref.shape[0] > 1 else 0]), tile)
-        if kind is Kind.OUTPUT:
-            return lambda: family.tile_of(
-                ref.at[row if ref.shape[0] > 1 else 0, pl.ds(first, rows), head if ref.shape[2] > 1 else 0])
-        shared_row, shared_head = shared_place(ref.shape, row, head)
-        return lambda: algebra.expand(
-            family.rows_of(ref.at[shared_row, shared_head, pl.ds(first, rows)]), tile)
-
-    loads = [loader(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
+    home, rows = family.prologue_home, prologue_rows(family, q_smem.shape[0])
     program, read = staged
     assert not has_trig(program.jaxpr), "unrewritten trigonometric op reached _prologued"
-    reads_positions = read[1]
-    positions = ((first + jnp.arange(rows, dtype=jnp.int32))[:, None] if reads_positions
-                 else jnp.zeros((rows, 1), jnp.int32))
-    taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
-    taken = taken.astype(q_smem.dtype)
-    family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), q_smem)
+    # Its chunks' stores published once, together (`Family.staged_together`), before any reader past them.
+    with family.staged_together():
+        _chunks_prologued(family, program, read, hooks, refs, (row, head), first, q_smem, rows, home, power)
+
+
+def _chunks_prologued(family: mosaic.Family, program, read, hooks: Hooks, refs: tuple, place: tuple, first,
+                      q_smem, rows: int, home, power: float) -> None:
+    row, head = place
+    for start in range(0, q_smem.shape[0], rows):
+        chunk = q_smem if rows == q_smem.shape[0] else q_smem.at[pl.ds(start, rows)]
+        at = first + start
+        tile = family.tile_of(chunk, home.layout)
+
+        def loader(ref, kind: Kind, at=at, tile=tile) -> Callable[[], jax.Array]:
+            # Its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
+            if kind is Kind.HEAD:
+                return lambda: ref[head]
+            if kind is Kind.WIDTH:
+                return lambda: algebra.across(
+                    family.columns_of(ref.at[head if ref.shape[0] > 1 else 0], home.column), tile)
+            if kind is Kind.OUTPUT:
+                return lambda: family.tile_of(
+                    ref.at[row if ref.shape[0] > 1 else 0, pl.ds(at, rows), head if ref.shape[2] > 1 else 0],
+                    home.layout)
+            shared_row, shared_head = shared_place(ref.shape, row, head)
+            return lambda: algebra.expand(
+                family.rows_of(ref.at[shared_row, shared_head, pl.ds(at, rows)], home.row), tile)
+
+        loads = [loader(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
+        positions = ((at + jnp.arange(rows, dtype=jnp.int32))[:, None] if read[1]
+                     else jnp.zeros((rows, 1), jnp.int32))
+        taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
+        taken = taken.astype(q_smem.dtype)
+        family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), chunk)
 
 
 def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored: Callable,
               q_smem, q_loaded, out_stage: Callable, row_smem, streams, views: dict, turn, streamed: tuple,
               first, spans: _Spans | None, hooked: _Hooked, place: tuple, *, hooks: Hooks, training: bool,
               anchors: tuple | None = None, interpret: bool, certified: tuple | None = None, kept=None,
-              relay=None, codes: _Codes | None = None, value_width: int,
-              first_at: Callable | None = None, decided: after_walk.Decided | None = None,
-              past_walks: Callable | None = None, segmented: bool = False, walking=None,
-              reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None, column_offset=None):
+              relay=None, codes: _Codes | None = None, value_width: int, first_at: Callable | None = None,
+              decided: after_walk.Decided | None = None, past_walks: Callable | None = None, walking=None,
+              segmented: bool = False, reach: tuple | None = None, pingpong: "mosaic.Turns | None" = None,
+              column_offset=None, ready: Callable[[], None] | None = None):
     """A consumer's query block walk (`algebra.plain_step` or anchored `training` step) over its streamed key
     tiles, storing outputs/residuals (`out_stage`, `row_smem`), optional certified steps (`certified`),
     in-place masked rows (`kept`), relayed weights (`relay`), quantized codes (`codes`), decided rescaling
-    (`decided`), persistent walks (`walking`, `reach`), and paired deferred turns (`pingpong`)."""
+    (`decided`), persistent walks (`walking`, `reach`), paired turns (`pingpong`), its issuer's `ready`."""
     row, head, _ = place
     family, tiles = program.family, program.tiles
     if relay is not None:
@@ -1146,7 +1172,8 @@ def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored
     lo, hi, whole, whole_run, tile = program.reach(first, spans, row)
     if reach is not None:
         lo, hi = reach
-    q = _query_of(program, spec, q_view, q_smem, q_loaded, hooks, hooked, place, first, interpret=interpret)
+    q = _query_of(program, spec, q_view, q_smem, q_loaded, hooks, hooked, place, first, interpret=interpret,
+                  ready=ready)
     # The weighted values' running sums live in the family's accumulator (`Family.walk`), from the initial
     # state's where there is one; the walk carries the maxima and denominators, the state's `acc` an empty
     # place the algebra passes through (`algebra.Keys.accumulate`), a constant no loop may carry.

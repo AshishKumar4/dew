@@ -15,7 +15,7 @@ from typing import BinaryIO, Protocol
 import grain.python as grain
 
 from dew.batch import Batch
-from dew.data.dataset import Closeable, Loading, Ranges
+from dew.data.dataset import Loading, Ranges, closed
 from dew.data.declared import Declared, Unmirrored, mirrored
 from dew.data.once import locked_cached_property
 from dew.data.storage import Store, local, on_gcs
@@ -322,8 +322,7 @@ class ArrayRecords:
     def close(self) -> None:
         self._shards.close()
         reader = ArrayRecords.reader.taken(self)
-        if isinstance(reader, Closeable):
-            reader.close()
+        closed(reader)
         for pin in self._pins:
             pin.close()
         self._pins.clear()

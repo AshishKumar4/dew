@@ -1008,6 +1008,35 @@ def test_a_gemm_prologue_holds_every_order(stated):
                           truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
+def _paired_draws(salt: int):
+    """`assert_drawn_contract`'s inputs of a gate's and an up's `(6, 16)` rows: their draws, their tangents
+    and a cotangent, each stream salted apart from `salt` on."""
+    def inputs(seed: int, scale: float) -> tuple:
+        (cotangent,) = normal_draw([salt + 2, seed], (6, 16))
+        return (normal_draw([salt, seed], (6, 16), (6, 16), scale=scale),
+                normal_draw([salt + 1, seed], (6, 16), (6, 16), scale=scale), cotangent)
+    return inputs
+
+
+def test_a_packed_products_formed_rows_hold_every_order():
+    """`gemm._FORMED_ROWS`: a formed prologue's rows as a packed matrix's product multiplies them (row
+    16680), the value its producer formed, its derivatives the prologue's of the rows and its side's rows at
+    every order; the prologue a SwiGLU (`activations.gated_hook`) of the gate's rows beside the up's."""
+    from dew.nn import activations
+
+    hook = activations.gated_hook("swiglu")
+
+    def formed(gate, up):
+        applied = jax.lax.stop_gradient(hook(gate, up))
+        return gemm._FORMED_ROWS(hook, jnp.dtype(jnp.float32), gate, (up,), applied)
+
+    def plain(gate, up):
+        return jax.nn.silu(gate) * up
+
+    assert_drawn_contract(formed, _paired_draws(16680), 1.0, "a packed product's formed rows",
+                          truth_fn=plain, plain_fn=plain, taking=BOUND_ORDERS)
+
+
 def test_a_fused_gemm_epilogue_holds_every_order():
     """`fused_gemm._declared`: its consumer's arithmetic, each call read through to its body as the fuser
     tiles it, its derivative the consumer's as written; the consumer a SwiGLU (`activations.gated_hook`)."""
@@ -1032,12 +1061,7 @@ def test_a_fused_gemm_epilogue_holds_every_order():
     def plain(gate, up):
         return jax.nn.silu(gate) * up
 
-    def inputs(seed: int, scale: float) -> tuple:
-        (cotangent,) = normal_draw([399, seed], (6, 16))
-        return (normal_draw([397, seed], (6, 16), (6, 16), scale=scale),
-                normal_draw([398, seed], (6, 16), (6, 16), scale=scale), cotangent)
-
-    assert_drawn_contract(epilogue, inputs, 1.0, "a fused GEMM epilogue", truth_fn=plain,
+    assert_drawn_contract(epilogue, _paired_draws(397), 1.0, "a fused GEMM epilogue", truth_fn=plain,
                           plain_fn=plain, taking=BOUND_ORDERS)
 
 
@@ -1259,6 +1283,75 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
                         plain_fn=plain, taking=BOUND_ORDERS)
 
 
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn"])
+def test_a_narrow_combined_grouped_gemms_rows_matrices_and_route_weights_take_their_gradients(dtype):
+    """A `combined.Combined` grouped gemm of bf16 or e4m3 rows and matrices at their own compute, its output
+    fp32. Its reverse weighs each slot's product against the forward's operand rows at the floor of their
+    dtypes (`combined.pulled`, `at_least_fp32`; row 17150: JAX's lattice, which promotes no 8-bit float,
+    raised). Its kernel gradient multiplies the fp32 cotangent by the rows weighed at that width
+    (`combined.Weighed`, row 17156: weighed and rounded to the rows' dtype first, the matrices' error 1.4
+    times the program's, a worst row 33 times at Check 1). Its value and its rows' and matrices' gradients
+    hold Check 1 against the program's own transpose. Its route weights' cotangent, each slot's
+    input-gradient row against its operand row (the program's: its token's cotangent against the slot's
+    product row, exact for narrow operands where the input gradient's fp32 rows are rounded: an fp32
+    association, no row saved, row 17150's ruling), holds the fp32 bound of its products' sum against
+    float64 (`assert_fp32_reduction_bound`), its slot sums as Dew's products sum
+    (`precision.widened_reduction`)."""
+    from reference_error import assert_fp32_reduction_bound
+
+    from dew.nn.kernels.combined import Combined
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    narrow, highest = jnp.dtype(dtype), jax.lax.Precision.HIGHEST
+    depth, width = 128, 64
+
+    def draw(seed):
+        rng = np.random.default_rng(17150 + seed)
+        return (jnp.asarray(rng.standard_normal((6, depth)), narrow),
+                jnp.asarray(rng.standard_normal((3, depth, width)) / 8, narrow),
+                jnp.asarray(rng.random((3, 2)), jnp.float32),
+                jnp.asarray(rng.standard_normal((3, width)), jnp.float32))
+
+    def combined(rows, matrices, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
+        return gemm.gemm(rows, matrices, sizes, compute=narrow, out_dtype=jnp.float32, interpret_on_cpu=True,
+                         scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+
+    def program(rows, matrices, weights, dtype):
+        groups = jnp.repeat(jnp.arange(3), np.asarray(sizes), total_repeat_length=6)
+        products = jnp.einsum("rd,rdw->rw", rows.astype(dtype), matrices.astype(dtype)[groups],
+                              precision=highest)
+        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, width), weights.astype(dtype))
+
+    def arm(product, leaves=3):
+        def run(rows, matrices, weights, dy):
+            out, pull = jax.vjp(product, rows, matrices, weights)
+            return out, *pull(dy)[:leaves]
+        return jax.jit(run)
+
+    def dew(*operands, leaves=2):
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            return arm(combined, leaves)(*operands)
+
+    def truth(rows, matrices, weights, dy, leaves=2):
+        wide = (operand.astype(jnp.float64) for operand in (rows, matrices, weights))
+        out, pull = jax.vjp(functools.partial(program, dtype=jnp.float64), *wide)
+        return out, *pull(dy.astype(jnp.float64))[:leaves]
+
+    assert_as_exact(dew, arm(functools.partial(program, dtype=jnp.float32), 2), draw,
+                    f"a combined grouped gemm of {dtype} rows", truth_fn=truth, seeds=8)
+    for seed in range(8):
+        operands = draw(seed)
+        weights = dew(*operands, leaves=3)[-1]
+        with jax.enable_x64(new_val=True):
+            wide = tuple(jnp.asarray(np.asarray(operand.astype(jnp.float32), np.float64))
+                         for operand in operands)
+            exact = truth(*wide, leaves=3)[-1]
+            magnitudes = truth(*(jnp.abs(operand) for operand in wide), leaves=3)[-1]
+        assert_fp32_reduction_bound(weights, exact, magnitudes, terms=depth * width)
+
+
 def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
     """A packed bank's grouped gemm (`NvFp4`, `gemm._packed_gemm`, through `templates.gemm.scattered`) given a
     `combined.Combined` holding an `initial` addend: each token's sum starts from it, as the combine of the
@@ -1277,6 +1370,35 @@ def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial(
     own = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32)
     np.testing.assert_array_equal(np.asarray(got), np.asarray(combined.weighted(
         own, inverse.reshape(3, 2), weights, initial)))
+
+
+def test_a_combined_grouped_gemms_wider_route_weights_take_their_cotangent_at_their_width():
+    """`gemm.gemm` of a `combined.Combined` scatter, its rows and matrices fp32 and its routes' weights fp64
+    (x64), pulled back through a jit: each route weight's cotangent sums its slots at the weights' width on
+    every platform's arm (`combined.pulled`: both its terms at that width, so a CPU's widened reduction, which
+    rounds a float32 term's sums back to float32, never takes them, where JAX refused the platform split's
+    unequal arms), exactly the plain formula's at integer draws."""
+    from dew.nn.kernels.combined import Combined
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    rng = np.random.default_rng(17151)
+    draws = [rng.integers(-3, 4, shape) for shape in ((6, 4), (3, 4, 5), (3, 2), (3, 5))]
+    groups = np.repeat(np.arange(3), np.asarray(sizes))
+    products = np.einsum("rd,rdw->rw", draws[0], draws[1][groups])
+    want = np.einsum("tkw,tw->tk", products[np.asarray(inverse)].reshape(3, 2, 5), draws[3])
+    with jax.enable_x64(new_val=True):
+        rows, matrices, cotangent = (jnp.asarray(draws[i], jnp.float32) for i in (0, 1, 3))
+        weights = jnp.asarray(draws[2], jnp.float64)
+
+        def combined(rows, matrices, weights):
+            scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
+            out = gemm.gemm(rows, matrices, sizes, out_dtype=jnp.float32,
+                            scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+            return jnp.vdot(out, cotangent)
+
+        got = jax.jit(jax.grad(combined, argnums=(0, 1, 2)))(rows, matrices, weights)[2]
+    np.testing.assert_array_equal(np.asarray(got), want)
 
 
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)

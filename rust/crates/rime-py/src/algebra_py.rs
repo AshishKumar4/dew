@@ -29,7 +29,7 @@ use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost};
 use rime_algebra::lag::{self, LagGraph, LagLiteralInfo, LagNode};
 use rime_algebra::pricing::{
     ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, ProductParamInfo,
-    RegionPriceSpec, plan_contraction_sums, product_work,
+    RegionPriceSpec, ShapedParamKind, plan_contraction_sums, product_work,
 };
 use rime_algebra::proofs::{
     self, Apart, DtypeInfo, Magnitude, NanGuardContext, NormTrack, SoftmaxTrack,
@@ -826,6 +826,27 @@ fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
             }
             _ => None,
         };
+        let shaped_kind = match d.get_item("shaped_kind")? {
+            Some(v) if !v.is_none() => {
+                let s: String = v.extract()?;
+                match s.as_str() {
+                    "broadcast_in_dim" => ShapedParamKind::BroadcastInDim,
+                    "transpose" => ShapedParamKind::Transpose,
+                    "reshape" => ShapedParamKind::Reshape,
+                    "squeeze" => ShapedParamKind::Squeeze,
+                    _ => ShapedParamKind::Other,
+                }
+            }
+            _ => ShapedParamKind::Other,
+        };
+        let shaped_dims: Vec<usize> = match d.get_item("shaped_dims")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
+        let shaped_axes: Vec<usize> = match d.get_item("shaped_axes")? {
+            Some(v) if !v.is_none() => v.extract()?,
+            _ => Vec::new(),
+        };
         out.push(ParamPriceInfo {
             prim_name,
             reduce_axes,
@@ -833,6 +854,9 @@ fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
             reduce_precision_bits,
             int_pow_exponent,
             product,
+            shaped_kind,
+            shaped_dims,
+            shaped_axes,
         });
     }
     Ok(out)
@@ -1093,6 +1117,8 @@ fn algebra_plan_contraction_sums<'py>(
     stable=false,
     forbid_derivation_markers=false,
     forms_kind=None,
+    literals=None,
+    expected_roots=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn algebra_price_traced_region<'py>(
@@ -1106,6 +1132,8 @@ fn algebra_price_traced_region<'py>(
     stable: bool,
     forbid_derivation_markers: bool,
     forms_kind: Option<&str>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
+    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let spec = build_price_spec(
         target,
@@ -1115,6 +1143,8 @@ fn algebra_price_traced_region<'py>(
         forms_kind,
         leaves,
         params,
+        literals,
+        expected_roots,
     )?;
     let (cost, work) = py
         .allow_threads(move || price_traced_region(&region_program, &spec, root_name.as_deref()))
@@ -1184,6 +1214,8 @@ fn build_price_spec(
     forms_kind: Option<&str>,
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
+    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
     Ok(RegionPriceSpec {
@@ -1194,6 +1226,8 @@ fn build_price_spec(
         forms_table: FormsTable::from_name(forms_kind),
         leaves: parse_leaves(leaves)?,
         params: parse_params(params)?,
+        literals,
+        expected_roots,
     })
 }
 
@@ -1213,6 +1247,8 @@ fn build_job(
     forms_kind: Option<&str>,
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
+    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
     root_name: Option<String>,
     compute_before: bool,
     also_extract_stable: bool,
@@ -1232,6 +1268,8 @@ fn build_job(
         forms_kind,
         leaves,
         params,
+        literals,
+        expected_roots,
     )?;
     Ok(RegionExtractJob {
         input: RegionSaturationInput {
@@ -1280,6 +1318,8 @@ fn build_job(
     compute_before=false,
     also_extract_stable=false,
     per_root_variants=0,
+    literals=None,
+    expected_roots=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn algebra_saturate_and_extract<'py>(
@@ -1307,6 +1347,8 @@ fn algebra_saturate_and_extract<'py>(
     compute_before: bool,
     also_extract_stable: bool,
     per_root_variants: usize,
+    literals: Option<Vec<(Vec<usize>, String)>>,
+    expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let job = build_job(
         region_program,
@@ -1323,6 +1365,8 @@ fn algebra_saturate_and_extract<'py>(
         forms_kind,
         leaves,
         params,
+        literals,
+        expected_roots,
         root_name,
         compute_before,
         also_extract_stable,
@@ -1452,6 +1496,15 @@ fn algebra_saturate_and_extract_batch<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 0,
         };
+        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
+            match d.get_item("expected_roots")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
         prepared.push(build_job(
             region_program,
             equations,
@@ -1467,6 +1520,8 @@ fn algebra_saturate_and_extract_batch<'py>(
             forms_kind.as_deref(),
             leaves,
             params,
+            literals,
+            expected_roots,
             root_name,
             compute_before,
             also_extract_stable,
@@ -1629,6 +1684,15 @@ fn algebra_saturate_and_extract_multi<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 50_000,
         };
+        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
+        };
+        let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
+            match d.get_item("expected_roots")? {
+                Some(v) if !v.is_none() => Some(v.extract()?),
+                _ => None,
+            };
         let spec = build_price_spec(
             &target,
             &schedule,
@@ -1637,6 +1701,8 @@ fn algebra_saturate_and_extract_multi<'py>(
             forms_kind.as_deref(),
             leaves_obj.downcast::<PyDict>()?,
             params_obj.downcast::<PyList>()?,
+            literals,
+            expected_roots,
         )?;
         parsed_ext.push((root_name, spec, exact, exact_if_fired, checked, budget));
     }
@@ -1967,6 +2033,7 @@ impl PyRimeEGraph {
         exact=false,
         checked=false,
         exact_step_budget=50_000,
+        literals=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn run_derivation_plan<'py>(
@@ -1990,9 +2057,20 @@ impl PyRimeEGraph {
         exact: bool,
         checked: bool,
         exact_step_budget: usize,
+        literals: Option<Vec<(Vec<usize>, String)>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let sat = Saturation::new(growth, iter_depth).map_err(val_err)?;
-        let spec = build_price_spec(target, "walk", false, true, None, leaves, params)?;
+        let spec = build_price_spec(
+            target,
+            "walk",
+            false,
+            true,
+            None,
+            leaves,
+            params,
+            literals,
+            None,
+        )?;
         let DerivationPlanResult {
             sat_report,
             accumulating,
@@ -2045,6 +2123,8 @@ impl PyRimeEGraph {
         max_variants=1,
         also_extract_stable=false,
         per_root_variants=0,
+        literals=None,
+        expected_roots=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn extract_priced<'py>(
@@ -2064,6 +2144,8 @@ impl PyRimeEGraph {
         max_variants: usize,
         also_extract_stable: bool,
         per_root_variants: usize,
+        literals: Option<Vec<(Vec<usize>, String)>>,
+        expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let spec = build_price_spec(
             target,
@@ -2073,6 +2155,8 @@ impl PyRimeEGraph {
             forms_kind,
             leaves,
             params,
+            literals,
+            expected_roots,
         )?;
         let out = self
             .inner

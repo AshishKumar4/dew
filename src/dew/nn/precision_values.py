@@ -69,11 +69,17 @@ def effective_precision(precision: jax.lax.PrecisionLike) -> jax.lax.PrecisionLi
 def dtype_lossless_in(src_dtype: DTypeLike, dst_dtype: DTypeLike) -> bool:
     """Whether every finite value (normal or subnormal) of `src_dtype` is exact in `dst_dtype`: the same
     dtype, or two floating dtypes whose `dst_dtype` has as many significand bits, as wide a normal exponent
-    range, as small a least subnormal and finite extrema as wide. Never an integer's (int32 to float32 rounds
-    2**24 + 1), and no promotion is asked (a float8 against float32 has none)."""
+    range, as small a least subnormal and finite extrema as wide; a complex `dst_dtype` where its component
+    dtype holds a real `src_dtype`'s values or a complex one's components (float32 into complex64, its real
+    part). Never an integer's (int32 to float32 rounds 2**24 + 1), nor a complex into a real dtype, and no
+    promotion is asked (a float8 against float32 has none)."""
     src_dt, dst_dt = jnp.dtype(src_dtype), jnp.dtype(dst_dtype)
     if src_dt == dst_dt:
         return True
+    if jnp.issubdtype(dst_dt, jnp.complexfloating):
+        component = jnp.finfo(dst_dt).dtype
+        return dtype_lossless_in(jnp.finfo(src_dt).dtype if jnp.issubdtype(src_dt, jnp.complexfloating)
+                                 else src_dt, component)
     if not (jnp.issubdtype(src_dt, jnp.floating) and jnp.issubdtype(dst_dt, jnp.floating)):
         return False
     src, dst = jnp.finfo(src_dt), jnp.finfo(dst_dt)

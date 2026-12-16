@@ -260,6 +260,9 @@ pub fn is_free_prim(name: &str) -> bool {
             | "concatenate"
             | "pad"
             | "rev"
+            // A TPU core's rotation of a value's rows or lanes (Pallas TPU's `roll`), its XLU's, as a
+            // `transpose` is.
+            | "roll"
             | "split"
             | "copy"
             | "stack"

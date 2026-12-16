@@ -657,3 +657,79 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
             assert work_chained.operations == 1024.0
             active_level = 2 if schedule == "carry" else 0
             assert sum(cost_clean[active_level]["summed"]) > 0.0
+
+
+def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_isolated():
+    """Fresh EGraph isolation prevents cross-call state aliasing and `CheckedDag` rejects malformed
+    `TermDot`/leaf/root outputs at the Rust boundary before returning to Python."""
+    target = setting.target("sm90")
+    leaves = {
+        1: {"shape": [8, 6, 16], "dtype": "float32"},
+        2: {"shape": [8, 6, 16], "dtype": "float32"},
+        6: {"shape": [16, 8], "dtype": "float32"},
+    }
+    params = [
+        {"prim_name": "mul", "reduce_axes": [], "convert_new_dtype": None, "product": None},
+        {
+            "prim_name": "dot_general",
+            "reduce_axes": [],
+            "convert_new_dtype": None,
+            "product": {
+                "lhs_contracted": [2],
+                "rhs_contracted": [0],
+                "lhs_batch": [],
+                "rhs_batch": [],
+                "lhs_dtype": "float32",
+                "rhs_dtype": "float32",
+                "made_dtype": "float32",
+            },
+        },
+    ]
+    valid_prog = (
+        '(set (reach) 126) (plain 0)'
+        ' (let t1 (TermLeaf 6)) (let t10 (TermLeaf 1)) (let t13 (TermLeaf 2))'
+        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
+        ' (set (shape t10) (vec-of 8 6 16)) (set (dtype t10) "float32")'
+        ' (set (shape t13) (vec-of 8 6 16)) (set (dtype t13) "float32")'
+        ' (let t14 (TermBinary t10 "mul" t13 0))'
+        ' (let t15 (TermDot t14 t1 1))'
+        ' (set (shape t14) (vec-of 8 6 16)) (set (dtype t14) "float32")'
+        ' (set (shape t15) (vec-of 8 6 8)) (set (dtype t15) "float32")'
+        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
+    )
+    expected_ok = [([8, 6, 8], "float32")]
+
+    # 1. 12 consecutive calls share header key and must match a fresh call bit-for-bit.
+    fresh = _rime.algebra_saturate_and_extract(
+        valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
+        extra_rulesets=[("fresh", "rs_fresh", "(ruleset rs_fresh)")],
+        root_name="main", literals=[], expected_roots=expected_ok,
+    )
+    assert fresh["status"] == "complete"
+    for _ in range(12):
+        res = _rime.algebra_saturate_and_extract(
+            valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
+            root_name="main", literals=[], expected_roots=expected_ok,
+        )
+        assert res["arena"] == fresh["arena"]
+
+    # 2. Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
+    bad_dot_prog = (
+        '(let t1 (TermLeaf 6))'
+        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
+        ' (let t15 (TermDot t1 t1 1))'
+        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
+    )
+    bad_leaf_prog = '(let x (TermLeaf 99)) (set (rime_root "main") (TermBundle (vec-of x)))'
+    bad_lit_prog = '(let x (TermLiteral 0)) (set (rime_root "main") (TermBundle (vec-of x)))'
+    for bad_prog in (bad_dot_prog, bad_leaf_prog, bad_lit_prog):
+        with pytest.raises(ValueError):
+            _rime.algebra_saturate_and_extract(
+                bad_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
+            )
+    for bad_expected in ([([8, 6, 16], "float32")], [([8, 6, 8], "bfloat16")]):
+        with pytest.raises(ValueError):
+            _rime.algebra_saturate_and_extract(
+                valid_prog, 4, 3, [], target, "fused", leaves, params,
+                root_name="main", literals=[], expected_roots=bad_expected,
+            )

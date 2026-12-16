@@ -236,6 +236,34 @@ def test_qsa_only_ranks_keys_when_a_complete_block_can_be_omitted():
         assert long_forward and long_backward > long_forward, (long_forward, long_backward)
 
 
+def test_qsa_keeps_a_selection_its_layer_input_holds_to_the_byte():
+    """A rematted QSA layer whose keys' bits fill its layer input to the byte (1024 keys: 32 words a query,
+    128 bytes, its 32-wide fp32 input's 128) keeps its selection (`qsa_bits`' `kept`), its backward ranking
+    as often as its forward: the word past its keys `bits_words` appends counts against none of it (with it,
+    132 bytes, the layer kept none and ranked again)."""
+    from test_mixers import KIND_FIELDS, tiny
+
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.registry import mixers
+
+    fields, _ = KIND_FIELDS["qsa_attention"]
+
+    def ranked(traced) -> int:
+        return sum(eq.primitive is jax.lax.top_k_p for eq in equations(traced.jaxpr))
+
+    with generation.chosen(attention="template"):
+        model = tiny(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024)
+        model = model.with_remat(RematPolicy())
+        ids = (jnp.arange(1024, dtype=jnp.int32) % fields["indexer_budget"])[None]
+        params = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+        def loss(p, x):
+            return jnp.sum(jnp.asarray(model.apply(p, x, train=True), jnp.float32))
+
+        forward = ranked(jax.make_jaxpr(lambda p, x: model.apply(p, x, train=True))(params, ids))
+        assert forward and ranked(jax.make_jaxpr(jax.grad(loss))(params, ids)) == forward
+
+
 def normal_draws(shape: tuple[int, ...], count: int):
     """A draw of `count` fp32 standard-normal arrays of `shape`, each seed its own."""
     def draw(seed):
