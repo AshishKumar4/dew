@@ -856,7 +856,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
             # where the passes stopped, what the stop left; each block's later passes keep their collections
             # apart from every other's (`pass_offset`).
             run = _Passes(module, train=train, decode=decode, inputs=inputs, prelude=prelude, driven=driven,
-                          refining=refining, repeated=span, block=index, gathered=gathered is not None)
+                          refining=refining, repeated=span, block=index)
             x = run.ran(module, x, passes)
             return x, run.exited, run.left, run.stopped, run.first_exit
 
@@ -1511,9 +1511,6 @@ class _Passes:
     """Every later pass's estimate of a walk from the last estimate whose ends are sown, in pass order, each
     a chunk of passes `[n, ...]` cut from the gradient (`REFINEMENT`'s `estimates`); None where none is
     collected."""
-    gathered: bool = False
-    """Whether the passes read their block gathered (`_placed_passes`), each matrix's gradient a partial sum
-    reduced once after them, none in a pass's backward (`loop_window.window_passes`)."""
     first_exit: tuple | None = None
     """What the first pass's exit run after the passes reads (`_first_exit`): its state, and the publications
     it left where the coda reads the block's (`_coda_reads_block`), else None."""
