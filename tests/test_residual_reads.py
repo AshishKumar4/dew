@@ -393,6 +393,23 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     assert not wide, wide
 
 
+def test_a_watched_read_site_reports_its_read():
+    """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
+    `Inspection(modules=("loop_read_*",))`): each read a later pass runs reports through the site's own
+    call, which a watch intercepts, though its shift is otherwise one launch with the read
+    (`DepthAttention.shifted`)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    tokens = ids()
+    variables = looped.init(jax.random.key(0), tokens)
+    with watching(("loop_read_*",)):
+        _, sown = looped.apply(variables, tokens, mutable=[INSPECTED])
+    watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
+    reported = [jax.tree_util.keystr(path) for path, _ in watched]
+    assert any("loop_read_0" in path for path in reported), reported
+
+
 def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
