@@ -721,6 +721,7 @@ def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
 
 
 def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
+    from dew.nn.pass_rules import MemoryBank
     from dew.objectives.refinement import refinement_sums, walks
 
     # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
@@ -737,12 +738,14 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
     first = jnp.ones((1, 1, 4, 1), jnp.float32)
 
     def sums(scale, midpoint):
-        held = {"anchor": first[0] * 0, "first": first, "last": first * 9,
-                "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2),
-                "mid_time": jnp.float32(mid_time),
-                "total_passes": jnp.int32(5), "lanes_last": (first * 5).astype(jnp.bfloat16),
-                "lanes_mid": (midpoint + 1).astype(jnp.bfloat16), "pending_last": first[:1] * 9,
-                "pending_mid": midpoint[:1]}
+        # Each point whole, as the forward sows it: the first pass's lanes at zero and its offsets' total
+        # pending, as a first pass leaves them.
+        held = {"anchor": first[0] * 0,
+                "first": MemoryBank(first, jnp.zeros_like(first, jnp.bfloat16), first),
+                "last": MemoryBank(first * 9, (first * 5).astype(jnp.bfloat16), first[:1] * 9),
+                "mid": MemoryBank(midpoint.astype(jnp.bfloat16), (midpoint + 1).astype(jnp.bfloat16),
+                                  midpoint[:1]),
+                "mid_step": jnp.int32(2), "mid_time": jnp.float32(mid_time), "total_passes": jnp.int32(5)}
         captured = walks({k: (v,) for k, v in held.items()})
 
         def query(site, anchor, bank, when):
@@ -752,8 +755,8 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
         return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
                                query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
 
-    # The first pass leaves its lanes at zero (`initial_bank`), which the first half and the halted endpoint
-    # read, the chord a quarter of the way to the last lanes' 5.
+    # The first pass leaves its lanes at zero, which the first half and the halted endpoint read, the chord a
+    # quarter of the way to the last lanes' 5.
     g = np.asarray([1.5, 7.5 + mid_time, 5.5, 2.75], np.float32)
     residual = g - np.asarray([3., 9., 9., 1.])
     np.testing.assert_array_equal(sums(1., first * 3), residual**2)
@@ -766,7 +769,7 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
     from test_residual_reads import _unet
 
     from dew.nn.inputs import DenoisingCondition
-    from dew.nn.pass_rules import MemoryBank
+    from dew.nn.pass_rules import MemoryBank, bank_point
     from dew.nn.protocols import REFINEMENT
     from dew.objectives.refinement import refinement_sums, walks
 
@@ -787,20 +790,16 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
                                 term=RefinementLoss(1., target=target), best=pick)
         expected = 0.0
         for site, walk in ends.items():
-            z = walk.last if pick is None else walk.estimates[0]
-            lanes = walk.lanes_last if pick is None else walk.lanes_history[0]
-            pending = walk.pending_last if pick is None else walk.pending_history[0]
-            # The first pass's lanes at zero, its offsets' total pending.
-            initial = jnp.sum(walk.first, axis=0, keepdims=True)
-            bank = MemoryBank(walk.first + 0.5 * (z - walk.first), (0.5 * lanes).astype(lanes.dtype),
-                              initial + 0.5 * (pending - initial))
+            end = walk.last if pick is None else jax.tree.map(lambda held: held[0], walk.estimates)
+            # Halfway from the first pass's point (its lanes at zero) to the chosen one, lanes and total too.
+            bank = jax.tree.map(lambda first, chosen: first + 0.5 * (chosen - first), walk.first, end)
             predicted = query(site, walk.anchor, bank, time)
-            assert isinstance(predicted, MemoryBank)
-            error = np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)
+            assert isinstance(predicted, MemoryBank) and isinstance(end, MemoryBank)
+            error = np.asarray(predicted.point, np.float64) - np.asarray(end.point, np.float64)
             expected += np.sum(np.square(error))
         assert expected > 0
         assert_fp32_reduction_bound(float(stats.errors[0]), float(expected), float(expected),
-                                    sum(walk.first.size for walk in ends.values()))
+                                    sum(bank_point(walk.first).size for walk in ends.values()))
 
 
 def test_refinement_on_a_memory_mixture_keeps_stable_rows_through_exact_resume():
@@ -894,6 +893,8 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     [walk] = walks(captured).values()
     if counted:
         assert walk.estimates is None
+    # A loop of no memory lanes: each point its offsets alone.
+    assert isinstance(walk.first, jax.Array) and isinstance(walk.last, jax.Array)
     def query(offset, tau):
         return refined.model.refined(variables, walk.anchor, offset, tau, inputs, train=True,
                                      rngs=query_rngs(at.key), progress=refined.progress(at))
