@@ -16,7 +16,8 @@ import jax.numpy as jnp
 from . import generation
 from .formats import Bf16Window, TernaryWeights
 from .grouped_launch import INTERPRETED
-from .grouped_mosaic import MosaicGmm, MosaicTgmm, _beside, _stored_dtypes
+from .grouped_mosaic import MosaicGmm, _beside, _stored_dtypes
+from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates.gemm import packed, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
