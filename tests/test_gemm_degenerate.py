@@ -273,6 +273,26 @@ inside it; half floats and bools, which no reduction may read; and its +0s place
 operands lands, eager, jitted, differentiated and mapped."""
 
 
+def test_a_complex_products_real_output_pulls_back_through_its_complex_matrix():
+    """Row 17148: a dense product of complex64 rows and matrix whose output is its real part in fp32
+    (`out_dtype`), differentiated: its cotangent, fp32, is exact in the complex64 the product computes in
+    (`dtype_lossless_in`'s complex destination: its component dtype holds it), so the reverse products take
+    it through the complex matrix as it is; a cotangent read as narrower cast the matrix to fp32 and dropped
+    its imaginary part. On small integers every sum is exact, so both gradients equal the program's own
+    transpose bitwise."""
+    draw = np.random.default_rng(17148)
+
+    def complexes(*shape):
+        return jnp.asarray(draw.integers(-3, 4, shape) + 1j * draw.integers(-3, 4, shape), jnp.complex64)
+
+    x, w = complexes(8, 16), complexes(16, 8)
+    cotangent = jnp.asarray(draw.integers(-3, 4, (8, 8)), jnp.float32)
+    found = [jax.vjp(product, x, w)[1](cotangent) for product in (
+        lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32), lambda x, w: jnp.real(x @ w))]
+    for ours, program in zip(*found, strict=True):
+        np.testing.assert_array_equal(np.asarray(ours), np.asarray(program))
+
+
 @pytest.mark.parametrize("name", [pytest.param(name, marks=pytest.mark.mesh(devices=2)) if case.placement
                                   else name for name, case in NO_GROUPS.items()])
 def test_a_product_of_no_groups_is_its_typed_placed_zeros(name):

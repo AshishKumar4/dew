@@ -74,8 +74,7 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
     starts from it), in at least fp32 (the weights' and the initial's dtype where wider), rounded once to the
     slots' dtype: an expert dispatch's combine, a device's own slots' (`weighted`) and an exchange's landed
     back (`moe._dispatched`)."""
-    wide = jnp.result_type(at_least_fp32(slots.dtype), weights.dtype,
-                           *(() if initial is None else (initial.dtype,)))
+    wide = at_least_fp32(slots.dtype, weights.dtype, *(() if initial is None else (initial.dtype,)))
     terms = slots.astype(wide) * weights.astype(wide)[..., None]
     if initial is not None:
         terms = jnp.concatenate([initial.astype(wide)[..., None, :], terms], axis=-2)
@@ -85,7 +84,7 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
 def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
     """Each of `rows` times its slot's weight, at least fp32 and the weights' width, rounded once to the
     rows' dtype."""
-    wide = jnp.result_type(at_least_fp32(rows.dtype), scales.dtype)
+    wide = at_least_fp32(rows.dtype, scales.dtype)
     return (rows.astype(wide) * scales.astype(wide)[:, None]).astype(rows.dtype)
 
 
@@ -113,7 +112,7 @@ def pulled(product: jax.Array, operand: jax.Array, combined: Combined) -> tuple[
     depth]`) and the forward's `operand` rows: the operand's cotangent, each row times its slot's weight,
     and each route's weight's cotangent (`[tokens, top_k]`), its slot's row of `product` against the
     operand's, summed at least fp32 and rounded once to the weights' dtype."""
-    wide = jnp.result_type(at_least_fp32(product.dtype), operand.dtype, combined.weights.dtype)
+    wide = at_least_fp32(product.dtype, operand.dtype, combined.weights.dtype)
     per_slot = jnp.sum(product.astype(wide) * operand.astype(wide), axis=-1)
     weights = per_slot[combined.table.ravel()].reshape(combined.table.shape).astype(combined.weights.dtype)
     return scaled(product, combined.scales), weights
