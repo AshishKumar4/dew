@@ -199,8 +199,9 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             return (endpoints, sown), (endpoints, pulls)
 
         reverse = functools.partial(_pulled, differentiated, count, moving)
-        spanned = bind(Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
-                       Realization(value, forward=forward, nested=False, pulled=reverse))
+        spanned = bind(
+            Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
+            Realization(value, forward=forward, nested=False, pulled=reverse))
         return spanned(weights, others, keys, rows, stream, initial, fixed, (read_weights, _cache.ambient()),
                        arrays)
 
