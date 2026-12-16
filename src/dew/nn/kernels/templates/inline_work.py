@@ -47,9 +47,9 @@ _INTEGER = frozenset({
     "arith.addi", "arith.subi", "arith.divui", "arith.divsi", "arith.remui", "arith.remsi", "arith.andi",
     "arith.ori", "arith.xori", "arith.shli", "arith.shrui", "arith.shrsi", "arith.minsi", "arith.maxsi",
     "arith.minui", "arith.maxui", "arith.cmpi", "arith.ceildivsi", "arith.floordivsi"})
-"""Elementwise integer operations, on the integer units where they compute a vector's lanes or a scalar its
-lanes' data decides (`_Lanes.lane_data`: a shuffle's sums); an index's or an address's is free, as `emission`
-takes a kernel's scalar index arithmetic."""
+"""Elementwise integer operations, on the integer units where they compute a vector's lanes or a scalar
+runtime data decides (`_Lanes.computes_data`: a shuffle's sums, a warp's total read back from shared
+memory); an index's or an address's is free, as `emission` takes a kernel's scalar index arithmetic."""
 
 _SPECIAL = frozenset({"math.exp", "math.exp2", "math.log", "math.log2", "math.log1p", "math.tanh",
                       "math.rsqrt", "math.sqrt", "math.sin", "math.cos", "math.erf"})
@@ -212,21 +212,24 @@ def _counted(fn: Callable, avals: Sequence, arg_types: Sequence, known: Sequence
         fn(_Launch(), *(_stand_in(aval, kind, argument)
                         for aval, kind, argument in zip(avals, arg_types, held, strict=True)))
 
-    # An array in a layout spreading it over the lanes holds each lane's own words, which its stand-in, a
-    # splat of one argument, would hold alike on every lane: data a lane holds apart (a top-k row's keys).
-    apart = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
-             if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)
-             and not isinstance(mgpu_layout(kind), fragmented_array.WGSplatFragLayout)]
-    return _walked(capability, types, build, warp, apart=apart)
+    # An array operand's words are runtime data (a top-k row's keys, its threshold); in a layout spreading it
+    # over the lanes, each lane's own, which its stand-in, a splat of one argument, would hold alike on every
+    # lane: data its lanes hold apart.
+    data_places = [at for at, (aval, kind, value) in enumerate(zip(avals, arg_types, known, strict=True))
+                   if value is None and aval.shape and not isinstance(kind, gpu_primitives.RefType)]
+    apart = [at for at in data_places
+             if not isinstance(mgpu_layout(arg_types[at]), fragmented_array.WGSplatFragLayout)]
+    return _walked(capability, types, build, warp, data_places=data_places, apart=apart)
 
 
 def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callable[[list], None],
-            warp: int | None, origins: Mapping[int, int] | None = None, *, apart: Sequence[int] = ()) -> Work:
+            warp: int | None, origins: Mapping[int, int] | None = None, *, data_places: Sequence[int] = (),
+            apart: Sequence[int] = ()) -> Work:
     """The code `build` emits into a scratch module's function of `types`' arguments for `capability`
     (Mosaic GPU's dialect registered, the module's architecture its), walked over a warpgroup's lanes, or
     `warp`'s alone where a warp's role runs it (`_Lanes`); each device buffer argument at `origins` (its
     place among them) a view whose first element lies that many elements past a sector's start; each argument
-    at `apart` data its lanes hold apart (`_Lanes.varying`)."""
+    at `data_places` runtime data (`_Lanes.data`), at `apart` data its lanes hold apart (`_Lanes.varying`)."""
     with jax_mlir.make_ir_context() as context, ir.Location.unknown():
         from jaxlib.mosaic.python import mosaic_gpu as dialect
 
@@ -246,6 +249,7 @@ def _walked(capability: tuple, types: Callable[[], list[ir.Type]], build: Callab
             # A warp's role runs it on its own 32 lanes.
             active = np.arange(LANES) // WARP == warp % (LANES // WARP)
         lanes = _Lanes(aligned=origins is not None)
+        lanes.data.update(block.arguments[at] for at in data_places)
         lanes.varying.update(block.arguments[at] for at in apart)
         for at, elements in (origins or {}).items():
             if elements:
@@ -303,6 +307,10 @@ class _Lanes:
     # lane holds alike where its arithmetic states them (an address: a base pointer plus a lane's column).
     varying: set = dataclasses.field(default_factory=set)
     relative: dict = dataclasses.field(default_factory=dict)
+    # The values runtime data decides, whether its lanes hold them alike or apart: an array operand's words,
+    # what a load, an atomic, a lane exchange or a warp's reduction returns (`_reads_data`), and what any op
+    # computes of one. Arithmetic on them is the kernel's own (`computes_data`); an index's is not.
+    data: set = dataclasses.field(default_factory=set)
     # Whether its addresses' term every lane holds alike is a whole number of sectors (Mosaic GPU's own
     # store into a view whose origin the count seeds, `atomic_store_work`); else, an inline body's, whose
     # scalars and views may displace them, a reduction's requests are the most any displacement makes
@@ -318,9 +326,13 @@ class _Lanes:
 
     def op(self, op, active: np.ndarray) -> Work:
         work = self.walked(op, active)
+        yielded = _yielded(op)
         if op.results and (any(operand in self.varying for operand in op.operands) or _thread(op.name)
-                           or any(operand in self.varying for operand in _yielded(op))):
+                           or any(operand in self.varying for operand in yielded)):
             self.varying.update(op.results)
+        if op.results and (_reads_data(op)
+                           or any(operand in self.data for operand in (*op.operands, *yielded))):
+            self.data.update(op.results)
         return work
 
     def walked(self, op, active: np.ndarray) -> Work:
@@ -335,6 +347,8 @@ class _Lanes:
             for argument, start, carried in carried_values:
                 if start in self.varying or carried in self.varying:
                     self.varying.add(argument)
+                if start in self.data or carried in self.data:
+                    self.data.add(argument)
             if trips > WALKED_TRIPS:
                 return repeated(self.region(op.regions[0], active), trips)
             return self.trips(op, trips, active)
@@ -543,9 +557,10 @@ class _Lanes:
         if typed is None:
             raise Uncounted(f"{name}, of no result")
         elements = _elements(typed) * issued
-        # A scalar's integer arithmetic computes where data its lanes hold decides it (a shuffle's sums, a
-        # load's ranks); an index's or an address's, its lanes' place and uniform terms decide, is free.
-        computes = isinstance(typed, ir.VectorType) or self.lane_data(op)
+        # A scalar's integer arithmetic computes where runtime data decides it (a shuffle's sums, a load's
+        # ranks, a warp's total every lane reads alike); an index's or an address's, its lanes' place and
+        # uniform terms decide, is free.
+        computes = isinstance(typed, ir.VectorType) or self.computes_data(op)
         if name == "arith.select":
             if _is_float(typed):
                 return Work(operations=elements)
@@ -562,12 +577,12 @@ class _Lanes:
             return Work(integer_operations=elements) if computes else Work()
         raise Uncounted(f"no rule counts {name}")
 
-    def lane_data(self, op) -> bool:
-        """Whether `op` computes on data its lanes hold apart: an operand that varies between lanes, and a
-        result neither its lanes' place decides (`values`) nor an address up to a uniform term
-        (`relative`)."""
-        return (any(operand in self.varying for operand in op.operands)
-                and all(self.values.get(made) is None and made not in self.relative for made in op.results))
+    def computes_data(self, op) -> bool:
+        """Whether `op` computes on runtime data (`data`), alike on its lanes or apart: data's arithmetic is
+        the kernel's own wherever its result goes, a uniform word's (`relative` holds it at a zero offset,
+        as it would an address's uniform term) too. An index's or an address's, which no data decides, is
+        free."""
+        return any(operand in self.data for operand in op.operands)
 
 
 # A correctly rounded division (`div.rn.f32`, `inline_forms.quotients`) one float operation, as `emission`
@@ -996,6 +1011,23 @@ def _spins_at_barrier(op) -> bool:
                 if held.name.startswith("nvvm.mbarrier") or "mbarrier." in asm:
                     return True
     return False
+
+
+_DATA_SOURCES = ("memref.load", "vector.load", "llvm.load", "memref.atomic_rmw", "llvm.atomicrmw",
+                 "nvvm.shfl.sync", "nvvm.redux.sync")
+"""Ops whose results are runtime data whatever their operands: what memory holds, an atomic's old word, what
+another lane held, a warp's reduction."""
+
+_PTX_DATA = re.compile(r"\b(ld|atom|shfl|redux)\.")
+"""Inline PTX instructions whose results are runtime data alike: a load, an atomic, a lane exchange, a warp's
+reduction."""
+
+
+def _reads_data(op) -> bool:
+    """Whether `op` returns runtime data whatever its operands (`_DATA_SOURCES`, inline PTX's `_PTX_DATA`)."""
+    if op.name == "llvm.inline_asm":
+        return _PTX_DATA.search(ir.StringAttr(op.attributes["asm_string"]).value) is not None
+    return op.name.startswith(_DATA_SOURCES)
 
 
 def _yielded(op) -> list:
