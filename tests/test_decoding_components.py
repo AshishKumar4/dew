@@ -120,20 +120,18 @@ def _in_turn(logits, k: int, p: float):
 
 
 def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
-    """Each entry whose cumulative mass, as `TopP` sums it after `TopK`, lies within the bound two float32
-    sums of it in other orders may differ by (`reduction_bound`) of the mass `TopP` leaves out: an entry the
-    fused filter, which sums the kept entries alone, may decide otherwise, every other alike."""
-    from dew._accuracy import reduction_bound
+    """Each entry whose cumulative mass, as `TopP` sums it after `TopK`, straddles the mass `TopP` leaves
+    out within the bound two float32 sums of it in other orders differ by (`reduction_straddles`): an entry
+    the fused filter, which sums the kept entries alone, may decide otherwise, every other alike."""
+    from reference_error import reduction_straddles
 
     kept = np.asarray(decoding.TopK(k)(None, logits).astype(jnp.float32))
     order = np.argsort(kept, axis=-1, kind="stable")
     ascending = np.take_along_axis(kept, order, axis=-1).astype(np.float64)
     shares = np.exp(ascending - ascending.max(axis=-1, keepdims=True))
     mass = np.cumsum(shares / shares.sum(axis=-1, keepdims=True), axis=-1)
-    # The masses an entry's two sums may reach, the bound between them.
-    spread = reduction_bound(mass, kept.shape[-1])
     near = np.zeros(kept.shape, bool)
-    np.put_along_axis(near, order, (mass - spread <= 1.0 - p) & (1.0 - p <= mass + spread), axis=-1)
+    np.put_along_axis(near, order, reduction_straddles(mass, 1.0 - p, kept.shape[-1]), axis=-1)
     return near
 
 
