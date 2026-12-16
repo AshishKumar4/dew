@@ -706,40 +706,38 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
 /// `amount / (per_second * unit)` AND the two-round IEEE-754 operation
 /// `fl(amount / per_second) / unit` executed by `rime_facts::work::units`.
 ///
-/// In particular, whenever `amount / per_second` underflows to zero or enters the subnormal
-/// domain (`< 64 * f64::MIN_POSITIVE`, e.g. `amount = 2^-1074, per_second = 4.0, unit = 2^-10`),
-/// this conservatively returns `0.0` so `L_lo(y) <= E_canon(y) / unit` holds unconditionally.
+/// Whenever `step1_rne = fl(amount / per_second)` and `q_rne = fl(step1_rne / unit)` are
+/// finite normals (`>= 64 * f64::MIN_POSITIVE`), each IEEE-754 RNE division satisfies
+/// `fl(x / y) <= (x / y) / (1 - 2^-53)`, so stepping `q_rne` down by 4 ULPs (`>= 2 * eps`)
+/// strictly encloses BOTH `q_rne = fl(fl(amount / per_second) / unit)` AND the exact real
+/// quotient `amount / (per_second * unit)`. If `q_rne` overflows to `+inf` from a finite
+/// normal `step1_rne`, `f64::MAX.next_down()` strictly encloses both `+inf` and the exact
+/// real quotient. Whenever `step1_rne` overflows, underflows to zero, or either quotient
+/// enters the subnormal domain (`< 64 * f64::MIN_POSITIVE`), this returns `0.0`.
 #[inline]
 pub fn lower_div_real(amount: f64, per_second: f64, unit: f64) -> f64 {
     const SUBNORMAL_SAFE_FLOOR: f64 = f64::MIN_POSITIVE * 64.0;
-    if amount <= 0.0 || per_second.is_infinite() || !amount.is_finite() {
-        return 0.0;
-    }
-    if !per_second.is_finite() || per_second <= 0.0 || !unit.is_finite() || unit <= 0.0 {
+    if amount <= 0.0
+        || !amount.is_finite()
+        || !per_second.is_finite()
+        || per_second <= 0.0
+        || !unit.is_finite()
+        || unit <= 0.0
+    {
         return 0.0;
     }
     let step1_rne = amount / per_second;
-    if !step1_rne.is_finite() {
-        let denom_hi = (per_second * unit).next_up();
-        if denom_hi.is_finite() && denom_hi > 0.0 {
-            let q = (amount / denom_hi).next_down().max(0.0);
-            return if q >= SUBNORMAL_SAFE_FLOOR { q } else { 0.0 };
-        }
+    if !step1_rne.is_finite() || step1_rne < SUBNORMAL_SAFE_FLOOR {
         return 0.0;
     }
-    if step1_rne < SUBNORMAL_SAFE_FLOOR {
+    let q_rne = step1_rne / unit;
+    if q_rne.is_infinite() {
+        return f64::MAX.next_down();
+    }
+    if !q_rne.is_finite() || q_rne < SUBNORMAL_SAFE_FLOOR {
         return 0.0;
     }
-    let step1_lo = step1_rne.next_down().max(0.0);
-    let q_two = (step1_lo / unit.next_up()).next_down().max(0.0);
-    let denom_hi = (per_second * unit).next_up();
-    let q = if denom_hi.is_finite() && denom_hi > 0.0 {
-        let q_comb = (amount / denom_hi).next_down().max(0.0);
-        q_two.min(q_comb)
-    } else {
-        q_two
-    };
-    if q >= SUBNORMAL_SAFE_FLOOR { q } else { 0.0 }
+    f64::from_bits(q_rne.to_bits() - 4)
 }
 
 /// Conservative downward margin (`<= exact * (1 - 32*eps)`) ensuring the sum of node-level MILP
@@ -3168,7 +3166,18 @@ mod tests {
         // Also holds at the subnormal threshold itself (`MIN_POSITIVE / 2` underflows to subnormal).
         let sub = f64::MIN_POSITIVE * 0.5;
         assert_eq!(lower_div_real(sub, 1.0, unit), 0.0);
-        // Normal range remains tight (`<= canon_sec / unit` within a few ULPs).
+        // Step-1 overflow returns `0.0` (sound lower bound on both `+inf` and real quotient).
+        assert_eq!(lower_div_real(f64::MAX, 1e-100, 1e-3), 0.0);
+        // Step-2 overflow from finite normal step-1 returns `f64::MAX.next_down()`.
+        assert_eq!(lower_div_real(1.0, 1.0, f64::from_bits(1)), f64::MAX.next_down());
+        // Huge `rate * unit` overflow stays tight (`amount / rate` is finite normal).
+        let tight = lower_div_real(1e300, 1e200, 1e200);
+        assert!(tight > 9.999_999_999e-101 && tight < (1e300_f64 / 1e200_f64) / 1e200_f64);
+        // Power-of-two rounding boundary where RNE rounds up by nearly 0.5 ULP at both divisions.
+        let p2_a = 1.0 - f64::EPSILON * 0.5; // 1 - 2^-53
+        let p2_lb = lower_div_real(p2_a, 1.0 - f64::EPSILON * 0.5, 1.0);
+        assert!(p2_lb > 0.0 && p2_lb < 1.0);
+        // Normal range remains tight (`<= canon_sec / unit` within 4 ULPs).
         let lb = lower_div_real(1e12, 1e15, 1e-3);
         assert!(lb > 0.999_999_999_999 && lb <= (1e12 / 1e15) / 1e-3);
     }
@@ -3178,26 +3187,33 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Proves that `lower_div_real(amount, rate, unit)` NEVER exceeds the two-round IEEE-754
-    /// operation `fl(amount / rate) / unit` (including subnormal underflow-to-zero and near-MAX).
+    /// Proves over ALL `f64` triples `(amount, rate, unit)` (including subnormals, zeros,
+    /// negatives, `±inf`, `NaN`, and `f64::MAX`) that `lower_div_real` is always finite and
+    /// non-negative, returns `0.0` on step-1 subnormal/zero underflow, and NEVER exceeds
+    /// the two-round IEEE-754 operation `fl(amount / rate) / unit`.
     #[kani::proof]
     #[kani::solver(cadical)]
     fn kani_lower_div_real_two_round_subnormal_sound() {
         let amount: f64 = kani::any();
         let rate: f64 = kani::any();
         let unit: f64 = kani::any();
-        kani::assume(amount.is_finite() && amount >= 0.0);
-        kani::assume(rate.is_finite() && rate > 0.0);
-        kani::assume(unit.is_finite() && unit > 0.0);
 
         let lb = lower_div_real(amount, rate, unit);
         assert!(lb.is_finite() && lb >= 0.0);
-        let canon_sec = amount / rate;
-        if canon_sec == 0.0 {
-            assert_eq!(lb, 0.0);
-        }
-        if canon_sec.is_finite() {
-            assert!(lb <= canon_sec / unit);
+        if amount.is_finite()
+            && amount >= 0.0
+            && rate.is_finite()
+            && rate > 0.0
+            && unit.is_finite()
+            && unit > 0.0
+        {
+            let canon_sec = amount / rate;
+            if canon_sec == 0.0 {
+                assert_eq!(lb, 0.0);
+            }
+            if canon_sec.is_finite() {
+                assert!(lb <= canon_sec / unit);
+            }
         }
     }
 }
