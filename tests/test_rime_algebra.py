@@ -698,82 +698,35 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
 
     # 1. 12 consecutive calls share header key and must match a fresh call bit-for-bit.
     fresh = _rime.algebra_saturate_and_extract(
-        valid_prog,
-        4,
-        3,
-        ["identities", "contracted", "summed"],
-        target,
-        "fused",
-        leaves,
-        params,
+        valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
         extra_rulesets=[("fresh", "rs_fresh", "(ruleset rs_fresh)")],
-        root_name="main",
-        expected_roots=expected_ok,
+        root_name="main", literals=[], expected_roots=expected_ok,
     )
     assert fresh["status"] == "complete"
     for _ in range(12):
         res = _rime.algebra_saturate_and_extract(
-            valid_prog,
-            4,
-            3,
-            ["identities", "contracted", "summed"],
-            target,
-            "fused",
-            leaves,
-            params,
-            root_name="main",
-            expected_roots=expected_ok,
+            valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
+            root_name="main", literals=[], expected_roots=expected_ok,
         )
         assert res["arena"] == fresh["arena"]
 
-    # 2. Boundary validator rejects rank-2 TermDot(TermLeaf(6), TermLeaf(6), 1) with lhs_contracted=[2].
+    # 2. Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
     bad_dot_prog = (
         '(let t1 (TermLeaf 6))'
         ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
         ' (let t15 (TermDot t1 t1 1))'
         ' (set (rime_root "main") (TermBundle (vec-of t15)))'
     )
-    with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            bad_dot_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
-        )
-
-    # 3. Boundary validator rejects unknown leaf, out-of-bounds literal on empty table, and root mismatches.
     bad_leaf_prog = '(let x (TermLeaf 99)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            bad_leaf_prog, 1, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
-        )
     bad_lit_prog = '(let x (TermLiteral 0)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            bad_lit_prog, 1, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
-        )
-    with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            valid_prog,
-            4,
-            3,
-            [],
-            target,
-            "fused",
-            leaves,
-            params,
-            root_name="main",
-            literals=[],
-            expected_roots=[([8, 6, 16], "float32")],
-        )
-    with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            valid_prog,
-            4,
-            3,
-            [],
-            target,
-            "fused",
-            leaves,
-            params,
-            root_name="main",
-            literals=[],
-            expected_roots=[([8, 6, 8], "bfloat16")],
-        )
+    for bad_prog in (bad_dot_prog, bad_leaf_prog, bad_lit_prog):
+        with pytest.raises(ValueError):
+            _rime.algebra_saturate_and_extract(
+                bad_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
+            )
+    for bad_expected in ([([8, 6, 16], "float32")], [([8, 6, 8], "bfloat16")]):
+        with pytest.raises(ValueError):
+            _rime.algebra_saturate_and_extract(
+                valid_prog, 4, 3, [], target, "fused", leaves, params,
+                root_name="main", literals=[], expected_roots=bad_expected,
+            )

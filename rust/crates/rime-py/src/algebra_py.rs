@@ -2155,7 +2155,7 @@ impl PyRimeEGraph {
             forms_kind,
             leaves,
             params,
-            literals.unwrap_or_default(),
+            literals,
             expected_roots,
         )?;
         let out = self
