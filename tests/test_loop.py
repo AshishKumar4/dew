@@ -1631,6 +1631,29 @@ def _spanned_step(rung=None, *, reads: bool = True, **loop):
     return tree["params"], loss
 
 
+SPAN_DROPOUT_SEEDS = 16
+"""Paired draws for a residual-read loop's dropout masks, recomputed against kept."""
+
+
+@attending("reference")
+def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
+    """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
+    (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
+    (`spanned.applied_in_place`), each application drawing as its forward did (`loop_stopping.Draws`), so its
+    logits and every gradient are those of the same loop recomputing nothing, whose spans keep their
+    sub-blocks' pullbacks (check 1; row 17115: a scope sharing the run's draw counts drew past them)."""
+    loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
+    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
+    recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
+
+    def run(model):
+        return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
+
+    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
+    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed residual-read loop's dropout masks",
+                    seeds=SPAN_DROPOUT_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
 @pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
