@@ -555,6 +555,7 @@ def test_a_saved_chat_format_decision_runs_release_answers_as_its_run(tmp_path, 
 
 
 @pytest.fixture(scope="module")
+@attending("xla")
 def saved_chat_run(tmp_path_factory):
     """A chat-format decision run (`joint_flags`), trained and saved: its root, its config, its directory
     and its state, trained once a process for the runs its cells start from it, which no mark keeps in one
@@ -568,6 +569,8 @@ def saved_chat_run(tmp_path_factory):
     return root, first, root / "runs" / "first", state
 
 
+@attending("xla")
+@pytest.mark.mesh(devices=8)
 @pytest.mark.parametrize("name", ["inherited", "fresh"])
 def test_a_run_from_a_saved_chat_format_decision_run_loads_its_head_or_draws_a_new_one(saved_chat_run,
                                                                                       monkeypatch, name):
