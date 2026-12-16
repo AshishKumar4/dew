@@ -2359,10 +2359,10 @@ def _meaning_of(prologue: Callable) -> Callable:
 def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None,
                          plain: dict | None = None):
     """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's, through the VJP
-    of `prologue(...)` rounded to `compute`: an entrywise one's (`_entrywise` of the rows it pulls back, the
-    product's own, gathered or not) on its launch where its selector takes it (`pulled.launched`). Rows past the routed rows take zero
-    cotangent; a whole prologue may read inputs past them, and only a row-independent VJP substitutes the
-    first active row for an unused one whose derivative is undefined (a normalization at zero)."""
+    of `prologue(...)` rounded to `compute`: an entrywise one's (`_entrywise` of its rows, gathered or not) on
+    its launch where its selector takes it (`pulled.launched`). Rows past the routed rows take zero cotangent;
+    a whole prologue may read inputs past them, and only a row-independent VJP substitutes the first active
+    row for an unused one whose derivative is undefined (a normalization at zero)."""
     from .templates.gemm import pulled
     from .templates.gemm.locality import independent_pullback
     entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
