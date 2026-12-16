@@ -702,6 +702,26 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
     }
 }
 
+const SUBNORMAL_SAFE_FLOOR: f64 = f64::MIN_POSITIVE * 64.0;
+
+/// Steps a two-round IEEE-754 quotient `q_rne = fl(fl(amount / per_second) / unit)` down by
+/// 4 ULPs (or to `f64::MAX.next_down()` on `+inf` overflow, or `0.0` in the subnormal/invalid
+/// domain) so the returned bound strictly encloses BOTH `q_rne` AND exact real
+/// `amount / (per_second * unit)`.
+#[inline]
+pub fn lower_div_step_down(step1_rne: f64, q_rne: f64) -> f64 {
+    if !step1_rne.is_finite() || step1_rne < SUBNORMAL_SAFE_FLOOR {
+        return 0.0;
+    }
+    if q_rne.is_infinite() && q_rne.is_sign_positive() {
+        return f64::MAX.next_down();
+    }
+    if !q_rne.is_finite() || q_rne < SUBNORMAL_SAFE_FLOOR {
+        return 0.0;
+    }
+    f64::from_bits(q_rne.to_bits() - 4)
+}
+
 /// Directed-downward sound lower bound enclosing BOTH the exact real quotient
 /// `amount / (per_second * unit)` AND the two-round IEEE-754 operation
 /// `fl(amount / per_second) / unit` executed by `rime_facts::work::units`.
@@ -716,7 +736,6 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
 /// enters the subnormal domain (`< 64 * f64::MIN_POSITIVE`), this returns `0.0`.
 #[inline]
 pub fn lower_div_real(amount: f64, per_second: f64, unit: f64) -> f64 {
-    const SUBNORMAL_SAFE_FLOOR: f64 = f64::MIN_POSITIVE * 64.0;
     if amount <= 0.0
         || !amount.is_finite()
         || !per_second.is_finite()
@@ -730,14 +749,7 @@ pub fn lower_div_real(amount: f64, per_second: f64, unit: f64) -> f64 {
     if !step1_rne.is_finite() || step1_rne < SUBNORMAL_SAFE_FLOOR {
         return 0.0;
     }
-    let q_rne = step1_rne / unit;
-    if q_rne.is_infinite() {
-        return f64::MAX.next_down();
-    }
-    if !q_rne.is_finite() || q_rne < SUBNORMAL_SAFE_FLOOR {
-        return 0.0;
-    }
-    f64::from_bits(q_rne.to_bits() - 4)
+    lower_div_step_down(step1_rne, step1_rne / unit)
 }
 
 /// Conservative downward margin (`<= exact * (1 - 32*eps)`) ensuring the sum of node-level MILP
@@ -3187,33 +3199,57 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
-    /// Proves over ALL `f64` triples `(amount, rate, unit)` (including subnormals, zeros,
-    /// negatives, `±inf`, `NaN`, and `f64::MAX`) that `lower_div_real` is always finite and
-    /// non-negative, returns `0.0` on step-1 subnormal/zero underflow, and NEVER exceeds
-    /// the two-round IEEE-754 operation `fl(amount / rate) / unit`.
+    /// Proves over ALL `f64` pairs `(step1_rne, q_rne)` (every IEEE-754 bit pattern including
+    /// subnormals, `±0`, negatives, `±inf`, `NaN`, and `f64::MAX`) that `lower_div_step_down`
+    /// returns a finite non-negative value, returns `0.0` whenever `step1_rne` is non-finite or
+    /// `< SUBNORMAL_SAFE_FLOOR` (covering subnormal/zero step-1 underflow), strictly encloses
+    /// two-round `q_rne = fl(fl(amount / rate) / unit)`, and whenever positive finite leaves an
+    /// exact relative margin `q_rne - lb >= 2 * f64::EPSILON * q_rne` enclosing the exact real
+    /// quotient `amount / (rate * unit)`.
     #[kani::proof]
     #[kani::solver(cadical)]
-    fn kani_lower_div_real_two_round_subnormal_sound() {
+    fn kani_lower_div_step_down_encloses_two_round_and_real_margin() {
+        let step1_rne: f64 = kani::any();
+        let q_rne: f64 = kani::any();
+
+        let lb = lower_div_step_down(step1_rne, q_rne);
+        assert!(lb.is_finite() && lb >= 0.0);
+        if !step1_rne.is_finite() || step1_rne < SUBNORMAL_SAFE_FLOOR {
+            assert_eq!(lb, 0.0);
+        }
+        if q_rne >= 0.0 {
+            assert!(lb <= q_rne);
+        }
+        if lb > 0.0 && q_rne.is_finite() {
+            assert!(lb < q_rne);
+            assert!((q_rne - lb) >= (2.0 * f64::EPSILON) * q_rne);
+        }
+    }
+
+    /// Proves directly on `lower_div_real(amount, rate, unit)` over ALL `f64` triples that it is
+    /// panic-free, always returns a finite non-negative value, returns `0.0` on all invalid/non-
+    /// positive/non-finite inputs, and returns `0.0` across the entire `amount <= MIN_POSITIVE,
+    /// rate >= 1.0` subnormal-underflow domain (including `2^-1074 / 4.0`).
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn kani_lower_div_real_domain_and_subnormal_sound() {
         let amount: f64 = kani::any();
         let rate: f64 = kani::any();
         let unit: f64 = kani::any();
 
         let lb = lower_div_real(amount, rate, unit);
         assert!(lb.is_finite() && lb >= 0.0);
-        if amount.is_finite()
-            && amount >= 0.0
-            && rate.is_finite()
-            && rate > 0.0
-            && unit.is_finite()
-            && unit > 0.0
+        if amount <= 0.0
+            || !amount.is_finite()
+            || rate <= 0.0
+            || !rate.is_finite()
+            || unit <= 0.0
+            || !unit.is_finite()
         {
-            let canon_sec = amount / rate;
-            if canon_sec == 0.0 {
-                assert_eq!(lb, 0.0);
-            }
-            if canon_sec.is_finite() {
-                assert!(lb <= canon_sec / unit);
-            }
+            assert_eq!(lb, 0.0);
+        }
+        if amount >= 0.0 && amount <= f64::MIN_POSITIVE && rate.is_finite() && rate >= 1.0 {
+            assert_eq!(lb, 0.0);
         }
     }
 }
