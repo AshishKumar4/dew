@@ -473,7 +473,9 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
                 for each in seen if type(each.op) is grouped_matmul.MosaicGmm]
         assert rows[:1] == [(3 * 128, jnp.bfloat16)], (rows_dtype, rows)
         with generation.assumed("sm103"):
-            assert fused_gemm.analysis(region, x, w).widened, rows_dtype
+            found = fused_gemm.analysis(region, x, w)
+        # Its widened base recorded, no stage of its rows' to price: a bare product's arms are one launch.
+        assert found.widened and (found.fused_seconds, found.unfused_seconds) == (None, None), found
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
             fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
         np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
