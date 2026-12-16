@@ -1150,7 +1150,7 @@ def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:
 
 
 def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematPolicy | None, first: int,
-                         period: int):
+                         period: int) -> jax.Array:
     """A scanned run as `dew.nn.in_backward.scanned_run` computes it: each layer the run's own module
     applied on its row of the run's weights, its dropout drawn from a key of its own split from the run's,
     under the layer's rung, or where it names none or recomputes named residuals itself every named residual
