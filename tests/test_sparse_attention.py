@@ -345,7 +345,9 @@ def _launched_on_meshes(fn, args, target: str) -> tuple[list[int], list[int]]:
     whole = NamedSharding(mixed, PartitionSpec())
     with nn.logical_axis_rules(DEFAULT_RULES):
         counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
-        with compiling_for("sm103", mixed):
+        # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
+        # alone, which names no device to lower for.
+        with compiling_for("sm103", mixed), jax.set_mesh(mixed):
             lowered = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
                                           for arg in args)).lower()
     return counts, [call.operands[0][0] for call in launches(lowered)]
