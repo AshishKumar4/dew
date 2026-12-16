@@ -601,15 +601,17 @@ def _typed(value) -> JSON | Hashable:
     if isinstance(value, tuple | list):
         return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray):
-        # An operand's type as its kernel's module reads it: its shape, dtype and weak type, and the device
-        # its abstract mesh holds, never the names of the mesh around its launch (a worker's own `('launch',)`
-        # and its program's `('fsdp', 'tensor')`: every grouped GEMM and split decode attention keyed apart,
-        # lowered again on the tracing thread, row 17284). A launch reading its mesh states it apart (its
-        # request's own meshes).
+        # An operand's type as its kernel's module reads it (`terms.unplaced`, as a held hook body's): its
+        # shape, dtype, weak type, memory space and layout, and the device its abstract mesh holds, never the
+        # mesh around its launch (a worker's own `('launch',)` and its program's `('fsdp', 'tensor')`: every
+        # grouped GEMM and split decode attention keyed apart, lowered again on the tracing thread, row
+        # 17284). A launch reading its mesh states it apart (its request's own meshes).
         device = terms.plain_key(value.sharding.mesh.abstract_device, sized=True)
-        if device is None:
+        with terms.unplaced():
+            typed = terms.plain_key(value, sized=True)
+        if device is None or typed is None:
             raise TypeError("ShapedArray has process-local placement")
-        return (tuple(value.shape), str(value.dtype), bool(value.weak_type), device)
+        return typed, device
     if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
         if (key := terms.plain_key(value, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
