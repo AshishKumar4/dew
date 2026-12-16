@@ -4,6 +4,7 @@ the places a phase's run trained already (`Skipping`)."""
 
 from __future__ import annotations
 
+import abc
 import bisect
 import copy
 import dataclasses
@@ -11,6 +12,7 @@ import functools
 import itertools
 import threading
 from collections.abc import Iterable, Mapping
+from typing import ClassVar
 
 import grain.python as grain
 import numpy as np
@@ -80,34 +82,55 @@ class BlockShuffle(IndexedRows[Batch]):
         return self._rows[self.index(index)]
 
 
-def read_ahead(rows: grain.DatasetIterator[Batch], held: list[Batch], count: int) -> bool:
-    """Up to `count` of `rows`' next records added to `held`: whether `rows` ended before them."""
-    for _ in range(count):
-        try:
-            held.append(next(rows))
-        except StopIteration:
-            return True
-    return False
+class WindowOrder(abc.ABC):
+    """How a windowed read (`Windowed`) gives each window of `size` records, named `name` to Grain's
+    statistics: in the order `given` puts the window's records read whole, or, for an order that `serves`
+    where the parent serves its next records by index (`dew.data.shards.Window`), each record read by index
+    as it is given, from its `place`."""
+
+    size: int
+    name: ClassVar[str]
+    serves: ClassVar[bool] = False
+
+    @abc.abstractmethod
+    def given(self, records: list[Batch], window: int) -> list[Batch]:
+        """`records`, the `window`th window's, in the order they are given."""
+
+    def place(self, given: int, held: int, window: int) -> int:
+        """The place among the `window`th window's `held` records, served by index, of the one given
+        `given`th: an order that `serves` states it."""
+        raise NotImplementedError
+
+
+@dataclasses.dataclass(frozen=True)
+class Shuffled(WindowOrder):
+    """Grain's window shuffle's order (`grain.experimental.WindowShuffleIterDataset`): window k's records
+    drawn by `index_shuffle(position, size - 1, seed + k, rounds=4)` (`_reshuffled`) and given from the
+    last; a window served by index draws each record's place alone."""
+
+    size: int
+    seed: int
+    serves: ClassVar[bool] = True
+    name: ClassVar[str] = "WindowShuffleDatasetIterator"
+
+    def given(self, records: list[Batch], window: int) -> list[Batch]:
+        return _reshuffled(records, self.seed + window)[::-1]
+
+    def place(self, given: int, held: int, window: int) -> int:
+        return shuffled(held - 1 - given, held - 1, self.seed + window)
 
 
 class WindowShuffle(grain.IterDataset[Batch]):
     """A streamed read's records shuffled within each `window` of them, in the order Grain's window shuffle
-    gives (`grain.experimental.WindowShuffleIterDataset`: window k of the parent's records drawn by
-    `index_shuffle(position, window - 1, seed + k, rounds=4)` and given from the last), its position the
-    one Grain saves, so a saved run reads and resumes as it did. Where its parent serves its next records by
-    index (`dew.data.shards.Window`: line files read in order, through maps alone), a window reads only the
-    records it gives, as it gives them, its parent then placed past the window, none read (row 12475: a
-    stream read a whole window before its first record, a source smaller than its window several times
-    over); else each window after the first is read as the one before is given, a record of it for each
-    record given, where Grain read each whole as its first record was asked (row 4740: a 16k-record
-    window's read stalled the step that asked it 10 s)."""
+    gives (`Shuffled`), its position the one Grain saves, so a saved run reads and resumes as it did
+    (`Windowed`)."""
 
     def __init__(self, parent: grain.IterDataset[Batch], *, window: int, seed: int):
         super().__init__(parent)
-        self._rows, self._window, self._seed = parent, window, seed
+        self._rows, self._order = parent, Shuffled(window, seed)
 
-    def __iter__(self) -> _WindowShuffled:
-        return _WindowShuffled(self._rows.__iter__(), window=self._window, seed=self._seed)
+    def __iter__(self) -> Windowed:
+        return Windowed(self._rows.__iter__(), self._order)
 
 
 def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
@@ -116,21 +139,27 @@ def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
     return [records[permuted(place, len(records) - 1, seed)] for place in range(len(records))]
 
 
-class _WindowShuffled(grain.DatasetIterator[Batch]):
-    """Grain's window shuffle (`grain.experimental.WindowShuffleIterDataset`: its permutation, `_reshuffled`,
-    and the state it saves, the parent's state at its window's start, the window's index and the position
-    in it, so a checkpoint of either restores in the other), over Grain's public iterator, each window after
-    the first read as the one before is given, a record of it for each record given (`_read_ahead`);
-    Grain's own reads a window whole as its first record is asked (row 15461: this subclassed its private
+class Windowed(grain.DatasetIterator[Batch]):
+    """A read's records given a window of `order.size` at a time in the window's order (`WindowOrder`: Grain's
+    window shuffle's, `Shuffled`, or a balance's, `dew.data.balance.Balanced`), over Grain's public iterator,
+    with the state Grain's window shuffle saves (`grain.experimental.WindowShuffleIterDataset`: the parent's
+    state at its window's start, the window's index and the position in it, so a checkpoint of either
+    restores in the other). Where the order `serves` and its parent serves its next records by index
+    (`dew.data.shards.Window`: line files read in order, through maps alone), a window reads only the
+    records it gives, as it gives them, its parent then placed past the window, none read (row 12475: a
+    stream read a whole window before its first record, a source smaller than its window several times
+    over); else each window after the first is read as the one before is given, a record of it for each
+    record given, where Grain read each whole as its first record was asked (row 4740: a 16k-record
+    window's read stalled the step that asked it 10 s; row 15461: this subclassed Grain's private
     iterator). Over the public base it states no element spec and carries none of Grain's private per-stage
     timing decorators, so Grain's pipeline statistics read it as a stage of its own, untimed."""
 
-    def __init__(self, parent: grain.DatasetIterator[Batch], *, window: int, seed: int):
+    def __init__(self, parent: grain.DatasetIterator[Batch], order: WindowOrder):
         super().__init__(parent)
         self._rows: grain.DatasetIterator[Batch] = parent
-        self._window_size, self._global_seed = window, seed
-        # Grain's own position: the window's index, the records it gave of it, the records it holds still
-        # (given from its last), the parent's state at its start, and whether the parent ended within it.
+        self._order = order
+        # Grain's own position: the window's index, the records it gave of it, the window's records in the
+        # order they are given, the parent's state at its start, and whether the parent ended within it.
         self._window_index = 0
         self._pos_in_window = 0
         self._window: list[Batch] = []
@@ -146,92 +175,91 @@ class _WindowShuffled(grain.DatasetIterator[Batch]):
         self._served: Window | None = None
 
     def _indexed(self) -> Window | None:
-        """The next window's records by index (`served`), where the parent stands at its start, no record of
-        it read ahead; None where it serves none so."""
-        if self._next is not None or self._ahead:
+        """The next window's records by index (`served`), where the order serves them so and the parent
+        stands at its start, no record of it read ahead; None where it serves none so."""
+        if not self._order.serves or self._next is not None or self._ahead:
             return None
-        return served(self._rows, self._window_size)
+        return served(self._rows, self._order.size)
 
     def _read_ahead(self, count: int) -> None:
-        if not self._ended:
-            self._ended = read_ahead(self._rows, self._ahead, count)
+        """Up to `count` of the parent's next records held, the parent marked ended where it ends first."""
+        for _ in range(count if not self._ended else 0):
+            try:
+                self._ahead.append(next(self._rows))
+            except StopIteration:
+                self._ended = True
+                return
 
-    def _fill_and_shuffle_window(self) -> None:
+    def _fill(self) -> None:
+        """The window from its start: served by index (none held), or read whole, those read ahead first, and
+        put in its order."""
+        size = self._order.size
         self._served = self._indexed()
         if self._served is not None:
-            # Its records read as they are given, in Grain's order (`_place`), none held.
-            self._parent_exhausted = self._served.held < self._window_size
+            self._parent_exhausted = self._served.held < size
             self._window = []
             return
         # A window read ahead starts where the one before it ended, not where the parent stands now.
         if self._next is not None:
             self._parent_window_start_iter_state = self._next
-        self._read_ahead(self._window_size - len(self._ahead))
+        self._read_ahead(size - len(self._ahead))
         records, self._ahead = self._ahead, []
         # As Grain's: the parent exhausted where this window holds its last records.
         self._parent_exhausted = self._ended
-        self._window = _reshuffled(records, self._global_seed + self._window_index)
+        self._window = self._order.given(records, self._window_index)
         self._next = None if self._ended else self._rows.get_state()
 
-    def _place(self, given: int) -> int:
-        """The place in the served window of the record it gives `given`th: Grain's (`_reshuffled`'s list of
-        the window's places by `index_shuffle`, given from its last), drawn alone."""
-        held = self._served.held if self._served is not None else 0
-        return shuffled(held - 1 - given, held - 1, self._global_seed + self._window_index)
+    def _held(self) -> int:
+        return self._served.held if self._served is not None else len(self._window)
 
     def __next__(self) -> Batch:
         while True:
-            if self._served is not None:
-                if self._pos_in_window < self._served.held:
+            if self._pos_in_window < self._held():
+                if self._served is not None:
                     # Its record read by index first: its position moves on once it is read.
-                    given = self._served[self._place(self._pos_in_window)]
-                    return self._stepped(given, last=self._pos_in_window + 1 == self._served.held)
+                    given = self._served[self._order.place(self._pos_in_window, self._served.held,
+                                                           self._window_index)]
+                else:
+                    given = self._window[self._pos_in_window]
+                    if self._next is not None:
+                        self._read_ahead(1)
+                self._pos_in_window += 1
+                if self._pos_in_window == self._held():
+                    # Grain's way: the window's index past it as its last record is given.
+                    self._window_index += 1
+                return given
+            if self._served is not None:
                 # A window served by index given whole: its parent stands past its records, none read.
                 passed(self._rows, self._served)
                 self._served = None
-            elif self._window:
-                given = self._window.pop()
-                self._stepped(given, last=not self._window)
-                if self._next is not None:
-                    self._read_ahead(1)
-                return given
+            self._window = []
             if self._parent_exhausted:
                 raise StopIteration
             # The next window, started where the parent stands, as Grain starts one.
             self._parent_window_start_iter_state = self._rows.get_state()
-            self._fill_and_shuffle_window()
+            self._fill()
             self._pos_in_window = 0
-            if not (self._served.held if self._served is not None else self._window):
+            if not self._held():
                 raise StopIteration
-
-    def _stepped(self, given: Batch, *, last: bool) -> Batch:
-        """`given`, the window's next record, its position moved on, Grain's way: the window's index past it
-        as its `last` record is given."""
-        self._pos_in_window += 1
-        if last:
-            self._window_index += 1
-        return given
 
     def get_state(self) -> Mapping[str, object]:
         return {"parent_window_start_state": copy.deepcopy(self._parent_window_start_iter_state),
                 "window_index": self._window_index, "pos_in_window": self._pos_in_window}
 
     def __str__(self) -> str:
-        return "WindowShuffleDatasetIterator"
+        return self._order.name
 
     def set_state(self, state: Mapping[str, object]) -> None:
-        self._ended, self._ahead, self._next = False, [], None
-        # Grain's own restore: its window filled again from its start (`_fill_and_shuffle_window`), the
-        # records it gave dropped; a served one gives on from its position (`_place`).
+        self._ended, self._ahead, self._next, self._served = False, [], None, None
+        # Grain's own restore: its window filled again from its start (`_fill`), the records it gave passed
+        # over; a served one gives on from its position (`WindowOrder.place`).
         self._parent_window_start_iter_state = copy.deepcopy(
             record(state["parent_window_start_state"], "parent_window_start_state"))
         self._rows.set_state(self._parent_window_start_iter_state)
         self._window_index = integer(state["window_index"], "window_index")
         self._pos_in_window = integer(state["pos_in_window"], "pos_in_window")
         self._parent_exhausted = False
-        self._fill_and_shuffle_window()
-        for _ in range(min(self._pos_in_window, len(self._window))):
-            self._window.pop()
+        self._fill()
 
 
 type Spans = tuple[tuple[int, int], ...]
