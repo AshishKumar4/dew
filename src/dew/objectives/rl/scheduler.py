@@ -594,7 +594,7 @@ class Scorer(Protocol):
     def shares_prefixes(self, train: bool = False) -> bool: ...
 
 
-def reads_reference(objective: object) -> bool:
+def reads_reference(objective: Scorer | Objective) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
     holds: a reward that pays its reward-side reference penalty where it states one
     (`GRPOObjective.reward_kl`). The one rule a collection's rows (`_trained_by`, `penalized`) and a

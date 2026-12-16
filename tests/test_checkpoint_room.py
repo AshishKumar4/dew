@@ -273,9 +273,9 @@ def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
 
 @pytest.mark.distributed
 def test_a_pools_last_save_stops_waiting_on_every_process_as_process_0_times_it(tmp_path):
-    """Two processes whose last save is refused past a 2 s wait (its first try, its retry once older steps
-    are deleted, and one after the wait): process 0 keeps the pool's clock, so both try it as often and both
-    raise their own failure there, neither left in a collective the other quit."""
+    """Two processes whose last save is refused past a 2 s wait (its first try, one after each of the four
+    older steps it deletes, and one after the wait): process 0 keeps the pool's clock, so both try it as
+    often and both raise their own failure there, neither left in a collective the other quit."""
     reports = run_pool("full_disk_timeout", tmp_path, 2, script=ROOM_WORKER, devices=1)
     assert [report["raised"] for report in reports] == ["ValueError", "OSError"], reports
-    assert all(report["refused"] == [6, 6, 6] for report in reports), reports
+    assert all(report["refused"] == [6] * 6 for report in reports), reports
