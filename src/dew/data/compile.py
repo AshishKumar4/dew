@@ -16,7 +16,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
-import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
@@ -1832,21 +1831,14 @@ def _training_reader(
 
 def _lowered_windows(build: _Build, pipeline: Pipeline, partition: DataPartition) -> bool:
     """Whether the read `build` lowers for `partition` windows an order that ends by index, each pass's
-    windows its own (`PassWindows`, `rules.windows`): as its datasets are made, none of them read (a window
-    shuffle of a stream, or of an order that never ends, windows as Grain's does)."""
+    windows its own (`PassWindows`, `rules.windows`), as its lowering notes it drew them (`_Build.windows`):
+    its datasets made, with in-process loading, and none of them read."""
     if build.read == "streamed" or not any(isinstance(stage, Shuffle) and stage.window
                                            for stage in _steps(pipeline)):
         return False
-    made = dataclasses.replace(build, loading=build.loading.unsized())
-    found, seen = [made.batch_order(pipeline, partition)[0]], set()
-    while found:
-        dataset = found.pop()
-        if isinstance(dataset, PassWindows) and len(dataset) != sys.maxsize:
-            return True
-        if id(dataset) not in seen:
-            seen.add(id(dataset))
-            found.extend(dataset.parents)
-    return False
+    made = dataclasses.replace(build, loading=build.loading.unsized(), windows=set())
+    made.batch_order(pipeline, partition)
+    return bool(made.windows)
 
 
 def _training_plan(
