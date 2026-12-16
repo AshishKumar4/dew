@@ -353,9 +353,10 @@ FLOWS: tuple[str, ...] = (
     "tests/test_gpu_recurrence.py::test_the_short_conv_matrix_holds_on_this_gpu",
     "tests/test_gpu_models.py::test_the_router_matrix_holds_on_this_gpu",
     "tests/test_gpu_models.py::test_the_routed_sum_matrix_holds_on_this_gpu",
+    "tests/test_gpu_gemm.py::test_the_prologue_pullback_matrix_holds_on_this_gpu",
 )
-"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP's, the router's and the routed
-sums' native matrices."""
+"""GPU tier matrix flows by node id: seeded native cases, plus the gated MLP's, the router's, the routed
+sums' and the prologue pullback's native matrices."""
 
 TPU_FLOWS: tuple[str, ...] = (
     "tests/test_attention_splash.py::test_the_attention_kernels_matrix_holds_on_this_tpu",

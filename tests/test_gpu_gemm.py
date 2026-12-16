@@ -565,6 +565,14 @@ def test_the_nvfp4_matrix_holds_on_this_gpu():
     run_cells(kernel_matrix.seeded_cells("nvfp4"))
 
 
+@pytest.mark.generations("sm80", "sm90")
+def test_the_prologue_pullback_matrix_holds_on_this_gpu():
+    """The prologue pullback's check-1 matrix run natively (`prologue_pullback_matrix`), each cell of this
+    GPU's generation: a gated product's pullback through its down projection's prologue on the rows' launch
+    on par with XLA's fusion of the same VJP, which only this run checks natively."""
+    run_cells(cells_of(kernel_matrix.check("prologue_pullback")))
+
+
 def test_the_mx_matrix_holds_on_this_gpu():
     """Check-1 matrix: the template's MXFP8 and NVFP4 products against decoded operands' product in XLA;
     Blackwell's block-scaled MMA and scale loads, which no interpreter runs, though no red seeded them."""
