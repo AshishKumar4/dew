@@ -88,7 +88,12 @@ impl ExactSum {
 
     #[inline]
     pub fn reset(&mut self) {
-        if self.len > Self::INLINE_CAP {
+        self.reset_bounded(usize::MAX);
+    }
+
+    #[inline]
+    pub fn reset_bounded(&mut self, max_len: usize) {
+        if max_len > Self::INLINE_CAP && self.len > Self::INLINE_CAP {
             self.overflow.clear();
         }
         self.len = 0;
@@ -104,25 +109,37 @@ impl ExactSum {
     }
 
     #[inline]
-    pub fn add(&mut self, mut x: f64) {
+    pub fn add(&mut self, x: f64) {
+        self.add_bounded(x, usize::MAX);
+    }
+
+    /// Adds `x` to the Shewchuk expansion given the caller's known upper bound `max_len >= self.len`
+    /// prior to this call (e.g. loop iteration index `ci` after `reset`). When `max_len < INLINE_CAP`,
+    /// the result is guaranteed to stay within `self.inline` with zero heap `overflow` access.
+    #[inline]
+    pub fn add_bounded(&mut self, mut x: f64, max_len: usize) {
         if x == 0.0 {
             return;
         }
         if !x.is_finite() {
             self.non_finite += x;
-            self.clear();
+            if max_len > Self::INLINE_CAP {
+                self.clear();
+            } else {
+                self.len = 0;
+            }
             return;
         }
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return;
         }
-        let len = self.len;
-        if len == 0 {
+        let len = if self.len < max_len { self.len } else { max_len };
+        if max_len == 0 || len == 0 {
             self.inline[0] = x;
             self.len = 1;
             return;
         }
-        if len == 1 {
+        if max_len == 1 || len == 1 {
             let mut y = self.inline[0];
             if x.abs() < y.abs() {
                 let tmp = x;
@@ -146,13 +163,14 @@ impl ExactSum {
             return;
         }
         let mut write = 0usize;
-        let inline_n = if len < Self::INLINE_CAP {
-            len
+        let inline_cap = if max_len < Self::INLINE_CAP {
+            max_len
         } else {
             Self::INLINE_CAP
         };
+        let inline_n = if len < inline_cap { len } else { inline_cap };
         let mut read = 0usize;
-        while read < Self::INLINE_CAP && read < inline_n {
+        while read < inline_cap && read < inline_n {
             let mut y = self.inline[read];
             if x.abs() < y.abs() {
                 let tmp = x;
@@ -162,7 +180,11 @@ impl ExactSum {
             let hi = x + y;
             if !hi.is_finite() {
                 self.non_finite += hi;
-                self.clear();
+                if max_len > Self::INLINE_CAP {
+                    self.clear();
+                } else {
+                    self.len = 0;
+                }
                 return;
             }
             let lo = y - (hi - x);
@@ -172,6 +194,15 @@ impl ExactSum {
             }
             x = hi;
             read += 1;
+        }
+        if max_len < Self::INLINE_CAP {
+            if x != 0.0 {
+                self.inline[write] = x;
+                self.len = write + 1;
+            } else {
+                self.len = write;
+            }
+            return;
         }
         if len > Self::INLINE_CAP {
             let mut oidx = Self::INLINE_CAP;
@@ -205,15 +236,48 @@ impl ExactSum {
 
     #[inline]
     pub fn finish(&self) -> f64 {
+        self.finish_bounded(usize::MAX)
+    }
+
+    /// Correctly rounds the Shewchuk expansion given `max_len >= self.len`.
+    #[inline]
+    pub fn finish_bounded(&self, max_len: usize) -> f64 {
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return self.non_finite;
         }
-        let mut n = self.len;
-        if n == 0 {
+        let mut n = if self.len < max_len { self.len } else { max_len };
+        if max_len == 0 || n == 0 {
             return 0.0;
         }
-        if n == 1 {
+        if max_len == 1 || n == 1 {
             return self.inline[0];
+        }
+        if max_len <= Self::INLINE_CAP {
+            let mut hi = self.inline[n - 1];
+            n -= 1;
+            let mut rem = max_len - 1;
+            while rem > 0 && n > 0 {
+                rem -= 1;
+                let x = hi;
+                let y = self.inline[n - 1];
+                n -= 1;
+                hi = x + y;
+                let lo = y - (hi - x);
+                if lo != 0.0 {
+                    if n > 0 {
+                        let next = self.inline[n - 1];
+                        if (lo < 0.0 && next < 0.0) || (lo > 0.0 && next > 0.0) {
+                            let nudged = lo * 2.0;
+                            let maybe = hi + nudged;
+                            if nudged == maybe - hi {
+                                hi = maybe;
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            return hi;
         }
         let mut hi = self.get(n - 1);
         n -= 1;
@@ -1444,10 +1508,22 @@ impl FlatGraphCosts {
     }
 
     fn new_scratch(&self) -> FlatPriceScratch {
+        let mut summed_acc = Vec::with_capacity(self.total_summed);
+        let mut s = 0usize;
+        while s < self.total_summed {
+            summed_acc.push(ExactSum::new());
+            s += 1;
+        }
+        let mut added_acc = Vec::with_capacity(self.num_levels);
+        let mut l = 0usize;
+        while l < self.num_levels {
+            added_acc.push(ExactSum::new());
+            l += 1;
+        }
         FlatPriceScratch {
-            summed_acc: vec![ExactSum::new(); self.total_summed],
+            summed_acc,
             peaks: vec![0.0f64; self.num_levels],
-            added_acc: vec![ExactSum::new(); self.num_levels],
+            added_acc,
         }
     }
 
@@ -1488,14 +1564,14 @@ impl FlatGraphCosts {
     ) {
         let mut s = 0usize;
         while s < self.total_summed {
-            scratch.summed_acc[s].reset();
+            scratch.summed_acc[s].reset_bounded(max_nodes);
             s += 1;
         }
         let mut l = 0usize;
         while l < self.num_levels {
             scratch.peaks[l] = 0.0;
             if self.level_has_added[l] {
-                scratch.added_acc[l].reset();
+                scratch.added_acc[l].reset_bounded(max_nodes);
             }
             l += 1;
         }
@@ -1505,7 +1581,7 @@ impl FlatGraphCosts {
             let s_base = nid * self.total_summed;
             let mut si = 0usize;
             while si < self.total_summed {
-                scratch.summed_acc[si].add(self.node_summed[s_base + si]);
+                scratch.summed_acc[si].add_bounded(self.node_summed[s_base + si], ci);
                 si += 1;
             }
             let l_base = nid * self.num_levels;
@@ -1518,7 +1594,7 @@ impl FlatGraphCosts {
                     }
                 }
                 if self.level_has_added[li] {
-                    scratch.added_acc[li].add(self.node_added[l_base + li]);
+                    scratch.added_acc[li].add_bounded(self.node_added[l_base + li], ci);
                 }
                 li += 1;
             }
@@ -1535,14 +1611,14 @@ impl FlatGraphCosts {
             };
             let mut si = start;
             while si < self.total_summed && si < end {
-                let v = scratch.summed_acc[si].finish();
+                let v = scratch.summed_acc[si].finish_bounded(max_nodes);
                 if v.is_nan() || v > best {
                     best = v;
                 }
                 si += 1;
             }
             let added = if self.level_has_added[li] {
-                scratch.added_acc[li].finish()
+                scratch.added_acc[li].finish_bounded(max_nodes)
             } else {
                 0.0
             };
