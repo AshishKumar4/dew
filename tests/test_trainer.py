@@ -96,17 +96,20 @@ class Warming(Features):
         return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
 
 
-def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation():
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+def test_a_run_whose_validation_cannot_compile_beside_training_compiles_it_at_its_first_evaluation(tmp_path,
+                                                                                                    saved):
     """A run whose validation programs cannot compile beside its training (its kernels tuned, as a GPU's
-    autotuned launches are; several processes or a profiler alike) and that saves no checkpoint before its
-    first evaluation holds no step for them: its first result is followed by no validation compile in the
-    step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does; one
-    that saves first warms them once that checkpoint is persisted (`Trainer._warmed`). An 8 x B300 run's step
-    1 waited on a live validation pass right after its first, which ran out of the memory NCCL's and the
-    collectives' buffers had left outside XLA's pool."""
+    autotuned launches are; several processes or a profiler alike) holds no step for them, whether or not it
+    saves a checkpoint before its first evaluation: its first result is followed by no validation compile in
+    the step's place, no warming reported, and its first scheduled evaluation compiles and scores as any does
+    (`Trainer._warmed`). An 8 x B300 run's step 1 waited on a live validation pass right after its first,
+    which ran out of the memory NCCL's and the collectives' buffers had left outside XLA's pool; one that
+    saved first waited a warm out once that checkpoint was persisted (row 17286)."""
     tracker = RecordingTracker()
-    trainer = make_trainer(tracker=tracker, advanced=dataclasses.replace(LOOSE, tune_kernels=True))
-    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3)
+    trainer = make_trainer(tmp_path if saved else None, tracker=tracker,
+                           advanced=dataclasses.replace(LOOSE, tune_kernels=True))
+    trainer.fit(dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=3, checkpoint_every=1)
     names = {name for _, scalars in tracker.scalars for name in scalars}
     assert not {name for name in names if name.startswith("warm/") or name == "startup/warm_seconds"}, names
     assert any(name.startswith("val/") for name in names), sorted(names)
@@ -232,31 +235,6 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
     with pytest.raises(RuntimeError):
         make_trainer(objective=FailingWarm(), advanced=raising).fit(dataset(val=val_batches(3)), steps=6,
                                                                     log_every=1, eval_every=2)
-
-
-class CountedWarm(Regression):
-    """A regression counting its validation programs built over shapes (a warm's, `warms`)."""
-
-    def __init__(self):
-        super().__init__()
-        self.warms = 0
-
-    def _validation_report(self, variables, batch, step, *, loss, evaluate):
-        self.warms += any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
-        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
-
-
-def test_a_run_whose_validation_warm_cannot_run_beside_training_never_waits_on_one(tmp_path):
-    """A run whose validation warm cannot run beside its training (a rollout's, as a pool's, a profiled or a
-    tuned one's) leaves its evaluations to compile their programs where each first runs: the loop never stops
-    for a warm (`Trainer._warmed`; row 17286: it waited one out after its first save), and every evaluation
-    scores."""
-    objective, tracker = CountedWarm(), RecordingTracker()
-    state = make_trainer(tmp_path, objective=objective, tracker=tracker,
-                         rollout=lambda state, batch, key, **options: batch).fit(
-        dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, checkpoint_every=1)
-    assert int(state.step) == 4 and objective.warms == 0
-    assert {2, 4} <= {step for step, scalars in tracker.scalars if "val/loss" in scalars}
 
 
 def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
