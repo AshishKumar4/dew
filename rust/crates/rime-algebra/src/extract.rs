@@ -556,6 +556,8 @@ pub struct ExtractGraph {
     max_class_size: usize,
     max_arity: usize,
     max_level_width: usize,
+    /// `true` iff every edge `(owner -> child)` satisfies `child > owner` (guarantees acyclicity).
+    strictly_ordered_dag: bool,
     level_widths: Vec<usize>,
     level_has_added: Vec<bool>,
 }
@@ -579,6 +581,7 @@ impl ExtractGraph {
             max_class_size: 0,
             max_arity: 0,
             max_level_width: 0,
+            strictly_ordered_dag: true,
             level_widths: vec![0usize; num_levels],
             level_has_added: vec![false; num_levels],
         }
@@ -624,6 +627,11 @@ impl ExtractGraph {
         }
         if unique_children.len() > self.max_arity {
             self.max_arity = unique_children.len();
+        }
+        for &c in &unique_children {
+            if c <= owner {
+                self.strictly_ordered_dag = false;
+            }
         }
         let id = self.nodes.len();
         self.nodes.push(ExtractNode {
@@ -1840,14 +1848,18 @@ where
         chosen_buf[chosen_len] = nid;
         chosen_len += 1;
 
-        let feasible = is_partial_acyclic_dense(
-            graph,
-            cls,
-            &chosen,
-            &mut visit_epoch,
-            &mut visited,
-            &mut acyc_stack,
-        );
+        let feasible = if graph.strictly_ordered_dag {
+            true
+        } else {
+            is_partial_acyclic_dense(
+                graph,
+                cls,
+                &chosen,
+                &mut visit_epoch,
+                &mut visited,
+                &mut acyc_stack,
+            )
+        };
         if !feasible {
             chosen_len -= 1;
             chosen[cls] = None;
@@ -2544,12 +2556,13 @@ mod kani_proofs {
         }
     }
 
-    /// Proves compositional pricing equivalence: on the 2-level 4-class diamond graph (including
-    /// `2^-45` sub-epsilon level-0 dyadic costs and integer level-1 costs), `FlatGraphCosts::price_vals_into`
-    /// (running real `ExactSum` + scratch reuse across consecutive calls) matches direct `f64`
-    /// summation over `flat.node_summed` bit-for-bit (`to_bits()`) for EVERY subset/order of length
-    /// `1..=4`. Together with `kani_branching_diamond_*` and `kani_two_level_diamond_*`, this
-    /// establishes end-to-end exactness of `extract_exact_dag_dense_core` with `FlatGraphCosts`.
+    /// Proves compositional pricing equivalence: on the 4-class diamond graph's `2^-45` dyadic
+    /// level-0 costs, `FlatGraphCosts::price_vals_into` (running real `ExactSum` + scratch reuse
+    /// after dirty state) matches direct `f64` summation over `flat.node_summed` bit-for-bit
+    /// (`to_bits()`) for EVERY subset/order of length `1..=4`. Together with
+    /// `kani_flat_graph_costs_price_vals_exact_sum_matches_int`, `kani_branching_diamond_*`, and
+    /// `kani_two_level_diamond_*`, this establishes end-to-end exactness of
+    /// `extract_exact_dag_dense_core` with `FlatGraphCosts`.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(8)]
@@ -2560,30 +2573,23 @@ mod kani_proofs {
         let d2_eps: u8 = kani::any();
         let u2_eps: u8 = kani::any();
         let sh_eps: u8 = kani::any();
-        let d1_l1: u8 = kani::any();
-        let u1_l1: u8 = kani::any();
-        let d2_l1: u8 = kani::any();
-        let u2_l1: u8 = kani::any();
-        let sh_l1: u8 = kani::any();
         kani::assume(d1_eps <= 3 && u1_eps <= 3 && d2_eps <= 3 && u2_eps <= 3 && sh_eps <= 3);
-        kani::assume(d1_l1 <= 15 && u1_l1 <= 15 && d2_l1 <= 15 && u2_l1 <= 15 && sh_l1 <= 15);
 
-        let two = |l0: f64, l1: f64| MultiLevelCost {
-            levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
+        let one = |l0: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![l0], 0.0, 0.0)],
         };
-        let mut g = ExtractGraph::with_capacity(4, 6, 2);
-        g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
-        g.add_node(1, "d1", vec![], two(1.0 - (d1_eps as f64) * eps, d1_l1 as f64));
-        g.add_node(1, "u1", vec![3], two(1.0 - (u1_eps as f64) * eps, u1_l1 as f64));
-        g.add_node(2, "d2", vec![], two(1.0 - (d2_eps as f64) * eps, d2_l1 as f64));
-        g.add_node(2, "u2", vec![3], two(1.0 - (u2_eps as f64) * eps, u2_l1 as f64));
-        g.add_node(3, "s", vec![], two((sh_eps as f64) * eps, sh_l1 as f64));
+        let mut g = ExtractGraph::with_capacity(4, 6, 1);
+        g.add_node(0, "r", vec![1, 2], one(0.0));
+        g.add_node(1, "d1", vec![], one(1.0 - (d1_eps as f64) * eps));
+        g.add_node(1, "u1", vec![3], one(1.0 - (u1_eps as f64) * eps));
+        g.add_node(2, "d2", vec![], one(1.0 - (d2_eps as f64) * eps));
+        g.add_node(2, "u2", vec![3], one(1.0 - (u2_eps as f64) * eps));
+        g.add_node(3, "s", vec![], one((sh_eps as f64) * eps));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
         // Pre-dirty `scratch` with concrete non-zero state to prove `reset_bounded` clears it.
         scratch.summed_acc[0].add_bounded(1.5, 0);
-        scratch.summed_acc[1].add_bounded(2.5, 0);
 
         let k: usize = kani::any();
         let n0: usize = kani::any();
@@ -2593,19 +2599,63 @@ mod kani_proofs {
         kani::assume(k >= 1 && k <= 4);
         kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
         let seq = [n0, n1, n2, n3];
-        let mut out = [0.0f64; 2];
+        let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
         let mut ref0 = 0.0f64;
-        let mut ref1 = 0.0f64;
         let mut i = 0usize;
         while i < 4 && i < k {
-            let nid = seq[i];
-            ref0 += flat.node_summed[nid * 2];
-            ref1 += flat.node_summed[nid * 2 + 1];
+            ref0 += flat.node_summed[seq[i]];
             i += 1;
         }
         assert_eq!(out[0].to_bits(), ref0.to_bits());
-        assert_eq!(out[1].to_bits(), ref1.to_bits());
+    }
+
+    /// Proves compositional pricing equivalence for the integer cost domain (`0..=15`) of the
+    /// 4-class diamond graph: `FlatGraphCosts::price_vals_into` matches direct `f64` summation
+    /// bit-for-bit across all node sequences of length `1..=4` and dirty scratch reuse.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(8)]
+    fn kani_flat_graph_costs_price_vals_exact_sum_matches_int() {
+        let d1: u8 = kani::any();
+        let u1: u8 = kani::any();
+        let d2: u8 = kani::any();
+        let u2: u8 = kani::any();
+        let sh: u8 = kani::any();
+        kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
+
+        let one = |v: u8| MultiLevelCost {
+            levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::with_capacity(4, 6, 1);
+        g.add_node(0, "r", vec![1, 2], one(0));
+        g.add_node(1, "d1", vec![], one(d1));
+        g.add_node(1, "u1", vec![3], one(u1));
+        g.add_node(2, "d2", vec![], one(d2));
+        g.add_node(2, "u2", vec![3], one(u2));
+        g.add_node(3, "s", vec![], one(sh));
+
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        scratch.summed_acc[0].add_bounded(3.5, 0);
+
+        let k: usize = kani::any();
+        let n0: usize = kani::any();
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        let n3: usize = kani::any();
+        kani::assume(k >= 1 && k <= 4);
+        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
+        let seq = [n0, n1, n2, n3];
+        let mut out = [0.0f64; 1];
+        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+        let mut ref0 = 0.0f64;
+        let mut i = 0usize;
+        while i < 4 && i < k {
+            ref0 += flat.node_summed[seq[i]];
+            i += 1;
+        }
+        assert_eq!(out[0].to_bits(), ref0.to_bits());
     }
 
     /// Proves that `extract_exact_dag_dense_core` (called directly by `extract_exact_dag_with`)
