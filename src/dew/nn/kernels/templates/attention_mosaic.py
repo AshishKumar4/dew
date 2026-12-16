@@ -2081,15 +2081,14 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its own tiles (`BackwardTiles.dkv`, the fused launch's too, whose layout may be its own, `dkv_apart`):
         its tiles, the registers a consumer holds (`_launch_registers`), and its register model at them and
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
-        dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         joined, floor = self.planned_roles(ba, config, target)
         return tuple(
-            (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
-                entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
+            (entry.tiles, regs, resources.register_model(
+                entry.layout, entry.tiles.consumers, regs, target=target,
                 shared=entry.shared if target.shared_limit else None,
                 tmem=entry.tmem or (0 if entry.dq else self.tmem_columns(ba, config, target)),
                 **({} if entry.dq else {"joined": joined, "producer": floor})))
-            for entry in self._scopes_with_bytes(ba, config, target))
+            for entry, regs in self._launch_registers(ba, config, target))
 
     def _deepened(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                   target: targets.GpuTarget) -> BackwardTiles:
@@ -2116,12 +2115,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         keep = min(3, base[0].streamed)
         while keep and want > config.stages and scopes(want)[0].streamed < keep:
             want -= 1
-        dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
         planned = min(
             _planned_stages(entry.layout, lambda s, i=index: scopes(s)[i].scope, target,
-                            consumers=entry.tiles.consumers, registers=dq_regs if entry.dq else dkv_regs,
-                            floor=config.stages, most=want, resident=base_resident)
-            for index, entry in enumerate(base))
+                            consumers=entry.tiles.consumers, registers=regs, floor=config.stages, most=want,
+                            resident=base_resident)
+            for index, (entry, regs) in enumerate(self._launch_registers(ba, config, target)))
         for stages in range(planned, config.stages, -1):
             candidate = dataclasses.replace(config, stages=stages)
             if self.takes(ba, candidate, target) and self.resident(ba, candidate, target) == base_resident:
@@ -2326,23 +2324,25 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
     def registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
                   target: targets.GpuTarget | None = None) -> int | None:
-        # None on a family that budgets none (`Family.budgets_registers`), which holds every config.
+        # The most any launch's consumer holds (`BackwardRegisters.at`), None where its family budgets none.
         if not bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers:
             return None
-        dq, dkv = self._launch_registers(ba, config, target=target)
-        return dkv if config.fused else max(dq, dkv)
+        registered = self._registered(ba, config)
+        dkv = 0 if self.query_only else registered.at(config.dkv, dq=False, target=target)
+        return dkv if config.fused else max(registered.at(config, dq=True, target=target), dkv)
 
-    def _launch_registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, *,
-                          target: targets.GpuTarget | None = None) -> tuple[int, int]:
-        """Each launch's registers a consumer holds (`backward_registers`): the dQ launch's at `config` (none
-        runs where `fused`), the dK/dV launch's at its own tiles (`BackwardTiles.dkv`), its consumers
-        splitting a slot's queries where it runs keys first on a layout whose consumers feed their rings
-        (`split_queries`), not the fused launch queries first on that layout (`_fused_launch`)."""
+    def _launch_registers(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
+                          ) -> tuple[tuple[_LaunchScope, int], ...]:
+        """Each launch's scope (`_scopes_with_bytes`) and the registers a consumer of it holds, priced on its
+        own layout (`BackwardRegisters.at`): a pass of a launch apart by output's on its pass's family."""
+        registered = self._registered(ba, config)
+        return tuple((entry, registered.at(entry.tiles, dq=entry.dq, target=target, family=entry.layout))
+                     for entry in self._scopes_with_bytes(ba, config, target))
+
+    def _registered(self, ba: tokamax.BoundArguments, config: BackwardTiles) -> BackwardRegisters:
         arguments = ba.arguments
-        registered = self.registered(arguments["query"], arguments["value"], arguments["score_params"],
-                                     arguments["drop"], config, ids=_ids(arguments))
-        return (registered.at(config, dq=True, target=target),
-                0 if self.query_only else registered.at(config.dkv, dq=False, target=target))
+        return self.registered(arguments["query"], arguments["value"], arguments["score_params"],
+                               arguments["drop"], config, ids=_ids(arguments))
 
     def registered(self, query, value, score_params, drop, config: BackwardTiles, *,
                    ids: bool = False) -> BackwardRegisters:

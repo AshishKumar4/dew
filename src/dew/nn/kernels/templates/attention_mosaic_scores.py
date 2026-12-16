@@ -138,7 +138,7 @@ class _Backward:
     def registers(self, *, dq: bool) -> int | None:
         if self.registered is None or not self.program.family.budgets_registers:
             return None
-        return self.registered.at(self.program.tiles, dq=dq)
+        return self.registered.at(self.program.tiles, dq=dq, family=self.program.family)
 
     def kernel(self, entry, query, *, out_type: tuple, grid: tuple, grid_names: tuple, name: str,
                tile_walk: TileWalk, widths: int, issued: int, asymmetric: bool = False, group: int = 1,

@@ -25,7 +25,7 @@ from test_attention_mosaic import (
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections, placed
 from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -159,7 +159,7 @@ def test_the_forward_on_tcgen05s_rows_at_d256_holds_every_property_in_every_inte
     interleaving hold under `ring_protocol.explore`."""
     from ring_protocol import explore, programs
 
-    from dew.nn.kernels.templates import attention_mosaic_forward as forward_mod, placed
+    from dew.nn.kernels.templates import attention_mosaic_forward as forward_mod
 
     tmem = generation.gpu_target("sm100").tmem_columns
     if tiles == ROWS_TILES:
@@ -793,7 +793,10 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
     """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs
     (`placed.Tcgen05PairedKeys`, its tensor memory allocated over the pair) compile spill-free on a B200 and
     a B300: as the derivation offers them, its dK/dV apart by output (a pass of dK and one of dV,
-    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares."""
+    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares.
+    Apart by output, each pass is priced at its own walk (`MosaicBackward._launch_registers`, its register
+    model's), dK's below dV's (half a part of its turns a step, `Tcgen05Walked.step_part`), the call's
+    registers the most of its launches'."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
@@ -803,6 +806,22 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
     offered = _paired_offer(query, key, lambda: spans, target)
     assert offered.outputs, offered
     tiles = offered if apart else dataclasses.replace(offered, outputs=False, dkv_columns=2)
+    if apart:
+        priced = {}
+
+        def price():
+            op, ba = _bound_backward(query, key, spans)
+            gpu = generation.gpu_target()
+            priced.update(launches=[(entry.layout.kept_sums, registers)
+                                    for entry, registers in op._launch_registers(ba, tiles, gpu)],
+                          most=op.registers(ba, tiles, target=gpu))
+            return jnp.zeros(())
+
+        with generation.assumed(target):
+            jax.eval_shape(price)
+        passes = dict(priced["launches"])
+        assert passes[(placed.DK,)] < passes[(placed.DV,)], priced
+        assert priced["most"] == max(registers for _, registers in priced["launches"]), priced
     with generation.assumed(target):
         case = _fast_backward_case(f"paired-d256-{'outputs' if apart else 'columns'}", query, key, spans,
                                    _abstract_residuals(query.shape), tiles)

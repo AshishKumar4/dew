@@ -699,8 +699,13 @@ def _keys_first_registers(family: mosaic.Family, config: BackwardTiles, width: i
 
 
 def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
-                            target: targets.GpuTarget | None) -> int:
-    family = bundle_of(tiles, spec.dtype, target=target)
+                            target: targets.GpuTarget | None, family: mosaic.Family | None = None) -> int:
+    if family is None:
+        family = bundle_of(tiles, spec.dtype, target=target)
+        if tiles.outputs and not dq:
+            # A launch apart by output, its passes' most (`placed.by_output`).
+            return max(_backward_registers_for(spec, tiles, dq, target, placed.by_output(family, keys=keys))
+                       for keys in (True, False))
     width, value_width = (_width(each, family, spec.dtype) for each in (spec.width, spec.value_width))
     return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
                               dq=dq, split=split_queries(family) and not spec.queries_first,
@@ -711,8 +716,8 @@ def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq:
 
 @functools.lru_cache(maxsize=4096)
 def _backward_registers_cached(spec: "BackwardRegisters", tiles: BackwardTiles, dq: bool,
-                               generation_name: str) -> int:
-    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name])
+                               generation_name: str, family: mosaic.Family | None = None) -> int:
+    return _backward_registers_for(spec, tiles, dq, targets.TARGETS[generation_name], family)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -733,10 +738,12 @@ class BackwardRegisters:
     def __post_init__(self):
         object.__setattr__(self, "dtype", jnp.dtype(self.dtype))
 
-    def at(self, tiles: BackwardTiles, *, dq: bool,
-           target: targets.GpuTarget | None = None) -> int:
+    def at(self, tiles: BackwardTiles, *, dq: bool, target: targets.GpuTarget | None = None,
+           family: mosaic.Family | None = None) -> int:
+        """A consumer's registers at `tiles`, on `family` where given (a pass of a launch apart by output's,
+        `placed.by_output`, which its tiles' family names not), else the family `tiles` names."""
         gen = generation.gpu_target().generation if target is None else target.generation
         if gen in targets.TARGETS:
-            return _backward_registers_cached(self, tiles, dq, gen)
-        return _backward_registers_for(self, tiles, dq, target)
+            return _backward_registers_cached(self, tiles, dq, gen, family)
+        return _backward_registers_for(self, tiles, dq, target, family)
 
