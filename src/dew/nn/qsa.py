@@ -48,7 +48,7 @@ from .precision import float32_dot_general
 from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
-from .sparse_selection import index_agreements, selected_bits, top_k_keys
+from .sparse_selection import index_agreements, selected_bits, summed_agreements, top_k_keys
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,10 +124,19 @@ class QSAIndexer(nn.Module):
 
 def _scores(spec, query, mean, first, turn, indexer):
     """Each query's blocks' scores `[B, S, G]`, its heads' agreements with the blocks' keys summed past their
-    relu, and those agreements `[B, S, heads, G]`."""
+    relu, and those agreements `[B, S, heads, G]`, which a caller opening the selections reads
+    (`mla.sow_selection`); where none does, None, the scores summed in a launch of their own where one
+    runs (`summed_agreements`), the agreements never in memory."""
+    from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
+
     block_keys = turn(indexer.pooled(mean), first)
+    scale = spec.indexer_head_dim ** -0.5
+    if indexer.is_initializing() or not indexer.is_mutable_collection(SELECTIONS):
+        scores = summed_agreements(query, block_keys, scale)
+        if scores is not None:
+            return scores, None
     agreements = index_agreements(query, block_keys)
-    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5, agreements
+    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale, agreements
 
 
 def _sown(indexer, scores, agreements, complete, budget: int) -> None:

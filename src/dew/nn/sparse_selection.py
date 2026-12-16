@@ -53,6 +53,31 @@ def index_agreements(query, keys, precision=None):
     return float32_einsum(shared, query.astype(wide), keys.astype(wide), precision=precision)
 
 
+def summed_agreements(query, keys, scale: float) -> jax.Array | None:
+    """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
+    shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where a GPU's Pallas Triton runs and
+    both are 16-bit, its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
+    automatic axes are active (`_query_rows`), the keys whole on each. None elsewhere, the agreements
+    `index_agreements`' to sum. A score no derivative reads (a selection's, its mask integers): its operands'
+    tangents stop before the launch, which has no rule for them."""
+    from dew.nn.kernels.indexer_scores import indexer_scores
+
+    width = query.shape[-1]
+    if not (generation.triton_runs() and width >= 16 and width & (width - 1) == 0
+            and all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))):
+        return None
+    operands = (jax.lax.stop_gradient(query), jax.lax.stop_gradient(keys))
+
+    def local(query, keys):
+        return indexer_scores(query, keys, scale)
+
+    if not automatic_axes():
+        return local(*operands)
+    batch, queries = _query_rows(query)
+    return manual_map(local, (P(batch, queries, None, None), P(batch, None, None)), P(batch, queries, None))(
+        *operands)
+
+
 def index_scores(agreements, weights, width: int, precision=None):
     """The lightning indexer's score of each query against each key,
     `sum_h w_h relu(q_h . k) / sqrt(head_dim) / sqrt(n_heads)`, at least in
@@ -366,23 +391,24 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
                    documented=True)
 
 
-def _selection_rows(chosen) -> tuple:
-    """The axes a selection `[B, Q, T]`'s batch and queries lie on, each dimension's: the Explicit axes its
-    type places it on, then the Auto axes the residual stream's logical layout does (`RESIDUAL`, which a QSA
-    layer's scores keep), which no Explicit placement states. An active axis neither names (a tensor axis
-    splitting heads) holds the packing whole on each of its shards, as the template takes its words
-    (`on_attention_shards`: replicated past their batch)."""
+def _query_rows(array) -> tuple:
+    """The axes an array of a call's queries `[B, Q, ...]` lays its batch and queries on (a selection, an
+    indexer's query heads), each dimension's: the Explicit axes its type places it on, then the Auto axes the
+    residual stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit
+    placement states. An active axis neither names (a tensor axis splitting heads) holds a launch over them
+    whole on each of its shards, as the template takes its words (`on_attention_shards`: replicated past
+    their batch)."""
     auto = set(jax.sharding.get_abstract_mesh().auto_axes)
-    placed = explicit_placement(jax.typeof(chosen))
+    placed = explicit_placement(jax.typeof(array))
     stated = (*(() if placed is None else placed.spec), None, None)[:2]
-    laid = (*kept_axes(logical_spec(RESIDUAL[:2], chosen.shape[:2]), auto.__contains__), None, None)[:2]
+    laid = (*kept_axes(logical_spec(RESIDUAL[:2], array.shape[:2]), auto.__contains__), None, None)[:2]
     rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
     return tuple(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows)
 
 
 def _packed_on_shards(chosen, entry, own, documents):
     """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes are active, its batch
-    and queries split as they lie (`_selection_rows`), the keys' entries and ids whole on each (every query
+    and queries split as they lie (`_query_rows`), the keys' entries and ids whole on each (every query
     reads every key's); the call's own arrays where none is."""
     from dew.nn.kernels.packed_bits import packed_bits
 
@@ -394,7 +420,7 @@ def _packed_on_shards(chosen, entry, own, documents):
 
     if not automatic_axes():
         return local(*operands)
-    batch, queries = _selection_rows(chosen)
+    batch, queries = _query_rows(chosen)
     by_query, by_key = P(batch, queries), P(batch, None)
     specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
              *(() if documents is None else (by_query, by_key)))

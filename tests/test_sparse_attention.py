@@ -48,7 +48,7 @@ def pieces(length, batch=2, seed=0, rank=RANK, rope=ROPE):
     return q_nope, q_rot, latent, rot, key_weight, value_weight, scores
 
 SEEDS = {'selection': 8, 'templated selection': 8, 'packed selection': 8, 'sparse layer': 8,
-         'dropped-out adapter': 16,
+         'indexer scores': 8, 'dropped-out adapter': 16,
          'act-quantized kv_b_proj': 8, 'weight-quantized kv_b_proj': 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
 
@@ -322,15 +322,11 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
-@COMPILES_ON_CPU
-def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
-    """A QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024 windows of
-    4 keys, with documents): on a B300 its words a `packed_bits` launch's, which compiles, where XLA's
-    reduction laid them out down the selection's columns; on two B300s whose automatic data axis splits its
-    rows, the launch on each device's own; on two whose tensor axis splits a QSA layer's heads, the launch
-    on each, its words whole as the template takes them; on four whose Explicit tensor axis sits beside two
-    Auto data replicas, each launch on its replica's own batch row; on a T4, whose compiler Pallas Triton
-    does not take, XLA's."""
+def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[str]]:
+    """`fn`'s launches of `name` lowered for B300s, each argument replicated: their count on two devices
+    whose Auto data axis splits its rows (each argument's), on two whose tensor axis splits a layer's heads,
+    and on four of an Explicit tensor axis beside two Auto data replicas; and on the four, each launch's
+    first operand's leading dimension, its rows a device holds."""
     import re
 
     from flax import linen as nn
@@ -340,6 +336,34 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
+
+    split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
+    heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
+    mixed = Mesh(np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2), ("data", "tensor"),
+                 axis_types=(AxisType.Auto, AxisType.Explicit))
+    whole = NamedSharding(mixed, PartitionSpec())
+    with nn.logical_axis_rules(DEFAULT_RULES):
+        counts = [triton_kernels(lowered_for(jax.jit(fn), args, "sm103", mesh)).get(name, 0)
+                  for mesh in (split, heads)]
+        with compiling_for("sm103", mixed):
+            text = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
+                                       for arg in args)).lower().as_text()
+    calls = [line for line in text.splitlines() if TRITON_TARGET in line]
+    return counts, [re.findall(r": \(tensor<(\d+)x", line)[-1] for line in calls]
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
+    """A QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024 windows of
+    4 keys, with documents): on a B300 its words a `packed_bits` launch's, which compiles, where XLA's
+    reduction laid them out down the selection's columns; on two B300s whose automatic data axis splits its
+    rows, the launch on each device's own; on two whose tensor axis splits a QSA layer's heads, the launch
+    on each, its words whole as the template takes them; on four whose Explicit tensor axis sits beside two
+    Auto data replicas, each launch on its replica's own batch row; on a T4, whose compiler Pallas Triton
+    does not take, XLA's."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import triton_kernels
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
@@ -354,21 +378,89 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
-    split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
-    heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
-    with nn.logical_axis_rules(DEFAULT_RULES):
-        for mesh in (split, heads):
-            assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", mesh)) == {"packed_bits": 1}
-        mixed = Mesh(np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2), ("data", "tensor"),
-                     axis_types=(AxisType.Auto, AxisType.Explicit))
-        whole = NamedSharding(mixed, PartitionSpec())
-        with compiling_for("sm103", mixed):
-            text = jax.jit(packed).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
-                                           for arg in args)).lower().as_text()
-    # Each launch's selection operand (its first) a replica's one batch row of the two.
-    calls = [line for line in text.splitlines() if TRITON_TARGET in line]
-    assert [re.findall(r": \(tensor<(\d+)x", line)[-1] for line in calls] == ["1"], calls
+    # One launch a device, each of the mixed mesh's on its replica's one batch row of the two.
+    assert _launched_on_meshes(packed, args, "packed_bits") == ([1, 1], ["1"])
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
+
+
+def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted():
+    """`indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
+    layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), interpreted over
+    blocks it fills in part (100 queries against 200 keys, 3 heads of 32): on par with `sum_h relu(q_h . k)
+    * scale` written out (Check 1)."""
+    from dew.nn.kernels.indexer_scores import indexer_scores
+
+    scale = 32 ** -0.5
+
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 2)
+        return (jax.random.normal(streams[0], (2, 100, 3, 32), jnp.bfloat16),
+                jax.random.normal(streams[1], (2, 200, 32), jnp.bfloat16))
+
+    def written(query, keys):
+        wide = jnp.promote_types(query.dtype, jnp.float32)
+        agreements = jnp.einsum('bshd,btd->bsht', query.astype(wide), keys.astype(wide))
+        return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+
+    assert_as_exact(lambda query, keys: indexer_scores(query, keys, scale, interpret=True), written, draw,
+                    'indexer scores', seeds=SEEDS['indexer scores'])
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_selection_is_sown():
+    """QSA's selection (`qsa_bits`) of 4096 bf16 queries over 1024 windows, 8 indexer heads of 64, on a B300:
+    its scores summed in an `indexer_scores` launch and no `[B, S, H, G]` agreements in its program, under a
+    gradient as without one (its mask integers: its scores' operands' tangents stop before the launch);
+    where its caller opens the selections (`SELECTIONS`), the agreements XLA's, sown whole, and no launch;
+    on a T4, XLA's. Its launch alone (`summed_agreements`), one a device on meshes as `packed_bits`' is, on a
+    device's own rows."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import triton_kernels
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
+    from dew.nn.sparse_selection import summed_agreements
+
+    spec, length = QSA(8, 64, 2048, 4), 4096
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+
+    def choose(module, x, docs):
+        query, keys = module(x)
+        bits = qsa_bits(spec, query, keys, docs, None, lambda turned, first: turned, module,
+                        kept=x.size * x.dtype.itemsize)
+        return bits.words, query
+
+    def selected(variables, x, docs):
+        return indexer.apply(variables, x, docs, method=choose)[0]
+
+    def sown(variables, x, docs):
+        (words, _), held = indexer.apply(variables, x, docs, method=choose, mutable=[SELECTIONS])
+        return words, held[SELECTIONS]["selection"][0]["agreements"]
+
+    def trained(variables, x, docs):
+        # A float of the indexer's own query beside its selection, the gradient the query's alone.
+        def loss(variables):
+            words, query = indexer.apply(variables, x, docs, method=choose)
+            return jnp.sum(query.astype(jnp.float32)), words
+        return jax.grad(loss, has_aux=True)(variables)
+
+    x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
+    docs = jax.ShapeDtypeStruct((1, length), jnp.int32)
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype),
+                                                    jnp.ones(docs.shape, docs.dtype), method=choose))
+    agreements = f"tensor<1x{length}x{spec.indexer_n_heads}x{length // 4}xf32>"
+    for fn in (selected, trained):
+        lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
+        assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
+        assert agreements not in lowered.as_text()
+    lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
+    assert "indexer_scores" not in triton_kernels(lowered) and agreements in lowered.as_text()
+    on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
+    assert "indexer_scores" not in triton_kernels(on_t4)
+    heads = (jax.ShapeDtypeStruct((2, length, 8, 64), jnp.bfloat16),
+             jax.ShapeDtypeStruct((2, length // 4, 64), jnp.bfloat16))
+    assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
+                               "indexer_scores") == ([1, 1], ["1"])
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
