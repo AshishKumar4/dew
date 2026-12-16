@@ -14,7 +14,7 @@ from dew.nn.kernels.generation import INHERENT
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.kernels.templates.gemm import launched_whole, routed_rows
 from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
-from dew.nn.kernels.templates.gemm.locality import entrywise_pullback
+from dew.nn.kernels.templates.gemm.locality import RowProgram
 from dew.nn.sharding import automatic_axes, explicit_spec, on_shards
 
 
@@ -24,13 +24,16 @@ class PulledCase:
     or later, which the rows' launches lower for (an interpreted check's assumed one among them), whether its
     launch reads its operands whole or a shard of each its own (`mapped`: whole, or split alike by one
     Explicit placement, `_shared_spec`), each operand's storage dtype (an 8-bit row's beside a bf16
-    cotangent promoting to none), and whether its actual pullback is each entry's own (`entrywise`,
-    `locality.entrywise_pullback`), which a launch's tiles alone hold."""
+    cotangent promoting to none), and the pullback's whole program (`program`: `hooks.PulledPrologue` traced
+    at the operands' shapes, `locality.RowProgram`), which the launch runs restricted to each of its tiles,
+    so a constant of the operands' shapes stays the whole call's: each entry's own where it restricts to one
+    (`RowProgram.cell`, proven of the traced program, along the rows and the columns), traced only where the
+    launch's other requirements hold (an XLA pin's or another target's call traces none)."""
 
     placed: bool
     mapped: bool
     dtypes: frozenset
-    entrywise: bool
+    program: RowProgram
 
 
 PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -46,7 +49,7 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
         Requirement('dtype', lambda case: case.dtypes <= PULLED_DTYPES,
                     lambda case: f"the launch reads bf16, fp16 or fp32 operands, not "
                                  f"{sorted(map(str, case.dtypes - PULLED_DTYPES))}", row=INHERENT),
-        Requirement('locality', lambda case: case.entrywise,
+        Requirement('locality', lambda case: case.program.cell is not None,
                     "the pullback reads other rows' or columns' entries, which a launch's tiles do not hold",
                     row=INHERENT))),
     Kernel('xla', (), generic=True)))
@@ -68,20 +71,24 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     floating = (d_operand, lhs, *sides)
     whole = launched_whole(*floating, *(() if group_sizes is None else (group_sizes,)))
     spec = None if whole else _shared_spec(floating)
+    grouped = group_sizes is not None
+    # The fused epilogue's arithmetic, a grouped call's unrouted rows zeros by its row mask (a value a row),
+    # as one program of the whole operands, each tile its restriction.
+    masks = (jax.ShapeDtypeStruct((lhs.shape[0], 1), jnp.int32),) if grouped else ()
+    program = RowProgram(PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped,
+                                        emit_operand=False),
+                         (*(jax.ShapeDtypeStruct(each.shape, each.dtype) for each in floating), *masks),
+                         ((0, 1),) * len(floating) + ((0, None),) * len(masks), 1)
     case = PulledCase(cuda is not None and cuda >= (8, 0), whole or spec is not None,
-                      frozenset(jnp.dtype(each.dtype) for each in floating),
-                      entrywise_pullback(meaning, lhs, sides, dtype))
+                      frozenset(jnp.dtype(each.dtype) for each in floating), program)
     if select(PULLED, case).kernel != 'pallas':
         return None
-    grouped = group_sizes is not None
-    # The fused epilogue's arithmetic, a grouped call's unrouted rows zeros by its row mask (a value a row).
-    transform = PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped, emit_operand=False)
     active = (routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32),) if grouped else ()
 
     def launch(*operands):
         # A row's mask a value a row (`rows.Scalars`), spread along its row by the launch.
         operands = (*operands[:len(floating)], *(each[:, None] for each in operands[len(floating):]))
-        return _pulled(*operands, transform=transform,
+        return _pulled(*operands, transform=program,
                        parts=(1,) * len(floating) + (rows.Scalars(1),) * len(active),
                        output_parts=(1,) * (1 + len(sides)),
                        dtypes=tuple(each.dtype for each in floating[1:]), interpret=routed.interpreted())
@@ -94,13 +101,14 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
 
 
 @tuning.lowered_once(('transform', 'parts', 'output_parts', 'dtypes', 'interpret'))
-def _pulled(*operands, transform: PulledPrologue, parts: tuple, output_parts: tuple, dtypes: tuple,
+def _pulled(*operands, transform: RowProgram, parts: tuple, output_parts: tuple, dtypes: tuple,
             interpret: bool) -> tuple:
-    """The pullback's rows launch (`rows.pointwise`) of `transform` (a `hooks.PulledPrologue`, a key as a
-    launch's hook is), lowered once a form (`tuning.lowered_once`), as the pointwise SwiGLU's launches are
-    (`norm_swiglu._pointwise`): a model's same-shape layers one launch, its kernel named and held (row
-    17311). Triton's masked launch, whose lowering broadcasts the hook's scalars and a row's mask across its
-    tile (Mosaic GPU's warpgroups take no implicit broadcast: the pullback of a SwiGLU's refused there)."""
+    """The pullback's rows launch (`rows.pointwise`) of `transform` (the pullback's whole program, each tile
+    its restriction, a key as a launch's hook is), lowered once a form (`tuning.lowered_once`), as the
+    pointwise SwiGLU's launches are (`norm_swiglu._pointwise`): a model's same-shape layers one launch, its
+    kernel named and held (row 17311). Triton's masked launch, whose lowering broadcasts the hook's scalars
+    and a row's mask across its tile (Mosaic GPU's warpgroups take no implicit broadcast: the pullback of a
+    SwiGLU's refused there)."""
     from dew.nn.kernels.templates import rows
 
     return rows.pointwise(operands, transform, name="prologue_pullback", parts=parts,
