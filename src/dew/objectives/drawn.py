@@ -247,10 +247,12 @@ class BoundDraw[Owner](Partial):
     collector frees: no table outside them holds either."""
 
     owner: Owner | None
+    drawn: Weakly[Owner]
+    """Its function, the weakly bound draw: its structure (`func`'s), typed."""
 
     def __new__(cls, func: Weakly[Owner], *args, **keywords):
         bound = super().__new__(cls, func, *args, **keywords)
-        bound.owner = func.owner
+        bound.owner, bound.drawn = func.owner, func
         return bound
 
 
@@ -260,7 +262,7 @@ def _rebuilt[Owner](func: Weakly[Owner], children: tuple) -> BoundDraw[Owner]:
     return BoundDraw(func, *args, **keywords)
 
 
-jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.func),
+jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.drawn),
                                    _rebuilt)
 
 
