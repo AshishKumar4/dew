@@ -290,6 +290,13 @@ def test_a_saved_plan_naming_an_encoder_by_its_earlier_path_resumes_as_one_namin
     assert plan.check(saved("dew.inputs.encoders:CLIPText")) == ()
     with pytest.raises(ValueError):
         plan.check(saved("dew.interop.encoders:T5Text"))
+    # A step configured with a token layout's bound, saved before the layout left `dew.batch` (row 17332).
+    bounded = StepIdentity("bound", "{}", exact=True, dependencies={
+        "bound": {"class": "dew.layout:SegmentBound", "fields": {"max_segments": 4}}})
+    laid = Plan("global", Manifest({"name": "test"}, (bounded,)), {"seed": 0}, {})
+    held = json.loads(json.dumps(laid.record()))
+    held["manifest"]["steps"][0]["dependencies"]["bound"]["class"] = "dew.batch:SegmentBound"
+    assert laid.check(held) == ()
 
     from dew.decision.head import DecisionHead
     from dew.registry import from_record, to_record
@@ -514,8 +521,8 @@ def test_a_window_shuffle_gives_grains_order_and_resumes_grains_saved_position()
 def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_was_first_stored_by():
     """A token layout an artifact stores (`Coordinates`, its `Forks` among its fields, as a packed export
     writes its rows) is written under the module names stored artifacts hold, `dew.batch`'s, where it was
-    first written from, and an artifact written there reads back as the layout it holds (`codec.MOVED`,
-    row 17332: the export written before the layout moved to `dew.layout` failed to read, and an export
+    first written from, and an artifact written there reads back as the layout it holds
+    (`dew._records.MOVED_CLASSES`, row 17332: the export written before the layout moved to `dew.layout` failed to read, and an export
     written after it fingerprinted otherwise, an exact resume's comparison failing)."""
     from dew.data.sources import codec
     from dew.layout import Coordinates, Forks, coordinates
