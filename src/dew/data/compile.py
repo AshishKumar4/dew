@@ -1858,7 +1858,7 @@ def _training_reader(
     return _Host(opened, host) if host else opened
 
 
-def _windowed(build: _Build, pipeline: Pipeline, partition: DataPartition) -> bool:
+def _lowered_windows(build: _Build, pipeline: Pipeline, partition: DataPartition) -> bool:
     """Whether the read `build` lowers for `partition` windows an order that ends by index, each pass's
     windows its own (`PassWindows`, `rules.windows`): as its datasets are made, none of them read (a window
     shuffle of a stream, or of an order that never ends, windows as Grain's does)."""
@@ -1911,7 +1911,7 @@ def _training_plan(
         # record.
         dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
         plan = dataclasses.replace(plan, derived={**plan.derived, "balance_steps": dealt})
-    windows = {"windows": PassWindows.WINDOWS} if _windowed(build, pipeline, partition) else {}
+    windows = {"windows": PassWindows.WINDOWS} if _lowered_windows(build, pipeline, partition) else {}
     if build.global_order:
         return dataclasses.replace(plan, rules={**plan.rules, **windows})
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position

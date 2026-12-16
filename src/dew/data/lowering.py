@@ -1196,7 +1196,7 @@ class _Build:
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
         (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder holds its counts
         (`completion.HOLDING`); only those the read uses (and how a window shuffle by index windows each
-        pass, as its read lowers it: `dew.data.compile._windowed`). A plan records them
+        pass, as its read lowers it: `dew.data.compile._lowered_windows`). A plan records them
         (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
@@ -1242,6 +1242,7 @@ class _Build:
         written = _written(pipeline.source, pipeline.stages[:at])
         return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
 
+    @property
     def global_order(self) -> bool:
         return not self.lowering.per_share
 
