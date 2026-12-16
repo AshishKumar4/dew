@@ -2,6 +2,8 @@
 
 import dataclasses
 import math
+import re
+from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +21,7 @@ from dew.nn.backbones.dit import SimpleDiT
 from dew.nn.backbones.looping import refined_point
 from dew.nn.backbones.unet import Unet
 from dew.nn.backbones.unet_condition import UNet2DCondition, UNetStage
+from dew.nn.cross_pass import CrossPass
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.pass_rules import (
     MemoryBank,
@@ -449,11 +452,21 @@ def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
     assert maxima and all(float(leaf) > 0 for leaf in maxima), maxima
 
 
-def test_a_pass_read_memorys_every_table_trains():
-    """A memory over pass reads (`ResidualReads.memory_lanes`, `PassReads`): its first later pass moves the
-    lanes the first pass leaves at zero, whose mixing moves nothing, so the memory holds no mixing row of
-    that pass's row, and every table it holds takes a gradient (row 17116)."""
-    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)))
+MEMORIES = {"pass reads": lambda: Loop(3, step_norm=False,
+                                       rule=ResidualReads(1, PassReads(3), memory_lanes=2)),
+            "messages, one later pass": lambda: Loop(2, messages=CrossPass(block_size=1, memory_lanes=2)),
+            "messages at a clock": lambda: Loop(4, messages=CrossPass(block_size=1, memory_lanes=2,
+                                                                      read_at=TimeReads(3)))}
+"""Loops a memory updates lanes the first pass leaves at zero in, by pass reads or passing messages."""
+
+
+@pytest.mark.parametrize("case", list(MEMORIES))
+def test_a_loop_memorys_every_table_trains(case):
+    """A loop memory (`pass_rules.CrossPassMemory`) of residual reads by pass or of passed messages, plain or
+    at a clock of knots: its first later pass's update moves the lanes the first pass leaves at zero, whose
+    mixing moves nothing, so the memory holds no mixing row no later update reads, and every table it holds
+    takes a gradient (row 17116, a messaged loop's among them)."""
+    looped = decoder(MEMORIES[case]())
     tokens = ids()
     variables = moved_reads(looped.init(jax.random.key(0), tokens), 1)
 
@@ -464,6 +477,54 @@ def test_a_pass_read_memorys_every_table_trains():
     still = [jax.tree_util.keystr(path) for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
              if not np.any(np.asarray(leaf))]
     assert not still, still
+
+
+@pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
+def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written):
+    """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
+    run writes them (`update_rate_<k>`, `update_mix_<k>_<lane>`) or as a Dew wrote them while the update took
+    the writing pass's row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`: a shortcut's knot `k` at its iterative
+    row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
+    the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
+    the template no longer named)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    params = moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"]
+    optimizer = optax.adam(1e-3)
+    grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
+    _, moments = optimizer.update(grads, optimizer.init(params), params)
+    state = {"params": params, "opt_state": moments}
+
+    def earlier(node):
+        # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
+        if isinstance(node, Mapping):
+            held = {}
+            for key, value in node.items():
+                found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
+                if found is None:
+                    held[key] = earlier(value)
+                    continue
+                kind, row, lane = found.groups()
+                name = "beta_bias" if kind == "rate" else "mix_bias"
+                held[f"{name}_{2 * int(row)}{lane or ''}"] = value
+                held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+            return held
+        if isinstance(node, tuple):
+            children = [earlier(child) for child in node]
+            return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+        return node
+
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, state if written == "as a run writes it" else earlier(state))
+        checkpoints.wait()
+        restored, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
+    for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(restored),
+                                 strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
 
 
 def test_a_one_lane_memory_is_a_gated_running_mean():
@@ -478,7 +539,7 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
+    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
