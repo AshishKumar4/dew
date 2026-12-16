@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from gathered_walks import gathered_kernel
-from generation_support import INTERPRETS, cublas_compiled, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, cublas_compiled, lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
@@ -519,13 +519,19 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
     assert gathered[2] > 1 and plain[2] > 1 and gathered[3] == 1, (gathered, plain)
 
 
+@COMPILES_ON_CPU
+@lowers("sm103")
 def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
     epilogue) on a B300: at the pair's 64 columns the epilogue holds both accumulators' read-outs past 255
     registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
     half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
     tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
-    walks): 616 us a call against one CTA's 128 x 64 at 2035."""
+    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its kernel compiles within the B300's
+    resources as its model plans it, each CTA gathering its own rows by the pair's partitioned four-row
+    gathers (`cta_group::2`, JAX 0.12.2.post28)."""
+    from test_kernel_configs import _compile_tiles
+
     from dew.nn import activations
 
     bf16, experts, depth, width, tokens = jnp.bfloat16, 256, 2048, 512, 32768
@@ -542,8 +548,10 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), stack, stack, table)
     with generation.assumed("sm103"), tuning.seen() as launches:
         jax.eval_shape(fused, *shapes)
-    [tile] = {each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)}
+    launch = next(each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm))
+    tile = launch.config
     assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
+    _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
 
 
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
