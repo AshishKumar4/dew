@@ -19,7 +19,7 @@ from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates import attention_algebra, mosaic, placed, resources, swizzling
-from dew.nn.kernels.templates.attention import TILED, Kind
+from dew.nn.kernels.templates.attention import TILED, Kind, key_words
 from dew.nn.kernels.templates.attention_mosaic_program import (
     STATISTICS,
     BackwardTiles,
@@ -111,7 +111,7 @@ def _mask_places(family: mosaic.Family, block_q: int, block_k: int) -> list:
 def _runs_bounds(family: mosaic.Family, block_q: int, block_k: int, runs: int, bits: bool = False) -> int:
     """Streamed lists keep only the current interval's two vectors live, or a tile's words of the keys' bits
     (`attention_mosaic_program.reads_bits`, a call's packed keys', `bits`), one vector to 32 keys."""
-    held = max(2, -(-block_k // 32)) if bits or streamed_runs(family, runs) else 2 * runs
+    held = max(2, key_words(block_k)) if bits or streamed_runs(family, runs) else 2 * runs
     return held * family.row_registers(block_q, jnp.int32)
 
 

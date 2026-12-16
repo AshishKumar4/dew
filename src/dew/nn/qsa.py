@@ -154,6 +154,7 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     them (a long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and
     forms them again."""
     from .block_sparse import window_runs
+    from .kernels.templates.attention import key_words
 
     batch, length = query.shape[:2]
     docs = jnp.ones((batch, length), jnp.int32) if documents is None else jnp.asarray(documents)
@@ -174,10 +175,10 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
-    # Its keys' bits against `kept`, not the word past them `bits_words` appends (no key's): a call whose
-    # layer input holds its bits to the byte (32768 tokens at width 2048 in bf16, 128 MiB each) kept none,
-    # its backward ranking again.
-    held = batch * -(-length // 32) * length * words.dtype.itemsize
+    # Its keys' bits against `kept` (`key_words`), not the word past them `bits_words` appends (no key's): a
+    # call whose layer input holds its bits to the byte (32768 tokens at width 2048 in bf16, 128 MiB each)
+    # kept none, its backward ranking again.
+    held = batch * key_words(length) * length * words.dtype.itemsize
     return KeyBits(checkpoint_name(words, SELECTION) if held <= kept else words, documented=True,
                    bounded=True)
 
