@@ -1160,7 +1160,8 @@ def streams_parquet(source: JSON) -> bool:
 
 WINDOWS = "pass-remainder"
 """How a window shuffle a read draws by index over an order that ends windows each pass
-(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder."""
+(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. Taken only
+where the window does not divide the order, which Grain's window shuffle draws alike."""
 
 LOWERED = ("windows", "completion")
 """The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window

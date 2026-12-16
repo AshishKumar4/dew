@@ -82,6 +82,7 @@ from dew.data.dataset import (
     FilledBatch,
     IndexedRows,
     Loading,
+    Lowered,
     Ranges,
     Records,
     record_batch,
@@ -1175,9 +1176,8 @@ class _Build:
         default_factory=dict, compare=False, hash=False, repr=False)
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     noted: dict[str, str] = dataclasses.field(default_factory=dict, compare=False, hash=False, repr=False)
-    """The rules this build and its copies took making a read's datasets (`dew.data.plan.LOWERED`), which its
-    reader names and compares as it restores a position: a window shuffle's (`reordered`), a hold's
-    (`holding`)."""
+    """The rules this build and its copies took making a read (`made`, `dew.data.plan.LOWERED`), which its
+    reader names and compares: a window shuffle's (`reordered`), a hold's (`holding`)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1230,8 +1230,10 @@ class _Build:
         return _consumes(pipeline) or bool(self.stamped)
 
     def reordered(self, stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
-        """`rows` through an order stage (`_reordered`), a window shuffle of an order that ends noted."""
-        if isinstance(stage, Shuffle) and stage.window and len(rows) != sys.maxsize:
+        """`rows` through an order stage (`_reordered`), noted where a window shuffle draws other windows than
+        Grain's (`PassWindows`): of an order that ends, its length one the window does not divide."""
+        length = len(rows)
+        if isinstance(stage, Shuffle) and stage.window and length != sys.maxsize and length % stage.window:
             self.noted["windows"] = PassWindows.WINDOWS
         return _reordered(stage, rows)
 
@@ -2181,17 +2183,12 @@ class _Build:
                             members=self.counted_members(pipeline))
         return rows
 
-    def batches(
-        self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
-    ) -> pygrain.DatasetIterator[Batch]:
-        """This share's batches, through the stages after the batch."""
-        return iter(self.made(pipeline, partition, offset, fill=fill))
-
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
-             ) -> pygrain.IterDataset:
-        """This share's batches through the stages after the batch, as datasets, none started."""
-        stream, after = self.batched(pipeline, partition, offset, fill=fill)
-        return self.after_batch(stream, after, pipeline, partition)
+             ) -> Lowered:
+        """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
+        making = dataclasses.replace(self, noted={})
+        stream, after = making.batched(pipeline, partition, offset, fill=fill)
+        return Lowered(making.after_batch(stream, after, pipeline, partition), making.noted)
 
     def tuned(self, pipeline: Pipeline, *, batches: int | None = None) -> _Build:
         """This build with automatic loading resolved on the whole order from the host's CPUs and

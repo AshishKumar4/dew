@@ -889,58 +889,70 @@ def materialized(dataset):
     return pygrain.MapDataset.source(list(dataset))
 
 
-@pytest.mark.parametrize(("read", "drawn"), [("streamed", True), ("indexed", False)])
-def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_them(read, drawn):
-    """A read whose Grain step holds its rows in memory before a window shuffle: streamed, the shuffle draws
-    them by index, each pass's windows its own (`PassWindows`); by index, read in its inputs' order, its
-    loading hands them on as a stream, whose windows are as they were. The positions its reader saves name
-    the rule as its read lowered it (`rules.windows`), none of the read made beforehand: a position saved
-    two batches in resumes into the batches the read gives after it, a fresh read's position round-trips,
-    and a position naming otherwise (an earlier Dew's, whose windows wrapped into the order's first rows, or
-    one naming windows this read does not draw) is refused naming the rule (`dew.data.plan.lowered_alike`),
-    before the read restores anything."""
+@pytest.mark.parametrize(("read", "stepped", "count", "drawn"), [
+    ("streamed", True, 20, True), ("indexed", True, 20, False), ("indexed", False, 20, True),
+    ("streamed", True, 16, False), ("indexed", False, 16, False)],
+    ids=["streamed", "in order", "global", "streamed, its window dividing", "global, its window dividing"])
+def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_them(read, stepped, count,
+                                                                                     drawn):
+    """A window shuffle of `count` rows, past a Grain step holding them in memory (`stepped`) or read by index
+    in one global order: streamed, or in one order, it draws them by index, each pass's windows its own
+    (`PassWindows`); read by index in its inputs' order past the step, its loading hands them on as a
+    stream, whose windows are as they were. Its positions name the rule as its read lowered it
+    (`rules.windows`) where its windows are other than Grain's, a window that divides the order drawing
+    alike and naming nothing, so a position an earlier Dew saved there resumes. A position two batches in
+    resumes into the batches the read gives after it, a fresh read's round-trips; one naming otherwise is
+    refused naming the rule (`dew.data.plan.lowered_alike`) before the reader changes: a running reader,
+    per share or global, reads on from where it stood."""
+    from dew.data.dataset import GlobalStream
     from dew.data.plan import PlanChanged
 
-    rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
-    chain = Pipeline(Memory(rows_of)).repeat(1).grain(materialized).shuffle(3, window=8).repeat().batch(4)
+    rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(count)]
+    chain = Pipeline(Memory(rows_of))
+    chain = (chain.repeat(1).grain(materialized) if stepped else chain).shuffle(3, window=8).repeat().batch(4)
     data = compile(chain, read=read, loading=READ)
     with contextlib.closing(data.train(DataPartition())) as fresh:
         state = fresh.get_state()
     with contextlib.closing(data.train(DataPartition())) as again:
         again.set_state(state)
     with contextlib.closing(data.train(DataPartition())) as stream:
-        whole = indices(stream, 6)
-    assert sorted(itertools.chain(*whole[:5])) == list(range(20)), whole
+        assert isinstance(stream, GlobalStream) != stepped
+        whole = indices(stream, 8)
+    assert sorted(itertools.chain(*whole[:count // 4])) == list(range(count)), whole
     with contextlib.closing(data.train(DataPartition())) as saving:
         assert indices(saving, 2) == whole[:2]
         state = saving.get_state()
     assert any(held.get("windows") == "pass-remainder" for held in plan_rules(state)) == drawn
-    with contextlib.closing(data.train(DataPartition())) as resumed:
-        resumed.set_state(state)
-        assert indices(resumed, 4) == whole[2:]
 
-    def otherwise(value):
+    def named(value, windows: bool):
+        """`value`, a position, its rules naming the windows rule where `windows`, and none else."""
         if isinstance(value, dict):
             rules = value.get("rules")
             if isinstance(rules, dict) and "identity" in rules:
                 held = {name: rule for name, rule in rules.items() if name != "windows"}
-                value = {**value, "rules": held if drawn else {**held, "windows": "pass-remainder"}}
-            return {name: otherwise(held) for name, held in value.items()}
+                value = {**value, "rules": {**held, "windows": "pass-remainder"} if windows else held}
+            return {name: named(held, windows) for name, held in value.items()}
         if isinstance(value, list):
-            return [otherwise(held) for held in value]
+            return [named(held, windows) for held in value]
         return value
 
-    with contextlib.closing(data.train(DataPartition())) as refused, pytest.raises(PlanChanged) as why:
-        refused.set_state(json.dumps(otherwise(json.loads(state))).encode())
-    assert "rules.windows" in why.value.differs, why.value.differs
+    with contextlib.closing(data.train(DataPartition())) as running:
+        assert indices(running, 3) == whole[:3]
+        with pytest.raises(PlanChanged) as why:
+            running.set_state(json.dumps(named(json.loads(state), not drawn)).encode())
+        assert "rules.windows" in why.value.differs, why.value.differs
+        assert indices(running, 2) == whole[3:5]
+        # The position as this read names it, or as an earlier Dew saved it where they are alike.
+        running.set_state(json.dumps(named(json.loads(state), drawn)).encode())
+        assert indices(running, 6) == whole[2:]
 
 
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():
-    """A window shuffle of an order that ends, read by index, windows each pass alone and its plan names the
-    rule (`rules.windows`, `dew.data.ordering.PassWindows`), as its lowering notes it drew; the same read
-    filtered first reaches the shuffle as a stream, whose windows are as they were, and names none, nor does
-    a streamed read. After a Grain step of its own that keeps its rows indexed, a pass of 20 rows draws each
-    once (Grain's window shuffle drew its short last window as a whole one, wrapping into the first rows)."""
+    """A window shuffle of an order that ends, of a length its window does not divide, read by index names
+    its windows (`rules.windows`, the witness above); the same read filtered first reaches the shuffle as a
+    stream, whose windows are as they were, and names none, nor does a streamed read. After a Grain step of
+    its own that keeps its rows indexed, a pass of 20 rows draws each once (Grain's window shuffle drew its
+    short last window as a whole one, wrapping into the first rows)."""
     from dew.data.compile import iterate
 
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
@@ -950,11 +962,9 @@ def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_b
             assert len(list(itertools.islice(s, 2))) == 2
             return any(held.get("windows") == "pass-remainder" for held in plan_rules(s.get_state()))
 
-    plain = Pipeline(Memory(rows_of)).shuffle(3, window=8).repeat()
     filtered = Pipeline(Memory(rows_of)).filter(kept).shuffle(3, window=8).repeat()
-    assert named(plain, "indexed")
     assert not named(filtered, "indexed")
-    assert not named(plain, "streamed")
+    assert not named(Pipeline(Memory(rows_of)).shuffle(3, window=8).repeat(), "streamed")
     native = Pipeline(Memory(rows_of)).grain(same_rows).shuffle(3, window=8)
     drawn = [int(np.asarray(row["index"])) for row in iterate(native, read="indexed", seed=0)]
     assert sorted(drawn) == list(range(20)), drawn

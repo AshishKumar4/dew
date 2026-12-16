@@ -1829,9 +1829,6 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
-    # Its own note of the rules its lowering takes (`_Build.noted`), which it names in its positions and
-    # compares as it restores one (`dew.data.plan.lowered_alike`).
-    build = dataclasses.replace(build, noted={})
     # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike.
     if (kept := build.loading.kept_up(partition.step)) is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
@@ -1846,7 +1843,6 @@ def _training_reader(
             resume=resume,
             endless=build.lowering.endless,
             published=statistics.mirrored(),
-            noted=build.noted,
         )
     else:
         opened = _PerShare(
@@ -1856,7 +1852,6 @@ def _training_reader(
             stop_seconds=build.loading.stop_seconds,
             endless=build.lowering.endless,
             replicated=build.elastic,
-            noted=build.noted,
         )
         statistics.observe(opened)
     return _Host(opened, host) if host else opened
@@ -1951,7 +1946,7 @@ class _Held:
             opened = _CanonicalPass(functools.partial(build.batches, self.pipeline, fill=False), partition,
                                     build.batch)
         else:
-            opened = build.batches(self.pipeline, partition)
+            opened = iter(build.made(self.pipeline, partition).read)
         return _Host(opened, self.host) if self.host else opened
 
 
@@ -2084,7 +2079,7 @@ def _diagnostic(pipeline: Pipeline, *, records: int | None = None) -> _Host:
     # A token budget is fixed-length rows by now (`_budgeted`).
     build = _build(pipeline, read, loading, batch=pipeline.fixed_batch.size, training=True,
                    lowering=lowering).tuned(pipeline).pooled(pipeline)
-    return _Host(build.batches(pipeline, DataPartition()), packed + _batch_steps(pipeline)[0])
+    return _Host(iter(build.made(pipeline, DataPartition()).read), packed + _batch_steps(pipeline)[0])
 
 
 @compiling
