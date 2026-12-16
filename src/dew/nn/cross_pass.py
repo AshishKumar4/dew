@@ -35,6 +35,7 @@ from collections.abc import Callable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import linen as nn
 
 from .. import _cache
@@ -118,6 +119,14 @@ class CrossPass:
             return jnp.ones((1,), jnp.float32)
         return knot_weights(halving_time(jnp.maximum(jnp.asarray(step), 1)), self.read_at.knots)
 
+    def memory_mixed(self, steps: int) -> tuple[int, ...]:
+        """The clock's rows (`rows`) some later pass of a loop of `steps` updates its memory at with lanes a
+        pass moved (`CrossPassMemory.mixed`): those a pass from the second later one on weighs (`clock`), the
+        first later pass's update reading the zero lanes the first pass leaves (row 17116)."""
+        with jax.ensure_compile_time_eval():
+            weighed = [np.asarray(self.clock(step)) > 0 for step in range(2, steps)]
+        return tuple(int(row) for row in np.flatnonzero(np.any(weighed, axis=0))) if weighed else ()
+
     def merge_flops(self, lengths, width: int, blocks: int, *, trained: bool = False) -> float:
         """One merge's work (`CrossPassMerge`) over `lengths` tokens of `width` and `blocks` summaries: its
         depth mixture's (its learned score's alone where `trained` counts learned matrices' work) and its
@@ -167,7 +176,7 @@ def message_modules(model, features: int, norm_eps: float) -> None:
             anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
     if spec.memory_lanes:
         model.loop_memory = CrossPassMemory(spec.rows, spec.rows, spec.memory_lanes, features, norm_eps,
-                                            name='loop_memory')
+                                            mixed=spec.memory_mixed(loop.steps), name='loop_memory')
 
 
 def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
