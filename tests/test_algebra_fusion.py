@@ -1212,10 +1212,11 @@ def projected_with_a_column_bias(x, w, bias):
 
 
 def projected_over_a_scalar(x, w, scale):
-    """`projected_with_a_float32_term` whose epilogue divides its product by a step's traced scalar's
-    double, the scalar's arithmetic computed before the launch (`fused_gemm`'s lifted scalars)."""
+    """`projected_with_a_float32_term` whose epilogue scales its product by a step's traced scalar's
+    reciprocal formed in a call of its own (a jit's), which the launch's analysis runs inlined
+    (`fused_gemm`'s consumer program)."""
     product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
-    return (product / (scale * 2.0)).astype(jnp.bfloat16)
+    return (product * jax.jit(lambda scale: 0.5 / scale)(scale)).astype(jnp.bfloat16)
 
 
 def projected_with_its_matrix(x, w, term):
@@ -1239,9 +1240,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
-    region mapped; and an epilogue dividing by a traced scalar's arithmetic, which the launch's analysis
-    computes before it under the map's own mesh (`programs.bound`), the region mapped. Rewritten as it
-    traces, which a derivative may follow, it is not mapped: its
+    region mapped; and an epilogue scaling by a traced scalar's reciprocal formed in a call, which the
+    launch's analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped. Rewritten
+    as it traces, which a derivative may follow, it is not mapped: its
     transpose would round the matrix's gradient on each device before pooling them, and its gradients are
     the program's as written."""
     from flax import linen as nn
