@@ -902,9 +902,6 @@ def _native_reports(modules: Mapping[str, str], generation: str, build: str,
         entries = compile_records.PTX_ENTRY.findall(ptx)
         if len(entries) != 1 or assembled.launch_name(*assembled.kernel_of(entries[0])) != name:
             continue
-        # A verbose report takes the worst function. A typed spill total may include callees.
-        if binary.spilled and ".func" in ptx:
-            continue
         found[name] = {"registers": binary.registers, "spilled": binary.spilled,
                        "losses": tuple(note.code for note in binary.notes if note.code in LOSSES),
                        "ptxas": "its executable's binary"}
@@ -924,12 +921,12 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str, *
     for name, module in pending.items():
         if module not in made:
             continue
-        read, binary, refusal = made[module]
+        _, binary, refusal = made[module]
         if binary is None:
             found[name] = {"unassembled": (refusal or "")[-400:]}
         else:
-            found[name] = {"registers": binary.registers if read.registers is None else read.registers,
-                           "spilled": binary.spills, "losses": read.losses,
+            found[name] = {"registers": binary.registers, "spilled": binary.spills,
+                           "losses": tuple(note.code for note in binary.notes),
                            "ptxas": f"{build}'s compile of its PTX"}
     return found
 
@@ -1187,7 +1184,7 @@ class _Rebuilt(_Bound):
     unjudged: list[str] = dataclasses.field(default_factory=list)
     rejected: dict[str, str] = dataclasses.field(default_factory=dict)
     unqualified: list[str] = dataclasses.field(default_factory=list)
-    made: dict[str, "Assembly"] = dataclasses.field(default_factory=dict, init=False)
+    made: dict[tuple[str, tuple[str, ...]], "Assembly"] = dataclasses.field(default_factory=dict, init=False)
 
     def assemble(self, modules: Iterable[str | None]) -> dict[str, "Assembly"]:
         """Certification, the executable and its report use this build's same assembly."""
@@ -1231,24 +1228,34 @@ class Assembly(NamedTuple):
     refusal: str | None
 
 
+def assembly_flags() -> tuple[str, ...]:
+    """The flags Mosaic GPU's assembler adds to each ptxas run of this process (`assembly_report`'s options:
+    `JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS`, split at spaces as it splits them): what an assembly is beside its
+    PTX, target and tools, so each cache of one keys them (`_assembly`, `compile_evidence.key`)."""
+    return tuple(os.environ.get("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "").split())
+
+
 def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
-                decoded: bool = True, held: dict[str, Assembly] | None = None) -> dict[str, Assembly]:
-    """Within one build share exact PTX, even across different module names or call sites."""
+                decoded: bool = True, held: dict[tuple[str, tuple[str, ...]], Assembly] | None = None
+                ) -> dict[str, Assembly]:
+    """Within one build share exact PTX, even across different module names or call sites, each assembled
+    under the flags its run reads (`assembly_flags`, read once for them all)."""
     printed = {m: PTX[m] for m in modules if m is not None and m in PTX}
     index = {} if held is None else held
-    fresh = tuple(dict.fromkeys(ptx for ptx in printed.values() if ptx not in index))
+    flags = assembly_flags()
+    fresh = tuple(dict.fromkeys(ptx for ptx in printed.values() if (ptx, flags) not in index))
     if fresh:
-        made = compiling.independent(fresh, lambda ptx: _assembly(ptx, generation, build, decoded))
-        index.update(zip(fresh, made, strict=True))
-    return {module: index[ptx] for module, ptx in printed.items()}
+        made = compiling.independent(fresh, lambda ptx: _assembly(ptx, generation, build, decoded, flags))
+        index.update(zip(((ptx, flags) for ptx in fresh), made, strict=True))
+    return {module: index[ptx, flags] for module, ptx in printed.items()}
 
 
 @functools.cache
-def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
+def _assembly(ptx: str, generation: str, build: str, decoded: bool, flags: tuple[str, ...]) -> Assembly:
     """The exact PTX as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
-    `generation` as the GPU does, once a process: its report, read (`ptxas_read`), and its
-    cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
-    ptxas made none."""
+    `generation` as the GPU does under Mosaic GPU's added `flags` (`assembly_flags`), once a process: its
+    report, read (`ptxas_read`), and its cubin's binary (`assembled.binary_of`, decoded when `decoded`), one
+    verdict of ptxas's registers, spills and notes of a loss, None where ptxas made none."""
     ptxas = ptxas_of(build)
     disassembler = nvdisasm() if decoded else None
 
@@ -1262,7 +1269,7 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
     # it before, every check below reading it afresh.
     kept = compile_evidence.evidence(
         compile_evidence.key(ptx, _arch(generation), relocatable=False, ptxas=ptxas,
-                             disassembler=disassembler), made)
+                             disassembler=disassembler, flags=flags), made)
     entry = compile_records.PTX_ENTRY.search(ptx)
     read = ptxas_read(kept)
     if kept.cubin is None:
@@ -1271,7 +1278,10 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
         return Assembly(read, None, "its PTX defines no kernel entry")
     binary = assembled.binary_of(entry.group(1), kept.cubin, decoded=decoded, spilled=read.spilled,
                                  listing=kept.listing)
-    return Assembly(read, dataclasses.replace(binary, notes=read.notes), None)
+    # One verdict: ptxas's own report of the entry's registers where it states one, its spills and losses.
+    return Assembly(read, dataclasses.replace(
+        binary, registers=binary.registers if read.registers is None else read.registers, notes=read.notes),
+        None)
 
 
 def runs(found: list[dict]) -> list[dict]:

@@ -99,11 +99,12 @@ def version(tool: Path | None) -> str:
     return subprocess.run([str(tool), "--version"], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def key(ptx: str, arch: str, relocatable: bool, ptxas: Path, disassembler: Path | None) -> str:
-    """The test cache's key of the evidence of `ptx` assembled for `arch` by `ptxas` (relocatably or whole),
-    listed by `disassembler`: the digest of the schema, both tools' versions, the target, the mode and the
-    PTX."""
-    stated = json.dumps([SCHEMA, version(ptxas), version(disassembler), arch, relocatable])
+def key(ptx: str, arch: str, relocatable: bool, ptxas: Path, disassembler: Path | None,
+        flags: tuple[str, ...] = ()) -> str:
+    """The test cache's key of the evidence of `ptx` assembled for `arch` by `ptxas` (relocatably or whole)
+    under the assembler's added `flags` (`kernel_compile.assembly_flags`), listed by `disassembler`: the
+    digest of the schema, both tools' versions, the target, the mode, the flags and the PTX."""
+    stated = json.dumps([SCHEMA, version(ptxas), version(disassembler), arch, relocatable, list(flags)])
     return PREFIX + hashlib.sha256(stated.encode() + b"\0" + ptx.encode()).hexdigest()
 
 
