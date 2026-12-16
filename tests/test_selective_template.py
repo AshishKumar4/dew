@@ -1071,16 +1071,16 @@ def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
 
 @lowers('sm90')
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
-def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
+def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
     """The forward's shared memory as the template counts it (`forward_scope`, `resources.scratch_bytes`) the
-    scratch Mosaic GPU's resource estimate gives its kernel lowered for an H100, at the derived chunk, of a
-    call from a zero state through the public dispatch (`recurrence_selective.selective_scan`, the template
-    named), which hands the launch no state, so it streams none (`selective.Scan.entering`); and counted for
-    an A100's family, whose walks scope their streams (row 3854, 3859)."""
-    from kernel_compile import SHARED, _dumped, _estimates, dumps, lowered_for
+    scratch Pallas states its kernel lowered for an H100 allocates (`lowered.mosaic_launch`), at the derived
+    chunk, of a call from a zero state through the public dispatch (`recurrence_selective.selective_scan`, the
+    template named), which hands the launch no state, so it streams none (`selective.Scan.entering`); and
+    counted for an A100's family, whose walks scope their streams (row 3854, 3859)."""
+    from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import kernel_calls
-    from dew.nn.kernels.templates import resources
+    from dew.nn.kernels.lowered import kernel_calls, mosaic_launch
+    from dew.nn.kernels.templates import assembled, resources
 
     length, states = 2048, 16
     operands = (jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16),) * 2 + (
@@ -1097,12 +1097,11 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
         with generation.chosen(selective_scan="mosaic_gpu"):
             return recurrence_selective.selective_scan(*given, portable=portable)[0]
 
-    with _dumped(str(tmp_path)):
-        lowered = lowered_for(dispatched, operands, 'sm90')
+    lowered = lowered_for(dispatched, operands, 'sm90')
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == 'mosaic_gpu']
-    estimates = _estimates(calls, dumps(str(tmp_path), '.resources.txt'))
-    (estimate,) = [found for name, found in estimates.items() if name.startswith('selective_scan__')
-                   or name == 'selective_scan']
+    named = {assembled.launch_name(call.name, call.launch): call for call in calls}
+    (stated,) = {mosaic_launch(call.ir).scratch for name, call in named.items()
+                 if name.startswith('selective_scan__') or name == 'selective_scan'}
     dtypes = (jnp.bfloat16,) * 2
     # An sm90's unpacked call splits its tokens across the threads (`selective.splits`), its program's
     # scratch the split's alone; else the channel walk's chunks' ring.
@@ -1110,7 +1109,7 @@ def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed, tmp_path):
              if tiles.blocked else selective.forward_scope(mosaic_sm90.WGMMA, chunk, states, dtypes, packed,
                                                            entering=False))
     counted = resources.scratch_bytes(mosaic_sm90.WGMMA, scope)
-    assert counted == int(SHARED.search(estimate).group(1)), (counted, estimate)
+    assert counted == stated, (counted, stated)
     ampere = bundles.of('sm80', jnp.bfloat16)
     assert resources.shared_bytes(ampere, selective.forward_scope(ampere, chunk, states, dtypes, packed,
                                                                   entering=False)) > 0

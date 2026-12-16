@@ -61,7 +61,6 @@ from dew.nn.kernels.templates import (
     after_walk,
     axes,
     bodies,
-    compiling,
     mosaic,
     mosaic_sm100,
     outputs,
@@ -810,14 +809,15 @@ def _ahead(settled: bool, tiles: Tiles, family: mosaic.Family, interpret, *, den
 
 
 def _named(when, reads: frozenset, called: tuple, rhs) -> dict:
-    """Dew: a `gmm` kernel's name, its guarded walk's (`GUARDED_GMM`) or its own (`GMM`), marked where it
-    reads its matrix ahead of its wait (`reads`) by the matrix's place in its call (`compiling.settled_mark`,
-    which `compiling.settled_reads` checks), its roles then waiting for themselves (`bodies.dependent`)."""
+    """Dew: a `gmm` kernel's name, its guarded walk's (`GUARDED_GMM`) or its own (`GMM`), and where it reads
+    its matrix ahead of its wait (`reads`), the matrix's place in its call, which its call declares
+    (`compiling.settled_declared`, which `compiling.settled_reads` checks), its roles then waiting for
+    themselves (`bodies.dependent`)."""
     name = GMM if when is None else GUARDED_GMM
     if not reads:
         return {'name': name}
-    return {'name': name + compiling.settled_mark([at for at, each in enumerate(called) if each is rhs]),
-            'roles': True}
+    return {'name': name, 'roles': True,
+            'settled': tuple(at for at, each in enumerate(called) if each is rhs)}
 
 
 def _plain(tiles: Tiles, interpret, *, dense: bool, parts: tuple) -> bool:
