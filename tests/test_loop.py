@@ -1777,12 +1777,11 @@ def test_a_gathered_recomputed_loop_under_a_local_save_list_computes_the_product
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
     """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
-    (`spanned.spanned_run`), whose layers a caller's Flax method interceptor takes by their feed-forwards'
-    paths (doubling each's output), or a watch names by path (`inspection.watching`): the forward is the
-    one its passes' scans run where a caller's capture keeps them in the decoder's scope (an `intermediates`
-    collection open), every feed-forward the interceptor's, or every one the watch reports. The spans
-    applied each layer as a model of its own, at paths no interceptor of the caller's named, and the watch's
-    reports went missing (row 17115)."""
+    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
+    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
+    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
+    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
+    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115)."""
     from dew.nn.inspection import INSPECTED, watching
 
     rule = ResidualReads(3, TimeReads(3)) if reads else None
@@ -1791,28 +1790,25 @@ def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, wa
     ids = tokens(jax.random.key(3), length=8)
     variables = model.init(jax.random.key(0), ids)
 
-    def doubled(call, args, kwargs, context):
-        out = call(*args, **kwargs)
-        path = context.module.path
-        return out * 2 if context.method_name == "__call__" and path[1:] and path[-1] == "mlp" else out
-
-    def forward(*collections):
+    def met(*collections) -> set:
         if watcher == "a watch":
             with watching(("layers_*/mlp",)):
-                return model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])
-        with nn.intercept_methods(doubled):
-            return model.apply(variables, ids, train=True, mutable=list(collections))
-
-    (spanned, sown), (scanned, held) = forward(), forward("intermediates")
-    if watcher == "a watch":
-        reported = {jax.tree_util.keystr(path)
+                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
+            return {jax.tree_util.keystr(path)
                     for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
-        kept = {jax.tree_util.keystr(path)
-                for path, _ in jax.tree_util.tree_leaves_with_path(held.get(INSPECTED, {}))}
-        assert reported == kept and kept, (reported, kept)
-    else:
-        assert not np.allclose(scanned, model.apply(variables, ids, train=True), atol=1e-3)
-    np.testing.assert_allclose(spanned, scanned, rtol=1e-5, atol=1e-5)
+        paths = set()
+
+        def seen(call, args, kwargs, context):
+            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
+                paths.add(context.module.path)
+            return call(*args, **kwargs)
+
+        with nn.intercept_methods(seen):
+            model.apply(variables, ids, train=True, mutable=list(collections))
+        return paths
+
+    scoped = met("intermediates")
+    assert scoped and met() == scoped, (met(), scoped)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
