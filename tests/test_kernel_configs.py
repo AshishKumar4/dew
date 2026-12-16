@@ -2081,7 +2081,7 @@ def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_is
         tile = tiling.Tiles(128, block_n, 64, 4, 8, family="tcgen05")
         step = pricing.step_seconds(tile, stated, (2, 2), issued=jnp.bfloat16,
                                     gathered_dtypes=(None, jnp.dtype(jnp.bfloat16)), gathered_steps=True)
-        assert step == pytest.approx(64 / pricing.GATHER_ROWS * pieces * per), block_n
+        assert step == 64 / pricing.GATHER_ROWS * pieces * per, block_n
 
 
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():
