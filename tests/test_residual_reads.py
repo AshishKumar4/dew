@@ -1039,11 +1039,13 @@ def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
     """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
-    `jax.vjp` under a caller's Flax method interceptor tripling its layers' feed-forwards, its pullback run
-    after the interceptor's block closed: its reverse recomputes each span's sub-blocks by the program its
-    forward staged, intercepted (`spanned._staged`), so its logits and every gradient are those of the same
-    loop keeping its forward's residuals (check 1; row 17115's review: the reverse applied them under
-    whatever was installed where it ran, here none)."""
+    `jax.vjp` under a caller's Flax method interceptor scaling its layers' feed-forwards by a trainable
+    coefficient the loss is differentiated in, its pullback run after the interceptor's block closed: its
+    reverse recomputes each span's sub-blocks by the program its forward staged, intercepted, what that
+    program closes over (the coefficient) an operand of the span's rule (`spanned._staged`), so its logits,
+    every parameter's gradient and the coefficient's are those of the same loop keeping its forward's
+    residuals (check 1; row 17115's review: the reverse applied them under whatever was installed where it
+    ran, here none, and closed over the coefficient again, taking no cotangent of it)."""
     from model_support import with_logit_cotangent
     from test_loop import VOCAB, drawn, tiny
 
@@ -1051,17 +1053,19 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
     kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
     recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
 
-    def tripled(call, args, kwargs, context):
-        out = call(*args, **kwargs)
-        return 3 * out if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",) else out
-
     def run(model):
         def results(variables, ids, cotangent):
-            def forward(variables):
-                with nn.intercept_methods(tripled):
+            def forward(variables, scale):
+                def scaled(call, args, kwargs, context):
+                    out = call(*args, **kwargs)
+                    mlp = context.method_name == "__call__" and context.module.path[-1:] == ("mlp",)
+                    return scale.astype(out.dtype) * out if mlp else out
+
+                with nn.intercept_methods(scaled):
                     return model.apply(variables, ids, train=True)
-            logits, pull = jax.vjp(forward, variables)
-            return {"logits": logits, "gradients": pull(cotangent.astype(logits.dtype))[0]}
+            logits, pull = jax.vjp(forward, variables, jnp.float32(1.5))
+            gradients, scale = pull(cotangent.astype(logits.dtype))
+            return {"logits": logits, "gradients": gradients, "scale": scale}
         return jax.jit(results)
 
     draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
