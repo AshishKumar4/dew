@@ -134,13 +134,13 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     from dew.algebra import hooked, leaves, recognize, region_names, xla_dots
     from dew.nn.kernels import launches
 
-    # A body binding no product and no family's anchor at any depth holds no region of either, neither
-    # weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps alone, launched
-    # where Pallas Triton lowers (`leaves.leaf_maps`).
+    # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
+    # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
     # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
     # leaf's, is no update of leaves, and a launch inside it maps no shards.
     mapped = generation.triton_runs() and launches.interpreting() is None
-    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
         return _spliced(jaxpr, maps, _base=choice_context(_base)) if maps else jaxpr
     base = choice_context(_base)

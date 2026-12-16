@@ -60,6 +60,15 @@ def written(index: Index, held: set[int], base) -> list[Written]:
     return found
 
 
+def anchored(jaxpr: jcore.Jaxpr) -> bool:
+    """Whether `jaxpr`'s body runs a pullback stating its call with a hook (`_pullback`) where the program
+    lowers as rewritten: a body the pass weighs though it binds no product (`fusion.fused_program`)."""
+    from dew.algebra import fusion
+
+    return LOWERED_AS_REWRITTEN.get() and any(
+        equation.primitive in fusion._RULED and _pullback(equation) is not None for equation in jaxpr.eqns)
+
+
 class _Pullback(NamedTuple):
     """A pullback span stating its call with a hook, as an equation of a body runs it (`_pullback`): its kind,
     the operands the equation hands it, the equation's result that is its first (`first`), and the place
