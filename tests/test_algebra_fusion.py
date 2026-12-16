@@ -1307,8 +1307,9 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
     last's. Each launch past a block's first few ships to a lowering worker
     (`templates.lowering_workers`), whose identity of it traces the epilogue at its sides' types, the
     scalar typed on the map's manual mesh: within the map's context, as the call's own trace took it
-    (`programs.within_map`), never under the step's own, so no worker raises on it and leaves its launch
-    to the process's own thread, and the process reads each kernel a worker lowered under its own key."""
+    (`programs.within_map`), never under the step's own: each shipped launch is lowered by its worker (its
+    recipe pickled, no raise, no fallback to the process's own thread) and read back by the process under
+    its own key, none lowered here again."""
     from jax.sharding import NamedSharding
     from kernel_compile import certifying_aside_afresh, compiling_for
 
@@ -1329,7 +1330,13 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
         dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
                               out_specs=P("fsdp"))).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
-    assert told["workers/shipped"] and not told["workers/failed"] and not told["lowerings/unshared"], told
+    # Each launch past the block's first few (a later region's scalar epilogue's among them) shipped, its
+    # recipe pickled, lowered by a worker and read back by the process under its own key: none raised, none
+    # fell back to the process's own thread, none lowered again here.
+    shipped = told["workers/shipped"]
+    assert shipped and not told["workers/unshipped"] and not told["workers/failed"], told
+    assert told["workers/lowered"] >= shipped and told["lowerings/hit"] >= shipped, told
+    assert not told["lowerings/unshared"], told
 
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])
