@@ -4447,6 +4447,7 @@ mod tests {
 
     #[test]
     fn fused_and_carry_milp_and_bnb_ignore_unpriced_zero_stage_chains() {
+        use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
         use rime_facts::work::Chain;
 
