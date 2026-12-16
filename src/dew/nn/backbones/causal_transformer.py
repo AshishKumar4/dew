@@ -26,7 +26,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Hashable, Mapping, Sequence
-from typing import ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 import jax
 import jax.numpy as jnp
@@ -1598,11 +1598,12 @@ class CausalTransformer(LinearProducts):
                      reduce_fn=lambda _, value: value, init_fn=lambda: None)
         return hidden, prediction
 
-    def looped(self, x, **stack):
+    def looped(self, x, **stack) -> Any:
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
         passes under one scan, so an inference's program holds two passes whatever the loop's count, and a
         training step's each traced on its own, which stacks no pass's residuals. A subclass whose passes
-        move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`."""
+        move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`.
+        Its stream, a piece's carry, or what `exiting` returns of the stream where the call hands one."""
         return run_loop(self, x, **stack)
 
     def refined(self, anchor, offsets, tau, tokens, *, train: bool = False, positions=None, segment_ids=None,
