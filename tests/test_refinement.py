@@ -720,7 +720,6 @@ def test_first_and_output_passes_keep_their_weights_at_every_drawn_depth(share):
 
 
 def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
-    from dew.nn.pass_rules import MemoryBank
     from dew.objectives.refinement import refinement_sums, walks
 
     # One window, four documents: first half, second half, ordinary chord, and a halted endpoint.
