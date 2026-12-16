@@ -475,7 +475,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         forms = quantized.forms_of(hooks.out_forms, out_dtypes)
         hooked = read_out(family, (config.share, columns), out_dtypes, forms, config.staging, hooks.after())
         # A column side's slice the hook reads beside each read-out (row 14311); a pair's allowance whole.
-        vectors = sum(family.column_registers(hooked.columns, side.dtype)
+        sliced = columns if hooked.columns is None else hooked.columns
+        vectors = sum(family.column_registers(sliced, side.dtype)
                       for side, axes in zip(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                             strict=True) if held_axes(axes) == ('columns',))
         vectors += family.column_registers(columns, jnp.float32) if hooks.accumulators > 1 else 0
