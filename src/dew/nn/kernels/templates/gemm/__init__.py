@@ -48,7 +48,7 @@ class Gather:
         return self.table // self.slots
 
 
-def table_rows(gather) -> jax.Array:
+def gather_rows(gather) -> jax.Array:
     """A gather's rows as an array (`Gather.rows`): a plain table as it is."""
     return gather.rows if isinstance(gather, Gather) else gather
 
@@ -119,7 +119,7 @@ def rows_gathered_wide(x: jax.Array, rows: jax.Array | Gather) -> jax.Array:
     no wide copy of `x` made (`_wide_rows`); a wide `x`'s gather is its own."""
     from dew.nn.precision import at_least_fp32
 
-    rows = table_rows(rows)
+    rows = gather_rows(rows)
     if jnp.dtype(at_least_fp32(x.dtype)) == jnp.dtype(x.dtype):
         return x[rows]
     return _wide_rows()(x, rows)

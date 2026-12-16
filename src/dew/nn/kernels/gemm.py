@@ -68,12 +68,12 @@ from dew.nn.kernels.templates.gemm import (
     as_given,
     as_groups,
     epilogue_vjp,
+    gather_rows,
     grouped_shape,
     grouped_spec,
     launched_whole,
     quantized,
     rows_gathered_wide,
-    table_rows,
     rows_permuted,
     scattered,
     sides as hook_sides,
@@ -135,11 +135,10 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
          transpose_rhs: bool = False, prologue: Hook = NO_HOOK, epilogue: Hook = NO_HOOK, out_dtype,
          out_dtypes: tuple | None = None, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
          prologue_meaning: Callable | None = None, prologue_tiling: Tiling | None = None, compute=None,
-         layer: jax.Array | None = None, paired: jax.Array | None = None,
+         layer: jax.Array | None = None, paired: jax.Array | None = None, beside: tuple = (),
          gather: jax.Array | Gather | None = None, scatter: jax.Array | combined.Combined | None = None,
          applied: jax.Array | None = None, applied_name: str | None = None, named: tuple = (),
-         beside: tuple = (), selected: generation.Route | None = None, summed_as: tuple = (),
-         gathered: jax.Array | None = None):
+         selected: generation.Route | None = None, summed_as: tuple = (), gathered: jax.Array | None = None):
     """Each group's rows of `lhs` times its matrix of `rhs`, through the hooks (the module's docstring):
     `[rows, width]` in `out_dtype`, or a tuple in `out_dtypes`. A `precision` above the default (explicitly or
     through `jax_default_matmul_precision`) sums an fp32 output in IEEE fp32, in XLA as in the kernels: the
@@ -157,18 +156,16 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     layer's alone. Its gradient is the stack's, every other layer's zero. `paired`, a second matrix of `rhs`'s
     shape (a stack of them at the same `layer`), the rows multiply into a second accumulator the epilogue
     takes before its side operands (`epilogue(acc, paired_acc, *sides)`: a gate's and an up projection's
-    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too), makes the
-    product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own order, the
-    router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (row 1376), gathered by
-    XLA elsewhere; a `Gather` its rows `lhs[gather.rows]`, its sort's order read as its tokens where the
-    launch takes it, no table of tokens formed (`Gather.slots`, `Gather.in_range`); the rows' cotangent is
-    summed back into each token's, wide, rounded once (row 12396; a narrow prologue's routes round at its
-    dtype first, row 13508), read at each token's rows and summed once each where `gathered` (int32
-    `[tokens, k]`) states them (`routed.routes_summed`, row 16705). With a prologue, its side operands along
-    the rows are the product's rows' (`gather`'s order, a normalized stream's scale gathered with it), and
-    the prologue runs fused on the gathered rows where Mosaic GPU's launch takes both (row 5391: an expert
-    projection over a normalized or scaled token stream). `scatter`, int32 `[rows]` of a grouped call, a
-    permutation, writes the product's row `i` at each output's row
+    SwiGLU), else an output. `gather`, int32 `[rows]` of a grouped call (a stack's layer's too) or a `Gather`,
+    makes the product's rows `lhs[gather]`, read where they lie: a mixture of experts' tokens in their own
+    order, the router's sort fused into the rows' loads where Mosaic GPU's launch takes the call (row 1376),
+    gathered by XLA elsewhere; the rows' cotangent is summed back into each token's, wide, rounded once (row
+    12396; a narrow prologue's routes round at its dtype first, row 13508), read at each token's rows and
+    summed once each where `gathered` (int32 `[tokens, k]`) states them (`routed.routes_summed`, row 16705).
+    With a prologue, its side operands along the rows are the product's rows' (`gather`'s order, a normalized
+    stream's scale gathered with it), and the prologue runs fused on the gathered rows where Mosaic GPU's
+    launch takes both (row 5391: an expert projection over a normalized or scaled token stream). `scatter`,
+    int32 `[rows]` of a grouped call, a permutation, writes the product's row `i` at each output's row
     `scatter[i]`: the slots in token order, the un-permute fused into Mosaic GPU's stores
     (`stores.Scattered`), written by XLA elsewhere; the outputs' cotangents are read back through it, a gather
     (a `combined.Combined`'s: its rows summed into their tokens). `applied` is the producer's already formed
@@ -178,8 +175,8 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     a remat policy may keep; a saved rounding can stand in for its accumulator in the epilogue's VJP (row
     7131). `beside` puts matrices of the same groups and depth side by side in a launch, each with its own
     output and kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the
-    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's).
-    A `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed)."""
+    route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's). A
+    `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -370,7 +367,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     # An output no reverse pass reaches has no cotangent (None: `Realization.zero_cotangents`).
     cotangents = cotangent if several else (cotangent,)
     acc_shape = ((tokens if gather is None else gather).shape[0], rhs.shape[1 if transpose_rhs else 2])
-    rows_of = None if gather is None else table_rows(gather)  # each row's token, as XLA's gathers read it
+    rows_of = None if gather is None else gather_rows(gather)  # each row's token, as XLA's gathers read it
     d_accs, d_epilogue, narrow = _cotangents(tokens.astype(compute), matrices, group_sizes, prologue,
                                              prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                              epilogue_axes, cotangents, dtypes, compute, acc_shape,
@@ -691,7 +688,7 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
 def _gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`_gemm_t`'s `gather`; None, the operand as it is), by
     XLA."""
-    return tuple(operand if table is None else operand[table_rows(table)]
+    return tuple(operand if table is None else operand[gather_rows(table)]
                  for operand, table in zip(operands, tables, strict=True))
 
 
@@ -969,7 +966,7 @@ def nvfp4_product(lhs: jax.Array, matrix: NvFp4, group_sizes: jax.Array | None =
     if layer is not None and group_sizes is None:
         raise ValueError("a stack of banks' layer is a grouped call's")
     # The packed launch reads a plain table: a `Gather`'s rows formed in XLA.
-    gather = None if gather is None else table_rows(gather)
+    gather = None if gather is None else gather_rows(gather)
     matrix.admitted()
     bank = matrix if layer is None else matrix.layer(layer)
     # Held as given, frozen and grouped where read (`_packed_launch`, `_layer_decoded`; row 14220).
@@ -1552,7 +1549,7 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxGmm()
-    tables = (() if gather is None else (table_rows(gather),))
+    tables = (() if gather is None else (gather_rows(gather),))
     out_forms = quantized.forms_of(out_forms, dtypes) or None
     hooks = NO_HOOKS if epilogue is None else Hooks(
         epilogue=epilogue, epilogue_axes=side_axes, out_dtypes=tuple(dtype.name for dtype in dtypes),
@@ -1614,7 +1611,7 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
     own route: an epilogue's call the template plans no tile for runs it. `taken`, the call's decision from
     its operands' shapes (`mxfp8_takes`), run as decided. A `Gather`'s rows are read as a plain table's
     (`Gather.rows`, formed in XLA): its rows' block scales are that table's rows of theirs."""
-    tables = (() if gather is None else (table_rows(gather),))
+    tables = (() if gather is None else (gather_rows(gather),))
     operands = (lhs.codes, lhs.scales, matrices.codes, matrices.scales, group_blocks, *tables, *sides)
     launch, hooks, stored, tables, out_forms, case = (taken.prepared if taken is not None else _scaled(
         lhs, matrices, group_blocks, interpret, gather, epilogue=epilogue, sides=sides, side_axes=side_axes,
@@ -1807,7 +1804,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                         visible_epilogue=visible_epilogue)
         if launch is grouped_matmul.APART:
             matrices = (rhs, *(() if paired is None else (paired,)), *beside)
-            return scattered(_apart(lhs if gather is None else lhs[table_rows(gather)], matrices, group_sizes,
+            rows = lhs if gather is None else lhs[gather_rows(gather)]
+            return scattered(_apart(rows, matrices, group_sizes,
                                      prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
                                      epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
@@ -1816,7 +1814,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
             # grouped launches taking the rows between, never XLA's ragged dot over every group's matrix.
-            return scattered(kernel(lhs if gather is None else lhs[table_rows(gather)], rhs, group_sizes,
+            return scattered(kernel(lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
                                     prologue_arrays,
                                     epilogue_arrays, paired, first, None, None, None, beside, chained,
                                     interpret=interpret),
@@ -1830,7 +1828,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     def portable(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
                  joined, beside, chained, *, direct_bf16: bool = False):
         config = XlaConfig(transpose_rhs, precision, dense=dense, direct_bf16=direct_bf16)
-        outs = xla_mainloop(config, lhs if gather is None else lhs[table_rows(gather)], rhs, group_sizes,
+        outs = xla_mainloop(config, lhs if gather is None else lhs[gather_rows(gather)], rhs, group_sizes,
                             prologue,
                             prologue_arrays, prologue_axes, epilogue, epilogue_arrays, epilogue_axes, dtypes,
                             several, paired=paired, first=first, joined=joined, beside=beside,
