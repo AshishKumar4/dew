@@ -81,7 +81,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule, read_modules
+from ..pass_rules import PassRule, read_modules, taps_read
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -1499,6 +1499,7 @@ class CausalTransformer(LinearProducts):
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             routed_experts=routed_experts, routed=routed, media_mask=media_mask, admitted=admitted,
             coordinates=coordinates, conditioning=conditioning, whole_blocks=whole_blocks, progress=progress)
+        relay: list = []
         residual = self.looped(
             self._expand(x),
             train=train,
@@ -1507,18 +1508,16 @@ class CausalTransformer(LinearProducts):
             attention_metadata=attention_metadata,
             passes=loop_passes,
             # A `looped` override that drives its own passes takes a query or a piece only where a call gives
-            # one; a count's final norm and head read the taps a first exit run apart hands on (row 17134).
+            # one; a count's run hands on the taps a first exit run apart relays (`run_loop`'s `relay`).
             **({} if loop_refining is None else {"refining": loop_refining}),
             **({} if loop_piece is None else {"piece": loop_piece}),
-            **({} if loop_passes is None else {"exiting": type(self)._exited}),
+            **({} if loop_passes is None else {"relay": relay}),
         )
         if loop_piece is not None and loop_piece.kind != "closed":
             return residual, None
-        if loop_passes is None:
-            return self._exited(residual)
-        # What the count's exiting returned (`run_loop`): the final states and the depths' input.
-        hidden, prediction = tuple(residual)
-        return hidden, prediction
+        # The final norm and head read the relayed taps, so the exit's skipped branch writes no zero of them
+        # (row 17134).
+        return taps_read(type(self)._exited, relay[0] if relay else None)(self, residual)
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,
@@ -1606,8 +1605,7 @@ class CausalTransformer(LinearProducts):
         """Run the layer stack over `x` once, or as `loop` says (`looping.run_loop`): its block's later
         passes under one scan, so an inference's program holds two passes whatever the loop's count, and a
         training step's each traced on its own, which stacks no pass's residuals. A subclass whose passes
-        move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`.
-        Its stream, a piece's carry, or what `exiting` returns of the stream where the call hands one."""
+        move its state by a rule of its own overrides it with `Loop.drive`, handing on the call's `stop`."""
         return run_loop(self, x, **stack)
 
     def refined(self, anchor, offsets, tau, tokens, *, train: bool = False, positions=None, segment_ids=None,
