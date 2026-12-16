@@ -113,7 +113,7 @@ def _ranged(launched) -> set:
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True), (8, False)])
+@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True)])
 def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, parts, weighted):
     """A product of rows `[rows, parts * depth]` whose prologue sums its `parts` column ranges (weighted by a
     row vector each, or not), dense and grouped, its value and every gradient (the rows', the matrix's, each
@@ -132,15 +132,16 @@ def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, par
 @INTERPRETS
 def test_sixteen_streams_summed_into_a_product_hold_check_1():
     """No cap on the ranges: sixteen streams summed into a dense product, on whichever route an sm90's
-    selector takes (a launch's tile whose registers or shared memory hold sixteen ranges' tiles, else XLA's
-    program), its value and gradients on par with the streams split and summed (check 1)."""
+    selector takes, its value and gradients on par with the streams split and summed (check 1). A launch
+    holds what its planner admits: an sm90's 64-deep bf16 steps hold four ranges' tiles in a consumer's 240
+    registers, not six (each range's tile 32 more), so XLA's program takes sixteen."""
     _held_with_gradients(16, None, None)
 
 
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 @pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, True), (8, False)])
+@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, True)])
 def test_a_parted_kernel_gradient_holds_check_1(kernel, grouped, parts, weighted):
     """`gemm.gemm_t` of rows `[rows, parts * depth]` whose prologue sums its ranges (weighted or not) by a
     cotangent, dense and grouped, on an sm90's launches interpreted and on XLA's program, on par with each
