@@ -15,6 +15,7 @@ from reference_error import assert_as_exact
 
 from dew.nn import norms
 from dew.nn.kernels import formats, fused_gemm, gemm, generation
+from dew.nn.kernels.templates.gemm import Gather
 from dew.nn.numerics import ACCURATE
 
 
@@ -336,6 +337,35 @@ def test_fused_product_fuses_its_epilogue_with_gather_and_scatter():
     assert_as_exact(dew_fn, ref_fn, draw, label, truth_fn=truth, seeds=32)
 
 
+
+
+def test_a_fused_product_reads_a_gather_descriptor_as_the_rows_it_names():
+    """`fused_gemm.product`'s `gather` a `Gather` (`Combined.rows`': a sort's order of slots, its top-k): the
+    look for a region's fusible products (`fused`'s discovery) and its launch read the rows it names, its
+    value and gradients bitwise those of the region given its table of rows."""
+    tokens_n, slots, depth, width = 64, 2, 64, 64
+    rng = np.random.default_rng(17041)
+    sizes = jnp.asarray([32, 0, 48, 48], jnp.int32)
+    order = jnp.asarray(rng.permutation(tokens_n * slots), jnp.int32)
+    x = jnp.asarray(rng.normal(size=(tokens_n, depth)) / 4, jnp.bfloat16)
+    w = jnp.asarray(rng.normal(size=(4, depth, width)) / 8, jnp.bfloat16)
+    bias = jnp.asarray(rng.normal(size=(width,)) / 8, jnp.float32)
+    dy = jnp.asarray(rng.normal(size=(tokens_n * slots, width)) / 8, jnp.bfloat16)
+
+    def region(gather):
+        def run(x, w, bias):
+            y = fused_gemm.product(x, w, sizes, out_dtype=jnp.float32, gather=gather, interpret_on_cpu=True)
+            return (y + bias).astype(jnp.bfloat16)
+        return run
+
+    def pulled(gather):
+        with generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"):
+            out, pull = jax.vjp(lambda *a: fused_gemm.fused(region(gather), *a), x, w, bias)
+            return out, pull(dy)
+
+    described, tabled = pulled(Gather(order, slots, in_range=True)), pulled(order // slots)
+    for got, want in zip(jax.tree.leaves(described), jax.tree.leaves(tabled), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
 
 
 def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs():
