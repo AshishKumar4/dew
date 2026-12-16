@@ -92,7 +92,6 @@ from dew.checkpoints._handlers import (
     ORDERED_DIRECTORIES,
     CompressionSpec,
     _handler,
-    _types,
 )
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
