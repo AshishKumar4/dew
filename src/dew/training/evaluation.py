@@ -26,6 +26,7 @@ from typing_extensions import TypeIs
 from dew._coordination import (
     agree_process_phase,
     agreed,
+    agreed_outcome,
     agreed_same,
     broadcast_from_process_zero,
     from_every_process,
@@ -1252,7 +1253,8 @@ class Evaluator[L, E]:
               ) -> tuple[Evaluation | None, TrainState]:
         """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`):
         what it made, None past its failure, and the run's state back, its live weights on its devices again
-        however the evaluation ended, wherever it failed (`restored`). Where `charged`, the whole span, the
+        however the evaluation ended, wherever it failed (`restored`), every rank agreeing they are: one that
+        cannot put them back ends the run on every rank. Where `charged`, the whole span, the
         weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
         branch charges its own)."""
         began, hosted = time.perf_counter(), []
@@ -1260,7 +1262,11 @@ class Evaluator[L, E]:
             evaluated = self.survived(run, int(state.step), phase,
                                       lambda: score(self.evicted(state, shardings, hosted)))
         finally:
-            back = self.restored(state, shardings, hosted)
+            # The live weights back on every rank before any trains on, agreed: a rank that cannot put them
+            # back ends the run on every rank, none training past it into a collective it left.
+            back = state if not self._evicts(state) else agreed(
+                f"the {phase} evaluation's live weights restored",
+                lambda: self.restored(state, shardings, hosted))
             if charged:
                 run.other += time.perf_counter() - began
         return evaluated, back
@@ -1316,15 +1322,22 @@ class Evaluator[L, E]:
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
-        failed (`Exception`, which every process meets alike, as each of an evaluation's failures is agreed
-        before its next collective) and the run goes on past it (`survives`, `_survived`)."""
+        failed (`Exception`) and the run goes on past it (`survives`, `_survived`). Every process agrees its
+        outcome before any goes on, tagged by the evaluation and its step (`agreed_outcome`): a failure one
+        process met past the evaluation's last collective (a metric finishing on the host, its read's cleanup)
+        fails it on every process alike, each going on past its own failure or its peer's; a fatal one (an
+        interrupt, an exit, or any where the run does not go on past one) is raised on every process, never
+        one process training on while another stops or scores."""
+        failure: BaseException | None = None
         try:
-            return evaluate()
-        except Exception as failure:
-            if not self.survives:
-                raise
-            self._survived(failure, run, step, phase)
-            return None
+            evaluated = evaluate()
+        except BaseException as raised:
+            failure, evaluated = raised, None
+        outcome = f"the {phase} evaluation at step {step}"
+        if (gone_past := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
+            return evaluated
+        self._survived(gone_past, run, step, phase)
+        return None
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
