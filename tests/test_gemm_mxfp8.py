@@ -258,15 +258,16 @@ def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recip
         np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
 
 
-@pytest.mark.parametrize("span", [1, 2, 3, 12])
-def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span):
+@pytest.mark.parametrize(("span", "width"), [(1, 128), (2, 128), (3, 128), (12, 128), (1, 256), (4, 256)])
+def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span, width):
     """Row 16429: an MXFP8 product pinned on tcgen05 at a tile whose scale rings hold `span` steps a slot
     (`Tiles.scale_span`, `mosaic_sm100.ScaleRing`: a slot's scale tiles one copy a stream at its first step,
-    given back by the commit after its last's products), interpreted as a B200's over two row tiles of 1536
+    given back by the commit after its last's products; a 256-column tile's matrix scales two tiles of rows a
+    step, each tile's step copied to tensor memory apart), interpreted as a B200's over two row tiles of 1536
     deep (twelve 128-deep steps), every 32-deep block's scale its own and no two steps' alike: bitwise its
     decoded operands' product in XLA, integers each quantized exactly and every sum exact."""
     rng = np.random.default_rng(16429)
-    rows, depth, width = 256, 1536, 128
+    rows, depth = 256, 1536
     # A block's exponent on a period of three blocks, so each four-block step's scales differ from its
     # neighbours'.
     exponent = 2.0 ** (np.arange(depth) // 32 % 3 - 1)
@@ -274,7 +275,7 @@ def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span):
     w = jnp.asarray(rng.integers(-3, 4, (1, depth, width)) * exponent[:, None], jnp.float32)
     rows_q, matrices = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w, transpose=True)
     blocks = jnp.asarray([rows // 128], jnp.int32)
-    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
+    tile = tiling.Tiles(128, width, 128, 3, 1, family="tcgen05", scale_span=span)
 
     def product(kernel):
         with (generation.assumed("sm100"), generation.chosen(mxfp8=kernel),
@@ -312,6 +313,19 @@ def test_a_scale_span_is_whole_spans_of_a_block_scaled_products_unsplit_steps(sp
             mosaic_gpu.spanned_refused(*refused, ragged=ragged)
     with pytest.raises(ValueError):
         tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=2 * copies.BOX_ELEMENTS)
+
+
+def test_a_pinned_scale_span_its_launch_refuses_is_refused_as_a_pin():
+    """Row 17307: an MXFP8 product pinned at a tile whose scale span its launch refuses (three steps a slot
+    over four 128-deep steps, `mosaic_gpu.span_refusal`) is refused as a pin (`tuning.Unpinnable`: the
+    planner's legality reads the launch's rule), where it passed as legal and the launch refused it."""
+    x, w = jnp.ones((256, 512), jnp.float32), jnp.ones((1, 512, 128), jnp.float32)
+    rows_q, matrices = formats.MxFp8.quantized(x), formats.MxFp8.quantized(w, transpose=True)
+    tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=3)
+    with (generation.assumed("sm100"), generation.chosen(mxfp8="mosaic"),
+          tuning.pinned({grouped_quantized.MosaicMxGmm: tile}), pytest.raises(tuning.Unpinnable)):
+        jax.eval_shape(lambda: gemm.mxfp8_product(rows_q, matrices, jnp.asarray([2], jnp.int32),
+                                                  out_dtype=jnp.float32))
 
 
 @INTERPRETS

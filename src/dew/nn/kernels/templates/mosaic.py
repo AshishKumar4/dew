@@ -987,7 +987,7 @@ class ScaleSpans(NamedTuple):
     """The steps a slot of each of a block-scaled tile's scale rings holds, by its ring's name: its rows'
     (`a_scales`) and its matrix's (`b_scales`). One statement its family carries (`Family.spanned`) from its
     tile to its rings' allocation and opening (`Family.streams`, `opened`), its scales' split and their
-    views (`mosaic_sm100.spanned_scales`, `block_scale_views`). `ragged`: each walk's slots from its own
+    views (`mosaic_sm100.block_scale_views`). `ragged`: each walk's slots from its own
     first step, its last one's span cut at its last step, their turns carried across the walks
     (`persistent.tiled`'s `spans`, `turns`): a kernel gradient's, whose groups' rows set where its walks
     start and how far as they run; else every walk is whole spans from its counter's (a product's)."""
@@ -1147,11 +1147,9 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
     scale_spans = STEPPED
     """The steps a slot of each of its block-scale rings holds (`spanned`): a step each."""
 
-    def spanned(self, span: int, extents: tuple[int, int]) -> "Family | None":
-        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`), of
-        `extents` a CTA's rows and its products' columns (`pricing.turned`), each stream's span its
-        `scale_spans`: itself at one, a step's, else None."""
-        del extents
+    def spanned(self, span: int) -> "Family | None":
+        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`), each
+        stream's span its `scale_spans`: itself at one, a step's, else None."""
         return self if span == 1 else None
 
     def ragged_spans(self) -> "Family":

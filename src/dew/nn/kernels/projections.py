@@ -570,15 +570,18 @@ def _projection_backward(out_dtype, interpret, residuals, cotangent):
                                   x.dtype, interpret, (cotangent, w))
     rows_t, rows_t_scales = rows_quantized(x.T)
     dy_t, dy_t_scales = rows_quantized(cotangent.T)
+    # One group is every row (its rows 128 times its blocks, `blockwise_fp8_projection`): a dense call's.
+    dense = group_blocks.shape == (1,)
     grouped = block_scaled_gradient_takes(
         MxFp8.laid(x, transpose=True), MxFp8.laid(cotangent, transpose=True), group_blocks, BLOCKWISE_MX,
-        whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, interpret_on_cpu=interpret)
+        whole=launched_whole(x, cotangent, group_blocks), out_dtype=w.dtype, dense=dense,
+        interpret_on_cpu=interpret)
     if grouped is not None:
         # Blackwell's block-scaled kernel gradient over each group's rows, each 1 x 128 scale its four 32-row
         # blocks' (`as_mx`), on the recipe's own route, stored in the matrix's dtype.
         d_w = block_scaled_gradient(as_mx(rows_t, rows_t_scales, tiled=True),
                                     as_mx(dy_t, dy_t_scales, tiled=True), group_blocks, BLOCKWISE_MX,
-                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped)
+                                    out_dtype=w.dtype, interpret_on_cpu=interpret, taken=grouped, dense=dense)
     else:
         d_w = blockwise_fp8_kernel_gradient(rows_t, dy_t, group_blocks, rows_t_scales.T, dy_t_scales.T,
                                             out_dtype=w.dtype, interpret_on_cpu=interpret)

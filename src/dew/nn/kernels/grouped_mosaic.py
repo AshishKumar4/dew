@@ -670,7 +670,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         steps = self._spanned_steps(ba, tile, target)
         for span in () if steps is None else (span for span in self._scale_spans(ba, steps) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
-            if not self._admits(ba, spanned, target):
+            if not self._admits(ba, spanned, target):  # its span the launch's (`_span_refuses`) among them
                 continue
             family = pricing.family_of(spanned, self._operand_dtype(ba), target)
             planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
@@ -1211,7 +1211,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         if (family is None or config.cluster > family.cluster or not mosaic_gpu.pair_takes(config, family)
                 or (family.pairs_product and ba.arguments['interpret'])
                 or self._pair_refuses(ba, config, family) or self._pingpong_refuses(ba, config, family)
-                or self._claimed_refuses(ba, config, family)
+                or self._claimed_refuses(ba, config, family) or self._span_refuses(ba, config, target)
                 or not self._divides(ba, config, target) or self._refused(ba, config, target)):
             return False
         hooks = ba.arguments['hooks']
@@ -1282,6 +1282,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         consumer's half)."""
         return config.pingpong and (not family.takes_pingpong or (self.STAGED_ROWS and not self.unstaged(ba))
                                     or self._scaled or config.swapped)
+
+    RAGGED_SPANS: ClassVar[bool] = False
+    """Whether its launch's walks of any steps span its scale rings, each walk's slots its own
+    (`mosaic.ScaleSpans.ragged`: a kernel gradient's); else whole spans of every tile's stated steps."""
+
+    def _span_refuses(self, ba, config: tiling.Tiles, target) -> bool:
+        """Whether its launch refuses `config`'s scale span (`mosaic_gpu.span_refusal`, its launch's rule): a
+        pin's or a pick's as a derived tile's."""
+        from .templates.gemm import mosaic_gpu
+
+        step = mosaic_gpu.scale_step(config, self._operand_dtype(ba)) if self.BLOCK_SCALED else None
+        return config.scale_span > 1 and mosaic_gpu.span_refusal(
+            config, self._spanned_steps(ba, config, target), step=step, ragged=self.RAGGED_SPANS) is not None
 
     def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: one of a launch claiming

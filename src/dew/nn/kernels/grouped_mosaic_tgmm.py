@@ -99,6 +99,8 @@ class MosaicTgmm(_Mosaic):
                                       dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
                                       interpret=bool(call['interpret'])).steps
 
+    RAGGED_SPANS: ClassVar[bool] = True  # its walks' slots each its own (`mosaic_tgmm`'s `spanned_refused`)
+
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
         # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they

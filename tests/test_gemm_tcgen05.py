@@ -310,6 +310,32 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 
+@pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
+def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name):
+    """Row 17306: the 4B's up projection in the blockwise FP8 recipe (`projections.blockwise_fp8_projection`,
+    one group of every row: its rows 128 times its blocks), differentiated on a Blackwell: its kernel
+    gradient (`gemm.block_scaled_gradient`, Blackwell's MX form) is a dense call to the planner and the
+    launch alike (`dense`), its scale rings a whole divisor of its 96 stated steps a slot."""
+    from dew.nn.kernels import grouped_quantized, projections
+
+    rows, depth, width = 12288, 2560, 9216
+
+    def loss(x, w):
+        out = projections.blockwise_fp8_projection(x, w, jnp.asarray([rows // 128], jnp.int32),
+                                                   out_dtype=jnp.bfloat16)
+        return jnp.sum(out.astype(jnp.float32))
+
+    with generation.assumed(generation_name), generation.chosen(blockwise_fp8="mosaic"), \
+            tuning.seen() as launched:
+        jax.eval_shape(jax.grad(loss, argnums=1), jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                       jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+    [(config, arguments)] = [(each.config, each.arguments) for each in launched
+                             if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+    assert arguments.get('dense'), arguments
+    assert isinstance(config, tiling.Tiles), config
+    assert config.scale_span > 1 and rows // config.block_k % config.scale_span == 0, config
+
+
 def _exactly_summed():
     """The 4B's up projection (12,288 rows of 2560 into 9216) summed exactly: an fp32 output above the default
     precision (`product.declared`'s exact sums, each depth step's partial promoted apart, a running sum
