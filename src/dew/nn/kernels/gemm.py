@@ -1739,17 +1739,16 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None):
     """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
     widening, its fp32 product's bf16 parts counted from it (`_arrived`); `summed_as`, the outputs of the
-    product whose accumulator it
-    recomputes (a reverse pass's, at fp32), whose sums it repeats (`product.promoted`: an fp32 output's
-    exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix its first group reads
-    (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs' rows they land at
-    (`gemm`'s); `joined`, rows of `lhs`'s shape that `paired` multiplies into the one product, `lhs @ rhs +
-    joined @ paired` summed and rounded once, of no hooks, gather or scatter (`grouped_matmul.gmm_call`'s;
-    a paired product's input gradient, `_input_cotangents`); `beside`, matrices side by side with `rhs`, an
-    output each (`gemm`'s); `chained`, further `(rows, matrix)` products summed with `lhs @ rhs`, one
-    output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient, `_input_cotangents`); `selected`,
-    the route a caller's selection of the call found (`_one_launch`'s), run and reported as it is
-    (`grouped_matmul.launched`'s)."""
+    product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
+    (`product.promoted`: an fp32 output's exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix
+    its first group reads (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs'
+    rows they land at (`gemm`'s); `joined`, rows of `lhs`'s shape that `paired` multiplies into the one
+    product, `lhs @ rhs + joined @ paired` summed and rounded once, of no hooks, gather or scatter
+    (`grouped_matmul.gmm_call`'s; a paired product's input gradient, `_input_cotangents`); `beside`, matrices
+    side by side with `rhs`, an output each (`gemm`'s); `chained`, further `(rows, matrix)` products summed
+    with `lhs @ rhs`, one output (`grouped_matmul.gmm_call`'s; a multi-matrix input gradient,
+    `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
+    and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
@@ -1805,16 +1804,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         launch = grouped_matmul.launched(*call, product=product, whole=whole, selected=selected,
                                         visible_epilogue=visible_epilogue)
         if launch is grouped_matmul.APART:
-            matrices = (rhs, *(() if paired is None else (paired,)), *beside)
             rows, read = _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, gather,
                                      dtypes, epilogue is not None, whole=whole, transpose_rhs=transpose_rhs,
                                      interpret=interpret, precision=precision, dense=dense, first=first,
                                      summed_as=summed_as, formed=counts is not None)
-            return scattered(_apart(rows, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
-                                     epilogue, epilogue_arrays, epilogue_axes, dtypes, several=several,
-                                     summed_as=summed_as or dtypes, transpose_rhs=transpose_rhs,
-                                     interpret_on_cpu=interpret_on_cpu, precision=precision, dense=dense,
-                                     first=first, gather=read), scatter)
+            return scattered(_apart(rows, (rhs, *(() if paired is None else (paired,)), *beside), group_sizes,
+                                     prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
+                                     epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
+                                     transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+                                     precision=precision, dense=dense, first=first, gather=read), scatter)
         if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
