@@ -308,6 +308,50 @@ class TopP(_Numerical):
         return jnp.where(removed, FILTER, logits)
 
 
+def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
+    """`scores` `[..., vocab]` filtered as `TopK` of `k` and then `TopP` leaving out the ascending tail of
+    mass at most `excluded_mass` of what `TopK` kept filter them, in float32, a row at a time (`jax.vmap`: no
+    collective across the rows a mesh splits): the `k` highest read by `lax.top_k`, the entries tied at the
+    `k`th counted over the whole row, and the nucleus found over them alone, where `TopP.apply` sorted every
+    entry of the row, the `k` kept and every filtered one (248K a row a decode step). As the two filter: an
+    entry tied at the `k`th kept by `TopK`, the tail's ties left out from the lowest index, the best never;
+    every entry kept as it is, every other `FILTER`."""
+    def row(values: jax.Array) -> jax.Array:
+        top, order = lax.top_k(values, min(k, values.shape[-1]))
+        cutoff, best = top[-1], top[0]
+        tied = values == cutoff
+        ties, held = jnp.sum(tied), jnp.sum(top == cutoff)
+        # The kept entries' probabilities, each by its share of what `TopK` keeps: the `k` highest and every
+        # entry tied at the `k`th beyond them.
+        share = jnp.exp(cutoff - best)
+        total = jnp.sum(jnp.exp(top - best)) + (ties - held).astype(jnp.float32) * share
+        # In ascending order: the tied entries first, by index, each `share / total`; then the entries above
+        # the `k`th, by value and index.
+        ascending, at = lax.sort((top, order), num_keys=2)
+        above = jnp.where(ascending > cutoff, jnp.exp(ascending - best) / total, 0.0)
+        tail = ties.astype(jnp.float32) * share / total + jnp.cumsum(above) <= excluded_mass
+        tail = tail & (ascending > cutoff) & (jnp.arange(at.shape[0]) < at.shape[0] - 1)
+        rank = jnp.cumsum(tied) - 1
+        tied_out = tied & ((rank + 1).astype(jnp.float32) * share / total <= excluded_mass)
+        # Where every kept entry ties at the `k`th, the best, the last of them by index, is never left out.
+        tied_out = tied_out & ~((held == top.shape[0]) & (rank == ties - 1))
+        out = tied_out.at[at].max(tail) | (values < cutoff)
+        return jnp.where(out, FILTER, values)
+
+    wide = scores.astype(jnp.float32)
+    return jax.vmap(row)(wide.reshape(-1, wide.shape[-1])).reshape(wide.shape)
+
+
+def _nucleus(transform) -> float | jax.Array | None:
+    """The mass the tail `transform` leaves out holds at most, where it is a `TopP` (as `as_pytree` binds one
+    or as it is), else None."""
+    if isinstance(transform, TopP):
+        return 1.0 - transform.p
+    if isinstance(transform, jax.tree_util.Partial) and transform.func is TopP.apply:
+        return transform.args[0]
+    return None
+
+
 @struct.dataclass
 class MinP(_Numerical):
     """Relative filtering at `p` times the top probability, as `MinPLogitsWarper`."""
@@ -1034,8 +1078,16 @@ class LogitsChain:
         return bool(self.transforms) and type(self.transforms[-1]) is Greedy
 
     def __call__(self, state: StepState, logits: jax.Array) -> jax.Array:
-        for transform in self.transforms:
-            logits = transform(state, logits).astype(jnp.float32)
+        transforms, at = self.transforms, 0
+        while at < len(transforms):
+            transform = transforms[at]
+            # A top-k followed by a top-p filters as one (`top_k_top_p_kept`), no sort of the vocabulary.
+            following = transforms[at + 1] if at + 1 < len(transforms) else None
+            excluded = _nucleus(following) if isinstance(transform, TopK) else None
+            if excluded is not None:
+                logits, at = top_k_top_p_kept(logits, transform.k, excluded), at + 2
+                continue
+            logits, at = transform(state, logits).astype(jnp.float32), at + 1
         return logits
 
 

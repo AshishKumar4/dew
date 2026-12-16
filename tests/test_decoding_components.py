@@ -111,3 +111,54 @@ def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
 
 
 PENALTIES = recording(Path(__file__).resolve().parent / "fixtures" / "decoding" / "penalties.npz")
+
+
+def _in_turn(logits, k: int, p: float):
+    """`logits` filtered by `TopK` of `k` and then `TopP` of `p`, each as it filters alone."""
+    kept = decoding.TopK(k)(None, logits).astype(jnp.float32)
+    return decoding.TopP.apply(1.0 - p, None, kept)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("tied", [False, True], ids=["drawn", "tied"])
+def test_a_top_k_followed_by_a_top_p_filters_as_one_as_the_two_filter_in_turn(tied, dtype):
+    """A chain whose top-k a top-p follows (`decoding.LogitsChain`, `top_k_top_p_kept`) keeps every entry the
+    two keep in turn (`TopK` then `TopP`'s sort of the whole row), bit for bit, its entries their own and
+    every other filtered: over drawn rows, and over rows of few values, ties at the `k`th kept by top-k and
+    the tail's ties left out from the lowest index, at a top-k past the row's width and a top-p of one among
+    the choices; no sort of the row (row 17288: the top-p sorted every entry, the `k` kept and every
+    filtered one)."""
+    rng = np.random.default_rng(17288)
+    width = 97
+    drawn = rng.integers(-3, 4, (64, width)) if tied else rng.normal(scale=2.0, size=(64, width))
+    logits = jnp.asarray(drawn, dtype)
+    for k in (1, 4, 13, width + 3):
+        for p in (0.15, 0.6, 0.93, 1.0):
+            chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(p))))
+            got = np.asarray(jax.jit(chained)(None, logits))
+            want = np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, k, p))
+            np.testing.assert_array_equal(got, want, err_msg=f"k {k}, p {p}")
+            assert np.isfinite(got).any(axis=-1).all()
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_top_k_followed_by_a_top_p_over_rows_a_mesh_splits_runs_each_row_on_its_own_device():
+    """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over rows an Explicit axis splits, as a served
+    batch's logits lie, filters each row where it lies: its program holds no collective, and it keeps what the
+    two keep in turn off the mesh (row 17288)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    rng = np.random.default_rng(17289)
+    logits = jnp.asarray(rng.normal(scale=2.0, size=(8, 211)), jnp.float32)
+    chained = decoding.chain((decoding.TopK(9), decoding.as_pytree(decoding.TopP(0.8))))
+    mesh = jax.make_mesh((4,), ("data",), axis_types=(AxisType.Explicit,), devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data")))
+        step = jax.jit(lambda logits: chained(None, logits))
+        text = step.lower(rows).compile().as_text()
+        got = step(rows)
+    collectives = ("all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter")
+    held = [name for name in collectives if f" {name}(" in text or f" {name}-start(" in text]
+    assert not held, held
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(_in_turn(logits, 9, 0.8)))
+
