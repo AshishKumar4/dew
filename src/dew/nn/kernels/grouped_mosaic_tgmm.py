@@ -235,8 +235,7 @@ class MosaicTgmm(_Mosaic):
         from .templates.gemm import pricing
 
         tile = self._derived(ba, target, fits=fits)
-        # Cotangents side by side run unsplit (`beside.refusal`), as a rows-contiguous call does.
-        if (tile is None or self.K_MAJOR or ba.arguments.get('beside') or self.balanced(ba, tile, target)
+        if (tile is None or self._unsplit(ba) or self.balanced(ba, tile, target)
                 or self._splits(ba, tile, target) == 1):
             return tile
         partials, d = self._partials(ba), self._operand_dtype(ba)
@@ -249,6 +248,12 @@ class MosaicTgmm(_Mosaic):
             return tile
         split = dataclasses.replace(sliced, splits=splits)
         return tile if self._refused(ba, split, target) else split
+
+    def _unsplit(self, ba) -> bool:
+        """Whether the call runs unsplit, its tile derived and taken so: a rows-contiguous one's, cotangents
+        side by side (`beside.refusal`), rows in column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_refused`:
+        a range's split runs would read another's)."""
+        return self.K_MAJOR or bool(ba.arguments.get('beside')) or ba.arguments['hooks'].ranges > 1
 
     def _splits(self, ba, tile: tiling.Tiles, target) -> int:
         from .templates.gemm import pricing
@@ -346,11 +351,10 @@ class MosaicTgmm(_Mosaic):
                                or not self._swaps_at(ba, config, target)
                                or self._refused(ba, config, target)):
             return False
-        # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a
-        # rows-contiguous call's, a pair's products', cotangents side by side (`beside.refusal`), rows in
-        # column ranges (`Hooks.ranges`, `mosaic_gpu.ranged_refused`), past the workspace budget.
+        # A split judged as its unsplit runs (`_ran`), so refused here what those cannot see: a call that
+        # runs unsplit (`_unsplit`), a pair's products', past the workspace budget.
         if config.splits > 1 and (
-                self.K_MAJOR or ba.arguments.get('beside') or ba.arguments['hooks'].ranges > 1
+                self._unsplit(ba)
                 or pricing.family_of(config, self._operand_dtype(ba), target).pairs_product
                 or not pricing.within_split_budget(target,
                                                    config.splits * self._slice_bytes(ba, config, target))):

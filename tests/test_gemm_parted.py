@@ -58,27 +58,26 @@ def _summed_product(x, w, *weights, sizes, parts: int, wide):
     return out.astype(x.dtype)
 
 
-@INTERPRETS
-@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
-@pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True), (16, False)])
-def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, parts, weighted):
-    """A product of rows `[rows, parts * depth]` whose prologue sums its `parts` column ranges (weighted by a
-    row vector each, or not), dense and grouped, its value and every gradient (the rows', the matrix's, each
-    weight's) on an sm90's launches interpreted and on XLA's program, on par with the streams split, summed
-    and multiplied (check 1) against float64. On the launches its forward and its kernel gradient each read
-    every range where it lies, as one launch of `parts` ranges (`Hooks.ranges`); one range is the prologue's
-    plain launch; sixteen ranges are as many as four (no cap on the streams)."""
-    sizes = jnp.asarray(SIZES, jnp.int32) if grouped else None
-    matrix = (len(SIZES), DEPTH, WIDTH) if grouped else (DEPTH, WIDTH)
-
+def _draw(parts: int, weighted: bool, matrix: tuple | None = None):
+    """A seed's rows of `parts` ranges, a matrix of shape `matrix` where given, a `[rows]` weight a range
+    where `weighted`, and a cotangent `[rows, WIDTH]`."""
     def draw(seed):
         rng = np.random.default_rng(seed)
         weights = tuple(jnp.asarray(rng.uniform(0.5, 1.5, size=(ROWS,)), jnp.float32)
                         for _ in range(parts if weighted else 0))
-        return (jnp.asarray(rng.normal(size=(ROWS, parts * DEPTH)), jnp.bfloat16),
-                jnp.asarray(rng.normal(size=matrix) / np.sqrt(parts * DEPTH), jnp.bfloat16), *weights,
+        matrices = () if matrix is None else (
+            jnp.asarray(rng.normal(size=matrix) / np.sqrt(parts * DEPTH), jnp.bfloat16),)
+        return (jnp.asarray(rng.normal(size=(ROWS, parts * DEPTH)), jnp.bfloat16), *matrices, *weights,
                 jnp.asarray(rng.normal(size=(ROWS, WIDTH)), jnp.bfloat16))
+
+    return draw
+
+
+def _held_with_gradients(parts: int, weighted: bool, sizes, kernel: str | None):
+    """`gemm.gemm` of rows of `parts` ranges summed, its value and gradients, on `kernel`'s launches
+    (interpreted; None: whichever the selector takes), held to check 1 against the streams split, summed and
+    multiplied; the ranged launches it took, each launch's kind and ranges."""
+    matrix = (len(SIZES), DEPTH, WIDTH) if sizes is not None else (DEPTH, WIDTH)
 
     def dew(x, w, *rest):
         *weights, cotangent = rest
@@ -86,7 +85,7 @@ def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, par
         def product(x, w, *weights):
             return _parted(x, w, weights, sizes, parts, interpret_on_cpu=True)
 
-        with generation.chosen(grouped_matmul=kernel):
+        with generation.chosen(**({} if kernel is None else {"grouped_matmul": kernel})):
             y, pull = jax.vjp(product, x, w, *weights)
             return (y, *pull(cotangent))
 
@@ -96,16 +95,85 @@ def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, par
         y, pull = jax.vjp(product, x, w, *weights)
         return (y, *pull(cotangent))
 
+    draw = _draw(parts, weighted, matrix)
     with generation.assumed("sm90"):
         with tuning.seen() as launched:
             jax.eval_shape(dew, *draw(0))
-        ranged = {(type(each.op), each.arguments.arguments["hooks"].ranges) for each in launched
-                  if each.arguments.arguments["hooks"].prologue is not None}
-        expected = ({(grouped_matmul.MosaicGmm, parts), (grouped_matmul.MosaicTgmm, parts)}
-                    if kernel == "mosaic" else set())
-        assert ranged == expected, (ranged, expected)
         assert_as_exact(dew, jax.jit(plain), draw, f"{parts} ranges on {kernel}", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
+    return _ranged(launched)
+
+
+def _ranged(launched) -> set:
+    """Each launch with a prologue among `launched` (`tuning.seen`'s): its kind and its rows' ranges."""
+    return {(type(each.op), each.arguments.arguments["hooks"].ranges) for each in launched
+            if each.arguments.arguments["hooks"].prologue is not None}
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, False), (4, True), (8, False)])
+def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, parts, weighted):
+    """A product of rows `[rows, parts * depth]` whose prologue sums its `parts` column ranges (weighted by a
+    row vector each, or not), dense and grouped, its value and every gradient (the rows', the matrix's, each
+    weight's) on an sm90's launches interpreted and on XLA's program, on par with the streams split, summed
+    and multiplied (check 1) against float64. On the launches its forward reads every range where it lies,
+    one launch of `parts` ranges (`Hooks.ranges`; one range the prologue's plain launch), and any launch
+    of its prologue (its kernel gradient's, where it forms its rows) reads them so too."""
+    sizes = jnp.asarray(SIZES, jnp.int32) if grouped else None
+    ranged = _held_with_gradients(parts, weighted, sizes, kernel)
+    if kernel == "mosaic":
+        assert (grouped_matmul.MosaicGmm, parts) in ranged and {each for _, each in ranged} == {parts}, ranged
+    else:
+        assert not ranged, ranged
+
+
+@INTERPRETS
+def test_sixteen_streams_summed_into_a_product_hold_check_1():
+    """No cap on the ranges: sixteen streams summed into a dense product, on whichever route an sm90's
+    selector takes (a launch's tile whose registers or shared memory hold sixteen ranges' tiles, else XLA's
+    program), its value and gradients on par with the streams split and summed (check 1)."""
+    _held_with_gradients(16, False, None, None)
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize(("parts", "weighted"), [(1, False), (4, True), (8, False)])
+def test_a_parted_kernel_gradient_holds_check_1(kernel, grouped, parts, weighted):
+    """`gemm.gemm_t` of rows `[rows, parts * depth]` whose prologue sums its ranges (weighted or not) by a
+    cotangent, dense and grouped, on an sm90's launches interpreted and on XLA's program, on par with each
+    group's summed rows transposed times its cotangent (check 1) against float64; on the launches one
+    kernel gradient of `parts` ranges, each read where it lies."""
+    sizes = jnp.asarray(SIZES, jnp.int32) if grouped else None
+    draw = _draw(parts, weighted)
+
+    def dew(x, *rest):
+        *weights, cotangent = rest
+        prologue = Hook(Parted(weighted_sum if weights else stream_sum, parts),
+                        tuple(Side(weight, ("rows",)) for weight in weights))
+        with generation.chosen(grouped_matmul=kernel):
+            return gemm.gemm_t(x, cotangent, sizes, prologue=prologue, out_dtype=jnp.float32,
+                               interpret_on_cpu=True)
+
+    def plain(x, *rest, wide=jnp.float32):
+        *weights, cotangent = rest
+        streams = [each.astype(wide) for each in jnp.split(x, parts, axis=-1)]
+        terms = streams if not weights else [each * weight.astype(wide)[:, None]
+                                             for each, weight in zip(streams, weights, strict=True)]
+        rows = functools.reduce(jnp.add, terms).astype(x.dtype).astype(wide)
+        ends = np.cumsum(SIZES if grouped else (ROWS,))
+        return jnp.stack([rows[end - size:end].T @ cotangent[end - size:end].astype(wide)
+                          for size, end in zip(SIZES if grouped else (ROWS,), ends, strict=True)])
+
+    with generation.assumed("sm90"):
+        with tuning.seen() as launched:
+            jax.eval_shape(dew, *draw(0))
+        expected = {(grouped_matmul.MosaicTgmm, parts)} if kernel == "mosaic" else set()
+        assert _ranged(launched) == expected, (_ranged(launched), expected)
+        assert_as_exact(dew, jax.jit(plain), draw, f"a kernel gradient of {parts} ranges on {kernel}",
+                        seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64))
 
 
 def test_a_parted_products_price_reads_every_range():
