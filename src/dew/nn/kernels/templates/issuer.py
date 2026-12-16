@@ -1019,8 +1019,10 @@ class Issuer[Accumulator](abc.ABC):
         """`products` of one pair of parts, its contraction's depths issued from its last instruction's step
         to its first (`product.Descending`): an instruction's depth (`product.STEP_BYTES` of its operands'
         widest) a product, as many instructions as one product's: mma.sync's and tcgen05's, which commit no
-        group a product. A warpgroup MMA's product keeps its one group (`WgmmaIssuer.descended`), and the
-        MXU's reads its tiles last first in one product (`MxuIssuer.descended`)."""
+        group a product, and a warpgroup MMA's, a group a step (Pallas commits each product's instructions,
+        `plgpu.wgmma`, ascending over its depth), each counted as the walk's waits read them (`committed`):
+        one accumulator's instructions run in their issue order, so its sum is the steps' last first however
+        they are grouped. The MXU's reads its tiles last first in one product (`MxuIssuer.descended`)."""
         depth = lhs.shape[1]
         step = product.STEP_BYTES // max(jnp.dtype(lhs.dtype).itemsize, jnp.dtype(rhs.dtype).itemsize)
         for start in range(depth - step, -1, -step):

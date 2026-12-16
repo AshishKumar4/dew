@@ -31,17 +31,18 @@ def _cancelling_steps():
     return a.astype(jnp.bfloat16), b.astype(jnp.bfloat16), expected
 
 
-def _wgmma_stepped(a, b):
-    """`a @ b` by warpgroup MMA's products into a fresh accumulator (`Family.summed`), both operands shared
-    tiles, interpreted."""
+def _wgmma_stepped(a, b, *, descending: bool = False):
+    """`a @ b` by warpgroup MMA's products into a fresh accumulator (`Family.summed`), its depth's steps
+    issued from the last where `descending` (`Issuer.descended`), both operands shared tiles, interpreted."""
     from dew.nn.kernels.templates import mosaic_sm90
 
     family = mosaic_sm90.FED  # one warpgroup, no producer
+    issue = family.descended if descending else family.products
 
     def body(a_gmem, b_gmem, out_gmem):
         def scoped(a_smem, b_smem):
             a_smem[...], b_smem[...] = a_gmem[...], b_gmem[...]
-            out_gmem[...] = family.summed((ISSUED, ISSUED), lambda acc: family.products(acc, a_smem, b_smem))
+            out_gmem[...] = family.summed((ISSUED, ISSUED), lambda acc: issue(acc, a_smem, b_smem))
 
         swizzling.run_scoped(scoped, *(plgpu.SMEM((ISSUED, ISSUED), jnp.bfloat16) for _ in range(2)),
                              collective_axes="wg")
@@ -96,13 +97,17 @@ def _mma_descended(a, b):
 
 
 @INTERPRETS
-def test_a_descending_product_adds_its_instructions_steps_from_the_last():
+@pytest.mark.parametrize("family", ["wgmma", "mma.sync"])
+def test_a_descending_product_adds_its_instructions_steps_from_the_last(family):
     """A descending product (`product.Descending`, the keys' gradient's under the accurate forms, ledger
-    17126) on mma.sync adds its depth's 16-deep steps from the last: across the steps that cancel
-    (`_cancelling_steps`), `-2^24 + 2^24` first, then the 1 the first step holds, so both columns read 1,
-    where the steps added from the first lose the 1 in the second."""
+    17126) on warpgroup MMA (Hopper's, row 17280) and mma.sync adds its depth's 16-deep steps from the last:
+    across the steps that cancel (`_cancelling_steps`), `-2^24 + 2^24` first, then the 1 the first step
+    holds, so both columns read 1, where the steps added from the first lose the 1 in the second."""
     a, b, expected = _cancelling_steps()
     expected[:, 1] = 1.0
-    with generation.assumed("sm80"):
-        found = _mma_descended(a, b)
+    if family == "wgmma":
+        found = _wgmma_stepped(a, b, descending=True)
+    else:
+        with generation.assumed("sm80"):
+            found = _mma_descended(a, b)
     np.testing.assert_array_equal(np.asarray(found), expected)

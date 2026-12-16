@@ -200,14 +200,6 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
         plgpu.wgmma(acc, lhs, rhs)
         return acc
 
-    def descended(self, acc, lhs, rhs, *, support=None):
-        # One group a product, its depth in the warpgroup MMA's own order: Pallas lowers a product to its
-        # instructions over the depth first to last and one commit (`plgpu.wgmma`), so a step last first a
-        # product would commit a group a step, four a 64-deep pair, past the walk's cadence (`committed`).
-        # A 64-token chunk's keys' gradient holds within check 1 so (1.36 times the recurrence's distance
-        # from float64, private/rec-ratedwhere-2), where a TPU's 128-token chunk's needs its last first.
-        return self.products(acc, lhs, rhs, support=support)
-
     def issued_when(self, issuing, acc, issue):
         # The warpgroup's accumulator its MMAs write in place: issued under a branch on `issuing`, its groups
         # counted either way (`Issuer.settled` waits until at most so many are in flight, which fewer meet);
