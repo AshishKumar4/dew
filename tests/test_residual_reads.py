@@ -1054,7 +1054,7 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
     recomputed = kept.clone(loop=dataclasses.replace(kept.loop, remat=True))
 
     def run(model):
-        def results(variables, ids, cotangent):
+        def results(variables, ids, cotangent, scale):
             def forward(variables, scale):
                 def scaled(call, args, kwargs, context):
                     out = call(*args, **kwargs)
@@ -1063,12 +1063,16 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
 
                 with nn.intercept_methods(scaled):
                     return model.apply(variables, ids, train=True)
-            logits, pull = jax.vjp(forward, variables, jnp.float32(1.5))
-            gradients, scale = pull(cotangent.astype(logits.dtype))
-            return {"logits": logits, "gradients": gradients, "scale": scale}
+            logits, pull = jax.vjp(forward, variables, scale)
+            gradients, d_scale = pull(cotangent.astype(logits.dtype))
+            return {"logits": logits, "gradients": gradients, "scale": d_scale}
         return jax.jit(results)
 
-    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
+    plain = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
+
+    def draw(seed):
+        # The coefficient drawn beside the variables, widened with them for the truth.
+        return (*plain(seed), np.float32(1.25 + seed / 64))
     assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse, its forward intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
 
