@@ -614,7 +614,8 @@ def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
     return jax.tree.map(placed, operands)
 
 
-def shard_shapes(operands: Sequence[jax.Array], specs) -> tuple[jax.ShapeDtypeStruct, ...]:
+def shard_shapes(operands: Sequence[jax.Array | jax.ShapeDtypeStruct], specs
+                 ) -> tuple[jax.ShapeDtypeStruct, ...]:
     """Each of `operands` as `manual_map(local, specs, ...)` hands it to `local`: its shape on each shard of
     the axes its spec names (`jax.sharding.NamedSharding.shard_shape`), whole off a mesh or where the
     context holds every axis manual already."""

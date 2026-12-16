@@ -2038,8 +2038,9 @@ class _Laid(NamedTuple):
     def shape(self, shape: tuple[int, ...]) -> tuple[int, ...] | None:
         """`shape` laid flat (`_flat_shape`), on one device's rows where the region runs on each's."""
         laid = _flat_shape(shape, self.rows)
-        led = laid is not None and self.local is not None and tuple(shape[:len(self.rows)]) == self.rows
-        return (self.local, *laid[1:]) if led else laid
+        if laid is None or self.local is None or tuple(shape[:len(self.rows)]) != self.rows:
+            return laid
+        return (self.local, *laid[1:])
 
     def aval(self, aval: ShapedArray) -> ShapedArray:
         """`aval` laid flat: its shape `shape`'s, its sharding's spec its first row axis's and its last's
