@@ -247,7 +247,7 @@ def _pulled(differentiated, count: int, moving: tuple[int, ...], saved, operands
         if pull is None:
             # Its finished offsets, as the forward held them when it read them: the final ones before its
             # own slot, each written by its own sub-block alone, and the initial ones from it.
-            finished = None if before is None else jnp.where(before, final, initial)
+            finished = None if before is None or final is None else jnp.where(before, final, initial)
             with local_period_remat():
                 _, pull = jax.vjp(differentiated(index, others_i, key_i, metadata), weights_i, row_i, opened,
                                   finished, fixed, row_weights, [metadata[place] for place in moving])
