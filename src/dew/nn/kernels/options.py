@@ -1606,7 +1606,7 @@ def _at_default(variable: contextvars.ContextVar, held: Hashable) -> bool:
     return variable in _cache.DEFAULTED and stated(_cache.DEFAULTED[variable]) == held
 
 
-def trace_context(*, facts_apart: bool = False) -> TraceContext:
+def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceContext:
     """This thread's context a trace reads beside its function and argument types: the key of a trace kept
     outside the compile point. What JAX keys a trace on (its configuration's traced states, meshes and
     contexts, and Dew's contexts but the launches and routes a trace records, `_cache.unrecorded`); the
@@ -1623,7 +1623,9 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     beside this key. A value it leaves out costs a trace, never a program traced under other state. With
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`):
-    its holding asks each fact again where it is taken."""
+    its holding asks each fact again where it is taken. With `launch`, the key of a launch's trace
+    (`launch_context`), where a module's parameters are stored (`sharding.STORING`), which an outer trace
+    reads and no launch's trace does, leaves it too."""
     import decimal
     import os
 
@@ -1637,7 +1639,8 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
     # any enclosing recording; a weighing's collection in it, which no held trace replays.
     with _cache.unrecorded():
         traced = jax_config.trace_context()
-    apart = _cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
+    apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
+             | (sharding.STORING if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
@@ -1653,13 +1656,15 @@ def trace_context(*, facts_apart: bool = False) -> TraceContext:
             deterministic_ops_requested())
 
 
-def program_context() -> TraceContext:
-    """This thread's context (`trace_context`) as a program's trace (`OuterProgram.trace`) reads it: its
-    function traced inside a program (`_PASSING`, which `_traced` sets) wherever the trace is asked. The key
-    of a trace held from one (`tuning.lowered_once`), made within a launch's held body, where it settles
-    nothing (`report.settled_trace`): whether a program encloses the asking reaches nothing it makes."""
+def launch_context() -> TraceContext:
+    """This thread's context (`trace_context`) as a launch's held trace reads it (`tuning.lowered_once`): the
+    program making it (`OuterProgram.trace`) traces it inside a program (`_PASSING`, which `_traced` sets)
+    wherever it is asked, within a launch's held body, where it settles nothing (`report.settled_trace`), so
+    whether a program encloses the asking reaches nothing it makes; nor does where a module's parameters
+    are stored (`sharding.STORING`: a decoder's scanned run), which an outer trace reads and no launch's
+    trace does, so a launch traced in a scanned run's layer and outside it takes one trace."""
     with _records.scoped(_PASSING, value=True):
-        return trace_context()
+        return trace_context(launch=True)
 
 
 @dataclasses.dataclass(frozen=True)
