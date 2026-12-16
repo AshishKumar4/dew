@@ -943,12 +943,15 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
     assert taken == ["xla"], taken
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_its_own():
-    """Row 16796: the prologue pullback's rows launch (`pulled.launched`) on two devices whose Explicit mesh
-    splits its operands' rows: each shard pulls back its own rows (`sharding.on_shards`, the grouped row mask
-    split with them), every cotangent bitwise one device's and placed as its operand is; operands placed
-    apart (the cotangent split, the rows whole) leave the pullback to XLA (None)."""
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("mixed", [False, True], ids=["explicit", "explicit-beside-auto"])
+def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_its_own(mixed):
+    """Row 16796: the prologue pullback's rows launch (`pulled.launched`) on devices whose Explicit axis
+    splits its operands' rows, alone or beside an Auto axis they leave unsplit (`mixed`): each shard pulls
+    back its own rows (`sharding.on_shards`, the grouped row mask split with them, the Auto axis's devices
+    each a replica), every cotangent bitwise one device's and placed as its operand is; operands placed
+    apart (the cotangent split, the rows whole), or none placed by a type beside the Auto axis, which its
+    partitioner may split, leave the pullback to XLA (None)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.activations import gated_hook
@@ -963,13 +966,19 @@ def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_i
 
     with generation.assumed("sm90", interpreted=True):
         alone = jax.jit(pulled_back)(d, gate, up)
-        mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
-        rows = NamedSharding(mesh, PartitionSpec("tp", None))
+        mesh = (Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("fsdp", "data"),
+                     axis_types=(AxisType.Explicit, AxisType.Auto)) if mixed
+                else Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,)))
+        rows = NamedSharding(mesh, PartitionSpec("fsdp", None))
         with jax.set_mesh(mesh):
             split = [jax.device_put(each, rows) for each in (d, gate, up)]
             together = jax.jit(pulled_back)(*split)
-            apart = jax.eval_shape(pulled_back, split[0], gate, up)
-    assert apart is None
+            refused = [jax.eval_shape(pulled_back, split[0], gate, up)]
+            if mixed:
+                whole = NamedSharding(mesh, PartitionSpec())
+                unplaced = (jax.device_put(each, whole) for each in (d, gate, up))
+                refused.append(jax.eval_shape(pulled_back, *unplaced))
+    assert refused == [None] * len(refused)
     for got, want in zip(together, alone, strict=True):
         assert got.sharding.spec == rows.spec, got.sharding
         np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))

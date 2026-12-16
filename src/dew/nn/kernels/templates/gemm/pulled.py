@@ -38,8 +38,8 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
         Requirement('capability', lambda case: case.placed,
                     "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
         Requirement('placement', lambda case: case.mapped,
-                    "an automatic mesh axis splits the rows, which no type places, or the operands lie apart",
-                    row=INHERENT, kind='handoff'),
+                    "no Explicit axis places the rows, which an automatic one may split, or the operands lie "
+                    "apart", row=INHERENT, kind='handoff'),
         Requirement('dtype', lambda case: case.dtypes <= PULLED_DTYPES,
                     lambda case: f"the launch reads bf16, fp16 or fp32 operands, not "
                                  f"{sorted(map(str, case.dtypes - PULLED_DTYPES))}", row=INHERENT,
@@ -90,11 +90,12 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
 
 def _shared_spec(operands) -> jax.sharding.PartitionSpec | None:
     """The one Explicit placement the pullback's `[rows, depth]` operands share (`sharding.explicit_spec`),
-    which an entrywise map's shards each take of every operand alike; None where an Auto axis splits them,
-    which no type places, or they lie apart (one split, another whole or split otherwise)."""
-    mesh = jax.sharding.get_abstract_mesh()
-    if any(axis in mesh.auto_axes for axis in automatic_axes()):
-        return None
+    which an entrywise map's shards each take of every operand alike, replicated over every axis it leaves
+    unnamed (`sharding.manual_map`, an Auto axis beside it among them); None where they lie apart (one
+    split, another whole or split otherwise), or where it splits nothing while an Auto axis may split them,
+    the partitioner's placement, which no type states."""
     placed = {explicit_spec(each) for each in operands}
     (only,) = placed if len(placed) == 1 else (None,)
-    return None if only is None else only.spec
+    if only is None or (only.is_fully_replicated and automatic_axes()):
+        return None
+    return only.spec
