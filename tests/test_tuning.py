@@ -20,7 +20,7 @@ from reference_error import equations
 from tuned import recorded
 
 from dew.nn.activations import gated_product
-from dew.nn.kernels import generation, norm_swiglu, tuning, verdict_store
+from dew.nn.kernels import generation, norm_swiglu, options, tuning, verdict_store
 from dew.nn.kernels.templates import assembled, report
 from dew.nn.norms import stream_rms_normalized
 
@@ -493,6 +493,29 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
     assert jnp.array_equal(launch(x, hook=hook), 2 * x)
     scales[0] = 3.0
     assert jnp.array_equal(launch(x, hook=hook), 3 * x)
+
+
+@pytest.mark.parametrize("first", ["inside a program", "outside any"])
+def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(first):
+    """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced inside a program or
+    outside any: the program making it traces it inside one wherever it is asked (`options.program_context`).
+    A compile gate's certification lowers each launch in a program of its own and the gate traces the call
+    in a plain jit; each launch was traced for both (row 17083: 86 traces of a GEMM gate's 45 cases)."""
+    traced = []
+
+    @tuning.lowered_once(("scale",))
+    def launch(x, *, scale):
+        traced.append(scale)
+        return x * scale
+
+    def call(x):
+        return launch(x, scale=2.0)
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    inside, outside = (lambda: options.owned_program(call).trace(x)), (lambda: jax.jit(call).trace(x))
+    for trace in (inside, outside) if first == "inside a program" else (outside, inside):
+        assert jnp.array_equal(trace().lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
+    assert traced == [2.0]
 
 
 def _certified(spilled: int) -> dict:
