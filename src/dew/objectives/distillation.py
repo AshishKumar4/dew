@@ -46,7 +46,7 @@ from typing_extensions import TypeVar
 
 from dew._records import UNREAD
 from dew.artifacts import Artifacts
-from dew.batch import Batch, Variables, without
+from dew.batch import LOOP_PASSES, Batch, Variables, without
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import OutputTable, StatesVocabulary, logits_width
@@ -403,8 +403,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         statistics, aux, student = self.student.predict(
             student_variables, batch, self._student_step(step), train=step.training,
             layers=tuple(student_layer for _, student_layer in self.features), logits=whole)
+        # The frozen teacher runs its own passes: the count a run drew for the student's microbatch
+        # (`LOOP_PASSES`) is the student's, which a teacher of no loop, or of another, never reads.
         _, _, teacher = self.teacher.predict(
-            params[TEACHER], batch, replace(step, ema=None, training=False), train=False,
+            params[TEACHER], {name: value for name, value in batch.items() if name != LOOP_PASSES},
+            replace(step, ema=None, training=False), train=False,
             layers=tuple(teacher_layer for teacher_layer, _ in self.features), logits=whole)
         if (student.logits is not None and teacher.logits is not None
                 and student.logits.shape[-1] != teacher.logits.shape[-1]):
