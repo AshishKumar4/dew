@@ -9,7 +9,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
-- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586]
+- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17056, 17057, 17059]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
@@ -23,7 +23,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 16680, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- P1 findings. [16798]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -38,11 +37,10 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Models and interop
 
-- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 16971, 16972, 16973, 17067, 17096]
-- P0 findings. [17095]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 17067, 17096]
 - Formats read and written. [871, 2548, 2534, 2535, 13744]
 - The remaining releases' media towers. [851, 879]
 - Looped residuals: InfiLoop on Dory. [1314]
@@ -51,7 +49,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17062, 17066]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17062]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]

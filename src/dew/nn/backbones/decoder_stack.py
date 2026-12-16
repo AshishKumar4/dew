@@ -23,13 +23,12 @@ import jax.extend
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import meta
 from flax.traverse_util import flatten_dict, unflatten_dict
 from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
@@ -68,6 +67,8 @@ from ..sharding import (
     stored_at,
     tied_at_layer,
     weights_apart,
+    with_stacked_axes,
+    with_unstacked_axes,
     within_scanned_run,
 )
 from .decoder_block import DecoderBlock, RematPolicy, scanned_remat
@@ -352,8 +353,13 @@ class Loop:
     later pass's sublayer inputs merge it in (`CrossPass`, `CrossPassMerge`), its gates drawn at zero, so a
     decoder gains passes without changing what it computes. Each pass reads the block's input itself, so
     the loop takes no step norm, reinjection or implicit step; under `backprop_steps` the cut stops the
-    bank, so the prelude still trains through every pass after it. Its merges are parameters, so a resume
-    compares it (not `PASSED`).
+    bank, so the prelude still trains through every pass after it. Its blocks may run over
+    hyper-connections' streams, each summarized by their mean, and its passes may read a memory of every pass
+    before (`CrossPass.memory_lanes`), a pass clock (`CrossPass.read_at`) and their outputs once more
+    (`CrossPass.core_read`), each drawn so a later pass is still the first. It composes with a count of passes
+    given per call, a cut's window, routers changing by pass and a gathered block alike; a refined query
+    (`RefinementLoss`) reads residual reads by time alone. Its merges are parameters, so a resume compares it
+    (not `PASSED`).
 
     `gathered` says how a training step's passes read the block: True gathered, "sharded" where it lies,
     stated so; False, the default a record of a run holds, leaves it to the step's plan, which reads it
@@ -374,7 +380,8 @@ class Loop:
     the gather (`protocols.GATHERED_COPY`, `looping.handed_copy`), each step's gradient of it then every
     device's partial sum, which the caller reduces once. The copy held whole over those axes throughout the
     loop, which the block's memory must allow (an opt-in for a block that fits). A loop passing messages
-    takes none (`looping.gatherable`). The gradient is the same sum, summed in another order. It
+    holds its merges and its own message modules replicated, as a residual read's (`looping.summed_reads`).
+    The gradient is the same sum, summed in another order. It
     gathers the parameters as the step reads them: a run's narrow copies (`dew.training.narrow`), the compute
     dtype's, where it holds them; a matrix every read of which computes it in a narrower dtype (an expert
     bank, an attention or feed-forward kernel of a bf16 decoder) in that dtype, its gradient still summed and
@@ -662,10 +669,6 @@ class Loop:
         if self.messages is not None and self.layers is not None and self.layers[0] == self.layers[1]:
             raise ValueError(f"a loop passing messages banks its block's summaries, and the block "
                              f"{self.layers} holds no layer")
-        if self.messages is not None and self.gathered is True:
-            raise ValueError("a loop passing messages takes no gathered copy: each merge's depth query is a "
-                             "product of two of its parameters alone, which a gathered copy cannot type "
-                             "(`looping.gatherable`)")
         if self.blocks is not None:
             self._check_blocks()
         if self.euler and (self.step_norm or self.reinject or self.implicit or self.messages is not None
@@ -994,7 +997,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                                              fetching=fetching, store=store, inputs=inputs):
             # The pass's one run, each sub-block's offset held once for the reverse (`spanned.spanned_run`).
             return spanned_run(run, SpanCarry(x, prior_bank.state), prior_bank, read_rows,
-                               attention_metadata=attention_metadata, first=first, period=len(run.specs))
+                               attention_metadata=attention_metadata, first=first, period=len(run.specs),
+                               kept=_kept_without_a_rung(remat) if remat is None or remat.recompute else None)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
             # (`scanned_run`).
@@ -1170,12 +1174,15 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     constants = {name: tree for name, tree in held.items() if name not in updated}
     alone = run.clone(parent=None)
 
-    def applied(weights_i, carry, own, metadata):
+    def applied(weights_i, carry, own, metadata, held):
         key, constants_i = own
         rngs = None if key is None else {"dropout": key}
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`, the layers from `first` of its `period`).
-        with scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path):
+        # layers (`scanned_run`, the layers from `first` of its `period`), under what the model's own
+        # context held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies
+        # each layer again after that context closed.
+        with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
+              ambient_as(held)):
             return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
                                kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
 
@@ -1186,7 +1193,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     return in_backward.scanned_run(
         (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
         {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-        (keys, constants), (attention_metadata,))
+        (keys, constants), (attention_metadata, ambient()))
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
@@ -1462,23 +1469,6 @@ class BlockStage(nn.Module):
 def stack_layers(*trees):
     """Layers' trees stacked on a new leading layer axis, a bank (`with_stacked_axes`)."""
     return with_stacked_axes(jax.tree.map(lambda *leaves: jnp.stack(leaves), *trees), 1)
-
-
-def with_stacked_axes(tree, count: int):
-    """`tree`, its leaves stacked on `count` new leading axes, with a parameter its module boxed with its axes
-    (`nn.with_logical_partitioning`) keeping its box, which names the new axes none (`meta.add_axis`), as a
-    scan stacking it does (`metadata_params`)."""
-    for _ in range(count):
-        tree = meta.add_axis(tree, 0, {nn.PARTITION_NAME: None})
-    return tree
-
-
-def with_unstacked_axes(tree, count: int):
-    """`tree`, its leaves a row of a stacked run's with `count` leading axes taken off, its boxes keeping the
-    names of the axes the row keeps (`meta.remove_axis`), `with_stacked_axes`' inverse."""
-    for _ in range(count):
-        tree = meta.remove_axis(tree, 0, {nn.PARTITION_NAME: None})
-    return tree
 
 
 def _one_stage(leaf: jax.Array) -> jax.Array:

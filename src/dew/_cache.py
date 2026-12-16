@@ -854,6 +854,38 @@ def outside_pricing[Variable: contextvars.ContextVar](variable: Variable) -> Var
     return variable
 
 
+TRACED_AMBIENT: list[contextvars.ContextVar] = []
+"""The context variables holding a traced value a model's layers read, set within the model's own call (a
+loop's later pass's router weights, `dew.nn.moe.passed_with`), in their order of registration
+(`traced_ambient`)."""
+
+
+def traced_ambient[Variable: contextvars.ContextVar](variable: Variable) -> Variable:
+    """`variable`, one holding a traced value a model's layers read, set within the model's own call: a rule
+    that applies a layer again in its reverse, after the context setting it closed, carries its value as an
+    operand (`ambient`, never closed over from the forward's trace) and binds it there again (`ambient_as`).
+    No kernel's price reads it (`outside_pricing`)."""
+    TRACED_AMBIENT.append(variable)
+    return outside_pricing(variable)
+
+
+def ambient() -> tuple:
+    """What each traced ambient variable holds here (`traced_ambient`), in their order: an operand of a rule
+    whose reverse applies its layers again, which binds it there (`ambient_as`)."""
+    return tuple(variable.get() for variable in TRACED_AMBIENT)
+
+
+@contextlib.contextmanager
+def ambient_as(values: tuple) -> Iterator[None]:
+    """Within the block, each traced ambient variable holding its value of `values` (`ambient`'s)."""
+    tokens = [variable.set(value) for variable, value in zip(TRACED_AMBIENT, values, strict=True)]
+    try:
+        yield
+    finally:
+        for variable, token in zip(reversed(TRACED_AMBIENT), reversed(tokens), strict=True):
+            variable.reset(token)
+
+
 UNTRACED: set[contextvars.ContextVar] = set()
 """The context variables of Dew's that no trace's program reads (`untraced`), which the key of a trace kept
 outside the compile point leaves out (`dew.nn.kernels.options.trace_context`)."""

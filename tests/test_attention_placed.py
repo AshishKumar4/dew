@@ -479,19 +479,41 @@ def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpret
 
 
 @INTERPRETS
-@pytest.mark.parametrize("width", [128, 256])
-def test_a_blackwell_softcapped_training_backward_walks_tcgen05_and_holds_check_1_interpreted(width):
-    """A B200's softcapped training backward (Gemma 2's, Inkling's) derives tcgen05's role-placed walks, its
-    dQ queries first and its dK and dV keys first, not mma.sync's, and its forward and backward hold Check 1
-    interpreted over a causal call of two query heads a key head."""
+@pytest.mark.parametrize(("hooks", "width"), [("softcap", 128), ("softcap", 256), ("alibi", 128),
+                                              ("key-bias", 128), ("temperature", 128),
+                                              ("softcap-sinks-alibi", 128)])
+def test_a_blackwell_hooked_training_backward_walks_tcgen05_and_holds_check_1_interpreted(hooks, width):
+    """A B200's hooked training backward (a softcap, Gemma 2's and Inkling's; ALiBi's head slopes, BLOOM's; a
+    key's bias; a query's temperature) derives tcgen05's role-placed walks, its dQ queries first and its dK
+    and dV keys first, each reading its hook's parameters a part at a time and summing their slopes, not
+    mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two query heads a
+    key head."""
     from test_attention_mosaic_compile import _gated_backward
+    from test_attention_triton import SCORE_HOOKS
 
-    *_, derived = _gated_backward("sm100", width, accurate=False, hooks="softcap")
+    *_, derived = _gated_backward("sm100", width, accurate=False, hooks=hooks)
     assert (derived is not None and derived.family == "tcgen05.queries"
             and derived.dkv.family.startswith("tcgen05.keys")), derived
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, include_forward=True,
-                 width=width, score=("softcap",), pins=(None, None), target=generation.gpu_target("sm100"))
+                 width=width, score=SCORE_HOOKS[hooks], pins=(None, None),
+                 target=generation.gpu_target("sm100"))
+
+
+@INTERPRETS
+def test_a_key_biased_blackwell_backward_in_two_dkv_column_shares_holds_check_1_interpreted():
+    """A B200's key-biased width-128 training backward on tcgen05's placed walks, its dK/dV launch in two
+    column shares (`dkv_columns`), the first alone summing the key's slopes, each of its consumers its own
+    copy: its forward and backward hold Check 1 interpreted over a causal call of two query heads a key
+    head (a later share summed slopes it holds no gradient of, and its trace raised)."""
+    from test_attention_triton import SCORE_HOOKS
+
+    pin = attention_mosaic.BackwardTiles(128, 32, 2, 1, family="tcgen05.queries", dkv_family="tcgen05.keys",
+                                         dkv_consumers=2, dkv_blocks=(64, 128), dkv_columns=2)
+    spans = template.spans(256, 256, 1, **CALLS["causal"])
+    _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, include_forward=True,
+                 width=128, score=SCORE_HOOKS["key-bias"], pins=(None, pin),
+                 target=generation.gpu_target("sm100"))
 
 
 @INTERPRETS
@@ -929,16 +951,22 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("hooks", ["sinks", "softcap"])
-@pytest.mark.parametrize("width", [64, 128])
+@pytest.mark.parametrize(("width", "hooks"), [
+    *((width, hooks) for width in (64, 128)
+      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi")])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
-    """A training step under attention sinks (gpt-oss's, its heads 64 wide) or a softcap (Gemma 2's) (4 query
-    heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a softcap applied a
-    part at a time, lower and compile with no launch refused and every kernel unspilled. Its pair at 64 key
-    rows a CTA takes a power-of-two step of queries alone, which its collective layout tiles (a width-64
-    walk's 192-query step did not lower), its register model reading its turn whole (a width-128 walk's
-    128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused)."""
+    """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
+    head slopes (BLOOM's), a key's bias, a query's temperature or, at width 64, a softcap, sinks and ALiBi at
+    once (4 query heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook
+    applied and its parameters read a part at a time, lower and compile with no launch refused and every
+    kernel unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572
+    bytes, its launch stepping down at its first compile.)
+    Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
+    tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
+    width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ
+    walk under a hook's parameters holds its walked tile's every column (a width-128 ALiBi walk's 96-key step
+    spilled)."""
     from kernel_compile import lowered_for
     from test_attention_mosaic_compile import _gated_hooks
 
