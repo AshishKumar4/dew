@@ -620,17 +620,41 @@ def _given(request) -> tuple[dict, dict]:
     types, its compiler parameters and meshes, the serialization mode JAX 0.12.2.post18 states) and of its
     inputs (the GPU it targets, its shared memory, topology and NVSHMEM). A Pallas Triton lowering's: the
     platform and compute capability it lowers for, its grid, and each block's shape and the array it walks;
-    it reads nothing of the process."""
+    it reads nothing of the process. Either beside the devices its operands' types are placed on
+    (`_devices`)."""
     if _kind(request) == "triton lowering":
         mapping = request.grid_mapping
         blocks = [(str(block.block_shape), _typed(block.array_aval)) for block in mapping.block_mappings]
         return ({"name": request.name, "platform": request.platform,
                  "compute_capability": request.compute_capability, "grid": _typed(mapping.grid),
-                 "blocks": _typed(blocks)}, {})
-    given, read = ({field.name: _typed(getattr(stated, field.name))
-                    for field in dataclasses.fields(stated) if field.name not in ("jaxpr", "inputs")}
-                   for stated in (request, request.inputs))
-    return given, read
+                 "blocks": _typed(blocks),
+                 "operand devices": _devices([block.array_aval for block in mapping.block_mappings])}, {})
+    fields = [{field.name: getattr(stated, field.name) for field in dataclasses.fields(stated)
+               if field.name not in ("jaxpr", "inputs")} for stated in (request, request.inputs)]
+    given, read = ({name: _typed(value) for name, value in stated.items()} for stated in fields)
+    return {**given, "operand devices": _devices(fields[0].values())}, read
+
+
+def _devices(values) -> tuple:
+    """The devices the abstract meshes of the operand types among `values` hold, each once: where a
+    lowering's operands are, which its module reads (the GPU and its multiprocessors), keyed once for its
+    request (`_given`) and never an operand's own. An operand made outside its launch's mesh (a grouped
+    GEMM's constant group table) holds none, which a lowering worker placing every operand on its mesh holds
+    as its others do: keyed apart, every grouped GEMM's lowering was made again on the tracing thread (row
+    17284)."""
+    from dew.algebra import terms
+
+    found = set()
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, tuple | list):
+            pending.extend(value)
+        elif isinstance(value, ShapedArray) and (device := value.sharding.mesh.abstract_device) is not None:
+            if (key := terms.plain_key(device, sized=True)) is None:
+                raise TypeError("ShapedArray has process-local placement")
+            found.add(key)
+    return tuple(sorted(found, key=repr))
 
 
 def _key(keyed: list) -> str:
@@ -647,16 +671,15 @@ def _typed(value) -> JSON | Hashable:
         return tuple(_typed(part) for part in value)
     if isinstance(value, ShapedArray):
         # An operand's type as its kernel's module reads it (`terms.unplaced`, as a held hook body's): its
-        # shape, dtype, weak type, memory space and layout, and the device its abstract mesh holds, never the
-        # mesh around its launch (a worker's own `('launch',)` and its program's `('fsdp', 'tensor')`: every
-        # grouped GEMM and split decode attention keyed apart, lowered again on the tracing thread, row
-        # 17284). A launch reading its mesh states it apart (its request's own meshes).
-        device = terms.plain_key(value.sharding.mesh.abstract_device, sized=True)
+        # shape, dtype, weak type, memory space and layout, never the mesh around its launch (a worker's own
+        # `('launch',)` and its program's `('fsdp', 'tensor')`: every grouped GEMM and split decode attention
+        # keyed apart, lowered again on the tracing thread, row 17284), whose device its request keys once
+        # (`_devices`). A launch reading its mesh states it apart (its request's own meshes).
         with terms.unplaced():
             typed = terms.plain_key(value, sized=True)
-        if device is None or typed is None:
+        if typed is None:
             raise TypeError("ShapedArray has process-local placement")
-        return typed, device
+        return typed
     if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
         if (key := terms.plain_key(value, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
