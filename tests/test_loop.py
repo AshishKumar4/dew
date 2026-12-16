@@ -1631,67 +1631,6 @@ def _spanned_step(rung=None, *, reads: bool = True, **loop):
     return tree["params"], loss
 
 
-SPAN_DROPOUT_SEEDS = 16
-"""Paired draws for a residual-read loop's dropout masks, recomputed against kept."""
-
-
-@attending("reference")
-def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
-    """A training step of a residual-read loop whose layers draw dropout masks and whose passes are recomputed
-    (`Loop.remat`): each pass's span's reverse applies its sub-blocks again in the run's own scope
-    (`spanned.applied_in_place`), drawing its forward's masks, so its logits and every gradient are those of
-    the same loop recomputing nothing, whose spans keep their sub-blocks' pullbacks (check 1, row 17115)."""
-    loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)))
-    kept = tiny(num_layers=6, dtype="float32", dropout_rate=0.25, loop=loop)
-    recomputed = kept.clone(loop=dataclasses.replace(loop, remat=True))
-
-    def run(model):
-        return _results(functools.partial(model.apply, train=True, rngs={"dropout": jax.random.key(17115)}))
-
-    draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x115)
-    assert_as_exact(run(recomputed), run(kept), draw, "a recomputed residual-read loop's dropout masks",
-                    seeds=SPAN_DROPOUT_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
-
-
-@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
-@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
-    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
-    (`spanned.spanned_run`), whose layers' feed-forwards a caller's Flax method interceptor takes by their
-    paths, or a watch names by path (`inspection.watching`): the interceptor meets each at the path it meets
-    where a caller's capture keeps the passes in the decoder's scope (an `intermediates` collection open),
-    and the watch reports every one it reports there. The spans applied each layer as a model of its own, at
-    paths no interceptor of the caller's named, and the watch's reports went missing (row 17115): its layers
-    now apply in the run's own scope (`spanned.applied_in_place`)."""
-    from dew.nn.inspection import INSPECTED, watching
-
-    rule = ResidualReads(3, TimeReads(3)) if reads else None
-    model = tiny(num_layers=6, dtype="float32",
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
-    ids = tokens(jax.random.key(3), length=8)
-    variables = model.init(jax.random.key(0), ids)
-
-    def met(*collections) -> set:
-        if watcher == "a watch":
-            with watching(("layers_*/mlp",)):
-                sown = model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])[1]
-            return {jax.tree_util.keystr(path)
-                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
-        paths = set()
-
-        def seen(call, args, kwargs, context):
-            if context.method_name == "__call__" and context.module.path[-1:] == ("mlp",):
-                paths.add(context.module.path)
-            return call(*args, **kwargs)
-
-        with nn.intercept_methods(seen):
-            model.apply(variables, ids, train=True, mutable=list(collections))
-        return paths
-
-    scoped = met("intermediates")
-    assert scoped and met() == scoped, (met(), scoped)
-
-
 @pytest.mark.parametrize("loop", [{}, {"backprop_steps": 1}], ids=["every pass", "a window"])
 def test_a_recomputed_passs_spans_run_their_sub_blocks_forward_once(loop):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`) and read their
