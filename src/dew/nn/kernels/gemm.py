@@ -72,6 +72,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_shape,
     grouped_spec,
     launched_whole,
+    pulled,
     quantized,
     routed_rows,
     rows_gathered_wide,
@@ -316,10 +317,10 @@ def _held_applied(applied: jax.Array | None, name: str | None) -> jax.Array | No
 
 
 def _grouped_bound(function):
-    """Preserve the named product when checkpointing stages a primal, forward, or pullback later."""
+    """Preserve the named product and prologue pullback when a primal, forward or pullback runs later."""
     from dew.nn.kernels import grouped_matmul
 
-    return grouped_matmul.GROUPED.bound(function)
+    return pulled.PULLED.bound(grouped_matmul.GROUPED.bound(function))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2361,7 +2362,6 @@ def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand,
     of `prologue(...)` rounded to `compute`, an entrywise one's on its launch (`pulled.launched`, `plain` its
     call's options). Rows past the routed rows take zero cotangent; a whole prologue may read inputs past
     them, and only a row-independent VJP gives an unused row the first active one's (normalization at 0)."""
-    from .templates.gemm import pulled
     from .templates.gemm.locality import independent_pullback
     entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
     prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole

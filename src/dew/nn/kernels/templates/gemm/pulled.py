@@ -20,12 +20,12 @@ from dew.nn.kernels.templates.gemm.hooks import PulledPrologue
 class PulledCase:
     """A prologue's pullback as its selector reads it (`PULLED`): whether the target is a CUDA GPU of sm80
     or later, which the rows' launches lower for (an interpreted check's assumed one among them), whether a
-    launch reads its operands whole (`whole`: no mesh axis splits them), and the dtype its operands promote
-    to."""
+    launch reads its operands whole (`whole`: no mesh axis splits them), and each operand's storage dtype (an
+    8-bit row's beside a bf16 cotangent promoting to none)."""
 
     placed: bool
     whole: bool
-    dtype: jnp.dtype
+    dtypes: frozenset
 
 
 PULLED_DTYPES = frozenset(jnp.dtype(dtype) for dtype in (jnp.bfloat16, jnp.float16, jnp.float32))
@@ -37,29 +37,14 @@ PULLED: Op[PulledCase] = Op(generation.Choice.PROLOGUE_PULLBACK, (
                     "the rows' launches need a CUDA GPU of sm80 or later", row=INHERENT),
         Requirement('placement', lambda case: case.whole,
                     "a mesh axis splits the rows, which a launch reads whole", row=INHERENT, kind='handoff'),
-        Requirement('dtype', lambda case: case.dtype in PULLED_DTYPES,
-                    lambda case: f"the launch reads bf16, fp16 or fp32 rows, not {case.dtype}", row=INHERENT,
+        Requirement('dtype', lambda case: case.dtypes <= PULLED_DTYPES,
+                    lambda case: f"the launch reads bf16, fp16 or fp32 operands, not "
+                                 f"{sorted(map(str, case.dtypes - PULLED_DTYPES))}", row=INHERENT,
                     kind='handoff'))),
     Kernel('xla', (), generic=True)))
 """The pullback's selector: the rows' launch, each element's cotangents from its own tiles, read and written
 once (a B200's XLA fusion of a SwiGLU's pullback ran at a third of the part's bandwidth: 605 us of a 973 us
 MoE down projection's input gradient); XLA's fusion of the same VJP where a call names it."""
-
-
-@dataclasses.dataclass(frozen=True)
-class _Masked:
-    """The launch's arithmetic on a tile (`rows.pointwise`'s transform): the operand's cotangent and the
-    prologue's rows and sides pulled back (`PulledPrologue`, no grouped mask), each output zero on a row
-    `active` (a value a row, last) marks unrouted where `grouped`."""
-
-    pulled: PulledPrologue
-    grouped: bool
-
-    def __call__(self, acc, *tiles):
-        if not self.grouped:
-            return self.pulled(acc, *tiles)
-        *tiles, active = tiles
-        return tuple(jnp.where(active != 0, each, 0) for each in self.pulled(acc, *tiles))
 
 
 def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple, group_sizes) -> tuple | None:
@@ -74,12 +59,12 @@ def launched(meaning, dtype, d_operand: jax.Array, lhs: jax.Array, sides: tuple,
     floating = (d_operand, lhs, *sides)
     case = PulledCase(cuda is not None and cuda >= (8, 0),
                       launched_whole(*floating, *(() if group_sizes is None else (group_sizes,))),
-                      jnp.result_type(*floating))
+                      frozenset(jnp.dtype(each.dtype) for each in floating))
     if select(PULLED, case).kernel != 'pallas':
         return None
     grouped = group_sizes is not None
-    pulled = PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=False, emit_operand=False)
-    transform = _Masked(pulled, grouped)
+    # The fused epilogue's arithmetic, a grouped call's unrouted rows zeros by its row mask (a value a row).
+    transform = PulledPrologue(meaning, jnp.dtype(dtype), prior=False, grouped=grouped, emit_operand=False)
     active = (routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32)[:, None],) if grouped else ()
     # Triton's masked launch, whose lowering broadcasts the hook's scalars and a row's mask across its tile
     # (Mosaic GPU's warpgroups take no implicit broadcast: the pullback of a SwiGLU's refused there).

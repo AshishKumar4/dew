@@ -866,6 +866,74 @@ def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
 
 
+def _converted(rows):
+    """FP8 rows converted to bf16 in a column-local prologue, each entry its own."""
+    return rows.astype(jnp.bfloat16)
+
+
+def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_either_route():
+    """Row 16796: a mixture's down projection of FP8 rows a column-local prologue converts to bf16, its
+    products at bf16 compute, summed into their tokens (`combined.Combined`): its pullback's selector reads
+    each operand's storage dtype (`pulled.PulledCase.dtypes`), where promoting an 8-bit row beside a bf16
+    cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
+    alike."""
+    from dew.nn.kernels.combined import Combined
+    from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
+
+    tokens, top_k, hidden, width = 8, 2, 64, 32
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    draw = np.random.default_rng(16797)
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    rows = jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.float8_e4m3fn)
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+
+    def loss(rows, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        out = gemm.gemm(rows, down, sizes, prologue=Hook(ColumnLocal(_converted)), compute=jnp.bfloat16,
+                        out_dtype=jnp.bfloat16, scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    found = {}
+    for named in (None, "xla"):
+        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
+        taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+        assert taken <= {"xla"}, taken
+    for ours, theirs in zip(found[None], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+
+
+def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
+    """Row 16796: a mixture's down projection of a gated product its prologue, its VJP formed where a block
+    names XLA's prologue pullback and its returned pullback called past the block: the reverse keeps the
+    named route (`gemm._grouped_bound`, the product's and the pullback's choices held at the derivative's
+    boundary), where it decided again where it ran and took the rows' launch."""
+    from dew.nn.activations import gated_hook
+
+    rows, hidden, width = 16, 64, 32
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    draw = np.random.default_rng(16798)
+    gate, up = (jnp.asarray(draw.standard_normal((rows, hidden)), jnp.bfloat16) for _ in range(2))
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    cotangent = jnp.asarray(draw.standard_normal((rows, width)), jnp.bfloat16)
+
+    def projected(gate, up):
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        return gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16)
+
+    with generation.assumed("sm90", interpreted=True):
+        with generation.chosen(prologue_pullback="xla"):
+            _, pull = jax.vjp(projected, gate, up)
+        with generation.routes() as routes:
+            jax.block_until_ready(pull(cotangent))
+    taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+    assert taken == ["xla"], taken
+
+
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
     """A gated experts layer's grouped launches on a B300, forward and gradient, state their hooks as values
     (`activations.gated_hook` and `rounded_gated`, `gemm._prologue_pulled`'s `PulledPrologue`,

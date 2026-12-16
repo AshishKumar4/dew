@@ -400,8 +400,9 @@ class PulledPrologue:
             acc, tiles = acc + tiles[0], tiles[1:]
         live = None
         if self.grouped:
+            # Each row's mask, a row vector of a column-local side or a rows launch's value a row.
             *tiles, active = tiles
-            live = active[:, None] != 0
+            live = jnp.reshape(active, (active.shape[0], 1)) != 0
         operand, pull = jax.vjp(self._formed, *tiles)
         gradients = pull(acc.astype(self.dtype))
         outputs = (*gradients, operand) if self.emit_operand else gradients
