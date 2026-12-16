@@ -106,12 +106,7 @@ def test_a_rows_forward_under_a_key_bias_holds_every_property_in_every_interleav
 
     bias = Side(jnp.zeros((1, 1, 256), jnp.float32), template.Kind.KEY)
     hooks = template.Hooks(score=Hook(lambda s, _q, _k, b: s + b.astype(s.dtype), (bias,)))
-    spans = template.spans(256, 256, 1)
-
-    def forward(query, key):
-        with generation.assumed("sm100"), _pinned(ROWS_TILES):
-            return attention_mosaic.forward(query, key, key, spans, hooks, interpret=False)
-
+    forward = _placed_forward(ROWS_TILES, template.spans(256, 256, 1), hooks)
     query = key = jnp.ones((1, 256, 1, 128), jnp.bfloat16)
     # Its consumer, its correction warpgroup (`corrections.CORRECTION`) and its producer's and issuer's warps.
     assert explore(*programs(forward, query, key, threads=ROWS_TILES.consumers + 2)) > 0
