@@ -55,6 +55,7 @@ from dew.nn.kernels.templates.attention import (
     PaddedCall,
     band_origins_of,
     bits_block_map,
+    bits_readers,
     bits_walk,
     block_map,
     differentiable,
@@ -1237,7 +1238,10 @@ class _Spans(NamedTuple):
     block's walk's: None for a launch walking query blocks); with
     documents, the queries' and keys' ids (`[B, Qp]`, `[B, Kp]`) and the blocks' uniform ones (`query_doc`,
     `key_doc`); where a call's runs outgrow its walks' registers (`reads_bits`), its keys' bits, which the
-    walks read in place of the runs (`[B, W, Qp]`, `attention.key_bits`; its bounds then None)."""
+    walks read in place of the runs (`[B, W, Qp]`, `attention.key_bits`; its bounds then None); and where
+    a keys-first launch walks a program's readers indexed (`indexed_readers`), the query tiles each program
+    reads in order, `reader_walk` (`[B, programs * Qp // block_q]`), and their count, `reader_count`
+    (`[B, programs]`, `attention.bits_readers`): its walk steps those alone (`_Program.reader_walk`)."""
 
     start: jax.Array | None
     end: jax.Array | None
@@ -1255,6 +1259,8 @@ class _Spans(NamedTuple):
     walk_offset: jax.Array | None = None
     walk_count: jax.Array | None = None
     bits: jax.Array | None = None
+    reader_walk: jax.Array | None = None
+    reader_count: jax.Array | None = None
 
 
 def indexed_views(views: dict, tile: Callable | None) -> dict:
@@ -1531,6 +1537,19 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
                   walk_count, bits)
 
 
+def indexed_readers(spans: _Spans | None, block_q: int, block_k: int, keys: int, walked: int
+                    ) -> _Spans | None:
+    """`spans` of a keys-first launch whose programs walk `walked` key blocks of `block_k` keys each, read by
+    its keys' bits (`_Spans.bits`), with each program's reading query tiles of `block_q` queries laid in order
+    (`_Spans.reader_walk`, `attention.bits_readers` over the call's `keys` key rows): its walk steps those
+    alone (`_Program.reader_walk`), never a tile between them no query of which sees a key of its blocks;
+    `spans` as they are where its walks read no bits (a call's runs' envelopes, `readers`)."""
+    if spans is None or spans.bits is None:
+        return spans
+    walk, count = bits_readers(spans.bits, block_q=block_q, block_k=block_k, keys=keys, walked=walked)
+    return spans._replace(reader_walk=walk, reader_count=count)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Program[T: (Tiles, BackwardTiles)]:
     """Static program geometry, tile-walk bounds, segmentation, and persistent placement."""
@@ -1778,6 +1797,16 @@ class _Program[T: (Tiles, BackwardTiles)]:
 
         assert spans.q_lo is not None and spans.q_hi is not None, "a key block's walk reads its readers"
         return at(spans.q_lo, block), at(spans.q_hi, block), seen_whole
+
+    def reader_walk(self, program, spans: _Spans | None, row) -> tuple[jax.Array, Callable] | None:
+        """An indexed keys-first walk's steps for its `program` (batch row `row`): their count and the query
+        tile a step `index` reads, the program's reading tiles laid in order (`_Spans.reader_walk`,
+        `attention.bits_readers`); None where its steps are its readers' tiles (`readers`)."""
+        if spans is None or spans.reader_walk is None or spans.reader_count is None:
+            return None
+        tiles = spans.reader_walk.shape[1] // spans.reader_count.shape[1]
+        count = self._entry(spans.reader_count, program, row=row)
+        return count, lambda index: self._entry(spans.reader_walk, program * tiles + index, row=row)
 
     def segmented(self, step: Callable, run: tuple[jax.Array | None, jax.Array | None] | None, lo, hi
                   ) -> tuple:

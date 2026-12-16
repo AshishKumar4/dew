@@ -788,6 +788,29 @@ def _row_bits_walk(bits: jax.Array, pair: int, block_k: int, keys: int) -> tuple
 bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k", "keys"))
 
 
+def _bits_readers(bits: jax.Array, block_q: int, block_k: int, keys: int, walked: int
+                  ) -> tuple[jax.Array, jax.Array]:
+    """The walk over the query tiles of `block_q` queries each program of a keys-first walk reads
+    (`_walk_table`), a program `walked` key blocks of `block_k` keys: those some query of which sees a key of
+    one of its blocks, off the keys' bits (`key_bits`, `KeyBits`) over the call's `keys` key rows, a tile
+    no query of which sees one never stepped; each row by its own (`row_shards`)."""
+    return row_shards(functools.partial(_row_bits_readers, block_q=block_q, block_k=block_k, keys=keys,
+                                        walked=walked), bits)
+
+
+def _row_bits_readers(bits: jax.Array, block_q: int, block_k: int, keys: int, walked: int
+                      ) -> tuple[jax.Array, jax.Array]:
+    seen, _ = _bits_tiles(bits, block_k, keys)
+    read = jnp.swapaxes(jnp.any(_blocked(seen, block_q, fill=False), axis=2), 1, 2)  # [B, Kb, Qb]
+    rows, blocks, tiles = read.shape
+    programs = -(-blocks // walked)
+    read = jnp.pad(read, ((0, 0), (0, programs * walked - blocks), (0, 0)))
+    return _walk_table(jnp.any(read.reshape(rows, programs, walked, tiles), axis=2))
+
+
+bits_readers = nested(_bits_readers, static_argnames=("block_q", "block_k", "keys", "walked"))
+
+
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:
     """Each key block's first query block and one past its last whose ranges `[B, Qb, R, 2]` hold it, `(0, 0)`
     where none does (`BlockMap.q_lo`, `q_hi`): each range an update of the key blocks it holds, never a query

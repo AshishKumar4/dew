@@ -474,6 +474,40 @@ def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
                  backward=True, include_forward=True, routed=False, seeds=8)
 
 
+@INTERPRETS
+def test_a_keys_first_walk_read_by_bits_steps_its_programs_reading_query_tiles_alone():
+    """A dK/dV launch apart from dQ's (no dQ added a step) over a call read by its keys' bits walks each
+    program's reading query tiles alone (`indexed_readers`): its table holds each program's tiles some query
+    of which sees a key of its blocks, in order (`bits_readers`), never the tiles between them its readers'
+    envelope holds; and its gradients, a step's tile its program's entry, are on par with the reference
+    (check 1) on sm90's register walk and sm100's placed one."""
+    queries, block = 512, 64
+    tiles = queries // block
+    place = np.arange(queries)
+    # Each query tile reads its own key tile and those a stride apart, so a key tile's readers leave gaps.
+    picked = (place[:, None] // block == place[None, :] // block) | (
+        (3 * (place[:, None] // block) + place[None, :] // block) % 4 == 0)
+    dense = (place[None, :] <= place[:, None]) & picked
+    words = np.ascontiguousarray(np.packbits(dense, axis=-1, bitorder="little").view("<u4").T).view(np.int32)
+    words = words[None]
+    spans = template.spans(queries, queries, 1, causal=True, runs=KeyBits(jnp.asarray(words)))
+    read = dense.reshape(tiles, block, tiles, block).any(axis=(1, 3))  # [Qb, Kb]
+    for walked in (1, 2):
+        table, count = template.bits_readers(jnp.asarray(words), block_q=block, block_k=block, keys=queries,
+                                             walked=walked)
+        for program in range(tiles // walked):
+            held = read[:, program * walked:(program + 1) * walked].any(axis=1)
+            steps = np.asarray(table[0, program * tiles:program * tiles + int(count[0, program])])
+            np.testing.assert_array_equal(steps, np.flatnonzero(held))
+    assert any(np.flatnonzero(held).size < np.ptp(np.flatnonzero(held)) + 1 for held in read.T), read
+    apart = {"sm90": attention_mosaic.BackwardTiles(block, block, 2, 1, family="wgmma", fused=False),
+             "sm100": attention_mosaic.BackwardTiles(64, 32, 2, 1, family="mma.sync.produced",
+                                                     dkv_family="tcgen05.keys", dkv_consumers=2,
+                                                     dkv_blocks=(64, 128))}
+    _check_spans("indexed readers", spans, (1, queries, 2, 1), list(apart.items()), interpret=True,
+                 backward=True, routed=False, seeds=8)
+
+
 def _host_primitives(jaxpr) -> list:
     from dew.nn import programs
 
