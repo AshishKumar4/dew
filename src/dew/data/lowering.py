@@ -2005,9 +2005,8 @@ class _Build:
             return _repeated(rows, stage.epochs, share, self.loading, certain=certain, varying=varying)
         if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
-            # before the batch, a batch after it; an indexed order's in place, so it stays indexed.
+            # before the batch, a batch after it; an indexed order's in place, a window's table at a time.
             units = BATCHES if at > pipeline.batch_at else ROWS
-            # A window's places draw its own units (`PassWindows`), so an endless order holds one's table.
             if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
                 order = functools.partial(_reordered, stage, passes=self.windows(pipeline, at))
                 blocks = None if stage.window is None else evenly(stage.window)
@@ -2016,10 +2015,11 @@ class _Build:
             numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
             if stage.window is not None:  # Released as each is drawn, however far the stream reads.
                 return Completed(WindowShuffle(numbered, window=stage.window, seed=stage.seed), units)
-            # A memory read's whole order of a stream that ends, read through once to place each count.
-            if self.read == "memory" and not order_reach(pipeline.stages[:at],
-                                                          self.lowering.parts_unending)[0]:
+            ending = not order_reach(pipeline.stages[:at], self.lowering.parts_unending)[0]
+            if self.read == "memory" and ending:  # Read through once, to place each count.
                 return released(numbered, None, stage.seed, units)
+            raise ValueError(f"the shuffle of every row in {_name(pipeline)} reads an order that never ends, "
+                             "so no count waits for its example's every piece: shuffle within a window")
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
             return self.skipping(_reordered(stage, rows, passes=self.windows(pipeline, at)), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:
