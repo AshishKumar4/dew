@@ -1008,6 +1008,30 @@ def test_a_gemm_prologue_holds_every_order(stated):
                           truth_fn=rms_producer, plain_fn=rms_producer, taking=BOUND_ORDERS)
 
 
+def test_a_packed_products_formed_rows_hold_every_order():
+    """`gemm._FORMED_ROWS`: a formed prologue's rows as a packed matrix's product multiplies them (row
+    16680), the value its producer formed, its derivatives the prologue's of the rows and its side's rows at
+    every order; the prologue a SwiGLU (`activations.gated_hook`) of the gate's rows beside the up's."""
+    from dew.nn import activations
+
+    hook = activations.gated_hook("swiglu")
+
+    def formed(gate, up):
+        applied = jax.lax.stop_gradient(hook(gate, up))
+        return gemm._FORMED_ROWS(hook, jnp.dtype(jnp.float32), gate, (up,), applied)
+
+    def plain(gate, up):
+        return jax.nn.silu(gate) * up
+
+    def inputs(seed: int, scale: float) -> tuple:
+        (cotangent,) = normal_draw([16682, seed], (6, 16))
+        return (normal_draw([16680, seed], (6, 16), (6, 16), scale=scale),
+                normal_draw([16681, seed], (6, 16), (6, 16), scale=scale), cotangent)
+
+    assert_drawn_contract(formed, inputs, 1.0, "a packed product's formed rows", truth_fn=plain,
+                          plain_fn=plain, taking=BOUND_ORDERS)
+
+
 def test_a_fused_gemm_epilogue_holds_every_order():
     """`fused_gemm._declared`: its consumer's arithmetic, each call read through to its body as the fuser
     tiles it, its derivative the consumer's as written; the consumer a SwiGLU (`activations.gated_hook`)."""

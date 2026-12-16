@@ -482,40 +482,38 @@ def _packed_call(rhs, lhs, prologue: Hook, formed: tuple, group_sizes, given: tu
     applied, name = formed
     if not isinstance(rhs, PACKED_FORMATS):
         return lhs, prologue, applied, ()
-    *refused, gather = given
+    *taken, gather = given
+    refused = tuple(taken)
     if (applied is None or prologue.fn is None or gather is not None or applied.shape != lhs.shape
             or not _packed_takes(refused)):
         return lhs, prologue, applied, (*refused, prologue.fn, prologue.sides, applied)
     arrays, axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
     sizes = jnp.asarray([lhs.shape[0]], jnp.int32) if group_sizes is None else group_sizes
-    rows = _applied_rows(functools.partial(_prologue_rows, prologue.fn, axes, jnp.dtype(applied.dtype)), lhs,
-                         arrays, sizes, _held_applied(applied, name))
-    return rows, NO_HOOK, None, tuple(refused)
+    sides = tuple(hook_sides.rows(arrays, axes, sizes, lhs.shape[0]))
+    rows = _FORMED_ROWS(prologue.fn, jnp.dtype(applied.dtype), lhs, sides, _held_applied(applied, name))
+    return rows, NO_HOOK, None, refused
 
 
-def _prologue_rows(fn: Callable, axes: tuple, dtype, lhs, arrays: tuple, sizes) -> jax.Array:
-    """A prologue `fn`'s rows of `lhs` beside its side operands `arrays` (each along its `axes`, read at
-    each row's group of `sizes`, `hook_sides.rows`), in `dtype`."""
-    [rows] = _tupled(fn, lhs, *hook_sides.rows(arrays, axes, sizes, lhs.shape[0]))
+def _prologue_rows(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array:
+    """A prologue `fn`'s rows of `lhs` beside its side operands' rows `sides`, in `dtype`: the value its
+    producer formed (`applied`, unread) as `_FORMED_ROWS` differentiates it."""
+    del applied
+    [rows] = _tupled(fn, lhs, *sides)
     return rows.astype(dtype)
 
 
-@functools.partial(jax.custom_jvp, nondiff_argnums=(0,))
-def _applied_rows(formed: Callable, lhs, arrays: tuple, sizes, applied):
-    """`applied`, the prologue's value `formed(lhs, arrays, sizes)` its producer formed, as a product's rows:
-    its value `applied`'s, its tangent the prologue's at `lhs` and `arrays` (transposed in reverse mode),
-    none of `applied`'s own nor of the group sizes', as `gemm` differentiates a formed value its launch
-    multiplies."""
-    del formed, lhs, arrays, sizes
+def _formed_value(fn: Callable, dtype, lhs, sides: tuple, applied) -> jax.Array:
+    """The rows `_FORMED_ROWS` multiplies: `applied`, the prologue's value its producer formed."""
+    del fn, dtype, lhs, sides
     return applied
 
 
-@_applied_rows.defjvp
-def _applied_rows_jvp(formed: Callable, primals, tangents):
-    lhs, arrays, sizes, applied = primals
-    lhs_dot, arrays_dot, _, _ = tangents
-    _, tangent = jax.jvp(lambda lhs, arrays: formed(lhs, arrays, sizes), (lhs, arrays), (lhs_dot, arrays_dot))
-    return applied, tangent
+_FORMED_ROWS = bind(Statement("test_a_packed_products_formed_rows_hold_every_order", meaning=_prologue_rows,
+                              nondiff_argnums=(0, 1)),
+                    Realization(_formed_value, kind=KernelGlue()))
+"""A formed prologue's rows as a packed matrix's product multiplies them (`_packed_call`): the value its
+producer formed, its derivatives the prologue's of the rows and their side operands' rows at every order,
+none of the formed value's own, as `gemm` differentiates a formed value its launch multiplies."""
 
 
 def _packed_takes(refused: tuple) -> bool:

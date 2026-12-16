@@ -135,14 +135,13 @@ class GatedCase:
         (`_untaken`)."""
         from dew.nn.kernels import generation, grouped_matmul
 
-        if (self.grouped or self.kernels is None or self.kernels[1] is None or self.hook is None
-                or self.kernels[0].shape[-1] % wide.GROUP):
+        gate, down = self.kernels or (None, None)
+        if self.grouped or gate is None or down is None or self.hook is None or gate.shape[-1] % wide.GROUP:
             return Refusal('wide_launched', "the call is outside the wide product (grouped, of no kernels, "
                            "a packed down bank or no hook, or of an unaligned hidden width)")
         if not self.whole:
             return Refusal('wide_launched', "a mesh axis splits the rows or kernels, which the wide product "
                            "reads whole")
-        gate, down = self.kernels
         wide_kernel = jax.ShapeDtypeStruct((1, gate.shape[0], 2 * gate.shape[-1]), self.dtype)
         sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
         hidden = jax.ShapeDtypeStruct((self.rows.shape[0], gate.shape[-1]), self.dtype)
@@ -458,12 +457,9 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
     if dense and down is None:
         return Refusal('launched', "a dense MLP's down projection is a packed matrix, which no fused "
                        "MLP's dense launches multiply")
-    if dense:
-        gate_3d = jax.ShapeDtypeStruct((1, *gate.shape), dtype)
-        down_3d = jax.ShapeDtypeStruct((1, *down.shape), dtype)
-    else:
-        gate_3d = _grouped_stack(gate, dtype, layered)
-        down_3d = None if down is None else _grouped_stack(down, dtype, layered)
+    gate_3d = jax.ShapeDtypeStruct((1, *gate.shape), dtype) if dense else _grouped_stack(gate, dtype, layered)
+    down_3d = (None if down is None else jax.ShapeDtypeStruct((1, *down.shape), dtype) if dense
+               else _grouped_stack(down, dtype, layered))
     if gate_3d is None or (down is not None and down_3d is None):
         return Refusal('launched', "the expert kernels stack into no grouped launch's operands")
     groups = gate.shape[1 if layered else 0] if not dense else 1
@@ -517,7 +513,7 @@ def _paired_refusal(rows: jax.ShapeDtypeStruct, gate: jax.ShapeDtypeStruct, down
                                    "the paired product's recomputed form")
             if refused is None and down_3d is not None:
                 refused = untabled(down_case(scatter), scatter, lambda: down_case(None), "the down product")
-            if refused is None and dense:
+            if refused is None and dense and down_3d is not None:
                 refused = _gradients_refusal(rows, hidden, gate_3d.shape[-1], down_3d.shape[-1], dtype,
                                              precision, whole=whole)
         except KernelRefused as error:
@@ -830,7 +826,8 @@ def _shape_struct(value: jax.Array | jax.ShapeDtypeStruct | None,
 
 
 def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
-                 kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
+                 kernels: tuple[jax.Array | jax.ShapeDtypeStruct,
+                                jax.Array | jax.ShapeDtypeStruct | None] | None,
                  precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                  paired: bool = True, down_prologue: bool = True,
                  whole: bool | None = None,
@@ -850,8 +847,9 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
     caller holding the operands themselves names from theirs (`moe.gated_experts`)."""
     dtype = jnp.dtype(rows.dtype)
     flat_rows = jax.ShapeDtypeStruct((math.prod(rows.shape[:-1]), rows.shape[-1]), dtype)
-    typed_kernels = (None if kernels is None else tuple(
-        None if kernel is None else jax.ShapeDtypeStruct(kernel.shape, dtype) for kernel in kernels))
+    typed_kernels = (None if kernels is None else (
+        jax.ShapeDtypeStruct(kernels[0].shape, dtype),
+        None if kernels[1] is None else jax.ShapeDtypeStruct(kernels[1].shape, dtype)))
     return GatedCase(
         projections=_GROUPED_PROJECTIONS,
         uniform=True,
@@ -874,7 +872,8 @@ def grouped_case(rows: jax.Array | jax.ShapeDtypeStruct,
 
 
 def fuses_grouped(rows: jax.Array | jax.ShapeDtypeStruct,
-                  kernels: tuple[jax.Array | jax.ShapeDtypeStruct, jax.Array | jax.ShapeDtypeStruct] | None,
+                  kernels: tuple[jax.Array | jax.ShapeDtypeStruct,
+                                 jax.Array | jax.ShapeDtypeStruct | None] | None,
                   precision: PrecisionLike, gated: tuple[str, float | None] | None, *,
                   paired: bool = True, down_prologue: bool = True,
                   whole: bool | None = None,
