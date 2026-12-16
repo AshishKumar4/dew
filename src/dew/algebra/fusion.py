@@ -2297,7 +2297,8 @@ def _takes(index: Index, region: Region) -> RegionDecision:
     taken = all(map(kernel, stages)) and found.cheaper and found.resident
     if taken or not all(map(kernel, stages[1:])) or not kernel(found.epilogue):
         return RegionDecision(taken, launchable, launched, found)
-    candidate = step_ab.candidate(index, region, found)
+    mapped = shards.of(index.jaxpr, region)
+    candidate = step_ab.candidate(index, region, found, None if mapped is None else mapped.local)
     return RegionDecision(candidate is not None and candidate.ratio <= step_ab.BEHIND, launchable, launched,
                           found, candidate=candidate)
 

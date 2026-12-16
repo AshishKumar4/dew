@@ -35,40 +35,69 @@ class Shards(NamedTuple):
 
 
 def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
-    """How `region` of `jaxpr` runs on each device's rows (`Shards`), where an axis the context does not
-    hold manual splits its product's rows along their first axis alone (`projections.rows_split`: the
-    layout's batch axes, or an Explicit placement) and its replay lays them flat (`fusion._Laid`); None
-    where none does (a launch reads them whole already), where its rows are contracted (a kernel
-    gradient's, whose sums a split leaves partial) or grouped (group sizes counted over every device's
-    rows), for a narrowed read (its own call), and where a value of it is neither led by the rows nor
-    rowless (a scalar's or a column's), or is held reduced."""
+    """How `region` of `jaxpr` runs on each device's rows (`Shards`), where the program lowers as rewritten
+    (`fusion.LOWERED_AS_REWRITTEN`: no derivative of the map is taken, whose transpose would round a whole
+    matrix's gradient on each device before pooling them, where the program as written pools them first)
+    and an axis the context does not hold manual splits its product's rows along their first axis alone
+    (`projections.rows_split`: the layout's batch axes, or an Explicit placement, on the mesh its values
+    are typed on, `forms.meshed`) while its replay lays them flat (`fusion._Laid`); None where none does (a
+    launch reads them whole already), where its rows are contracted (a kernel gradient's, whose sums a split
+    leaves partial) or grouped (group sizes counted over every device's rows), for a narrowed read (its own
+    call), and where a value of it is held reduced or neither its rows' (led by them, or laid onto them by a
+    reshape of its own, `_rowed`) nor rowless (a scalar's or a column's), its matrix none laid so."""
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.projections import rows_split
     from dew.nn.sharding import automatic_axes, shard_shapes
 
     form = region.form
-    if (form.transpose_lhs or form.grouped or region.narrowed is not None or region.laid is None
-            or not automatic_axes()):
+    if (not LOWERED_AS_REWRITTEN.get() or form.transpose_lhs or form.grouped or region.narrowed is not None
+            or region.laid is None):
         return None
-    lhs, matrix = jaxpr.eqns[region.product].invars[:2]
-    split = rows_split(forms.typed(lhs, placed=True))
-    if split is None or not split or any(entry is not None for entry in split[1:]):
-        return None
-    rows = shape_of(lhs)[:-1]
+    with forms.meshed((*region.inputs, *region.outputs)):
+        if not automatic_axes():
+            return None
+        lhs, matrix = jaxpr.eqns[region.product].invars[:2]
+        split = rows_split(forms.typed(lhs, placed=True))
+        if split is None or not split or any(entry is not None for entry in split[1:]):
+            return None
+        rows = shape_of(lhs)[:-1]
+        spec = jax.sharding.PartitionSpec(split[0])
+        (first,) = shard_shapes((jax.ShapeDtypeStruct(rows[:1], forms.aval(lhs).dtype),), (spec,))
     held = [forms.aval(var).sharding.spec for var in (*region.inputs, *region.outputs)]
     if any(spec.reduced or spec.unreduced for spec in held):
         return None
     if not all(shape_of(var)[:len(rows)] == rows for var in region.outputs):
         return None
+    devices = rows[0] // first.shape[0]
+    rowed = _rowed(jaxpr, region, rows)
+    if rowed is None or matrix in rowed:
+        return None
     whole = []
     for place, var in enumerate(region.inputs):
         shape = shape_of(var)
-        if var is matrix or not shape or (len(shape) == 1 and shape[0] not in rows):
+        if var in rowed:
+            if shape[0] % devices:
+                return None
+        elif var is matrix or not shape or (len(shape) == 1 and shape[0] not in rows):
             whole.append(place)
         elif shape[:len(rows)] != rows:
             return None
-    spec = jax.sharding.PartitionSpec(split[0])
-    (first,) = shard_shapes((jax.ShapeDtypeStruct(rows[:1], forms.aval(lhs).dtype),), (spec,))
     return Shards(spec, tuple(whole), first.shape[0] * math.prod(rows[1:]))
+
+
+def _rowed(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> set[jcore.Var] | None:
+    """The inputs of `region` a reshape of it lays onto its rows in their own row-major order (a term
+    `[R * N]` read as `[*rows, N]`): split along their first axis as the rows are (`of`); None where a
+    reshape onto them permutes its operand first (`dimensions`), whose rows no split of its first axis
+    holds."""
+    laid = set()
+    for place in region.replayed:
+        equation = jaxpr.eqns[place]
+        if equation.primitive is jax.lax.reshape_p and shape_of(equation.outvars[0])[:len(rows)] == rows:
+            if equation.params.get("dimensions") is not None:
+                return None
+            laid.update(var for var in equation.invars if isinstance(var, jcore.Var))
+    return laid & set(region.inputs)
 
 
 @contextlib.contextmanager
