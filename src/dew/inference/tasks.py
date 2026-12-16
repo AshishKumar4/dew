@@ -563,11 +563,11 @@ class SavedRun:
         return self._as_built(objective.model_tree(variables))
 
     def _as_built(self, tree: Variables) -> Variables:
-        """`tree`, the model's variables as the step holds them, under the names the run's model gives them
+        """`tree`, the model's variables as the step holds them, as the run's model holds them
         (`checkpoints._legacy.named_as`): a step an earlier Dew wrote holds a loop memory's tables under
-        their earlier names, which its placed read and its host read alike hand back under the model's own,
-        as its resume restores them (row 17204); the model its record names drawn, its shapes alone
-        (`interop.drawn.initialized`), only for such a step."""
+        their earlier names and a message clock's with a row a knot, which its placed read and its host read
+        alike hand back as the model holds them, as its resume restores them (rows 17204, 17181); the model
+        its record names drawn, its shapes alone (`interop.drawn.initialized`), only for such a step."""
         from dew.checkpoints._legacy import holds_legacy, named_as
         from dew.interop.drawn import initialized
 

@@ -31,7 +31,8 @@ import contextlib
 import contextvars
 import dataclasses
 import math
-from collections.abc import Callable, Iterator, Sequence
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -109,35 +110,37 @@ class CrossPass:
             raise TypeError("core_read must be a boolean")
 
     @property
+    def clock_rows(self) -> tuple[int, ...]:
+        """The knots of its clock (`read_at`) some pass of a loop of any count weighs (`reached_knots`), in
+        order: the rows every table the clock weighs holds, the merges', the core read's and the memory's
+        (row 17181: they held a row a knot, some no count reaches); one where it holds no clock."""
+        return (0,) if self.read_at is None else reached_knots(self.read_at.knots)
+
+    @property
     def rows(self) -> int:
-        """The rows a pass's clock weighs (`clock`): its knots' (`read_at`), else one."""
-        return 1 if self.read_at is None else self.read_at.knots
+        """The rows a pass's clock weighs (`clock`, `clock_rows`)."""
+        return len(self.clock_rows)
 
     def clock(self, step) -> jax.Array:
-        """Pass `step`'s (0 the first, static or traced) weights over the clock's rows `[rows]`."""
+        """Pass `step`'s (0 the first, static or traced) weights over the clock's rows `[rows]`: its knots'
+        weights (`knot_weights`) at those some count reaches (`clock_rows`), every other zero whatever the
+        count."""
         if self.read_at is None:
             return jnp.ones((1,), jnp.float32)
-        return knot_weights(halving_time(jnp.maximum(jnp.asarray(step), 1)), self.read_at.knots)
+        weights = knot_weights(halving_time(jnp.maximum(jnp.asarray(step), 1)), self.read_at.knots)
+        held = self.clock_rows
+        return weights if len(held) == self.read_at.knots else weights[..., np.asarray(held)]
 
     @property
     def memory_mixed(self) -> tuple[int, ...]:
-        """The clock's rows (`rows`) a later pass of a loop of any count updates its memory at with lanes a
-        pass moved (`CrossPassMemory.mixed`): those a pass from the second later one on weighs (`clock`), the
-        first later pass's update reading the zero lanes the first pass leaves (row 17116), so a decoder
-        drawn at one count holds every table another count trains. Found on the host, each pass's time on
-        the knots' grid by the clock's float32 product (`knot_weights`), the knots around it (one where it
-        lands on one), until its time rounds to the last knot; no array program runs where a module sets up
-        (an abstract or compile-only trace's alike)."""
+        """The clock's rows (`clock_rows`' places) a later pass of a loop of any count updates its memory at
+        with lanes a pass moved (`CrossPassMemory.mixed`): those a pass from the second later one on weighs,
+        the first later pass's update reading the zero lanes the first pass leaves (row 17116), so a decoder
+        drawn at one count holds every table another count trains."""
         if self.read_at is None:
             return (0,)
-        spacing, step, time = np.float32(self.read_at.knots - 1), 2, np.float32(0)
-        rows: set[int] = set()
-        while time < 1:
-            time = np.float32(halving_time(step))
-            place = float(time * spacing)
-            rows.update((math.floor(place), math.ceil(place)))
-            step += 1
-        return tuple(sorted(rows))
+        held = self.clock_rows
+        return tuple(held.index(knot) for knot in reached_knots(self.read_at.knots, first=2))
 
     def merge_flops(self, lengths, width: int, blocks: int, *, trained: bool = False) -> float:
         """One merge's work (`CrossPassMerge`) over `lengths` tokens of `width` and `blocks` summaries: its
@@ -157,6 +160,65 @@ class CrossPass:
     def slots(self, first: int, end: int) -> int:
         """The summaries a later pass's bank holds: a block's each (`blocks`), and the memory's read."""
         return len(self.blocks(first, end)) + bool(self.memory_lanes)
+
+
+def reached_knots(knots: int, *, first: int = 0) -> tuple[int, ...]:
+    """The knots of a message clock over `knots` (`CrossPass.clock`) some pass of a loop of any count weighs
+    from pass `first` on (0 the first), in order: found on the host, each pass's time on the knots' grid by
+    the clock's float32 product (`knot_weights`), the knots around it (one where it lands on one), until its
+    time rounds to the last knot; no array program runs where a module sets up (an abstract or compile-only
+    trace's alike). Every knot of three; of five, all but the second, which the halving walk's jump from 0 to
+    1/2 passes over."""
+    spacing, step, time = np.float32(knots - 1), first, np.float32(0)
+    rows: set[int] = set()
+    while time < 1:
+        time = np.float32(halving_time(max(step, 1)))
+        place = float(time * spacing)
+        rows.update((math.floor(place), math.ceil(place)))
+        step += 1
+    return tuple(sorted(rows))
+
+
+_ROWED = re.compile(r"(query|identity_query|update_rate|pre_bias|update_mix)_(\d+)(_\d+)?")
+"""A table a row of the clock's names: a core read's queries (`DepthAttention`'s `anchored` rows) and a
+memory's rates, reads and mixers (`CrossPassMemory`), each `<name>_<row>`, a mixer's lane after it."""
+
+
+def legacy_clock_rows(names: Mapping[str, tuple[int, ...]], stored: Mapping[str, tuple[int, ...]]
+                      ) -> tuple[dict[str, str], dict[str, tuple[int, ...]]]:
+    """The tables of a module among its leaves `names` (each its shape: a merge's clock, a core read's
+    queries and biases, a memory's rates, reads and mixers, or an optimizer moment's mirror of them) that a
+    step holding `stored` there (each its shape) wrote with a row a knot of their clock, some no count of
+    passes reaches (`reached_knots`; row 17181): each table a row names by the name the step holds it under
+    (its knot's), and each table stacked over the rows (a merge's `clock`, a core read's `bias`) by the
+    rows of the step's it keeps; none where the step holds the module's own rows."""
+    def count(held, family: str) -> int:
+        return sum(1 for name in held if (found := _ROWED.fullmatch(name)) and found[1] == family
+                   and found[3] is None)
+
+    renames: dict[str, str] = {}
+    kept: dict[str, tuple[int, ...]] = {}
+    for family in ("update_rate", "query"):
+        own, written = count(names, family), count(stored, family)
+        if not own or written <= own or len(reached_knots(written)) != own:
+            continue
+        held = reached_knots(written)
+        for name in names:
+            if (found := _ROWED.fullmatch(name)) and int(found[2]) < own:
+                renames[name] = f"{found[1]}_{held[int(found[2])]}{found[3] or ''}"
+        kept.update({name: held for name, shape in names.items() if name not in renames and shape
+                     and shape[0] == own and stored.get(name, (0,))[:1] == (written,)})
+    clock, written = names.get("clock"), stored.get("clock")
+    if clock and written and written[0] > clock[0] and len(reached_knots(written[0])) == clock[0]:
+        kept["clock"] = reached_knots(written[0])
+    return {name: held for name, held in renames.items() if name != held}, kept
+
+
+def holds_every_knot(names: Mapping[str, tuple[int, ...]]) -> bool:
+    """Whether a module's leaves `names` (each its shape) hold a merge's clock of a row a knot, some no count
+    reaches (`legacy_clock_rows`): the cheap check of a step's tree before a reader derives its rows."""
+    clock = names.get("clock")
+    return bool(clock) and len(reached_knots(clock[0])) < clock[0]
 
 
 _CLOCK: contextvars.ContextVar[jax.Array | None] = _cache.traced_ambient(

@@ -90,7 +90,7 @@ from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
-from dew.checkpoints._legacy import inverse, legacy_renames, rekeyed, rekeyed_fields
+from dew.checkpoints._legacy import Migration, asked, migrated, migration
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -1669,10 +1669,11 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
-                # A collection an earlier Dew wrote under other names (a loop memory's tables), asked under
-                # those and handed back under the template's (row 17203).
-                renames = {} if template is None else legacy_renames(template, stored)
-                template = rekeyed(template, renames)
+                # A collection an earlier Dew wrote otherwise (a loop memory's tables under other names, a
+                # clock's of a row a knot), asked as the store holds it and handed back as the template holds
+                # it (rows 17203, 17181).
+                legacy = Migration({}, {}, {}) if template is None else migration(template, stored)
+                template = None if template is None else asked(template, legacy)
                 # A template may ask for part of the collection, as a bank reader does
                 # one layer of a frozen base; the part is read through the same partial
                 # restore a step's own leaves take, and only a whole read can check the
@@ -1703,7 +1704,7 @@ class Checkpoints:
                 if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
-                values[name] = rekeyed(tree, inverse(renames))
+                values[name] = migrated(tree, legacy)
         return values
 
     def profile_steps(self) -> list[int]:
@@ -2178,16 +2179,16 @@ class Checkpoints:
         typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
         held: dict[str, dict] | None = None
-        renames: dict[tuple[str, ...], dict[str, str]] = {}
+        legacy = Migration({}, {}, {})
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
-            # Each leaf an earlier Dew wrote under another name asked, placed, read and decoded under the name
-            # the step holds it by (an average's byte planes among them), the whole read handed back under the
-            # template's names once (row 17119).
+            # Each leaf an earlier Dew wrote otherwise asked, placed, read and decoded as the step holds it
+            # (an average's byte planes among them), the whole read handed back as the template holds it once
+            # (rows 17119, 17181).
             state_tree = _state_tree(template, stored)
-            renames = legacy_renames(state_tree, metadata)
-            state_tree = rekeyed_fields(state_tree, renames)
+            legacy = migration(state_tree, metadata)
+            state_tree = asked(state_tree, legacy)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2243,7 +2244,7 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = rekeyed_fields(self._with_frozen(dict(restored), frozen, held), inverse(renames))
+        restored = migrated(self._with_frozen(dict(restored), frozen, held), legacy)
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:

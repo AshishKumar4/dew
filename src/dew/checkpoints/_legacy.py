@@ -1,92 +1,143 @@
-"""Leaves an earlier Dew wrote under other names than the run's template gives them: a loop memory's tables
-(`dew.nn.pass_rules.legacy_tables`), named while its update took the writing pass's row. A restore asks the
-step for each such leaf under the name the step holds it by (`legacy_renames`, `rekeyed`) and hands it back
-under the template's, every tree that mirrors the parameters (an optimizer's moments) alike (row 17119)."""
+"""Leaves an earlier Dew wrote otherwise than the run's template holds them: a loop memory's tables under
+other names (`dew.nn.pass_rules.legacy_tables`, row 17119), and a message clock's tables with a row a knot,
+some no count of passes reaches (`dew.nn.cross_pass.legacy_clock_rows`, row 17181). A read asks the step for
+each such leaf as the step holds it (`migration`, `asked`) and hands it back as the template holds it
+(`migrated`), every tree that mirrors the parameters alike (an optimizer's moments, an average, a frozen
+collection): the one migration a resume, a frozen collection's read and a saved model's read share (rows
+17203, 17204)."""
 
 from __future__ import annotations
 
 import collections
 from collections.abc import Mapping
+from typing import NamedTuple
 
 import jax
+import jax.numpy as jnp
+import numpy as np
 import orbax.checkpoint as ocp
 from flax.core import FrozenDict
 
 from dew.checkpoints._packed import _names
 
-Renames = Mapping[tuple[str, ...], Mapping[str, str]]
-"""Each mapping of a tree by its path's names (`_packed._names`), with its keys a step holds otherwise: each
-by the name the step holds it under."""
+Path = tuple[str, ...]
 
 
-def legacy_renames(template, stored) -> dict[tuple[str, ...], dict[str, str]]:
-    """The keys of `template` (a restore's tree) the step holding `stored` (Orbax's metadata of it) holds
-    under an earlier Dew's names (`pass_rules.legacy_tables`), each mapping's by its path."""
+class Migration(NamedTuple):
+    """How a step an earlier Dew wrote holds a template's leaves (`migration`)."""
+
+    renames: Mapping[Path, Mapping[str, str]]
+    """Each mapping of the template by its path's names (`_packed._names`), with its keys the step holds
+    otherwise: each by the name the step holds it under."""
+    rows: Mapping[Path, tuple[tuple[int, ...], int]]
+    """Each leaf of the template, by its path's names, stacked over rows the step holds more of: the step's
+    rows it keeps, and the step's count."""
+    dropped: Mapping[Path, frozenset[str]]
+    """Each mapping's keys, as the step holds them, that hold no leaf of the template (a shortcut's jump
+    rows, a knot no count reaches), which a read of the step's every leaf leaves out."""
+
+
+def migration(template, stored) -> Migration:
+    """How the step holding `stored` (Orbax's metadata of it, or a tree as it reads) holds `template`'s leaves
+    (a read's tree): each module's tables an earlier Dew named otherwise (`pass_rules.legacy_tables`), else
+    its clock's tables of a row a knot (`cross_pass.legacy_clock_rows`)."""
+    from dew.nn.cross_pass import legacy_clock_rows
     from dew.nn.pass_rules import legacy_tables
 
-    def keys(tree) -> dict[tuple[str, ...], set[str]]:
-        held = collections.defaultdict(set)
-        for names in ocp.tree.to_flat_dict(tree):
-            held[tuple(names[:-1])].add(names[-1])
+    def leaves(tree) -> dict[Path, dict[str, tuple[int, ...]]]:
+        held: dict[Path, dict[str, tuple[int, ...]]] = collections.defaultdict(dict)
+        for names, leaf in ocp.tree.to_flat_dict(tree).items():
+            held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
         return held
 
-    held = keys(stored)
-    return {path: renamed for path, names in keys(template).items()
-            if (renamed := legacy_tables(names, held.get(path, set())))}
+    held = leaves(stored)
+    renames, rows, dropped = {}, {}, {}
+    for path, names in leaves(template).items():
+        written = held.get(path, {})
+        renamed, kept = legacy_tables(names, written), {}
+        if not renamed:
+            renamed, kept = legacy_clock_rows(names, written)
+        if renamed:
+            renames[path] = renamed
+            targets = set(renamed.values())
+            dropped[path] = frozenset(name for name in written if name not in targets
+                                      and (name not in names or name in renamed))
+        rows.update({(*path, name): (taken, written[name][0]) for name, taken in kept.items()})
+    return Migration(renames, rows, dropped)
+
+
+def asked(tree, held: Migration):
+    """`tree` (a read's template) as the step holds it (`migration`): each leaf stacked over more rows there
+    asked in the step's shape, placed as the template places it, and each mapping keyed by the step's
+    names."""
+    def widened(path, leaf):
+        found = held.rows.get(_names(path))
+        if found is None:
+            return leaf
+        placed = getattr(leaf, "sharding", None)
+        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype, sharding=placed)
+
+    return _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
+
+
+def migrated(tree, held: Migration):
+    """`tree`, read as the step holds it, as the template holds it (`migration`): each mapping keyed by the
+    template's names, the keys holding none of its leaves left out, and each stacked leaf its rows the
+    template keeps, placed as it was read."""
+    back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
+    named = _rekeyed(tree, back, dropped=held.dropped)
+    if not held.rows:
+        return named
+
+    def kept(path, leaf):
+        found = held.rows.get(_names(path))
+        if found is None:
+            return leaf
+        rows = np.asarray(found[0])
+        if isinstance(leaf, jax.ShapeDtypeStruct):
+            return jax.ShapeDtypeStruct((len(rows), *leaf.shape[1:]), leaf.dtype, sharding=leaf.sharding)
+        if isinstance(leaf, jax.Array):
+            return jax.device_put(jnp.take(leaf, rows, axis=0), leaf.sharding)
+        return np.take(leaf, rows, axis=0)
+
+    return jax.tree_util.tree_map_with_path(kept, named)
+
+
+def named_as(tree, template):
+    """`tree`, read as a step holds it, as `template` (the run's model's tree, its shapes) holds its leaves
+    (`migration`, `migrated`): a saved model's read named as a resume names it (row 17204)."""
+    return migrated(tree, migration(template, tree))
 
 
 def holds_legacy(tree) -> bool:
-    """Whether `tree` (a step's tree, or Orbax's metadata of it) holds a leaf under an earlier Dew's name
-    (`pass_rules.legacy_named`): the one cheap check before a reader derives its renames."""
+    """Whether `tree` (a step's tree, or Orbax's metadata of it) holds a leaf an earlier Dew wrote otherwise:
+    one under an earlier name (`pass_rules.legacy_named`), or a clock of a row a knot
+    (`cross_pass.holds_every_knot`): the one cheap check before a reader derives its migration."""
+    from dew.nn.cross_pass import holds_every_knot
     from dew.nn.pass_rules import legacy_named
 
-    return any(legacy_named(str(names[-1])) for names in ocp.tree.to_flat_dict(tree))
+    held: dict[Path, dict[str, tuple[int, ...]]] = collections.defaultdict(dict)
+    for names, leaf in ocp.tree.to_flat_dict(tree).items():
+        if legacy_named(str(names[-1])):
+            return True
+        held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
+    return any(holds_every_knot(names) for names in held.values())
 
 
-def rekeyed(tree, renames: Renames, path: tuple[str, ...] = ()):
-    """`tree` with each mapping at a path `renames` names keyed as it says there, every other node and leaf
-    as it is."""
-    if not renames:
+def _rekeyed(tree, renames: Mapping[Path, Mapping[str, str]], path: Path = (), *,
+             dropped: Mapping[Path, frozenset[str]] | None = None):
+    """`tree` with each mapping at a path `renames` names keyed as it says there, its keys `dropped` names
+    there left out, every other node and leaf as it is."""
+    if not renames and not dropped:
         return tree
     if isinstance(tree, Mapping):
-        names = renames.get(path, {})
-        held = {names.get(key, key): rekeyed(value, renames, (*path, str(key)))
-                for key, value in tree.items()}
+        names, gone = renames.get(path, {}), (dropped or {}).get(path, frozenset())
+        held = {names.get(key, key): _rekeyed(value, renames, (*path, str(key)), dropped=dropped)
+                for key, value in tree.items() if str(key) not in gone}
         return FrozenDict(held) if isinstance(tree, FrozenDict) else held
     children, structure = jax.tree_util.tree_flatten_with_path(tree, is_leaf=lambda node: node is not tree)
     if jax.tree_util.treedef_is_leaf(structure):
         return tree
-    return jax.tree_util.tree_unflatten(structure, [rekeyed(child, renames, (*path, *_names(key)))
+    return jax.tree_util.tree_unflatten(structure, [_rekeyed(child, renames, (*path, *_names(key)),
+                                                             dropped=dropped)
                                                     for key, child in children])
-
-
-def rekeyed_fields(fields: dict, renames: Renames) -> dict:
-    """`fields` (a restore's tree, by state field) with each field `renames` names a mapping of rekeyed as it
-    says (`rekeyed`), every other as it is."""
-    renamed = {path[0] for path in renames}
-    return {name: rekeyed(tree, renames, (name,)) if name in renamed else tree
-            for name, tree in fields.items()}
-
-
-def named_as(tree, template):
-    """`tree`, read as a step holds it, under the names `template` (the run's model's tree, its shapes)
-    gives each leaf an earlier Dew wrote under another (`legacy_renames`), every other as it is, and without
-    those no table of the model reads (a shortcut's jump rows), which a resume's template asks none of: a
-    saved model's read named as a resume names it (row 17204)."""
-    return _unread_dropped(rekeyed(tree, inverse(legacy_renames(template, tree))))
-
-
-def _unread_dropped(tree):
-    """`tree` without each mapping's entries still under an earlier Dew's names (`named_as`)."""
-    from dew.nn.pass_rules import legacy_named
-
-    if not isinstance(tree, Mapping):
-        return tree
-    held = {key: _unread_dropped(value) for key, value in tree.items()
-            if not (isinstance(key, str) and legacy_named(key))}
-    return FrozenDict(held) if isinstance(tree, FrozenDict) else held
-
-
-def inverse(renames: Renames) -> dict[tuple[str, ...], dict[str, str]]:
-    """`renames` the other way: each stored name back to the template's."""
-    return {path: {held: own for own, held in names.items()} for path, names in renames.items()}

@@ -6,7 +6,7 @@ recomputed and decoded alike; and it trains, resumes and loads as a loop does (c
 
 import dataclasses
 import functools
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -661,21 +661,121 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
+def _every_knot(node, held: tuple[int, ...], knots: int):
+    """`node` (a state, a mapping, an optimizer's tuple) with its message clock's tables as an earlier Dew
+    held them, a row a knot of `knots`: each table stacked over the rows `held` (a merge's clock, a core
+    read's biases) a row a knot, a knot no count reaches zero, and each table a row names at its knot's, a
+    knot no count reaches its first row's plus seven."""
+    import re
+
+    rowed = re.compile(r"(query|update_rate|pre_bias|update_mix)_(\d+)(_\d+)?")
+    if isinstance(node, Mapping):
+        tabled = any(rowed.fullmatch(str(key)) for key in node)
+        out = {}
+        for key, value in node.items():
+            found = rowed.fullmatch(str(key))
+            if found is not None:
+                name, row, lane = found.groups()
+                out[f"{name}_{held[int(row)]}{lane or ''}"] = value
+                if int(row) == 0 and name != "update_mix":
+                    out.update({f"{name}_{knot}": value + 7 for knot in range(knots) if knot not in held})
+            elif key == "clock" or (key == "bias" and tabled):
+                out[key] = jnp.zeros((knots, *value.shape[1:]), value.dtype).at[np.asarray(held)].set(value)
+            else:
+                out[key] = _every_knot(value, held, knots)
+        return out
+    if isinstance(node, tuple):
+        children = [_every_knot(child, held, knots) for child in node]
+        return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+    return node
+
+
+def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reached_rows(tmp_path):
+    """A loop passing messages on a clock of five knots, its weights and an optimizer's moments of them saved
+    as an earlier Dew held its tables, a row a knot (`_every_knot`), restore through the run's template, each
+    table the rows some count reaches (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a
+    saved model's read names them so (`checkpoints._legacy.named_as`, row 17204's), through the one
+    migration a resume and a load share (row 17181)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.checkpoints._legacy import holds_legacy, named_as
+
+    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
+    model = decoder("attention", steps=5, messages=spec)
+    params = gated_draw(model)(0)[0]["params"]
+    optimizer = optax.adam(1e-3)
+    grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
+    _, moments = optimizer.update(grads, optimizer.init(params), params)
+    state = {"params": params, "opt_state": moments}
+    earlier = _every_knot(state, spec.clock_rows, 5)
+    assert holds_legacy(earlier) and not holds_legacy(state)
+    with Checkpoints(str(tmp_path / "run")) as checkpoints:
+        checkpoints.save(1, earlier)
+        checkpoints.wait()
+        restored, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
+    for read in (restored, named_as(earlier, state)):
+        assert jax.tree.structure(read) == jax.tree.structure(state)
+        for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(read),
+                                     strict=True):
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want),
+                                          err_msg=jax.tree_util.keystr(path))
+
+
 @pytest.mark.parametrize("knots", [2, 3, 5, 8, 9])
-def test_a_message_clocks_memory_rows_are_those_its_clock_weighs_at_any_count_with_no_transfer(knots):
-    """The rows a messaged loop's later passes update its memory at with moved lanes (`memory_mixed`, its
-    memory's parameter names), those its traced clock weighs at some pass from the second later one on of a
-    loop of any count, past the passes whose time rounds to the last knot (a grid of nine knots skips its
-    sixth), found with no array crossing between host and device: a module's setup reads them under an
-    abstract or compile-only trace (row 17116: they were read back from a clock run on a device)."""
+def test_a_message_clocks_rows_are_the_knots_its_clock_weighs_at_any_count_with_no_transfer(knots):
+    """The rows a messaged loop's tables hold (`CrossPass.clock_rows`), the knots its traced clock weighs at
+    some pass of a loop of any count, past the passes whose time rounds to the last knot (a grid of five
+    knots skips its second, of nine its second, third, fourth and sixth), and the rows its later passes
+    update its memory at with moved lanes (`memory_mixed`, their places among them), those it weighs at some
+    pass from the second later one on, found with no array crossing between host and device: a module's
+    setup reads them under an abstract or compile-only trace (row 17116: they were read back from a clock run
+    on a device; row 17181: the tables held a row a knot, some no count reaches)."""
     from steady_state import guarded
 
+    from dew.nn.pass_rules import halving_time, knot_weights
+
     spec = dataclasses.replace(MESSAGES, memory_lanes=2, read_at=TimeReads(knots))
-    clock = jax.jit(spec.clock)
-    weighed = [np.asarray(clock(jnp.int32(step))) > 0 for step in range(2, 40)]
-    want = tuple(int(row) for row in np.flatnonzero(np.any(weighed, axis=0)))
+    clock = jax.jit(lambda step: knot_weights(halving_time(jnp.maximum(step, 1)), knots))
+    weighed = [np.asarray(clock(jnp.int32(step))) > 0 for step in range(40)]
+    reached = tuple(int(row) for row in np.flatnonzero(np.any(weighed, axis=0)))
+    later = tuple(int(row) for row in np.flatnonzero(np.any(weighed[2:], axis=0)))
     with guarded():
-        assert spec.memory_mixed == want
+        assert spec.clock_rows == reached
+        assert spec.memory_mixed == tuple(reached.index(row) for row in later)
+    np.testing.assert_array_equal(np.asarray(jax.jit(spec.clock)(jnp.int32(4))),
+                                  np.asarray(clock(jnp.int32(4)))[np.asarray(reached)])
+
+
+@attending("reference")
+def test_a_message_clocks_every_row_trains_in_a_loop_long_enough_to_reach_it():
+    """A loop passing messages on a clock of five knots (`CrossPass.read_at`), its tables a row a knot some
+    count of passes reaches (`CrossPass.clock_rows`: every knot but the second, which the halving walk's jump
+    from 0 to 1/2 passes over), over five passes, which reach them all: every row of every merge's clock, of
+    its core read's queries and biases, and of its memory's rates, reads and mixers takes a nonzero gradient
+    (row 17181: the tables held a row a knot, the second trained by no count)."""
+    import re
+
+    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
+    assert spec.clock_rows == (0, 2, 3, 4)
+    model = decoder("attention", steps=5, messages=spec)
+    variables, ids = gated_draw(model)(0)
+    cotangent = jnp.asarray(np.random.default_rng(17181).normal(size=(*ids.shape, VOCAB)), jnp.float32)
+
+    def loss(params):
+        return jnp.sum(model.apply({**variables, "params": params}, ids) * cotangent)
+
+    moved = {}
+    for path, leaf in jax.tree_util.tree_leaves_with_path(jax.jit(jax.grad(loss))(variables["params"])):
+        names = [str(getattr(key, "key", key)) for key in path]
+        named = "/".join(names)
+        if names[-1] == "clock" or ("loop_core_read" in names and names[-1] == "bias"):
+            moved.update({f"{named}[{row}]": bool(np.any(each)) for row, each in enumerate(np.asarray(leaf))})
+        elif {"loop_core_read", "loop_memory"} & set(names) and re.fullmatch(
+                r"(query|update_rate|pre_bias|update_mix)_\d+(_\d+)?", names[-1]):
+            moved[named] = bool(np.any(np.asarray(leaf)))
+    assert len(moved) > 20 and all(moved.values()), sorted(name for name, any_moved in moved.items()
+                                                           if not any_moved)
 
 
 @attending("reference")
