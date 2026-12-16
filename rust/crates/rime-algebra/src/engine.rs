@@ -4629,26 +4629,26 @@ mod tests {
                 let mut g = ExtractGraph::new(1, 2);
                 let n_fast = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_fast, 0.0, false));
                 let n_slow = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_slow, 0.0, false));
-                let cworks = vec![(w_fast, 0.0), (w_slow.clone(), 0.0)];
+                let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
                 let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
                 assert!(ceval.can_prune());
-                let seed_cost = cspec
-                    .price_dag_work_and_cost(&g, &cworks, &BTreeMap::from([(0, n_slow)]), 0)
+                let opt_cost = cspec
+                    .price_dag_work_and_cost(&g, &cworks, &BTreeMap::from([(0, n_fast)]), 0)
                     .1;
-                let seed_slow = ExtractionResult {
-                    chosen_by_class: BTreeMap::from([(0, n_slow)]),
-                    chosen_nodes: vec![n_slow],
-                    total_cost: seed_cost.clone(),
+                let seed_fast = ExtractionResult {
+                    chosen_by_class: BTreeMap::from([(0, n_fast)]),
+                    chosen_nodes: vec![n_fast],
+                    total_cost: opt_cost.clone(),
                 };
                 let mut sess = MilpSession::new_chunk(
                     g.clone(),
                     cworks,
                     cspec.clone(),
                     0,
-                    false,
-                    seed_slow,
-                    seed_cost,
-                    w_slow,
+                    true,
+                    seed_fast,
+                    opt_cost,
+                    w_fast,
                     build_milp_base(&g, 0),
                 )
                 .unwrap();
