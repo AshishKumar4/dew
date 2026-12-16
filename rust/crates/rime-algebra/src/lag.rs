@@ -276,14 +276,31 @@ enum PeelStep {
 /// Multiset of `(exp_node_id, placed_axes)` factors carried by a term (`collections.Counter`).
 type ScaleMap = BTreeMap<(usize, Vec<Option<usize>>), usize>;
 
-fn scale_add(a: &ScaleMap, b: &ScaleMap) -> ScaleMap {
+/// Checked multiset addition on factor multiplicities: fails closed (`None`) on `usize` overflow
+/// so 64 shared squarings (`2^64`) can NEVER wrap around and alias multiplicity `0` or `1`.
+fn scale_add(a: &ScaleMap, b: &ScaleMap) -> Option<ScaleMap> {
     let mut out = a.clone();
     for (k, &cnt) in b {
         if cnt > 0 {
-            *out.entry(k.clone()).or_insert(0) += cnt;
+            let slot = out.entry(k.clone()).or_insert(0);
+            *slot = slot.checked_add(cnt)?;
         }
     }
-    out
+    Some(out)
+}
+
+/// Composes `step_moves` (mapping operand axes -> outer axes) through `axes` (mapping outer axes
+/// -> target axes), failing closed (`None`) whenever any destination axis index is out of range.
+fn compose_axes(step_moves: &[Option<usize>], axes: &[Option<usize>]) -> Option<Vec<Option<usize>>> {
+    let mut next_axes = Vec::with_capacity(step_moves.len());
+    for &m in step_moves {
+        let mapped = match m {
+            None => None,
+            Some(ax) => *axes.get(ax)?,
+        };
+        next_axes.push(mapped);
+    }
+    Some(next_axes)
 }
 
 fn placed(found: Option<ScaleMap>, axes: &[Option<usize>]) -> Option<ScaleMap> {
@@ -293,19 +310,9 @@ fn placed(found: Option<ScaleMap>, axes: &[Option<usize>]) -> Option<ScaleMap> {
         if count == 0 {
             continue;
         }
-        let mut next_axes = Vec::with_capacity(held.len());
-        for axis in held {
-            let mapped = match axis {
-                None => None,
-                Some(ax) => {
-                    // Reject out-of-range axis maps instead of silently treating them as reduced.
-                    let &dst = axes.get(ax)?;
-                    dst
-                }
-            };
-            next_axes.push(mapped);
-        }
-        *out.entry((named, next_axes)).or_insert(0) += count;
+        let next_axes = compose_axes(&held, axes)?;
+        let slot = out.entry((named, next_axes)).or_insert(0);
+        *slot = slot.checked_add(count)?;
     }
     Some(out)
 }
@@ -314,18 +321,26 @@ struct Anchored<'a> {
     graph: &'a LagGraph,
     maxima: BTreeSet<usize>,
     sums: BTreeSet<usize>,
-    reads_cache: Vec<Option<bool>>,
+    /// Bottom-up iterative postorder reachability of `maxima` (zero recursion).
+    reads_map: Vec<bool>,
     scales_cache: Vec<Option<Option<ScaleMap>>>,
 }
 
 impl<'a> Anchored<'a> {
-    fn new(graph: &'a LagGraph) -> Self {
+    fn new(graph: &'a LagGraph, postorder: &[usize]) -> Self {
         let n = graph.nodes.len();
+        let maxima: BTreeSet<usize> = graph.maxima.iter().copied().collect();
+        let sums: BTreeSet<usize> = graph.sums.iter().copied().collect();
+        let mut reads_map = vec![false; n];
+        for &u in postorder {
+            reads_map[u] = maxima.contains(&u)
+                || graph.nodes[u].children.iter().any(|&ch| reads_map[ch]);
+        }
         Self {
             graph,
-            maxima: graph.maxima.iter().copied().collect(),
-            sums: graph.sums.iter().copied().collect(),
-            reads_cache: vec![None; n],
+            maxima,
+            sums,
+            reads_map,
             scales_cache: vec![None; n],
         }
     }
@@ -357,26 +372,9 @@ impl<'a> Anchored<'a> {
         self.peeled(id).0
     }
 
-    fn reads(&mut self, id: usize) -> bool {
-        if let Some(v) = self.reads_cache[id] {
-            return v;
-        }
-        let res = if self.maxima.contains(&id) {
-            true
-        } else {
-            let mut found = false;
-            let len = self.graph.nodes[id].children.len();
-            for idx in 0..len {
-                let ch = self.graph.nodes[id].children[idx];
-                if self.reads(ch) {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        self.reads_cache[id] = Some(res);
-        res
+    #[inline]
+    fn reads(&self, id: usize) -> bool {
+        self.reads_map[id]
     }
 
     fn is_zero_literal(&self, id: usize) -> bool {
@@ -431,11 +429,15 @@ impl<'a> Anchored<'a> {
             let Some(moves) = moves_list.first() else {
                 return Some((operand, None));
             };
+            let out_rank = node.shape.len();
             if moves.len() != before.len()
                 || moves
                     .iter()
                     .zip(before.iter())
-                    .any(|(to, &sz)| to.is_none() && sz != 1)
+                    .any(|(&to, &sz)| match to {
+                        None => sz != 1,
+                        Some(dst) => dst >= out_rank,
+                    })
             {
                 return Some((operand, None));
             }
@@ -522,10 +524,7 @@ impl<'a> Anchored<'a> {
         while seen.insert(anchor)
             && let Some((next_anchor, Some(step_moves))) = self.moved(anchor)
         {
-            let mut next_axes = Vec::with_capacity(step_moves.len());
-            for m in step_moves {
-                next_axes.push(m.and_then(|ax| axes.get(ax).copied().flatten()));
-            }
+            let next_axes = compose_axes(&step_moves, &axes)?;
             anchor = next_anchor;
             axes = next_axes;
         }
@@ -621,26 +620,56 @@ impl<'a> Anchored<'a> {
         }
     }
 
-    fn scale(&mut self, id: usize) -> Option<ScaleMap> {
+    /// Iterative postorder scale evaluation over the validated acyclic DAG (zero call-stack recursion).
+    fn scale(&mut self, root_id: usize) -> Option<ScaleMap> {
+        if self.maxima.contains(&root_id) {
+            return None;
+        }
+        if !self.reads(root_id) {
+            return Some(ScaleMap::new());
+        }
+        if let Some(ref cached) = self.scales_cache[root_id] {
+            return cached.clone();
+        }
+        let mut stack: Vec<(usize, bool)> = vec![(root_id, false)];
+        while let Some((id, ready)) = stack.pop() {
+            if self.maxima.contains(&id) || !self.reads(id) || self.scales_cache[id].is_some() {
+                continue;
+            }
+            if ready {
+                let computed = self.scaled_from_cache(id);
+                self.scales_cache[id] = Some(computed);
+            } else {
+                stack.push((id, true));
+                let children = &self.graph.nodes[id].children;
+                for &ch in children.iter().rev() {
+                    if !self.maxima.contains(&ch)
+                        && self.reads(ch)
+                        && self.scales_cache[ch].is_none()
+                    {
+                        stack.push((ch, false));
+                    }
+                }
+            }
+        }
+        self.scales_cache[root_id].clone().flatten()
+    }
+
+    #[inline]
+    fn scale_cached(&self, id: usize) -> Option<ScaleMap> {
         if self.maxima.contains(&id) {
             return None;
         }
         if !self.reads(id) {
             return Some(ScaleMap::new());
         }
-        if let Some(ref cached) = self.scales_cache[id] {
-            return cached.clone();
-        }
-        self.scales_cache[id] = Some(None);
-        let computed = self.scaled_uncached(id);
-        self.scales_cache[id] = Some(computed.clone());
-        computed
+        self.scales_cache[id].as_ref().and_then(Clone::clone)
     }
 
-    fn scaled_uncached(&mut self, id: usize) -> Option<ScaleMap> {
+    fn scaled_from_cache(&self, id: usize) -> Option<ScaleMap> {
         if let Some((operand, moves_opt)) = self.moved(id) {
             let moves = moves_opt?;
-            let inner = self.scale(operand);
+            let inner = self.scale_cached(operand);
             return placed(inner, &moves);
         }
         let op = self.graph.nodes[id].op.as_str();
@@ -664,24 +693,24 @@ impl<'a> Anchored<'a> {
                 }
                 let lhs = self.graph.nodes[id].children[0];
                 let rhs = self.graph.nodes[id].children[1];
-                let bin_op = self.graph.nodes[id].text_arg.clone()?;
+                let bin_op = self.graph.nodes[id].text_arg.as_deref()?;
                 let left = if self.reads(lhs)
                     && self.graph.nodes[lhs].shape != self.graph.nodes[id].shape
                 {
                     None
                 } else {
-                    self.scale(lhs)
+                    self.scale_cached(lhs)
                 };
                 let right = if self.reads(rhs)
                     && self.graph.nodes[rhs].shape != self.graph.nodes[id].shape
                 {
                     None
                 } else {
-                    self.scale(rhs)
+                    self.scale_cached(rhs)
                 };
                 let (l, r) = (left?, right?);
-                match bin_op.as_str() {
-                    "mul" => Some(scale_add(&l, &r)),
+                match bin_op {
+                    "mul" => scale_add(&l, &r),
                     "div" => {
                         if r.is_empty() {
                             Some(l)
@@ -705,9 +734,9 @@ impl<'a> Anchored<'a> {
                 }
                 let &arg = self.graph.nodes[id].children.first()?;
                 let p_idx = self.graph.nodes[id].int_arg?;
-                let moves = self.param_moves(p_idx)?.first()?.clone();
-                let inner = self.scale(arg);
-                placed(inner, &moves)
+                let moves = self.param_moves(p_idx)?.first()?;
+                let inner = self.scale_cached(arg);
+                placed(inner, moves)
             }
             "TermDot" => {
                 if self.graph.nodes[id].children.len() != 2 {
@@ -720,11 +749,9 @@ impl<'a> Anchored<'a> {
                 if moves.len() != 2 {
                     return None;
                 }
-                let m0 = moves[0].clone();
-                let m1 = moves[1].clone();
-                let l = placed(self.scale(lhs), &m0)?;
-                let r = placed(self.scale(rhs), &m1)?;
-                Some(scale_add(&l, &r))
+                let l = placed(self.scale_cached(lhs), &moves[0])?;
+                let r = placed(self.scale_cached(rhs), &moves[1])?;
+                scale_add(&l, &r)
             }
             _ => None,
         }
@@ -740,12 +767,8 @@ impl<'a> Anchored<'a> {
             if !seen.insert(id) {
                 return None;
             }
-            let mut next_axes = Vec::with_capacity(step_moves.len());
-            for m in step_moves {
-                next_axes.push(m.and_then(|ax| axes.get(ax).copied().flatten()));
-            }
+            axes = compose_axes(&step_moves, &axes)?;
             id = next_id;
-            axes = next_axes;
             step = self.moved(id);
         }
         if step.is_some() {
@@ -818,8 +841,9 @@ pub fn lag_cancels(graph: &LagGraph) -> Result<bool, LagError> {
         }
     }
     // Iterative 3-color DFS (`0` = unvisited, `1` = on stack, `2` = finished) guarantees strict
-    // DAG acyclicity across ALL nodes before scale/reads analysis runs.
+    // DAG acyclicity across ALL nodes AND records topological postorder for iterative `reads`.
     let mut color = vec![0u8; n];
+    let mut postorder = Vec::with_capacity(n);
     let mut stack: Vec<(usize, usize)> = Vec::new();
     for start in 0..n {
         if color[start] != 0 {
@@ -842,10 +866,11 @@ pub fn lag_cancels(graph: &LagGraph) -> Result<bool, LagError> {
                 }
             } else {
                 color[u] = 2;
+                postorder.push(u);
             }
         }
     }
-    let mut anchored = Anchored::new(graph);
+    let mut anchored = Anchored::new(graph, &postorder);
     for &out in &graph.outputs {
         if !anchored.cancels(out) {
             return Ok(false);
@@ -1242,5 +1267,69 @@ mod tests {
         let mut sm = ScaleMap::new();
         sm.insert((4, vec![Some(5)]), 1);
         assert!(placed(Some(sm), &[Some(0), None]).is_none());
+
+        // Out-of-range destination axis in a composed `TermShaped` move MUST fail closed (`Ok(false)`).
+        let mut bad_dst = mk_softmax_graph(false, false, 1.0);
+        bad_dst.param_moves[1] = Some(vec![vec![Some(99)]]);
+        assert_eq!(lag_cancels(&bad_dst).unwrap(), false);
+
+        // 64 shared squarings (`2^64` factor multiplicity) MUST fail closed instead of wrapping to 0/1!
+        let mut sq = mk_softmax_graph(false, false, 1.0);
+        let mut cur = 4usize; // exp(x - m)
+        for _ in 0..64 {
+            let next = sq.nodes.len();
+            sq.nodes.push(LagNode {
+                op: "TermBinary".into(),
+                children: vec![cur, cur],
+                text_arg: Some("mul".into()),
+                int_arg: None,
+                int_vec_arg: vec![],
+                shape: vec![4, 8],
+                dtype: Some("float32".into()),
+            });
+            cur = next;
+        }
+        // Multiply by `e` one more time so wrapping `2^64 -> 0` plus `1` would alias `e^1`!
+        let wrapped = sq.nodes.len();
+        sq.nodes.push(LagNode {
+            op: "TermBinary".into(),
+            children: vec![cur, 4],
+            text_arg: Some("mul".into()),
+            int_arg: None,
+            int_vec_arg: vec![],
+            shape: vec![4, 8],
+            dtype: Some("float32".into()),
+        });
+        sq.nodes[6].children[0] = wrapped;
+        assert_eq!(lag_cancels(&sq).unwrap(), false);
+
+        // Deep valid 20,000-node linear DAG MUST complete iteratively with zero stack overflow.
+        let mut deep = mk_softmax_graph(false, false, 1.0);
+        let one_node = deep.nodes.len();
+        deep.nodes.push(LagNode {
+            op: "TermLeaf".into(),
+            children: vec![],
+            text_arg: None,
+            int_arg: None,
+            int_vec_arg: vec![],
+            shape: vec![4, 8],
+            dtype: Some("float32".into()),
+        });
+        let mut chain = 4usize;
+        for _ in 0..20_000 {
+            let nxt = deep.nodes.len();
+            deep.nodes.push(LagNode {
+                op: "TermBinary".into(),
+                children: vec![chain, one_node],
+                text_arg: Some("mul".into()),
+                int_arg: None,
+                int_vec_arg: vec![],
+                shape: vec![4, 8],
+                dtype: Some("float32".into()),
+            });
+            chain = nxt;
+        }
+        deep.nodes[6].children[0] = chain;
+        assert_eq!(lag_cancels(&deep).unwrap(), true);
     }
 }

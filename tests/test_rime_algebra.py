@@ -257,16 +257,14 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
         "undifferentiated extrema",
         "carrying",
         "carried",
-        "a scan's chunk [scalar]",
-        "a scan's chunk [per_key]",
-        "a scan's chunk [corrected]",
-        "a scan's chunk [corrected_before]",
-        "a scan's chunk [erased]",
-        "a scan's chunk [across]",
-        "a scan's chunk [values_read]",
-        "a scan's chunk [strided]",
+        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=0,bf=0,er=0,st=1]",
+        "a scan's chunk [c=0,s=1,vr=0,ap=0,ac=1,bf=0,er=0,st=1]",
+        "a scan's chunk [c=1,s=0,vr=0,ap=1,ac=0,bf=1,er=1,st=1]",
+        "a scan's chunk [c=0,s=0,vr=1,ap=0,ac=0,bf=0,er=0,st=1]",
+        "a scan's chunk [c=1,s=0,vr=0,ap=0,ac=0,bf=0,er=0,st=4]",
     } <= audited_sets
-    assert len(audit["rulesets_audited"]) == 40
+    # 24 fixed compiler rulesets + all 80 legal structural ChunkSpec flag combinations × 2 = 184.
+    assert len(audit["rulesets_audited"]) == 184
     assert len(obligations) + len(classified) == int(audit["total_union_actions"])
     # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
     assert len(obligations) == 16

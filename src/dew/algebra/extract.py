@@ -222,12 +222,9 @@ def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.nd
                            f"{optimum.message}")
     opt_val = float(optimum.fun)
     raw_db = optimum.get("mip_dual_bound")
-    if isinstance(raw_db, (int, float)) and math.isfinite(float(raw_db)):
-        dual_bound: float | None = float(raw_db)
-    elif optimum.status == 0 and not np.any(integrality):
-        dual_bound = opt_val
-    else:
-        dual_bound = None
+    dual_bound: float | None = (
+        float(raw_db) if isinstance(raw_db, (int, float)) and math.isfinite(float(raw_db)) else None
+    )
     if name is not None:
         stored.keep_verdict(name, opt_val, optimum.x, dual_bound=dual_bound)
     return _SolvedResult(opt_val, optimum.x, dual_bound)

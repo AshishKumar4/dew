@@ -14,8 +14,8 @@ use rime_facts::op_work::{
     product_mode_rules,
 };
 use rime_facts::work::{
-    Rates, Work, by_buffer_add, chained, multiplied, parallel_chains, path, rates, spanned,
-    step_latency, UnitSeconds,
+    Rates, ScalarWork, UnitSeconds, Work, by_buffer_add, chained, grouped_for_flags, multiplied,
+    parallel_chains, path, rates, spanned, step_latency, units_seconds_scalars,
 };
 
 use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
@@ -136,50 +136,6 @@ impl ExactWorkSum {
     }
 }
 
-/// Allocation-free scalar snapshot of accumulated `Work` counters (used inside zero-allocation
-/// branch-and-bound evaluators so candidate pricing performs zero `Vec`/`Work`/`TargetSpec` clones).
-#[derive(Debug, Clone, Copy, Default)]
-struct ScalarWork {
-    flops: f64,
-    operations: f64,
-    exponentials: f64,
-    conversions: f64,
-    device_bytes: f64,
-    l2_bytes: f64,
-    shared_bytes: f64,
-    tf32_flops: f64,
-    fp8_flops: f64,
-    nvfp4_flops: f64,
-    nvfp4_k96_flops: f64,
-    kernels: f64,
-    kept_bytes: f64,
-    integer_operations: f64,
-    integer_multiply_adds: f64,
-    fused_multiply_adds: f64,
-    issue_excess: f64,
-    shuffles: f64,
-    global_reductions: f64,
-    partial_reductions: f64,
-    whole_reductions: f64,
-    pair_reductions: f64,
-    bulk_reductions: f64,
-    control: f64,
-}
-
-impl ScalarWork {
-    #[inline]
-    fn issued(&self) -> f64 {
-        self.operations
-            + self.conversions
-            + self.integer_operations
-            + self.integer_multiply_adds
-            + self.exponentials
-            + self.shuffles
-            + self.control
-            - self.issue_excess
-    }
-}
-
 /// Reusable allocation-free exact scalar `Work` + `extra` accumulator backed by `ExactSum`.
 #[derive(Debug, Clone, Default)]
 struct ExactWorkAcc {
@@ -208,6 +164,7 @@ struct ExactWorkAcc {
     bulk_reductions: ExactSum,
     control: ExactSum,
     extra: ExactSum,
+    finish_scratch: ExactSum,
     span: f64,
     max_chain_secs: f64,
 }
@@ -283,103 +240,36 @@ impl ExactWorkAcc {
     }
 
     #[inline]
-    fn finish_scalars(&self) -> (ScalarWork, f64, f64, f64) {
+    fn finish_scalars(&mut self) -> (ScalarWork, f64, f64, f64) {
+        let scratch = &mut self.finish_scratch;
         let sw = ScalarWork {
-            flops: self.flops.finish(),
-            operations: self.operations.finish(),
-            exponentials: self.exponentials.finish(),
-            conversions: self.conversions.finish(),
-            device_bytes: self.device_bytes.finish(),
-            l2_bytes: self.l2_bytes.finish(),
-            shared_bytes: self.shared_bytes.finish(),
-            tf32_flops: self.tf32_flops.finish(),
-            fp8_flops: self.fp8_flops.finish(),
-            nvfp4_flops: self.nvfp4_flops.finish(),
-            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
-            kernels: self.kernels.finish(),
-            kept_bytes: self.kept_bytes.finish(),
-            integer_operations: self.integer_operations.finish(),
-            integer_multiply_adds: self.integer_multiply_adds.finish(),
-            fused_multiply_adds: self.fused_multiply_adds.finish(),
-            issue_excess: self.issue_excess.finish(),
-            shuffles: self.shuffles.finish(),
-            global_reductions: self.global_reductions.finish(),
-            partial_reductions: self.partial_reductions.finish(),
-            whole_reductions: self.whole_reductions.finish(),
-            pair_reductions: self.pair_reductions.finish(),
-            bulk_reductions: self.bulk_reductions.finish(),
-            control: self.control.finish(),
+            flops: self.flops.finish_with_scratch(scratch),
+            operations: self.operations.finish_with_scratch(scratch),
+            exponentials: self.exponentials.finish_with_scratch(scratch),
+            conversions: self.conversions.finish_with_scratch(scratch),
+            device_bytes: self.device_bytes.finish_with_scratch(scratch),
+            l2_bytes: self.l2_bytes.finish_with_scratch(scratch),
+            shared_bytes: self.shared_bytes.finish_with_scratch(scratch),
+            tf32_flops: self.tf32_flops.finish_with_scratch(scratch),
+            fp8_flops: self.fp8_flops.finish_with_scratch(scratch),
+            nvfp4_flops: self.nvfp4_flops.finish_with_scratch(scratch),
+            nvfp4_k96_flops: self.nvfp4_k96_flops.finish_with_scratch(scratch),
+            kernels: self.kernels.finish_with_scratch(scratch),
+            kept_bytes: self.kept_bytes.finish_with_scratch(scratch),
+            integer_operations: self.integer_operations.finish_with_scratch(scratch),
+            integer_multiply_adds: self.integer_multiply_adds.finish_with_scratch(scratch),
+            fused_multiply_adds: self.fused_multiply_adds.finish_with_scratch(scratch),
+            issue_excess: self.issue_excess.finish_with_scratch(scratch),
+            shuffles: self.shuffles.finish_with_scratch(scratch),
+            global_reductions: self.global_reductions.finish_with_scratch(scratch),
+            partial_reductions: self.partial_reductions.finish_with_scratch(scratch),
+            whole_reductions: self.whole_reductions.finish_with_scratch(scratch),
+            pair_reductions: self.pair_reductions.finish_with_scratch(scratch),
+            bulk_reductions: self.bulk_reductions.finish_with_scratch(scratch),
+            control: self.control.finish_with_scratch(scratch),
         };
-        (sw, self.span, self.max_chain_secs, self.extra.finish())
-    }
-}
-
-/// Allocation-free equivalent of `rime_facts::work::units(work, at).0`, executing the exact same
-/// IEEE-754 operations in the exact same order without allocating the `unpriced` vector.
-#[inline]
-fn units_seconds_no_alloc(work: &ScalarWork, at: &Rates) -> UnitSeconds {
-    #[inline]
-    fn acc_one(sum: &mut f64, amount: f64, per_second: Option<f64>) {
-        if let Some(ps) = per_second
-            && amount != 0.0
-        {
-            *sum += amount / ps;
-        }
-    }
-    let mut tensor = 0.0;
-    acc_one(&mut tensor, work.flops, at.tensor);
-    acc_one(&mut tensor, work.tf32_flops, at.tf32);
-    acc_one(&mut tensor, work.fp8_flops, at.eight);
-    acc_one(&mut tensor, work.nvfp4_flops, at.nvfp4);
-    acc_one(&mut tensor, work.nvfp4_k96_flops, at.nvfp4_k96);
-
-    let mut cuda = 0.0;
-    acc_one(&mut cuda, work.operations + work.conversions, at.cuda);
-    acc_one(&mut cuda, work.fused_multiply_adds, at.fused);
-    acc_one(&mut cuda, work.integer_multiply_adds, at.multiply_adds);
-
-    let mut special = 0.0;
-    acc_one(&mut special, work.exponentials, at.special);
-
-    let mut on_chip = 0.0;
-    acc_one(&mut on_chip, work.shared_bytes, at.shared);
-    acc_one(&mut on_chip, work.kept_bytes, at.kept);
-
-    let mut device = 0.0;
-    acc_one(&mut device, work.device_bytes, at.device);
-    acc_one(&mut device, work.l2_bytes, at.l2);
-
-    let mut integer = 0.0;
-    acc_one(&mut integer, work.integer_operations, at.integer);
-
-    let mut reductions = 0.0;
-    acc_one(&mut reductions, work.global_reductions, at.reductions);
-    acc_one(
-        &mut reductions,
-        work.partial_reductions,
-        Some(at.partial_reductions),
-    );
-    acc_one(
-        &mut reductions,
-        work.whole_reductions,
-        Some(at.whole_reductions),
-    );
-    acc_one(&mut reductions, work.pair_reductions, at.pair_reductions);
-    acc_one(&mut reductions, work.bulk_reductions, at.bulk_reductions);
-
-    let mut issue = 0.0;
-    acc_one(&mut issue, work.issued(), at.issue);
-
-    UnitSeconds {
-        tensor,
-        cuda,
-        special,
-        on_chip,
-        device,
-        integer,
-        reductions,
-        issue,
-        unpriced: 0.0,
+        let extra = self.extra.finish_with_scratch(scratch);
+        (sw, self.span, self.max_chain_secs, extra)
     }
 }
 
@@ -484,7 +374,7 @@ impl PreparedSchedule {
 
     #[inline]
     fn eval_fused_pair(&self, sw: &ScalarWork, span: f64, extra: f64) -> (f64, f64) {
-        let on_units = units_seconds_no_alloc(sw, &self.at);
+        let on_units = units_seconds_scalars(sw, &self.at);
         let piece = on_units.sum() + sw.kernels * self.fixed_seconds;
         let peak = if span == 0.0 {
             0.0
@@ -497,23 +387,8 @@ impl PreparedSchedule {
 
     #[inline]
     fn eval_walk_pair(&self, sw: &ScalarWork, span: f64, chain_secs: f64, extra: f64) -> (f64, f64) {
-        let on_units = units_seconds_no_alloc(sw, &self.at);
-        let grouped_units = if !self.is_tpu {
-            if self.l2_shares_reductions {
-                UnitSeconds {
-                    device: on_units.device + on_units.reductions,
-                    ..on_units
-                }
-            } else {
-                on_units
-            }
-        } else {
-            UnitSeconds {
-                cuda: on_units.cuda + on_units.special,
-                special: 0.0,
-                ..on_units
-            }
-        };
+        let on_units = units_seconds_scalars(sw, &self.at);
+        let grouped_units = grouped_for_flags(on_units, self.is_tpu, self.l2_shares_reductions);
         let spanned_secs = if span == 0.0 {
             0.0
         } else {
@@ -658,7 +533,8 @@ pub struct ChunkCriticalPathEvaluator<'a> {
     seen_epoch: Vec<u32>,
     epoch: u32,
     dfs_cls: Vec<usize>,
-    dfs_ready: Vec<bool>,
+    dfs_child_idx: Vec<usize>,
+    dfs_max_child: Vec<f64>,
 }
 
 impl<'a> ChunkCriticalPathEvaluator<'a> {
@@ -702,8 +578,9 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             span_dp: vec![0.0; n_cls],
             seen_epoch: vec![0u32; n_cls],
             epoch: 0,
-            dfs_cls: Vec::with_capacity(n_cls * 2),
-            dfs_ready: Vec::with_capacity(n_cls * 2),
+            dfs_cls: vec![0usize; n_cls],
+            dfs_child_idx: vec![0usize; n_cls],
+            dfs_max_child: vec![0.0f64; n_cls],
         }
     }
 
@@ -713,7 +590,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
 
     /// Computes exact partial longest-chain `span(root_cls)` over `chosen_by_cls` (with unchosen
     /// children contributing `0.0`, preserving subset monotonicity `span(partial) <= span(full)`)
-    /// using preallocated scratch with zero heap allocations.
+    /// using a strictly `V`-bounded class/child-cursor stack with zero heap allocations.
     fn compute_critical_span(&mut self, chosen_by_cls: &[usize], root_cls: usize) -> f64 {
         if root_cls >= chosen_by_cls.len() || chosen_by_cls[root_cls] == UNCHOSEN {
             return 0.0;
@@ -724,48 +601,58 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
             self.epoch = 1;
         }
         let epoch = self.epoch;
-        self.dfs_cls.clear();
-        self.dfs_ready.clear();
-        self.dfs_cls.push(root_cls);
-        self.dfs_ready.push(false);
-        while let Some(cls) = self.dfs_cls.pop() {
-            let ready = self.dfs_ready.pop().unwrap_or(false);
+        let n_cls = self.dfs_cls.len();
+        if n_cls == 0 || root_cls >= n_cls {
+            return 0.0;
+        }
+        let mut sp = 1usize;
+        self.dfs_cls[0] = root_cls;
+        self.dfs_child_idx[0] = 0;
+        self.dfs_max_child[0] = 0.0;
+        while sp > 0 {
+            let top = sp - 1;
+            let cls = self.dfs_cls[top];
             if self.seen_epoch[cls] == epoch {
+                sp -= 1;
                 continue;
             }
             let nid = chosen_by_cls[cls];
             if nid == UNCHOSEN {
+                sp -= 1;
                 continue;
             }
             let children = &self.graph.nodes[nid].unique_children;
-            if ready {
-                let mut max_child = 0.0f64;
-                for &ch_cls in children {
-                    if ch_cls < chosen_by_cls.len()
-                        && chosen_by_cls[ch_cls] != UNCHOSEN
-                        && self.seen_epoch[ch_cls] == epoch
-                    {
+            let ci = self.dfs_child_idx[top];
+            if ci < children.len() {
+                let ch_cls = children[ci];
+                if ch_cls < chosen_by_cls.len()
+                    && ch_cls < n_cls
+                    && chosen_by_cls[ch_cls] != UNCHOSEN
+                {
+                    if self.seen_epoch[ch_cls] == epoch {
                         let s = self.span_dp[ch_cls];
-                        if s.is_nan() || s > max_child {
-                            max_child = s;
+                        if s.is_nan() || s > self.dfs_max_child[top] {
+                            self.dfs_max_child[top] = s;
                         }
+                        self.dfs_child_idx[top] = ci + 1;
+                    } else if sp < n_cls {
+                        // Leave `dfs_child_idx[top] == ci` so when `ch_cls` finishes and sets
+                        // `seen_epoch[ch_cls] == epoch`, the parent immediately reads `span_dp[ch_cls]`.
+                        self.dfs_cls[sp] = ch_cls;
+                        self.dfs_child_idx[sp] = 0;
+                        self.dfs_max_child[sp] = 0.0;
+                        sp += 1;
+                    } else {
+                        self.dfs_child_idx[top] = ci + 1;
                     }
+                } else {
+                    self.dfs_child_idx[top] = ci + 1;
                 }
-                let own_span = self.node_works.get(nid).map_or(0.0, |p| p.0.span);
-                self.span_dp[cls] = own_span + max_child;
-                self.seen_epoch[cls] = epoch;
             } else {
-                self.dfs_cls.push(cls);
-                self.dfs_ready.push(true);
-                for &ch_cls in children.iter().rev() {
-                    if ch_cls < chosen_by_cls.len()
-                        && chosen_by_cls[ch_cls] != UNCHOSEN
-                        && self.seen_epoch[ch_cls] != epoch
-                    {
-                        self.dfs_cls.push(ch_cls);
-                        self.dfs_ready.push(false);
-                    }
-                }
+                let own_span = self.node_works.get(nid).map_or(0.0, |p| p.0.span);
+                self.span_dp[cls] = own_span + self.dfs_max_child[top];
+                self.seen_epoch[cls] = epoch;
+                sp -= 1;
             }
         }
         if self.seen_epoch[root_cls] == epoch {
@@ -815,25 +702,44 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
     }
 }
 
-/// Directed-downward sound lower bound for `amount / (per_second * unit)` guaranteeing
-/// `lower_div_real(amount, per_second, unit) <= exact_real(amount / (per_second * unit))` for
-/// all non-negative finite `amount` and positive `per_second`, `unit`.
+/// Directed-downward sound lower bound enclosing BOTH the exact real quotient
+/// `amount / (per_second * unit)` AND the two-round IEEE-754 operation
+/// `fl(amount / per_second) / unit` executed by `rime_facts::work::units`.
+///
+/// In particular, whenever `amount / per_second` underflows to zero or enters the subnormal
+/// domain (`< 64 * f64::MIN_POSITIVE`, e.g. `amount = 2^-1074, per_second = 4.0, unit = 2^-10`),
+/// this conservatively returns `0.0` so `L_lo(y) <= E_canon(y) / unit` holds unconditionally.
 #[inline]
 pub fn lower_div_real(amount: f64, per_second: f64, unit: f64) -> f64 {
+    const SUBNORMAL_SAFE_FLOOR: f64 = f64::MIN_POSITIVE * 64.0;
     if amount <= 0.0 || per_second.is_infinite() || !amount.is_finite() {
         return 0.0;
     }
     if !per_second.is_finite() || per_second <= 0.0 || !unit.is_finite() || unit <= 0.0 {
         return 0.0;
     }
+    let step1_rne = amount / per_second;
+    if !step1_rne.is_finite() {
+        let denom_hi = (per_second * unit).next_up();
+        if denom_hi.is_finite() && denom_hi > 0.0 {
+            let q = (amount / denom_hi).next_down().max(0.0);
+            return if q >= SUBNORMAL_SAFE_FLOOR { q } else { 0.0 };
+        }
+        return 0.0;
+    }
+    if step1_rne < SUBNORMAL_SAFE_FLOOR {
+        return 0.0;
+    }
+    let step1_lo = step1_rne.next_down().max(0.0);
+    let q_two = (step1_lo / unit.next_up()).next_down().max(0.0);
     let denom_hi = (per_second * unit).next_up();
     let q = if denom_hi.is_finite() && denom_hi > 0.0 {
-        amount / denom_hi
+        let q_comb = (amount / denom_hi).next_down().max(0.0);
+        q_two.min(q_comb)
     } else {
-        let step1 = (amount / per_second).next_down().max(0.0);
-        step1 / unit.next_up()
+        q_two
     };
-    q.next_down().max(0.0)
+    if q >= SUBNORMAL_SAFE_FLOOR { q } else { 0.0 }
 }
 
 /// Conservative downward margin (`<= exact * (1 - 32*eps)`) ensuring the sum of node-level MILP
@@ -3247,6 +3153,51 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lower_div_real_encloses_two_round_subnormal_underflow() {
+        // Exact Astra counterexample: `2^-1074 / 4.0` underflows to `0.0` in `rime_facts::work::units`
+        // before scaling by `unit = 2^-10`, while combined `2^-1074 / (4.0 * 2^-10) = 2^-1066 > 0`.
+        let tiny = f64::from_bits(1); // 2^-1074
+        let rate = 4.0;
+        let unit = 2.0_f64.powi(-10);
+        assert_eq!(tiny / rate, 0.0);
+        assert_eq!(lower_div_real(tiny, rate, unit), 0.0);
+        // Also holds at the subnormal threshold itself (`MIN_POSITIVE / 2` underflows to subnormal).
+        let sub = f64::MIN_POSITIVE * 0.5;
+        assert_eq!(lower_div_real(sub, 1.0, unit), 0.0);
+        // Normal range remains tight (`<= canon_sec / unit` within a few ULPs).
+        let lb = lower_div_real(1e12, 1e15, 1e-3);
+        assert!(lb > 0.999_999_999_999 && lb <= (1e12 / 1e15) / 1e-3);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Proves that `lower_div_real(amount, rate, unit)` NEVER exceeds the two-round IEEE-754
+    /// operation `fl(amount / rate) / unit` (including subnormal underflow-to-zero and near-MAX).
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    fn kani_lower_div_real_two_round_subnormal_sound() {
+        let amount: f64 = kani::any();
+        let rate: f64 = kani::any();
+        let unit: f64 = kani::any();
+        kani::assume(amount.is_finite() && amount >= 0.0);
+        kani::assume(rate.is_finite() && rate > 0.0);
+        kani::assume(unit.is_finite() && unit > 0.0);
+
+        let lb = lower_div_real(amount, rate, unit);
+        assert!(lb.is_finite() && lb >= 0.0);
+        let canon_sec = amount / rate;
+        if canon_sec == 0.0 {
+            assert_eq!(lb, 0.0);
+        }
+        if canon_sec.is_finite() {
+            assert!(lb <= canon_sec / unit);
         }
     }
 }

@@ -290,6 +290,50 @@ pub fn by_buffer_max(reads: &[&[f64]]) -> Vec<f64> {
     out
 }
 
+/// Allocation-free copyable scalar subset of `Work` used by `units_seconds_scalars` and
+/// `rime-algebra`'s zero-allocation branch-and-bound evaluators.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ScalarWork {
+    pub flops: f64,
+    pub operations: f64,
+    pub exponentials: f64,
+    pub conversions: f64,
+    pub device_bytes: f64,
+    pub l2_bytes: f64,
+    pub shared_bytes: f64,
+    pub tf32_flops: f64,
+    pub fp8_flops: f64,
+    pub nvfp4_flops: f64,
+    pub nvfp4_k96_flops: f64,
+    pub kernels: f64,
+    pub kept_bytes: f64,
+    pub integer_operations: f64,
+    pub integer_multiply_adds: f64,
+    pub fused_multiply_adds: f64,
+    pub issue_excess: f64,
+    pub shuffles: f64,
+    pub global_reductions: f64,
+    pub partial_reductions: f64,
+    pub whole_reductions: f64,
+    pub pair_reductions: f64,
+    pub bulk_reductions: f64,
+    pub control: f64,
+}
+
+impl ScalarWork {
+    #[inline]
+    pub fn issued(&self) -> f64 {
+        self.operations
+            + self.conversions
+            + self.integer_operations
+            + self.integer_multiply_adds
+            + self.exponentials
+            + self.shuffles
+            + self.control
+            - self.issue_excess
+    }
+}
+
 /// Unified work vocabulary shared by algebra terms and kernel schedule/emission pricing.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Work {
@@ -749,81 +793,133 @@ impl UnitSeconds {
     }
 }
 
-fn price_group(items: &[(f64, Option<f64>)], unpriced_out: &mut Vec<f64>) -> f64 {
-    let mut sum = 0.0;
-    for &(amount, per_second) in items {
-        match per_second {
-            Some(ps) => {
-                if amount != 0.0 {
-                    sum += amount / ps;
-                }
-                unpriced_out.push(0.0);
-            }
-            None => {
-                unpriced_out.push(amount);
-            }
+/// Single-source-of-truth allocation-free `UnitSeconds` calculation over `ScalarWork` and `Rates`.
+#[inline]
+pub fn units_seconds_scalars(work: &ScalarWork, at: &Rates) -> UnitSeconds {
+    #[inline]
+    fn acc_one(sum: &mut f64, amount: f64, per_second: Option<f64>) {
+        if let Some(ps) = per_second
+            && amount != 0.0
+        {
+            *sum += amount / ps;
         }
     }
-    sum
+    let mut tensor = 0.0;
+    acc_one(&mut tensor, work.flops, at.tensor);
+    acc_one(&mut tensor, work.tf32_flops, at.tf32);
+    acc_one(&mut tensor, work.fp8_flops, at.eight);
+    acc_one(&mut tensor, work.nvfp4_flops, at.nvfp4);
+    acc_one(&mut tensor, work.nvfp4_k96_flops, at.nvfp4_k96);
+
+    let mut cuda = 0.0;
+    acc_one(&mut cuda, work.operations + work.conversions, at.cuda);
+    acc_one(&mut cuda, work.fused_multiply_adds, at.fused);
+    acc_one(&mut cuda, work.integer_multiply_adds, at.multiply_adds);
+
+    let mut special = 0.0;
+    acc_one(&mut special, work.exponentials, at.special);
+
+    let mut on_chip = 0.0;
+    acc_one(&mut on_chip, work.shared_bytes, at.shared);
+    acc_one(&mut on_chip, work.kept_bytes, at.kept);
+
+    let mut device = 0.0;
+    acc_one(&mut device, work.device_bytes, at.device);
+    acc_one(&mut device, work.l2_bytes, at.l2);
+
+    let mut integer = 0.0;
+    acc_one(&mut integer, work.integer_operations, at.integer);
+
+    let mut reductions = 0.0;
+    acc_one(&mut reductions, work.global_reductions, at.reductions);
+    acc_one(
+        &mut reductions,
+        work.partial_reductions,
+        Some(at.partial_reductions),
+    );
+    acc_one(
+        &mut reductions,
+        work.whole_reductions,
+        Some(at.whole_reductions),
+    );
+    acc_one(&mut reductions, work.pair_reductions, at.pair_reductions);
+    acc_one(&mut reductions, work.bulk_reductions, at.bulk_reductions);
+
+    let mut issue = 0.0;
+    acc_one(&mut issue, work.issued(), at.issue);
+
+    UnitSeconds {
+        tensor,
+        cuda,
+        special,
+        on_chip,
+        device,
+        integer,
+        reductions,
+        issue,
+        unpriced: 0.0,
+    }
 }
 
 pub fn units(work: &Work, at: &Rates) -> (UnitSeconds, Vec<f64>) {
+    let sw = ScalarWork {
+        flops: work.flops,
+        operations: work.operations,
+        exponentials: work.exponentials,
+        conversions: work.conversions,
+        device_bytes: work.device_bytes,
+        l2_bytes: work.l2_bytes,
+        shared_bytes: work.shared_bytes,
+        tf32_flops: work.tf32_flops,
+        fp8_flops: work.fp8_flops,
+        nvfp4_flops: work.nvfp4_flops,
+        nvfp4_k96_flops: work.nvfp4_k96_flops,
+        kernels: work.kernels,
+        kept_bytes: work.kept_bytes,
+        integer_operations: work.integer_operations,
+        integer_multiply_adds: work.integer_multiply_adds,
+        fused_multiply_adds: work.fused_multiply_adds,
+        issue_excess: work.issue_excess,
+        shuffles: work.shuffles,
+        global_reductions: work.global_reductions,
+        partial_reductions: work.partial_reductions,
+        whole_reductions: work.whole_reductions,
+        pair_reductions: work.pair_reductions,
+        bulk_reductions: work.bulk_reductions,
+        control: work.control,
+    };
+    let on_units = units_seconds_scalars(&sw, at);
     let mut unpriced = Vec::with_capacity(22);
-    let tensor = price_group(
-        &[
-            (work.flops, at.tensor),
-            (work.tf32_flops, at.tf32),
-            (work.fp8_flops, at.eight),
-            (work.nvfp4_flops, at.nvfp4),
-            (work.nvfp4_k96_flops, at.nvfp4_k96),
-        ],
-        &mut unpriced,
-    );
-    let cuda = price_group(
-        &[
-            (work.operations + work.conversions, at.cuda),
-            (work.fused_multiply_adds, at.fused),
-            (work.integer_multiply_adds, at.multiply_adds),
-        ],
-        &mut unpriced,
-    );
-    let special = price_group(&[(work.exponentials, at.special)], &mut unpriced);
-    let on_chip = price_group(
-        &[(work.shared_bytes, at.shared), (work.kept_bytes, at.kept)],
-        &mut unpriced,
-    );
-    let device = price_group(
-        &[(work.device_bytes, at.device), (work.l2_bytes, at.l2)],
-        &mut unpriced,
-    );
-    let integer = price_group(&[(work.integer_operations, at.integer)], &mut unpriced);
-    let reductions = price_group(
-        &[
-            (work.global_reductions, at.reductions),
-            (work.partial_reductions, Some(at.partial_reductions)),
-            (work.whole_reductions, Some(at.whole_reductions)),
-            (work.pair_reductions, at.pair_reductions),
-            (work.quad_reductions, None),
-            (work.bulk_reductions, at.bulk_reductions),
-        ],
-        &mut unpriced,
-    );
-    let issue = price_group(&[(work.issued(), at.issue)], &mut unpriced);
-    let unpriced_s = price_group(&[(work.unpriced_operations, None)], &mut unpriced);
-    (
-        UnitSeconds {
-            tensor,
-            cuda,
-            special,
-            on_chip,
-            device,
-            integer,
-            reductions,
-            issue,
-            unpriced: unpriced_s,
-        },
-        unpriced,
-    )
+    let mut record = |amount: f64, per_second: Option<f64>| {
+        if per_second.is_some() {
+            unpriced.push(0.0);
+        } else {
+            unpriced.push(amount);
+        }
+    };
+    record(work.flops, at.tensor);
+    record(work.tf32_flops, at.tf32);
+    record(work.fp8_flops, at.eight);
+    record(work.nvfp4_flops, at.nvfp4);
+    record(work.nvfp4_k96_flops, at.nvfp4_k96);
+    record(work.operations + work.conversions, at.cuda);
+    record(work.fused_multiply_adds, at.fused);
+    record(work.integer_multiply_adds, at.multiply_adds);
+    record(work.exponentials, at.special);
+    record(work.shared_bytes, at.shared);
+    record(work.kept_bytes, at.kept);
+    record(work.device_bytes, at.device);
+    record(work.l2_bytes, at.l2);
+    record(work.integer_operations, at.integer);
+    record(work.global_reductions, at.reductions);
+    record(work.partial_reductions, Some(at.partial_reductions));
+    record(work.whole_reductions, Some(at.whole_reductions));
+    record(work.pair_reductions, at.pair_reductions);
+    record(work.quad_reductions, None);
+    record(work.bulk_reductions, at.bulk_reductions);
+    record(work.issued(), at.issue);
+    record(work.unpriced_operations, None);
+    (on_units, unpriced)
 }
 
 pub fn latency_bound(work: &Work, at: &Rates, target: &TargetSpec, held: f64) -> f64 {
@@ -914,9 +1010,15 @@ pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
         .fold(0.0f64, f64::max)
 }
 
-pub fn grouped(on_units: UnitSeconds, target: &TargetSpec) -> UnitSeconds {
-    if !target.is_tpu() {
-        if target.architecture().rates.l2_shares_reductions {
+/// Single-source-of-truth unit-seconds grouping for `(is_tpu, l2_shares_reductions)`.
+#[inline]
+pub fn grouped_for_flags(
+    on_units: UnitSeconds,
+    is_tpu: bool,
+    l2_shares_reductions: bool,
+) -> UnitSeconds {
+    if !is_tpu {
+        if l2_shares_reductions {
             return UnitSeconds {
                 device: on_units.device + on_units.reductions,
                 ..on_units
@@ -929,6 +1031,14 @@ pub fn grouped(on_units: UnitSeconds, target: &TargetSpec) -> UnitSeconds {
         special: 0.0,
         ..on_units
     }
+}
+
+pub fn grouped(on_units: UnitSeconds, target: &TargetSpec) -> UnitSeconds {
+    grouped_for_flags(
+        on_units,
+        target.is_tpu(),
+        target.architecture().rates.l2_shares_reductions,
+    )
 }
 
 pub fn overlapped(on_units: UnitSeconds, target: &TargetSpec, waited: f64) -> f64 {

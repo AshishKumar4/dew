@@ -20,9 +20,9 @@ use rime_algebra::derive_rules;
 use rime_algebra::engine::{
     AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, DerivationPlanResult, EGraphSession,
     ExtractedRegionOutcome, ExtractedRegionResult, MilpSession, MilpStepProblem, RegionExtractJob,
-    RegionSaturationInput, Saturation, SaturationReport, check_equivalences, derive_scan_chunk,
-    derive_scan_token, price_traced_region, resolve_rulesets, run_custom_saturation,
-    saturate_and_extract_multi_roots, saturate_and_extract_region_full,
+    RegionSaturationInput, ResolvedMilpOutcome, Saturation, SaturationReport, check_equivalences,
+    derive_scan_chunk, derive_scan_token, price_traced_region, resolve_rulesets,
+    run_custom_saturation, saturate_and_extract_multi_roots, saturate_and_extract_region_full,
     saturate_and_extract_regions_parallel,
 };
 use rime_algebra::extract::{ExtractedTermArena, MultiLevelCost};
@@ -574,8 +574,7 @@ fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<B
 
 #[pyfunction]
 fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    let sets = smt_cert::all_compiler_rulesets().map_err(val_err)?;
-    let report = smt_cert::audit_rulesets(&sets);
+    let report = smt_cert::audit_all_compiler_rulesets().map_err(val_err)?;
     audit_report_to_py(py, report)
 }
 
@@ -921,33 +920,43 @@ impl PyRimeMilpSession {
             .map_err(alg_err)
     }
 
+    fn is_solver_within_tol(&self) -> bool {
+        self.inner.is_solver_within_tol()
+    }
+
     fn is_certified(&self) -> bool {
         self.inner.is_certified()
     }
 
     fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let resolved = self.inner.finish().map_err(alg_err)?;
-        let d = PyDict::new(py);
-        d.set_item("arena", arena_to_py(py, &resolved.arena)?)?;
-        d.set_item("total_cost", cost_to_py(py, &resolved.total_cost)?)?;
-        d.set_item("total_work", PyWork { inner: resolved.total_work })?;
-        d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
-        d.set_item("total_extra", resolved.total_extra)?;
-        d.set_item("certified_global", resolved.certified_global)?;
-        Ok(d)
+        milp_outcome_to_py(py, resolved)
+    }
+
+    fn finish_certified<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let resolved = self.inner.finish_certified().map_err(alg_err)?;
+        milp_outcome_to_py(py, resolved)
     }
 
     fn finish_feasible<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let resolved = self.inner.finish_feasible().map_err(alg_err)?;
-        let d = PyDict::new(py);
-        d.set_item("arena", arena_to_py(py, &resolved.arena)?)?;
-        d.set_item("total_cost", cost_to_py(py, &resolved.total_cost)?)?;
-        d.set_item("total_work", PyWork { inner: resolved.total_work })?;
-        d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
-        d.set_item("total_extra", resolved.total_extra)?;
-        d.set_item("certified_global", resolved.certified_global)?;
-        Ok(d)
+        milp_outcome_to_py(py, resolved)
     }
+}
+
+fn milp_outcome_to_py<'py>(
+    py: Python<'py>,
+    resolved: ResolvedMilpOutcome,
+) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("arena", arena_to_py(py, &resolved.arena)?)?;
+    d.set_item("total_cost", cost_to_py(py, &resolved.total_cost)?)?;
+    d.set_item("total_work", PyWork { inner: resolved.total_work })?;
+    d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
+    d.set_item("total_extra", resolved.total_extra)?;
+    d.set_item("solver_within_tol", resolved.solver_within_tol)?;
+    d.set_item("certified_global", resolved.certified_global)?;
+    Ok(d)
 }
 
 fn outcome_to_py<'py>(

@@ -266,10 +266,85 @@ impl ExactSum {
         }
     }
 
+    #[inline]
+    fn copy_prefix_into(&self, dst: &mut ExactSum, count: usize) {
+        dst.reset();
+        let inl = count.min(Self::INLINE_CAP);
+        dst.inline[..inl].copy_from_slice(&self.inline[..inl]);
+        if count > Self::INLINE_CAP {
+            let extra = count - Self::INLINE_CAP;
+            dst.overflow.extend_from_slice(&self.overflow[..extra]);
+        }
+        dst.len = count;
+    }
+
+    #[cold]
+    fn finish_overflow_with_scratch(&self, scratch: &mut ExactSum) -> f64 {
+        let units = self.overflow_units;
+        if units >= 3 {
+            return f64::INFINITY;
+        }
+        if units <= -3 {
+            return f64::NEG_INFINITY;
+        }
+        let n = self.len;
+        let top = if n > 0 { self.get(n - 1) } else { 0.0 };
+        if units == 2 && top >= 0.0 {
+            return f64::INFINITY;
+        }
+        if units == -2 && top <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
+            let rem_top = top + if units > 0 {
+                Self::SPLIT_2P1023
+            } else {
+                -Self::SPLIT_2P1023
+            };
+            let rem_len = n.saturating_sub(1);
+            self.copy_prefix_into(scratch, rem_len);
+            scratch.add_core_bounded::<false>(rem_top, usize::MAX);
+            return scratch.finish_shewchuk_core(usize::MAX);
+        }
+        let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
+        scratch.reset();
+        let mut last_tiny = 0.0f64;
+        for i in 0..n {
+            let v = self.get(i);
+            if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
+                last_tiny = v;
+            }
+        }
+        if last_tiny > 0.0 {
+            scratch.push(Self::STICKY_SCALED);
+        } else if last_tiny < 0.0 {
+            scratch.push(-Self::STICKY_SCALED);
+        }
+        for i in 0..n {
+            let v = self.get(i);
+            if v.abs() >= Self::TINY_SCALE_CUTOFF {
+                scratch.push(v * 0.25);
+            }
+        }
+        scratch.add_core_bounded::<false>(unit_scaled, usize::MAX);
+        let r = scratch.finish_shewchuk_core(usize::MAX);
+        if r >= Self::SPLIT_2P1022 {
+            f64::INFINITY
+        } else if r <= -Self::SPLIT_2P1022 {
+            f64::NEG_INFINITY
+        } else {
+            r * 4.0
+        }
+    }
+
     /// Non-recursive finalizer for `overflow_units != 0`. Keeps small `max_len <= 4` expansions
     /// strictly inline (zero `Vec` clone/grow) so bounded proofs stay heap-free and non-recursive.
     #[cold]
     fn finish_overflow_bounded(&self, max_len: usize) -> f64 {
+        if max_len > 4 {
+            let mut scratch = ExactSum::new();
+            return self.finish_overflow_with_scratch(&mut scratch);
+        }
         let units = self.overflow_units;
         if units >= 3 {
             return f64::INFINITY;
@@ -278,15 +353,7 @@ impl ExactSum {
             return f64::NEG_INFINITY;
         }
         let n = if self.len < max_len { self.len } else { max_len };
-        let top = if n > 0 {
-            if max_len <= Self::INLINE_CAP {
-                self.inline[n - 1]
-            } else {
-                self.get(n - 1)
-            }
-        } else {
-            0.0
-        };
+        let top = if n > 0 { self.inline[n - 1] } else { 0.0 };
         if units == 2 && top >= 0.0 {
             return f64::INFINITY;
         }
@@ -303,22 +370,15 @@ impl ExactSum {
                 -Self::SPLIT_2P1023
             };
             let rem_len = n.saturating_sub(1);
-            if max_len <= 4 {
-                let mut folded = ExactSum {
-                    inline: self.inline,
-                    overflow: Vec::new(),
-                    len: rem_len,
-                    overflow_units: 0,
-                    non_finite: 0.0,
-                };
-                folded.add_core_bounded::<false>(rem_top, max_len.saturating_sub(1));
-                return folded.finish_shewchuk_core(max_len);
-            }
-            let mut folded = self.clone();
-            folded.overflow_units = 0;
-            folded.truncate(rem_len);
-            folded.add_core_bounded::<false>(rem_top, usize::MAX);
-            return folded.finish_shewchuk_core(usize::MAX);
+            let mut folded = ExactSum {
+                inline: self.inline,
+                overflow: Vec::new(),
+                len: rem_len,
+                overflow_units: 0,
+                non_finite: 0.0,
+            };
+            folded.add_core_bounded::<false>(rem_top, max_len.saturating_sub(1));
+            return folded.finish_shewchuk_core(max_len);
         }
         // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale all limbs `>= 2^-963`
         // directly by `0.25` (exact and preserves Shewchuk non-overlapping order with ULP >= 2^-1017),
@@ -326,66 +386,37 @@ impl ExactSum {
         // largest non-zero tiny limb), add `units * 2^1021` once, and round once to nearest-even.
         let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
         let mut scaled = ExactSum::new();
-        if max_len <= 4 {
-            let mut last_tiny = 0.0f64;
-            let mut i = 0usize;
-            while i < max_len && i < n {
-                let v = self.inline[i];
-                if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
-                    last_tiny = v;
-                }
-                i += 1;
-            }
-            let mut w = 0usize;
-            if last_tiny > 0.0 {
-                scaled.inline[w] = Self::STICKY_SCALED;
-                w += 1;
-            } else if last_tiny < 0.0 {
-                scaled.inline[w] = -Self::STICKY_SCALED;
-                w += 1;
-            }
-            let mut j = 0usize;
-            while j < max_len && j < n {
-                let v = self.inline[j];
-                if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                    scaled.inline[w] = v * 0.25;
-                    w += 1;
-                }
-                j += 1;
-            }
-            scaled.len = w;
-            // At most `n <= max_len` entries exist (either a tiny limb was replaced by one sticky
-            // limb or no tiny limb existed), so `w <= max_len <= 4` holds unconditionally.
-            scaled.add_core_bounded::<false>(unit_scaled, max_len);
-            let r = scaled.finish_shewchuk_core(max_len + 1);
-            return if r >= Self::SPLIT_2P1022 {
-                f64::INFINITY
-            } else if r <= -Self::SPLIT_2P1022 {
-                f64::NEG_INFINITY
-            } else {
-                r * 4.0
-            };
-        }
         let mut last_tiny = 0.0f64;
-        for i in 0..self.len {
-            let v = self.get(i);
+        let mut i = 0usize;
+        while i < max_len && i < n {
+            let v = self.inline[i];
             if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
                 last_tiny = v;
             }
+            i += 1;
         }
+        let mut w = 0usize;
         if last_tiny > 0.0 {
-            scaled.push(Self::STICKY_SCALED);
+            scaled.inline[w] = Self::STICKY_SCALED;
+            w += 1;
         } else if last_tiny < 0.0 {
-            scaled.push(-Self::STICKY_SCALED);
+            scaled.inline[w] = -Self::STICKY_SCALED;
+            w += 1;
         }
-        for i in 0..self.len {
-            let v = self.get(i);
+        let mut j = 0usize;
+        while j < max_len && j < n {
+            let v = self.inline[j];
             if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                scaled.push(v * 0.25);
+                scaled.inline[w] = v * 0.25;
+                w += 1;
             }
+            j += 1;
         }
-        scaled.add_core_bounded::<false>(unit_scaled, usize::MAX);
-        let r = scaled.finish_shewchuk_core(usize::MAX);
+        scaled.len = w;
+        // At most `n <= max_len` entries exist (either a tiny limb was replaced by one sticky
+        // limb or no tiny limb existed), so `w <= max_len <= 4` holds unconditionally.
+        scaled.add_core_bounded::<false>(unit_scaled, max_len);
+        let r = scaled.finish_shewchuk_core(max_len + 1);
         if r >= Self::SPLIT_2P1022 {
             f64::INFINITY
         } else if r <= -Self::SPLIT_2P1022 {
@@ -398,6 +429,19 @@ impl ExactSum {
     #[inline]
     pub fn finish(&self) -> f64 {
         self.finish_bounded(usize::MAX)
+    }
+
+    /// Correctly rounds the Shewchuk expansion while reusing `scratch`'s backing buffer on the
+    /// near-MAX overflow path (zero per-call heap allocations once `scratch` is warmed).
+    #[inline]
+    pub fn finish_with_scratch(&self, scratch: &mut ExactSum) -> f64 {
+        if self.non_finite != 0.0 || self.non_finite.is_nan() {
+            return self.non_finite;
+        }
+        if self.overflow_units != 0 {
+            return self.finish_overflow_with_scratch(scratch);
+        }
+        self.finish_shewchuk_core(usize::MAX)
     }
 
     /// Correctly rounds the Shewchuk expansion given `max_len >= self.len`.
@@ -2061,16 +2105,16 @@ where
             continue;
         }
 
-        price_vals(scratch.chosen, scratch.chosen_buf, chosen_len, scratch.cur_vals);
-        if can_prune
-            && strictly_worse_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels)
-        {
-            chosen_len -= 1;
-            scratch.chosen[cls] = UNCHOSEN;
-            if scratch.frame_next_cand[top_idx] >= cand_len {
-                frame_sp -= 1;
+        if can_prune {
+            price_vals(scratch.chosen, scratch.chosen_buf, chosen_len, scratch.cur_vals);
+            if strictly_worse_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels) {
+                chosen_len -= 1;
+                scratch.chosen[cls] = UNCHOSEN;
+                if scratch.frame_next_cand[top_idx] >= cand_len {
+                    frame_sp -= 1;
+                }
+                continue;
             }
-            continue;
         }
 
         let prev_needed_len = needed_len;
@@ -2120,24 +2164,27 @@ where
             scratch.frame_prev_needed[frame_sp] = needed_len;
             frame_sp += 1;
         } else {
-            if pick_cls == UNCHOSEN
-                && cmp_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels)
-                    == Ordering::Less
-            {
-                // By invariant every chosen class was added via a live root-reachable edge and
-                // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete
-                // acyclic DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-                let mut vi = 0usize;
-                while vi < val_levels {
-                    scratch.best_vals[vi] = scratch.cur_vals[vi];
-                    vi += 1;
+            if pick_cls == UNCHOSEN {
+                if !can_prune {
+                    price_vals(scratch.chosen, scratch.chosen_buf, chosen_len, scratch.cur_vals);
                 }
-                let mut ci = 0usize;
-                while ci < num_classes {
-                    scratch.best_choices[ci] = scratch.chosen[ci];
-                    ci += 1;
+                if cmp_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels) == Ordering::Less
+                {
+                    // By invariant every chosen class was added via a live root-reachable edge and
+                    // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete
+                    // acyclic DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
+                    let mut vi = 0usize;
+                    while vi < val_levels {
+                        scratch.best_vals[vi] = scratch.cur_vals[vi];
+                        vi += 1;
+                    }
+                    let mut ci = 0usize;
+                    while ci < num_classes {
+                        scratch.best_choices[ci] = scratch.chosen[ci];
+                        ci += 1;
+                    }
+                    improved = true;
                 }
-                improved = true;
             }
             let mut d = 0usize;
             while d < max_arity && prev_needed_len + d < needed_len {
@@ -2362,13 +2409,14 @@ where
         seed_choices[cls] = nid;
     }
     let flat = FlatGraphCosts::from_graph(graph);
-    let val_levels = graph.num_levels.max(greedy.total_cost.levels.len());
-    let mut seed_vals = vec![0.0f64; val_levels];
-    for (i, slot) in seed_vals.iter_mut().enumerate() {
-        *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
-    }
+    // Because pruning is disabled (`can_prune = false`), `search_exact_dag_csr` ONLY invokes the
+    // callback on complete rooted acyclic DAGs. Compare full arbitrary-width `MultiLevelCost`s via
+    // `cmp_exact` directly without truncating to `max(graph.num_levels, seed_width)`.
+    let mut best_cost = greedy.total_cost.clone();
+    let mut best_rank = u64::MAX;
+    let seed_vals = vec![best_rank];
 
-    let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
+    let Some((best_choices, _, _improved)) = extract_exact_dag_dense_core(
         graph,
         false,
         root,
@@ -2378,8 +2426,12 @@ where
         |a, b| flat.cmp_nodes(a, b),
         |_chosen, nodes, len, out| {
             let c = price_nodes(&nodes[..len]);
-            for (i, slot) in out.iter_mut().enumerate() {
-                *slot = c.levels.get(i).map_or(0.0, Level::valued);
+            if c.cmp_exact(&best_cost) == Ordering::Less {
+                best_cost = c;
+                best_rank = best_rank.saturating_sub(1);
+                out[0] = best_rank;
+            } else {
+                out[0] = best_rank;
             }
         },
     ) else {
@@ -2399,15 +2451,10 @@ where
         }
     }
     sort_unique_nodes(&mut chosen_nodes);
-    let total_cost = if improved {
-        price_nodes(&chosen_nodes)
-    } else {
-        greedy.total_cost
-    };
     Some(ExactExtraction::Solved(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
-        total_cost,
+        total_cost: best_cost,
     }))
 }
 
@@ -2912,6 +2959,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unrestricted_callback_skips_partial_assignments_and_preserves_extra_levels() {
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::with_capacity(2, 3, 1);
+        g.add_node(0, "leaf", vec![], one(1.0));
+        g.add_node(0, "pair_root", vec![1], one(10.0));
+        g.add_node(1, "child", vec![], one(10.0));
+
+        let mut seed_by_class = BTreeMap::new();
+        seed_by_class.insert(0, 0);
+        let seed = ExtractionResult {
+            chosen_by_class: seed_by_class,
+            chosen_nodes: vec![0],
+            total_cost: MultiLevelCost {
+                levels: vec![
+                    Level::new(vec![1.0], 0.0, 0.0),
+                    Level::new(vec![5.0], 0.0, 0.0),
+                ],
+            },
+        };
+        let mut saw_partial = false;
+        let out = extract_exact_dag_with(&g, 0, 1000, Some(seed), |nodes| {
+            let has_root1 = nodes.contains(&1);
+            let has_child = nodes.contains(&2);
+            if has_root1 && !has_child {
+                saw_partial = true;
+            }
+            if has_root1 && has_child {
+                MultiLevelCost {
+                    levels: vec![
+                        Level::new(vec![1.0], 0.0, 0.0),
+                        Level::new(vec![5.0], 0.0, 0.0),
+                        Level::new(vec![0.0], 0.0, 0.0),
+                        Level::new(vec![-1.0], 0.0, 0.0),
+                    ],
+                }
+            } else {
+                MultiLevelCost {
+                    levels: vec![
+                        Level::new(vec![1.0], 0.0, 0.0),
+                        Level::new(vec![5.0], 0.0, 0.0),
+                    ],
+                }
+            }
+        })
+        .expect("extraction succeeds");
+        assert!(!saw_partial, "unrestricted callback must not be called on partial DAGs");
+        match out {
+            ExactExtraction::Solved(res) => {
+                assert_eq!(res.chosen_by_class.get(&0), Some(&1));
+                assert_eq!(res.chosen_by_class.get(&1), Some(&2));
+                assert_eq!(res.total_cost.levels.len(), 4);
+                assert_eq!(res.total_cost.levels[3].valued(), -1.0);
+            }
+            ExactExtraction::NeedsExternalMilp { .. } => panic!("expected Solved"),
+        }
+
+        let mut scratch = ExactSum::new();
+        let mut s1 = ExactSum::new();
+        s1.add(f64::MAX);
+        s1.add(f64::MAX);
+        s1.add(-f64::MAX);
+        s1.add(-f64::MAX);
+        s1.add(42.5);
+        assert_eq!(s1.finish_with_scratch(&mut scratch), 42.5);
+        assert_eq!(s1.finish(), 42.5);
+
+        let mut s2 = ExactSum::new();
+        s2.add(f64::MAX);
+        s2.add(-1.0e290);
+        assert_eq!(s2.finish_with_scratch(&mut scratch), s2.finish());
     }
 }
 
