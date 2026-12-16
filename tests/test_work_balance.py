@@ -396,8 +396,8 @@ def _part(row: dict, kept: slice) -> dict:
     size = len(np.asarray(row["id"]))
     mask = np.zeros(size, bool)
     mask[kept] = True
-    return {name: np.where(mask, value, 0) if np.shape(value) == (size,) else value
-            for name, value in row.items()}
+    return {name: np.where(mask, value, 0) if np.shape(value) == (size,) and np.issubdtype(
+        np.asarray(value).dtype, np.number) else value for name, value in row.items()}
 
 
 class Split:
@@ -529,7 +529,7 @@ def test_a_read_shuffling_its_batches_past_a_split_credits_each_document_once_it
     is a unit of its own (`dew.data.completion.BATCHES`), so each batch's examples consumed wait for every
     batch holding a piece of them, and a memory read's order of batch sizes compiles as before (row 17109)."""
     chain = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",)).flat_map(Split()).batch(4)
-    data = compile(chain.shuffle(3, window=3), read=read, loading=READ, examples=len(LENGTHS))
+    data = compile(chain.shuffle(3, window=2), read=read, loading=READ, examples=len(LENGTHS))
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert credited(([batch] for batch in stream), LENGTHS) == len(LENGTHS)
 

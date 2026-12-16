@@ -114,7 +114,7 @@ from dew.data.mixing import (
     TokenDeficit,
     mixed_indexed,
 )
-from dew.data.ordering import Places, Skipping
+from dew.data.ordering import PassWindows, Places, Skipping
 from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
@@ -1105,7 +1105,7 @@ def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygr
     if isinstance(stage, Shuffle):
         if stage.window is None:
             return rows.shuffle(stage.seed)
-        return gx.WindowShuffleMapDataset(rows, window_size=stage.window, seed=stage.seed)
+        return PassWindows(rows, stage.window, stage.seed)
     if isinstance(stage, Slice):
         return rows.slice(stage.selection)
     return rows[: min(stage.count, len(rows))]
@@ -1186,8 +1186,9 @@ class _Build:
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder holds the counts of the examples it
-        gives out of their order (`dew.data.completion.HOLDING`); only those the read uses. A plan records
+        (`dew.data.pipeline.WorkBalance.DEALING`), how a reorder holds the counts of the examples it
+        gives out of their order (`dew.data.completion.HOLDING`) and how a window shuffle read by index
+        windows each pass (`dew.data.ordering.PassWindows.WINDOWS`); only those the read uses. A plan records
         them (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
@@ -1195,6 +1196,8 @@ class _Build:
 
         mixed = any(isinstance(chain.source, Mixture) for chain in chains(pipeline))
         shuffled = any(isinstance(stage, Shuffle) for stage in _steps(pipeline))
+        windowed = self.read != "streamed" and any(isinstance(stage, Shuffle) and stage.window is not None
+                                                   for stage in _steps(pipeline))
         batched = any(isinstance(stage, Batched) for stage in _steps(pipeline))
         # Held layouts have already left the stage list. Both readers previously scored the private
         # columns of a counted or numbered multi-axis best-fit as if the caller had declared them.
@@ -1213,7 +1216,8 @@ class _Build:
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
                 **({"balance": WorkBalance.DEALING} if balanced else {}),
-                **({"completion": HOLDING} if holding else {})}
+                **({"completion": HOLDING} if holding else {}),
+                **({"windows": PassWindows.WINDOWS} if windowed else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -1230,7 +1234,7 @@ class _Build:
         """How a reorder at `at` in `pipeline` holds the counts of the examples its units carry
         (`dew.data.completion.held`), over the stages written before it, a memory read's held ones first
         (`_written`); None where none is held."""
-        return held(_written(pipeline.source, pipeline.stages[:at]), self.counting(pipeline))
+        return held(_written(pipeline.source, pipeline.stages[:at]), counting=self.counting(pipeline))
 
     @property
     def global_order(self) -> bool:
@@ -1985,9 +1989,8 @@ class _Build:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
             # before the batch, a batch after it; an indexed order's in place, so it stays indexed.
             units = BATCHES if at > pipeline.batch_at else ROWS
-            # A window's shuffle draws each window's own (`block`), so an endless indexed order holds one.
-            finite = isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize)
-            if finite:
+            # A window's places draw its own units (`PassWindows`), so an endless order holds one's table.
+            if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
                 held_rows = released_in_place(rows, functools.partial(_reordered, stage), hold, units,
                                               block=stage.window)
                 return self.skipping(held_rows, pipeline, at)

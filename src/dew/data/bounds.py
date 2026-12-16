@@ -108,7 +108,7 @@ def _placement(pipeline: Pipeline, *, passes: bool, counting: bool) -> int | str
     if counting:
         after = stages[at:]
         # A reorder past the mark that holds its counts back (`completion.held`, the counts starting there).
-        holds = any(held(after[:place], True) is not None
+        holds = any(held(after[:place], counting=True) is not None
                     for place, stage in enumerate(after) if reorders((stage,)))
         if holds or any(isinstance(stage, Native) for stage in after):
             return f"{name} drops or holds back the count of what it consumes after its pass is counted"

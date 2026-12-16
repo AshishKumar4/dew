@@ -117,7 +117,7 @@ class Held:
     reach: int | None
 
 
-def held(stages: Sequence[Stage], counting: bool) -> Held | None:
+def held(stages: Sequence[Stage], *, counting: bool) -> Held | None:
     """Whether a reorder after `stages` (as written, a memory read's held ones first) holds the counts its
     units carry, and how far back: where they count examples (`counting`: a bound's marks, or a mix stamping
     its draws) and a layout cuts an example across windows (`cuts`) or a step past where the counts start
@@ -401,17 +401,19 @@ class HeldInPlace(IndexedRows[Batch]):
         start = epoch * size + block * self._block
         if self._table is None or self._table[0] != start:
             count = self._block if size == sys.maxsize else min(self._block, size - block * self._block)
-            self._table = start, *self._tabled(start, count)
+            self._table = start, *self._tabled(start, block * self._block, count)
         _, drawn, table = self._table
         unit = int(drawn[place])
         return table.on(unit, record(self._rows[start + unit], "a unit of an indexed order"), self._units)
 
-    def _tabled(self, start: int, count: int) -> tuple[np.ndarray, _Table]:
-        """The draws of the block of `count` places from `start` (each place's unit, from the block's first)
-        and its table: each counting unit's span from `hold`'s reach back to the last counting unit, or the
-        block's first unit."""
-        drawn = np.fromiter((int(self._drawn[start + place]) - start for place in range(count)), np.int64,
-                            count)
+    def _tabled(self, start: int, first: int, count: int) -> tuple[np.ndarray, _Table]:
+        """The draws of the block of `count` places from raw index `start`, `first` within its epoch (each
+        place's unit, from the block's first; a drawn index read within its epoch, as a parent that wraps
+        epochs states it) and its table: each counting unit's span from `hold`'s reach back to the last
+        counting unit, or the block's first unit."""
+        size = len(self._rows)
+        drawn = np.fromiter((self._drawn[start + at] for at in range(count)), np.int64, count)
+        drawn = (drawn if size == sys.maxsize else drawn % size) - first
         spans, counted = [], None
         for unit in range(count):
             row = record(self._rows[start + unit], "a unit of an indexed order")
