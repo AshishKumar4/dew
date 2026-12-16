@@ -123,7 +123,7 @@ class Program:
         return conv.channels_at(ref, self.row, self.block, self.columns, self.shape.spans)
 
     def summarised(self, ref, value) -> None:
-        plgpu.store(ref.at[self.row, self.block, self.columns], value, optimized=False)
+        conv.owned_store(ref.at[self.row, self.block, self.columns], value)
 
     def stored(self, ref, token, value) -> None:
         conv.stored_where(ref, (self.row, token, self.columns), value, token < self.shape.length)
@@ -146,8 +146,9 @@ class Program:
         layout = scan.blocked(self.shape.lanes)
 
         def forward(turn, tokens, carry):
+            # Each thread's checkpoint its own, which its adjoint walk alone reads back.
             for slot, value in enumerate(carry):
-                plgpu.store(kept.at[turn, slot], value, optimized=False)
+                conv.owned_store(kept.at[turn, slot], value)
             for token, *args in inputs(tokens):
                 _, carry = advance(token, carry, *args)
             return carry
