@@ -99,6 +99,14 @@ class MosaicTgmm(_Mosaic):
                                       dense=dense, whole_steps=whole_steps, unstaged=self.unstaged(ba),
                                       interpret=bool(call['interpret'])).steps
 
+    def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
+        # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
+        # `mosaic_tgmm.tgmm_stated`); none of a grouped call's, whose groups' rows set its walks at run time.
+        from .templates.gemm import pricing
+
+        ran, tile = self._ran(ba, tile, target)
+        return self._steps(ran, tile, pricing.family_of(tile, self._operand_dtype(ran), target), tailed=False)
+
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole
         # steps (`mosaic_tgmm.tgmm`); its columns every cotangent's side by side (`tgmm_call`'s `beside`).

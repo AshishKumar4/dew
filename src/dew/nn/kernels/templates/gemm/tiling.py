@@ -106,7 +106,7 @@ class Tiles:
         if self.turns is not None and (self.turns >= family.turns or family.turned(self.turns) is None):
             raise ValueError(f"{self}: fewer accumulator turns than its bundle's, at a count it takes "
                              "(`mosaic.Family.turned`)")
-        if family.spanned(self.scale_span) is None:
+        if family.spanned(self.scale_span, (self.block_m, self.block_n)) is None:
             raise ValueError(f"{self}: a scale span its bundle takes (`mosaic.Family.spanned`)")
         wide = family.widest_product is not None and self.block_n > family.widest_product
         if self.warpgroups > 1 and (self.share % family.role_rows or wide):

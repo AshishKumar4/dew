@@ -983,6 +983,19 @@ def whole_products(issuer: Issuer, support: Support | None) -> None:
         raise NotImplementedError(f"{type(issuer).__name__} issues its products whole, none of a support")
 
 
+class ScaleSpans(NamedTuple):
+    """The steps a slot of each of a block-scaled tile's scale rings holds, by its ring's name: its rows'
+    (`a_scales`) and its matrix's (`b_scales`). One statement its family carries (`Family.spanned`) from its
+    tile to its rings' allocation and opening (`Family.streams`, `opened`), its scales' split and their
+    views (`mosaic_sm100.spanned_scales`, `block_scale_views`)."""
+    a_scales: int = 1
+    b_scales: int = 1
+
+    def at(self, name: str) -> int:
+        """The steps stream `name`'s slot holds: a step's where no scale ring is named so."""
+        return self._asdict().get(name, 1)
+
+
 class Turns(NamedTuple):
     """Two consumers' turns on the tensor cores (FlashAttention 3's warp-scheduler barriers, CUTLASS's
     ping-pong), at `barriers` (`Family.turn_barriers`'): consumer `consumer` takes its turn at its own
@@ -1117,9 +1130,14 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         """It taking `turns` accumulator turns (a tile's `turns`): itself at its own, else None."""
         return self if turns == self.turns else None
 
-    def spanned(self, span: int) -> "Family | None":
-        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`):
-        itself at one, a step's, else None."""
+    scale_spans = ScaleSpans()
+    """The steps a slot of each of its block-scale rings holds (`spanned`): a step each."""
+
+    def spanned(self, span: int, extents: tuple[int, int]) -> "Family | None":
+        """It holding `span` steps' block-scale tiles a slot of its scale rings (a tile's `scale_span`), of
+        `extents` a CTA's rows and its products' columns (`pricing.turned`), each stream's span its
+        `scale_spans`: itself at one, a step's, else None."""
+        del extents
         return self if span == 1 else None
 
     @property

@@ -656,20 +656,20 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` at the widest scale span its walk takes for nothing (`Tiles.scale_span`, row 16429): a span
-        of its tiles' steps (`mosaic_gpu.spanned_refused`) whose launch plans as deep a ring
-        (`resources.plan`) and the call takes (`_admits`), where it balances no tail (`_balancing`, which a
-        span forgoes: `pricing.merges`). Each of its block-scale rings then copies a slot of the span's
-        steps at once, at the same depth and producer lead (`mosaic_sm100.spanned_slots`): fewer copies a
-        step, never more of anything, its saving the copies' fact (`Work.tma_copies`)."""
+        its tiles' walks' steps take (`_spanned_steps`, `mosaic_sm100.scale_spans`: whole spans, each a
+        tensor map's box) whose launch plans as deep a ring (`resources.plan`, its slots' shared memory
+        counted) and the call takes (`_admits`), where it balances no tail (`_balancing`, which a span
+        forgoes: `pricing.merges`). Each of its block-scale rings then copies a slot of the span's steps at
+        once, at the same depth and producer lead (`mosaic_sm100.spanned_slots`): fewer copies a step, never
+        more of anything, its saving the copies' fact (`Work.tma_copies`)."""
         from .templates import resources
         from .templates.gemm import pricing
-        from .templates.mosaic_sm100 import SCALE_SPANS
+        from .templates.mosaic_sm100 import scale_spans
 
-        _, depth, _ = self._generated_extents(self._aligned(ba, target, config=None))
-        if depth is None or depth % tile.block_k or self._balancing(ba, tile, target) is not None:
+        if self._balancing(ba, tile, target) is not None:
             return tile
-        steps = depth // tile.block_k
-        for span in sorted((span for span in SCALE_SPANS if span > 1 and steps % span == 0), reverse=True):
+        steps = self._spanned_steps(ba, tile, target)
+        for span in () if steps is None else (span for span in scale_spans(steps) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):
                 continue
@@ -679,6 +679,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             if planned is not None and planned[0].stages >= tile.stages:
                 return spanned
         return tile
+
+    def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
+        """The steps each of `tile`'s walks takes from row 0, whole and stated (`mosaic_gpu.spanned_refused`'s
+        `steps`), the call as a launch at `tile` runs it (`_ran`): a product's, its depth's whole steps; None
+        where its last step is partial."""
+        ran, tile = self._ran(ba, tile, target)
+        _, depth, _ = self._generated_extents(ran)
+        return None if depth is None or depth % tile.block_k else depth // tile.block_k
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook

@@ -513,7 +513,7 @@ def scaled_walk(stages: int, span: int, tiles: tuple):
     product reading them) into one accumulator, the products' commit giving back each slot, its tiles' steps
     `tiles` (each whole spans); each program, the epilogue warpgroup's and each of the issuing warpgroup's
     warps', and the barriers' arrivals."""
-    family = mosaic_sm100.RINGS.spanned(span)
+    family = mosaic_sm100.RINGS.spanned(span, (mosaic_sm100.SCALE_ROWS, mosaic_sm100.SCALE_ROWS))
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     blocks = {"rows": SCALED, "matrix": SCALED, "a_scales": SCALE_BLOCK, "b_scales": SCALE_BLOCK}
     accumulator = SCALED[0]
@@ -528,7 +528,7 @@ def scaled_walk(stages: int, span: int, tiles: tuple):
                 views = {"rows": (rows_gmem, lambda step: (0, start + step)),
                          "matrix": (matrix_gmem, lambda step: (0, start + step)),
                          **mosaic_sm100.block_scale_views(a_gmem, b_gmem, lambda step: start + step,
-                                          span=span)}
+                                                          spans=family.scale_spans)}
                 return steps > 0, steps, views, tile
 
             def issue(wg, tile, walk, *, active):
@@ -560,9 +560,11 @@ def scaled_walk(stages: int, span: int, tiles: tuple):
         return programs(kernel, *operands, threads=2)
 
 
-SCALED_CASES = [(2, 1, (2,)), (2, 2, (2, 2)), (3, 2, (4,)), (2, 4, (4,)), (4, 4, (4, 0, 4))]
+SCALED_CASES = [(2, 1, (2,)), (2, 2, (2, 2)), (3, 2, (4,)), (2, 4, (4,)), (4, 4, (4, 0, 4)), (2, 3, (3, 3)),
+                (3, 3, (6,))]
 """A block-scaled walk's operand slots, its scale rings' steps a slot, and each persistent tile's steps (each
-whole spans, an empty tile among them)."""
+whole spans, an empty tile among them; a span of three, its place among a slot's steps traced where the
+operand rings' slots are not whole spans of it, a constant of the unrolled rotation's where they are)."""
 
 
 @pytest.mark.parametrize(("stages", "span", "tiles"), SCALED_CASES, ids=[
