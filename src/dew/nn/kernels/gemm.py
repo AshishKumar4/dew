@@ -1578,15 +1578,13 @@ def block_scaled_gradient(lhs, rhs, group_blocks: jax.Array, op: selection.Op, *
 def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bool, out_dtype) -> tuple:
     """`block_scaled_gradient`'s launch and the case its selector weighs, from its operands' shapes alone
     (arrays or `Laid`'s) and its output's dtype: bound as a kernel gradient states its operands, rows first,
-    where both operands' scales lie in their tiles or lay out in whole ones (`_tileable`)."""
+    their scales in the template's tiles (`_in_tiles`)."""
     from dew.nn.kernels import grouped_quantized
 
     launch = grouped_quantized.MosaicMxTgmm()
 
     def planned() -> tiling.Tiles | None:
         specs = [(_abstract(each.scales)[0], each.tiled) for each in (lhs, rhs)]
-        if not all(_tileable(*each) for each in specs):
-            return None
         codes = (jax.ShapeDtypeStruct(each.codes.shape[::-1], each.codes.dtype) for each in (lhs, rhs))
         return _planned(launch, launch.bind(
             *codes, jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32), out_dtype=jnp.dtype(out_dtype).name,
@@ -1596,22 +1594,16 @@ def _gradient_case(lhs, rhs, group_blocks: jax.Array, interpret: bool, whole: bo
 
 
 def _in_tiles(scales, tiled: bool):
-    """Block scales (an array or spec) in the tiles the template's products read: as they lie where a
-    quantization wrote them there (`tiled`, `MxFp8.tiled`), else laid out (`formats.scales_in_tiles`)."""
+    """Block scales (an array or spec) in the tiles the template's products read, padded to whole ones: as
+    they lie where a quantization wrote them there (`tiled`, `MxFp8.tiled`), else laid out
+    (`formats.scales_in_tiles`)."""
     return scales if tiled else formats.scales_in_tiles(scales)
 
 
-def _tileable(scales, tiled: bool) -> bool:
-    """Whether block scales (array or spec) lie in the template's tiles (`tiled`) or lay out in whole ones."""
-    from dew.nn.kernels.templates import mosaic_sm100
-
-    return tiled or mosaic_sm100.scales_tileable(scales)
-
-
-def _gathered_scales(scales, tiled: bool, table):
+def _gathered_scales(scales, tiled: bool, table, extents: tuple[int, int]):
     """A gathered call's block scales: `table`'s rows of the rows' scales read in rows wherever they lie
-    (`formats.scales_in_rows`), an array or, `table` a spec, a spec."""
-    rows = formats.scales_in_rows(scales) if tiled else scales
+    (`formats.scales_in_rows`, the rows' own `extents`), an array or, `table` a spec, a spec."""
+    rows = formats.scales_in_rows(scales, extents) if tiled else scales
     return (jax.ShapeDtypeStruct((table.shape[0], *rows.shape[1:]), rows.dtype)
             if isinstance(table, jax.ShapeDtypeStruct) else rows[table])
 
@@ -1646,19 +1638,19 @@ def _scaled(lhs, matrices, group_blocks: jax.Array, interpret: bool,
     # Gathered rows' block scales are the table's rows of the rows' own (`_gathered_scales`), planned from
     # their shapes alone so gathers and tiling run only in the chosen branch.
     rows_scales = ((_abstract(lhs.scales)[0], lhs.tiled) if gather is None
-                   else (_gathered_scales(_abstract(lhs.scales)[0], lhs.tiled, _abstract(gather)[0]), False))
+                   else (_gathered_scales(_abstract(lhs.scales)[0], lhs.tiled, _abstract(gather)[0],
+                                          formats.scale_extents(lhs)), False))
     specs = (rows_scales, (_abstract(matrices.scales)[0], matrices.tiled))
     sizes_spec = jax.ShapeDtypeStruct(group_blocks.shape, jnp.int32)
-    scales_spec = (tuple(_in_tiles(*each) for each in specs) if all(_tileable(*each) for each in specs)
-                   else None)
+    scales_spec = tuple(_in_tiles(*each) for each in specs)
     codes_spec, sides_spec = _abstract(lhs.codes, matrices.codes), _abstract(*sides)
     tables_spec = _abstract(*tables)
 
     def bound():
         # The launch bound to the call's specs alone, where the selector weighs the template.
-        return None if scales_spec is None else launch.bind(
-            *codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec, out_dtype=stored,
-            trans_rhs=True, interpret=interpret, scales=scales_spec, hooks=hooks, dense=dense)
+        return launch.bind(*codes_spec, sizes_spec, (), sides_spec, None, None, *tables_spec,
+                           out_dtype=stored, trans_rhs=True, interpret=interpret, scales=scales_spec,
+                           hooks=hooks, dense=dense)
 
     return _Scaled(launch, hooks, stored, tables, out_forms, _scaled_case(launch, bound, whole=whole))
 
@@ -1719,7 +1711,8 @@ def _block_scaled(lhs, matrices, group_blocks: jax.Array, op: selection.Op, inte
         gather_arg, side_args = rest[:len(tables)], rest[len(tables):]
         sizes = (group_blocks * SCALE_DEPTH).astype(jnp.int32)
         rows_sc = (_in_tiles(lhs_scales, lhs.tiled) if not gather_arg
-                   else formats.scales_in_tiles(_gathered_scales(lhs_scales, lhs.tiled, gather_arg[0])))
+                   else formats.scales_in_tiles(_gathered_scales(lhs_scales, lhs.tiled, gather_arg[0],
+                                                                 formats.scale_extents(lhs))))
         scales = (rows_sc, _in_tiles(mat_scales, matrices.tiled))
         out = launch(lhs_codes, mat_codes, sizes, (), side_args, None, None, *gather_arg, out_dtype=stored,
                      trans_rhs=True, interpret=interpret, scales=scales, hooks=hooks, dense=dense)

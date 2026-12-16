@@ -16,7 +16,8 @@ import jax.numpy as jnp
 from . import generation
 from .formats import Bf16Window, TernaryWeights
 from .grouped_launch import INTERPRETED
-from .grouped_mosaic import MosaicGmm, MosaicTgmm, _beside, _stored_dtypes
+from .grouped_mosaic import MosaicGmm, _beside, _stored_dtypes
+from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates.gemm import packed, tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
@@ -353,12 +354,16 @@ class _ScaledTgmm(MosaicTgmm):
         target = generation.gpu_target()
         bound = self.bind(tokens, cotangent, sizes, out_dtype=out_dtype, interpret=interpret,
                           exact_sums=exact_sums, dense=dense, step_scales=step_scales, mx_scales=mx_scales)
-        out = mosaic_tgmm.tgmm(tokens.T, cotangent.T, sizes, tiles=config, out_dtype=out_dtype,
-                              multiprocessors=self._launched(config, interpret, target),
+        # Its codes padded to its block scales' tiles (`_whole_extents`), its gradient sliced back; a
+        # step-scaled call's lie as they are.
+        call = self._aligned_operands(bound, target, config=config).arguments
+        out = mosaic_tgmm.tgmm(call['tokens'].T, call['cotangent'].T, sizes, tiles=config,
+                              out_dtype=out_dtype, multiprocessors=self._launched(config, interpret, target),
                               interpret=INTERPRETED if interpret else False, exact_sums=exact_sums,
                               dense=dense, k_major=True, step_scales=tuple(step_scales) or None,
                               mx_scales=tuple(mx_scales) or None, **self._stated(bound, config, target))
-        return out, None
+        assert not isinstance(out, tuple)  # one gradient: no cotangents side by side
+        return out[:, :tokens.shape[1], :cotangent.shape[1]], None
 
 
 class MosaicStepScaledTgmm(_ScaledTgmm):

@@ -211,6 +211,72 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
                                       np.asarray(decoded))
 
 
+@pytest.mark.parametrize("recipe", ["mxfp8", "nvfp4"])
+@pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
+def test_block_scaled_products_of_no_whole_scale_tiles_run_on_the_template(recipe, tiled):
+    """Row 16994: block-scaled products 576 deep and wide (SmolLM2-135M's hidden width: eighteen MX scales
+    a row, four and a half tiles of rows) on the template, interpreted as a B200's: their scales' tiles
+    padded with unit scales, which the codes past the operands' own (zeros) multiply
+    (`formats.scales_in_tiles`); the forward and the kernel gradient bitwise the decoded values' products in
+    XLA, the operands' scales in rows or quantized into their tiles, read back to their own extents.
+    Integers, each quantized exactly and every sum exact, so neither route's order of adds moves one."""
+    rng = np.random.default_rng(16994)
+    blocks = jnp.asarray([1, 1], jnp.int32)
+
+    def integers(*shape):
+        return jnp.asarray(rng.integers(-3, 4, size=shape), jnp.float32)
+
+    x, cotangent, w = integers(256, 576), integers(256, 576), integers(2, 576, 576)
+    op, form, product = {"mxfp8": (gemm.MXFP8, formats.MxFp8, gemm.mxfp8_product),
+                         "nvfp4": (gemm.NVFP4_BLOCK_OP, formats.NvFp4Block, gemm.nvfp4_block_product)}[recipe]
+    rows, matrices = form.quantized(x, tiled=tiled), form.quantized(w, transpose=True, tiled=tiled)
+    np.testing.assert_array_equal(np.asarray(rows.decoded()), np.asarray(form.quantized(x).decoded()))
+    # A vector's untiled quantization asks no tile of its scales: its one row's.
+    np.testing.assert_array_equal(np.asarray(form.quantized(x[0, :32]).decoded()),
+                                  np.asarray(form.quantized(x[:1, :32]).decoded())[0])
+    if recipe == "mxfp8":
+        # Rows joined whose tiles pad their depth alone (eighteen scales a row): the depth's padding theirs
+        # in common, which their decode drops.
+        halves = formats.MxFp8.concatenated([form.quantized(x[:128], tiled=tiled),
+                                             form.quantized(x[128:], tiled=tiled)])
+        np.testing.assert_array_equal(np.asarray(halves.decoded()), np.asarray(rows.decoded()))
+    tokens, pulled = (form.quantized(each, transpose=True, tiled=tiled) for each in (x, cotangent))
+
+    def ran(kernel):
+        def both():
+            return (product(rows, matrices, blocks, out_dtype=jnp.float32, interpret_on_cpu=True),
+                    gemm.block_scaled_gradient(tokens, pulled, blocks, op, out_dtype=jnp.float32,
+                                               interpret_on_cpu=True))
+
+        with (generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}),
+              generation.routes() as routes):
+            out = jax.jit(both)()
+        assert {route.kernel for route in routes if route.choice == op.choice} == {kernel}, routes
+        return out
+
+    for native, decoded in zip(ran("mosaic"), ran("xla"), strict=True):
+        np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
+
+
+def test_a_b200s_mx_projections_of_no_whole_scale_tiles_lower_on_the_template():
+    """Row 16994: SmolLM2-135M's MX projections (576 to 1536 and back), lowered for a B200: every product
+    of their training step, forward, input and kernel gradient, the template's, none refused to XLA for a
+    width of no whole scale tiles."""
+    def trained(x, up, down, cotangent):
+        def mlp(x, up, down):
+            hidden = projections.recipe_projection(x, up, out_dtype=x.dtype)
+            return projections.recipe_projection(jax.nn.silu(hidden), down, out_dtype=x.dtype)
+
+        return jax.vjp(mlp, x, up, down)[1](cotangent)
+
+    shapes = ((1024, 576), (576, 1536), (1536, 576), (1024, 576))
+    with (generation.assumed("sm100"), jax.default_device(generation.compile_only_gpus("sm100")[0]),
+          generation.run_precision(MXFP8), projection_role("mlp"), generation.routes() as routes):
+        jax.jit(trained).lower(*(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
+    taken = [route.kernel for route in routes if route.choice == generation.Choice.MXFP8]
+    assert len(taken) == 6 and set(taken) == {"mosaic"}, taken
+
+
 @INTERPRETS
 def test_an_mx_quantization_writes_the_scale_tiles_its_products_read():
     """A block-scaled quantization's `tiled` (`MxFp8.tiled`): each quantize launch (interpreted) stores its
@@ -421,16 +487,18 @@ def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices
         np.testing.assert_array_equal(np.asarray(got), np.sum([leaves[index] for leaves in alone], axis=0))
 
 
+@pytest.mark.parametrize("widths", [(128, 256), (576, 576)], ids=["whole tiles", "padded tiles"])
 @pytest.mark.parametrize("transpose", [True, False], ids=["along rows", "along width"])
 @pytest.mark.parametrize("tiled", [False, True], ids=["rows", "tiles"])
-def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled, transpose):
+def test_mx_quantizations_of_matrices_side_by_side_join_as_the_joined_matrixs(tiled, transpose, widths):
     """`MxFp8.concatenated`: matrices' quantizations (each block its own) joined, transposed along their rows,
     else along their depth (a rows' gradient's product's), bitwise the quantization of the matrices side by
     side, scales in rows or in their tiles, one master fp32 beside a bf16 one, both rounded to bf16; refused
-    where their scales lie unalike."""
+    where their scales lie unalike. Two 576-wide matrices' tiles pad the axis they join on (576 rows to
+    640, eighteen scales a row to twenty), which no joined tile holds (row 17014)."""
     rng = np.random.default_rng(41)
-    gate = jnp.asarray(rng.standard_normal((2, 256, 128)), jnp.float32)
-    up = jnp.asarray(rng.standard_normal((2, 256, 256)), jnp.bfloat16)
+    gate = jnp.asarray(rng.standard_normal((2, 256, widths[0])), jnp.float32)
+    up = jnp.asarray(rng.standard_normal((2, 256, widths[1])), jnp.bfloat16)
 
     def quantized(x, *, tiled=tiled):
         return formats.MxFp8.quantized(x, transpose=transpose, rounded_to=jnp.bfloat16, tiled=tiled)

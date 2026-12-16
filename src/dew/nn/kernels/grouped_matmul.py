@@ -49,7 +49,8 @@ from .grouped_cells import (
 )
 from .grouped_cutlass import CutlassGmm, CutlassTgmm
 from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
-from .grouped_mosaic import MosaicGmm, MosaicTgmm, _Mosaic
+from .grouped_mosaic import MosaicGmm, _Mosaic
+from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
