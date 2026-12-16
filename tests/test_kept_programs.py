@@ -35,14 +35,14 @@ def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_resul
     each pair is two programs to every match within a process (`program_key`) and across them
     (`program_digest`), so a block compiling programs once (`compiling.compiled_once`) hands each its own
     executable, which answers its own sum and its own type, never the other's."""
-    from dew.nn.kernels.options import program_digest, program_key
+    from dew.nn.kernels.options import program_digest, program_key, text_digest
     from dew.nn.kernels.templates import compiling
 
     x, y = jnp.arange(4.0), jnp.arange(4.0) + 10.0
     pairs = [((jax.jit(lambda a, b: a * 2.0).lower(x, y), jax.jit(lambda a, b: b * 2.0).lower(x, y)), (x, y)),
              ((jax.jit(lambda: 1.0).lower(), jax.jit(lambda: jnp.float32(1.0)).lower()), ())]
     for (first, second), args in pairs:
-        assert first.as_text() == second.as_text(), "the texts differ: the premise fails"
+        assert text_digest(first) == text_digest(second), "the texts differ: the premise fails"
         assert program_key(first) != program_key(second)
         assert program_digest(first) != program_digest(second)
         with compiling.compiled_once():

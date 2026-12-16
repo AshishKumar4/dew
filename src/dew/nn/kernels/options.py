@@ -231,7 +231,7 @@ def text_digest(lowered: jax.stages.Lowered) -> str:
 
             from dew import _rime
 
-            module = lowered.compiler_ir("stablehlo")
+            module = lowered._lowering.stablehlo()
             with module.context:
                 written = mlir.location_free_bytecode(module.operation.clone(ip=False))
             held.text = _rime.blake3_domain_bytes("dew.program.bytecode.v1", written)
