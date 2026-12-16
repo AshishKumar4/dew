@@ -11,6 +11,7 @@ import functools
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
 from jax._src.lib.mlir.dialects import gpu as mgpu_gpu, llvm as mgpu_llvm, nvvm as mgpu_nvvm, scf as mgpu_scf
 from jax.experimental import pallas as pl
 from jax.experimental.mosaic.gpu import (
@@ -154,6 +155,10 @@ class Committed(Ring):
         operands = (tokens, table, self.smem.at[slot], self.full.at[pl.ds(slot, 1)],
                     jnp.asarray(depth * width, jnp.int32), remaining)
         refs = (READ, READ, plgpu.RefType(swizzle), plgpu.RefType(), splat, splat)
+        if self.paired:
+            # Whether this CTA leads its pair (its arrival the leader's alone, `Gathers.arrives`).
+            operands += (jnp.asarray(lax.axis_index(rings.CLUSTER) == 0, jnp.int32),)
+            refs += (splat,)
         if ahead is not None:
             # This step's entries where its await left them (`awaited`): the step's parity (`Ahead.parity`).
             operands += (self.entries, jnp.asarray(ahead.parity, jnp.int32))
@@ -510,20 +515,23 @@ class Gathers:
         alone (a pair's leader's alone, `arrives`)."""
         return self.share[0] == 0
 
-    def arrives(self):
-        """The predicate of the warp's arrival (`expects`): its first thread's, a pair's leader's alone."""
+    def arrives(self, leads):
+        """The predicate of the warp's arrival (`expects`): its first thread's, a pair's where its CTA leads
+        alone (`leads`, a splat int32 nonzero on the leader; None unpaired)."""
         first = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
-        if not self.paired:
+        if leads is None:
             return first
-        leads = mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.eq, mgpu_utils.cluster_idx(PAIR_DIMENSION),
-                                mgpu_utils.c(0, mgpu_ir.IndexType.get()))
-        return mgpu_arith.andi(first, leads)
+        i32 = mgpu_ir.IntegerType.get_signless(32)
+        return mgpu_arith.andi(first, mgpu_arith.cmpi(mgpu_arith.CmpIPredicate.ne, splat_value(leads),
+                                                      mgpu_utils.c(0, i32)))
 
     def tiles(self, count: int) -> range:
         """The tiles of a step's `count` the warp issues (`warp_tiles`)."""
         return warp_tiles(self.share, count)
 
-    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *ahead) -> None:
+    def __call__(self, ctx, source, rows, slot, barrier, column, remaining, *rest) -> None:
+        # A pair's leader flag (`Committed.load`), then the step's entries where read ahead.
+        leads, ahead = (rest[0], rest[1:]) if self.paired else (None, rest)
         i32 = mgpu_ir.IntegerType.get_signless(32)
         index = mgpu_ir.IndexType.get()
         shape = tuple(mgpu_ir.MemRefType(slot.type).shape)
@@ -535,7 +543,7 @@ class Gathers:
         total = shape[0] * tile_rows * width * mgpu_utils.bitwidth(element) // 8 * (2 if self.paired else 1)
         if self.expects:
             mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), mgpu_utils.c(total, i32),
-                                                predicate=self.arrives())
+                                                predicate=self.arrives(leads))
         # The step's column as the warp holds it uniformly, as its rows' entries are (`_entries`).
         start = mgpu_arith.index_cast(index, across.lane_value(splat_value(column), 0))
         issuer = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
