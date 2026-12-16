@@ -8,7 +8,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Kernels and performance
 
-- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 14297, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
+- GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
 - One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586]
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493, 17056, 17057, 17058, 17059]
 - The kernel challenge's lessons in the templates. [5271]
@@ -18,9 +18,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
-- Model consumers fused through the template's hooks. [1376, 3422, 822, 14084, 16680, 16683]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084, 16680, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - The full November-December audit's findings, each fixed at its cause. [16597]
@@ -51,7 +51,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17062, 17064, 17066]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17062, 17066]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]
@@ -60,9 +60,9 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Data
 
-- Training and serving efficiency. [5292, 17060]
 - P0 findings. [16800]
 - P1 findings. [16021]
+- Training and serving efficiency. [5292]
 - The shared-prefix fork as the GPU default, priced where it enters a recurrence. [5476, 5353]
 
 ## RL and serving
@@ -75,8 +75,8 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- One token layout, and every layout and placement trains and serves. [1903, 14631, 17063]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
+- One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
 - Qwix's quantized convolution from its fork alone. [783]
 - The monograph's transformer pieces as configurations of the shared seams. [1404]
