@@ -32,6 +32,7 @@ import inspect
 import json
 import logging
 import math
+import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -40,6 +41,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
+from jax._src.api import VJP
+from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -47,6 +50,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import records
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -458,6 +462,7 @@ class Statement:
                 return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
             except Unestablished as unstated:
                 _log.debug("a protected span keys by its identity alone: %s", unstated)
+                records.record_span("identified")
                 return object()
         return self
 
@@ -620,6 +625,7 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
         held = copy.deepcopy(statics)
     except (Unestablished, TypeError, copy.Error) as unheld:
         _log.debug("a protected span's statics no statement holds: its statement left out: %s", unheld)
+        records.record_span("undeclared")
         return undeclared
     return dataclasses.replace(kind, statics=held)
 
@@ -1094,11 +1100,21 @@ SPAN_CONSTANTS_HELD = 1 << 20
 array (a model's weights) is traced at each call rather than pinning its buffers."""
 
 
+HELD_EFFECTS = (NamedAxisEffect, InternalMutableArrayEffect)
+"""The effects a held span's program may have (`_holdable`), each its trace's alike wherever its key is:
+a named axis's (a collective's or an axis index's over a manual or mapped axis, which JAX's axis environment
+and abstract mesh in the key's trace context hold, `options.trace_context`) and an array made and consumed
+within it (a kernel's scratch). Traced at each call, an expert layer's spans in a manual region were
+retraced 328 times a 12-layer frontier step."""
+
+
 def _holdable(closed) -> bool:
     """Whether a marked span's traced program may be held for its next call (`_SPANS`): none that closes over
-    the enclosing trace's values (that trace's alone), none with effects (a callback's function is the one
-    its first trace made), and none whose constants pass `SPAN_CONSTANTS_HELD` bytes."""
-    if closed.effects or any(isinstance(const, Tracer) for const in closed.consts):
+    the enclosing trace's values (that trace's alone), none with an effect but those its key holds alike
+    (`HELD_EFFECTS`; a callback's function is the one its first trace made), and none whose constants pass
+    `SPAN_CONSTANTS_HELD` bytes."""
+    if (any(not isinstance(effect, HELD_EFFECTS) for effect in closed.effects)
+            or any(isinstance(const, Tracer) for const in closed.consts)):
         return False
     return sum(math.prod(var.aval.shape) * var.aval.dtype.itemsize
                for var in closed.jaxpr.constvars) <= SPAN_CONSTANTS_HELD
@@ -1126,7 +1142,12 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         closed, record = recorded(trace)
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
         # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
-        return fresh["traced"] if _holdable(closed) else None
+        if _holdable(closed):
+            # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
+            _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
+            return fresh["traced"]
+        records.record_span("unheld")
+        return None
 
     entry = _cache.holding(_SPANS.held, key, made, SPANS_HELD)
     # A trace made here is this call's, held or not; a held one taken is its first trace's. One held as none
@@ -1147,8 +1168,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     trace reads (`options.trace_context`: JAX's configuration, meshes, logical axes and environment,
     excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
     individually) and NumPy's error policy,
-    which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
-    reads) or within a launch's trace, whose span is traced at every call."""
+    which a host split reads; each pullback of JAX's the call holds by its program's identity
+    (`_pullbacks`). None for a function no statement holds (a value of the enclosing trace among its reads)
+    or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import report
@@ -1159,13 +1181,58 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None
+    # A held span's pullbacks by their identity; any other stated by its content, as any value is: by its
+    # identity, a pullback of its own trace alone would key the span afresh at each call, traced in a
+    # recording of its own, its launches lowered again (two Mamba layers' scans).
+    pullbacks = tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
+    known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
-        statement = json.dumps(stated(function, f"a marked span of {kind!r}"), sort_keys=True)
+        statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
+        records.record_span("unkeyed")
         return None
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
-            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())))
+            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())), pullbacks)
+
+
+def _pullbacks(*held) -> tuple[Callable, ...]:
+    """The linearized program (`VJP.fun`, its node data's first) of each pullback of JAX's the trees among
+    `held` hold (`jax.vjp`'s: a launch's forward saving one for its stated pullback, `Realization.pulled`),
+    each a tree's structure or a bound span's (`bound_span`'s layout, a partial over its call's tree), in the
+    order met: what a span's key states of each by its place among them and holds by its identity
+    (`_span_key`), so an equal key reads the very same programs. No statement states a program linearized
+    through a custom rule (its `bwd`, a callable whose digest is its identity); a held forward's calls hold
+    its first trace's structure (`_HeldSpan.structure`, `_HELD_PULLBACKS`), so a pullback of it is held
+    across them."""
+    found: list[Callable] = []
+
+    def walk(value) -> None:
+        if isinstance(value, jax.tree_util.PyTreeDef):
+            node = value.node_data()
+            if node is None:
+                return
+            kind, pullback = node
+            if kind is VJP and not any(program is pullback[0] for program in found):
+                found.append(pullback[0])
+            for child in value.children():
+                walk(child)
+        elif isinstance(value, functools.partial):
+            for part in (value.func, *value.args, *value.keywords.values()):
+                walk(part)
+        elif isinstance(value, tuple):
+            for part in value:
+                walk(part)
+
+    for value in held:
+        walk(value)
+    return tuple(found)
+
+
+_HELD_PULLBACKS: weakref.WeakSet[Callable] = weakref.WeakSet()
+"""The linearized programs of JAX's pullbacks a held span's outputs hold (`_HeldSpan.structure`, its first
+trace's): the ones a later call taking that span holds alike, so a span over one is keyed by it
+(`_span_key`). One no held span holds is its own trace's, which no later call's key holds."""
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []
