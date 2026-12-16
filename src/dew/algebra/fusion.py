@@ -77,6 +77,7 @@ from dew.nn.programs import (
     entrywise,
     inlined,
     interpreted,
+    ordered_reshape,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -706,7 +707,7 @@ class _Program:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
         maker = self.makers.get(var) if _variable(var) else None
-        if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
+        if maker is None or not ordered_reshape(maker):
             return None
         (source,) = maker.invars
         shape, flat = shape_of(source), shape_of(var)
@@ -734,7 +735,7 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
     model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
-    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions"):
+    if not ordered_reshape(equation):
         return False
     (source,), (made,) = equation.invars, equation.outvars
     return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
@@ -1683,8 +1684,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return None
     split = jaxpr.eqns[at]
     source = split.invars[0]
-    if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
-            or not isinstance(source, jcore.Var) or source not in made):
+    if not ordered_reshape(split) or not isinstance(source, jcore.Var) or source not in made:
         return None
     before, shape = shape_of(source), shape_of(split.outvars[0])
     if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:

@@ -27,7 +27,8 @@ from dew.algebra.forms import aval, meshed, softmax_stopped, typed
 from dew.nn import programs
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.precision_values import dtype_lossless_in
-from dew.nn.programs import SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host, own_preset
+from dew.nn.programs import (SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host,
+                             ordered_reshape, own_preset)
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
@@ -462,7 +463,7 @@ def _unit_round_trip(equation: jcore.JaxprEqn, operands: list, squeezed: _Made) 
     """A reshape back to the shape of the erased value its operand was laid out from by axes of one element
     (`_unsqueezed`), that value: the axes added and taken away move no element; None for any other
     equation."""
-    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions") is not None:
+    if not ordered_reshape(equation):
         return None
     core = squeezed.get(operands[0])
     return [core] if core is not None and jnp.shape(core) == aval(equation.outvars[0]).shape else None

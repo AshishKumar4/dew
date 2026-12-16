@@ -1278,6 +1278,55 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
 
 
 @pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("gate", ["per stream", "permuted"])
+def test_a_read_norms_reverse_on_each_devices_rows_takes_its_streams_cotangents_consumers(gate):
+    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two devices
+    splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated at the compile
+    point: its streams' cotangent's consumers (widened, the residual streams' cotangent added, a gate a
+    token's stream, narrowed) run in its reverse launch's hook (`hooked.written`), each side split as the
+    tokens are, and the step computes as written, bit for bit; a gate a reshape lays onto the streams
+    transposed (`lax.reshape`'s `dimensions`) is read in the reshape's order, never as the array it
+    transposed."""
+    from flax import linen as nn
+    from jax.extend.core import jaxpr_as_fun
+    from jax.sharding import AxisType
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import norms
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.sharding import RESIDUAL
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
+    rng = np.random.default_rng(23)
+    streams, residual = (jnp.asarray(rng.integers(-3, 4, (2, 8, 4, 256)), bf16) for _ in range(2))
+    pre = jnp.asarray(rng.integers(1, 4, (2, 8, 4)) / 4, f32)
+    scale = jnp.asarray(rng.integers(2, 6, (256,)) / 4, f32)
+    weights = jnp.asarray(rng.integers(-3, 4, (2, 8, 4)), f32)
+
+    def step(streams, pre, scale, residual, weights):
+        def read(streams):
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, True, False, True,
+                                                  implementation="pallas", axes=RESIDUAL)
+
+        outputs, pull = jax.vjp(read, streams)
+        (dstreams,) = pull(outputs)
+        laid = (weights[..., None] if gate == "per stream"
+                else jax.lax.reshape(weights, (*weights.shape, 1), dimensions=(0, 2, 1)))
+        return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
+
+    operands = (streams, pre, scale, residual, weights)
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"):
+        closed = jax.make_jaxpr(step)(*operands)
+        with tuning.seen() as launches:
+            program = algebra.rewritten_program(closed)
+        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(jaxpr_as_fun(closed))(*operands))
+    hooked = [each for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
+              and each.arguments.arguments.get("cotangent") is not None]
+    assert hooked, launches
+
+
+@pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""
     from jax._src import config as jax_config

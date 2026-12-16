@@ -18,7 +18,7 @@ import jax
 from jax.extend import core as jcore
 
 from dew.algebra import forms
-from dew.nn.programs import shape_of
+from dew.nn.programs import ordered_reshape, shape_of
 
 if TYPE_CHECKING:
     from dew.algebra.fusion import Region
@@ -99,7 +99,7 @@ def _rowed(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> set[jco
     for place in region.replayed:
         equation = jaxpr.eqns[place]
         if equation.primitive is jax.lax.reshape_p and shape_of(equation.outvars[0])[:len(rows)] == rows:
-            if equation.params.get("dimensions") is not None:
+            if not ordered_reshape(equation):
                 return None
             laid.update(var for var in equation.invars if isinstance(var, jcore.Var))
     return laid & set(region.inputs)

@@ -234,6 +234,13 @@ def shape_of(atom) -> tuple[int, ...]:
     return tuple(getattr(atom.aval, "shape", ()))
 
 
+def ordered_reshape(equation: jcore.JaxprEqn) -> bool:
+    """Whether `equation` is a reshape reading its operand in its own row-major order (`lax.reshape` with no
+    `dimensions`, which would transpose it first): every entry where a flat read of its result finds it, so
+    a reader may take the operand for the result laid flat."""
+    return equation.primitive is jax.lax.reshape_p and equation.params.get("dimensions") is None
+
+
 def dtype_of(atom) -> np.dtype | None:
     """A program's value's dtype, as its abstract value states it; None where it states none (a token's)."""
     return getattr(atom.aval, "dtype", None)

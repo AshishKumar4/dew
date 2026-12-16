@@ -24,7 +24,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import forms
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-from dew.nn.programs import entrywise, shape_of
+from dew.nn.programs import entrywise, ordered_reshape, shape_of
 
 LIVE = 3
 """The place among a pullback's arguments of its live leaves (`pulled(saved, operands, cotangent, live)`),
@@ -278,7 +278,9 @@ def _spanned(index: Index, operand: jcore.Var, dims: tuple[int, ...], shape: tup
     kept = tuple(place for place, (size, dim) in enumerate(zip(held, dims, strict=True))
                  if size != 1 or shape[dim] == 1)
     made = _made_by(index, operand, jax.lax.broadcast_in_dim_p) or _made_by(index, operand, jax.lax.reshape_p)
-    source = None if made is None else made.invars[0]
+    # A reshape transposing its operand first (`dimensions`) reorders its entries: its operand no side of it.
+    permuted = made is not None and made.primitive is jax.lax.reshape_p and not ordered_reshape(made)
+    source = None if made is None or permuted else made.invars[0]
     if (len(kept) == len(held) or not isinstance(source, jcore.Var)
             or shape_of(source) != tuple(held[place] for place in kept)):
         return operand, dims
