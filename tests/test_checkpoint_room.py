@@ -6,7 +6,6 @@ import hashlib
 import os
 import signal
 import threading
-import time
 from pathlib import Path
 
 import jax
@@ -40,11 +39,16 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
     its wait once the disk takes it, and lands. The last known-good step stays bit-identical and restorable
     throughout. Under `faults="raise"` the first save short of room ends the run, deleting nothing."""
     directory = str(tmp_path / "run")
-    quota, tracker, refusing = Quota(1 << 60), RecordingTracker(), [True]
+    quota, tracker, refusing, taken, late = Quota(1 << 60), RecordingTracker(), [True], [], threading.Event()
+
+    def refuses(step: int, size: int) -> bool:
+        if not refusing[0]:
+            # Whether the disk took the save more than 10 s after it had room: a wait SIGUSR1 did not end.
+            taken.append((step, late.is_set()))
+        return refusing[0] and quota.refuses(directory, size)
 
     def checkpointer(failure=nospace, **options) -> Quoted:
-        return Quoted(directory, lambda step, size: refusing[0] and quota.refuses(directory, size), failure,
-                      room=quota, keep=10, **options)
+        return Quoted(directory, refuses, failure, room=quota, keep=10, **options)
 
     def run(checkpoints: Quoted, steps: int):
         trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
@@ -65,13 +69,13 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
 
     quota.limit = MARGIN + 2 * quota.unit - 1
     full = checkpointer(wrapped, wait=60.0)
-    done, lifted = threading.Event(), []
+    done, timer = threading.Event(), threading.Timer(10.0, late.set)
 
     def lift() -> None:
         while 6 not in full.refused and not done.is_set():
             done.wait(0.05)
         refusing[0] = False
-        lifted.append(time.monotonic())
+        timer.start()
         while not done.is_set():
             os.kill(os.getpid(), signal.SIGUSR1)
             done.wait(0.2)
@@ -80,13 +84,14 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
     lifter = threading.Thread(target=lift, name="room lifter")
     lifter.start()
     try:
-        trainer, last = run(full, 6)
+        _, last = run(full, 6)
     finally:
         done.set()
         lifter.join()
+        timer.cancel()
         signal.signal(signal.SIGUSR1, previous)
     # The last save's wait (15 s before its first retry) was ended by the signal once the disk took the save.
-    assert time.monotonic() - lifted[0] < 10.0
+    assert taken == [(6, False)]
     assert full.refused == [5, 5, 6] and full.skipped == [5]
     assert [(step, record.step) for step, record in tracker.artifacts
             if isinstance(record, CheckpointSkipped)] == [(5, 5)]

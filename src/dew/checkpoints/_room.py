@@ -86,7 +86,7 @@ def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: in
         "other" if error is not None else None)
     verdicts = from_every_process(verdict)
     if "other" in verdicts:
-        if verdict == "other":
+        if error is not None and verdict == "other":
             raise error
         raise RuntimeError("a peer's checkpoint save failed for no want of room; this process stops with it")
     if "room" not in verdicts:

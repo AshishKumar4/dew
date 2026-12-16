@@ -2448,8 +2448,8 @@ class Checkpoints:
             self._pending = None
             self._project()
 
-    def written(self, step: int, write: Callable[[], None], tree: object, *, final: bool,
-                say: Callable[[str], None]) -> bool:
+    def written(self, step: int, write: Callable[[], None], tree: TrainState | Mapping[str, object], *,
+                final: bool, say: Callable[[str], None]) -> bool:
         """`write`, the save of step `step`'s `tree`, whether it saved, recovered where its directory has no
         room as `faults` says (`dew.checkpoints._room.written`): a step mid-run skipped, a run's last
         (`final`) waited for, the save in flight before it settled first."""
