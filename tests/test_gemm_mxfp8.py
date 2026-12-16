@@ -476,9 +476,9 @@ def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_sa
     """`recipe_chain`'s third name (row 17029): a gated MXFP8 chain's hidden activation, which the launch
     quantizing it stores beside its codes, a residual of that name the backward reads as the down
     projection's rows. A policy saving that name alone saves it, one `[rows, hidden]` value, and the chain's
-    value and gradients under it are bitwise the grouped chain's that names none: an expert chain's, and a
-    dense one's (one bank's rows, all its group's) alike. An ungated chain names no hidden activation: None,
-    its caller's projections apart."""
+    value and gradients under it are bitwise the same chain's that names none: an expert chain's, and a dense
+    one's, its forward the gated launch's and its reverse its own (its rows' gradient two products summed).
+    An ungated chain names no hidden activation: None, its caller's projections apart."""
     from jax._src.ad_checkpoint import saved_residuals
     from jax.core import ShapedArray
 
@@ -489,13 +489,13 @@ def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_sa
         rows, cotangent = rows[:int(sizes[0])], cotangent[:int(sizes[0])]
     names = ("gate_proj", "up_proj", "gated_product")
 
-    def chained(rows, gate, up, down, *, named=names[:2], grouped=True):
+    def chained(rows, gate, up, down, *, named=names[:2]):
+        gate, up, down = (gate[0], up[0], down[0]) if dense else (gate, up, down)
         return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
-                                        group_sizes=sizes if grouped else None, names=named)
+                                        group_sizes=None if dense else sizes, names=named)
 
     def kept(rows, gate, up, down):
-        banks = (gate[0], up[0], down[0]) if dense else (gate, up, down)
-        return chained(rows, *banks, named=names, grouped=not dense)
+        return chained(rows, gate, up, down, named=names)
 
     pinned = jax.checkpoint(kept, policy=jax.checkpoint_policies.save_only_these_names(names[2]))
     with generation.run_precision(MXFP8), projection_role("mlp"):
