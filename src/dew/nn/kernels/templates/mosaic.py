@@ -50,6 +50,7 @@ from dew.nn.kernels.templates.stores import Output, column_spans
 from dew.nn.kernels.templates.walks import Walk
 from dew.telemetry.instrumentation import MODEL_FLOPS
 
+
 def compiler_params(*, approx_math: bool = False, reduction_scratch: int = 0,
                     resident: int = 1) -> plgpu.CompilerParams:
     """A mainloop's compiler parameters: Mosaic GPU's warpgroup lowering, whose arrays are a warpgroup's, and
