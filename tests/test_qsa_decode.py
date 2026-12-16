@@ -4,6 +4,8 @@ their full forwards."""
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
+from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from serving_support import Served, assert_served_as_exact
@@ -137,3 +139,35 @@ def test_a_qsa_decode_step_reads_no_product_over_its_caches_capacity():
     assert products and not [shape for shape in products if capacity in shape], products
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("target", ["sm90", "sm100"])
+def test_a_qsa_decode_step_splits_its_kept_keys_over_flashdecodes_walk_on_a_gpu(target):
+    """A bf16 QSA decoder's cached step over 4096 slots, heads 128 wide, its query keeping 64 of 1024 windows
+    of four and its prefix (259 keys), lowered for an H100 and a B200: its indexer scores the cache's 1024
+    windows, its top-k mask chooses among them, and its attention is the template's split decode
+    (`attention_forward_split`, then its merge) over the keys it gathered, so no launch reads the cache's
+    4096 slots (row 17287: its selection scored every slot and its attention read them all)."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
+    capacity, fields = 4096, {"indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 256,
+                              "indexer_compress_ratio": 4}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), emb_features=512, num_heads=4,
+                    num_layers=1, max_seq_len=capacity, dtype="bfloat16")
+    ids = jnp.zeros((2, 1), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+
+    def step(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    calls = kernel_calls(lowered_for(jax.jit(step), (params, cache, ids), target))
+    names = [call.name for call in calls]
+    split = [call.signature[0][1][0] for call in calls if call.name == "attention_forward_split"]
+    read = [shape for call in calls for shape, _ in call.signature[0] if capacity in shape]
+    assert "top_k_mask" in names and split and all(259 <= keys[1] < capacity for keys in split), (names,
+                                                                                                  split)
+    assert not read, read
