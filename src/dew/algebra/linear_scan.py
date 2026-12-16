@@ -1135,10 +1135,10 @@ def _priced(roots: tuple[Chunk, ...], extents: Extents, shape_of, precision: jax
     work, spans = Work(), {}
     for node in _nodes(roots):
         own = _work(node, extents, shape_of, precision)
-        work = work + dataclasses.replace(own, span=0.0)
+        work = work + own.replace(span=0.0)
         spans[terms.key(node)] = own.span + max((spans[terms.key(child)] for child in _children(node)),
                                                 default=0.0)
-    return dataclasses.replace(work, span=max(spans[terms.key(root)] for root in roots))
+    return work.replace(span=max(spans[terms.key(root)] for root in roots))
 
 
 def _depth(node: Chunk) -> int:

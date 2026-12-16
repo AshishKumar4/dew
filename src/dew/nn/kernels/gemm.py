@@ -428,7 +428,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
               *d_sides,
               *gradients[1:], *(() if first is None else (zero_from_primal(first),)),
               *(() if gather is None else jax.tree.leaves(zero_from_primal(gather))),
-              *(() if scatter is None else combined.leaves(scatter, d_weights)),
+              *(() if scatter is None else combined.leaves(scatter, d_weights, cotangent)),
               # Held still (`stop_gradient`): its derivative is the prologue's, through `lhs` and the sides.
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]

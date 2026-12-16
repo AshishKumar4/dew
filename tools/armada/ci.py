@@ -380,15 +380,24 @@ process that runs it (`running.tested`), where a CPU task's are the session's (r
 environment moved to lanes.py, which its key did not read, and an edit to it reused a green row)."""
 
 
+EMULATOR = ("tools/nvgpu_lean.json", "tools/nvgpu_lean_run.sh")
+"""What a lane on emulated GPUs runs under beyond a GPU lane's own (`lane_inputs`): the nvgpu-lean bundle
+tools/nvgpu_lean.json pins and the wrapper that runs a lane in it, which names the emulated GPUs
+(NVGPU_LEAN_GPU), so a new pin runs every emulated row again."""
+
+
 def lane_inputs(python: str) -> str:
     """The hash of what a GPU lane's file shares (`gpu_lane`): what every test file's run shares (`shared`),
-    and the modules that set its environment and run it (`GPU_LANE`); and, under a tier's word
+    and the modules that set its environment and run it (`GPU_LANE`); under a tier's word
     (`tier_wire.GPU_TIER`, its caller's), that its files run their gpu-marked tests alone, so a submitted
-    job's run of every test it names is never a tier's row of the same file, nor a tier's a job's."""
+    job's run of every test it names is never a tier's row of the same file, nor a tier's a job's; and on
+    emulated GPUs (NVGPU_LEAN_GPU, which tools/nvgpu_lean_run.sh sets), the emulator (`EMULATOR`)."""
     locks = tuple(map(str, Path("locks").glob("*.txt")))
     own = "".join(code_of(name).hex() for name in GPU_LANE)
     if os.environ.get(tier_wire().GPU_TIER) == "1":
         own += "\0gpu-marked"
+    if os.environ.get("NVGPU_LEAN_GPU"):
+        own += "".join(hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in EMULATOR)
     common = shared(python, locks)
     lane = hashlib.sha256((common + own).encode()).hexdigest()
     run_keys.SHARED_PARTS[lane] = {**run_keys.SHARED_PARTS[common],

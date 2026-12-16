@@ -118,8 +118,10 @@ def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: s
              declared: Mapping[str, Sequence[Declared]], objective) -> tuple[Ranking, ...]:
     """How an evaluation's `scores` rank its state: by each `best` policy, a threshold it misses
     ranking nothing (a NaN), or without one by the `validation` split's loss, else the training
-    loss. A step no evaluation scored ranks nothing, and asks no aggregate. `declared` (each
-    split's metrics) and `objective` read an aggregate's scores (`MetricScores`)."""
+    loss, its best step kept as its model alone (`weights_only`): a resume reads the latest whole
+    states, so the implicit best keeps no second optimizer state beside them. A step no evaluation
+    scored ranks nothing, and asks no aggregate. `declared` (each split's metrics) and `objective`
+    read an aggregate's scores (`MetricScores`)."""
     from dew.checkpoints import Ranking
     from dew.training.evaluation import MetricScores
 
@@ -127,7 +129,7 @@ def rankings(best: Sequence[Best], scores: Mapping[str, float], *, validation: s
         return ()
     if not best:
         name = f"{validation}/loss" if validation is not None else "train/loss"
-        return (Ranking(name, scores[name]),) if name in scores else ()
+        return (Ranking(name, scores[name], weights_only=True),) if name in scores else ()
     ranks = []
     for index, selection in enumerate(best):
         if selection.score is None:

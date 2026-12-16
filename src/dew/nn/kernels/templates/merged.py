@@ -36,20 +36,14 @@ from jax.interpreters import batching, mlir
 from numpy.typing import DTypeLike
 
 from dew import _cache
+from dew._rime import facts as cost
 from dew.algebra import windows
 from dew.nn import programs
 from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    cost,
-    emission,
-    emitted,
-    merged_mosaic,
-    report,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, report
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -399,8 +393,8 @@ def _launch_for_block(launch: MergeLaunch, block: int, target: targets.GpuTarget
             unique = rows * slices * (cols * padded_item + 2 * stacked_item)
             rereads = max(0, (read_bytes - initial_bytes) - unique)
             total_device_bytes = values + stats + initial_bytes + side_bytes + written
-    total = dataclasses.replace(emitted_total, device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
-                                span=float(passes), chains=(*emitted_total.chains, waited, *slots))
+    total = emitted_total.replace(device_bytes=total_device_bytes, l2_bytes=rereads, kernels=1.0,
+                                  span=float(passes), chains=(*emitted_total.chains, waited, *slots))
     return total, launched
 
 

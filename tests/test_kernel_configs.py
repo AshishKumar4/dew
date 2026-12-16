@@ -1578,8 +1578,9 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
     from kernel_compile import _device, compiling_for
     from reference_error import assert_within_roundings
 
+    from dew._rime import facts as cost
     from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     with compiling_for(platform, _device(platform)):
         rates = cost.rates(generation.gpu_target(), device=False)
@@ -1803,8 +1804,7 @@ def _watcher_ended():
 def _compile_held(monkeypatch, until: threading.Event) -> list[bool]:
     """Hold `jax.stages.Lowered.compile` until `until` fires, recording each wait outcome."""
     waited: list[bool] = []
-    # A compile's result is the lowering it stands in for: an object a compile's record keeps as it keeps an
-    # executable (`compiling._CONVOLVING`), the outcome its waits recorded beside it.
+    # A compile's result is the lowering it stands in for, the outcome its waits recorded beside it.
     monkeypatch.setattr(jax.stages.Lowered, "compile",
                         lambda lowered, *a, **kw: (waited.append(until.wait(30)), lowered)[1])
     return waited

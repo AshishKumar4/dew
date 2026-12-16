@@ -3,7 +3,6 @@ fp32 parted decode, and per-generation compile/zero-glue gates."""
 
 import functools
 import math
-from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -15,6 +14,7 @@ from jax.core import ShapedArray
 from reference_error import assert_as_exact, equations
 from test_attention_mosaic import _sd
 
+from dew._rime import facts as cost
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
@@ -23,7 +23,6 @@ from dew.nn.kernels.templates import (
     attention_mosaic,
     attention_mosaic_forward,
     bundles,
-    cost,
     emission,
     merged,
 )
@@ -152,10 +151,12 @@ def test_a_split_launchs_span_is_its_longest_slice():
 
 
 @COMPILES_ON_CPU
-def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device():
+def test_a_b200_decode_step_splits_its_keys_as_its_busiest_multiprocessor_streams_least():
     """A B200's decode step (bf16, B8 K32768 H32/KV8, width 128) prices its slice counts though the B200
-    states no issue interval, among those whose programs fill its multiprocessors: its unpriced fallback
-    split it in 2, 128 programs of 148, and Wave 5 timed that at 336 us against cuDNN's 153."""
+    states no issue interval, among those whose programs fill its multiprocessors, each at the bytes its
+    busiest multiprocessor streams (`cost.launch_seconds`): its unpriced fallback split it in 2, 128 programs
+    of 148, timed at 336 us against cuDNN's 153; priced at the device's whole stream it took 3, 192 programs
+    two to 44 of them, timed at 200 us, where 4, 256 programs two to 108, ran 164 against cuDNN's 147."""
     spans = template.spans(1, 32768, 8, lengths=jnp.full((8,), 32768, jnp.int32))
     query = jnp.zeros((8, 1, 32, 128), jnp.bfloat16)
     key = jax.ShapeDtypeStruct((8, 32768, 8, 128), jnp.bfloat16)
@@ -164,6 +165,7 @@ def test_a_b200_decode_step_splits_its_keys_until_its_programs_fill_the_device()
         work, rows, *_ = attention_decode.planned(query, key, key, spans, template.Hooks())
     (walk,) = work.values()
     assert attention_decode.launch_programs(rows, walk.config) * walk.slices >= processors, walk
+    assert walk.slices == 4, walk
 
 
 @INTERPRETS
@@ -233,9 +235,9 @@ def test_a_decode_step_of_key_lengths_launches_its_walk_and_merge_alone_on_an_h1
                                            accurate=True)
 
     compiled = lowered_for(step, (query, key, key, jax.ShapeDtypeStruct((8,), jnp.int32)), "sm90").compile()
-    proto: Any = hlo.module_proto(compiled.runtime_executable().hlo_modules()[0])
-    (entry,) = [computation for computation in proto.computations
-                if computation.id == proto.entry_computation_id]
+    module = hlo.walk(compiled.runtime_executable().hlo_modules()[0])
+    (entry,) = [computation for computation in module.computations
+                if computation.id == module.entry_computation_id]
     opcodes = [instruction.opcode for instruction in entry.instructions]
     assert opcodes.count("custom-call") == 2 and "fusion" not in opcodes, opcodes
 

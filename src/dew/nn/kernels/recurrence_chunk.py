@@ -503,15 +503,13 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     fused_wide = wide_out if hooks.delta else epilogue
     forms = {"max_segments": max_segments, "scale": scale, "rounded": rounded, "values_gated": values_gated,
              "unit_pairs": unit_pairs, "decay_bound": decay_bound}
-
-    def case_of(product: str, *, decayed: bool = True, **fused) -> PortCase:
-        return port_case(query, key, value, g, beta, state, starts, **forms,
-                         wide=False if fused else fused_wide, bound=hooks.inverse_bound, product=product,
-                         forked=forked, delta=hooks.delta, decayed=hooks.decay != 'none',
-                         decay_grad=decayed, unit_write=values_gated, skip=None if hooks.delta else skip,
-                         firsts=firsts, readout=readout, apart=apart, turns=hooks.turns,
-                         turn=given.get('turn'), transition=transition, reads=reads,
-                         chunk_size=chunk_size, **fused)
+    # The selector and the kernels' rule close over the call's shapes alone (`_shaped`).
+    walking = None if forked is None else forked.carrying(*_shaped(*forked.walked))
+    case_of = functools.partial(
+        _ported_case, hooks, _shaped(query, key, value, g, beta, state, starts, firsts,
+                                     None if hooks.delta else skip, given.get('turn'), reads),
+        dict(forms, wide=fused_wide, forked=walking, unit_write=values_gated, readout=readout, apart=apart,
+             transition=transition, chunk_size=chunk_size, varying=bool(jax.typeof(value).mat.varying)))
 
     def product_kernel(product: str, *, decayed: bool = True, **fused) -> str:
         # A forward's or a training's epilogue in the template's output launch (`fused`: its norm, gate and
@@ -522,13 +520,13 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
     taken = _decided_forward(case_of, only)
 
     def run(kernel, query, key, value, g, beta, skip, state, starts, firsts, turn, correction, across,
-            erase_left, *walked, decayed: bool = True, **fused):
+            erase_left, own_weight, *walked, decayed: bool = True, **fused):
         # Every kernel walks the packed rows, each document from its own memory, its values read once with
         # the skip's (`_read_once`). Without the delta rule the template takes the skip, its values' gradient
         # summed with the recurrence's before it rounds once (`chunk_forward.forward`), not each rounded to
         # the values' dtype apart, which loses the values' gradient the portable math's precision. A template
         # run given an epilogue (`fused`) returns its output normed.
-        carried = None if forked is None else forked.carrying(*walked)
+        carried = None if walking is None else walking.carrying(*walked)
         wide, own = _read_once(value, work)
         # A token's reading update its last laid one (`_laid`), which the portable math alone reads where it
         # walks an unforked, unturned call; every other kernel's output its updates' all.
@@ -555,7 +553,7 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
                                            work=work, apart=apart)
             else:
                 launch = functools.partial(_portable, hooks, chunk_size, scale=scale, dtype=work,
-                                           own=given.get('own') if hooks.own_weight else None,
+                                           own=own_weight,
                                            correction=correction, across=across,
                                            erase_left=erase_left, readout_stride=stride if strided else 1)
             values = own if kernel == 'mosaic_gpu' else wide
@@ -572,7 +570,8 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
         return out.astype(work if fused_wide else operand), final
 
     operands = (query, key, value, g, beta, skip, state, starts, firsts, given.get('turn'), correction,
-                given['value_decay'].astype(work) if hooks.value_decay else None, erase_left)
+                given['value_decay'].astype(work) if hooks.value_decay else None, erase_left,
+                given.get('own') if hooks.own_weight else None)
     walked = () if forked is None else forked.walked
     kernel_of = GATED_DELTA.bound(product_kernel)
     if normed is None:
@@ -585,6 +584,28 @@ def _on_kernels(hooks: recurrence.Hooks, given: dict, laid: tuple, forked, *, er
              and forced(Choice.RMS_NORM) is None)
     return _normed(hooks, normed, kernel_of, run, product_kernel, operands, walked, given['z'],
                    given['weight'], work=work, dtype=dtype, fuses=fuses)
+
+
+def _shaped(*arrays) -> tuple:
+    """Each of `arrays` as its shape, dtype and weak type (`jax.ShapeDtypeStruct`), None as None: what a
+    selector reads of an operand, which a span's identity states (`derivatives._span_key`). Closing over the
+    operands themselves (values of the trace in progress), the kernels' rule's spans were traced again at
+    every call, transform and plan of a recurrence (row 16954)."""
+    return tuple(None if x is None else
+                 jax.ShapeDtypeStruct(x.shape, x.dtype, weak_type=jax.typeof(x).weak_type) for x in arrays)
+
+
+def _ported_case(hooks: recurrence.Hooks, shaped: tuple, options: dict, product: str, *,
+                 decayed: bool = True, **fused) -> "PortCase":
+    """`_on_kernels`' call's case for `product` (`port_case`), from its operands' shapes `shaped` (`_shaped`:
+    `(query, key, value, g, beta, state, starts, firsts, skip, turn, reads)`) and its `options`; an
+    epilogue's (`fused`: its norm, gate and weight) at its output as the operands' own."""
+    query, key, value, g, beta, state, starts, firsts, skip, turn, reads = shaped
+    if fused:
+        options = dict(options, wide=False)
+    return port_case(query, key, value, g, beta, state, starts, bound=hooks.inverse_bound, product=product,
+                     delta=hooks.delta, decayed=hooks.decay != 'none', decay_grad=decayed, skip=skip,
+                     firsts=firsts, turns=hooks.turns, turn=turn, reads=reads, **options, **fused)
 
 
 def _decided_forward(case_of: Callable[..., "PortCase"], only: str | None) -> str | None:
@@ -1534,10 +1555,11 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
               values_gated: bool = False, unit_pairs: bool = False, decay_bound: float | None = None,
               turns: int = 0, turn=None, transition: bool = False, reads=None,
               normed: norms.OutputNorm | None = None, gate=None, weight=None,
-              chunk_size: int = recurrence.CHUNK_SIZE) -> PortCase:
+              chunk_size: int = recurrence.CHUNK_SIZE, varying: bool | None = None) -> PortCase:
     """The case `GATED_DELTA` reads of a call for `product` ('forward', 'training'), of form `delta`/`decayed`
     with `decay_grad` stating whether a gradient reaches the decay (`mainloop.Call.decayed`), bound to the
-    template's implementations (`template_bind`) on the target (`generation`'s)."""
+    template's implementations (`template_bind`) on the target (`generation`'s). Its operands its arrays or
+    their shapes (`_shaped`), whose `varying` (the manual axes its values vary over) is then given."""
     dtype = jnp.dtype(jnp.result_type(query, key, value))
     rounded = chunk_rounding(delta, dtype) if rounded is None else rounded
     call, shards = None, (None, key, value)
@@ -1565,7 +1587,8 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     tpu_rotations = forked_rotations(forked, turns)
     tpu_geom = ssd_kernel_runs(chunk_size, *tpu_widths, 'tpu', dtype=at_least_fp32(dtype),
                                tables=tpu_tables, rotations=tpu_rotations)
-    return PortCase(bound=bound, varying=bool(jax.typeof(value).mat.varying), dtype=dtype,
+    varying = bool(jax.typeof(value).mat.varying) if varying is None else varying
+    return PortCase(bound=bound, varying=varying, dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
                     extent=Extent(shard_value.shape[0], shard_value.shape[1],
                                   starts is not None or firsts is not None),

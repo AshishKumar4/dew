@@ -185,8 +185,9 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
     where the run's own admission refused it; then it counted the weights twice, beside the state and among
     the evaluation's arguments, and refused a GPU the evaluation fitted). A model 1024 wide, its state
     outweighing its step's other bytes: an evaluation of 4 times its step's rows fits where its step does and
-    adds nothing to the need (its weights counted twice, 27 MB more, FS-8710-N-c1ff975583c-4x1024); one of 64
-    times needs more than the step, an average kept on the device among its state, and the need admits it.
+    adds nothing to the need (its weights counted twice, 27 MB more); one of 256 times is scored a training
+    microbatch at a time (`Evaluator.microbatch`), its programs those one of 4 times compiles, and its need
+    theirs.
     With an average the objective keeps (`EMASpec`), the evaluation scores by it: kept on the device, it is
     the state's; kept in host memory
     (`Layout(host=("ema",))`), the evaluation fetches it beside the live variables, new bytes the need admits
@@ -236,15 +237,18 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
                                                            "eval_every": 2})
 
     _, plain = built(None)
-    four = built(4)[1].built.memory
+    fourfold = built(4)[1]
+    four = fourfold.built.memory
     # A host-kept average is fetched beside the state, which may raise the need past the step's.
     assert four == plain.built.memory if average != "host" else four >= plain.built.memory
-    # Scoring 256 batches' rows at a time: past what the fit's returned unstack holds, which a step's build
-    # carries since row 7322 (at 64 its need was the unstack's, the plain build's).
+    # 256 batches' rows, scored a training microbatch at a time: the programs 4 batches' compile, and their
+    # need (before, scored whole, past what the fit's returned unstack holds, which a step's build carries
+    # since row 7322).
     evaluator, evaluating = built(256)
-    evaluations = [evaluating.starts[digest].memory for digest in set(evaluating.starts) - set(plain.starts)]
+    scoring = set(evaluating.starts) - set(plain.starts)
+    evaluations = [evaluating.starts[digest].memory for digest in scoring]
     need = evaluating.built.memory
-    assert evaluations and need is not None and need > plain.built.memory
+    assert evaluations and scoring == set(fourfold.starts) - set(plain.starts) and need == four, (need, four)
     # The run's state as a device holds it, placed apart from any program (the spare frozen leaf among it,
     # which neither the step nor an evaluation reads, so neither holds it among its arguments), and the
     # weights an evaluation scores by that a device holds in its own memory, none of a host-kept average's,
@@ -263,3 +267,23 @@ def test_a_step_built_with_its_evaluations_needs_their_room_beside_the_state_onc
             beside = memory.output - memory.alias + held - among
             room = admitted(stood, memory.argument, beside, memory.temp)
             assert room is not None and room >= 0, (room, memory, held, among)
+
+
+def test_a_step_whose_temporaries_its_partitioned_pool_holds_once_is_admitted(monkeypatch):
+    """A GPU's preallocated pool, spatially partitioned as XLA's default leaves it (its flag stated here, a
+    CPU standing in for an H100), admits a step whose temporaries take three fifths of its limit beside
+    nothing else: its temporaries are held once, as a step runs them (an L4 ran 24 steps at 85% of its pool
+    beside a batch prefetched each step, partitioned or not), and a step past its limit is not admitted."""
+    from model_support import memory_limited_to
+
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.memory import admitted
+
+    monkeypatch.setenv("XLA_FLAGS", " ".join(
+        (os.environ.get("XLA_FLAGS", ""), "--xla_gpu_enable_allocator_spatial_partitioning=true")))
+    limit = 2 ** 30
+    device = jax.devices("cpu")[0]
+    with stand_in_gpus([device], memory_limited_to(limit)):
+        held, past = (admitted([device], 0, 0, temporaries) for temporaries in (limit * 3 // 5, limit + 1))
+    assert held is not None and held >= 0, held
+    assert past is not None and past < 0, past

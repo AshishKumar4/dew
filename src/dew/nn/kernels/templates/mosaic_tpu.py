@@ -29,6 +29,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew._rime.facts import Stated
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     axes,
@@ -45,7 +46,6 @@ from dew.nn.kernels.templates import (
     stores,
     swizzling,
 )
-from dew.nn.kernels.templates.cost import Stated
 
 STAGES = 2
 """The slots a stream's ring holds: a step's blocks arrive while the step before it multiplies (Pallas

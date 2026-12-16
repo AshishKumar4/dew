@@ -27,6 +27,7 @@ from dew.distributed.batches import shard_batch
 from dew.distributed.placement import Layout, MeshSpec
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import REMAT_POLICIES
+from dew.nn.residuals import MLP_RESIDUALS, Residual
 from dew.nn.sharding import pipeline_microbatches
 from dew.objectives.base import Step, model_rngs
 from dew.objectives.lm import LMObjective
@@ -327,6 +328,42 @@ def test_a_rungs_recomputed_names_key_the_traces_that_read_them():
         with recomputing(names, retained=retained):
             read(jnp.ones(()))
     assert traced == [(True, ()), (False, ()), (False, (Residual.CONV,))], traced
+
+
+CONTEXT_RUNGS = sorted(name for name, policy in REMAT_POLICIES.items() if Residual.CONTEXT in policy.save)
+"""The rungs keeping a mixer's output (`Residual.CONTEXT`): attention's context, a recurrence's scan."""
+
+
+@pytest.mark.parametrize("rung", CONTEXT_RUNGS)
+def test_a_rung_keeping_its_attentions_context_replays_none_of_its_attention(rung):
+    """A block's rung keeping its attention's context keeps what the attention's kernel route kept beside its
+    output for its backward (`Residual.ATTENTION_KEPT`: its softmax's peaks and totals, a few floats a
+    query), so the backward reads the attention's forward as it ran: a step under it multiplies fewer
+    products than one under its twin keeping no context, which replays the attention's whole forward to
+    recover them, and where it keeps every product's output besides, as many as the step recomputing
+    nothing."""
+    from model_support import attending
+
+    from dew.nn.programs import equations
+
+    saved = set(REMAT_POLICIES[rung].save)
+    twin = next(name for name, policy in REMAT_POLICIES.items()
+                if set(policy.save) == saved - {Residual.CONTEXT, Residual.ATTENTION_KEPT})
+    ids = batch()["text"]
+
+    @attending("template")
+    def products(remat) -> int:
+        model = model_for("dense", remat=remat, dropout_rate=0.0)
+        variables = nn.unbox(model.init(jax.random.key(0), ids))
+
+        def loss(params):
+            return jnp.mean(model.apply({**variables, "params": params}, ids, train=True))
+        traced = jax.make_jaxpr(jax.grad(loss))(variables["params"])
+        return sum(eqn.primitive.name == "dot_general" for eqn in equations(traced.jaxpr))
+
+    assert products(rung) < products(twin), (rung, twin)
+    if saved >= set(MLP_RESIDUALS):
+        assert products(rung) == products(None), rung
 
 
 def assert_policy_trains_the_same_model_as_full(policy, scan, *, conditioning=None):

@@ -164,7 +164,7 @@ def _carry_priced(region: terms.Region, schedule) -> DagCostModel[Priced]:
         if any(isinstance(operand, Term) and cost.fact_holds(graph, reads, operand, "reads", held)
                for operand in operands):
             # of it, its span at least the loop's one iteration, priced at that loop's step (`Priced`).
-            return Priced(cost.Seconds(dataclasses.replace(work, span=max(work.span, 1.0)), schedule), none)
+            return Priced(cost.Seconds(work.replace(span=max(work.span, 1.0)), schedule), none)
         return Priced(none, cost.Seconds(work, schedule))
 
     return DagCostModel(marginal_cost=marginal, identity=Priced(none, none))

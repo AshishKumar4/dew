@@ -186,13 +186,6 @@ def _calls() -> dict[str, _Call]:
 PALLAS = ("triton", "mosaic_gpu", "mosaic_tpu")
 """The kinds of custom call a Pallas kernel lowers to, whose work is the cost the kernel states."""
 
-_STATED = re.compile(r'cost_estimate_json\s*=\s*"((?:[^"\\]|\\.)*)"')
-"""A Mosaic GPU kernel's own cost as its call's backend config states it (`cost_estimate_json`), its quotes
-and other bytes escaped as an MLIR string writes them (`\\22`)."""
-
-_STATED_TPU = re.compile(r'cost_estimate\\?"\s*:\s*\{[^}]*?\bflops\\?"\s*:\s*(\d+)')
-"""A Mosaic TPU kernel's own FLOPs as its call's JSON config states them (`cost_estimate`)."""
-
 
 @dataclass(frozen=True)
 class _Convolution:
@@ -286,7 +279,7 @@ def hlo_module(source: str | Iterable[str] | jax.stages.Compiled):
     """The HLO module `source` holds: a compiled executable's optimized one (its first, as JAX's own
     `Compiled.as_text` prints it), or one written as text (an XLA dump, whole or as its lines; a module a
     test writes), read by XLA's own parser (`dew.telemetry.hlo.module_from_text`). None for an executable
-    that holds no module or one beyond the 2 GiB XLA serializes (`hlo.compiled_modules`)."""
+    that holds no module (`hlo.compiled_modules`)."""
     if isinstance(source, jax.stages.Compiled):
         modules = hlo.compiled_modules(source)
         return modules[0] if modules else None
@@ -317,8 +310,8 @@ def _traced(names: dict[tuple[str, str, int], Traced], metadata) -> tuple[Traced
     return (found,)
 
 
-def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, described: bool = True
-          ) -> tuple[dict[str, _Computation], str | None]:
+def _read(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled, *,
+          described: bool = True) -> tuple[dict[str, _Computation], str | None]:
     """The module's computations, and the name of its entry computation (`hlo_module`), each instruction
     read through XLA's own schema (`dew.telemetry.hlo.instructions`), keeping the facts the counts read: of
     its metadata, which is most of a module, only its traced name. No computations for an executable that
@@ -326,8 +319,10 @@ def _read(source: str | Iterable[str] | bytes | jax.stages.Compiled, *, describe
     instruction beside its work: no traced name, no result's buffers, groups or types, and a backend
     config and frontend attributes only where it reads them (a custom call's, a loop's), which a module of
     many fusions reads again for each of its instructions (row 13739: 286,407 instructions, 10 s a
-    count). A module's serialization (`HloModuleProto` bytes, as a record keeps it) is read as it is."""
-    module = source if isinstance(source, bytes) else hlo_module(source)
+    count). A module read (`hlo.walk`), or its serialization (`HloModuleProto` bytes, as a record keeps
+    it), is read as it is."""
+    held = source if isinstance(source, (bytes, hlo.Module)) else hlo_module(source)
+    module = None if held is None else hlo.walk(held)
     computations: dict[str, _Computation] = {}
     names: dict[tuple[str, str, int], Traced] = {}
     entry = None
@@ -616,7 +611,8 @@ def reported_instruction(expression: str) -> Reported | None:
     return Reported(found.group('op'), target.group(1) if target else '')
 
 
-def hlo_instructions(source: str | Iterable[str] | bytes | jax.stages.Compiled) -> dict[str, HloInstruction]:
+def hlo_instructions(source: str | Iterable[str] | bytes | hlo.Module | jax.stages.Compiled
+                     ) -> dict[str, HloInstruction]:
     """Every instruction of the module `source` holds (`hlo_module`: a compiled executable's, or an XLA dump's
     after-optimizations HLO, whole or as its lines) by name, read as the FLOP count reads it
     (`hlo_flops`). Each computation's body is gathered once, so the fusions that call one share its
@@ -718,7 +714,7 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
         # A Pallas kernel's work is the hardware's it states, the model's share where it declares one
         # (`MODEL_FLOPS`), at most its data's where it declares its statement the most (`BOUNDED`), and
         # unsized where it declares it its common walk's alone (`UNSIZED`).
-        hardware = _stated_flops(instruction.config)
+        hardware = _stated_flops(instruction.config, call.kind)
         if hardware is None or instruction.frontend.get(UNSIZED) == "1":
             return None
         declared = instruction.frontend.get(MODEL_FLOPS)
@@ -780,16 +776,19 @@ def _library_flops(call: _Call, instruction: _Instruction,
     return None
 
 
-def _stated_flops(config: str) -> float | None:
-    """The FLOPs a Pallas kernel's call states in its backend config (`_STATED`, `_STATED_TPU`), None where
-    it states none."""
-    if found := _STATED_TPU.search(config):
-        return float(found.group(1))
-    found = _STATED.search(config)
-    if found is None:
-        return None
-    text = re.sub(r'\\([0-9A-Fa-f]{2})', lambda escaped: chr(int(escaped.group(1), 16)), found.group(1))
-    flops = json.loads(text.replace('\\"', '"')).get('flops')
+def _stated_flops(config: str, kind: str) -> float | None:
+    """The FLOPs a Pallas kernel's call of `kind` states in its backend config as stored, None where it states
+    none: Mosaic TPU's JSON (`custom_call_config`'s `cost_estimate`), or a GPU kind's attribute dictionary
+    as XLA prints it, read as the lowered call's (`lowered.stated_flops`)."""
+    if kind == 'mosaic_tpu':
+        flops = json.loads(config)['custom_call_config'].get('cost_estimate', {}).get('flops')
+    else:
+        from jax.extend.mlir import ir
+
+        from dew.nn.kernels import lowered
+
+        with ir.Context():
+            flops = lowered.stated_flops(ir.DictAttr(ir.Attribute.parse(config)))
     return None if flops is None else float(flops)
 
 
@@ -1377,7 +1376,7 @@ def collective_overlap(source: str | Iterable[str] | jax.stages.Compiled) -> tup
     parsed = hlo_module(source)
     if parsed is None:
         return ()
-    module = parsed.as_serialized_hlo_module_proto()
+    module = hlo.walk(parsed)
     instructions = list(hlo.instructions(module))
     ops = _opcodes(instructions)
     roots = {op.computation: op.name for op in instructions if op.root}

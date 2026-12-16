@@ -55,6 +55,7 @@ from dew.nn.programs import (
     positionwise,
     reduction,
     scan_body,
+    scan_counts,
     scatter,
 )
 
@@ -1202,16 +1203,6 @@ def _spread(value: Held, shape: tuple[int, ...]) -> np.ndarray:
     return np.broadcast_to(along, shape).copy()
 
 
-def _scan_groups(eqn: core.JaxprEqn) -> tuple[int, int]:
-    """A scan's constant and carried inputs' counts: its parameters', or, where it states its inputs'
-    and outputs' groups (`ft_in`, `ft_out`), theirs."""
-    params = eqn.params
-    if "num_consts" in params:
-        return params["num_consts"], params["num_carry"]
-    consts, carried, _ = (len(group) for group in params["ft_in"].elts)
-    return consts, carried
-
-
 def _joined(held: Reads | None, found: Reads | None) -> Reads | None:
     """The reads of a loop's carried value over two passes: each entry the join of both."""
     if held is None or found is None:
@@ -1247,7 +1238,7 @@ def _scan(walk: _Walk, eqn, given, operands) -> list[Held]:
     order, each step's output reading its carry, which holds its initial state's reads and every earlier
     step's, and that step's inputs; over any other axis, its body walked until its carried reads settle."""
     params = eqn.params
-    consts, carries = _scan_groups(eqn)
+    consts, carries = scan_counts(eqn)
     body = scan_body(eqn).jaxpr
     fixed, carried = list(given[:consts]), list(given[consts:consts + carries])
     xs = list(given[consts + carries:])

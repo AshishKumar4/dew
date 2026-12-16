@@ -9,6 +9,9 @@ on:
       - .python-version
       - pyproject.toml
       - tools/armada/fixtures.epoch
+      - rust/**
+      - rust-toolchain.toml
+      - tools/build_rust.sh
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -133,7 +136,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash
@@ -142,7 +145,7 @@ jobs:
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
 
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
@@ -642,7 +645,7 @@ jobs:
         if: hashFiles('rust/**') != ''
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
       - id: pythons
         name: Choose the shard's Pythons
         env:

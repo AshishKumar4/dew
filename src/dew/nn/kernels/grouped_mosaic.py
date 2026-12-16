@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, ClassVar
 import jax
 import jax.numpy as jnp
 
+from dew._rime.op_work import eight
 from dew.nn.kernels.templates import axes
 
 from . import generation, targets, tuning
@@ -21,10 +22,11 @@ from .grouped_launch import INTERPRETED, _GroupedLaunch, _product_sides, walked_
 from .templates import copies
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
-from .templates.product_modes import eight
 
 if TYPE_CHECKING:
-    from .templates import cost, mosaic, resources, tail as tail_of
+    from dew._rime import facts as cost
+
+    from .templates import mosaic, resources, tail as tail_of
     from .templates.gemm import allocations, derivation, pricing
 
 
@@ -60,10 +62,11 @@ def _hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | No
 
 def _counted_hook_work(hooks: Hooks, name: str, family: mosaic.Family) -> cost.Work | None:
     """`_hook_work`'s count."""
+    from dew._rime import facts as cost
     from dew.nn import programs
 
     from .grouped_launch import epilogue_extent, hook_operands
-    from .templates import cost, emission
+    from .templates import emission
     from .templates.gemm.hooks import hook_forms
     from .templates.gemm.locality import tile_callable
     from .templates.hooks import TRACED_TILE
@@ -126,7 +129,8 @@ def _stored_bytes(ba, rows: int, width: int) -> float:
     (`pricing.Walk.priced`'s `stored`): its outputs' as stored (`quantized.output_bytes`), and its epilogue
     operands' bytes over the output's elements (an [rows, columns] operand's an element, a column vector's
     a row's share)."""
-    from .templates import cost
+    from dew._rime import facts as cost
+
     from .templates.gemm import quantized
 
     return (quantized.output_bytes(_stored_dtypes(ba), ba.arguments['hooks'].out_forms)
@@ -1758,7 +1762,8 @@ class MosaicGmm(_Mosaic):
         gated residual's up product (a low-rank gate's 256 columns), its silu formed in a prologue, formed it
         again for each of its 128 column tiles at 64 columns a tile: bound by its special functions, 920 us a
         launch on an H100, where the walk priced none of them."""
-        from .templates import cost
+        from dew._rime import facts as cost
+
         from .templates.gemm.locality import effective_hooks
 
         hooks = effective_hooks(ba)

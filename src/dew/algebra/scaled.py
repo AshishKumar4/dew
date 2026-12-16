@@ -36,6 +36,7 @@ from jax._src import dispatch
 from jax.extend import core
 from jax.interpreters import batching, mlir
 
+from dew import _facts
 from dew.algebra.forms import Refused
 from dew.nn import float_bits
 from dew.nn.float_bits import exact_power2
@@ -216,9 +217,10 @@ def _alike(value: Callable) -> Callable:
     `dew.nn.sharding`'s, as every value's that varies alike (`varied_alike`, row 10571)."""
     def computed(*operands, **params):
         held = varied_alike(operands)
-        # Lowering is deferred past a caller's local x64 context; the staged operand types still hold it.
+        # Lowering is deferred past a caller's local x64 context; the staged operand types still hold it. The
+        # x64 answers read within are the block's own (`_facts.answering`), never its caller's.
         if not jax.config.x64_enabled and any(x.dtype == jnp.float64 for x in held):
-            with jax.enable_x64():
+            with _facts.answering(_facts.x64), jax.enable_x64():
                 return value(*held, **params)
         return value(*held, **params)
     return computed

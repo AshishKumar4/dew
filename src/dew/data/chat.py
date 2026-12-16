@@ -36,7 +36,7 @@ import dataclasses
 import functools
 import inspect
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
@@ -542,7 +542,9 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
     its own content (where a render with that content stood in for, `CONTENT`, agrees with the whole
     again to its end), at the second of the whole's special tokens (`_Tokenized`'s anchors) before the
     next message's content (where a render with that content stood in for first differs), the first
-    closing the turn; a template that writes fewer between them refuses it still.
+    closing the turn; a template that writes fewer between them refuses it still. A run of consecutive
+    tool messages a template orders its own way (Qwen 4's sorts them by `tool_call_id`) is one span of tool
+    tokens, each of its members held to read in the render (`_tool_run_end`).
 
     Through a fast tokenizer's own Jinja template (`_templated`), the whole render is tokenized once
     and a prefix's render only from the last special token it shares with the whole
@@ -592,26 +594,42 @@ def render_conversation(tokenizer: PreTrainedTokenizerBase, conversation: Conver
                 raise
             return whole.ids_of(whole.text[:between[1]])
 
+    def rendered(member: int) -> bool:
+        # Whether the whole's render reads message `member`: it changes where a content not its own (a
+        # string for a structured one too) stands in for the member's.
+        marker = CONTENT if rows[member].get("content") != CONTENT else CONTENT * 2
+        stood = [*rows[:member], {**rows[member], "content": marker}, *rows[member + 1:]]
+        if whole is None:
+            return _token_ids(tokenizer, stood, tools, generation_prompt=False, where=where,
+                              thinking=thinking) != full
+        return _rendered(tokenizer, stood, tools, generation_prompt=False, where=where, thinking=thinking,
+                         tokenize=False) != whole.text
+
     whole = _Tokenized(tokenizer, text(len(rows), prompt=False)) if _templated(tokenizer) else None
     full = ids_of(len(rows), prompt=False).tail if whole is None else whole.ids
     roles = np.zeros(len(full), np.int8)
-    agreed = 0
-    for index, message in enumerate(conversation.messages):
-        following = turn(index)
-        if message.role is Role.ASSISTANT:
+    agreed = index = 0
+    messages = conversation.messages
+    while index < len(messages):
+        message, last = messages[index], index
+        if message.role is Role.TOOL:
+            while last + 1 < len(messages) and messages[last + 1].role is Role.TOOL:
+                last += 1
+            start, end = agreed, _tool_run_end(full, turn, rendered, index, last, agreed, where)
+        elif message.role is Role.ASSISTANT:
             if index == 0:
                 raise ValueError(
                     f"{where}: the first message is an assistant turn, so its "
                     "opening header cannot be separated from its completion "
                     "through the template; start the conversation with a system "
                     "or user message")
-            start, end = _completion_span(full, ids_of(index, prompt=True), following, agreed,
+            start, end = _completion_span(full, ids_of(index, prompt=True), turn(index), agreed,
                                           index, where)
         else:
             start = agreed
-            end = _turn_end(full, following, agreed, message.role, index, where)
+            end = _turn_end(full, turn(index), agreed, message.role, index, where)
         roles[start:end] = message.role.value
-        agreed = end
+        agreed, index = end, last + 1
     return np.asarray(full, np.int32), roles
 
 
@@ -760,6 +778,31 @@ def _turn_end(full: Sequence[int], following: _Ids, agreed: int, role: Role,
         raise ValueError(
             f"tokenizer {where!r} renders message {index} ({role.name.lower()}) "
             "to no tokens; the template does not read this role or content")
+    return end
+
+
+def _tool_run_end(full: Sequence[int], turn: Callable[[int], _Ids], rendered: Callable[[int], bool],
+                  first: int, last: int, agreed: int, where: str) -> int:
+    """Where a run of consecutive tool messages, `first` to `last`, ends in `full` (`render_conversation`):
+    each member's turn where each agrees with the whole further than the one before it; else, its template
+    ordering the run its own way (Qwen 4's sorts consecutive tool responses by their `tool_call_id`, so a
+    member's prefix renders the run apart from the whole), the whole run's end (`_turn_end` of its last),
+    every member of it held to read in the whole's render (`rendered`), as each turn is held to render some
+    tokens of its own. A lone tool message is any turn (`_turn_end`)."""
+    reached = agreed
+    for member in range(first, last + 1):
+        if (end := turn(member).agreeing(full)) <= reached:
+            break
+        reached = end
+    else:
+        return reached
+    if first == last:
+        return _turn_end(full, turn(first), agreed, Role.TOOL, first, where)
+    end = _turn_end(full, turn(last), agreed, Role.TOOL, last, where)
+    dropped = next((member for member in range(first, last + 1) if not rendered(member)), None)
+    if dropped is not None:
+        raise ValueError(f"tokenizer {where!r} renders message {dropped} (tool) to no tokens; the template "
+                         "does not read this role or content")
     return end
 
 

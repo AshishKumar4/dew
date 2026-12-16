@@ -212,6 +212,24 @@ def biased_without_mass(q, k, v):
     return jax.nn.dot_product_attention(q, k, v, bias=massless_bias(q, k), implementation="xla")
 
 
+def test_a_scan_transposed_from_a_reverse_one_reads_as_written_under_the_pass():
+    """A scan JAX transposes from a reverse one declares its operands as one tree, no tuple of groups
+    (`FTPyTree`): the pass reads its groups by their counts (`programs.scan_counts`), never a tuple's
+    elements, and the pullback computes as written."""
+    from dew import algebra
+
+    def loss(carry, xs):
+        final, ys = jax.lax.scan(lambda carry, x: (0.5 * carry + x, carry), carry, xs, reverse=True)
+        return jnp.sum(final) + jnp.sum(ys * ys)
+
+    stepped = jax.grad(loss, argnums=(0, 1))
+    operands = (jnp.full((2,), 2.0, jnp.float32), jnp.arange(6.0, dtype=jnp.float32).reshape(3, 2))
+    with generation.assumed("sm90"):
+        made = jax.jit(algebra.rewritten(stepped, kernels=True))(*operands)
+    for each, written in zip(made, jax.jit(stepped)(*operands), strict=True):
+        np.testing.assert_array_equal(np.asarray(each), np.asarray(written))
+
+
 def test_a_plain_programs_row_of_no_mass_reads_as_written_under_the_pass():
     """A row a bias makes -inf at every key is written as Dew's call on an H100 naming the template, and reads
     NaN exactly where the program does (row 14116)."""
