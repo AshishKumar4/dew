@@ -339,3 +339,50 @@ def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_ru
     with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
         resumed.set_state(earlier)
     assert "rules.balance" in refused.value.differs, refused.value.differs
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["global", "elastic"])
+def test_a_ramped_balanced_read_resumes_inside_a_batch_only_over_the_row_shards_that_dealt_it(elastic):
+    """A balanced read ramped from 4 records a step to its batch of 8 (`Ramp`), whose first steps each read
+    half a batch its balance dealt over the reader's row shards: saved inside that batch, it resumes into
+    the rows the uninterrupted read gives over the same row shards, and over others it is refused naming the
+    topology (`topology.balance`), which deal the rest of that batch's rows otherwise; saved at a batch's
+    end, it resumes over other row shards into the rows of the steps the uninterrupted read gives, a step's
+    rows one set over any (`dew.data.ramp.RampedStream`)."""
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(5).integers(1, 9, 32)
+    balance = WorkBalance(steps=1)
+    if elastic:
+        records = [{"index": np.asarray(index), "length": np.asarray(length)}
+                   for index, length in enumerate(lengths)]
+        data = compile((Pipeline(Memory(records)).repeat().filter(kept).map(texted).batch(8, balance=balance)
+                        .elastic()), loading=READ)
+    else:
+        data = compile(Memory(rows(32, lengths)).batch(8, balance=balance), read="indexed", loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+    one, two = DataPartition(), DataPartition(row_multiple=2)
+
+    def given(stream, count):
+        return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
+
+    with contextlib.closing(train(one)) as stream:
+        whole = given(stream, 5)
+    assert [len(step) for step in whole] == [4, 4, 8, 8, 8], whole
+    for at in (1, 2):
+        with contextlib.closing(train(one)) as saving:
+            assert given(saving, at) == whole[:at]
+            state = saving.get_state()
+        with contextlib.closing(train(one)) as resumed:
+            resumed.set_state(state)
+            assert given(resumed, 5 - at) == whole[at:], at
+        with contextlib.closing(train(two)) as other:
+            if at == 1:
+                with pytest.raises(PlanChanged) as refused:
+                    other.set_state(state)
+                assert "topology.balance" in refused.value.differs, refused.value.differs
+            else:
+                other.set_state(state)
+                assert [sorted(step) for step in given(other, 3)] == [sorted(step) for step in whole[2:]]
