@@ -680,6 +680,10 @@ def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool):
                                                                renamed=renamed) for field in fields})
     if isinstance(node, Mapping):
         tabled = any(rowed.fullmatch(str(key)) for key in node)
+        # A memory's tables by their knots, whether its rows name them by knot or by place among the reached.
+        rates = sorted(int(found[2]) for key in node if (found := rowed.fullmatch(str(key)))
+                       and found[1] == "update_rate")
+        by_knot = rates == list(held)
         out = {}
         for key, value in node.items():
             found = rowed.fullmatch(str(key))
@@ -691,13 +695,13 @@ def _every_knot(node, held: tuple[int, ...], knots: int, *, renamed: bool):
                     out[key] = _every_knot(value, held, knots, renamed=renamed)
                 continue
             name, row, lane = found.groups()
-            knot = held[int(row)] if name == "query" else int(row)
+            knot = int(row) if by_knot and name != "query" else held[int(row)]
             out[f"{earlier.get(name, name)}_{knot}{lane or ''}"] = value
             missing = [each for each in range(knots) if each not in held]
             if knot == 0 and name != "update_mix":
                 out.update({f"{earlier.get(name, name)}_{each}": value + 7 for each in missing})
-            if name == "update_mix" and not renamed and int(row) == max(held):
-                out.update({f"mix_bias_{each}{lane}": value for each in missing + [0]})
+            if name == "update_mix" and not renamed and knot == max(held):
+                out.update({f"mix_bias_{each}{lane}": value for each in [*missing, 0]})
         return out
     if isinstance(node, tuple):
         children = [_every_knot(child, held, knots, renamed=renamed) for child in node]
