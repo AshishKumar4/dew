@@ -680,6 +680,40 @@ def _persisted_expected(x, w, rows: int) -> np.ndarray:
 
 
 @COMPILES_ON_CPU
+def test_a_stored_tile_waits_for_its_reads_alone_and_a_kept_or_reduced_one_for_its_writes():
+    """A tile stored through shared memory by TMA (`stores.stored`), compiled for a compile-only B200: its
+    last copy waited for its reads of shared memory alone, no L1 invalidate after it (`CCTL.IVALL`, which a
+    full wait issued on every consumer's store and took 1.5% to 7% of a B200's warp stalls in the recurrence
+    launches); a tile kept for the program's own loads (`Family.kept`, its proxy fence in
+    `RingFamily.visible`) or one a reduction adds into next (`store_wait`'s `landed`: a recurrence backward's
+    first step's sums, which its later steps add into) still waits for its writes, the invalidate with it."""
+    from dew.nn.kernels.templates import assembled, mosaic_sm100, sass, stores, swizzling
+
+    tile = jax.ShapeDtypeStruct((64, 128), jnp.bfloat16)
+    staging = plgpu.SMEM(tile.shape, tile.dtype, transforms=swizzling.swizzle_transforms(tile.dtype, 128))
+
+    def invalidates(after: str) -> int:
+        def body(o_ref, smem):
+            value = plgpu.layout_cast(jnp.full(tile.shape, 1.0, tile.dtype), plgpu.Layout.WGMMA)
+            if after == "kept":
+                mosaic_sm100.RINGS.kept([value], [o_ref], interpret=False, smem=smem)
+                return
+            stores.stored([value], [o_ref], smem=smem)
+            if after == "reduced":
+                mosaic_sm100.RINGS.store_wait(0, landed=True)
+
+        launch = plgpu.kernel(body, out_type=tile, scratch_types=[staging])
+        executable = lowered_for(launch, (), "sm100").compile()
+        elf = next(binary for entry, binary in assembled.carried_entries(assembled.executable_thunks(
+            executable)) if entry.kind == "mosaic_gpu")
+        listing = sass.sass_listing(elf)
+        assert listing is not None
+        return listing.count("CCTL.IVALL")
+
+    assert invalidates("stored") == 0 < min(invalidates("kept"), invalidates("reduced"))
+
+
+@COMPILES_ON_CPU
 def test_a_kernel_derives_its_registers_and_stage_depth_on_its_target():
     """Ask a Hopper planner for an Ampere plan and conversely. Vary residency to a boundary
     at which increasing the ring depth displaces a program."""
