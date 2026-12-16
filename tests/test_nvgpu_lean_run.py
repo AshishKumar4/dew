@@ -4,6 +4,8 @@ lacks it."""
 
 import base64
 import hashlib
+import importlib.metadata
+import importlib.util
 import io
 import os
 import shutil
@@ -61,7 +63,8 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
     site, = env.glob("lib/python*/site-packages")
     for name in distributions:
         installed(site, name, "1")
-    shutil.copy(Path(__file__).parents[1] / "tools/nvgpu_lean_run.sh", tools)
+    for tool in ("nvgpu_lean_run.sh", "nvgpu_lean_cudnn.py"):
+        shutil.copy(Path(__file__).parents[1] / "tools" / tool, tools)
     neighbours = "absl-py==2.5.1 \\\n    --hash=sha256:00\n", "numpy==2.3.0 \\\n    --hash=sha256:11\n"
     for major in (12, 13):
         (locks / f"cuda{major}.txt").write_text(
@@ -278,21 +281,37 @@ def test_a_cudnn_whose_linked_engines_are_another_wheels_is_not_the_plugins(tmp_
     given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
 
 
-def test_a_carried_cudnn_is_hashed_once_for_its_files_as_they_stand(tmp_path):
-    """A launch over the install a launch before found whole reads none of its libraries (row 17167: every
-    launch hashed each of them): it holds them by their stamp, even where an engine's bytes changed under the
-    same size, modification time and inode, which no install leaves; an engine written over is hashed again,
-    and a cuda12 one there is not the plugin's."""
+def test_a_carried_cudnn_written_over_in_place_is_hashed_again_and_refused(tmp_path):
+    """A launch after one that found the cuda13 install whole, an engine since written over in place with the
+    cuda12 wheel's bytes, its size and modification time kept (as a sync keeping times leaves it), hashes the
+    install again: the write changed the engine's change time, and the cuda13 wheel is installed."""
     def populate(site):
         installed(site, "jax-cuda13-plugin", "1")
         installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
 
-    preload = loaded(tmp_path, populate)[1]
+    loaded(tmp_path, populate)
     site, = (tmp_path / "env").glob("lib/python*/site-packages")
     engines, before = site / ENGINES, (site / ENGINES).stat()
     with engines.open("r+b") as file:
         file.write(b"nvidia-cudnn-cu12\n")
     os.utime(engines, ns=(before.st_atime_ns, before.st_mtime_ns))
-    assert loaded(tmp_path, lambda site: None)[1] == preload and not (tmp_path / "uv.log").exists()
-    engines.write_bytes(b"nvidia-cudnn-cu12\n")
     given_its_own(tmp_path, *loaded(tmp_path, lambda site: None)[:2], 13)
+
+
+def test_a_launch_over_an_unchanged_cudnn_reads_none_of_its_libraries(tmp_path, monkeypatch):
+    """The install a launch found whole is held by its stamp after (row 17167: every launch hashed each
+    library of an unchanged install): the next launch over the same files reads none of them."""
+    spec = importlib.util.spec_from_file_location(
+        "nvgpu_lean_cudnn", Path(__file__).parents[1] / "tools/nvgpu_lean_cudnn.py")
+    cudnn = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cudnn)
+    site = tmp_path / "site"
+    installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
+    dist, = importlib.metadata.distributions(path=[str(site)])
+    read, hashed = [], cudnn.sha256
+    monkeypatch.setattr(cudnn, "STAMPS", tmp_path / "stamps")
+    monkeypatch.setattr(cudnn, "sha256", lambda path: read.append(path.name) or hashed(path))
+    lib = site / "nvidia/cudnn/lib"
+    assert cudnn.owns(dist, lib) and sorted(read) == sorted(Path(file).name for file in (LIB, ENGINES))
+    read.clear()
+    assert cudnn.owns(dist, lib) and read == []
