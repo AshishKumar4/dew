@@ -6,6 +6,7 @@
 //! overwrite native driver captures or widen portable launch limits.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use crate::catalog::target_by_sku;
 use crate::{FactsError, ProvenanceKind};
@@ -265,7 +266,7 @@ pub struct NvgpuFactRow {
 pub struct NvgpuLeanFacts {
     pub part: String,
     pub target_isa: Option<String>,
-    pub sms: Option<i64>,
+    pub sms: Option<NonZeroU32>,
     pub smsps: Option<i64>,
     pub clock_mhz: Option<f64>,
     pub smem_per_cta_max: Option<i64>,
@@ -307,7 +308,16 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         .and_then(JsonVal::as_str)
         .unwrap_or("")
         .to_string();
-    let sms = obj.get("sms").and_then(JsonVal::as_f64).map(|v| v as i64);
+    let sms = obj
+        .get("sms")
+        .and_then(JsonVal::as_f64)
+        .map(|v| {
+            (v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&v))
+                .then(|| v as u32)
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| FactsError::InvalidJson(format!("sms {v} is not a positive count")))
+        })
+        .transpose()?;
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
     let clock_mhz = obj.get("clockMHz").and_then(JsonVal::as_f64);
 
@@ -545,8 +555,8 @@ pub fn reconcile_facts_json(
     {
         conflicts.push(FactConflict {
             field: "sms".into(),
-            json_value: json_sms as f64,
-            catalog_value: cat_sms as f64,
+            json_value: f64::from(json_sms.get()),
+            catalog_value: f64::from(cat_sms.get()),
             measured_on: None,
             reason: "SM count differs between simulator JSON and catalog".into(),
         });

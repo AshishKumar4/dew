@@ -5,6 +5,8 @@
 //! consumers via `dew._rime.facts` (retiring `templates/cost.py`, `operation_work.py`,
 //! `product_modes.py`, and `algebra/cost.py` pricing duplication).
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use crate::FactsError;
 use crate::catalog::TargetSpec;
 
@@ -589,7 +591,7 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
         clock
     } else {
         match (clock, target.multiprocessors) {
-            (Some(c), Some(m)) if c != 0.0 && m != 0 => Some(c * (m as f64)),
+            (Some(c), Some(m)) if c != 0.0 => Some(c * f64::from(m.get())),
             _ => None,
         }
     };
@@ -700,10 +702,7 @@ pub fn core_rates(target: &TargetSpec) -> Rates {
         return at;
     }
     if let Some(whole) = rates(target, true).device {
-        let sms = match target.multiprocessors {
-            Some(m) if m != 0 => m as f64,
-            _ => 1.0,
-        };
+        let sms = target.multiprocessors.map_or(1.0, |m| f64::from(m.get()));
         at.device = Some(whole / sms);
     }
     at
@@ -964,57 +963,78 @@ pub fn seconds(work: &Work, target: &TargetSpec) -> f64 {
     worked + work.kernels * launch
 }
 
-pub const fn wave(multiprocessors: Option<i64>, resident: i64) -> i64 {
-    let sms = match multiprocessors {
-        Some(m) if m != 0 => m,
-        _ => 1,
-    };
-    let res = if resident > 1 { resident } else { 1 };
-    sms * res
+/// `count`, or one where it is below one, as the nonzero count a divisor takes.
+const fn at_least_one(count: i64) -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(if count > 1 { count.unsigned_abs() - 1 } else { 0 })
 }
 
-pub const fn spread(programs: i64, over: i64) -> i64 {
-    if programs >= 0 {
-        (programs + over - 1) / over
-    } else {
-        programs / over
+/// The programs one wave of a launch holds: `resident` programs (at least one) on each of the
+/// target's multiprocessors (one where it states none), saturating at `u64::MAX`.
+pub fn wave(multiprocessors: Option<NonZeroU32>, resident: i64) -> NonZeroU64 {
+    let held = at_least_one(resident);
+    match multiprocessors {
+        Some(sms) => held.saturating_mul(NonZeroU64::from(sms)),
+        None => held,
     }
 }
 
-pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64, fewest: i64) -> i64 {
-    let start = fewest.max(1);
-    let mut best_count = start;
-    let mut best_cost = spread(programs * start, wave_size) * spread(blocks, start);
-    for count in (start + 1)..=blocks {
-        let cost = spread(programs * count, wave_size) * spread(blocks, count);
-        if cost < best_cost {
-            best_cost = cost;
+/// `⌈programs / over⌉`, exact for every `programs`: the quotient never exceeds `programs`'s
+/// magnitude (or one), so it is computed in `i128` and returned without loss.
+pub const fn spread(programs: i64, over: NonZeroU64) -> i64 {
+    let whole = programs as i128 / over.get() as i128;
+    let rest = programs as i128 % over.get() as i128;
+    (if rest > 0 { whole + 1 } else { whole }) as i64
+}
+
+/// The waves `count` splits of `programs` take, times each split's blocks: the price
+/// `waved_spans` minimises, saturating at `i64::MAX`.
+fn spans_price(blocks: i64, programs: i64, wave_size: NonZeroU64, count: NonZeroU64) -> i64 {
+    let split = count.get() as i64;
+    spread(programs.saturating_mul(split), wave_size).saturating_mul(spread(blocks, count))
+}
+
+/// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
+pub fn waved_spans(blocks: i64, programs: i64, wave_size: NonZeroU64, fewest: i64) -> i64 {
+    let mut count = at_least_one(fewest);
+    let mut best_count = count;
+    let mut best_price = spans_price(blocks, programs, wave_size, count);
+    while (count.get() as i64) < blocks {
+        count = count.saturating_add(1);
+        let price = spans_price(blocks, programs, wave_size, count);
+        if price < best_price {
+            best_price = price;
             best_count = count;
         }
     }
-    best_count
+    best_count.get() as i64
 }
 
 pub fn sharing(programs: i64, resident: i64, target: &TargetSpec) -> i64 {
     match target.multiprocessors {
         None => resident,
-        Some(sms) => resident.min(spread(programs, sms)),
+        Some(sms) => resident.min(spread(programs, NonZeroU64::from(sms))),
     }
 }
 
-pub const fn busiest_programs(programs: i64, wave_size: i64, multiprocessors: i64) -> i64 {
-    let count = if programs > 1 { programs } else { 1 };
-    let first_wave = if count < wave_size { count } else { wave_size };
-    spread(count, wave_size) * spread(first_wave, multiprocessors)
+/// The programs a launch's busiest multiprocessor runs: each of `programs`'s waves of `wave_size`
+/// spread over `multiprocessors`, saturating at `i64::MAX`.
+pub fn busiest_programs(programs: i64, wave_size: NonZeroU64, multiprocessors: NonZeroU32) -> i64 {
+    let count = programs.max(1);
+    let first_wave = if count.unsigned_abs() < wave_size.get() {
+        count
+    } else {
+        wave_size.get() as i64
+    };
+    spread(count, wave_size).saturating_mul(spread(first_wave, NonZeroU64::from(multiprocessors)))
 }
 
 pub fn streamed(
     per_program_bytes: f64,
     busiest: i64,
     bandwidth: f64,
-    multiprocessors: i64,
+    multiprocessors: NonZeroU32,
 ) -> f64 {
-    (busiest as f64) * per_program_bytes * (multiprocessors as f64) / bandwidth
+    (busiest as f64) * per_program_bytes * f64::from(multiprocessors.get()) / bandwidth
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1052,10 +1072,7 @@ pub fn launch_seconds(
 ) -> f64 {
     let count = programs.max(1);
     let per_program = work.scaled_per_program(count as f64);
-    let sms = match target.multiprocessors {
-        Some(m) if m != 0 => m,
-        _ => 1,
-    };
+    let sms = target.multiprocessors.map_or(NonZeroU64::MIN, NonZeroU64::from);
     let per_sm = spread(count, sms);
     let waves = spread(count, wave(target.multiprocessors, resident));
     let at = core_rates(target);
@@ -1123,7 +1140,7 @@ fn streamed_busiest(per_program: &Work, programs: i64, resident: i64, target: &T
         return 0.0;
     }
     match (target.multiprocessors, rates(target, true).device) {
-        (Some(sms), Some(bandwidth)) if sms != 0 && bandwidth > 0.0 => {
+        (Some(sms), Some(bandwidth)) if bandwidth > 0.0 => {
             let busiest = busiest_programs(programs, wave(Some(sms), resident), sms);
             streamed(per_program.device_bytes, busiest, bandwidth, sms)
         }
@@ -1535,8 +1552,9 @@ mod tests {
             ..Work::default()
         };
         assert!(ws.price(&tpu_w) > 0.0);
-        assert_eq!(waved_spans(192, 32, 296, 1), 64);
-        assert_eq!(waved_spans(192, 32, 296, 65), 192);
+        let wave_296 = NonZeroU64::new(296).unwrap();
+        assert_eq!(waved_spans(192, 32, wave_296, 1), 64);
+        assert_eq!(waved_spans(192, 32, wave_296, 65), 192);
 
         let store_w = Work {
             chains: vec![Chain {
