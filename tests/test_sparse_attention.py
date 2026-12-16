@@ -286,6 +286,32 @@ def test_a_selection_of_no_keys_packs_one_empty_word():
     np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
 
 
+def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
+    """Each query's unfinished prefix starts at the end of its document's last complete window closed at or
+    before it (`qsa._tail_starts`: a binary search over `document_windows`' windows), as reducing every
+    query's windows says (row 16992): documents interleaved with invalid tokens and padding among them in
+    one row, contiguous in the other."""
+    from dew.nn.block_sparse import window_runs
+    from dew.nn.documents import document_windows
+    from dew.nn.qsa import _tail_starts
+
+    rng = np.random.default_rng(16992)
+    length, rate = 96, 4
+    docs = rng.integers(0, 4, (2, length)).astype(np.int32)
+    docs[1] = np.sort(docs[1])
+    docs = jnp.asarray(docs)
+    real = (docs != 0) & jnp.asarray(rng.random((2, length)) < 0.85)
+    windows = document_windows(docs, real, rate)
+    ends = window_runs(windows)[..., 1]
+    slots = jnp.arange(length)[None, :, None]
+    complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
+                & (windows.document[:, None] == docs[..., None]))
+    expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
+    found = _tail_starts(windows, ends, docs)
+    assert np.asarray(expected).any(), expected
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("entries", "launches"), [(1024, 1), (8192, 1), (32768, 2)])
 def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, launches):
