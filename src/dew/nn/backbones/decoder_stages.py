@@ -10,6 +10,7 @@ import functools
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+import jax
 from flax import linen as nn
 
 from dew import _cache
@@ -50,14 +51,16 @@ def scanned() -> bool:
     """Ordinary stacks default to separate calls. A scan saves compilation work but can copy
     residuals into the pass stack and back on GPUs that cannot fuse the slice. A looped decoder's parts
     scan their like layers unless the run names separate calls: each part, and each pass of its block again,
-    would trace, lower and compile every layer (rows 16223, 16551), a gathered loop's region's passes among
-    them, which type every leaf they read on the region's mesh (`looping._gathered_params`, row 17118)."""
+    would trace, lower and compile every layer (rows 16223, 16551). Within a gathered loop's region
+    (`sharding.explicit_over`, its mesh's axes Explicit) its passes keep separate calls: a layer's leaves the
+    region reads where they lie are typed on the mesh outside it, whose rows no stack of the region's
+    joins."""
     from dew.nn.kernels.generation import Choice, kernel_named
 
     named = kernel_named(Choice.LAYER_SCAN)
     if named is not None:
         return named == "scanned"
-    return LOOPED.get()
+    return LOOPED.get() and not jax.sharding.get_abstract_mesh().explicit_axes
 
 
 def _frozen_staged(decoder: CausalTransformer, view: StackView) -> tuple[str, ...]:
