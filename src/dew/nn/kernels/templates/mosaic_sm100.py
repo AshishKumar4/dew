@@ -16,7 +16,6 @@ registers a program takes are its warpgroups' entry share alone (`registers`), t
 
 import collections
 import contextvars
-import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
@@ -745,6 +744,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         raise NotImplementedError(f"{self._HOME}; its operands are read from shared or tensor memory")
 
 
+@dataclasses.dataclass(frozen=True)
 class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     """tcgen05's bundle: its issuer and tensor-memory home (`Tcgen05Issuer`) on TMA rings a producer warpgroup
     fills (`ring_family.RingFamily`), whose slots its products release by their commit (`CommittedRing`). A
@@ -762,7 +762,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     reads_settled = False  # its load warps' own `persist`
     fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
-    turns = 2
+    turns: int = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
 
@@ -1235,9 +1235,7 @@ class Tcgen05PairRings(Tcgen05Rings):
 @functools.cache
 def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
     """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
-    held = copy.copy(family)
-    held.turns, held.untuned = turns, family
-    return held
+    return dataclasses.replace(family, turns=turns, untuned=family)
 
 
 RINGS = Tcgen05Rings()
