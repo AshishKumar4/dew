@@ -110,11 +110,10 @@ def intercepting(module: nn.Module | None = None) -> bool:
     merge's): one not a watch of Dew's (node perturbation's, a caller's own), or a watch naming `module`
     (`inspection.watched_by`; row 11820: a watch of the MLPs leaves a merge to its own rules). Without a
     module, any interceptor installed."""
-    from flax.linen import module as flax_module
-
     from dew.nn import inspection
+    from dew.nn.scoped import interceptors
 
-    installed = list(flax_module._global_interceptor_stack)
+    installed = interceptors()
     if module is None:
         return bool(installed)
     return any(inspection.watched_by(interceptor, module) for interceptor in installed)

@@ -49,6 +49,7 @@ from ..kv_cache import cache_at_layer, cache_from_layer, regrouped_rows
 from ..moe import BANKED_EXPERTS, ROUTER_COLLECTION, at_iteration, experts_apart, holds_experts
 from ..pass_rules import SAMPLERS, WALKS, PassRule, ResidualReads, TimeReads, Walk
 from ..residuals import RESIDUALS, with_gathered
+from ..scoped import applied_in_scope, row_streams
 from ..sharding import (
     constrained,
     microbatched,
@@ -74,7 +75,7 @@ from .layer_names import (
     stage_count,
 )
 from .layer_plan import LayerSpec, scan_plan
-from .spanned import applied_in_place, in_recomputed_pass, spanned_run
+from .spanned import in_recomputed_pass, spanned_run
 
 if TYPE_CHECKING:
     from .looping import LoopPiece
@@ -1163,7 +1164,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
-    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
+    rngs = row_streams(run, count)
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
@@ -1172,13 +1173,13 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
 
     def updating(apply):
         def applied(weights_i, carry, own, metadata, held):
-            key, constants_i = own
-            # Applied over its own row in the run's own scope (`spanned.applied_in_place`), at its layers
+            rng_i, constants_i = own
+            # Applied over its own row in the run's own scope (`scoped.applied_in_scope`), at its layers
             # (`scanned_run`, the layers from `first` of its `period`), under what the model's own context
             # held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies each
             # layer again after that context closed.
             with scanned_remat(), scanned_run(run.path, first, period), ambient_as(held):
-                return apply({"params": weights_i, **constants_i}, key, carry, train=True, decode=False,
+                return apply({"params": weights_i, **constants_i}, rng_i, carry, train=True, decode=False,
                              kv_store=None, per_layer_input=None, attention_metadata=metadata)[0]
 
         layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
@@ -1188,9 +1189,9 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
         return in_backward.scanned_run(
             (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
             {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-            (keys, constants), (attention_metadata, ambient()))
+            (rngs, constants), (attention_metadata, ambient()))
 
-    return applied_in_place(run, updating, sowing=False)
+    return applied_in_scope(run, updating, writes=False)
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],
