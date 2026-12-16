@@ -705,9 +705,10 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     after, handed = hooks.epilogue, hooks.handed
     if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
         # A product's output its routed rows by its matrix's columns; a kernel gradient's (`gemm.gemm_t`'s)
-        # its tokens' depth by its cotangent's columns, as XLA's program stores it.
+        # its tokens' depth (one range's, of rows in column ranges) by its cotangent's columns, as XLA's
+        # program stores it.
         kernel = 'kernel' in ba
-        extent = routed if kernel else ba['tokens'].shape[-1]
+        extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
         width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))

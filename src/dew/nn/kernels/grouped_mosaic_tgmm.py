@@ -32,8 +32,7 @@ class MosaicTgmm(_Mosaic):
     KERNEL: ClassVar[str] = tiling.TGMM
 
     def output_sides(self, ba) -> tuple[int, int]:
-        rows, width = _gradient_sides(ba)
-        return rows // ba.arguments['hooks'].ranges, width  # rows in column ranges one range's gradient
+        return _gradient_sides(ba)
 
     EXACT_SUMS: ClassVar[bool] = True
     STAGED_ROWS: ClassVar[bool] = True

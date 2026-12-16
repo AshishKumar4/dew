@@ -14,6 +14,7 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm.hooks import Hooks, Parted
+from dew.nn.kernels.templates.product import declared
 from dew.nn.kernels.templates.hooks import Hook, Side
 
 pytestmark = pytest.mark.kernel
@@ -175,6 +176,65 @@ def test_a_parted_kernel_gradient_holds_check_1(kernel, grouped, parts, weighted
         assert _ranged(launched) == expected, (_ranged(launched), expected)
         assert_as_exact(dew, jax.jit(plain), draw, f"a kernel gradient of {parts} ranges on {kernel}",
                         seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+def test_a_parted_kernel_gradient_stored_through_an_epilogue_of_its_extent_holds_check_1(kernel):
+    """`gemm.gemm_t` of four ranges summed whose epilogue reads its output's extent (each sum over the
+    gradient's depth, one range's: `sums / sums.shape[-2]`), on an sm90's launch interpreted and on XLA's
+    program, on par with the plain gradient so divided (check 1): the launch binds its epilogue at one
+    range's depth, not the rows' four."""
+    parts = 4
+    draw = _draw(parts, False)
+
+    def dew(x, cotangent):
+        with generation.chosen(grouped_matmul=kernel):
+            return gemm.gemm_t(x, cotangent, None, prologue=Hook(Parted(stream_sum, parts), ()),
+                               out_dtype=jnp.float32, epilogue=lambda sums: sums / sums.shape[-2],
+                               interpret_on_cpu=True)
+
+    def plain(x, cotangent, wide=jnp.float32):
+        rows = functools.reduce(jnp.add, [each.astype(wide) for each in jnp.split(x, parts, axis=-1)])
+        return (rows.astype(x.dtype).astype(wide).T @ cotangent.astype(wide) / DEPTH)[None]
+
+    with generation.assumed("sm90"):
+        with tuning.seen() as launched:
+            jax.eval_shape(dew, *draw(0))
+        expected = {(grouped_matmul.MosaicTgmm, parts)} if kernel == "mosaic" else set()
+        assert _ranged(launched) == expected, (_ranged(launched), expected)
+        assert_as_exact(dew, jax.jit(plain), draw, f"a divided kernel gradient on {kernel}", seeds=SEEDS,
+                        truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+@pytest.mark.parametrize("gradient", [False, True])
+def test_a_parted_products_case_is_its_formed_rows_products(gradient):
+    """The grouped selector reads a product (or kernel gradient) of rows in four column ranges as the one
+    of the rows its prologue forms: its case's rows, depth and width, and its cell (the receipts it is
+    keyed by), those of the same call of one range's rows, so a parted call takes its formed product's
+    route."""
+    rows, parts, depth, width = 4096, 4, 640, 1024
+    x = jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16)
+    sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
+
+    def case(ranges):
+        tokens = jax.ShapeDtypeStruct((rows, ranges * depth), jnp.bfloat16)
+        hooks = Hooks(stream_sum, (("rows", "depth"),) * (ranges - 1), ranges=ranges)
+        if gradient:
+            call = grouped_matmul.tgmm_call(tokens, jax.ShapeDtypeStruct((rows, width), jnp.bfloat16), sizes,
+                                            (tokens,) * (ranges - 1), out_dtype=jnp.float32, hooks=hooks,
+                                            interpret=False, dense=True)
+        else:
+            call = grouped_matmul.gmm_call(tokens, jax.ShapeDtypeStruct((1, depth, width), jnp.bfloat16),
+                                           sizes, (tokens,) * (ranges - 1), out_dtype=jnp.bfloat16,
+                                           trans_rhs=False, hooks=hooks, interpret=False, dense=True)
+        product = declared(x.dtype, None, outputs=(jnp.dtype(jnp.float32 if gradient else jnp.bfloat16),),
+                           operands=(x.dtype, x.dtype))
+        return grouped_matmul.grouped_case(*call, product=product, whole=True)
+
+    with generation.assumed("sm90"):
+        parted, alone = case(parts), case(1)
+    assert (parted.extents, parted.cell) == (alone.extents, alone.cell), (parted, alone)
 
 
 def test_a_parted_products_price_reads_every_range():
