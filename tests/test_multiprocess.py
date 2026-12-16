@@ -183,7 +183,9 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
 def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_cannot_survive(tmp_path, mode, stop):
     """A two-process fit whose first evaluation is interrupted on rank 1 alone, past the evaluation's last
     collective or before its first, its peer inside the evaluation's first agreement: an interrupt is
-    fatal, so every rank stops at the evaluation's agreed outcome (`dew._coordination.agreed_outcome`); or,
+    fatal, so every rank stops at the evaluation's agreed outcome (`dew._coordination.agreed_outcome`), the
+    first keeping its average in the host's memory and putting its live weights back on no device, a failure
+    noted on the interrupt, never ending the run in its place (`Evaluator.rejoined`, row 17321); or,
     keeping its average in the host's memory, whose rank 1 alone cannot put its live weights back after it
     (`unrestored_validation`): every rank agrees they are back before any trains on (`Evaluator.apart`).
     Rank 1 stops on its own failure and rank 0 on the `PeerFailure` naming it (row 17286: rank 0 trained on

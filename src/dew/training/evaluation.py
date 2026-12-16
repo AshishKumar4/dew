@@ -1253,8 +1253,8 @@ class Evaluator[L, E]:
               ) -> tuple[Evaluation | None, TrainState]:
         """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`):
         what it made, None past its failure, and the run's state back, its live weights on its devices again
-        however the evaluation ended, wherever it failed (`restored`), every rank agreeing they are: one that
-        cannot put them back ends the run on every rank. Where `charged`, the whole span, the
+        however the evaluation ended, wherever it failed, every rank agreeing they are (`rejoined`). Where
+        `charged`, the whole span, the
         weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
         branch charges its own)."""
         began, hosted = time.perf_counter(), []
@@ -1262,14 +1262,30 @@ class Evaluator[L, E]:
             evaluated = self.survived(run, int(state.step), phase,
                                       lambda: score(self.evicted(state, shardings, hosted)))
         finally:
-            # The live weights back on every rank before any trains on, agreed: a rank that cannot put them
-            # back ends the run on every rank, none training past it into a collective it left.
-            back = state if not self._evicts(state) else agreed(
-                f"the {phase} evaluation's live weights restored",
-                lambda: self.restored(state, shardings, hosted))
+            back = self.rejoined(phase, state, shardings, hosted)
             if charged:
                 run.other += time.perf_counter() - began
         return evaluated, back
+
+    def rejoined(self, phase: Phase, state: TrainState, shardings: Placement[TrainState],
+                 hosted: list[Variables]) -> TrainState:
+        """`state`'s live weights back on every rank's devices after its `phase` evaluation (`restored`),
+        every rank agreeing they are before any trains on: a rank that cannot put them back ends the run on
+        every rank, none training past it into a collective it left. Where the evaluation's own failure is
+        already ending the run (a fatal one every rank agreed, an interrupt), every rank still takes part in
+        the agreement, and a rollback that fails is noted on that failure, the one the run ends with, as a
+        source's cleanup is (`_close_source`)."""
+        if not self._evicts(state):
+            return state
+        primary = sys.exception()
+        try:
+            return agreed(f"the {phase} evaluation's live weights restored",
+                          lambda: self.restored(state, shardings, hosted))
+        except BaseException as failure:
+            if primary is None:
+                raise
+            primary.add_note(f"Putting the live weights back after it failed too: {failure!r}")
+            return state
 
     def evicted(self, state: TrainState, shardings: Placement[TrainState], hosted: list[Variables]
                 ) -> TrainState:

@@ -154,11 +154,14 @@ def stopped(fit: Callable[[], int]) -> dict:
 
 
 def interrupted_validation(args) -> dict:
-    """What stopped this rank's fit, its first evaluation interrupted on rank 1 alone past its last
-    collective (`finishing`): an interrupt is fatal, so every rank stops there, rank 1 on its interrupt and
-    its peer on the failure it names."""
+    """What stopped this rank's fit, keeping its average in the host's memory, its first evaluation
+    interrupted on rank 1 alone past its last collective (`finishing`), and its live weights then put back on
+    no device of that rank (`unrestoring`): an interrupt is fatal, so every rank stops there, rank 1 on its
+    interrupt, the rollback's failure noted on it, and its peer on the failure it names
+    (`Evaluator.rejoined`)."""
     finishing(KeyboardInterrupt())
-    return stopped(lambda: scored_fit(args))
+    unrestoring()
+    return stopped(lambda: hosted_fit(args))
 
 
 def interrupted_early_validation(args) -> dict:
@@ -173,6 +176,12 @@ def unrestored_validation(args) -> dict:
     its live weights back on its devices after its first evaluation (`Evaluator.restored`): every rank
     agrees the weights are back before any trains on, so every rank stops there, rank 1 on its failure and
     its peer on the failure it names, none training into a step its peer left."""
+    unrestoring()
+    return stopped(lambda: hosted_fit(args))
+
+
+def unrestoring() -> None:
+    """Rank 1's first evaluation puts its live weights back on none of its devices (`Evaluator.restored`)."""
     import jax
 
     from dew.training import evaluation
@@ -186,7 +195,6 @@ def unrestored_validation(args) -> dict:
         return restored(self, state, shardings, hosted)
 
     evaluation.Evaluator.restored = unplaced
-    return stopped(lambda: hosted_fit(args))
 
 
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
