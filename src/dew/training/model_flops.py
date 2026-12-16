@@ -34,7 +34,8 @@ def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Ba
     """Count the source's host rows, preserving its checkpoint and model inputs. A run that draws its looped
     model's pass count per microbatch (`dew.training.phase_passes.SampledPasses`) states `counts`, its
     objective at each count from 1 to its cap: a row's work then stands at each, `[rows, cap]`, and each
-    microbatch counts its own rows' at the count it runs (`step_counts`)."""
+    microbatch counts its own rows' at the count it runs (`step_counts`), each real row its own work's share
+    of the batch's (rows of other lengths, a packed row's documents, other work)."""
     if not count_model and not objective.counts_tokens:
         return batch
     if any(name in batch for name in (TRAINING_FLOPS, TOKENS)):
@@ -55,7 +56,16 @@ def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Ba
 
         def spread(counted_at: Objective[Loss, Effects]) -> np.ndarray:
             training = counted_at.training_flops(None, held) if real.any() else 0.0
-            return np.where(real, training / max(int(real.sum()), 1), 0).astype(np.float32)
+            if counts is None:
+                # The step sums the batch whole: its real rows' even shares add to its work.
+                shares = real.astype(np.float64)
+            else:
+                # A microbatch sums its own rows' work at its count: each real row's share is its own work's
+                # part of the batch's, whose whole stays the batch's (a shared conditioning row's once).
+                shares = np.zeros(rows)
+                for row in np.flatnonzero(real):
+                    shares[row] = counted_at.training_flops(None, take_batch(batch, [int(row)]))
+            return (training * shares / max(shares.sum(), 1.0)).astype(np.float32)
 
         counted[TRAINING_FLOPS] = (spread(objective) if counts is None
                                    else np.stack([spread(each) for each in counts], axis=1))
