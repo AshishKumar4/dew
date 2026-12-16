@@ -175,8 +175,9 @@ def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_wh
     refuses a pipeline, which the mesh in context would otherwise run, and an attention exchanging no
     sequence places none of its operands over the sequence axis, where the logical rules still split its
     queries, keys and values over positions each device then attended apart (row 17061): its prompts and
-    cache of lengths the axis divides."""
+    cache of lengths the axis divides, its attention the template's, which maps over the mesh's shards."""
     from dew.inference.loading import place
+    from dew.nn.kernels.generation import chosen
     from dew.training import Layout, MeshSpec
 
     model = decoder().clone(num_layers=2)
@@ -184,7 +185,8 @@ def test_a_task_on_a_stage_or_sequence_mesh_generates_its_stack_and_sequences_wh
     task = TextGeneration(model, variables, sampling=SAMPLING)
     placed = task.bind(place(task.variables, MeshSpec(**{axis: 2}), Layout()))
     rows = [[1, 2, 3, 4], [5, 6, 7, 8]]
-    assert_same_draws(placed(rows, 4, key=jax.random.key(1)), task(rows, 4, key=jax.random.key(1)))
+    with chosen(attention="template"):
+        assert_same_draws(placed(rows, 4, key=jax.random.key(1)), task(rows, 4, key=jax.random.key(1)))
 
 
 @attending("xla")

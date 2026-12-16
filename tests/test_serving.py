@@ -614,14 +614,15 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     (MeshSpec(), {}),
     (MeshSpec(tensor=2), {"cache": PagedKV(page_size=4, pages=64, prefix_cache=True), "chunk": 3}),
     (MeshSpec(fsdp=2, tensor=2), {"cache": PagedKV(page_size=16, pages=16), "decode_steps": 4}),
-    (MeshSpec(sequence=2), {"cache": PagedKV(page_size=4, pages=64), "chunk": 4}),
+    (MeshSpec(sequence=2), {"cache": PagedKV(page_size=4, pages=64), "chunk": 4, "attention": "template"}),
 ], ids=["data", "data-tensor-chunked-prefix", "data-fsdp-tensor-paged-four-steps", "data-sequence-chunked"])
 def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
     """Weights placed on a mesh serve on it: the slots and the pool's pages
     split over the row axes, one group of rows per device group, the heads
     over the tensor axis, and on a sequence axis each prompt's chunk and cache
-    whole (`sharding.whole`: no operand of the attention split over positions
-    its exchange no longer gathers, row 17061). Every row is still the lone
+    whole (`sharding.whole`): its attention the template's, which maps over the
+    mesh's shards, none of its operands split over the positions its exchange no
+    longer gathers (row 17061: each shard attended its own keys). Every row is still the lone
     single-device call, a chunked prompt included, and the repeated prompt starts from the page the
     first one published in its group: over weights drawn from each declared
     seed, its tokens, lengths and terminations are the lone call's, its
@@ -629,8 +630,12 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
     likelihood arrays' fill past each row's length are the lone call's bit for
     bit, and its log-likelihoods are as exact as the lone call's (check 1),
     truth the float64 model's on the lone call's tokens."""
+    from dew.nn.kernels.generation import chosen
+
     layout = Layout(min_shard=1, tolerance=1.0)
     rows = [*zip(PROMPTS, BUDGETS, strict=True), (PROMPTS[2], BUDGETS[2])]
+    attention = options.get("attention", "auto")
+    options = {name: value for name, value in options.items() if name != "attention"}
 
     @functools.cache
     def drawn(seed):
@@ -640,7 +645,8 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
         alone = [generation.host() for generation in workload(bound)]
         with boxed(decoder_axes(bound.model)):
             placed = bound.bind(place(bound.variables, mesh, layout))
-        server, tickets = served_alongside(placed, slots=8, admission=8, **options)
+        with chosen(attention=attention):
+            server, tickets = served_alongside(placed, slots=8, admission=8, **options)
         assert_sharded(placed.variables["params"], server.mesh)
         assert server.groups == jax.device_count() // (mesh.tensor * mesh.sequence)
         assert server.prefix_hits == shared_page(options)
