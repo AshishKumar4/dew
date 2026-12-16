@@ -1781,12 +1781,235 @@ fn heapsort_nodes<C>(
 /// `Option<usize>` with zero discriminant branching).
 const UNCHOSEN: usize = usize::MAX;
 
-/// Core iterative dense branch-and-bound solver operating directly on fixed-capacity flat arrays
-/// over any totally-ordered `CostVal` (zero recursion, zero `BTreeMap` allocations, zero dynamic
-/// stack growth, zero `graph.nodes` pointer chasing inside the hot search loop, and zero per-step
-/// `MultiLevelCost`/`Level::valued` heap allocations).
-/// Returns `Some((best_choices, best_vals, improved))` when solved within `step_budget`, or
-/// `None` when the step budget is exhausted.
+/// Borrowed flat CSR view of an e-graph's non-self-loop candidates and node child adjacency
+/// (zero heap allocations, zero `ExtractNode`/`Level`/`String` indirections — Aeneas/Kani-clean).
+struct DenseBnbCsr<'a> {
+    num_classes: usize,
+    max_arity: usize,
+    strictly_ordered_dag: bool,
+    class_offsets: &'a [usize],
+    sorted_nodes: &'a [usize],
+    node_child_offsets: &'a [usize],
+    node_children: &'a [usize],
+}
+
+/// Caller-owned flat mutable scratch buffers for `search_exact_dag_csr` (zero heap allocations
+/// during branch-and-bound search; SoA frame layout for cache locality and Aeneas extraction).
+struct DenseBnbScratch<'a, V: CostVal> {
+    chosen: &'a mut [usize],
+    chosen_buf: &'a mut [usize],
+    needed_buf: &'a mut [usize],
+    in_needed: &'a mut [bool],
+    visited: &'a mut [u32],
+    acyc_stack: &'a mut [usize],
+    frame_cls: &'a mut [usize],
+    frame_next_cand: &'a mut [usize],
+    frame_active: &'a mut [bool],
+    frame_prev_needed: &'a mut [usize],
+    cur_vals: &'a mut [V],
+    best_choices: &'a mut [usize],
+    best_vals: &'a mut [V],
+}
+
+/// Allocation-free iterative branch-and-bound kernel over a flat CSR e-graph and caller-owned
+/// scratch slices (single production search core called by `extract_exact_dag` and
+/// `extract_exact_dag_with`; zero heap allocation, zero `ExtractNode`/`Level` indirections).
+/// Returns `Some(improved)` when proven optimal within `step_budget`, or `None` on budget
+/// exhaustion, updating `scratch.best_choices` and `scratch.best_vals` in place.
+fn search_exact_dag_csr<V, F>(
+    csr: &DenseBnbCsr<'_>,
+    can_prune: bool,
+    root: usize,
+    step_budget: usize,
+    scratch: &mut DenseBnbScratch<'_, V>,
+    mut price_vals: F,
+) -> Option<bool>
+where
+    V: CostVal,
+    F: FnMut(&[usize], usize, &mut [V]),
+{
+    let num_classes = csr.num_classes;
+    if num_classes == 0 || root >= num_classes {
+        return Some(false);
+    }
+    let val_levels = scratch.best_vals.len();
+    let max_arity = csr.max_arity;
+    let mut improved = false;
+
+    let mut steps = 1usize;
+    if steps > step_budget {
+        return None;
+    }
+
+    let mut init_i = 0usize;
+    while init_i < num_classes {
+        scratch.chosen[init_i] = UNCHOSEN;
+        scratch.in_needed[init_i] = false;
+        scratch.visited[init_i] = 0;
+        init_i += 1;
+    }
+    scratch.needed_buf[0] = root;
+    scratch.in_needed[root] = true;
+    let mut chosen_len = 0usize;
+    let mut needed_len = 1usize;
+    let mut visit_epoch = 0u32;
+
+    scratch.frame_cls[0] = root;
+    scratch.frame_next_cand[0] = 0;
+    scratch.frame_active[0] = false;
+    scratch.frame_prev_needed[0] = 1;
+    let mut frame_sp = 1usize;
+
+    while frame_sp > 0 {
+        let top_idx = frame_sp - 1;
+        if scratch.frame_active[top_idx] {
+            let prev_len = scratch.frame_prev_needed[top_idx];
+            let mut d = 0usize;
+            while d < max_arity && prev_len + d < needed_len {
+                scratch.in_needed[scratch.needed_buf[prev_len + d]] = false;
+                d += 1;
+            }
+            needed_len = prev_len;
+            chosen_len -= 1;
+            scratch.chosen[scratch.frame_cls[top_idx]] = UNCHOSEN;
+            scratch.frame_active[top_idx] = false;
+        }
+
+        let cls = scratch.frame_cls[top_idx];
+        let cand_start = csr.class_offsets[cls];
+        let cand_len = csr.class_offsets[cls + 1] - cand_start;
+        let cand_idx = scratch.frame_next_cand[top_idx];
+        if cand_idx >= cand_len {
+            frame_sp -= 1;
+            continue;
+        }
+        scratch.frame_next_cand[top_idx] = cand_idx + 1;
+        let nid = csr.sorted_nodes[cand_start + cand_idx];
+
+        scratch.chosen[cls] = nid;
+        scratch.chosen_buf[chosen_len] = nid;
+        chosen_len += 1;
+
+        let feasible = if csr.strictly_ordered_dag {
+            true
+        } else {
+            is_partial_acyclic_dense(
+                max_arity,
+                csr.node_child_offsets,
+                csr.node_children,
+                cls,
+                scratch.chosen,
+                &mut visit_epoch,
+                scratch.visited,
+                scratch.acyc_stack,
+            )
+        };
+        if !feasible {
+            chosen_len -= 1;
+            scratch.chosen[cls] = UNCHOSEN;
+            if scratch.frame_next_cand[top_idx] >= cand_len {
+                frame_sp -= 1;
+            }
+            continue;
+        }
+
+        price_vals(scratch.chosen_buf, chosen_len, scratch.cur_vals);
+        if can_prune
+            && strictly_worse_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels)
+        {
+            chosen_len -= 1;
+            scratch.chosen[cls] = UNCHOSEN;
+            if scratch.frame_next_cand[top_idx] >= cand_len {
+                frame_sp -= 1;
+            }
+            continue;
+        }
+
+        let prev_needed_len = needed_len;
+        let ch_start = csr.node_child_offsets[nid];
+        let ch_end = csr.node_child_offsets[nid + 1];
+        let mut chi = 0usize;
+        while chi < max_arity && ch_start + chi < ch_end {
+            let ch = csr.node_children[ch_start + chi];
+            if scratch.chosen[ch] == UNCHOSEN && !scratch.in_needed[ch] {
+                scratch.in_needed[ch] = true;
+                scratch.needed_buf[needed_len] = ch;
+                needed_len += 1;
+            }
+            chi += 1;
+        }
+
+        steps += 1;
+        if steps > step_budget {
+            return None;
+        }
+
+        // Find next undecided needed class (prefer smallest branching factor).
+        let mut pick_cls = UNCHOSEN;
+        let mut pick_branch = usize::MAX;
+        let mut ni = 0usize;
+        while ni < num_classes && ni < needed_len {
+            let c = scratch.needed_buf[ni];
+            if scratch.chosen[c] == UNCHOSEN {
+                let deg = csr.class_offsets[c + 1] - csr.class_offsets[c];
+                if deg < pick_branch {
+                    pick_branch = deg;
+                    pick_cls = c;
+                    if deg <= 1 {
+                        break;
+                    }
+                }
+            }
+            ni += 1;
+        }
+
+        if pick_cls != UNCHOSEN && pick_branch > 0 {
+            scratch.frame_active[top_idx] = true;
+            scratch.frame_prev_needed[top_idx] = prev_needed_len;
+            scratch.frame_cls[frame_sp] = pick_cls;
+            scratch.frame_next_cand[frame_sp] = 0;
+            scratch.frame_active[frame_sp] = false;
+            scratch.frame_prev_needed[frame_sp] = needed_len;
+            frame_sp += 1;
+        } else {
+            if pick_cls == UNCHOSEN
+                && cmp_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels)
+                    == Ordering::Less
+            {
+                // By invariant every chosen class was added via a live root-reachable edge and
+                // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete
+                // acyclic DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
+                let mut vi = 0usize;
+                while vi < val_levels {
+                    scratch.best_vals[vi] = scratch.cur_vals[vi];
+                    vi += 1;
+                }
+                let mut ci = 0usize;
+                while ci < num_classes {
+                    scratch.best_choices[ci] = scratch.chosen[ci];
+                    ci += 1;
+                }
+                improved = true;
+            }
+            let mut d = 0usize;
+            while d < max_arity && prev_needed_len + d < needed_len {
+                scratch.in_needed[scratch.needed_buf[prev_needed_len + d]] = false;
+                d += 1;
+            }
+            needed_len = prev_needed_len;
+            chosen_len -= 1;
+            scratch.chosen[cls] = UNCHOSEN;
+            if scratch.frame_next_cand[top_idx] >= cand_len {
+                frame_sp -= 1;
+            }
+        }
+    }
+
+    Some(improved)
+}
+
+/// Core iterative dense branch-and-bound solver: flattens `graph` into a contiguous CSR once,
+/// allocates flat SoA scratch buffers once, and runs `search_exact_dag_csr`.
 #[allow(clippy::too_many_arguments)]
 fn extract_exact_dag_dense_core<V, C, F>(
     graph: &ExtractGraph,
@@ -1796,7 +2019,7 @@ fn extract_exact_dag_dense_core<V, C, F>(
     mut best_choices: Vec<usize>,
     mut best_vals: Vec<V>,
     cmp_nodes: C,
-    mut price_vals: F,
+    price_vals: F,
 ) -> Option<(Vec<usize>, Vec<V>, bool)>
 where
     V: CostVal,
@@ -1808,12 +2031,6 @@ where
         return Some((best_choices, best_vals, false));
     }
 
-    let val_levels = best_vals.len();
-    let mut cur_vals = vec![V::default(); val_levels];
-    let mut improved = false;
-
-    // Flatten node unique-child adjacency into one contiguous CSR buffer so the hot search loop
-    // and cycle check never chase per-node `Vec<usize>` heap pointers.
     let num_nodes = graph.nodes.len();
     let max_class_size = graph.max_class_size;
     let max_arity = graph.max_arity;
@@ -1838,8 +2055,6 @@ where
     }
     node_child_offsets[num_nodes] = node_children.len();
 
-    // Flatten non-self-loop candidates into one contiguous CSR buffer and sort each class in
-    // place by precomputed node order ascending so optimal branches appear first.
     let mut class_offsets = vec![0usize; num_classes + 1];
     let mut sorted_nodes = Vec::with_capacity(num_nodes);
     let mut cls_i = 0usize;
@@ -1863,185 +2078,43 @@ where
     }
     class_offsets[num_classes] = sorted_nodes.len();
 
-    let mut steps = 1usize;
-    if steps > step_budget {
-        return None;
-    }
-
-    #[derive(Clone, Copy, Default)]
-    struct BnbFrame {
-        cls: usize,
-        next_cand: usize,
-        active: bool,
-        prev_needed_len: usize,
-    }
-
+    let csr = DenseBnbCsr {
+        num_classes,
+        max_arity,
+        strictly_ordered_dag: graph.strictly_ordered_dag,
+        class_offsets: &class_offsets,
+        sorted_nodes: &sorted_nodes,
+        node_child_offsets: &node_child_offsets,
+        node_children: &node_children,
+    };
+    let val_levels = best_vals.len();
     let mut chosen = vec![UNCHOSEN; num_classes];
     let mut chosen_buf = vec![0usize; num_classes];
-    let mut chosen_len = 0usize;
     let mut needed_buf = vec![0usize; num_classes];
     let mut in_needed = vec![false; num_classes];
-    needed_buf[0] = root;
-    in_needed[root] = true;
-    let mut needed_len = 1usize;
-
-    let mut visit_epoch = 0u32;
     let mut visited = vec![0u32; num_classes];
     let mut acyc_stack = vec![0usize; num_classes];
-
-    let mut frames = vec![BnbFrame::default(); num_classes];
-    frames[0] = BnbFrame {
-        cls: root,
-        next_cand: 0,
-        active: false,
-        prev_needed_len: 1,
+    let mut frame_cls = vec![0usize; num_classes];
+    let mut frame_next_cand = vec![0usize; num_classes];
+    let mut frame_active = vec![false; num_classes];
+    let mut frame_prev_needed = vec![0usize; num_classes];
+    let mut cur_vals = vec![V::default(); val_levels];
+    let mut scratch = DenseBnbScratch {
+        chosen: &mut chosen,
+        chosen_buf: &mut chosen_buf,
+        needed_buf: &mut needed_buf,
+        in_needed: &mut in_needed,
+        visited: &mut visited,
+        acyc_stack: &mut acyc_stack,
+        frame_cls: &mut frame_cls,
+        frame_next_cand: &mut frame_next_cand,
+        frame_active: &mut frame_active,
+        frame_prev_needed: &mut frame_prev_needed,
+        cur_vals: &mut cur_vals,
+        best_choices: &mut best_choices,
+        best_vals: &mut best_vals,
     };
-    let mut frame_sp = 1usize;
-
-    while frame_sp > 0 {
-        let top_idx = frame_sp - 1;
-        if frames[top_idx].active {
-            let prev_len = frames[top_idx].prev_needed_len;
-            let mut d = 0usize;
-            while d < max_arity && prev_len + d < needed_len {
-                in_needed[needed_buf[prev_len + d]] = false;
-                d += 1;
-            }
-            needed_len = prev_len;
-            chosen_len -= 1;
-            chosen[frames[top_idx].cls] = UNCHOSEN;
-            frames[top_idx].active = false;
-        }
-
-        let cls = frames[top_idx].cls;
-        let cand_start = class_offsets[cls];
-        let cand_len = class_offsets[cls + 1] - cand_start;
-        let cand_idx = frames[top_idx].next_cand;
-        if cand_idx >= cand_len {
-            frame_sp -= 1;
-            continue;
-        }
-        frames[top_idx].next_cand = cand_idx + 1;
-        let nid = sorted_nodes[cand_start + cand_idx];
-
-        chosen[cls] = nid;
-        chosen_buf[chosen_len] = nid;
-        chosen_len += 1;
-
-        let feasible = if graph.strictly_ordered_dag {
-            true
-        } else {
-            is_partial_acyclic_dense(
-                max_arity,
-                &node_child_offsets,
-                &node_children,
-                cls,
-                &chosen,
-                &mut visit_epoch,
-                &mut visited,
-                &mut acyc_stack,
-            )
-        };
-        if !feasible {
-            chosen_len -= 1;
-            chosen[cls] = UNCHOSEN;
-            if frames[top_idx].next_cand >= cand_len {
-                frame_sp -= 1;
-            }
-            continue;
-        }
-
-        price_vals(&chosen_buf, chosen_len, &mut cur_vals);
-        if can_prune && strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
-            chosen_len -= 1;
-            chosen[cls] = UNCHOSEN;
-            if frames[top_idx].next_cand >= cand_len {
-                frame_sp -= 1;
-            }
-            continue;
-        }
-
-        let prev_needed_len = needed_len;
-        let ch_start = node_child_offsets[nid];
-        let ch_end = node_child_offsets[nid + 1];
-        let mut chi = 0usize;
-        while chi < max_arity && ch_start + chi < ch_end {
-            let ch = node_children[ch_start + chi];
-            if chosen[ch] == UNCHOSEN && !in_needed[ch] {
-                in_needed[ch] = true;
-                needed_buf[needed_len] = ch;
-                needed_len += 1;
-            }
-            chi += 1;
-        }
-
-        steps += 1;
-        if steps > step_budget {
-            return None;
-        }
-
-        // Find next undecided needed class (prefer smallest branching factor).
-        let mut pick_cls = UNCHOSEN;
-        let mut pick_branch = usize::MAX;
-        let mut ni = 0usize;
-        while ni < num_classes && ni < needed_len {
-            let c = needed_buf[ni];
-            if chosen[c] == UNCHOSEN {
-                let deg = class_offsets[c + 1] - class_offsets[c];
-                if deg < pick_branch {
-                    pick_branch = deg;
-                    pick_cls = c;
-                    if deg <= 1 {
-                        break;
-                    }
-                }
-            }
-            ni += 1;
-        }
-
-        if pick_cls != UNCHOSEN && pick_branch > 0 {
-            frames[top_idx].active = true;
-            frames[top_idx].prev_needed_len = prev_needed_len;
-            frames[frame_sp] = BnbFrame {
-                cls: pick_cls,
-                next_cand: 0,
-                active: false,
-                prev_needed_len: needed_len,
-            };
-            frame_sp += 1;
-        } else {
-            if pick_cls == UNCHOSEN
-                && cmp_vals_slice(&cur_vals, &best_vals, val_levels) == Ordering::Less
-            {
-                // By invariant every chosen class was added via a live root-reachable edge and
-                // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete
-                // acyclic DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-                let mut vi = 0usize;
-                while vi < val_levels {
-                    best_vals[vi] = cur_vals[vi];
-                    vi += 1;
-                }
-                let mut ci = 0usize;
-                while ci < num_classes {
-                    best_choices[ci] = chosen[ci];
-                    ci += 1;
-                }
-                improved = true;
-            }
-            let mut d = 0usize;
-            while d < max_arity && prev_needed_len + d < needed_len {
-                in_needed[needed_buf[prev_needed_len + d]] = false;
-                d += 1;
-            }
-            needed_len = prev_needed_len;
-            chosen_len -= 1;
-            chosen[cls] = UNCHOSEN;
-            if frames[top_idx].next_cand >= cand_len {
-                frame_sp -= 1;
-            }
-        }
-    }
-
+    let improved = search_exact_dag_csr(&csr, can_prune, root, step_budget, &mut scratch, price_vals)?;
     Some((best_choices, best_vals, improved))
 }
 
@@ -2777,86 +2850,124 @@ mod kani_proofs {
         assert_eq!(f64::strictly_worse_lb(f0, f1), u64::strictly_worse_lb(m0, m1));
     }
 
-    /// Shared proof body for the 1-level 4-class shared-diamond e-graph over ALL `u16^5` costs.
-    /// Partitioning the 2 binary `heapsort_nodes` ordering regimes (`(d1 <= u1, d2 <= u2)`) across
-    /// 4 exhaustive disjoint harnesses covers 100% of `u16^5` with concrete candidate order in each
-    /// regime, preventing CBMC from merging distinct DFS tree topologies across 14 outer iterations.
-    fn prove_branching_diamond_regime(d1_first: bool, d2_first: bool) {
+    /// Proves `heapsort_nodes` + `sift_down_nodes` produces a sorted permutation of `[0, 1, 2]`
+    /// for ALL arbitrary `u16` costs without overflow or panic.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_heapsort_nodes_sorts_any_3_nodes() {
+        let c0: u16 = kani::any();
+        let c1: u16 = kani::any();
+        let c2: u16 = kani::any();
+        let costs = [c0, c1, c2];
+        let mut nodes = [0usize, 1, 2];
+        heapsort_nodes(&mut nodes, 0, 3, 3, &|a, b| {
+            costs[a].cmp(&costs[b]).then_with(|| a.cmp(&b))
+        });
+        assert!(nodes[0] < 3 && nodes[1] < 3 && nodes[2] < 3);
+        assert!(nodes[0] != nodes[1] && nodes[0] != nodes[2] && nodes[1] != nodes[2]);
+        assert!(costs[nodes[0]] <= costs[nodes[1]]);
+        assert!(costs[nodes[1]] <= costs[nodes[2]]);
+    }
+
+    /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
+    /// kernel on the 1-level 4-class shared-diamond e-graph over ALL `u16^5` costs for any given
+    /// candidate ordering `(c1, c2)` (proving optimality even when candidates are reverse-ordered).
+    fn prove_branching_diamond_csr(c1: [usize; 2], c2: [usize; 2]) {
         let d1: u16 = kani::any();
         let u1: u16 = kani::any();
         let d2: u16 = kani::any();
         let u2: u16 = kani::any();
         let sh: u16 = kani::any();
-        kani::assume((d1 <= u1) == d1_first);
-        kani::assume((d2 <= u2) == d2_first);
 
-        let empty = || MultiLevelCost::default();
-        let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        let n_root = g.add_node(0, "", vec![1, 2], empty());
-        let n_d1 = g.add_node(1, "", vec![], empty());
-        g.add_node(1, "", vec![3], empty());
-        let n_d2 = g.add_node(2, "", vec![], empty());
-        g.add_node(2, "", vec![3], empty());
-        g.add_node(3, "", vec![], empty());
+        // Class 0: [0 -> {1, 2}]; Class 1: {1(leaf), 2(->{3})}; Class 2: {3(leaf), 4(->{3})}; Class 3: [5(leaf)].
+        let class_offsets = [0usize, 1, 3, 5, 6];
+        let sorted_nodes = [0usize, c1[0], c1[1], c2[0], c2[1], 5];
+        let node_child_offsets = [0usize, 2, 2, 3, 3, 4, 4];
+        let node_children = [1usize, 2, 3, 3];
+        let csr = DenseBnbCsr {
+            num_classes: 4,
+            max_arity: 2,
+            strictly_ordered_dag: true,
+            class_offsets: &class_offsets,
+            sorted_nodes: &sorted_nodes,
+            node_child_offsets: &node_child_offsets,
+            node_children: &node_children,
+        };
 
         let node_cost = [0u64, d1 as u64, u1 as u64, d2 as u64, u2 as u64, sh as u64];
-        // Seed B&B with the classic greedy-trap DAG (`d1 + d2`), proving B&B always
-        // explores and finds the exact global minimum over all 4 combinations.
-        let seed_choices = vec![n_root, n_d1, n_d2, UNCHOSEN];
         let c_dd = (d1 as u64) + (d2 as u64);
-        let (_, exact_vals, _) = extract_exact_dag_dense_core(
-            &g,
-            true,
-            0,
-            128,
-            seed_choices,
-            vec![c_dd],
-            |a, b| node_cost[a].cmp(&node_cost[b]).then_with(|| a.cmp(&b)),
-            |nodes, len, out| {
-                let mut s = 0u64;
-                let mut i = 0usize;
-                while i < 4 && i < len {
-                    s += node_cost[nodes[i]];
-                    i += 1;
-                }
-                out[0] = s;
-            },
-        )
+        let mut chosen = [UNCHOSEN; 4];
+        let mut chosen_buf = [0usize; 4];
+        let mut needed_buf = [0usize; 4];
+        let mut in_needed = [false; 4];
+        let mut visited = [0u32; 4];
+        let mut acyc_stack = [0usize; 4];
+        let mut frame_cls = [0usize; 4];
+        let mut frame_next_cand = [0usize; 4];
+        let mut frame_active = [false; 4];
+        let mut frame_prev_needed = [0usize; 4];
+        let mut cur_vals = [0u64; 1];
+        let mut best_choices = [0usize, 1, 3, UNCHOSEN];
+        let mut best_vals = [c_dd];
+        let mut scratch = DenseBnbScratch {
+            chosen: &mut chosen,
+            chosen_buf: &mut chosen_buf,
+            needed_buf: &mut needed_buf,
+            in_needed: &mut in_needed,
+            visited: &mut visited,
+            acyc_stack: &mut acyc_stack,
+            frame_cls: &mut frame_cls,
+            frame_next_cand: &mut frame_next_cand,
+            frame_active: &mut frame_active,
+            frame_prev_needed: &mut frame_prev_needed,
+            cur_vals: &mut cur_vals,
+            best_choices: &mut best_choices,
+            best_vals: &mut best_vals,
+        };
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+            let mut s = 0u64;
+            let mut i = 0usize;
+            while i < 4 && i < len {
+                s += node_cost[nodes[i]];
+                i += 1;
+            }
+            out[0] = s;
+        })
         .expect("small 4-class diamond must solve within budget");
-        // Exhaustive minimum over all 4 combinations of (class 1 choice, class 2 choice):
+
         let c_ds = (d1 as u64) + (u2 as u64) + (sh as u64);
         let c_sd = (u1 as u64) + (d2 as u64) + (sh as u64);
         let c_ss = (u1 as u64) + (u2 as u64) + (sh as u64);
         let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss);
-        assert_eq!(exact_vals[0], gt_min);
+        assert_eq!(best_vals[0], gt_min);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_branching_diamond_exact_d1_d2() {
-        prove_branching_diamond_regime(true, true);
+        prove_branching_diamond_csr([1, 2], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_branching_diamond_exact_d1_u2() {
-        prove_branching_diamond_regime(true, false);
+        prove_branching_diamond_csr([1, 2], [4, 3]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_branching_diamond_exact_u1_d2() {
-        prove_branching_diamond_regime(false, true);
+        prove_branching_diamond_csr([2, 1], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_branching_diamond_exact_u1_u2() {
-        prove_branching_diamond_regime(false, false);
+        prove_branching_diamond_csr([2, 1], [4, 3]);
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
@@ -2970,10 +3081,10 @@ mod kani_proofs {
         }
     }
 
-    /// Shared proof body for the 2-level 4-class shared-diamond e-graph with exact `2^-45`-scaled
-    /// level-0 gaps (`2^45 - k`, `k in 0..=3`) and arbitrary `u16` level-1 tiebreaks, partitioned
-    /// across all 4 exhaustive disjoint `heapsort_nodes` ordering regimes (`(cmp1 <= Eq, cmp2 <= Eq)`).
-    fn prove_two_level_diamond_regime(d1_first: bool, d2_first: bool) {
+    /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
+    /// kernel on the 2-level 4-class shared-diamond e-graph with exact `2^-45`-scaled level-0 gaps
+    /// (`2^45 - k`, `k in 0..=3`) and arbitrary `u16` level-1 tiebreaks across any candidate order.
+    fn prove_two_level_diamond_csr(c1: [usize; 2], c2: [usize; 2]) {
         const SCALE: u64 = 1u64 << 45;
         let d1_eps: u8 = kani::any();
         let u1_eps: u8 = kani::any();
@@ -2993,19 +3104,19 @@ mod kani_proofs {
         let v_u2 = SCALE - (u2_eps as u64);
         let v_sh = sh_eps as u64;
 
-        let cmp1 = cmp_vals_slice(&[v_d1, d1_l1 as u64], &[v_u1, u1_l1 as u64], 2);
-        let cmp2 = cmp_vals_slice(&[v_d2, d2_l1 as u64], &[v_u2, u2_l1 as u64], 2);
-        kani::assume((cmp1 != Ordering::Greater) == d1_first);
-        kani::assume((cmp2 != Ordering::Greater) == d2_first);
-
-        let empty = || MultiLevelCost::default();
-        let mut g = ExtractGraph::with_capacity(4, 6, 2);
-        let n_root = g.add_node(0, "", vec![1, 2], empty());
-        let n_d1 = g.add_node(1, "", vec![], empty());
-        g.add_node(1, "", vec![3], empty());
-        let n_d2 = g.add_node(2, "", vec![], empty());
-        g.add_node(2, "", vec![3], empty());
-        g.add_node(3, "", vec![], empty());
+        let class_offsets = [0usize, 1, 3, 5, 6];
+        let sorted_nodes = [0usize, c1[0], c1[1], c2[0], c2[1], 5];
+        let node_child_offsets = [0usize, 2, 2, 3, 3, 4, 4];
+        let node_children = [1usize, 2, 3, 3];
+        let csr = DenseBnbCsr {
+            num_classes: 4,
+            max_arity: 2,
+            strictly_ordered_dag: true,
+            class_offsets: &class_offsets,
+            sorted_nodes: &sorted_nodes,
+            node_child_offsets: &node_child_offsets,
+            node_children: &node_children,
+        };
 
         let node_vals: [[u64; 2]; 6] = [
             [0, 0],
@@ -3015,35 +3126,49 @@ mod kani_proofs {
             [v_u2, u2_l1 as u64],
             [v_sh, sh_l1 as u64],
         ];
-        // Seed B&B with the `d1 + d2` DAG.
-        let seed_choices = vec![n_root, n_d1, n_d2, UNCHOSEN];
-        let seed_vals = vec![v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)];
-
-        let (_, exact_vals, _) = extract_exact_dag_dense_core(
-            &g,
-            true,
-            0,
-            128,
-            seed_choices,
-            seed_vals,
-            |a, b| cmp_vals_slice(&node_vals[a], &node_vals[b], 2).then_with(|| a.cmp(&b)),
-            |nodes, len, out| {
-                let mut s0 = 0u64;
-                let mut s1 = 0u64;
-                let mut i = 0usize;
-                while i < 4 && i < len {
-                    let nv = node_vals[nodes[i]];
-                    s0 += nv[0];
-                    s1 += nv[1];
-                    i += 1;
-                }
-                out[0] = s0;
-                out[1] = s1;
-            },
-        )
+        let mut chosen = [UNCHOSEN; 4];
+        let mut chosen_buf = [0usize; 4];
+        let mut needed_buf = [0usize; 4];
+        let mut in_needed = [false; 4];
+        let mut visited = [0u32; 4];
+        let mut acyc_stack = [0usize; 4];
+        let mut frame_cls = [0usize; 4];
+        let mut frame_next_cand = [0usize; 4];
+        let mut frame_active = [false; 4];
+        let mut frame_prev_needed = [0usize; 4];
+        let mut cur_vals = [0u64; 2];
+        let mut best_choices = [0usize, 1, 3, UNCHOSEN];
+        let mut best_vals = [v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)];
+        let mut scratch = DenseBnbScratch {
+            chosen: &mut chosen,
+            chosen_buf: &mut chosen_buf,
+            needed_buf: &mut needed_buf,
+            in_needed: &mut in_needed,
+            visited: &mut visited,
+            acyc_stack: &mut acyc_stack,
+            frame_cls: &mut frame_cls,
+            frame_next_cand: &mut frame_next_cand,
+            frame_active: &mut frame_active,
+            frame_prev_needed: &mut frame_prev_needed,
+            cur_vals: &mut cur_vals,
+            best_choices: &mut best_choices,
+            best_vals: &mut best_vals,
+        };
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+            let mut s0 = 0u64;
+            let mut s1 = 0u64;
+            let mut i = 0usize;
+            while i < 4 && i < len {
+                let nv = node_vals[nodes[i]];
+                s0 += nv[0];
+                s1 += nv[1];
+                i += 1;
+            }
+            out[0] = s0;
+            out[1] = s1;
+        })
         .expect("2-level 4-class diamond must solve within budget");
 
-        // Exhaustive 2-level lexicographic minimum across all 4 valid DAGs.
         let dags: [[u64; 2]; 4] = [
             [v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)],
             [
@@ -3067,124 +3192,146 @@ mod kani_proofs {
             }
             di += 1;
         }
-        assert_eq!(cmp_vals_slice(&exact_vals, &gt_best, 2), Ordering::Equal);
+        assert_eq!(cmp_vals_slice(&best_vals, &gt_best, 2), Ordering::Equal);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_two_level_diamond_exact_d1_d2() {
-        prove_two_level_diamond_regime(true, true);
+        prove_two_level_diamond_csr([1, 2], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_two_level_diamond_exact_d1_u2() {
-        prove_two_level_diamond_regime(true, false);
+        prove_two_level_diamond_csr([1, 2], [4, 3]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_two_level_diamond_exact_u1_d2() {
-        prove_two_level_diamond_regime(false, true);
+        prove_two_level_diamond_csr([2, 1], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(14)]
     fn kani_two_level_diamond_exact_u1_u2() {
-        prove_two_level_diamond_regime(false, false);
+        prove_two_level_diamond_csr([2, 1], [4, 3]);
     }
 
-    /// Shared proof body for a cyclic 3-class e-graph (`0 <-> 1` and `0 -> 1 -> 2 -> 0`, forcing
-    /// `strictly_ordered_dag == false` and exercising `is_partial_acyclic_dense`) with worst-case
-    /// zero-cost cyclic back-edges sorted FIRST in classes 1 and 2, across all 4 exhaustive
-    /// ordering regimes of positive `u16` acyclic costs (`1..=65535`).
-    fn prove_cyclic_egraph_regime(c0_leaf_first: bool, c1_leaf_first: bool) {
+    /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
+    /// kernel on a cyclic 3-class e-graph (`0 <-> 1` and `0 -> 1 -> 2 -> 0`, forcing
+    /// `strictly_ordered_dag == false` and exercising `is_partial_acyclic_dense`) over ALL `u16`
+    /// node costs (including zero-cost cyclic back-edges sorted first in classes 1 and 2).
+    fn prove_cyclic_egraph_csr(c0: [usize; 2], c1: [usize; 3]) {
         let c0_leaf: u16 = kani::any();
         let c0_1: u16 = kani::any();
+        let c1_0: u16 = kani::any();
         let c1_leaf: u16 = kani::any();
         let c1_2: u16 = kani::any();
+        let c2_0: u16 = kani::any();
         let c2_leaf: u16 = kani::any();
-        kani::assume(c0_leaf >= 1 && c0_1 >= 1 && c1_leaf >= 1 && c1_2 >= 1 && c2_leaf >= 1);
-        kani::assume((c0_leaf <= c0_1) == c0_leaf_first);
-        kani::assume((c1_leaf <= c1_2) == c1_leaf_first);
 
-        let empty = || MultiLevelCost::default();
-        let mut g = ExtractGraph::with_capacity(3, 7, 1);
-        let n0_leaf = g.add_node(0, "", vec![], empty());
-        g.add_node(0, "", vec![1], empty());
-        g.add_node(1, "", vec![0], empty()); // id 2: 0-cost cycle back-edge 1 -> 0
-        g.add_node(1, "", vec![], empty());  // id 3: escape leaf
-        g.add_node(1, "", vec![2], empty()); // id 4: forward to class 2
-        g.add_node(2, "", vec![0], empty()); // id 5: 0-cost cycle back-edge 2 -> 0
-        g.add_node(2, "", vec![], empty());  // id 6: escape leaf
-        assert!(!g.strictly_ordered_dag);
+        // Node 0(cls0): [], Node 1(cls0): [1], Node 2(cls1): [0] (cycle), Node 3(cls1): [],
+        // Node 4(cls1): [2], Node 5(cls2): [0] (cycle), Node 6(cls2): [].
+        let class_offsets = [0usize, 2, 5, 7];
+        let sorted_nodes = [c0[0], c0[1], c1[0], c1[1], c1[2], 5, 6];
+        let node_child_offsets = [0usize, 0, 1, 2, 2, 3, 4, 4];
+        let node_children = [1usize, 0, 2, 0];
+        let csr = DenseBnbCsr {
+            num_classes: 3,
+            max_arity: 1,
+            strictly_ordered_dag: false,
+            class_offsets: &class_offsets,
+            sorted_nodes: &sorted_nodes,
+            node_child_offsets: &node_child_offsets,
+            node_children: &node_children,
+        };
 
         let node_cost = [
             c0_leaf as u64,
             c0_1 as u64,
-            0u64,
+            c1_0 as u64,
             c1_leaf as u64,
             c1_2 as u64,
-            0u64,
+            c2_0 as u64,
             c2_leaf as u64,
         ];
-        let seed_choices = vec![n0_leaf, UNCHOSEN, UNCHOSEN];
-        let (_, exact_vals, _) = extract_exact_dag_dense_core(
-            &g,
-            true,
-            0,
-            128,
-            seed_choices,
-            vec![c0_leaf as u64],
-            |a, b| node_cost[a].cmp(&node_cost[b]).then_with(|| a.cmp(&b)),
-            |nodes, len, out| {
-                let mut s = 0u64;
-                let mut i = 0usize;
-                while i < 3 && i < len {
-                    s += node_cost[nodes[i]];
-                    i += 1;
-                }
-                out[0] = s;
-            },
-        )
+        let mut chosen = [UNCHOSEN; 3];
+        let mut chosen_buf = [0usize; 3];
+        let mut needed_buf = [0usize; 3];
+        let mut in_needed = [false; 3];
+        let mut visited = [0u32; 3];
+        let mut acyc_stack = [0usize; 3];
+        let mut frame_cls = [0usize; 3];
+        let mut frame_next_cand = [0usize; 3];
+        let mut frame_active = [false; 3];
+        let mut frame_prev_needed = [0usize; 3];
+        let mut cur_vals = [0u64; 1];
+        let mut best_choices = [0usize, UNCHOSEN, UNCHOSEN];
+        let mut best_vals = [c0_leaf as u64];
+        let mut scratch = DenseBnbScratch {
+            chosen: &mut chosen,
+            chosen_buf: &mut chosen_buf,
+            needed_buf: &mut needed_buf,
+            in_needed: &mut in_needed,
+            visited: &mut visited,
+            acyc_stack: &mut acyc_stack,
+            frame_cls: &mut frame_cls,
+            frame_next_cand: &mut frame_next_cand,
+            frame_active: &mut frame_active,
+            frame_prev_needed: &mut frame_prev_needed,
+            cur_vals: &mut cur_vals,
+            best_choices: &mut best_choices,
+            best_vals: &mut best_vals,
+        };
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+            let mut s = 0u64;
+            let mut i = 0usize;
+            while i < 3 && i < len {
+                s += node_cost[nodes[i]];
+                i += 1;
+            }
+            out[0] = s;
+        })
         .expect("3-class cyclic graph must solve within budget");
 
         let dag0 = c0_leaf as u64;
         let dag1 = (c0_1 as u64) + (c1_leaf as u64);
         let dag2 = (c0_1 as u64) + (c1_2 as u64) + (c2_leaf as u64);
         let gt_min = dag0.min(dag1).min(dag2);
-        assert_eq!(exact_vals[0], gt_min);
+        assert_eq!(best_vals[0], gt_min);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_cyclic_egraph_exact_0l_1l() {
-        prove_cyclic_egraph_regime(true, true);
+        prove_cyclic_egraph_csr([0, 1], [2, 3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_cyclic_egraph_exact_0l_1e() {
-        prove_cyclic_egraph_regime(true, false);
+        prove_cyclic_egraph_csr([0, 1], [2, 4, 3]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_cyclic_egraph_exact_0e_1l() {
-        prove_cyclic_egraph_regime(false, true);
+        prove_cyclic_egraph_csr([1, 0], [2, 3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(10)]
     fn kani_cyclic_egraph_exact_0e_1e() {
-        prove_cyclic_egraph_regime(false, false);
+        prove_cyclic_egraph_csr([1, 0], [2, 4, 3]);
     }
 }
