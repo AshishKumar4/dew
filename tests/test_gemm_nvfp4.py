@@ -323,6 +323,13 @@ def test_a_packed_products_formed_rows_take_their_prologues_derivative_at_the_co
 
 
 @INTERPRETS
+def _grouped_wide(rows, stacks, sizes):
+    """`rows` by each group's matrix of `stacks` over its rows (`sizes` counting them), as JAX differentiates
+    them: a grouped product's float64 truth."""
+    return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
+        itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
+
+
 def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_their_initial():
     """Row 16680: a grouped gated expert MLP over an NVFP4 down bank whose rows a combine weighs and sums into
     their tokens after an initial addend (`Combined`: a mixture's routes onto its shared experts' output).
@@ -365,12 +372,10 @@ def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_t
         return run
 
     def truth(x, gate, up, initial):
-        def grouped(rows, stacks):
-            return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
-                itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
         x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
-        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(grouped(x, gate), grouped(x, up), None))
-        rows = grouped(hidden, jnp.asarray(values, jnp.float64))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(
+            _grouped_wide(x, gate, sizes), _grouped_wide(x, up, sizes), None))
+        rows = _grouped_wide(hidden, jnp.asarray(values, jnp.float64), sizes)
         routes = jnp.einsum("tk,tkw->tw", weights.astype(jnp.float64), rows[table])
         return initial.astype(jnp.float64) + routes
 
@@ -415,12 +420,10 @@ def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apa
             return with_gradients(gated)(*operands)
 
     def truth(x, gate, up):
-        def grouped(rows, stacks):
-            return jnp.concatenate([rows[first:last] @ stacks[group] for group, (first, last) in enumerate(
-                itertools.pairwise(np.cumsum([0, *np.asarray(sizes)])))])
         x, gate, up = (operand.astype(jnp.float64) for operand in (x, gate, up))
-        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(grouped(x, gate), grouped(x, up), None))
-        return grouped(hidden, jnp.asarray(values, jnp.float64))
+        hidden = moe.gated_product("swiglu")(*moe.swiglu_clamped(
+            _grouped_wide(x, gate, sizes), _grouped_wide(x, up, sizes), None))
+        return _grouped_wide(hidden, jnp.asarray(values, jnp.float64), sizes)
 
     with generation.assumed("sm90", interpreted=True):
         assert_as_exact(as_given(fused), dew_path(apart), draw, "gated experts over an NVFP4 down bank",
