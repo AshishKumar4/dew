@@ -16,7 +16,7 @@ import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import jax
 import numpy as np
@@ -162,6 +162,9 @@ class SplitLoss:
 
 
 type Declared = Metric | Summary | SplitLoss
+type Phase = Literal["midway", "warm", "cooldown", "final"]
+"""Which of a run's evaluations failed (`Evaluator.survived`): a step's midway one, its validation warm, a
+cooldown branch's, or the run's final one."""
 """A score a fit declares (`dew.training._fit.declarations`), which its selections resolve against."""
 
 
@@ -1202,7 +1205,7 @@ class Evaluator[L, E]:
     `Trainer._evaluator`): what each validation batch is scored a part at a time in (`Evaluation.run`); None,
     a batch whole."""
     survives: bool = True
-    """Whether the run trains on past a midway evaluation's failure (`midway`), the step unscored, or ends
+    """Whether the run goes on past one of its evaluation's failure (`survived`), the step unscored, or ends
     there (`TrainerAdvanced(evaluation_faults="raise")`)."""
 
     def midway(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
@@ -1214,22 +1217,57 @@ class Evaluator[L, E]:
         once every device of the mesh still answers a collective (`_answering`; one that does not ends the
         run, its failure the cause), the failure said whole (its traceback logged, shown, and counted to the
         tracker, `evaluation/failures`) and the step unscored: no ranking or stopping reads a score its
-        evaluation did not make; its seconds, to its failure and past the devices' answer, the run's outside
-        its steps as a scored evaluation's are (`FitRun.other`, row 17013). A run's final evaluation and
-        `Evaluation.run` raise as they fail."""
-        began = time.perf_counter()
+        evaluation did not make (`survived`); its seconds, to its failure and past the devices' answer, the
+        run's outside its steps as a scored evaluation's are (`FitRun.other`, row 17013). `Evaluation.run`
+        raises as it fails."""
+        evaluated = self._charged(run, int(state.step), "midway", lambda: self.evaluation(
+            plan, state, shardings, links, run.training, names, examples=examples))
+        if evaluated is None:
+            return False
+        run.evaluation, run.scored = evaluated, frozenset(plan.suites if names is None else names)
+        return True
+
+    def cooled(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
+               links: Mapping[str, Link], *, examples: int | None) -> None:
+        """A cooldown branch's evaluation of every suite (`evaluation`'s `cooled`) at the run's step, past
+        whose failure the run trains on as past a midway one's (`survived`), the branch unscored; its seconds
+        the branch's (`Trainer._cooled`)."""
+        self.survived(run, run.current, "cooldown", lambda: self.evaluation(
+            plan, state, shardings, links, {}, examples=examples, cooled=True))
+
+    def final(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
+              links: Mapping[str, Link], missing: Sequence[str], joined: Evaluation | None, *,
+              examples: int | None) -> Evaluation | None:
+        """The run's final evaluation of the suites its last step did not score (`missing`), joined to those
+        it did (`joined`), into `run` as `midway` takes one; None past its failure (`survived`), the run's
+        last step scored only as `joined` scored it."""
+        evaluated = self._charged(run, int(state.step), "final", lambda: self.evaluation(
+            plan, state, shardings, links, run.training, missing,
+            joined=None if joined is None else joined.scores, examples=examples))
+        if evaluated is not None:
+            run.evaluation = evaluated
+        return evaluated
+
+    def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
+        """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
+        failed (`Exception`, which every process meets alike, as each of an evaluation's failures is agreed
+        before its next collective) and the run goes on past it (`survives`, `_survived`)."""
         try:
-            run.evaluation = self.evaluation(plan, state, shardings, links, run.training, names,
-                                             examples=examples)
+            return evaluate()
         except Exception as failure:
             if not self.survives:
                 raise
-            self._survived(failure, run, int(state.step))
-            run.other += time.perf_counter() - began
-            return False
-        run.scored = frozenset(plan.suites if names is None else names)
-        run.other += run.evaluation.elapsed_seconds
-        return True
+            self._survived(failure, run, step, phase)
+            return None
+
+    def _charged(self, run: FitRun, step: int, phase: Phase,
+                 evaluate: Callable[[], Evaluation]) -> Evaluation | None:
+        """`survived`, its seconds the run's outside its steps (`FitRun.other`): a scored evaluation's own,
+        else the failed one's to its failure and past the devices' answer."""
+        began = time.perf_counter()
+        evaluated = self.survived(run, step, phase, evaluate)
+        run.other += (time.perf_counter() - began) if evaluated is None else evaluated.elapsed_seconds
+        return evaluated
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:
@@ -1243,27 +1281,27 @@ class Evaluator[L, E]:
         except Exception as failure:
             if not self.survives:
                 raise
-            run.warm_failed = functools.partial(self._survived, failure, run, run.current)
+            run.warm_failed = functools.partial(self._survived, failure, run, run.current, "warm")
 
-    def _survived(self, failure: Exception, run: FitRun, step: int) -> None:
-        """`midway`'s failure past which the run trains on, once its devices answer (`_answering`)."""
+    def _survived(self, failure: Exception, run: FitRun, step: int, phase: Phase) -> None:
+        """A failed evaluation (`phase`'s) the run goes on past, once its devices answer (`_answering`)."""
         try:
             _answering(self.mesh)
         except Exception as gone:
             raise failure from gone
         run.evaluation_failures.append(step)
-        _log.error("the evaluation at step %d failed; the run trains on, the step unscored", step,
+        _log.error("the %s evaluation at step %d failed; the run goes on, the step unscored", phase, step,
                    exc_info=failure)
 
         def said() -> None:
             if jax.process_index() != 0:
                 return
-            self.display.note(f"Evaluation at step {step} failed ({type(failure).__name__}: {failure}); "
-                              "training continues, the step unscored", style="bold red")
+            self.display.note(f"The {phase} evaluation at step {step} failed ({type(failure).__name__}: "
+                              f"{failure}); the run goes on, the step unscored", style="bold red")
             if self.tracker is not None:
                 self.tracker.log({"evaluation/failures": float(len(run.evaluation_failures))}, step)
 
-        agreed("failed evaluation reporting", said)
+        agreed(f"failed {phase} evaluation reporting", said)
 
     def admitted(self, plan: FitPlan) -> dict[str, list[Batch]] | None:
         """Validate each suite before training. Retain only the input shapes for compile-only warming."""

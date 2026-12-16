@@ -278,8 +278,8 @@ class TrainerAdvanced(Generic[Loss, Effects]):
     skip_nonfinite: bool = False
     """Skip a step that is not finite, which a run otherwise takes and stops at (training.md)."""
     evaluation_faults: Literal["continue", "raise"] = "continue"
-    """A midway evaluation's failure: "continue" trains on past it, said, the step unscored; "raise" ends the
-    run (`dew.training.evaluation.Evaluator.midway`). A final evaluation's failure ends it either way."""
+    """An evaluation's failure (a midway, warm, cooldown or final one): "continue" goes on past it, said, the
+    step unscored; "raise" ends the run (`dew.training.evaluation.Evaluator.survived`)."""
     step: Callable[[Objective[Loss, Effects], optax.GradientTransformation], StepFn] | None = None
     """Replaces the built-in transaction. A custom step then owns the clocks, the scaler, the EMA and the
     mutable writes, and the compiled wrapper owns only the attempted-step counter; it passes a model that
@@ -2189,10 +2189,10 @@ class Trainer(Generic[Loss, Effects]):
             self._display.note(f"The training data ran out {done} steps into the cooldown from step "
                                f"{run.current}, which records no score")
         else:
-            self._evaluator().evaluation(
-                dataclasses.replace(plan, summaries=()), dataclasses.replace(cooled, step=step_at), shardings,
-                self._compiler.links(self.device_mesh), {}, examples=self._consumed(interval, counted),
-                cooled=True)
+            self._evaluator().cooled(run, dataclasses.replace(plan, summaries=()),
+                                     dataclasses.replace(cooled, step=step_at), shardings,
+                                     self._compiler.links(self.device_mesh),
+                                     examples=self._consumed(interval, counted))
         if checkpoints is not None and not cut:
             checkpoints.cooling(None)
         released(apart(cooled)[0])
@@ -2327,14 +2327,13 @@ class Trainer(Generic[Loss, Effects]):
                                                                              or run.checkpoint_due):
                 self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=True)
                 checkpoints.wait()
+            # The final evaluation's, joined to the last step's (`joined`); the last step's past its failure.
+            scores = {} if joined is None else joined.scores
             if not plan.suites or missing:
                 run.wait_for_evaluation()
-                run.evaluation = self._evaluator().evaluation(
-                    plan, state, shardings, self._compiler.links(self.device_mesh), run.training, missing,
-                    joined=None if joined is None else joined.scores, examples=self._consumed(interval))
-                run.other += run.evaluation.elapsed_seconds
-            assert run.evaluation is not None
-            scores = run.evaluation.scores
+                final = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
+                    self.device_mesh), missing, joined, examples=self._consumed(interval))
+                scores = scores if final is None else final.scores
         # A token update may cross the pause and the budget at once, which still saves the whole state.
         self._saves(plan, run, interval, state, position, scores, evaluation_due=bool(scores), final=True,
                     full=plan.paused(current, run.clock.read, interval.consumed))
