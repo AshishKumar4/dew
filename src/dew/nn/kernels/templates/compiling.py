@@ -8,6 +8,7 @@ import contextlib
 import contextvars
 import dataclasses
 import functools
+import importlib
 import itertools
 import json
 import logging
@@ -192,11 +193,12 @@ def _payload_message(key: str) -> type:
     """The message class of the payload XLA keys `key`, from the schema its bindings state
     (`error_payloads_descriptor`, `error_payload_messages`)."""
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-    from jax._src.lib import _jax
 
+    # XLA's bindings, which state no Python types, read as `instrumentation` reads them.
+    bindings = importlib.import_module("jaxlib._jax")
     pool = descriptor_pool.DescriptorPool()
-    pool.Add(descriptor_pb2.FileDescriptorProto.FromString(_jax.error_payloads_descriptor()))
-    return message_factory.GetMessageClass(pool.FindMessageTypeByName(_jax.error_payload_messages[key]))
+    pool.Add(descriptor_pb2.FileDescriptorProto.FromString(bindings.error_payloads_descriptor()))
+    return message_factory.GetMessageClass(pool.FindMessageTypeByName(bindings.error_payload_messages[key]))
 
 
 def resource_asked(payloads: Mapping[str, bytes], resource: str) -> int | None:
