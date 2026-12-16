@@ -1298,7 +1298,8 @@ def exact_products_over_a_scalar(x, scale, *matrices):
             for w in matrices]
 
 
-def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
+@pytest.mark.parametrize("placed", ["set mesh", "map alone"])
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
     compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
@@ -1322,9 +1323,12 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
     typed = (jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
              *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
-    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`): each launch certified on
-    # the mesh its program's call runs on.
-    with (compiling_for("sm103", mesh), jax.set_mesh(mesh),
+    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
+    # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
+    # certified on the map's abstract mesh over compile-only GPUs of its kind
+    # (`report._certifying_placement`).
+    around = jax.set_mesh(mesh) if placed == "set mesh" else contextlib.nullcontext()
+    with (compiling_for("sm103", mesh), around,
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as found):
         dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),

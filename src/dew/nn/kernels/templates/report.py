@@ -1952,14 +1952,22 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
     call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`kept_lowerings.PallasLowerings` keys both); else a mesh of its own on `device`."""
+    lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no concrete mesh
+    (`jax.shard_map` under a compile point with no `jax.set_mesh` around it) holding every such axis
+    manual, its abstract mesh's shape over compile-only GPUs of the certifying target, its axes held
+    manual as the map's call holds them; else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
-    manual = frozenset(jax.sharding.get_abstract_mesh().manual_axes)
+    held = jax.sharding.get_abstract_mesh()
+    manual = frozenset(held.manual_axes)
     if (not placed.empty and device in placed.devices.flat
             and all(size == 1 or name in manual for name, size in placed.shape.items())):
         return placed, manual
+    if (placed.empty and manual and not held.empty
+            and all(size == 1 or name in manual for name, size in held.shape.items())):
+        devices = generation.compile_only_gpus(generation.gpu_target().generation, held.size)
+        return jax.sharding.Mesh(np.asarray(devices).reshape(held.axis_sizes), held.axis_names), manual
     return jax.sharding.Mesh([device], ("launch",)), frozenset()
 
 
