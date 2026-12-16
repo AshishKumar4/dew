@@ -319,7 +319,7 @@ def prepared(x: jax.Array, projections: Sequence[Dense], leaves: Leaves) -> Prep
     return Prepared(inputs, kernels, biases, leaves.stored)
 
 
-def mapped_with(projection: nn.Module, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
+def mapped_with(projection: Dense, x: jax.Array, after: Callable[..., jax.Array], *rows: jax.Array
                 ) -> jax.Array | None:
     """`after(projection(x), *rows)` where a launch takes each device's rows' product of `projection`
     (`projections.mapped_shards`: a mesh's automatic axes split the rows alone): the product and `after`,

@@ -165,7 +165,7 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     step = Step(step=jnp.int32(0), key=jax.random.key(1), ema=None)
 
     def loss(params):
-        return objective.loss({**rest, "params": params}, batch, step)[0].mean()[0]
+        return objective.reduce_loss(objective.loss({**rest, "params": params}, batch, step)[0])[0]
 
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1))):

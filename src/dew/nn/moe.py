@@ -69,9 +69,6 @@ from .activations import (
     swiglu_clamped,
 )
 from .blocks import normal_kernel
-from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
-from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
-from .kernels import formats, gemm, generation, projections
 from .expert_routes import (
     _combined_routes,
     _combined_with,
@@ -81,6 +78,9 @@ from .expert_routes import (
     _sums_after,
     expert_order,
 )
+from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
+from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
+from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined, weighted, weighted_slots
 from .kernels.routed import routes_summed
 from .kernels.router import ROUTER, RouterCase, routed

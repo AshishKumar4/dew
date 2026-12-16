@@ -8,7 +8,7 @@ import jax.numpy as jnp
 from jax.custom_derivatives import zero_from_primal
 
 from .derivatives import Realization, Statement, bind
-from .kernels.combined import Combined
+from .kernels.combined import Combined, weighted
 from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
 from .precision import at_least_fp32
 
