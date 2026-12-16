@@ -239,7 +239,7 @@ class Delivered[Item](IndexedRows[Item]):
     @functools.cached_property
     def _slots(self) -> Ranges | None:
         """Each delivered batch's rows where a short last batch can be delivered anywhere, read as the order
-        is first asked; None where every batch is whole (an order of whole batches, or one that never ends)."""
+        is first asked; None where every batch is whole (whole batches alone, or an order that never ends)."""
         length = len(self._rows)
         if length == sys.maxsize or not length % self._size:
             return None
