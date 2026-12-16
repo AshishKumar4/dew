@@ -1143,7 +1143,7 @@ fn algebra_price_traced_region<'py>(
         forms_kind,
         leaves,
         params,
-        literals.unwrap_or_default(),
+        literals,
         expected_roots,
     )?;
     let (cost, work) = py
@@ -1214,7 +1214,7 @@ fn build_price_spec(
     forms_kind: Option<&str>,
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
-    literals: Vec<(Vec<usize>, String)>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
     expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
 ) -> PyResult<RegionPriceSpec> {
     let handle = extract_target(target)?;
@@ -1247,7 +1247,7 @@ fn build_job(
     forms_kind: Option<&str>,
     leaves: &Bound<'_, PyDict>,
     params: &Bound<'_, PyList>,
-    literals: Vec<(Vec<usize>, String)>,
+    literals: Option<Vec<(Vec<usize>, String)>>,
     expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
     root_name: Option<String>,
     compute_before: bool,
@@ -1365,7 +1365,7 @@ fn algebra_saturate_and_extract<'py>(
         forms_kind,
         leaves,
         params,
-        literals.unwrap_or_default(),
+        literals,
         expected_roots,
         root_name,
         compute_before,
@@ -1496,9 +1496,9 @@ fn algebra_saturate_and_extract_batch<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 0,
         };
-        let literals: Vec<(Vec<usize>, String)> = match d.get_item("literals")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => Vec::new(),
+        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
         };
         let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
             match d.get_item("expected_roots")? {
@@ -1684,9 +1684,9 @@ fn algebra_saturate_and_extract_multi<'py>(
             Some(v) if !v.is_none() => v.extract()?,
             _ => 50_000,
         };
-        let literals: Vec<(Vec<usize>, String)> = match d.get_item("literals")? {
-            Some(v) if !v.is_none() => v.extract()?,
-            _ => Vec::new(),
+        let literals: Option<Vec<(Vec<usize>, String)>> = match d.get_item("literals")? {
+            Some(v) if !v.is_none() => Some(v.extract()?),
+            _ => None,
         };
         let expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>> =
             match d.get_item("expected_roots")? {
@@ -2068,7 +2068,7 @@ impl PyRimeEGraph {
             None,
             leaves,
             params,
-            literals.unwrap_or_default(),
+            literals,
             None,
         )?;
         let DerivationPlanResult {

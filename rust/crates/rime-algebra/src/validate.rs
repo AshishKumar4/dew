@@ -48,6 +48,16 @@ pub struct DotContract {
     pub made_dtype_id: Option<u32>,
 }
 
+/// Interned dtype IDs needed by pure `CheckedDag` type propagation (`bool`, complex/float `abs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DtypeIds {
+    pub bool_id: u32,
+    pub complex64_id: u32,
+    pub complex128_id: u32,
+    pub float32_id: u32,
+    pub float64_id: u32,
+}
+
 /// Trusted per-parameter contract frozen from `Region.params` before `egglog` runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamContract {
@@ -55,6 +65,7 @@ pub struct ParamContract {
     pub reduce_axes: Vec<usize>,
     pub convert_dtype_id: Option<u32>,
     pub is_bool_unary: bool,
+    pub is_abs_unary: bool,
     pub shaped_kind: ShapedOpKind,
     pub shaped_dims: Vec<usize>,
     pub shaped_axes: Vec<usize>,
@@ -282,6 +293,12 @@ pub enum ValidationError {
     RootDtypeMismatch { index: usize },
     #[error("extracted node {node} integer element-count overflow")]
     ShapeProductOverflow { node: usize },
+    #[error("extracted node {node} operands have mismatched dtypes")]
+    OperandDtypeMismatch { node: usize },
+    #[error("extracted TermConvert node {node} param {param_index} has no target dtype")]
+    ConvertMissingDtype { node: usize, param_index: usize },
+    #[error("extracted TermReduce node {node} axes disagree with param {param_index}")]
+    ReduceParamAxesMismatch { node: usize, param_index: usize },
 }
 
 fn validate_csr_and_topology(dag: &CheckedDag) -> Result<(), ValidationError> {
@@ -412,14 +429,13 @@ fn expect_param_idx(
     param_count: usize,
 ) -> Result<usize, ValidationError> {
     let raw = expect_int(types, node, child)?;
-    if raw < 0 {
+    let Ok(idx) = usize::try_from(raw) else {
         return Err(ValidationError::InvalidParamIndex {
             node,
             param_index: raw,
             count: param_count,
         });
-    }
-    let idx = raw as usize;
+    };
     if idx >= param_count {
         return Err(ValidationError::InvalidParamIndex {
             node,
@@ -428,6 +444,19 @@ fn expect_param_idx(
         });
     }
     Ok(idx)
+}
+
+fn check_matching_dtypes(
+    node: usize,
+    a: Option<u32>,
+    b: Option<u32>,
+) -> Result<(), ValidationError> {
+    if let (Some(x), Some(y)) = (a, b)
+        && x != y
+    {
+        return Err(ValidationError::OperandDtypeMismatch { node });
+    }
+    Ok(())
 }
 
 fn lookup_leaf(leaves: &[LeafContract], leaf_index: i64) -> Option<usize> {
@@ -442,6 +471,9 @@ fn lookup_leaf(leaves: &[LeafContract], leaf_index: i64) -> Option<usize> {
 }
 
 fn broadcast_two_shapes(lhs: &[usize], rhs: &[usize]) -> Option<Vec<usize>> {
+    if !lhs.is_empty() && !rhs.is_empty() && lhs.len() != rhs.len() {
+        return None;
+    }
     let max_rank = if lhs.len() >= rhs.len() {
         lhs.len()
     } else {
@@ -652,6 +684,26 @@ fn validate_dot_shapes(
     }
 }
 
+fn check_reduce_param_axes(
+    node: usize,
+    param_index: usize,
+    got: &[i64],
+    expected: &[usize],
+) -> Result<(), ValidationError> {
+    if got.len() != expected.len() {
+        return Err(ValidationError::ReduceParamAxesMismatch { node, param_index });
+    }
+    let mut i = 0usize;
+    while i < got.len() {
+        match usize::try_from(got[i]) {
+            Ok(ax) if ax == expected[i] => {}
+            _ => return Err(ValidationError::ReduceParamAxesMismatch { node, param_index }),
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 fn validate_reduce_shape(
     node: usize,
     xs: &[usize],
@@ -662,14 +714,20 @@ fn validate_reduce_shape(
     let mut i = 0usize;
     while i < axes.len() {
         let raw = axes[i];
-        if raw < 0 || (raw as usize) >= rank {
+        let Ok(ax) = usize::try_from(raw) else {
+            return Err(ValidationError::ReduceAxisInvalid {
+                node,
+                axis: raw,
+                rank,
+            });
+        };
+        if ax >= rank {
             return Err(ValidationError::ReduceAxisInvalid {
                 node,
                 axis: raw,
                 rank,
             });
         }
-        let ax = raw as usize;
         if reduced[ax] {
             return Err(ValidationError::ReduceDuplicateAxis { node, axis: ax });
         }
@@ -782,7 +840,10 @@ fn validate_shaped_op(
             }
             Ok(Some(out))
         }
-        ShapedOpKind::Other => Ok(None),
+        ShapedOpKind::Other => Err(ValidationError::InvalidShapedOp {
+            node,
+            kind: "unknown",
+        }),
     }
 }
 
@@ -841,15 +902,17 @@ fn check_expected_roots(
             while ri < expected_roots.len() {
                 let (got_sh, got_dt) = &got_roots[ri];
                 let exp = &expected_roots[ri];
-                if let (Some(g), Some(e)) = (got_sh, &exp.shape)
-                    && g != e
-                {
-                    return Err(ValidationError::RootShapeMismatch { index: ri });
+                if let Some(e) = &exp.shape {
+                    match got_sh {
+                        Some(g) if g == e => {}
+                        _ => return Err(ValidationError::RootShapeMismatch { index: ri }),
+                    }
                 }
-                if let (Some(g), Some(e)) = (*got_dt, exp.dtype_id)
-                    && g != e
-                {
-                    return Err(ValidationError::RootDtypeMismatch { index: ri });
+                if let Some(e) = exp.dtype_id {
+                    match *got_dt {
+                        Some(g) if g == e => {}
+                        _ => return Err(ValidationError::RootDtypeMismatch { index: ri }),
+                    }
                 }
                 ri += 1;
             }
@@ -863,15 +926,17 @@ fn check_expected_roots(
                 });
             }
             let exp = &expected_roots[0];
-            if let (Some(g), Some(e)) = (shape, &exp.shape)
-                && g != e
-            {
-                return Err(ValidationError::RootShapeMismatch { index: 0 });
+            if let Some(e) = &exp.shape {
+                match shape {
+                    Some(g) if g == e => {}
+                    _ => return Err(ValidationError::RootShapeMismatch { index: 0 }),
+                }
             }
-            if let (Some(g), Some(e)) = (*dtype_id, exp.dtype_id)
-                && g != e
-            {
-                return Err(ValidationError::RootDtypeMismatch { index: 0 });
+            if let Some(e) = exp.dtype_id {
+                match *dtype_id {
+                    Some(g) if g == e => {}
+                    _ => return Err(ValidationError::RootDtypeMismatch { index: 0 }),
+                }
             }
             Ok(())
         }
@@ -884,13 +949,13 @@ fn check_expected_roots(
 }
 
 /// Pure Aeneas-extractable certifying validator for one extracted `Term` `CheckedDag` against the
-/// frozen input contract (`leaves`, `params`, `literals`, `bool_dtype_id`, `expected_roots`).
+/// frozen input contract (`leaves`, `params`, `literals`, `dtypes`, `expected_roots`).
 pub fn validate_checked_term_dag(
     dag: &CheckedDag,
     leaves: &[LeafContract],
     params: &[ParamContract],
-    literals: &[LiteralContract],
-    bool_dtype_id: u32,
+    literals: Option<&[LiteralContract]>,
+    dtypes: DtypeIds,
     expected_roots: Option<&[ExpectedRoot]>,
 ) -> Result<Vec<NodeType>, ValidationError> {
     validate_csr_and_topology(dag)?;
@@ -938,53 +1003,65 @@ pub fn validate_checked_term_dag(
             CheckedOp::TermLiteral => {
                 expect_arity(idx, ch, 1)?;
                 let raw = expect_int(&types, idx, ch[0])?;
-                if raw < 0 {
+                let lit_count = match literals {
+                    Some(lits) => lits.len(),
+                    None => 0,
+                };
+                let Ok(li) = usize::try_from(raw) else {
                     return Err(ValidationError::InvalidLiteral {
                         node: idx,
                         lit_index: raw,
-                        count: literals.len(),
+                        count: lit_count,
                     });
-                }
-                if !literals.is_empty() {
-                    let li = raw as usize;
-                    if li >= literals.len() {
-                        return Err(ValidationError::InvalidLiteral {
-                            node: idx,
-                            lit_index: raw,
-                            count: literals.len(),
-                        });
+                };
+                match literals {
+                    Some(lits) => {
+                        if li >= lits.len() {
+                            return Err(ValidationError::InvalidLiteral {
+                                node: idx,
+                                lit_index: raw,
+                                count: lits.len(),
+                            });
+                        }
+                        NodeType::Term {
+                            shape: Some(lits[li].shape.clone()),
+                            dtype_id: Some(lits[li].dtype_id),
+                        }
                     }
-                    NodeType::Term {
-                        shape: Some(literals[li].shape.clone()),
-                        dtype_id: Some(literals[li].dtype_id),
-                    }
-                } else {
-                    NodeType::Term {
+                    None => NodeType::Term {
                         shape: None,
                         dtype_id: None,
-                    }
+                    },
                 }
             }
             CheckedOp::TermBinary => {
                 expect_arity(idx, ch, 4)?;
                 expect_str(&types, idx, ch[1])?;
-                let _ = expect_param_idx(&types, idx, ch[3], params.len())?;
+                let p_idx = expect_param_idx(&types, idx, ch[3], params.len())?;
                 let (ls, ldt) = expect_term(&types, idx, ch[0])?;
                 let (rs, rdt) = expect_term(&types, idx, ch[2])?;
+                check_matching_dtypes(idx, ldt, rdt)?;
                 let shape = broadcast_opt_two(idx, ls, rs)?;
-                let dtype_id = if ldt == rdt { ldt } else { None };
+                let dtype_id = if params[p_idx].convert_dtype_id.is_some() {
+                    params[p_idx].convert_dtype_id
+                } else if ldt.is_some() {
+                    ldt
+                } else {
+                    rdt
+                };
                 NodeType::Term { shape, dtype_id }
             }
             CheckedOp::TermCompare => {
                 expect_arity(idx, ch, 4)?;
                 expect_str(&types, idx, ch[1])?;
                 let _ = expect_param_idx(&types, idx, ch[3], params.len())?;
-                let (ls, _) = expect_term(&types, idx, ch[0])?;
-                let (rs, _) = expect_term(&types, idx, ch[2])?;
+                let (ls, ldt) = expect_term(&types, idx, ch[0])?;
+                let (rs, rdt) = expect_term(&types, idx, ch[2])?;
+                check_matching_dtypes(idx, ldt, rdt)?;
                 let shape = broadcast_opt_two(idx, ls, rs)?;
                 NodeType::Term {
                     shape,
-                    dtype_id: Some(bool_dtype_id),
+                    dtype_id: Some(dtypes.bool_id),
                 }
             }
             CheckedOp::TermUnary => {
@@ -994,9 +1071,15 @@ pub fn validate_checked_term_dag(
                 let (xs, dt) = expect_term(&types, idx, ch[0])?;
                 let p = &params[p_idx];
                 let dtype_id = if p.is_bool_unary {
-                    Some(bool_dtype_id)
+                    Some(dtypes.bool_id)
                 } else if p.convert_dtype_id.is_some() {
                     p.convert_dtype_id
+                } else if p.is_abs_unary {
+                    match dt {
+                        Some(id) if id == dtypes.complex64_id => Some(dtypes.float32_id),
+                        Some(id) if id == dtypes.complex128_id => Some(dtypes.float64_id),
+                        other => other,
+                    }
                 } else {
                     dt
                 };
@@ -1010,34 +1093,44 @@ pub fn validate_checked_term_dag(
                 let (cs, _) = expect_term(&types, idx, ch[0])?;
                 let (xs, xdt) = expect_term(&types, idx, ch[1])?;
                 let (ys, ydt) = expect_term(&types, idx, ch[2])?;
+                check_matching_dtypes(idx, xdt, ydt)?;
                 let xy = broadcast_opt_two(idx, xs, ys)?;
                 let shape = broadcast_opt_two(idx, cs, &xy)?;
-                let dtype_id = if xdt == ydt { xdt } else { None };
+                let dtype_id = if xdt.is_some() { xdt } else { ydt };
                 NodeType::Term { shape, dtype_id }
             }
             CheckedOp::TermClamp => {
                 expect_arity(idx, ch, 3)?;
-                let (los, _) = expect_term(&types, idx, ch[0])?;
+                let (los, lodt) = expect_term(&types, idx, ch[0])?;
                 let (xs, xdt) = expect_term(&types, idx, ch[1])?;
-                let (his, _) = expect_term(&types, idx, ch[2])?;
+                let (his, hidt) = expect_term(&types, idx, ch[2])?;
+                check_matching_dtypes(idx, lodt, xdt)?;
+                check_matching_dtypes(idx, xdt, hidt)?;
+                check_matching_dtypes(idx, lodt, hidt)?;
                 let lox = broadcast_opt_two(idx, los, xs)?;
                 let shape = broadcast_opt_two(idx, &lox, his)?;
-                NodeType::Term {
-                    shape,
-                    dtype_id: xdt,
-                }
+                let dtype_id = if xdt.is_some() {
+                    xdt
+                } else if lodt.is_some() {
+                    lodt
+                } else {
+                    hidt
+                };
+                NodeType::Term { shape, dtype_id }
             }
             CheckedOp::TermConvert => {
                 expect_arity(idx, ch, 2)?;
                 let p_idx = expect_param_idx(&types, idx, ch[1], params.len())?;
-                let (xs, xdt) = expect_term(&types, idx, ch[0])?;
-                let dtype_id = match params[p_idx].convert_dtype_id {
-                    Some(new_dt) => Some(new_dt),
-                    None => xdt,
+                let (xs, _) = expect_term(&types, idx, ch[0])?;
+                let Some(new_dt) = params[p_idx].convert_dtype_id else {
+                    return Err(ValidationError::ConvertMissingDtype {
+                        node: idx,
+                        param_index: p_idx,
+                    });
                 };
                 NodeType::Term {
                     shape: xs.clone(),
-                    dtype_id,
+                    dtype_id: Some(new_dt),
                 }
             }
             CheckedOp::TermShaped => {
@@ -1045,6 +1138,12 @@ pub fn validate_checked_term_dag(
                 expect_str(&types, idx, ch[1])?;
                 let p_idx = expect_param_idx(&types, idx, ch[2], params.len())?;
                 let (xs_opt, dt) = expect_term(&types, idx, ch[0])?;
+                if params[p_idx].shaped_kind == ShapedOpKind::Other {
+                    return Err(ValidationError::InvalidShapedOp {
+                        node: idx,
+                        kind: "unknown",
+                    });
+                }
                 let shape = match xs_opt {
                     Some(xs) => validate_shaped_op(idx, &params[p_idx], xs)?,
                     None => None,
@@ -1057,14 +1156,20 @@ pub fn validate_checked_term_dag(
             CheckedOp::TermReduce => {
                 expect_arity(idx, ch, 4)?;
                 expect_str(&types, idx, ch[1])?;
-                let _ = expect_param_idx(&types, idx, ch[3], params.len())?;
+                let p_idx = expect_param_idx(&types, idx, ch[3], params.len())?;
                 let (xs_opt, dt) = expect_term(&types, idx, ch[0])?;
                 let shape = match &types[ch[2]] {
-                    NodeType::EmptyVec => xs_opt.clone(),
-                    NodeType::IntVec(axes) => match xs_opt {
-                        Some(xs) => Some(validate_reduce_shape(idx, xs, axes)?),
-                        None => None,
-                    },
+                    NodeType::EmptyVec => {
+                        check_reduce_param_axes(idx, p_idx, &[], &params[p_idx].reduce_axes)?;
+                        xs_opt.clone()
+                    }
+                    NodeType::IntVec(axes) => {
+                        check_reduce_param_axes(idx, p_idx, axes, &params[p_idx].reduce_axes)?;
+                        match xs_opt {
+                            Some(xs) => Some(validate_reduce_shape(idx, xs, axes)?),
+                            None => None,
+                        }
+                    }
                     _ => {
                         return Err(ValidationError::SortMismatch {
                             node: idx,
@@ -1145,6 +1250,16 @@ pub fn validate_checked_term_dag(
         idx += 1;
     }
 
+    match &types[dag.root] {
+        NodeType::Bundle(_) | NodeType::Term { .. } => {}
+        _ => {
+            return Err(ValidationError::SortMismatch {
+                node: dag.root,
+                child: dag.root,
+                expected: "TermBundle or Term",
+            });
+        }
+    }
     if let Some(exp) = expected_roots {
         check_expected_roots(dag.root, &types[dag.root], exp)?;
     }
@@ -1714,7 +1829,13 @@ pub fn validate_extracted_term_arena(
 ) -> Result<CheckedDag, ValidationError> {
     let dag = arena_to_checked_dag(arena)?;
     let mut dtypes: Vec<String> = Vec::new();
-    let bool_dtype_id = intern_dtype(&mut dtypes, "bool");
+    let dtype_ids = DtypeIds {
+        bool_id: intern_dtype(&mut dtypes, "bool"),
+        complex64_id: intern_dtype(&mut dtypes, "complex64"),
+        complex128_id: intern_dtype(&mut dtypes, "complex128"),
+        float32_id: intern_dtype(&mut dtypes, "float32"),
+        float64_id: intern_dtype(&mut dtypes, "float64"),
+    };
 
     let mut leaves: Vec<LeafContract> = Vec::with_capacity(spec.leaves.len());
     for (&leaf_index, info) in &spec.leaves {
@@ -1751,20 +1872,24 @@ pub fn validate_extracted_term_arena(
             reduce_axes: p.reduce_axes.clone(),
             convert_dtype_id,
             is_bool_unary: p.prim_name == "is_finite",
+            is_abs_unary: p.prim_name == "abs",
             shaped_kind,
             shaped_dims: p.shaped_dims.clone(),
             shaped_axes: p.shaped_axes.clone(),
         });
     }
 
-    let mut literals: Vec<LiteralContract> = Vec::with_capacity(spec.literals.len());
-    for (sh, dt) in &spec.literals {
-        let dtype_id = intern_dtype(&mut dtypes, dt);
-        literals.push(LiteralContract {
-            shape: sh.clone(),
-            dtype_id,
-        });
-    }
+    let literals_vec: Option<Vec<LiteralContract>> = spec.literals.as_ref().map(|raw_lits| {
+        let mut out = Vec::with_capacity(raw_lits.len());
+        for (sh, dt) in raw_lits {
+            let dtype_id = intern_dtype(&mut dtypes, dt);
+            out.push(LiteralContract {
+                shape: sh.clone(),
+                dtype_id,
+            });
+        }
+        out
+    });
 
     let expected_slice_raw = expected_root_override.or(spec.expected_roots.as_deref());
     let expected_vec: Option<Vec<ExpectedRoot>> = expected_slice_raw.map(|slice| {
@@ -1781,8 +1906,8 @@ pub fn validate_extracted_term_arena(
         &dag,
         &leaves,
         &params,
-        &literals,
-        bool_dtype_id,
+        literals_vec.as_deref(),
+        dtype_ids,
         expected_vec.as_deref(),
     )?;
     Ok(dag)
@@ -1819,6 +1944,27 @@ pub fn validate_extracted_structural_arena(
 mod tests {
     use super::*;
 
+    const TEST_DTYPES: DtypeIds = DtypeIds {
+        bool_id: 0,
+        complex64_id: 1,
+        complex128_id: 2,
+        float32_id: 3,
+        float64_id: 4,
+    };
+
+    fn empty_param() -> ParamContract {
+        ParamContract {
+            product: None,
+            reduce_axes: vec![],
+            convert_dtype_id: None,
+            is_bool_unary: false,
+            is_abs_unary: false,
+            shaped_kind: ShapedOpKind::Other,
+            shaped_dims: vec![],
+            shaped_axes: vec![],
+        }
+    }
+
     fn build_csr(entries: Vec<(CheckedOp, Vec<usize>)>, root: usize) -> CheckedDag {
         let mut ops = Vec::with_capacity(entries.len());
         let mut child_indptr = Vec::with_capacity(entries.len() + 1);
@@ -1841,27 +1987,21 @@ mod tests {
     fn rejects_rank2_dot_with_axis2_contraction_witness() {
         // Witness of a malformed TermDot contracting lhs axis 2 on a rank-2 operand:
         // TermDot(TermLeaf(6), TermLeaf(6), 0) where TermLeaf(6) is rank-2 [16, 8]
-        // and param 0 contracts lhs axis 2 against rhs axis 0!
+        // and param 0 contracts lhs axis 2 against rhs axis 0.
         let leaves = vec![LeafContract {
             leaf_index: 6,
             shape: vec![16, 8],
-            dtype_id: 1,
+            dtype_id: TEST_DTYPES.float32_id,
         }];
-        let params = vec![ParamContract {
-            product: Some(DotContract {
-                lhs_contracted: vec![2],
-                rhs_contracted: vec![0],
-                lhs_batch: vec![],
-                rhs_batch: vec![],
-                made_dtype_id: Some(1),
-            }),
-            reduce_axes: vec![],
-            convert_dtype_id: None,
-            is_bool_unary: false,
-            shaped_kind: ShapedOpKind::Other,
-            shaped_dims: vec![],
-            shaped_axes: vec![],
-        }];
+        let mut p0 = empty_param();
+        p0.product = Some(DotContract {
+            lhs_contracted: vec![2],
+            rhs_contracted: vec![0],
+            lhs_batch: vec![],
+            rhs_batch: vec![],
+            made_dtype_id: Some(TEST_DTYPES.float32_id),
+        });
+        let params = vec![p0];
         let dag = build_csr(
             vec![
                 (CheckedOp::IntLit(6), vec![]),
@@ -1874,7 +2014,7 @@ mod tests {
             5,
         );
         assert_eq!(
-            validate_checked_term_dag(&dag, &leaves, &params, &[], 0, None),
+            validate_checked_term_dag(&dag, &leaves, &params, Some(&[]), TEST_DTYPES, None),
             Err(ValidationError::DotAxisOutOfRange {
                 node: 3,
                 side: "lhs",
@@ -1890,29 +2030,23 @@ mod tests {
             LeafContract {
                 leaf_index: 1,
                 shape: vec![8, 6, 16],
-                dtype_id: 1,
+                dtype_id: TEST_DTYPES.float32_id,
             },
             LeafContract {
                 leaf_index: 6,
                 shape: vec![16, 8],
-                dtype_id: 1,
+                dtype_id: TEST_DTYPES.float32_id,
             },
         ];
-        let params = vec![ParamContract {
-            product: Some(DotContract {
-                lhs_contracted: vec![2],
-                rhs_contracted: vec![0],
-                lhs_batch: vec![],
-                rhs_batch: vec![],
-                made_dtype_id: Some(1),
-            }),
-            reduce_axes: vec![],
-            convert_dtype_id: None,
-            is_bool_unary: false,
-            shaped_kind: ShapedOpKind::Other,
-            shaped_dims: vec![],
-            shaped_axes: vec![],
-        }];
+        let mut p0 = empty_param();
+        p0.product = Some(DotContract {
+            lhs_contracted: vec![2],
+            rhs_contracted: vec![0],
+            lhs_batch: vec![],
+            rhs_batch: vec![],
+            made_dtype_id: Some(TEST_DTYPES.float32_id),
+        });
+        let params = vec![p0];
         let dag = build_csr(
             vec![
                 (CheckedOp::IntLit(1), vec![]),
@@ -1928,32 +2062,242 @@ mod tests {
         );
         let expected_ok = [ExpectedRoot {
             shape: Some(vec![8, 6, 8]),
-            dtype_id: Some(1),
+            dtype_id: Some(TEST_DTYPES.float32_id),
         }];
-        let types =
-            validate_checked_term_dag(&dag, &leaves, &params, &[], 0, Some(&expected_ok)).unwrap();
+        let types = validate_checked_term_dag(
+            &dag,
+            &leaves,
+            &params,
+            Some(&[]),
+            TEST_DTYPES,
+            Some(&expected_ok),
+        )
+        .unwrap();
         assert_eq!(
             types[5],
             NodeType::Term {
                 shape: Some(vec![8, 6, 8]),
-                dtype_id: Some(1),
+                dtype_id: Some(TEST_DTYPES.float32_id),
             }
         );
         let wrong_shape = [ExpectedRoot {
             shape: Some(vec![8, 6, 16]),
-            dtype_id: Some(1),
+            dtype_id: Some(TEST_DTYPES.float32_id),
         }];
         assert_eq!(
-            validate_checked_term_dag(&dag, &leaves, &params, &[], 0, Some(&wrong_shape)),
+            validate_checked_term_dag(
+                &dag,
+                &leaves,
+                &params,
+                Some(&[]),
+                TEST_DTYPES,
+                Some(&wrong_shape)
+            ),
             Err(ValidationError::RootShapeMismatch { index: 0 })
         );
         let wrong_dtype = [ExpectedRoot {
             shape: Some(vec![8, 6, 8]),
-            dtype_id: Some(2),
+            dtype_id: Some(TEST_DTYPES.float64_id),
         }];
         assert_eq!(
-            validate_checked_term_dag(&dag, &leaves, &params, &[], 0, Some(&wrong_dtype)),
+            validate_checked_term_dag(
+                &dag,
+                &leaves,
+                &params,
+                Some(&[]),
+                TEST_DTYPES,
+                Some(&wrong_dtype)
+            ),
             Err(ValidationError::RootDtypeMismatch { index: 0 })
+        );
+    }
+
+    #[test]
+    fn enforces_zero_literals_root_sort_jax_broadcast_complex_abs_and_param_contracts() {
+        let leaves = vec![
+            LeafContract {
+                leaf_index: 0,
+                shape: vec![4, 8],
+                dtype_id: TEST_DTYPES.float32_id,
+            },
+            LeafContract {
+                leaf_index: 1,
+                shape: vec![8],
+                dtype_id: TEST_DTYPES.float32_id,
+            },
+            LeafContract {
+                leaf_index: 2,
+                shape: vec![4, 8],
+                dtype_id: TEST_DTYPES.complex64_id,
+            },
+        ];
+        let mut p_abs = empty_param();
+        p_abs.is_abs_unary = true;
+        let mut p_red = empty_param();
+        p_red.reduce_axes = vec![1];
+        let params = vec![empty_param(), p_abs, p_red];
+
+        // 1. Frozen 0-literal contract rejects TermLiteral(0).
+        let lit_dag = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLiteral, vec![0]),
+            ],
+            1,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&lit_dag, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::InvalidLiteral {
+                node: 1,
+                lit_index: 0,
+                count: 0,
+            })
+        );
+
+        // 2. Non-Term root rejected even when expected_roots is None.
+        let int_root = build_csr(vec![(CheckedOp::IntLit(7), vec![])], 0);
+        assert_eq!(
+            validate_checked_term_dag(&int_root, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::SortMismatch {
+                node: 0,
+                child: 0,
+                expected: "TermBundle or Term",
+            })
+        );
+
+        // 3. JAX lax binary rejects differing non-zero ranks ([4, 8] vs [8]).
+        let bad_bcast = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::StrLit, vec![]),
+                (CheckedOp::TermBinary, vec![1, 4, 3, 0]),
+            ],
+            5,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_bcast, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::IncompatibleBroadcast { node: 5 })
+        );
+
+        // 4. TermBinary rejects mismatched operand dtypes (float32 vs complex64).
+        let bad_dtype = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::IntLit(2), vec![]),
+                (CheckedOp::TermLeaf, vec![2]),
+                (CheckedOp::StrLit, vec![]),
+                (CheckedOp::TermBinary, vec![1, 4, 3, 0]),
+            ],
+            5,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_dtype, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::OperandDtypeMismatch { node: 5 })
+        );
+
+        // 5. TermUnary("abs") maps complex64 -> float32 and matches expected root.
+        let abs_dag = build_csr(
+            vec![
+                (CheckedOp::IntLit(2), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::StrLit, vec![]),
+                (CheckedOp::IntLit(1), vec![]),
+                (CheckedOp::TermUnary, vec![1, 2, 3]),
+            ],
+            4,
+        );
+        let exp_f32 = [ExpectedRoot {
+            shape: Some(vec![4, 8]),
+            dtype_id: Some(TEST_DTYPES.float32_id),
+        }];
+        assert!(
+            validate_checked_term_dag(
+                &abs_dag,
+                &leaves,
+                &params,
+                Some(&[]),
+                TEST_DTYPES,
+                Some(&exp_f32)
+            )
+            .is_ok()
+        );
+
+        // 6. TermShaped rejects non-shaped param, TermConvert rejects non-convert param,
+        //    TermReduce rejects axes disagreeing with params[p].reduce_axes,
+        //    and TermState cannot bypass known expected_roots.
+        let bad_shaped = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::StrLit, vec![]),
+                (CheckedOp::TermShaped, vec![1, 2, 0]),
+            ],
+            3,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_shaped, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::InvalidShapedOp {
+                node: 3,
+                kind: "unknown",
+            })
+        );
+
+        let bad_conv = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::TermConvert, vec![1, 0]),
+            ],
+            2,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_conv, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::ConvertMissingDtype {
+                node: 2,
+                param_index: 0,
+            })
+        );
+
+        let bad_red = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermLeaf, vec![0]),
+                (CheckedOp::StrLit, vec![]),
+                (CheckedOp::VecOf, vec![0]),
+                (CheckedOp::IntLit(2), vec![]),
+                (CheckedOp::TermReduce, vec![1, 2, 3, 4]),
+            ],
+            5,
+        );
+        assert_eq!(
+            validate_checked_term_dag(&bad_red, &leaves, &params, Some(&[]), TEST_DTYPES, None),
+            Err(ValidationError::ReduceParamAxesMismatch {
+                node: 5,
+                param_index: 2,
+            })
+        );
+
+        let state_dag = build_csr(
+            vec![
+                (CheckedOp::IntLit(0), vec![]),
+                (CheckedOp::TermState, vec![0, 0]),
+            ],
+            1,
+        );
+        assert_eq!(
+            validate_checked_term_dag(
+                &state_dag,
+                &leaves,
+                &params,
+                Some(&[]),
+                TEST_DTYPES,
+                Some(&exp_f32)
+            ),
+            Err(ValidationError::RootShapeMismatch { index: 0 })
         );
     }
 
@@ -1991,5 +2335,245 @@ mod tests {
             validate_checked_structural_dag(&cyclic),
             Err(ValidationError::NonTopologicalChild { node: 0, child: 0 })
         );
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_validate_csr_and_topology_sound_and_panic_free() {
+        let n: usize = kani::any();
+        kani::assume(n <= 3);
+        let mut ops = Vec::with_capacity(n);
+        let mut indptr = Vec::with_capacity(n + 1);
+        let mut indices = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            ops.push(CheckedOp::IntLit(0));
+            i += 1;
+        }
+        let m: usize = kani::any();
+        kani::assume(m <= 4);
+        let mut j = 0usize;
+        while j <= n {
+            let p: usize = kani::any();
+            kani::assume(p <= 5);
+            indptr.push(p);
+            j += 1;
+        }
+        let mut k = 0usize;
+        while k < m {
+            let ch: usize = kani::any();
+            kani::assume(ch <= 4);
+            indices.push(ch);
+            k += 1;
+        }
+        let root: usize = kani::any();
+        kani::assume(root <= 4);
+        let dag = CheckedDag {
+            ops,
+            child_indptr: indptr,
+            child_indices: indices,
+            root,
+        };
+        if validate_csr_and_topology(&dag).is_ok() {
+            assert!(dag.root < n);
+            assert!(dag.child_indptr[0] == 0);
+            assert!(dag.child_indptr[n] == dag.child_indices.len());
+            let mut u = 0usize;
+            while u < n {
+                let s = dag.child_indptr[u];
+                let e = dag.child_indptr[u + 1];
+                assert!(s <= e && e <= dag.child_indices.len());
+                let mut eidx = s;
+                while eidx < e {
+                    assert!(dag.child_indices[eidx] < u);
+                    eidx += 1;
+                }
+                u += 1;
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_broadcast_two_shapes_jax_rank_and_dim_invariants() {
+        let lr: usize = kani::any();
+        let rr: usize = kani::any();
+        kani::assume(lr <= 3 && rr <= 3);
+        let mut lhs = Vec::with_capacity(lr);
+        let mut rhs = Vec::with_capacity(rr);
+        let mut i = 0usize;
+        while i < lr {
+            let d: usize = kani::any();
+            kani::assume(d <= 8);
+            lhs.push(d);
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < rr {
+            let d: usize = kani::any();
+            kani::assume(d <= 8);
+            rhs.push(d);
+            j += 1;
+        }
+        if let Some(out) = broadcast_two_shapes(&lhs, &rhs) {
+            assert!(lhs.is_empty() || rhs.is_empty() || lhs.len() == rhs.len());
+            let expected_rank = if lr >= rr { lr } else { rr };
+            assert!(out.len() == expected_rank);
+            if lr == rr {
+                let mut a = 0usize;
+                while a < lr {
+                    assert!(
+                        (lhs[a] == rhs[a] && out[a] == lhs[a])
+                            || (lhs[a] == 1 && out[a] == rhs[a])
+                            || (rhs[a] == 1 && out[a] == lhs[a])
+                    );
+                    a += 1;
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_validate_dot_shapes_sound_and_panic_free() {
+        let lr: usize = kani::any();
+        let rr: usize = kani::any();
+        kani::assume(lr <= 3 && rr <= 3);
+        let mut ls = Vec::with_capacity(lr);
+        let mut rs = Vec::with_capacity(rr);
+        let mut i = 0usize;
+        while i < lr {
+            let d: usize = kani::any();
+            kani::assume(d <= 8);
+            ls.push(d);
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < rr {
+            let d: usize = kani::any();
+            kani::assume(d <= 8);
+            rs.push(d);
+            j += 1;
+        }
+        let lc: usize = kani::any();
+        let rc: usize = kani::any();
+        let lb: usize = kani::any();
+        let rb: usize = kani::any();
+        kani::assume(lc <= 3 && rc <= 3 && lb <= 3 && rb <= 3);
+        let has_b: bool = kani::any();
+        let dot = DotContract {
+            lhs_contracted: vec![lc],
+            rhs_contracted: vec![rc],
+            lhs_batch: if has_b { vec![lb] } else { vec![] },
+            rhs_batch: if has_b { vec![rb] } else { vec![] },
+            made_dtype_id: Some(1),
+        };
+        let res = validate_dot_shapes(0, &dot, &Some(ls.clone()), &Some(rs.clone()));
+        if let Ok(Some(out)) = res {
+            assert!(lc < lr && rc < rr);
+            assert!(ls[lc] == rs[rc]);
+            if has_b {
+                assert!(lb < lr && rb < rr);
+                assert!(lb != lc && rb != rc);
+                assert!(ls[lb] == rs[rb]);
+                assert!(out.len() == lr + rr - 3);
+            } else {
+                assert!(out.len() == lr + rr - 2);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_validate_reduce_shape_sound_and_panic_free() {
+        let rank: usize = kani::any();
+        kani::assume(rank <= 3);
+        let mut xs = Vec::with_capacity(rank);
+        let mut i = 0usize;
+        while i < rank {
+            let d: usize = kani::any();
+            kani::assume(d <= 8);
+            xs.push(d);
+            i += 1;
+        }
+        let ax0: i64 = kani::any();
+        let ax1: i64 = kani::any();
+        kani::assume((-1..=4).contains(&ax0) && (-1..=4).contains(&ax1));
+        let two: bool = kani::any();
+        let axes = if two { vec![ax0, ax1] } else { vec![ax0] };
+        if let Ok(out) = validate_reduce_shape(0, &xs, &axes) {
+            assert!(out.len() == rank - axes.len());
+            assert!(ax0 >= 0 && (ax0 as usize) < rank);
+            if two {
+                assert!(ax1 >= 0 && (ax1 as usize) < rank && ax0 != ax1);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_validate_shaped_op_sound_and_panic_free() {
+        let rank: usize = kani::any();
+        kani::assume(rank <= 2);
+        let mut xs = Vec::with_capacity(rank);
+        let mut i = 0usize;
+        while i < rank {
+            let d: usize = kani::any();
+            kani::assume(d <= 4);
+            xs.push(d);
+            i += 1;
+        }
+        let kind_tag: u8 = kani::any();
+        kani::assume(kind_tag <= 4);
+        let shaped_kind = match kind_tag {
+            0 => ShapedOpKind::BroadcastInDim,
+            1 => ShapedOpKind::Transpose,
+            2 => ShapedOpKind::Reshape,
+            3 => ShapedOpKind::Squeeze,
+            _ => ShapedOpKind::Other,
+        };
+        let d0: usize = kani::any();
+        let d1: usize = kani::any();
+        kani::assume(d0 <= 4 && d1 <= 4);
+        let a0: usize = kani::any();
+        let a1: usize = kani::any();
+        kani::assume(a0 <= 3 && a1 <= 3);
+        let dims_len: usize = kani::any();
+        let axes_len: usize = kani::any();
+        kani::assume(dims_len <= 2 && axes_len <= 2);
+        let shaped_dims = match dims_len {
+            0 => vec![],
+            1 => vec![d0],
+            _ => vec![d0, d1],
+        };
+        let shaped_axes = match axes_len {
+            0 => vec![],
+            1 => vec![a0],
+            _ => vec![a0, a1],
+        };
+        let param = ParamContract {
+            product: None,
+            reduce_axes: vec![],
+            convert_dtype_id: None,
+            is_bool_unary: false,
+            is_abs_unary: false,
+            shaped_kind,
+            shaped_dims: shaped_dims.clone(),
+            shaped_axes,
+        };
+        let res = validate_shaped_op(0, &param, &xs);
+        if shaped_kind == ShapedOpKind::Other {
+            assert!(res.is_err());
+        } else if let Ok(Some(out)) = res
+            && shaped_kind == ShapedOpKind::Reshape
+        {
+            assert!(out == shaped_dims);
+            assert!(checked_shape_product(0, &xs) == checked_shape_product(0, &out));
+        }
     }
 }

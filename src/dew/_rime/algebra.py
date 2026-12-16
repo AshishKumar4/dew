@@ -946,6 +946,8 @@ def build_region_price_payload(
         conv_dtype: str | None = None
         if "new_dtype" in params:
             conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["new_dtype"]))
+        elif params.get("out_dtype") is not None:
+            conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["out_dtype"]))
         shaped_kind: str | None = None
         shaped_dims: list[int] = []
         shaped_axes: list[int] = []
@@ -1022,11 +1024,23 @@ def build_region_contract(
         lit_term = Term.literal(lit_idx)
         ext = extents.get(lit_term)
         dt = dtypes.get(lit_term)
-        shape = [int(d) for d in (ext if ext is not None else np.shape(lit_val))]
-        raw_dt = dt if dt is not None else getattr(lit_val, "dtype", None)
-        if raw_dt is None:
+        if ext is not None:
+            shape = [int(d) for d in ext]
+        elif isinstance(lit_val, (np.ndarray, np.generic, jax.Array)):
+            shape = [int(d) for d in lit_val.shape]
+        elif isinstance(lit_val, (int, float, bool, complex)):
+            shape = []
+        else:
+            shape = _req_int_list(getattr(lit_val, "shape", ()))
+        if dt is not None:
+            raw_dt: _rime_proofs.ProofDType = dt
+        elif isinstance(lit_val, (np.ndarray, np.generic, jax.Array)):
+            raw_dt = _as_proof_dtype(lit_val.dtype)
+        elif isinstance(lit_val, (int, float, bool, complex)):
             raw_dt = np.asarray(lit_val).dtype
-        dt_name, _ = _rime_proofs.dtype_name_and_bytes(_as_proof_dtype(raw_dt))
+        else:
+            raw_dt = _as_proof_dtype(getattr(lit_val, "dtype", None))
+        dt_name, _ = _rime_proofs.dtype_name_and_bytes(raw_dt)
         literals_out.append((shape, dt_name))
 
     expected_out: list[tuple[list[int] | None, str | None]] | None = None

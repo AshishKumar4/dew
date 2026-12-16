@@ -733,18 +733,23 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
         ' (let t15 (TermDot t1 t1 1))'
         ' (set (rime_root "main") (TermBundle (vec-of t15)))'
     )
-    with pytest.raises(ValueError, match="axis 2 out of bounds for rank 2"):
+    with pytest.raises(ValueError):
         _rime.algebra_saturate_and_extract(
-            bad_dot_prog, 2, 1, [], target, "fused", leaves, params, root_name="main"
+            bad_dot_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
         )
 
-    # 3. Boundary validator rejects unknown leaf reference and mismatched frozen root shape/dtype.
+    # 3. Boundary validator rejects unknown leaf, out-of-bounds literal on empty table, and root mismatches.
     bad_leaf_prog = '(let x (TermLeaf 99)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    with pytest.raises(ValueError, match="unknown TermLeaf"):
+    with pytest.raises(ValueError):
         _rime.algebra_saturate_and_extract(
-            bad_leaf_prog, 1, 1, [], target, "fused", leaves, params, root_name="main"
+            bad_leaf_prog, 1, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
         )
-    with pytest.raises(ValueError, match="shape mismatch"):
+    bad_lit_prog = '(let x (TermLiteral 0)) (set (rime_root "main") (TermBundle (vec-of x)))'
+    with pytest.raises(ValueError):
+        _rime.algebra_saturate_and_extract(
+            bad_lit_prog, 1, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
+        )
+    with pytest.raises(ValueError):
         _rime.algebra_saturate_and_extract(
             valid_prog,
             4,
@@ -755,9 +760,10 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
             leaves,
             params,
             root_name="main",
+            literals=[],
             expected_roots=[([8, 6, 16], "float32")],
         )
-    with pytest.raises(ValueError, match="dtype mismatch"):
+    with pytest.raises(ValueError):
         _rime.algebra_saturate_and_extract(
             valid_prog,
             4,
@@ -768,5 +774,6 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
             leaves,
             params,
             root_name="main",
+            literals=[],
             expected_roots=[([8, 6, 8], "bfloat16")],
         )

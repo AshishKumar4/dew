@@ -2122,6 +2122,15 @@ pub fn extract_from_serialized(
     let mut per_root_out = Vec::new();
     if per_root_variants > 0 {
         let elem_classes = bundle_element_classes(&extract_graph, root_cls);
+        if let Some(exp) = price_spec.expected_roots.as_deref()
+            && elem_classes.len() != exp.len()
+        {
+            return Err(ValidationError::RootCountMismatch {
+                got: elem_classes.len(),
+                expected: exp.len(),
+            }
+            .into());
+        }
         for (elem_idx, elem_cls) in elem_classes.into_iter().enumerate() {
             let single_expected = price_spec
                 .expected_roots
@@ -3387,7 +3396,7 @@ mod tests {
                 },
             )]),
             params: Vec::new(),
-            literals: Vec::new(),
+            literals: None,
             expected_roots: None,
         };
         let work_a = Work {
@@ -3773,7 +3782,7 @@ mod tests {
                 },
             )]),
             params: Vec::new(),
-            literals: Vec::new(),
+            literals: None,
             expected_roots: None,
         };
         // Two feasible DAGs separated by `2^-24` (strictly ordered, well within `FEASIBLE_SLACK = 1e-6`).
@@ -3970,7 +3979,7 @@ mod tests {
                 },
             )]),
             params: Vec::new(),
-            literals: Vec::new(),
+            literals: None,
             expected_roots: None,
         };
         let work_a_seq = Work {
@@ -4242,7 +4251,7 @@ mod tests {
                 },
             )]),
             params: Vec::new(),
-            literals: Vec::new(),
+            literals: None,
             expected_roots: None,
         };
         let mut g = ExtractGraph::new(4, 2);
@@ -4509,7 +4518,7 @@ mod tests {
                     },
                 )]),
                 params: Vec::new(),
-                literals: Vec::new(),
+                literals: None,
                 expected_roots: None,
             };
             let run_case = |with_chain: bool| -> MultiLevelCost {
@@ -4770,7 +4779,7 @@ mod tests {
                     shaped_axes: Vec::new(),
                 },
             ],
-            literals: Vec::new(),
+            literals: None,
             expected_roots: Some(vec![(Some(vec![8, 6, 8]), Some("float32".into()))]),
         };
 

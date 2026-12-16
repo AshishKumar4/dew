@@ -1313,7 +1313,8 @@ pub struct RegionPriceSpec {
     pub leaves: BTreeMap<i64, LeafPriceInfo>,
     pub params: Vec<ParamPriceInfo>,
     /// Optional trusted `(shape, dtype)` table for `TermLiteral(i)` entries (`Region.literals`).
-    pub literals: Vec<(Vec<usize>, String)>,
+    /// `Some(vec![])` means the frozen region has zero literals (so any `TermLiteral` is rejected).
+    pub literals: Option<Vec<(Vec<usize>, String)>>,
     /// Optional frozen ordered `(shape, dtype)` contract for the region's output root(s), captured
     /// from `Region` BEFORE `egglog` runs (never derived from `egglog`'s own fact tables).
     pub expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
@@ -3215,7 +3216,7 @@ mod tests {
             forms_table: FormsTable::None,
             leaves,
             params,
-            literals: Vec::new(),
+            literals: None,
             expected_roots: None,
         };
 
@@ -3301,7 +3302,7 @@ mod tests {
                 forms_table: FormsTable::None,
                 leaves: BTreeMap::new(),
                 params: Vec::new(),
-                literals: Vec::new(),
+                literals: None,
                 expected_roots: None,
             };
             let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
@@ -3401,7 +3402,7 @@ mod tests {
                 forms_table: FormsTable::None,
                 leaves: BTreeMap::new(),
                 params: Vec::new(),
-                literals: Vec::new(),
+                literals: None,
                 expected_roots: None,
             };
             let canon = spec.sum_nodes_to_cost(&works, &[0, 1]);
