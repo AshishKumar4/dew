@@ -1711,14 +1711,15 @@ class _Build:
                        if not isinstance(stage, (Shuffle, Slice, Limit, Repeat))), False)
         return self.indexed(pipeline, source, partition, last, marked=pooled and not native)
 
-    def records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool = False) -> Rows:
+    def records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool = False,
+                shares: int = 1) -> Rows:
         """The rows before the batch. A global order comes back indexed,
         whole, for `batches` to cut into shares; a per-share order comes back
-        as this share's stream of accepted rows."""
-        return self._records(pipeline, partition, carry=carry, token_bound=False)[0]
+        as this share's stream of accepted rows, an elastic read's as the whole order its `shares` cut."""
+        return self._records(pipeline, partition, carry=carry, token_bound=False, shares=shares)[0]
 
-    def _records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool, token_bound: bool
-                 ) -> tuple[Rows, Streak | None]:
+    def _records(self, pipeline: Pipeline, partition: DataPartition, *, carry: bool, token_bound: bool,
+                 shares: int = 1) -> tuple[Rows, Streak | None]:
         pipeline = _for_read(pipeline, self.read)
         source = pipeline.source
         last, layout, root_last = position_span(pipeline.stages, carry,
@@ -1828,6 +1829,7 @@ class _Build:
             rows = self.handed_on(rows, pipeline, partition, pool, carried, spread,
                                   streak=self.barren_bound(pipeline, passes, carried, partition))
         streak = self.token_streak(pipeline, partition, passes) if token_bound else None
+        rows = self.balanced(rows, pipeline, partition, shares)
         return self.delivered(rows, pipeline, counting=counting, examples=examples), streak
 
     def skipping(self, rows: pygrain.MapDataset, pipeline: Pipeline, at: int) -> pygrain.MapDataset:
@@ -2230,7 +2232,7 @@ class _Build:
         drop = batch_stage.drop_remainder if self.training else False
         after = pipeline.after_batch
         if not isinstance(rows, pygrain.MapDataset):
-            stream = self.balanced(_as_iter(rows, self.loading), pipeline, size).batch(
+            stream = _as_iter(rows, self.loading).batch(
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)
             )
             if not drop and fill:
@@ -2283,33 +2285,35 @@ class _Build:
         them; the maps written after that step run on those rows alone (`_ElasticBatches`)."""
         batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
         cut = _elastic_cut(pipeline.stages[:batched_at])
-        rows = self.records(dataclasses.replace(pipeline, stages=pipeline.stages[:cut]), DataPartition())
+        # Its batch kept, so the whole order is balanced as it is read, each share's rows as it cuts them.
+        rows = self.records(dataclasses.replace(pipeline, stages=(*pipeline.stages[:cut], batch_stage)),
+                            DataPartition(), shares=partition.count)
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
         drop = batch_stage.drop_remainder
-        # The read's whole order balanced, each share's rows among its microbatches as it cuts them.
-        ordered = self.balanced(_as_iter(rows, self.loading), pipeline, batch_stage.size,
-                                shares=partition.count)
-        stream = _ElasticBatches(ordered, maps, partition, batch_stage.size, drop=drop,
+        stream = _ElasticBatches(_as_iter(rows, self.loading), maps, partition, batch_stage.size, drop=drop,
                                  fill=fill and not drop, batch_fn=_Batched(batch_stage.batch_fn),
                                  threads=self.loading.threads)
         return stream, pipeline.after_batch
 
-    def balanced(self, rows: pygrain.IterDataset, pipeline: Pipeline, batch: int, *,
-                 shares: int = 1) -> pygrain.IterDataset:
-        """A training read's `rows`, `batch` of them a step over `shares` shares, dealt among each step's
-        microbatches by their work where the batch says how (`BatchStage.balance`, `dew.data.balance`); a
-        run bounded in examples whose layout lays them across rows releases each example's count once its
-        every row is given (`dew.data.completion`), as a shuffle after the layout does."""
-        balance = pipeline.fixed_batch.balance
-        if not self.training or balance is None:
+    def balanced(self, rows: Rows, pipeline: Pipeline, partition: DataPartition, shares: int) -> Rows:
+        """A training stream's `rows`, dealt among each step's microbatches by their work where its batch
+        says how (`BatchStage.balance`, `dew.data.balance`), before they are counted as delivered: its
+        share's batch of them a step (`partition`'s), or an elastic read's whole order's over its `shares`.
+        A run bounded in examples whose layout lays them across rows releases each example's count once its
+        every row is given (`dew.data.completion`), as a shuffle after the layout does. A global order's
+        indexed rows are balanced by block as they are batched (`batch_order`)."""
+        batching = pipeline.batching
+        if (not isinstance(batching, BatchStage) or (balance := batching.balance) is None or not self.training
+                or isinstance(rows, pygrain.MapDataset)):
             return rows
         from dew.data.balance import WorkBalanced, dealt, work_field
 
-        field = work_field(balance, pipeline)
+        batch, field = partition.rows(batching.size), work_field(balance, pipeline)
         dealt(batch // shares, balance)
+        stream = _as_iter(rows, self.loading)
         if not _completes(pipeline, pipeline.batch_at, self.counting(pipeline)):
-            return WorkBalanced(rows, balance, batch, field, shares=shares)
-        units = Numbered(rows, reach=_reach(pipeline, pipeline.batch_at))
+            return WorkBalanced(stream, balance, batch, field, shares=shares)
+        units = Numbered(stream, reach=_reach(pipeline, pipeline.batch_at))
         return Completed(WorkBalanced(units, balance, batch, field, shares=shares))
 
     def placed[Item](self, batches: pygrain.MapDataset[Item], pipeline: Pipeline, partition: DataPartition,
