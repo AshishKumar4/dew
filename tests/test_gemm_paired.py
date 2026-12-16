@@ -164,6 +164,31 @@ def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_o
         np.testing.assert_array_equal(np.asarray(got), np.asarray(jnp.asarray(want).astype(got.dtype)))
 
 
+def test_a_chained_input_gradient_is_priced_at_the_depths_its_launch_pads():
+    """The down and inject projections' input gradient chained (a 256-deep product and a 4-deep one) on an
+    H100: priced at the depths its launch walks, each padded to whole steps (`_aligned_extents`), as the
+    call padded so is priced; once priced at the depths as bound, 260 where its walk steps over 320."""
+    from dew.nn.kernels.gemm import _gemm_call
+    from dew.nn.kernels.gemm_route import DENSE_SIZES
+
+    bf16 = jnp.bfloat16
+    d_down, d_inject = jnp.zeros((256, 256), bf16), jnp.zeros((256, 4), bf16)
+    down, inject = jnp.zeros((1, 2048, 256), bf16), jnp.zeros((1, 2048, 4), bf16)
+    with generation.assumed("sm90"):
+        call, product = _gemm_call(d_inject, inject, DENSE_SIZES, None, (), (), None, (), (), (bf16,),
+                                   several=False, transpose_rhs=True, interpret=False, precision=None,
+                                   dense=True, paired=None, first=None, gather=None, scatter=None,
+                                   summed_as=(bf16,), joined=None, chained=((d_down, down),))
+        case = grouped_matmul.grouped_case(*call, product=product, whole=True)
+        launch, bound = case.call.bound["mosaic"]
+        assert isinstance(launch, grouped_matmul.MosaicGmm), launch
+        target = case.call.target
+        tile = launch.derived(bound, target)
+        assert tile is not None
+        padded = launch._aligned(bound, target, config=tile)
+        assert launch._walk_seconds(bound, tile, target) == launch._walk_seconds(padded, tile, target)
+
+
 def _chained_overflow(dtype=jnp.bfloat16) -> tuple:
     """Host arrays (a GPU tier's prepare computes on no device); each product's sums and the total
     (2^127) fit float32; one running sum over the joined contraction hits 2^128 at the key's first step."""

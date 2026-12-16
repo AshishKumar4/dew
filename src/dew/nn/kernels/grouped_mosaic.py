@@ -121,17 +121,6 @@ def _width(extents: Extents, default: int) -> int:
     return sum(parts) if parts else default
 
 
-def _stepped(rows, matrix, steps: int, *, transposed: bool) -> tuple:
-    """A chained product (`rows` by `matrix`, `[groups, depth, width]` or `transposed`'s `[groups, width,
-    depth]`) as a launch of `steps`-deep steps runs it: its depth padded to whole steps (`_aligned`), whose
-    zero rows by zero matrix rows add nothing to the launch's one accumulator; their shapes alone."""
-    depth = axes.whole(rows.shape[1], steps)
-    shape = list(matrix.shape)
-    shape[2 if transposed else 1] = depth
-    return (jax.ShapeDtypeStruct((rows.shape[0], depth), rows.dtype),
-            jax.ShapeDtypeStruct(tuple(shape), matrix.dtype))
-
-
 def _beside_widths(widths: tuple[int, ...], config: tiling.Tiles, dtype, target) -> tuple[int, ...]:
     """Matrices side by side of `widths` as a launch at `config` runs them: each padded to whole column tiles
     of its own (`pricing.tile_columns`), so no tile reads or stores another's columns (`beside.refusal`)."""
@@ -1736,8 +1725,12 @@ class MosaicGmm(_Mosaic):
         chained = ba.arguments.get('chained')
         if layouts := self._families(ba, target):
             _, whole = self._whole_extents(ba, layouts[0])
-            # A chained call's depth its products' together, as its launch walks them (`Chained.depth`).
-            depth, width = depth if chained else whole.get('depth', depth), _width(whole, width)
+            depth, width = whole.get('depth', depth), _width(whole, width)
+            if chained:
+                # A chained call's depth its products' together, each padded as its launch pads it
+                # (`_aligned_extents`), as its walk steps over them (`Chained.depth`).
+                _, aligned = self._aligned_extents(ba, layouts[0], target, config=tile)
+                depth = sum(extent for axis, extent in aligned.items() if _part(axis) == 'depth')
         # The rows its launch walks (`mosaic_gpu.gmm`'s): a gathered call's table's.
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=False)
         groups = ba.arguments['sizes'].shape[0]
@@ -2009,16 +2002,16 @@ class MosaicGmm(_Mosaic):
         """Whether `config` joins the call's products end to end (`gmm_call`'s `chained`), as the launch
         refuses them (`mosaic_gpu.chained_refusal`): the call's parts, its swap and its scales among them."""
         from .templates.gemm import pricing
-        from .templates.gemm.chained import chained_refusal
+        from .templates.gemm.chained import chained_refusal, padded_spec
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         step = self._chained_step(ba, family, self._operand_dtype(ba))
         matrix, transposed = self._streamed_matrix(arguments['kernel'], arguments['trans_rhs'])[:2]
         # Each product's depth whole steps, as the launch pads it (`_aligned_extents`).
-        tokens, matrix = _stepped(arguments['tokens'], matrix, step, transposed=transposed)
-        chained = tuple(_stepped(rows, self._streamed_matrix(each, arguments['trans_rhs'])[0], step,
-                                 transposed=transposed)
+        tokens, matrix = padded_spec(arguments['tokens'], matrix, step, transpose_rhs=transposed, dense=False)
+        chained = tuple(padded_spec(rows, self._streamed_matrix(each, arguments['trans_rhs'])[0], step,
+                                    transpose_rhs=transposed, dense=False)
                         for rows, each in arguments['chained'])
         parts = (hooks.prologue, hooks.epilogue, arguments.get('paired'), arguments.get('joined'),
                  arguments.get('gather'), arguments.get('scatter'), arguments.get('first'),
