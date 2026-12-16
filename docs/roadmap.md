@@ -76,9 +76,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 
 ## Algebra
 
-- P0 findings. [17173]
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [17191]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
