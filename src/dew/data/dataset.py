@@ -339,8 +339,7 @@ class Forwarding:
 
     def close(self) -> None:
         source = self._forwarded()
-        if isinstance(source, Closeable):
-            source.close()
+        closed(source)
 
     def identity(self) -> str:
         return stream_identity(self._forwarded())
@@ -1048,8 +1047,7 @@ class Replayed(Forwarding, Iterator[Batch]):
 
     def close(self) -> None:
         source, self._source = self._source, None
-        if isinstance(source, Closeable):
-            source.close()
+        closed(source)
 
 
 def replayed(reader: Reader) -> Reader:
@@ -2043,8 +2041,7 @@ class StepPhases(Forwarding):
                 self._translates = own is not None and _position.translates(
                     own if isinstance(own, bytes) else json.dumps(own).encode())
                 self._carry_from(self._current)
-            if isinstance(closing, Closeable):
-                closing.close()
+            closed(closing)
         self._current, self._source = None, None
 
     def _unread(self, phase: int) -> bool:
@@ -2321,8 +2318,7 @@ class StepPhases(Forwarding):
 
     def close(self) -> None:
         for reader in self._readers.values():
-            if isinstance(reader, Closeable):
-                reader.close()
+            closed(reader)
         self._readers.clear()
         self._source, self._current = None, None
 
