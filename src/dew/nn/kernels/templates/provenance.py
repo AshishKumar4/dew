@@ -48,6 +48,11 @@ def layouts(jaxpr, elementwise: frozenset, reductions: frozenset) -> "Layouts":
                 and all(not getattr(atom.aval, "shape", ()) or atom in indexed
                         for atom in equation.invars if isinstance(atom, jax_core.Var))):
             indexed.update(var for var in equation.outvars if getattr(var.aval, "shape", ()))
+        if (inner := programs.called(equation)) is not None:
+            # A callee's inputs its operands, one for one (a jitted `where`'s mask); its equations walked
+            # after its caller's (`programs.equations`).
+            indexed.update(var for atom, var in zip(equation.invars, inner.invars, strict=False)
+                           if isinstance(atom, jax_core.Var) and atom in indexed)
     facts = _Layouts(elementwise, reductions, stated, frozenset(indexed))
     root, _ = facts.body(jaxpr, (None,) * len(jaxpr.invars))
     root.indexed = frozenset(indexed)
