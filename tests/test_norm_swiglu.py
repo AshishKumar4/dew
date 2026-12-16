@@ -517,7 +517,7 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
     a mesh splitting the streams' features or the streams themselves moves the split onto the tokens, each
     shard normalizing whole rows, and places the read and its norm back as XLA's read is placed, its tokens
     and features as the streams' were; a split of the tokens runs as placed, as does a split of the
-    features beside an Auto axis."""
+    features beside an Auto axis, each device its own rows (row 17036)."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.sharding import RESIDUAL
@@ -549,7 +549,72 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
                 jax.ShapeDtypeStruct((256,), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())))
     with jax.sharding.use_abstract_mesh(mixed):
         read, normed = jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL), *operands)
+        traced = jax.make_jaxpr(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL))(*operands)
     assert read.shape == normed.shape == (8, 16, 256), (read, normed)
+    # Each device its own rows: the map splits them over the Auto batch axis the logical axes name and the
+    # Explicit one moved off the features, never repeating a data shard's rows on both tensor devices.
+    from dew.mesh import mesh_axes
+
+    (mapped,) = [each for each in equations(traced) if each.primitive.name == "shard_map"]
+    split = {axis for entry in mapped.params["in_specs"][0] for axis in mesh_axes(entry)}
+    assert split == {"data", "tensor"}, mapped.params["in_specs"]
+    # Six tokens, which the Auto and Explicit axes together do not divide: the features gathered and the
+    # tokens split by the Auto axis alone, a partition the map takes.
+    short = (jax.ShapeDtypeStruct((6, 4, 256), jnp.bfloat16, sharding=NamedSharding(mixed, PartitionSpec(
+                 None, None, "tensor"))),
+             jax.ShapeDtypeStruct((6, 4), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())),
+             jax.ShapeDtypeStruct((256,), jnp.float32, sharding=NamedSharding(mixed, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(mixed):
+        read, normed = jax.eval_shape(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL[::2]), *short)
+    assert read.shape == normed.shape == (6, 256), (read, normed)
+    # The streams and their features split over two Explicit axes beside an Auto one: each split moves to a
+    # token axis of its own room, four distinct row partitions, none gathered where it fits apart.
+    three = AbstractMesh((2, 2, 2), ("data", "stream", "tensor"),
+                         axis_types=(AxisType.Auto, AxisType.Explicit, AxisType.Explicit))
+    split = (jax.ShapeDtypeStruct((4, 2, 4, 4096), jnp.bfloat16, sharding=NamedSharding(three, PartitionSpec(
+                 None, None, "stream", "tensor"))),
+             jax.ShapeDtypeStruct((4, 2, 4), jnp.float32, sharding=NamedSharding(three, PartitionSpec())),
+             jax.ShapeDtypeStruct((4096,), jnp.float32, sharding=NamedSharding(three, PartitionSpec())))
+    with jax.sharding.use_abstract_mesh(three):
+        traced = jax.make_jaxpr(fused_collapsed(1e-6, jnp.bfloat16, axes=RESIDUAL))(*split)
+    (mapped,) = [each for each in equations(traced) if each.primitive.name == "shard_map"]
+    rows = {axis for entry in mapped.params["in_specs"][0] for axis in mesh_axes(entry)}
+    assert {"stream", "tensor"} <= rows, mapped.params["in_specs"]
+
+
+def test_a_collapsed_norms_selector_takes_every_split_its_map_runs_on_whole_rows():
+    """The norm's selector takes the collapsed norm's kernel (`collapsed_rms_kernel`) wherever its map runs
+    whole rows (`_on_whole_rows`, row 17034): a split of the streams' features, of the streams or of the
+    tokens on an Explicit mesh, and the features' beside an Auto axis the read's logical axes name; an
+    injected seam's selection (`rms_kernel`'s `inject`) left them to XLA, a row's features split."""
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.sharding import RESIDUAL
+
+    def chosen(mesh, spec):
+        def typed(shape, dtype, spec):
+            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+
+        found = []
+
+        def select(streams, pre, scale):
+            found.append(norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, jnp.bfloat16,
+                                                          fp32_statistics=True, axes=RESIDUAL))
+            return streams
+
+        with jax.sharding.use_abstract_mesh(mesh), generation.assumed("sm90"):
+            jax.eval_shape(select, typed((8, 16, 4, 256), jnp.bfloat16, spec),
+                           typed((8, 16, 4), jnp.float32, PartitionSpec()),
+                           typed((256,), jnp.float32, PartitionSpec()))
+        return found[0]
+
+    explicit = AbstractMesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
+    mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
+    for mesh, spec in ((explicit, PartitionSpec(None, None, None, "tensor")),
+                       (explicit, PartitionSpec(None, None, "tensor", None)),
+                       (explicit, PartitionSpec(None, "tensor", None, None)),
+                       (mixed, PartitionSpec(None, None, None, "tensor"))):
+        assert chosen(mesh, spec) == "pallas", (mesh, spec)
 
 
 @pytest.mark.mesh(devices=2)

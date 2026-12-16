@@ -60,7 +60,7 @@ from jax.custom_derivatives import SymbolicZero
 from jax.experimental import pallas as pl
 from jax.extend import core
 
-from dew.mesh import logical_spec
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import LogicalShape, Realization, Statement, bind, with_gradients_formed
 from dew.nn.kernels import launches
@@ -374,7 +374,7 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     placed = explicit_spec(gate_up)
     if placed is not None and placed.spec[-2] is not None:
         return None
-    packed_axes = None if not axes else (*axes[:-1], None, axes[-1])
+    packed_axes = _parted_axes(axes)
     in_spec = _shard_spec(packed_axes, gate_up)
     if in_spec is None:
         return None
@@ -529,6 +529,19 @@ def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
     case = norm_case(x, scale, dtype, axes, branch=branch, epilogue=epilogue,
                      fp32_statistics=fp32_statistics, inject=inject)
     return _selected(NORM, case, implementation)
+
+
+def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_statistics: bool, *, axes=None,
+                         epilogue=None) -> str:
+    """Resolve a hyper-connection's read and its norm (`collapsed_rms_norm`) through the norm's selector
+    (`NORM`): its case an injected grouped stream's (`norm_case`'s `inject`, the streams `[..., parts,
+    features]` and `pre` a value a part), placed wherever its map runs whole rows (`_on_whole_rows`: a split
+    of the streams or their features moved onto the tokens), `axes` the read's logical axes."""
+    named = _parted_axes(axes)
+    case = norm_case(streams, scale, dtype, named, epilogue=epilogue, fp32_statistics=fp32_statistics,
+                     inject=pre)
+    placed = _placed((streams, pre, scale), _shard_spec(named, streams), whole_last=0)
+    return _selected(NORM, dataclasses.replace(case, placed=placed), implementation)
 
 
 def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None) -> str:
@@ -1307,29 +1320,56 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
     return _on_whole_rows(local, streams, pre, scale, axes)
 
 
+def _parted_axes(axes):
+    """The logical axes of an operand whose parts lie before its features (a packed projection's pair, a
+    hyper-connection's streams) from those of its features' result (`axes`, None for none): its parts' axis
+    named by none."""
+    return None if not axes else (*axes[:-1], None, axes[-1])
+
+
 def _on_whole_rows(local, streams, pre, scale, axes):
     """`local(streams, pre, scale)` on each shard of whole rows (`collapsed_rms_norm`'s): each token's streams
     and their features whole on one device, as a row's mean square reads them. An Explicit split of either
-    moves onto the tokens' last axis (a sequence's) where it divides it, else gathers (`whole_along`), the
-    weights placed as the rows, each output placed back as XLA's read places it, the streams' tokens and
-    features as they were; an automatic one, named by the read's logical `axes`, gathers them where the map
-    reads them."""
+    moves, the features' and the streams' each in turn, onto the last of the tokens' axes (a sequence's) that
+    it divides together with the axes already splitting it, Auto ones the read's logical `axes` name among
+    them, else gathers (`whole_along`); each token axis is then split by its Explicit axes and, where
+    together they divide it, its Auto ones too (row 17036: one device's rows apart from another's). The
+    weights are placed as the rows, and each output placed back as XLA's read places it, the streams' tokens
+    and features as they were."""
     lead, placed = streams.ndim - 2, explicit_spec(streams)
-    if placed is not None:
-        onto = lead - 1 if lead else None
-        streams = whole_along(whole_along(streams, lead + 1, onto=onto), lead, onto=onto)
-    spec = _shard_spec(None if not axes else (*axes[:-1], None, axes[-1]), streams)
+    spec = _shard_spec(_parted_axes(axes), streams)
     if spec is None:
         raise ValueError(f"a mesh splits a collapsed norm's streams {streams.shape} that no named logical "
                          f"axes or explicit placement states")
     # The map places the weights as the rows (`manual_map` reshards an operand its Explicit axes place
     # otherwise), never a reshard of the call's own: an Auto axis beside them takes none.
     entries = (*spec, *(None,) * streams.ndim)[:lead]
+    given = (*(() if placed is None else placed.spec), *(None,) * streams.ndim)[:streams.ndim]
+    if placed is not None:
+        mesh, explicit = placed.mesh, set(placed.mesh.explicit_axes)
+        auto = [tuple(axis for axis in mesh_axes(entry) if axis not in explicit) for entry in entries]
+
+        def divides(dim: int, named) -> bool:
+            return streams.shape[dim] % math.prod(mesh.shape[axis] for axis in named) == 0
+
+        def held() -> list[tuple[str, ...]]:
+            now = (*jax.typeof(streams).sharding.spec, *(None,) * streams.ndim)
+            return [mesh_axes(entry) for entry in now[:streams.ndim]]
+
+        # The features' split, then the streams', each to its own destination as the axes there leave room.
+        for axis in (lead + 1, lead):
+            now = held()
+            onto = next((dim for dim in reversed(range(lead))
+                         if divides(dim, (*auto[dim], *now[dim], *now[axis]))), None)
+            streams = whole_along(streams, axis, onto=onto)
+        now = held()
+        joined = [(*auto[dim], *now[dim]) if divides(dim, (*auto[dim], *now[dim])) else now[dim]
+                  for dim in range(lead)]
+        entries = tuple(None if not named else named[0] if len(named) == 1 else named for named in joined)
     rows, out = jax.sharding.PartitionSpec(*entries, None, None), jax.sharding.PartitionSpec(*entries, None)
     outputs = on_shards(local, rows, (streams, pre, _widened(scale)), {2}, out_specs=(out, out))
     if placed is None:
         return outputs
-    given = (*placed.spec, *(None,) * streams.ndim)[:streams.ndim]
     back = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*given[:lead], given[-1]))
     return tuple(jax.sharding.reshard(each, back) for each in outputs)
 
