@@ -36,8 +36,9 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
         asking = jnp.broadcast_to(held[:, None], (QUERIES, width))
         summed = jnp.zeros((QUERIES, KEYS), jnp.float32)
         for head in range(heads):
-            asked = triton.load(query_ref.at[row, pl.ds(tile * QUERIES, QUERIES), head, :], mask=asking,
-                                other=0)
+            # Its head a traced index, as its row is: an interpreted load reads no Python int's shape.
+            asked = triton.load(query_ref.at[row, pl.ds(tile * QUERIES, QUERIES), jnp.int32(head), :],
+                                mask=asking, other=0)
             summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
         triton.store(out_ref.at[row, pl.ds(tile * QUERIES, QUERIES), pl.ds(block * KEYS, KEYS)],
                      summed * scale, mask=held[:, None] & within[None, :])
