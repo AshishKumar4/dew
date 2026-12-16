@@ -24,7 +24,7 @@ from jax.extend.mlir.dialects import arith, memref, scf
 
 from dew.algebra import scan as prefix_scan
 from dew.nn.kernels import recurrence_algebra as algebra
-from dew.nn.kernels.templates import gathered, mosaic, native, product, resources, scan, swizzling
+from dew.nn.kernels.templates import gathered, mosaic, native, product, resources, scan
 from dew.nn.kernels.templates.recurrence import anchored
 from dew.nn.kernels.templates.recurrence.intra import (
     _named,
@@ -58,7 +58,6 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     resident_key_block,
     stream_blocks,
     stream_tile,
-    stream_views,
     widest_layout,
 )
 from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid
@@ -699,13 +698,13 @@ def pairs_back_stored(call: Call, refs: tuple, at: tuple, keys: int, smem, opera
 
 
 @building(lambda launch: ("recurrence_key_pairs_own",))
-def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memory, decays: tuple, ending,
+def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memory, decays: tuple, decayed,
                   call: Call, *, scale: float, clamp=None, reads=None, read_grads: tuple = ()):
     """`(dq, dk, dg [R, HV * Dk], dbeta [HV, R])`: each chunk and value head's gradients through its
     sub-chunks' own pairs, each its own decay (`algebra.key_diagonal_pairs_back`), given the pairs'
     gradients `d_scores` and `d_system` `[R, HV * C]`: a launch of their own, no products on the tensor
     cores, as the forward's (`intra_own`), each key block's offsets reading the pairs' gradients' own
-    bands (`algebra.own_bands`, taken once from the squares, laid an offset a row `[HV * SUB, R]`: each
+    bands (`square_bands`, taken once a program from the squares, laid an offset a row `[SUB, C]`: each
     offset's strip a row read as a row's vector) and the keys and the tokens' own decays shifted
     (`shifted_keys`), apart from `_key_pairs_back`'s walk, whose registers they would fill. The queries' and
     keys' it finishes: the factored pairs'
@@ -715,11 +714,12 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     its own over the three fp32 parts, nor in the factored pairs' launch, whose residency the reads cost.
     The log decay's it finishes too, summed back over its chunk: the factored pairs' and the memory's terms
     (`decays`, `[R, HV * Dk]` fp32 each) added to its own, then each column's suffix sums from the chunk's
-    last token down, each started at its memory decay's term `ending` `[chunks, HV * Dk]` (the last token's,
-    `sum(h dh) exp2(g_last)`), compensated (`scan.suffix_columns`; interpreted, `_suffix_summed`'s), not two
-    passes of their own in XLA. A clamped call's (`Call.clamped`) its clamp's derivative applied as it is
-    stored, from the call's log decays laid `clamp` `[R, HV * Dk]` (`mainloop.clamped_gradient`), not a pass
-    over it of its own. Under
+    last token down, each started at its memory decay's term (the last token's, `sum(h dh) exp2(g_last)`,
+    `_memory_decay_started`: the reverse walk's value blocks' sums `decayed` `[Dv / BV, chunks * HV * Dk]`
+    added and raised by the chunk's last prefix row), compensated (`scan.suffix_columns`; interpreted,
+    `_suffix_summed`'s), not passes of their own in XLA. A clamped call's (`Call.clamped`) its clamp's
+    derivative applied as it is stored, from the call's log decays laid `clamp` `[R, HV * Dk]`
+    (`mainloop.clamped_gradient`), not a pass over it of its own. Under
     an erase along reads of their own (`reads` `[R, H * Dk]`), `(dq, dk, dr, dg, dbeta)`: the system's rows
     the reads, their gradient finished beside the keys' from the factored pairs' and the memory's parts
     (`read_grads`, `(dr_f, dr_m)`, `pairs_back_stored`'s `read`)."""
@@ -737,17 +737,12 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
     steps = width // keys
 
     def program(at, q_ref, k_ref, *refs, streams, staging, landing):
-        reads_ref, prefix_refs, (beta_ref, ds_ref, da_ref, ending_ref), clamp_ref, adds, outs, db_ref = (
+        reads_ref, prefix_refs, (beta_ref, ds_ref, da_ref, decayed_ref), clamp_ref, adds, outs, db_ref = (
             _own_back_refs(refs, len(prefix), clamped=clamped, reading=reading, decayed=call.decayed))
-        shifts, *suffix = staging
+        shifts, bands, *suffix = staging
         n, h = at["chunks"], at["heads"]
         row, span = n * chunk, pl.ds(n * chunk, chunk)
-        # The pairs' own bands' gradients once, the same tile every step, an offset a row
-        # (`algebra.own_bands`).
-        views = {**stream_views(lambda i: (0, 0),
-                                scores=square.views(ds_ref, h * algebra.SUB, algebra.SUB, row, chunk),
-                                system=square.views(da_ref, h * algebra.SUB, algebra.SUB, row, chunk)),
-                 **pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref, reads_ref=reads_ref)}
+        views = pair_views(call, row, h, k_ref, prefix_refs, q_ref=q_ref, reads_ref=reads_ref)
 
         def step(index, slots, d_betas, accumulators):
             slots.acquire_all()
@@ -755,7 +750,7 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
             query = stream_tile(slots, "queries", given).value().astype(jnp.float32)
             key = stream_tile(slots, "keys", given).value().astype(jnp.float32)
             limbs = tuple(tile.value() for tile in limb_tiles(call, slots))
-            strip = functools.partial(_strip, call, slots)
+            strip = functools.partial(_strip, call, dict(zip(("scores", "system"), bands, strict=True)))
 
             # The scores' own pair (offset zero) summed apart (`pairs_back_stored`'s `diagonal`): its strip
             # scaled to zero there, a scalar's product (a select against a scalar lowers no broadcast).
@@ -774,7 +769,8 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
                 shifted_keys(call, shifts, key, limbs), functools.partial(shifted_up, call),
                 (zero, zero), zero, sheared=reading)
             column = h * width + index * keys
-            start = family.columns_of(ending_ref.at[n, pl.ds(column, keys)]) if call.decayed else None
+            start = (_memory_decay_started(call, decayed_ref, prefix_refs, n, column, keys) if call.decayed
+                     else None)
             suffix_fn = functools.partial(_suffix_summed, call, suffix, start) if call.decayed else None
             d_betas = d_betas + _own_finished(
                 call, outs, adds, (row, column), keys, landing, summed, suffix_fn, clamp_ref,
@@ -787,8 +783,14 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
 
             return d_betas, accumulators
 
+        def prologue():
+            # The pairs' gradients' own bands once a program, an offset a row (`square_bands`).
+            for square_ref, band in zip((ds_ref, da_ref), bands, strict=True):
+                square_bands(call, square_ref, band, row, h * chunk)
+            own_zeroed(call, shifts)
+
         return mosaic.Walk(views, step, steps=steps, carry=family.as_row(family.zeros((chunk,))),
-                           prologue=lambda: own_zeroed(call, shifts))
+                           prologue=prologue)
 
     tiles = _keypair_streams(call, keys, reads=reading)
     staging, landing = _key_own_staged(call, keys, summed=summed)
@@ -798,17 +800,13 @@ def key_pairs_own(q, k, prefix, beta, d_scores, d_system, taken, factored, memor
                 *((fp32_rows,) if call.decayed else ()), betas)
     # Each offset's two pairs' terms a key, forward and moved up: the model's.
     terms = 2 * 2 * 3 * chunk * algebra.SUB * width
-    inputs = (q, k, *((reads,) if reading else ()), *prefix, beta,
-              *(algebra.own_bands(d, chunk=chunk) for d in (d_scores, d_system)), taken)
+    inputs = (q, k, *((reads,) if reading else ()), *prefix, beta, d_scores, d_system, taken)
     return launch_kernel(program, call, rows=0, out_type=out_type, grid=(call.chunks, call.heads),
                          grid_names=("chunks", "heads"), blocks=tiles, stages=(1, 2),
                          live=chunk_liveness(len(inputs) - 1), steps=steps, model=terms,
                          held=_key_own_held(call, keys, reads=reading), staging=staging, landing=landing,
-                         name="recurrence_key_pairs_own", issues=False,
-                         # The bands read a row at a time, at a traced offset: staged plain.
-                         swizzles={stream: swizzle for name in ("scores", "system") for stream, swizzle in
-                                   fp32_operand(call).parted(name).swizzled(swizzling.UNSWIZZLED).items()})(
-        *inputs, *factored, *memory, *decays, *(() if ending is None else (ending,)),
+                         name="recurrence_key_pairs_own", issues=False)(
+        *inputs, *factored, *memory, *decays, *(() if decayed is None else (decayed,)),
         *(() if clamp is None else (clamp,)), *read_grads)
 
 
@@ -848,16 +846,16 @@ def anchored_plan(call: Call, wanted: bool, plan: Callable[..., tuple]) -> tuple
 def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool,
                    decayed: bool = True) -> tuple:
     """`key_pairs_own`'s program's refs past the queries' and keys': `(reads, prefix limbs, (beta, the
-    scores' and system's bands, the memory decay's ending terms), the clamp's (a tuple, empty where none),
-    the other launches' parts each gradient adds, the gradients' outputs, the write gates')`, the reads' and
-    their parts and gradient where `reading`."""
+    scores' and system's squares, the reverse walk's memory decay sums), the clamp's (a tuple, empty where
+    none), the other launches' parts each gradient adds, the gradients' outputs, the write gates')`, the
+    reads' and their parts and gradient where `reading`."""
     reads, refs = (refs[0], refs[1:]) if reading else (None, refs)
     prefix, refs = refs[:prefixes], refs[prefixes:]
     (beta, ds, da, _taken, factored_q, factored_k, memory_q, memory_k), refs = refs[:8], refs[8:]
     if decayed:
-        (factored_g, memory_g, ending), refs = refs[:3], refs[3:]
+        (factored_g, memory_g, memory_decays), refs = refs[:3], refs[3:]
     else:
-        factored_g = memory_g = ending = None
+        factored_g = memory_g = memory_decays = None
     clamp, refs = (refs[:1], refs[1:]) if clamped else ((), refs)
     read_parts, (dq, dk, *grads, db) = (refs[:2], refs[2:]) if reading else ((), refs)
     dr, grads = (grads[0], grads[1:]) if reading else (None, grads)
@@ -865,13 +863,71 @@ def _own_back_refs(refs: tuple, prefixes: int, *, clamped: bool, reading: bool,
     adds = ((factored_q, memory_q), (factored_k, memory_k),
             *((factored_g, memory_g),) * decayed, *((tuple(read_parts),) if reading else ()))
     outs = (dq, dk, *((dg,) if decayed else ()), *(() if dr is None else (dr,)))
-    return reads, prefix, (beta, ds, da, ending), clamp, adds, outs, db
+    return reads, prefix, (beta, ds, da, memory_decays), clamp, adds, outs, db
 
-def _strip(call: Call, slots, name: str, scaled: float, e) -> jax.Array:
-    """An own pairs' gradient's band read at offset `e` (`key_pairs_own`'s), its row (every token's pair `e`
-    back) as a row's vector, its parts summed, scaled as the pairs were."""
-    return functools.reduce(jnp.add, (call.family.rows_of(ref.at[e])
-                                      for ref in stream_tile(slots, name, fp32_operand(call)).refs)) * scaled
+def _strip(call: Call, bands: dict, name: str, scaled: float, e) -> jax.Array:
+    """An own pairs' gradient's band read at offset `e` (`key_pairs_own`'s, of its staged `bands` by name,
+    `square_bands`'), its row (every token's pair `e` back) as a row's vector, scaled as the pairs were."""
+    return call.family.rows_of(bands[name].at[e]) * scaled
+
+
+def _memory_decay_started(call: Call, decayed_ref, prefix_refs: Sequence, n, column, keys: int) -> jax.Array:
+    """Chunk `n`'s memory decay's term on its last token for a key block of `keys` columns from `column`
+    (`key_pairs_own`'s suffix sums' start): the reverse walk's value blocks' sums `sum(h dh)` (`decayed_ref`
+    `[Dv / BV, chunks * HV * Dk]`, `algebra.key_memory_decay`'s) added, times `exp2(g_last)`, the prefix's
+    limbs at the chunk's last row raised (`algebra.raised_decay`), each a column's vector."""
+    family, heads = call.family, call.heads * call.width
+    sums = [family.columns_of(decayed_ref.at[block, pl.ds(n * heads + column, keys)])
+            for block in range(decayed_ref.shape[0])]
+    last = tuple(family.columns_of(ref.at[n * call.chunk + call.chunk - 1, pl.ds(column, keys)])
+                 for ref in prefix_refs)
+    return functools.reduce(jnp.add, sums) * algebra.raised_decay(last, plain=call.plain_decays)
+
+
+def square_bands(call: Call, square, bands, row, column) -> None:
+    """A head's chunk's own pairs' bands (`algebra.own_band_rows`) of its square at `(row, column)` of
+    `square` `[R, HV * C]` (in global memory) into the plain shared tile `bands` `[SUB, C]`, once a program,
+    the warpgroup met after: natively each thread's run of a band's entries, the token beside the next
+    thread's, each its pair's word loaded where it lies (zero past the token's sub-chunk), every load before
+    any store; as tiles where the call takes them whole. XLA's transpose of every chunk's bands
+    (`[HV * SUB, R]`) took 32 us of Kimi Linear's 1.96 ms training step on a B200, reading every square
+    whole."""
+    if call.whole_tiles:
+        pairs = call.family.tile_of(square.at[pl.ds(row, call.chunk), pl.ds(column, call.chunk)])
+        call.family.written(bands, algebra.own_band_rows(pairs), optimized=False)
+    else:
+        inline_by_thread(square, bands, row, column, SquareBanded())
+    mosaic.synced(call.whole_tiles)
+
+
+@dataclasses.dataclass(frozen=True)
+class SquareBanded:
+    """`square_bands`' body (`inline_by_thread`'s, `_square_banded`): a form of its own type, so a launch
+    holding it is keyed by its fields (`kept_lowerings`), not its identity."""
+
+    def __call__(self, ctx, square_ref, bands_ref, row, column) -> None:
+        del ctx
+        _square_banded(square_ref, bands_ref, gathered.splat_value(row), gathered.splat_value(column))
+
+
+def _square_banded(square_ref, bands_ref, row_off, col_off) -> None:
+    """`square_bands` in Mosaic GPU's terms: entry `step * THREADS + thread` of the bands `[SUB, C]` a
+    thread's each, offset `e` its row and token `i` its column, `(i, i - e)` of the square loaded where `e`
+    is at most `i`'s place in its sub-chunk, else its own pair `(i, i)` loaded and zero stored."""
+    const, at = native.i32, native.indexed
+    thread = native.warpgroup_thread()
+    sub, chunk = ir.MemRefType(bands_ref.type).shape
+    zero = arith.constant(ir.F32Type.get(), 0.0)
+    loaded = []
+    for step in range(sub * chunk // scan.THREADS):
+        entry = arith.addi(const(step * scan.THREADS), thread)
+        offset, token = arith.divui(entry, const(chunk)), arith.remui(entry, const(chunk))
+        own = arith.cmpi(arith.CmpIPredicate.ule, offset, arith.remui(token, const(sub)))
+        pair = arith.select(own, arith.subi(token, offset), token)
+        value = memref.load(square_ref, at(arith.addi(row_off, token), arith.addi(col_off, pair)))
+        loaded.append((arith.select(own, value, zero), at(offset, token)))
+    for value, place in loaded:
+        memref.store(value, bands_ref, place)
 
 
 def _own_finished(call: Call, outs: tuple, adds: tuple, at: tuple, keys: int, landing: dict, summed: Operand,
@@ -894,13 +950,10 @@ def _own_finished(call: Call, outs: tuple, adds: tuple, at: tuple, keys: int, la
 
 
 def _keypair_streams(call: Call, keys: int, *, reads: bool = False) -> dict:
-    """`key_pairs_own`'s streams at key block `keys`: the pairs' gradients' own bands once, an offset a row
-    (`algebra.own_bands`), the queries, keys (and `reads`, where the call erases along them) and prefix a
-    block at a time."""
-    chunk, given, square = call.chunk, call.given, fp32_operand(call)
-    bands = ((algebra.SUB, chunk), square)
-    return stream_blocks(scores=bands, system=bands,
-                         queries=((chunk, keys), given), keys=((chunk, keys), given),
+    """`key_pairs_own`'s streams at key block `keys`: the queries, keys (and `reads`, where the call erases
+    along them) and prefix a block at a time."""
+    chunk, given = call.chunk, call.given
+    return stream_blocks(queries=((chunk, keys), given), keys=((chunk, keys), given),
                          **({"reads": ((chunk, keys), given)} if reads else {}),
                          **limb_blocks(call, chunk, keys))
 
@@ -910,7 +963,8 @@ def _key_own_staged(call: Call, keys: int, *, summed: Operand) -> tuple:
     gradients shifted in registers, `shifted_up`), and a key block's landings: the fp32 one every gradient
     but the finished queries' and keys' lands in, and theirs in their form `summed` where it is narrower
     (the fp32 one where it is not, each store waiting before the landing's next), what the launch allocates
-    being what `key_block` fits (row 11953); natively, the decay gradient's suffix sums' tile."""
+    being what `key_block` fits (row 11953); the pairs' gradients' own bands (`square_bands`), plain, as
+    their offsets' rows are read at a traced offset; natively, the decay gradient's suffix sums' tile."""
     square = fp32_operand(call)
     landing = {"summed": summed.landing(call.chunk, keys)}
     if call.decayed and summed.stored != square.stored:
@@ -919,7 +973,8 @@ def _key_own_staged(call: Call, keys: int, *, summed: Operand) -> tuple:
     # (`scan.suffix_columns`).
     suffix = (() if call.whole_tiles or not call.decayed
               else (plain_memory(call.family, (call.chunk + 1, keys), jnp.float32),))
-    return (*own_staging(call, keys), *suffix), landing
+    bands = tuple(plain_memory(call.family, (algebra.SUB, call.chunk), jnp.float32) for _ in range(2))
+    return (*own_staging(call, keys), bands, *suffix), landing
 
 
 def _doubled_suffix(call: Call, terms: jax.Array) -> tuple[jax.Array, jax.Array]:

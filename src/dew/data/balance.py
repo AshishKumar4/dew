@@ -8,21 +8,22 @@ work (`row_work`) and cut into strata a microbatch's rows each; each step takes 
 opposite strata paired across its microbatches, so every rank's rows in a microbatch are of one stratum, and
 each row goes to the place its microbatch reads it from (`dew.training.compiler.loop_passes`: a share's
 row `r * split + m` is microbatch `m`'s). A window is read whole before its first row is given, the next
-read a row for each row given; its state is where its parent stood at its start, the window's count and the
-rows given of it, so a resume reads the window again and gives on from where it stood."""
+read a row for each row given, and its position saved, as a window shuffle's (`dew.data.ordering.Windowed`):
+where its parent stood at its start, the window's count and the rows given of it, so a resume reads the
+window again and gives on from where it stood."""
 
 from __future__ import annotations
 
-import copy
-from collections.abc import Mapping, Sequence
+import dataclasses
+from collections.abc import Sequence
+from typing import ClassVar
 
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import integer, record
-from dew.batch import Batch
+from dew.batch import Batch, token_fields, token_layout
 from dew.data.dataset import IndexedRows
-from dew.data.ordering import read_ahead
+from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
 
 
@@ -48,12 +49,16 @@ def dealt(rows: int, balance: WorkBalance | None) -> int:
 
 
 def row_work(row: Batch, field: str) -> int:
-    """`row`'s attention work: the sum of its documents' squared lengths along `field`, read off its segment
-    ids (`{field}_segment_ids`, 0 a padding slot); its whole length squared where it names no documents."""
-    ids = row.get(f"{field}_segment_ids")
-    if ids is None:
-        return int(np.size(row[field])) ** 2
-    ids = np.asarray(ids).reshape(-1)
+    """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
+    through its token layout as the decoder reads it (`dew.batch.token_layout`: the row's `Coordinates`, a
+    laid row's, else its flat validity and segment ids), segment 0 and invalid slots no document's; its real
+    tokens squared where it names no documents, every slot real where nothing marks one invalid."""
+    valid, segments = token_layout(token_fields(row, field), xp=np)
+    if segments is None:
+        real = np.size(row[field]) if valid is None else int(np.count_nonzero(valid))
+        return int(real) ** 2
+    held = segments if valid is None else np.where(valid, segments, 0)
+    ids = np.asarray(held).reshape(-1)
     lengths = np.bincount(ids[ids > 0]).astype(np.int64)
     return int(lengths @ lengths)
 
@@ -90,86 +95,41 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
     return order + list(range(whole, len(works)))
 
 
+@dataclasses.dataclass(frozen=True)
+class Balanced(WindowOrder):
+    """A balance's window order (`dew.data.ordering.WindowOrder`): each window of `balance.steps` steps of
+    `batch` rows given in its balanced order (`balanced_order`), each row's work read along `field`, over
+    `shares` shares; it reads its windows whole, as it orders them by what their rows hold."""
+
+    balance: WorkBalance
+    batch: int
+    field: str
+    shares: int = 1
+    size: int = dataclasses.field(init=False)
+    name: ClassVar[str] = "WorkBalancedDatasetIterator"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "size", self.balance.steps * self.batch)
+
+    def given(self, records: list[Batch], window: int) -> list[Batch]:
+        works = [row_work(row, self.field) for row in records]
+        return [records[place]
+                for place in balanced_order(works, self.batch, self.balance, window, shares=self.shares)]
+
+
 class WorkBalanced(pygrain.IterDataset[Batch]):
     """A stream of a share's rows, each window of `balance.steps` steps of `batch` rows given in its balanced
-    order (`balanced_order`), each row's work read along `field`; over `shares` shares where the stream is
-    the whole read's (an elastic read's, each share keeping every `shares`-th row)."""
+    order (`Balanced`), each row's work read along `field`; over `shares` shares where the stream is the
+    whole read's (an elastic read's, each share keeping every `shares`-th row). Its windows are read and its
+    position saved as a window shuffle's (`dew.data.ordering.Windowed`)."""
 
     def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, batch: int, field: str, *,
                  shares: int = 1):
         super().__init__(parent)
-        self._rows, self._balance, self._batch = parent, balance, batch
-        self._field, self._shares = field, shares
+        self._rows, self._order = parent, Balanced(balance, batch, field, shares)
 
-    def __iter__(self) -> pygrain.DatasetIterator[Batch]:
-        return _WorkBalancedIterator(self._rows.__iter__(), self._balance, self._batch, self._field,
-                                     self._shares)
-
-
-class _WorkBalancedIterator(pygrain.DatasetIterator[Batch]):
-    def __init__(self, parent: pygrain.DatasetIterator[Batch], balance: WorkBalance, batch: int, field: str,
-                 shares: int):
-        super().__init__(parent)
-        self._rows: pygrain.DatasetIterator[Batch] = parent
-        self._balance, self._batch, self._field, self._shares = balance, batch, field, shares
-        self._size = balance.steps * batch
-        # Where the parent stood at the window's start, the window's count, and the rows given of it.
-        self._start: Mapping[str, object] = parent.get_state()
-        self._window_index = 0
-        self._given = 0
-        self._window: list[Batch] = []
-        # The next window's start, once this one is read whole (None where the parent ended in it), and the
-        # rows read of it, one a row given.
-        self._following: Mapping[str, object] | None = None
-        self._ahead: list[Batch] = []
-        self._ended = self._exhausted = False
-
-    def _fill(self) -> None:
-        """The window from its start, its rows read whole (those read ahead first) and put in order."""
-        if not self._ended:
-            self._ended = read_ahead(self._rows, self._ahead, self._size - len(self._ahead))
-        rows, self._ahead = self._ahead, []
-        self._following = None if self._ended else self._rows.get_state()
-        works = [row_work(row, self._field) for row in rows]
-        order = balanced_order(works, self._batch, self._balance, self._window_index, shares=self._shares)
-        self._window = [rows[place] for place in order]
-
-    def __next__(self) -> Batch:
-        if not self._window:
-            if self._exhausted:
-                raise StopIteration
-            self._fill()
-            if not self._window:
-                self._exhausted = True
-                raise StopIteration
-        given = self._window[self._given]
-        self._given += 1
-        if self._following is not None and not self._ended:
-            self._ended = read_ahead(self._rows, self._ahead, 1)
-        if self._given == len(self._window):
-            # The window given whole: the next starts where it ended, none where the parent ended in it.
-            self._exhausted = self._following is None
-            self._start = self._rows.get_state() if self._following is None else self._following
-            self._window, self._given = [], 0
-            self._window_index += 1
-        return given
-
-    def get_state(self) -> Mapping[str, object]:
-        return {"parent": copy.deepcopy(self._start), "window": self._window_index, "given": self._given}
-
-    def set_state(self, state: Mapping[str, object]) -> None:
-        self._start = copy.deepcopy(record(state["parent"], "a balanced window's start"))
-        self._rows.set_state(self._start)
-        self._window_index = integer(state["window"], "a balanced window's count")
-        self._given = integer(state["given"], "the rows given of a balanced window")
-        self._window, self._ahead, self._following = [], [], None
-        self._ended = self._exhausted = False
-        if self._given:
-            # The window read again from its start, given on from where it stood.
-            self._fill()
-
-    def close(self) -> None:
-        self._rows.close()
+    def __iter__(self) -> Windowed:
+        return Windowed(self._rows.__iter__(), self._order)
 
 
 class WorkBalancedRows[Item](IndexedRows[Item]):

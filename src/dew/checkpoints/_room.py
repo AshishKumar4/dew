@@ -1,0 +1,311 @@
+"""A checkpoint save that finds its directory full, and what the run does about it (`Checkpoints.faults`).
+
+A save fails for room where its error or a cause of it is an `OSError` of no space or no quota left, or where
+the directory then holds less room than the save's own bytes beside a margin for its metadata and index
+(`os.statvfs`'s room an unprivileged writer may take), or no inode: the second reads a failure Orbax or
+TensorStore wrapped, whatever it says. Every process agrees whether any process's save failed so, so every
+process recovers together and none waits at Orbax's barrier for a peer that left it. Recovering, the save's
+partial write is cleared (its `.orbax-checkpoint-tmp` directories), then the committed steps strictly older
+than the last known-good one are deleted, oldest first, until the directory holds the save, and the save is
+tried once more; the last known-good step, a newer one, and the frozen store the steps share are never
+touched. A save still short of room is skipped mid-run, the run training on; a run's last save waits for
+room instead, bounded, tried again as room appears, on SIGUSR1, or on Enter where its input is a terminal.
+A save in flight that lands short of room is skipped where the run next waits for it (`settled`)."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import logging
+import os
+import select
+import shutil
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from typing import TYPE_CHECKING
+
+import jax
+import numpy as np
+from etils import epath
+
+from dew._coordination import broadcast_from_process_zero, from_every_process
+from dew.checkpoints._payloads import RESUME
+
+if TYPE_CHECKING:
+    from dew.checkpoints import Checkpoints
+
+_log = logging.getLogger(__name__)
+
+MARGIN = 64 << 20
+"""The bytes beyond a save's own its directory must hold for the save's metadata and its index."""
+
+FULL = (errno.ENOSPC, errno.EDQUOT)
+
+POSIX = os.name == "posix"
+"""Whether this platform states a directory's inodes (`os.statvfs`), has SIGUSR1 and selects on a terminal's
+input (`waking`)."""
+
+
+class Room:
+    """The room a directory holds: the bytes an unprivileged writer may take (`shutil.disk_usage`'s free,
+    `statvfs`'s `f_bavail * f_frsize` on POSIX), and on POSIX the inodes it may take (`f_favail`) and the
+    inodes the filesystem has (`f_files`), 0 of both elsewhere (none stated, none short); None for a
+    directory no local filesystem holds (a bucket's). A test passes a double."""
+
+    def held(self, directory: str) -> tuple[int, int, int] | None:
+        if "://" in directory:
+            return None
+        if not POSIX:
+            return shutil.disk_usage(directory).free, 0, 0
+        stat = os.statvfs(directory)
+        return stat.f_bavail * stat.f_frsize, stat.f_favail, stat.f_files
+
+
+def need(tree) -> int:
+    """The bytes of the arrays a save of `tree` writes."""
+    return sum(leaf.nbytes for leaf in jax.tree.leaves(tree) if isinstance(leaf, (jax.Array, np.ndarray)))
+
+
+STORAGE = (ValueError, RuntimeError, OSError)
+"""What a storage write's failure is raised as where it names no errno: TensorStore's and Orbax's wrapping
+of a write's status (`ValueError`, `RuntimeError`), or an `OSError` stating none."""
+
+
+def short(error: BaseException | None, room: Callable[[], tuple[int, int, int] | None], size: int) -> bool:
+    """Whether a save of `size` bytes still to write failed (`error`) for room: an errno among its causes
+    says, no space or quota alone (any other, a permission or a read-only filesystem, is no want of room);
+    where none names one, a storage write's failure (`STORAGE`) of a save that had begun writing (`size`)
+    with its directory's `room` short of the save beside `MARGIN`, or of inodes. Any other failure (a
+    `TypeError` serializing, a save refused before its first write) is none."""
+    if error is None:
+        return False
+    seen, cause, named = set(), error, []
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, OSError) and cause.errno is not None:
+            named.append(cause.errno)
+        cause = cause.__cause__ or cause.__context__
+    if named:
+        return any(code in FULL for code in named)
+    if not isinstance(error, STORAGE) or size <= 0 or (held := room()) is None:
+        return False
+    free, inodes, files = held
+    return free < size + MARGIN or (files > 0 and inodes == 0)
+
+
+def agreed_short(checkpoints: Checkpoints, error: BaseException | None, size: int) -> BaseException | None:
+    """The failure of a save of `size` bytes where any process's failed for room (`short`), every process
+    told alike: this process's own, or where it saved, a peer's said; None where every process saved. An
+    error of any other kind, this process's or a peer's, is raised."""
+    verdict = "room" if short(error, lambda: checkpoints.room.held(checkpoints.directory), size) else (
+        "other" if error is not None else None)
+    verdicts = from_every_process(verdict)
+    if "other" in verdicts:
+        if error is not None and verdict == "other":
+            raise error
+        raise RuntimeError("a peer's checkpoint save failed for no want of room; this process stops with it")
+    if "room" not in verdicts:
+        return None
+    return error or RuntimeError(f"a peer's checkpoint save found {checkpoints.directory} full")
+
+
+def cleared(directory: str) -> None:
+    """The partial writes of failed saves in `directory` (`*.orbax-checkpoint-tmp*`) removed, by process 0,
+    which writes the steps' directories, while no save is in flight."""
+    if jax.process_index() != 0:
+        return
+    for entry in epath.Path(directory).glob("*.orbax-checkpoint-tmp*"):
+        entry.rmtree() if entry.is_dir() else entry.unlink()
+
+
+def settled(checkpoints: Checkpoints, failed: BaseException | None,
+            say: Callable[[str], None] = _log.warning) -> None:
+    """The waits for the checkpoints' saves in flight, which `failed` (None where they landed): the
+    persistent save in flight (`Checkpoints._unlanded`), where any process's found its directory full, skipped
+    every process alike (`skip`), said (logged, where no run says it); any other failure raised."""
+    unlanded, checkpoints._unlanded = checkpoints._unlanded, None
+    if unlanded is None:
+        if failed is not None:
+            raise failed
+        return
+    step, size = unlanded
+    lacking = agreed_short(checkpoints, failed, size)
+    if lacking is not None:
+        checkpoints._staged.pop(step, None)
+        cleared(checkpoints.directory)
+        skip(checkpoints, step, size, lacking, say)
+
+
+def skip(checkpoints: Checkpoints, step: int, size: int, failed: BaseException,
+         say: Callable[[str], None]) -> None:
+    """Step `step`'s save, `size` bytes still to write, skipped for room (`Checkpoints.skipped`, its bytes in
+    `Checkpoints.needed`), said; raised where the checkpoints' `faults` is "raise"."""
+    if checkpoints.faults == "raise":
+        raise failed
+    checkpoints.skipped.append(step)
+    checkpoints.needed[step] = size
+    say(f"The checkpoint of step {step} finds {checkpoints.directory} full ({_free(checkpoints)} bytes free "
+        f"of the {size} it needs): skipped, the last known-good step as it was, and the run trains on")
+
+
+def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, final: bool,
+            say: Callable[[str], None]) -> bool:
+    """`write`, step `step`'s save, whether it saved, the save in flight before it settled first
+    (`settled`): where a process's directory had no room for what the save writes (`Checkpoints._writing`),
+    every process alike, the steps strictly older than the last known-good one deleted for room (`pruned`)
+    and the save tried once more; still short, a step mid-run is skipped (`skip`, False) and a run's last
+    (`final`, landed before it returns) waits for room (`waited`), unless the checkpoints' `faults` is
+    "raise" or they allow no wait."""
+    landing = None
+    try:
+        checkpoints._open().wait_until_finished()
+    except Exception as failure:
+        landing = failure
+    settled(checkpoints, landing, say)
+    failed = attempted(checkpoints, step, write, landed=final)
+    if failed is None:
+        return True
+    if checkpoints.faults == "raise":
+        raise failed
+    if pruned(checkpoints, checkpoints._writing, say):
+        failed = attempted(checkpoints, step, write, landed=final)
+        if failed is None:
+            return True
+    if not final:
+        skip(checkpoints, step, checkpoints._writing, failed, say)
+        return False
+    if checkpoints.wait_seconds <= 0:
+        raise failed
+    return waited(checkpoints, step, write, say)
+
+
+def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
+              landed: bool) -> BaseException | None:
+    """`write`, step `step`'s save, landed where `landed`: None where every process saved, the failure where
+    any process's found its directory full for the bytes the save writes (`agreed_short`,
+    `Checkpoints._writing`, which the save counts as it writes them), the attempt then forgotten and its
+    partial write cleared; any other failure raised."""
+    failed, stored = None, True
+    try:
+        write()
+    except Exception as failure:
+        # A storage write's failure (`Checkpoints._storage`) where the save had reached one, else the save's
+        # own refusal, which no room explains.
+        failed, stored = failure, checkpoints._storing
+    else:
+        if landed:
+            try:
+                checkpoints._open().wait_until_finished()
+            except Exception as failure:
+                failed = failure
+    lacking = agreed_short(checkpoints, failed, checkpoints._writing if stored else 0)
+    if lacking is not None:
+        checkpoints._unlanded = None
+        checkpoints._staged.pop(step, None)
+        cleared(checkpoints.directory)
+    return lacking
+
+
+def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> bool:
+    """Whether committed steps strictly older than the last known-good one, the newest a resume reads
+    (`Checkpoints._newest`), were deleted, oldest first, until the directory holds `size` bytes beside
+    `MARGIN` (one, where no filesystem states its room); never that step or a newer one, nor the frozen store
+    the steps share. Process 0 decides, as every process deletes alike (Orbax's `delete` is a barrier)."""
+    checkpoints._deleted()
+    good = checkpoints._newest(RESUME, None)
+    older = broadcast_from_process_zero([] if good is None else [
+        held for held in checkpoints.committed() if held < good])
+    deleted: list[int] = []
+    for step in older:
+        known = checkpoints.room.held(checkpoints.directory) is not None
+        if broadcast_from_process_zero(holds(checkpoints, size) if known else bool(deleted)):
+            break
+        checkpoints._open().delete(step)
+        checkpoints._committed.pop(step, None)
+        deleted.append(step)
+    if deleted:
+        checkpoints._metadata = None
+        say(f"The checkpoints of steps {deleted}, older than the last known-good step {good}, are deleted "
+            f"for room in {checkpoints.directory}")
+    return bool(deleted)
+
+
+def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
+           say: Callable[[str], None]) -> bool:
+    """A run's last save, tried again as its directory's room may have grown, its waits doubling from 15 s
+    to 10 minutes, up to the checkpoints' `wait_seconds`, past which its failure is raised. Process 0 keeps
+    the pool's clock and its wakeups, each wait ended early as the room it reads grows past what it held at
+    the last failed attempt (a quota's failure leaves a filesystem's room as it was), on SIGUSR1 to process 0
+    or on Enter at its terminal, and every process tries again or stops as it says (`waking`)."""
+    ends, delay, failed = time.monotonic() + checkpoints.wait_seconds, 15.0, None
+    with waking(checkpoints) as waiting:
+        while broadcast_from_process_zero((left := ends - time.monotonic()) > 0):
+            if jax.process_index() == 0:
+                say(f"The run's last checkpoint, step {step}, finds {checkpoints.directory} full "
+                    f"({_free(checkpoints)} bytes free of the {checkpoints._writing} it writes): tried again "
+                    f"in {min(delay, left):.0f} s"
+                    + (f", at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter" if POSIX else ""))
+                waiting(min(delay, left))
+            # Every process meets process 0 here, past its wait, before Orbax's save meets them at barriers
+            # of a shorter patience than a wait's.
+            broadcast_from_process_zero(None)
+            failed = attempted(checkpoints, step, write, landed=True)
+            if failed is None:
+                return True
+            delay = min(delay * 2, 600.0)
+    raise failed or RuntimeError(f"the run's last checkpoint found {checkpoints.directory} full past "
+                                 f"{checkpoints.wait_seconds} s")
+
+
+def holds(checkpoints: Checkpoints, size: int) -> bool:
+    """Whether the checkpoints' directory holds a save of `size` bytes beside `MARGIN`, as its filesystem
+    states its room; False where none states it."""
+    room = checkpoints.room.held(checkpoints.directory)
+    return room is not None and room[0] >= size + MARGIN and not (room[2] > 0 and room[1] == 0)
+
+
+@contextlib.contextmanager
+def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
+    """A wait of a run's last save for room (`waited`): what process 0 calls with the seconds to wait, which
+    ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1,
+    or on Enter where the process's input is a terminal, both on POSIX (`POSIX`: no other platform has the
+    signal, nor selects on its input). Every process takes SIGUSR1's handler while it waits, so a signal
+    sent to any process ends no process; the main thread alone may take one, which it gives back."""
+    asked = threading.Event()
+    main = POSIX and threading.current_thread() is threading.main_thread()
+    previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
+    terminal = POSIX and sys.stdin is not None and sys.stdin.isatty()
+
+    def wait(seconds: float) -> None:
+        held = _bytes(checkpoints)
+        ends = time.monotonic() + seconds
+        while not asked.is_set() and _bytes(checkpoints) <= held and (left := ends - time.monotonic()) > 0:
+            if not terminal:
+                asked.wait(min(left, 1.0))
+            elif select.select([sys.stdin], [], [], min(left, 1.0))[0]:
+                sys.stdin.readline()
+                break
+        asked.clear()
+
+    try:
+        yield wait
+    finally:
+        if main:
+            # A handler no Python code installed reads as None, which the default stands in for.
+            signal.signal(signal.SIGUSR1, signal.SIG_DFL if previous is None else previous)
+
+
+def _bytes(checkpoints: Checkpoints) -> int:
+    """The bytes the checkpoints' directory holds free, as its filesystem states them; -1 where none does,
+    which never grows."""
+    held = checkpoints.room.held(checkpoints.directory)
+    return -1 if held is None else held[0]
+
+
+def _free(checkpoints: Checkpoints) -> int | str:
+    """The bytes the checkpoints' directory holds free, as said; "unknown" where no filesystem states it."""
+    held = checkpoints.room.held(checkpoints.directory)
+    return "unknown" if held is None else held[0]

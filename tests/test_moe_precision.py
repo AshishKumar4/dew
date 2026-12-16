@@ -512,8 +512,9 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
     """An expert layer's gated MLP under the MXFP8 recipe runs its three projections as one chain
     (`projections.recipe_chain`): a B200's step quantizes its hidden activation in one launch reading the
     gate's and up's products (`mx_gated_quantize`), the activation never stored, where its projections ran
-    apart, the activation formed and then quantized on its own; its value and its gradients are those of its
-    projections apart, which a rung retaining the gated product (never formed by the chain) runs."""
+    apart, the activation formed and then quantized on its own. Under a rung retaining the gated product it
+    chains alike, the chain keeping that activation as its residual, where the rung ran the projections apart
+    (row 17029); its value and gradients the same either way."""
     from dew.nn import programs
     from dew.nn.moe import ExpertMLP
     from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
@@ -532,21 +533,27 @@ def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidde
 
     numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
                         low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
+
+    def gated_launches(program) -> int:
+        names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
+                 for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+        return sum("mx_gated_quantize" in name for name in names)
+
+    kept = Residual.GATED_PRODUCT
     with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
           generation.run_precision(numerics)):
-        program = jax.make_jaxpr(loss)(params, x)
-    names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
-             for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
-    assert sum("mx_gated_quantize" in name for name in names) == 1, names
+        assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
+        with recomputing((), retained=(kept,)):
+            assert gated_launches(jax.make_jaxpr(loss)(params, x)) == 1
 
     step = jax.value_and_grad(loss, argnums=(0, 1))
     with generation.run_precision(numerics):
         chained = jax.jit(step)(params, x)
-        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
-            apart = jax.jit(step)(params, x)
+        with recomputing((), retained=(kept,)):
+            retaining = jax.jit(step)(params, x)
     paths = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_flatten_with_path(chained)[0]]
-    same = [np.array_equal(one, two) for one, two in zip(jax.tree.leaves(chained), jax.tree.leaves(apart),
-                                                          strict=True)]
+    same = [np.array_equal(one, two)
+            for one, two in zip(jax.tree.leaves(chained), jax.tree.leaves(retaining), strict=True)]
     assert dict(zip(paths, same, strict=True)) == dict.fromkeys(paths, True)
 
 

@@ -161,6 +161,31 @@ def wavefronts(addresses: Sequence[int], width: int) -> int:
     return passes
 
 
+@functools.cache
+def fragment_swizzle(rows: int, columns: int, itemsize: int) -> int:
+    """The swizzle a `rows` x `columns` tile of `itemsize`-byte elements stages at where a warp writes and
+    reads it a GPU accumulator's fragment at a time (an 8-row slab by 8 columns, lane `l` two adjacent
+    elements of row `l // 4` at column `2 (l % 4)`: mma.sync's, wgmma's and tcgen05's read-out layouts
+    alike): of the swizzles its rows fill whole (`SWIZZLE_BYTES` down to the narrowest) and plain, the one
+    those accesses pass the banks fewest times at (`wavefronts`, by `staged_address`), the widest on a tie.
+    Plain, a slab's 8 rows of 64 16-bit or fp32 columns share their banks: 8 passes a 16-bit store (row
+    5271), 4 an fp32 sum's read or write, which 32-byte tiles take in one (B200 recurrence_keys_back: 30% of
+    its shared wavefronts). Once a tile's shape: a derivation asks it of the same few tiles at every
+    candidate (an sm80 GEMM's derivation spent most of its time here)."""
+    stagings = [swizzle for swizzle in (SWIZZLE_BYTES, SWIZZLE_BYTES // 2, NARROWEST_SWIZZLE_BYTES)
+                if (columns * itemsize) % swizzle == 0 and rows % TILE_ROWS == 0]
+    stagings.append(UNSWIZZLED)
+
+    def passes(swizzle: int) -> int:
+        row_bytes = columns * itemsize
+        return sum(wavefronts(
+            [staged_address(slab + lane // 4, (block + 2 * (lane % 4)) * itemsize, row_bytes, swizzle)
+             for lane in range(32)], 2 * itemsize)
+            for slab in range(0, rows, TILE_ROWS) for block in range(0, columns, 8))
+
+    return min(stagings, key=lambda swizzle: (passes(swizzle), -swizzle))
+
+
 def plain(shape: tuple, dtype):
     """A shared-memory block laid out plainly, neither tiled nor swizzled, stated so (`plgpu.PlainTransform`):
     one read at row offsets no tiling divides, which layout inference would otherwise search every tiling

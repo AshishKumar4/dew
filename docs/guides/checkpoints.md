@@ -220,9 +220,13 @@ The checkpointer keeps the union of these policies, the latest full states, all 
 
 Ranking reads the finished evaluation scalars on the host and transfers no parameters. All trackers share the same evaluation, and a step that enters several best-K sets still requests one save. A weights-only winner is small because it leaves out the optimizer state and the data position.
 
+## How arrays are stored
+
+`Checkpoints` stores every array with blosc's byte shuffle followed by zstd at level 5 (`dew.checkpoints.CODEC`). The shuffle puts the same byte of every value side by side, so a float's exponent bytes, which take few distinct values, sit together where zstd codes them in few bytes. It is a standard zarr codec, so TensorStore and Orbax read the arrays without Dew. Measured on trained GPT-2 small FP32 masters and AdamW and Muon moments, it saves 12.1 to 18.1% of their bytes, where zstd over the values saves 6.8 to 9.3%. On SmolLM2-135M's trained BF16 weights and BF16 moments it saves 28.4 to 38.2%, where zstd saves 19.9 to 26.2%. Concatenating arrays, or coding them with a shared zstd dictionary, saved at most 0.4 points more than zstd per array. A checkpoint written with another codec, such as the plain zstd Dew used before, restores as it was written, because each array's zarr metadata names its own codec.
+
 ## The EMA copy on disk
 
-Orbax compresses every array of a checkpoint with zstd. In the two runs below, that saves 6 to 9% on the weights and Adam moments, because past the sign and exponent their bits look random. An EMA copy is different. It agrees with the weights it follows in its sign, its exponent and its leading mantissa bits.
+Orbax's plain zstd saves 6 to 9% on the weights and Adam moments in the two runs below, because past the sign and exponent their bits look random. An EMA copy is different. It agrees with the weights it follows in its sign, its exponent and its leading mantissa bits.
 
 So for each EMA leaf with the same floating dtype and shape as its weight, `Checkpoints` stores the XOR of the two, split into byte planes. The planes sit on a leading `uint8` axis, one plane per byte, least significant first. The XOR is zero wherever the two values agree, and the planes gather those zeros into long runs, which zstd compresses well. The step's metadata lists the leaves stored this way. `restore` and `stored` return them bit for bit as the run trained them, in the dtype and placement the template asks for and on any mesh. Checkpoints written before Dew stored the EMA this way list no such leaves and restore as they were written.
 
@@ -288,6 +292,17 @@ Two runs of a CIFAR-10 LADD distillation with deterministic ops alone differed f
 On a CPU with performance and efficiency cores, such as Intel's hybrid parts, XLA's float32 convolution rounds one of two ways for the life of a process. The core type that ran the process's first convolution decides which ([openxla/xla#50022](https://github.com/openxla/xla/issues/50022)), so a resumed process can get the other one. Pinning the run to one core type with `taskset` removes the choice.
 
 The grace period has to cover one step and one checkpoint write. When `dew launch` is told to stop a pool, it waits 300 seconds before it kills the ranks, and a second signal kills them at once ([Training on several nodes](multi-node.md)).
+
+## A full disk
+
+A save fails for lack of room when its error, or an error behind it, is an `OSError` with `ENOSPC` or `EDQUOT`. It also counts as one when the save fails in any other way, such as a TensorStore error that wraps the write, and the directory's `os.statvfs` free bytes are below the bytes the save writes plus 64 MiB, or the filesystem has no inodes left. The bytes a save writes are its arrays and any frozen collection it stores for the first time; a frozen base already in the frozen store is not counted again. Every process agrees on whether any process's save failed this way, so the whole pool recovers together.
+
+With `Checkpoints(directory, faults="continue")`, the default, the save removes its partial write (`*.orbax-checkpoint-tmp*`). It then deletes committed steps older than the last step a resume can read, oldest first, until `statvfs` shows room for the save, and tries once more. A quota failure that `statvfs` cannot see (it already shows room) deletes nothing. That last step, newer steps and the frozen store the steps share are never deleted. If the retry is also short of room:
+
+- A save in the middle of the run is skipped. The run keeps training, the tracker receives `CheckpointSkipped` with the step, and `Checkpoints.skipped` lists it. A save that was still being written when the disk filled is skipped the same way when the run next waits for it.
+- The run's last save waits up to `wait` seconds (3600 by default) for room. It tries again with waits that double from 15 seconds up to 10 minutes. In a pool, process 0 keeps the clock and every process tries again or stops when it does. A wait ends early when `statvfs` shows more free bytes than at the last failed attempt, when process 0 receives SIGUSR1 (`kill -USR1 <pid>`, which the message prints), or when you press Enter at its terminal. With `wait=0` the save raises at once.
+
+`faults="raise"` ends the run at the first save that is short of room and deletes nothing.
 
 ## A run that outlives its Colab runtime
 

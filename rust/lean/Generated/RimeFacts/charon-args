@@ -1,0 +1,16 @@
+--start-from=rime_facts::work::spread
+--start-from=rime_facts::work::wave
+--start-from=rime_facts::work::busiest_programs
+--start-from=rime_facts::work::waved_spans
+--start-from=rime_facts::catalog::SETMAXNREG
+--start-from=rime_facts::catalog::RegisterRaises::below
+--start-from=rime_facts::TargetSm::from_u16
+--start-from=rime_facts::TargetSm::as_u16
+--start-from=rime_facts::TargetSm::ptx_arch_name
+--start-from=rime_facts::TargetSm::compute_capability
+--start-from=rime_facts::TargetSm::elf_sm_number
+--start-from=rime_facts::TargetSm::min_ptx_isa
+--start-from=rime_facts::TargetSm::is_arch_accelerated
+--start-from=rime_facts::TargetSm::supports_wgmma
+--start-from=rime_facts::TargetSm::supports_tcgen05
+--start-from=rime_facts::TargetSm::supports_tma

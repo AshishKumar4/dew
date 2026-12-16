@@ -34,6 +34,7 @@ from kernel_compile import Uncounted, _device, paired_inputs, paired_projection
 from model_support import attending
 from process_support import fresh, keeping_picks
 
+from dew import _devices
 from dew.inputs import Field, InputSpec
 from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
@@ -1508,7 +1509,7 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
     code went unread fails the gate as an unread register count does (row 4071)."""
     import kernel_compile as kc
 
-    assert sass.disassembler() is not None
+    assert _devices.nvdisasm() is not None
     unread = assembled.Binary("gemm_mosaic_gpu_kernel", None, 168, 0, "mosaic_gpu", 1024, sass=None)
     (found,) = kc.reports({}, [unread])
     assert "machine code" in found.unread
@@ -1516,15 +1517,13 @@ def test_the_compile_gate_reads_machine_code_or_fails_a_kernel_it_could_not_read
 
 
 def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp_path, monkeypatch):
-    """The SASS rules read machine code through the newest nvdisasm installed, JAX's CUDA directory's over a
-    host's older one on the PATH (row 16549: an older host nvdisasm failed a Blackwell Ultra compile); where
-    the only one predates a kernel's architecture (CUDA 12.8's of an sm_103a cubin) its failure raises, as
-    one stating no release does and a cubin no nvdisasm reads (no ELF): every lock installs a release that
-    reads every architecture Dew compiles for (the `ci` extra's), so no kernel's machine code goes unread
-    unsaid."""
+    """The SASS rules read machine code through the newest nvdisasm installed (`dew._devices.nvdisasm`, found
+    without JAX), the CUDA toolkit Mosaic GPU's root names over a host's older one on the PATH (row 16549: an
+    older host nvdisasm failed a Blackwell Ultra compile); where the only one predates a kernel's
+    architecture (CUDA 12.8's of an sm_103a cubin) its failure raises, as one stating no release does and a
+    cubin no nvdisasm reads (no ELF): every lock installs a release that reads every architecture Dew compiles
+    for (the `ci` extra's), so no kernel's machine code goes unread unsaid."""
     import importlib.util
-
-    import jax._src.lib
 
     def tool(directory, script):
         directory.mkdir(parents=True)
@@ -1544,19 +1543,21 @@ def test_an_older_disassembler_is_passed_over_and_one_reading_no_cubin_fails(tmp
         with monkeypatch.context() as hidden:
             hidden.setenv("PATH", str(older.parent))
             hidden.setattr(importlib.util, "find_spec", lambda name: None)
-            hidden.setattr(jax._src.lib, "cuda_path", str(newer.parent.parent))
-            sass.disassembler.cache_clear()
-            assert sass.disassembler() == newer.resolve()
-            hidden.setattr(jax._src.lib, "cuda_path", None)
-            sass.disassembler.cache_clear()
+            for name in (*_devices.CUDA_ROOTS, "PYTHON_RUNFILES"):
+                hidden.delenv(name, raising=False)
+            hidden.setenv("MOSAIC_GPU_CUDA_ROOT", str(newer.parent.parent))
+            _devices.nvdisasm.cache_clear()
+            assert _devices.nvdisasm() == newer.resolve()
+            hidden.delenv("MOSAIC_GPU_CUDA_ROOT")
+            _devices.nvdisasm.cache_clear()
             with pytest.raises(subprocess.CalledProcessError):
                 sass.sass_listing(elf)
             hidden.setenv("PATH", str(broken.parent))
-            sass.disassembler.cache_clear()
+            _devices.nvdisasm.cache_clear()
             with pytest.raises(subprocess.CalledProcessError):
-                sass.disassembler()
+                _devices.nvdisasm()
     finally:
-        sass.disassembler.cache_clear()
+        _devices.nvdisasm.cache_clear()
     with pytest.raises(subprocess.CalledProcessError):
         sass.sass_listing(elf)
 

@@ -18,7 +18,7 @@ from jax._src.interpreters import partial_eval
 from jax.core import ShapedArray
 
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import attention_algebra, mosaic, resources, swizzling
+from dew.nn.kernels.templates import attention_algebra, mosaic, placed, resources, swizzling
 from dew.nn.kernels.templates.attention import TILED, Kind
 from dew.nn.kernels.templates.attention_mosaic_program import (
     STATISTICS,
@@ -575,15 +575,35 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
     block_q, block_k = config.block_q, config.block_k
     if family.places_on_role:
         # A part's slice of the walked tile a step (`attention_mosaic_scores.PART`), a call of documents' ids
-        # its columns' beside the resident rows' (`_ids_registers`).
-        part, held = 16, (block_q if dq else block_k)
-        carried = [(held, 1, jnp.float32)] * 8 if dq else [(held, part, jnp.float32)] * 2
+        # its columns' beside the resident rows' (`_ids_registers`); a walk staging its lefts reads its turn
+        # whole (`attention_mosaic_dkv._placed_step`), its step's scores, their cotangents, weights and pulled
+        # cotangents at once, no part's statistics carried apart: a width-128 softcapped call's 128-query
+        # step spilled 3 KB at 168 registers, which a part's count put at 56, a width-256 call's 64-query
+        # step held 158 unspilled.
+        staged = placed.walked(family).staged_lefts and not dq
+        part, held = (block_q, block_k) if staged else (16, block_q if dq else block_k)
+        carried = [(held, 1, jnp.float32)] * 8 if dq else [] if staged else [(held, part, jnp.float32)] * 2
         if config.fused and family.pairs_product and not dq:
             # A fused pair's score cotangents read for its exchange, each CTA's half of the step's queries
-            # held at once until they leave (`attention_mosaic_dkv._placed_step`, `exchanged`).
-            carried += [(held, block_q // family.cluster, jnp.float32)] * family.cluster
+            # held at once until they leave (`attention_mosaic_dkv._placed_step`, `exchanged`), in the 16-bit
+            # dtype its turn holds them in (`narrowed`): an sm103 width-128 pair over a sliding window walked
+            # unspilled within its 152 registers, which their fp32 count put at 168.
+            carried += [(held, block_q // family.cluster, dtype)] * family.cluster
         ided = _ids_registers(family, part, ids) + (family.row_registers(held, jnp.int32) if ids else 0)
-        return resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4) + ided
+        # Its hook's parameters a part's (`attention_mosaic_dkv._placed_step`, `attention_mosaic_dq`'s): a
+        # key's and a query's vectors along its rows or its part's columns, a key's slopes summed in its rows.
+        hook_tiles, vectors = (_hook_live(family, held, part, params, grads="queries") if dq else
+                               _hook_live(family, part, held, params, grads="keys", keys_first=True))
+        # A dQ step under a hook's parameters holds its parts' scores, cotangents and slope products to its
+        # end, the walked tile's every column (ptxas's schedule of its unrolled parts; nvdisasm's live
+        # ranges: a width-128 ALiBi walk held 138 registers at 32 keys a step, 248 and 40 bytes spilled at
+        # 96, where its parts' count put both near 80); a dK/dV step its key slopes' products likewise (a
+        # width-64 key bias's 96-query step spilled 128 bytes at 168 registers, its count 85).
+        keyed = any(kind is Kind.KEY for kind, _ in params)
+        hook_tiles += ([(held, block_k, jnp.float32)] * 3 if dq and params else
+                       [(held, block_q, jnp.float32)] * 2 if not dq and keyed else [])
+        return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hook_tiles)
+                + ided + vectors)
     logits = (block_q, block_k, jnp.float32)
     held, vectors = _hook_live(family, block_q, block_k, params, grads="queries" if dq else "keys")
     ided = _ids_registers(family, block_k, ids) + (family.row_registers(block_q, jnp.int32) if ids else 0)

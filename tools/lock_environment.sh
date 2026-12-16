@@ -52,11 +52,12 @@ ENVIRONMENTS=2026-10-17T00:00:00Z
 # certifi resolves past RESOLVED to 2026.10.19, the first without the emSign root whose intermediates'
 # keys were compromised (constraints.txt holds that floor); nothing else moves.
 CERTIFI=2026-10-20T03:00:00Z
-# orbax-checkpoint resolves as it stood when 0.12.9 was published (PyPI, 2026-11-03T01:30:42Z), the first whose
-# save lets go of its source arrays once their host transfer is done, with the etils 1.15.0 it requires
-# (2026-11-02). 0.12.7's commit coroutine held the arrays until the write landed: a full device copy of a scanned
-# run's stacked weights and moments (row 12132). constraints.txt holds that floor; nothing else moves.
-ORBAX=2026-11-03T01:31:00Z
+# orbax-checkpoint resolves as it stood when 0.12.13 was published on PyPI, the first whose PyTree handler
+# takes a compression spec (its array writes' codec, which Dew's checkpoints set), with the etils 1.15.0 it
+# requires. Its save lets go of its source arrays once their host transfer is done, as since 0.12.9: 0.12.7's
+# commit coroutine held them until the write landed, a full device copy of a scanned run's stacked weights and
+# moments. constraints.txt holds that floor; nothing else moves.
+ORBAX=2026-11-30T21:52:00Z
 # Every package Dew's package index (constraints.txt's extra indexes: the index, and a release under test's
 # staging of it) serves its own builds of, as their root pages list them (the fork's patch_stack.py writes
 # them: jax, qwix), takes no date: the index's static pages give no upload times, which a date would need.

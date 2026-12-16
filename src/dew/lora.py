@@ -33,7 +33,6 @@ kernels.
 """
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import dataclasses
 import functools
@@ -857,18 +856,6 @@ class _Bound:
     """A set's scale of each target, adapter by adapter, zero where an adapter leaves the target be."""
 
 
-_SELECTED: contextvars.ContextVar[jax.Array | None] = contextvars.ContextVar("dew_lora_selected",
-                                                                             default=None)
-
-
-def _selected_rows(rows: jax.Array | None) -> contextlib.AbstractContextManager[None]:
-    """Each row of a call to an adapter set's model under its own adapter (`AdapterSet`), as the call names
-    them (its `adapters`), for the adapted projections the call reaches (`_Branch`): entered by the
-    model's `apply` around the call it runs, so the rows are the call's own, traced where it is traced.
-    None names none."""
-    return contextlib.nullcontext() if rows is None else scoped(_SELECTED, rows)
-
-
 @dataclass(frozen=True)
 class _Branch:
     """The interceptor an adapted model runs under: the adapter branch `bound` describes on every
@@ -876,6 +863,11 @@ class _Branch:
 
     bound: _Bound
     root: Path = ("params",)
+    rows: jax.Array | None = dataclasses.field(default=None, compare=False)
+    """Each row's adapter of a call to an adapter set's model (`AdapterSet`), as the call names them (its
+    `adapters`), for the adapted projections the call reaches: the interceptor its `apply` runs the call
+    under holds them, the call's own, traced where it is traced (no context variable, whose traced value no
+    kernel's price could state). None names none."""
 
     @property
     def targets(self) -> Mapping[Path, Target]:
@@ -1004,10 +996,10 @@ class _Branch:
         return out if bias is None else biased(out, bias)
 
     def _selected(self, module: nn.Module, x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        """An adapter set's rows at `module` (`AdapterSet`), as the call names them (`_selected_rows`), and
-        the target's scale, adapter by adapter: each row of `x` runs its own adapter's factors."""
+        """An adapter set's rows at `module` (`AdapterSet`), as the call names them (`rows`), and the
+        target's scale, adapter by adapter: each row of `x` runs its own adapter's factors."""
         where = "/".join((*self.root, *module.path))
-        rows = _SELECTED.get()
+        rows = self.rows
         if rows is None:
             raise ValueError(f"{where} adds each row's adapter of a set, and this call names none: name each "
                              "row's adapter as its `adapters` (`apply(..., adapters=rows)`)")
@@ -1305,11 +1297,12 @@ def _adapted(model: nn.Module, bound: _Bound) -> nn.Module:
             return model_tree(model, thaw(variables), planned_from=_bare(variables))
 
         def apply(self, variables, *args, adapters: jax.Array | None = None, **kwargs):
-            # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read; the
-            # store as the call reads it (`_View`), planned before the branch intercepts the model.
+            # An adapter set's call names each row's adapter (`AdapterSet`), which its projections read from
+            # the branch intercepting them (`_Branch.rows`); the store as the call reads it (`_View`),
+            # planned before the branch intercepts the model.
             read = view(self, thaw(variables))
-            with (INTERCEPTED(new_value=True), nn.intercept_methods(branch), _selected_rows(adapters),
-                  adapter_dropping(bound.dropout)):
+            rowed = branch if adapters is None else dataclasses.replace(branch, rows=adapters)
+            with INTERCEPTED(new_value=True), nn.intercept_methods(rowed), adapter_dropping(bound.dropout):
                 return super().apply(read, *args, **kwargs)
 
         def init_with_output(self, *args, **kwargs):

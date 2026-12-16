@@ -224,3 +224,38 @@ def test_an_adapted_pretrained_encoder_trains_its_factors_over_one_frozen_base(m
 
 
 # --- probes ----------------------------------------------------------------
+
+
+def test_a_jepa_run_keeping_its_target_on_the_host_trains_draws_and_scores_through_it(mask):
+    """A JEPA run keeping its average, the target encoder, in the host's memory (`Layout(host=("ema",))`)
+    reads that target wherever a program on the devices does: its step's target branch (`Step.ema`, which
+    the step's traces take as shapes alone, `snapshot_shapes`, and its realization fetches), a rollout whose
+    policy encodes each batch through it (`rollout.on_devices`, the host leaves copied into device memory),
+    and each validation pass (`Evaluator.evicted`); the run trains on, every pass scored."""
+    import itertools
+
+    from dew.batch import part
+    from dew.inputs import unit_range
+    from dew.objectives.jepa.objective import CONTEXT_ENCODER
+    from dew.training import Layout, TrainerAdvanced
+    from dew.training.transaction import with_ema
+
+    encoded = []
+
+    def rollout(policy, batch, key, *, objective):
+        target = part(with_ema(policy.variables, policy.ema), CONTEXT_ENCODER)
+        features = objective.encode(target, unit_range(batch["image"]))
+        encoded.append(bool(jnp.all(jnp.isfinite(features))))
+        return batch
+
+    objective = JepaObjective(make_encoder(), make_predictor(), mask, sample=Field("image", (RES, RES, 3)),
+                              momentum=(0.5, 0.5), momentum_steps=1)
+    tracker = RecordingTracker()
+    trainer = Trainer(objective, optax.adam(1e-2), key=jax.random.key(0), tracker=tracker,
+                      advanced=TrainerAdvanced(layout=Layout(host=("ema",)), rollout=rollout))
+    state = trainer.fit(dataset(image_batches, val=lambda: itertools.islice(image_batches(), 2), batch=8),
+                        steps=2, log_every=1, eval_every=1)
+    scored = [step for step, scalars in tracker.scalars if "val/loss" in scalars]
+    failures = [step for step, scalars in tracker.scalars if "evaluation/failures" in scalars]
+    assert int(state.step) == 2 and not failures and {1, 2} <= set(scored), (scored, failures)
+    assert encoded == [True, True], encoded

@@ -589,9 +589,10 @@ def priced(case: GatedCase) -> str:
 
 def paired_walks(case: GatedCase) -> tuple[float | None, float | None] | None:
     """The launches `priced` weighs a fused MLP's paired product by: its fused pair through the epilogue the
-    call declares and the plain pair, each one's seconds at the tile its launch derives on the target
-    (`fused_gemm.launch_seconds`), over the rows, groups, gather and prologue it runs with; None where the
-    price weighs none (`priced`'s early refusals)."""
+    call declares, and the projections apart, each at its own tile (the gate's and the up's launches,
+    summed), each launch's seconds at the tile it derives on the target (`fused_gemm.launch_seconds`), over
+    the rows, groups, gather and prologue it runs with; None where the price weighs none (`priced`'s early
+    refusals)."""
     operands = _price_operands(case)
     return None if operands is None else _paired_price(*operands).walks
 
@@ -627,7 +628,8 @@ class _PairedPrice(NamedTuple):
     """A fused MLP's paired product as `priced` weighs it (`_paired_price`)."""
 
     walks: tuple[float | None, float | None]
-    """The fused pair's launch seconds and the plain pair's, each at the tile it derives (`paired_walks`)."""
+    """The fused pair's launch seconds and the projections apart's, each at its own tile (the gate's and the
+    up's, summed; `paired_walks`)."""
     fused: bool
     """Whether the fused pair prices below the products apart."""
 
@@ -642,12 +644,16 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
     (`_paired_form`), its gate's and up's `biases` added in its epilogue (abstract hooks, `GatedCase`'s), its
     epilogue the launch's (`_paired_launch`): one forming `gated`'s product (the rounded pair's,
     `activations.rounded_gated`) but in the plain form, whose gated product runs after it. Its walks: the
-    fused pair's launch through that epilogue into its outputs and the plain pair's (its biases added alike)
-    into its two, each at the tile it derives (`fused_gemm.launch_seconds`, reading each epilogue's sides: a
-    fused pair whose epilogue holds narrower columns walks more of them); and whether the fused one prices
-    below the products
-    apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused where
-    `target` states no tensor rate, the hook untraced."""
+    fused pair's launch through that epilogue into its outputs, and the projections apart as they run
+    (`fused_gemm.launch_seconds`, reading each epilogue's sides: a fused pair whose epilogue holds narrower
+    columns walks more of them): a dense MLP's side by side, the plain pair into its two outputs (its biases
+    added alike; `mlp.MLP._gate_and_up`'s one launch over both kernels' columns, `joined.BESIDES`); a
+    grouped one's each its own unpaired launch at the tile it derives, its bias its epilogue, one output, None
+    where either derives no tile (no beside path: a pair's second matrix and outputs staged beside its first
+    can leave it a narrower tile than either projection's alone, a B300's gathered 256-expert pair 64
+    columns of shared memory where apart took 128 or more); and whether the fused one prices below the
+    products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused
+    where `target` states no tensor rate, the hook untraced."""
     from dew._rime import facts as cost
     from dew.nn.kernels import fused_gemm
 
@@ -655,7 +661,6 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
         return _PairedPrice((None, None), fused=False)
     hook = activations.gated_hook(*gated)
     launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
-    plain, plain_dtypes = _paired_launch(hook, dtype, 'plain', biases)
     consumers = None
     if form != 'plain':
         rounded = activations.rounded_gated(hook, dtype)
@@ -663,12 +668,13 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
         consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
             paired).jaxpr
 
-    def walked(after: Hook | None, dtypes: tuple) -> float | None:
-        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=True,
+    def walked(after: Hook | None, dtypes: tuple, *, paired: bool) -> float | None:
+        return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=paired,
                                          epilogue=after, out_dtypes=dtypes, target=target,
                                          groups=groups, gathered=gathered, prologue=prologue)
 
-    walks = (walked(launch, output_dtypes), walked(plain, plain_dtypes))
+    apart = _apart_walk(walked, hook, dtype, biases, dense=groups is None and gathered is None)
+    walks = (walked(launch, output_dtypes, paired=True), apart)
     outputs = len(output_dtypes)
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
@@ -676,6 +682,20 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
         consumers=consumers, captured_bytes=0.0, output_bytes=float(outputs * rows * hidden * dtype.itemsize),
         launches=walks)
     return _PairedPrice(walks, fused=fused_gemm.priced(region, target)[2])
+
+
+def _apart_walk(walked: Callable, hook, dtype: jnp.dtype, biases: tuple[Hook | None, ...], *, dense: bool
+                ) -> float | None:
+    """The seconds a gated MLP's projections apart walk (`_paired_price`'s second arm) as they run: a dense
+    one's side by side, one plain pair (`walked(.., paired=True)`) into its two outputs; a grouped one's each
+    its own launch (`paired=False`), its bias its epilogue (`projections.bias_hook`), one output, summed, None
+    where either walks none."""
+    if dense:
+        plain, plain_dtypes = _paired_launch(hook, dtype, 'plain', biases)
+        return walked(plain, plain_dtypes, paired=True)
+    gate, up = (walked(None if bias is None or bias.fn is None else bias, (dtype,), paired=False)
+                for bias in biases[:2])
+    return None if gate is None or up is None else gate + up
 
 
 GATED_MLP: Op[GatedCase] = Op(Choice.GATED_MLP, (FUSED, WIDE, Kernel('apart', (), generic=True)), priced)

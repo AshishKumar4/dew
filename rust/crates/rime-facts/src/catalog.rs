@@ -5,6 +5,7 @@
 //! 4. Target-qualified `FactProvenance` (native driver captures vs documented vs borrowed rows).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 
 use crate::{FactsError, Provenance, ProvenanceKind, UnitKind};
 
@@ -219,6 +220,9 @@ pub struct Clocked {
     pub fence: Option<(f64, f64)>,
     pub store: Option<(f64, f64)>,
     pub store_reduce: Option<(f64, f64)>,
+    /// A TMA `gather4`'s fixed seconds and seconds an instruction on one multiprocessor; None where
+    /// unmeasured.
+    pub gather: Option<(f64, f64)>,
 }
 
 /// Named provenance entry recording origin and subject SKU for a target fact.
@@ -236,7 +240,7 @@ pub struct TargetSpec {
     pub shared_limit: Option<i64>,
     pub dense_peaks: BTreeMap<String, BTreeMap<String, f64>>,
     pub aliases: Vec<String>,
-    pub multiprocessors: Option<i64>,
+    pub multiprocessors: Option<NonZeroU32>,
     pub clock_hz: Option<f64>,
     pub memory_bandwidth: Option<f64>,
     pub memory: Option<i64>,
@@ -331,6 +335,10 @@ impl TargetSpec {
         self.clocks().store_reduce
     }
 
+    pub fn gather_latency(&self) -> Option<(f64, f64)> {
+        self.clocks().gather
+    }
+
     pub fn fence_latency(&self) -> Option<(f64, f64)> {
         self.clocks().fence
     }
@@ -402,11 +410,9 @@ impl TargetSpec {
         let arch = self.architecture();
         let rate = arch.rates.tensor_rates.get(mode).copied()? as f64;
         match (self.bf16_peak(), self.multiprocessors, self.clock_hz) {
-            (Some(peak), Some(sms), Some(clock))
-                if peak != 0.0 && sms != 0 && clock != 0.0 =>
-            {
+            (Some(peak), Some(sms), Some(clock)) if peak != 0.0 && clock != 0.0 => {
                 let rate_16 = arch.rates.tensor_rates.get("16bit").copied()? as f64;
-                Some(rate * (peak / (rate_16 * (sms as f64) * clock)).min(1.0))
+                Some(rate * (peak / (rate_16 * f64::from(sms.get()) * clock)).min(1.0))
             }
             _ => Some(rate),
         }
@@ -896,6 +902,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -917,6 +924,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1008,6 +1016,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         fence: Some((47e-9, 5.2e-12)),
                         store: Some((32.5e-9, 15.8e-12)),
                         store_reduce: Some((36.7e-9, 19.74e-12)),
+                        gather: None,
                     },
                 ),
                 (
@@ -1022,6 +1031,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                         fence: None,
                         store: None,
                         store_reduce: None,
+                        gather: None,
                     },
                 ),
             ]);
@@ -1104,6 +1114,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1142,6 +1153,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: Some((82.3e-9, 9.50e-12)),
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1168,6 +1180,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: Some((82.3e-9 * B200_CLOCKS, 9.50e-12 * B200_CLOCKS)),
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1212,6 +1225,7 @@ fn build_sku_from_pinned_facts(facts: &crate::nvgpu_lean::NvgpuLeanFacts) -> Res
                     fence: None,
                     store: None,
                     store_reduce: None,
+                    gather: None,
                 },
             )]);
         }
@@ -1281,7 +1295,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                 shared_limit: Some(64 * 1024),
                 dense_peaks: peaks_map(&[("Tesla T4", &[]), ("NVIDIA Tesla T4", &[])]),
                 aliases: str_vec(&["gpu:t4", "t4"]),
-                multiprocessors: Some(40),
+                multiprocessors: NonZeroU32::new(40),
                 clock_hz: Some(1590e6),
                 memory_bandwidth: Some(320e9),
                 memory: Some(16 * 1_000_000_000),
@@ -1313,7 +1327,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                     ("NVIDIA RTX A6000", &[("bf16", 154.8e12)]),
                 ]),
                 aliases: Vec::new(),
-                multiprocessors: Some(72),
+                multiprocessors: NonZeroU32::new(72),
                 clock_hz: Some(1695e6),
                 memory_bandwidth: Some(600e9),
                 memory: Some(24 * 1_000_000_000),
@@ -1351,7 +1365,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                     ("NVIDIA GeForce RTX 4080", &[("bf16", 97.5e12)]),
                 ]),
                 aliases: str_vec(&["gpu:l4", "l4"]),
-                multiprocessors: Some(58),
+                multiprocessors: NonZeroU32::new(58),
                 clock_hz: Some(2040e6),
                 memory_bandwidth: Some(300e9),
                 memory: Some(16 * 1_000_000_000),
@@ -1457,7 +1471,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                 shared_limit: None,
                 dense_peaks: peaks_map(&[("TPU v5 lite", &[("bf16", 197e12)])]),
                 aliases: Vec::new(),
-                multiprocessors: Some(1),
+                multiprocessors: NonZeroU32::new(1),
                 clock_hz: Some(197e12 / 131072.0),
                 memory_bandwidth: Some(800.0 * ((1u64 << 30) as f64)),
                 memory: None,
@@ -1495,7 +1509,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                     ("TPU v5p", &[("bf16", 459e12)]),
                 ]),
                 aliases: Vec::new(),
-                multiprocessors: Some(1),
+                multiprocessors: NonZeroU32::new(1),
                 clock_hz: Some(459e12 / (2.0 * 4.0 * 128.0 * 128.0 * 2.0)),
                 memory_bandwidth: Some(2765e9),
                 memory: None,
@@ -1520,7 +1534,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                 shared_limit: None,
                 dense_peaks: peaks_map(&[("TPU v6 lite", &[("bf16", 918e12)])]),
                 aliases: Vec::new(),
-                multiprocessors: Some(1),
+                multiprocessors: NonZeroU32::new(1),
                 clock_hz: Some(918e12 / 524288.0),
                 memory_bandwidth: Some(1638e9),
                 memory: None,
@@ -1558,7 +1572,7 @@ pub fn catalog_skus() -> BTreeMap<(String, String), TargetSpec> {
                     &[("bf16", 2307e12 / 2.0), ("fp8", 4614e12 / 2.0)],
                 )]),
                 aliases: Vec::new(),
-                multiprocessors: Some(1),
+                multiprocessors: NonZeroU32::new(1),
                 clock_hz: None,
                 memory_bandwidth: Some(7380e9 / 2.0),
                 memory: None,
@@ -1644,7 +1658,7 @@ mod tests {
     fn b300_retains_native_driver_clock_and_portable_cluster_bound() {
         let b300 = target_by_generation("sm103").unwrap();
         assert_eq!(b300.clock_hz, Some(2032e6));
-        assert_eq!(b300.multiprocessors, Some(148));
+        assert_eq!(b300.multiprocessors, NonZeroU32::new(148));
         assert_eq!(b300.memory, Some(287_428_640_768));
         let arch = b300.architecture();
         assert_eq!(arch.legality.portable_max_cluster_ctas, 8);

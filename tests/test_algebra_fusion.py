@@ -1190,6 +1190,186 @@ def test_a_plain_programs_gradient_runs_the_template_in_either_order_through_dew
         assert_equal(ran(inside, "the compiled gradient", *operands), expected)
 
 
+def projected_with_a_float32_term(x, w, term):
+    """A projection of rows held in batch and sequence axes, a float32 term of its product's shape added and
+    the sum narrowed to bf16: a step-level product's epilogue (a hyper-connection's mixes' input gradient
+    summed with the streams' other cotangents); a term held otherwise laid onto the rows by its reshape."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + term.reshape(product.shape)).astype(jnp.bfloat16)
+
+
+def projected_with_a_permuted_term(x, w, term):
+    """`projected_with_a_float32_term` of a matrix term transposed onto the rows by its reshape."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + jax.lax.reshape(term, product.shape, dimensions=(1, 0))).astype(jnp.bfloat16)
+
+
+def projected_with_a_column_bias(x, w, bias):
+    """`projected_with_a_float32_term` whose term is a float32 bias a column, as wide as its rows' sequence
+    axis is long."""
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + bias).astype(jnp.bfloat16)
+
+
+def projected_with_its_matrix(x, w, term):
+    """`projected_with_a_float32_term` whose term is its own matrix laid onto the rows, the third operand
+    unread."""
+    del term
+    product = jnp.einsum("bsk,kn->bsn", x, w, preferred_element_type=jnp.float32)
+    return (product + w.reshape(product.shape).astype(jnp.float32)).astype(jnp.bfloat16)
+
+
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
+                                                 ("Auto", "permuted"), ("Auto", "its matrix"),
+                                                 ("Auto", "column bias")])
+def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_type, term):
+    """An H100's projection with its epilogue at the compile point, its batch split by an fsdp axis the step
+    leaves to the partitioner or places Explicit (a step-level product under fully sharded data
+    parallelism), which no launch reads whole (the template's `placement`), is the template's on each
+    device's 128 rows with its epilogue fused (`algebra.shards`: one map over the region, its matrix whole on
+    each device; a term held flat split as the rows it is laid onto, where the launch takes the region),
+    and computes as written, bit for bit;
+    so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
+    split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
+    region mapped. Rewritten as it traces, which a derivative may follow, it is not mapped: its
+    transpose would round the matrix's gradient on each device before pooling them, and its gradients are
+    the program's as written."""
+    from flax import linen as nn
+    from jax.extend.core import jaxpr_as_fun
+    from jax.sharding import AxisType, NamedSharding
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import tuning
+    from dew.nn.programs import equations
+
+    mesh = jax.make_mesh((2,), ("fsdp",), axis_types=(getattr(AxisType, axis_type),),
+                         devices=jax.devices()[:2])
+    x, w, _, drawn = draw()
+    rows = NamedSharding(mesh, P("fsdp")) if axis_type == "Explicit" else None
+    layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
+             "column bias": projected_with_a_column_bias}.get(term, projected_with_a_float32_term)
+    added = drawn.astype(jnp.float32)
+    if term in ("rows", "flat"):
+        added = added.reshape(-1 if term == "flat" else (2, 128, 256))
+    if term == "its matrix":
+        x, w = x[:, :256].astype(jnp.float32), drawn.astype(jnp.float32)
+    if term == "column bias":
+        w, added = w[:, :128], added[0, :128]
+    operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), generation.assumed("sm90"),
+          generation.chosen(grouped_matmul="mosaic")):
+        closed = jax.make_jaxpr(layer)(*operands)
+        with generation.routes() as found, tuning.seen() as launches:
+            program = algebra.rewritten_program(closed)
+        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(layer)(*operands))
+
+        def gradient(fn):
+            return jax.jit(jax.grad(lambda *given: fn(*given).astype(jnp.float32).sum(), argnums=1))
+
+        assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
+    if term in ("rows", "flat", "column bias"):
+        assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    if term in ("rows", "column bias"):
+        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
+        rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
+                     if "tokens" in observed.arguments.arguments}
+        assert rows_read == {128}, launches
+
+
+@pytest.mark.parametrize("gate", ["per stream", "permuted"])
+def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook(gate):
+    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two compile-only
+    B200s splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated through its
+    compile point (`dew.jit`): its streams' cotangent's consumers (widened, the residual streams' cotangent
+    added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's hook
+    (`hooked.written`), the residual cotangent and the gate each a side of it; a gate a reshape lays onto
+    the streams transposed (`lax.reshape`'s `dimensions`) is handed as that reshape made it, which the
+    step reads the array through alone, never as the array it transposed."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import norms
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import RESIDUAL
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, pre, scale, residual, weights):
+        def read(streams):
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, scale_offset=True,
+                                                  scale_after_cast=False, fp32_statistics=True,
+                                                  implementation="pallas", axes=RESIDUAL)
+
+        outputs, pull = jax.vjp(read, streams)
+        (dstreams,) = pull(outputs)
+        # Each token's gate a stream, spread over the features as written (a broadcast of it laid onto the
+        # streams with a unit axis), or laid by a reshape that transposes the tokens and streams first.
+        unit = (weights[..., None] if gate == "per stream"
+                else jax.lax.reshape(weights, (*weights.shape, 1), dimensions=(0, 2, 1)))
+        laid = jnp.broadcast_to(unit, dstreams.shape)
+        return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
+
+    streamed, gated = (2, 8, 4, 256), (2, 8, 4)
+    shapes = ((streamed, bf16), (gated, f32), ((256,), f32), (streamed, bf16), (gated, f32))
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm100", 2))
+    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
+                  for shape, dtype in shapes)
+    with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
+        rewritten = dew.jit(step).trace(*typed).jaxpr
+    sides = {each.arguments.arguments["side_parts"] for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
+    assert {len(roles) for roles in sides} == {2}, sides
+    # The transposed gate reaches the launch through its reshape alone: the step's weights are read by it
+    # and by nothing else, never handed to the launch past it.
+    weights = rewritten.jaxpr.invars[-1]
+    readers = [each.primitive.name for each in rewritten.jaxpr.eqns if weights in each.invars]
+    assert gate == "per stream" or readers == ["reshape"], readers
+
+
+def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
+    """A pre-norm seam (`norms.stream_rms_normalized`, its kernel's, a residual branch beside its stream) of
+    one token's features, differentiated through its compile point (`dew.jit`) for its weight alone on a
+    compile-only B200: its reverse's first result is the weight's gradient, of the stream's own shape and no
+    stream's cotangent, so the scalar multiple of it after the reverse runs as written, never as a hook on
+    the stream's cotangent the launch would apply in its place (`hooked._spanned_pullback`: the pullback's
+    live operands)."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import norms
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(x, branch, scale):
+        def loss(scale):
+            stream, normed = norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=False,
+                                                         scale_after_cast=False, fp32_statistics=True,
+                                                         implementation="pallas")
+            return jnp.sum(stream.astype(f32)) + jnp.sum(normed.astype(f32))
+
+        return jax.grad(loss)(scale) * 2.0
+
+    mesh = MeshSpec().build(compile_only_gpus("sm100", 1))
+    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
+                  for shape, dtype in (((256,), bf16), ((256,), bf16), ((256,), f32)))
+    with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
+        dew.jit(step).trace(*typed)
+    reverses = [each.arguments.arguments for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)]
+    assert reverses and not [arguments for arguments in reverses if arguments.get("cotangent")], reverses
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""
@@ -1313,7 +1493,7 @@ converted_gradient = functools.partial(converted, transposed=True)
     (converted_gradient, ((4096, 8192), (2560, 8192)), "apart")])
 def test_a_region_xla_takes_with_its_epilogue_is_weighed_without_it_too(program, operands, outcome):
     """An XLA epilogue leaves a bare product to price (row 15741). At sm90's lagging cells, which a measured
-    cell gives XLA's dot: a forward whose receipt times the template within `fusion.BEHIND` of it (1.099x,
+    cell gives XLA's dot: a forward whose receipt times the template within `step_ab.BEHIND` of it (1.099x,
     its fp32 sum cast to bf16 read as the bf16-out receipt's) and whose fused price at that ratio is the less
     is the template's, its launch named so; an input gradient further behind (1.208x) is the whole step's
     A/B to decide, listed; one whose fused price at its ratio (1.163x) is no less stays apart."""

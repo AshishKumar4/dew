@@ -5,6 +5,8 @@
 //! consumers via `dew._rime.facts` (retiring `templates/cost.py`, `operation_work.py`,
 //! `product_modes.py`, and `algebra/cost.py` pricing duplication).
 
+use std::num::{NonZeroU32, NonZeroU64};
+
 use crate::FactsError;
 use crate::catalog::TargetSpec;
 
@@ -215,15 +217,47 @@ impl Chain {
     }
 }
 
+/// Whether a chain of `kept` outlasts `chain`.
+fn outlasted(kept: &[Chain], chain: &Chain) -> bool {
+    let mut found = false;
+    let mut i = 0;
+    while !found && i < kept.len() {
+        found = kept[i].outlasts(chain);
+        i += 1;
+    }
+    found
+}
+
+/// The chains no other outlasts, in order: each chain is kept unless one already kept outlasts it,
+/// and keeping it drops those it outlasts.
 pub fn kept_chains(chains: &[Chain]) -> Vec<Chain> {
     let mut kept: Vec<Chain> = Vec::with_capacity(chains.len());
-    for &chain in chains {
-        if kept.iter().any(|held| held.outlasts(&chain)) {
-            continue;
+    let mut c = 0;
+    while c < chains.len() {
+        let chain = chains[c];
+        if !outlasted(&kept, &chain) {
+            kept = without_outlasted(kept, &chain);
+            kept.push(chain);
         }
-        kept.retain(|held| !chain.outlasts(held));
-        kept.push(chain);
+        c += 1;
     }
+    kept
+}
+
+/// `kept` without the chains `chain` outlasts, its survivors moved down in place (`Vec::retain`'s
+/// compaction, as a loop).
+fn without_outlasted(mut kept: Vec<Chain>, chain: &Chain) -> Vec<Chain> {
+    let mut held = 0;
+    let mut i = 0;
+    while i < kept.len() {
+        let survivor = kept[i];
+        if !chain.outlasts(&survivor) {
+            kept[held] = survivor;
+            held += 1;
+        }
+        i += 1;
+    }
+    kept.truncate(held);
     kept
 }
 
@@ -248,12 +282,21 @@ pub fn followed_chains(first: &[Chain], then: &[Chain]) -> Vec<Chain> {
         return first.to_vec();
     }
     let mut product = Vec::with_capacity(first.len() * then.len());
-    for one in first {
-        for other in then {
-            product.push(one.then(other));
+    let mut i = 0;
+    while i < first.len() {
+        let mut j = 0;
+        while j < then.len() {
+            product.push(first[i].then(&then[j]));
+            j += 1;
         }
+        i += 1;
     }
     kept_chains(&product)
+}
+
+/// Buffer `i`'s read in `reads`, 0 past its end.
+fn read_at(reads: &[f64], i: usize) -> f64 {
+    if i < reads.len() { reads[i] } else { 0.0 }
 }
 
 pub fn by_buffer_add(left: &[f64], right: &[f64]) -> Vec<f64> {
@@ -265,27 +308,56 @@ pub fn by_buffer_add(left: &[f64], right: &[f64]) -> Vec<f64> {
     }
     let len = left.len().max(right.len());
     let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        out.push(left.get(i).copied().unwrap_or(0.0) + right.get(i).copied().unwrap_or(0.0));
+    let mut i = 0;
+    while i < len {
+        out.push(read_at(left, i) + read_at(right, i));
+        i += 1;
     }
     out
 }
 
-pub fn by_buffer_max(reads: &[&[f64]]) -> Vec<f64> {
-    let len = reads.iter().map(|r| r.len()).max().unwrap_or(0);
-    if len == 0 {
-        return Vec::new();
+/// Each buffer's largest device read across `works`, 0 where a work reads fewer buffers.
+fn read_maxima(works: &[Work]) -> Vec<f64> {
+    let mut len = 0;
+    let mut w = 0;
+    while w < works.len() {
+        len = len.max(works[w].device_reads.len());
+        w += 1;
     }
     let mut out = Vec::with_capacity(len);
-    for i in 0..len {
-        let mut best = reads[0].get(i).copied().unwrap_or(0.0);
-        for slice in &reads[1..] {
-            let v = slice.get(i).copied().unwrap_or(0.0);
+    let mut i = 0;
+    while i < len {
+        let mut best = read_at(&works[0].device_reads, i);
+        let mut w = 1;
+        while w < works.len() {
+            let v = read_at(&works[w].device_reads, i);
             if v > best {
                 best = v;
             }
+            w += 1;
         }
         out.push(best);
+        i += 1;
+    }
+    out
+}
+
+fn repeated_reads(reads: &[f64], count: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(reads.len());
+    let mut i = 0;
+    while i < reads.len() {
+        out.push(reads[i] * count);
+        i += 1;
+    }
+    out
+}
+
+fn repeated_chains(chains: &[Chain], count: f64) -> Vec<Chain> {
+    let mut out = Vec::with_capacity(chains.len());
+    let mut i = 0;
+    while i < chains.len() {
+        out.push(chains[i].times(count));
+        i += 1;
     }
     out
 }
@@ -375,7 +447,7 @@ impl Work {
             conversions: self.conversions * count,
             device_bytes: self.device_bytes * count,
             l2_bytes: self.l2_bytes * count,
-            device_reads: self.device_reads.iter().map(|r| r * count).collect(),
+            device_reads: repeated_reads(&self.device_reads, count),
             shared_bytes: self.shared_bytes * count,
             tf32_flops: self.tf32_flops * count,
             span: self.span * count,
@@ -397,7 +469,7 @@ impl Work {
             quad_reductions: self.quad_reductions * count,
             bulk_reductions: self.bulk_reductions * count,
             control: self.control * count,
-            chains: self.chains.iter().map(|c| c.times(count)).collect(),
+            chains: repeated_chains(&self.chains, count),
         }
     }
 
@@ -494,7 +566,10 @@ pub fn most_works(works: &[Work]) -> Work {
         ..first.clone()
     };
     let mut max_issued = first.issued();
-    for w in &works[1..] {
+    let mut next = 1;
+    while next < works.len() {
+        let w = &works[next];
+        next += 1;
         acc.flops = acc.flops.max(w.flops);
         acc.operations = acc.operations.max(w.operations);
         acc.exponentials = acc.exponentials.max(w.exponentials);
@@ -524,8 +599,7 @@ pub fn most_works(works: &[Work]) -> Work {
         acc.chains = parallel_chains(&acc.chains, &w.chains);
         max_issued = max_issued.max(w.issued());
     }
-    let read_slices: Vec<&[f64]> = works.iter().map(|w| w.device_reads.as_slice()).collect();
-    acc.device_reads = by_buffer_max(&read_slices);
+    acc.device_reads = read_maxima(works);
     let excess = acc.issued() - max_issued;
     acc.issue_excess = excess.max(0.0);
     acc
@@ -583,30 +657,42 @@ fn nonzero_or(opt: Option<f64>, fallback: Option<f64>) -> Option<f64> {
     }
 }
 
+/// A per-clock rate at `each` clocks a second, where both are stated.
+fn per_second(per_clock: Option<f64>, each: Option<f64>) -> Option<f64> {
+    match (per_clock, each) {
+        (Some(p), Some(e)) => Some(p * e),
+        _ => None,
+    }
+}
+
+/// The rate of the reductions a slower request path takes beside the `fast` one, where it is slower.
+fn residual(slower: Option<f64>, fast: f64, each: Option<f64>) -> Option<f64> {
+    match slower {
+        Some(s) if s != 0.0 && s < fast => per_second(Some(1.0 / (1.0 / s - 1.0 / fast)), each),
+        _ => None,
+    }
+}
+
 pub fn rates(target: &TargetSpec, device: bool) -> Rates {
     let clock = target.loaded_clock_hz();
     let each = if !device {
         clock
     } else {
         match (clock, target.multiprocessors) {
-            (Some(c), Some(m)) if c != 0.0 && m != 0 => Some(c * (m as f64)),
+            (Some(c), Some(m)) if c != 0.0 => Some(c * f64::from(m.get())),
             _ => None,
         }
-    };
-    let scale = |per_clock: Option<f64>| match (per_clock, each) {
-        (Some(p), Some(e)) => Some(p * e),
-        _ => None,
     };
 
     let arch = target.architecture();
     let held = arch.multiprocessor;
     let is_tpu = target.is_tpu();
 
-    let mut tensor = scale(target.tensor_rate("16bit"));
-    let mut eight = scale(target.tensor_rate("8bit"));
+    let mut tensor = per_second(target.tensor_rate("16bit"), each);
+    let mut eight = per_second(target.tensor_rate("8bit"), each);
     if device {
-        tensor = tensor.or_else(|| target.bf16_peak());
-        eight = eight.or_else(|| target.fp8_peak());
+        tensor = tensor.or(target.bf16_peak());
+        eight = eight.or(target.fp8_peak());
     }
     eight = nonzero_or(eight, tensor);
 
@@ -618,7 +704,10 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
     let staged = if is_tpu {
         target.vmem_rate
     } else {
-        scale(held.map(|h| h.shared_bytes_per_clock as f64))
+        match held {
+            Some(h) => per_second(Some(h.shared_bytes_per_clock as f64), each),
+            None => None,
+        }
     };
 
     let vector = arch.rates.vector_per_clock;
@@ -631,17 +720,12 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
     let half = arch.rates.global_reduction_requests_per_clock;
     let whole = arch.rates.whole_reduction_requests_per_clock;
     let fast = half.unwrap_or(0.0).max(whole.unwrap_or(0.0));
-    let residual = |slower: Option<f64>| match slower {
-        Some(s) if s != 0.0 && s < fast => scale(Some(1.0 / (1.0 / s - 1.0 / fast))),
-        _ => None,
-    };
-    let partial = residual(half);
-    let filled = residual(whole);
+    let partial = residual(half, fast, each);
+    let filled = residual(whole, fast, each);
 
-    let issue = if device || held.is_none() {
-        Some(f64::INFINITY)
-    } else {
-        scale(held.map(|h| h.issue_per_clock as f64))
+    let issue = match held {
+        Some(h) if !device => per_second(Some(h.issue_per_clock as f64), each),
+        _ => Some(f64::INFINITY),
     };
     let l2 = if device {
         if is_tpu {
@@ -658,23 +742,23 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
 
     Rates {
         tensor,
-        tf32: scale(target.tensor_rate("tf32")),
+        tf32: per_second(target.tensor_rate("tf32"), each),
         eight,
-        nvfp4: scale(target.tensor_rate("nvfp4")),
-        nvfp4_k96: scale(target.tensor_rate("nvfp4_k96")),
-        cuda: scale(lanes),
-        special: scale(arch.rates.exponentials_per_clock),
+        nvfp4: per_second(target.tensor_rate("nvfp4"), each),
+        nvfp4_k96: per_second(target.tensor_rate("nvfp4_k96"), each),
+        cuda: per_second(lanes, each),
+        special: per_second(arch.rates.exponentials_per_clock, each),
         shared: if device { Some(f64::INFINITY) } else { staged },
         kept,
-        integer: scale(arch.rates.integer_per_clock),
-        multiply_adds: scale(arch.rates.integer_multiply_adds_per_clock),
+        integer: per_second(arch.rates.integer_per_clock, each),
+        multiply_adds: per_second(arch.rates.integer_multiply_adds_per_clock, each),
         device: if device {
             target.memory_rate()
         } else {
             Some(f64::INFINITY)
         },
         l2,
-        reductions: scale(if fast != 0.0 { Some(fast) } else { None }),
+        reductions: per_second(if fast != 0.0 { Some(fast) } else { None }, each),
         partial_reductions: match partial {
             Some(v) if v != 0.0 => v,
             _ => f64::INFINITY,
@@ -683,11 +767,11 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
             Some(v) if v != 0.0 => v,
             _ => f64::INFINITY,
         },
-        pair_reductions: scale(arch.rates.pair_reduction_requests_per_clock),
-        bulk_reductions: scale(arch.rates.l2_reduction_bytes_per_clock),
+        pair_reductions: per_second(arch.rates.pair_reduction_requests_per_clock, each),
+        bulk_reductions: per_second(arch.rates.l2_reduction_bytes_per_clock, each),
         issue,
         fused: if held.is_none() {
-            scale(vector)
+            per_second(vector, each)
         } else {
             Some(f64::INFINITY)
         },
@@ -701,8 +785,8 @@ pub fn core_rates(target: &TargetSpec) -> Rates {
     }
     if let Some(whole) = rates(target, true).device {
         let sms = match target.multiprocessors {
-            Some(m) if m != 0 => m as f64,
-            _ => 1.0,
+            Some(m) => f64::from(m.get()),
+            None => 1.0,
         };
         at.device = Some(whole / sms);
     }
@@ -738,21 +822,40 @@ impl UnitSeconds {
         ]
     }
 
+    /// The units' seconds summed in order, as `Iterator::sum` sums them.
     pub fn sum(self) -> f64 {
-        self.as_array().iter().sum()
+        self.tensor
+            + self.cuda
+            + self.special
+            + self.on_chip
+            + self.device
+            + self.integer
+            + self.reductions
+            + self.issue
+            + self.unpriced
     }
 
+    /// The busiest unit's seconds.
     pub fn max_unit(self) -> f64 {
-        self.as_array()
-            .into_iter()
-            .fold(f64::NEG_INFINITY, f64::max)
+        f64::NEG_INFINITY
+            .max(self.tensor)
+            .max(self.cuda)
+            .max(self.special)
+            .max(self.on_chip)
+            .max(self.device)
+            .max(self.integer)
+            .max(self.reductions)
+            .max(self.issue)
+            .max(self.unpriced)
     }
 }
 
 fn price_group(items: &[(f64, Option<f64>)], unpriced_out: &mut Vec<f64>) -> f64 {
     let mut sum = 0.0;
-    for &(amount, per_second) in items {
-        match per_second {
+    let mut i = 0;
+    while i < items.len() {
+        let (amount, rate) = items[i];
+        match rate {
             Some(ps) => {
                 if amount != 0.0 {
                     sum += amount / ps;
@@ -763,6 +866,7 @@ fn price_group(items: &[(f64, Option<f64>)], unpriced_out: &mut Vec<f64>) -> f64
                 unpriced_out.push(amount);
             }
         }
+        i += 1;
     }
     sum
 }
@@ -864,38 +968,81 @@ pub fn step_latency(target: &TargetSpec, device: bool) -> Option<f64> {
     }
 }
 
-pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
-    let step = target.kernel_step_seconds().unwrap_or(0.0);
-    let (fixed, per_column) = target.product_latency().unwrap_or((0.0, 0.0));
-    let (mma_fixed, mma_per_column) = target.mma_latency().unwrap_or((0.0, 0.0));
-    let (fence, per_fenced) = target.fence_latency().unwrap_or((0.0, 0.0));
-    let (stored, per_stored) = target.store_latency().unwrap_or((0.0, 0.0));
-    let (reduced, per_reduced) = target.store_reduce_latency().unwrap_or((0.0, 0.0));
-    let barrier = target.barrier_seconds().unwrap_or(0.0);
-    let (copied, per_byte) = target.copy_latency().unwrap_or((0.0, 0.0));
+/// The latencies a chain's steps wait on a target (`chained`), 0 where it states none.
+struct Latencies {
+    step: f64,
+    fixed: f64,
+    per_column: f64,
+    mma_fixed: f64,
+    mma_per_column: f64,
+    fence: f64,
+    per_fenced: f64,
+    stored: f64,
+    per_stored: f64,
+    reduced: f64,
+    per_reduced: f64,
+    barrier: f64,
+    copied: f64,
+    per_byte: f64,
+}
 
-    work.chains
-        .iter()
-        .map(|chain| {
-            let waited = chain.span * step
-                + chain.products * fixed
-                + chain.columns * per_column
-                + chain.mma_products * mma_fixed
-                + chain.mma_columns * mma_per_column
-                + chain.fences * fence
-                + chain.fence_bytes * per_fenced
-                + chain.stores * stored
-                + chain.store_bytes * per_stored
-                + chain.reduced_stores * reduced
-                + chain.reduced_store_bytes * per_reduced
-                + chain.barriers * barrier
-                + chain.exposed
-                + (chain.whole_copies * copied + chain.whole_copy_bytes * per_byte).max(0.0);
-            let ring = (chain.copies * copied + chain.copy_bytes * per_byte + waited)
-                / (chain.stages as f64);
-            waited.max(ring) + chain.seconds
-        })
-        .fold(0.0f64, f64::max)
+impl Latencies {
+    fn of(target: &TargetSpec) -> Self {
+        let (fixed, per_column) = target.product_latency().unwrap_or((0.0, 0.0));
+        let (mma_fixed, mma_per_column) = target.mma_latency().unwrap_or((0.0, 0.0));
+        let (fence, per_fenced) = target.fence_latency().unwrap_or((0.0, 0.0));
+        let (stored, per_stored) = target.store_latency().unwrap_or((0.0, 0.0));
+        let (reduced, per_reduced) = target.store_reduce_latency().unwrap_or((0.0, 0.0));
+        let (copied, per_byte) = target.copy_latency().unwrap_or((0.0, 0.0));
+        Self {
+            step: target.kernel_step_seconds().unwrap_or(0.0),
+            fixed,
+            per_column,
+            mma_fixed,
+            mma_per_column,
+            fence,
+            per_fenced,
+            stored,
+            per_stored,
+            reduced,
+            per_reduced,
+            barrier: target.barrier_seconds().unwrap_or(0.0),
+            copied,
+            per_byte,
+        }
+    }
+
+    /// The seconds `chain` waits: its steps' latencies, or its ring's copies spread over its stages.
+    fn waited(&self, chain: &Chain) -> f64 {
+        let waited = chain.span * self.step
+            + chain.products * self.fixed
+            + chain.columns * self.per_column
+            + chain.mma_products * self.mma_fixed
+            + chain.mma_columns * self.mma_per_column
+            + chain.fences * self.fence
+            + chain.fence_bytes * self.per_fenced
+            + chain.stores * self.stored
+            + chain.store_bytes * self.per_stored
+            + chain.reduced_stores * self.reduced
+            + chain.reduced_store_bytes * self.per_reduced
+            + chain.barriers * self.barrier
+            + chain.exposed
+            + (chain.whole_copies * self.copied + chain.whole_copy_bytes * self.per_byte).max(0.0);
+        let ring = (chain.copies * self.copied + chain.copy_bytes * self.per_byte + waited)
+            / (chain.stages as f64);
+        waited.max(ring) + chain.seconds
+    }
+}
+
+pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
+    let latencies = Latencies::of(target);
+    let mut longest = 0.0f64;
+    let mut i = 0;
+    while i < work.chains.len() {
+        longest = longest.max(latencies.waited(&work.chains[i]));
+        i += 1;
+    }
+    longest
 }
 
 pub fn path(work: &Work, target: &TargetSpec) -> f64 {
@@ -906,12 +1053,15 @@ pub fn path(work: &Work, target: &TargetSpec) -> f64 {
 
 pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
     let (copied, per_byte) = target.copy_latency().unwrap_or((0.0, 0.0));
-    work.chains
-        .iter()
-        .map(|chain| {
-            chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed
-        })
-        .fold(0.0f64, f64::max)
+    let mut longest = 0.0f64;
+    let mut i = 0;
+    while i < work.chains.len() {
+        let chain = &work.chains[i];
+        longest = longest
+            .max(chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed);
+        i += 1;
+    }
+    longest
 }
 
 pub fn grouped(on_units: UnitSeconds, target: &TargetSpec) -> UnitSeconds {
@@ -964,31 +1114,67 @@ pub fn seconds(work: &Work, target: &TargetSpec) -> f64 {
     worked + work.kernels * launch
 }
 
-pub const fn wave(multiprocessors: Option<i64>, resident: i64) -> i64 {
-    let sms = match multiprocessors {
-        Some(m) if m != 0 => m,
-        _ => 1,
-    };
-    let res = if resident > 1 { resident } else { 1 };
-    sms * res
+/// `count`, or one where it is below one, as the nonzero count a divisor takes.
+const fn at_least_one(count: i64) -> NonZeroU64 {
+    NonZeroU64::MIN.saturating_add(if count > 1 { count.unsigned_abs() - 1 } else { 0 })
 }
 
-pub const fn spread(programs: i64, over: i64) -> i64 {
-    if programs >= 0 {
-        (programs + over - 1) / over
-    } else {
-        programs / over
+/// The programs one wave of a launch holds: `resident` programs (at least one) on each of the
+/// target's multiprocessors (one where it states none), saturating at `u64::MAX`.
+pub fn wave(multiprocessors: Option<NonZeroU32>, resident: i64) -> NonZeroU64 {
+    let held = at_least_one(resident);
+    match multiprocessors {
+        Some(sms) => held.saturating_mul(NonZeroU64::from(sms)),
+        None => held,
     }
 }
 
-pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64, fewest: i64) -> i64 {
-    let start = fewest.max(1);
-    let mut best_count = start;
-    let mut best_cost = spread(programs * start, wave_size) * spread(blocks, start);
-    for count in (start + 1)..=blocks {
-        let cost = spread(programs * count, wave_size) * spread(blocks, count);
-        if cost < best_cost {
-            best_cost = cost;
+/// `⌈programs / over⌉`, exact for every `programs`: the quotient never exceeds `programs`'s
+/// magnitude (or one), so it is computed in `i128` and returned without loss.
+pub const fn spread(programs: i64, over: NonZeroU64) -> i64 {
+    let whole = programs as i128 / over.get() as i128;
+    let rest = programs as i128 % over.get() as i128;
+    (if rest > 0 { whole + 1 } else { whole }) as i64
+}
+
+/// The base of `wide_product`'s low digit.
+const DIGIT: u128 = u64::MAX as u128 + 1;
+
+/// `a · b` exactly, as `(high, low)` with `a · b = high · 2^64 + low` and `low < 2^64`: the product
+/// of a `u128` and a `u64` needs 192 bits, and each partial product, and `high`, stays below 2^128.
+const fn wide_product(a: u128, b: u64) -> (u128, u64) {
+    let low = (a % DIGIT) * b as u128;
+    ((a / DIGIT) * b as u128 + low / DIGIT, (low % DIGIT) as u64)
+}
+
+/// `⌈x / d⌉`, for a nonzero `d`.
+const fn ceil_quotient(x: u128, d: u128) -> u128 {
+    x / d + !x.is_multiple_of(d) as u128
+}
+
+/// Whether the wide price `a` is below `b`.
+const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+/// The waves `count` splits of `programs` take, times each split's blocks, exactly: the price
+/// `waved_spans` minimises, `⌈programs · count / wave_size⌉ · ⌈blocks / count⌉` (`wide_product`).
+fn spans_price(blocks: u64, programs: u64, wave_size: NonZeroU64, count: NonZeroU64) -> (u128, u64) {
+    let split = count.get() as u128;
+    let waves = ceil_quotient(programs as u128 * split, wave_size.get() as u128);
+    wide_product(waves, ceil_quotient(blocks as u128, split) as u64)
+}
+
+/// The fewest splits, at least `fewest` (and one) and at most `blocks`, whose `spans_price` is least.
+pub fn waved_spans(blocks: u64, programs: u64, wave_size: NonZeroU64, fewest: u64) -> NonZeroU64 {
+    let mut count = NonZeroU64::MIN.saturating_add(fewest.saturating_sub(1));
+    let mut best_count = count;
+    let mut best_price = spans_price(blocks, programs, wave_size, count);
+    while count.get() < blocks {
+        count = count.saturating_add(1);
+        let price = spans_price(blocks, programs, wave_size, count);
+        if cheaper(price, best_price) {
+            best_price = price;
             best_count = count;
         }
     }
@@ -998,23 +1184,29 @@ pub fn waved_spans(blocks: i64, programs: i64, wave_size: i64, fewest: i64) -> i
 pub fn sharing(programs: i64, resident: i64, target: &TargetSpec) -> i64 {
     match target.multiprocessors {
         None => resident,
-        Some(sms) => resident.min(spread(programs, sms)),
+        Some(sms) => resident.min(spread(programs, NonZeroU64::from(sms))),
     }
 }
 
-pub const fn busiest_programs(programs: i64, wave_size: i64, multiprocessors: i64) -> i64 {
-    let count = if programs > 1 { programs } else { 1 };
-    let first_wave = if count < wave_size { count } else { wave_size };
-    spread(count, wave_size) * spread(first_wave, multiprocessors)
+/// The programs a launch's busiest multiprocessor runs: each of `programs`'s waves of `wave_size`
+/// spread over `multiprocessors`, saturating at `i64::MAX`.
+pub fn busiest_programs(programs: i64, wave_size: NonZeroU64, multiprocessors: NonZeroU32) -> i64 {
+    let count = programs.max(1);
+    let first_wave = if count.unsigned_abs() < wave_size.get() {
+        count
+    } else {
+        wave_size.get() as i64
+    };
+    spread(count, wave_size).saturating_mul(spread(first_wave, NonZeroU64::from(multiprocessors)))
 }
 
 pub fn streamed(
     per_program_bytes: f64,
     busiest: i64,
     bandwidth: f64,
-    multiprocessors: i64,
+    multiprocessors: NonZeroU32,
 ) -> f64 {
-    (busiest as f64) * per_program_bytes * (multiprocessors as f64) / bandwidth
+    (busiest as f64) * per_program_bytes * f64::from(multiprocessors.get()) / bandwidth
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1042,6 +1234,38 @@ impl Serial {
     }
 }
 
+/// What one wave of a launch's programs resident on a multiprocessor is priced from (`launch_seconds`).
+struct ResidentWave<'a> {
+    per_program: &'a Work,
+    at: &'a Rates,
+    target: &'a TargetSpec,
+    share: f64,
+    warps: f64,
+    turns: bool,
+    throughput: f64,
+    taken: f64,
+    chain: f64,
+    exposed: f64,
+    lone: f64,
+}
+
+impl ResidentWave<'_> {
+    /// The seconds a wave of `held` resident programs takes.
+    fn seconds(&self, held: i64) -> f64 {
+        let bound = latency_bound(
+            self.per_program,
+            self.at,
+            self.target,
+            (1.0 + self.share * ((held - 1) as f64)) * self.warps,
+        );
+        if !self.turns {
+            return ((held as f64) * self.throughput.max(bound)).max(self.lone);
+        }
+        let alone = self.chain + if held == 1 { self.exposed } else { 0.0 };
+        ((held as f64) * self.taken.max(bound)).max(alone)
+    }
+}
+
 pub fn launch_seconds(
     work: &Work,
     programs: i64,
@@ -1053,8 +1277,8 @@ pub fn launch_seconds(
     let count = programs.max(1);
     let per_program = work.scaled_per_program(count as f64);
     let sms = match target.multiprocessors {
-        Some(m) if m != 0 => m,
-        _ => 1,
+        Some(m) => NonZeroU64::from(m),
+        None => NonZeroU64::MIN,
     };
     let per_sm = spread(count, sms);
     let waves = spread(count, wave(target.multiprocessors, resident));
@@ -1078,7 +1302,10 @@ pub fn launch_seconds(
     };
     let throughput = taken.max(chain);
     let mp = target.architecture().multiprocessor;
-    let share = mp.map_or(1.0, |m| m.resident_issue_share);
+    let share = match mp {
+        Some(m) => m.resident_issue_share,
+        None => 1.0,
+    };
     let walked = path(&per_program, target);
     let lone = match mp {
         Some(m) if warps > 0.0 && warps <= (m.issue_per_clock as f64) / 32.0 => {
@@ -1087,25 +1314,25 @@ pub fn launch_seconds(
         _ => 0.0,
     };
 
-    let resident_wave = |held: i64| -> f64 {
-        let bound = latency_bound(
-            &per_program,
-            &at,
-            target,
-            (1.0 + share * ((held - 1) as f64)) * warps,
-        );
-        if !turns {
-            return ((held as f64) * throughput.max(bound)).max(lone);
-        }
-        let alone = chain + if held == 1 { exposed } else { 0.0 };
-        ((held as f64) * taken.max(bound)).max(alone)
+    let one_wave = ResidentWave {
+        per_program: &per_program,
+        at: &at,
+        target,
+        share,
+        warps,
+        turns,
+        throughput,
+        taken,
+        chain,
+        exposed,
+        lone,
     };
 
     let chunk = resident.min(per_sm).max(1);
     let full = per_sm / chunk;
     let left = per_sm % chunk;
-    let busiest = (full as f64) * resident_wave(resident.min(per_sm))
-        + if left > 0 { resident_wave(left) } else { 0.0 };
+    let busiest = (full as f64) * one_wave.seconds(chunk)
+        + if left > 0 { one_wave.seconds(left) } else { 0.0 };
     let wave_secs = busiest
         .max((waves as f64) * walked)
         .max(streamed_busiest(&per_program, count, resident, target));
@@ -1123,7 +1350,7 @@ fn streamed_busiest(per_program: &Work, programs: i64, resident: i64, target: &T
         return 0.0;
     }
     match (target.multiprocessors, rates(target, true).device) {
-        (Some(sms), Some(bandwidth)) if sms != 0 && bandwidth > 0.0 => {
+        (Some(sms), Some(bandwidth)) if bandwidth > 0.0 => {
             let busiest = busiest_programs(programs, wave(Some(sms), resident), sms);
             streamed(per_program.device_bytes, busiest, bandwidth, sms)
         }
@@ -1149,9 +1376,14 @@ impl FusedSchedule {
     }
 
     pub fn price(&self, done: &Work) -> f64 {
-        self.pieces(done)
-            .into_iter()
-            .fold(self.spanned(done), f64::max)
+        let pieces = self.pieces(done);
+        let mut price = self.spanned(done);
+        let mut i = 0;
+        while i < pieces.len() {
+            price = price.max(pieces[i]);
+            i += 1;
+        }
+        price
     }
 
     pub fn tiebreak(&self, _done: &Work) -> f64 {
@@ -1211,12 +1443,16 @@ pub fn cheaper_values(
     than_value: f64,
     than_unpriced: &[f64],
 ) -> bool {
-    form_value < than_value
-        && form_unpriced.len() == than_unpriced.len()
-        && form_unpriced
-            .iter()
-            .zip(than_unpriced.iter())
-            .all(|(a, b)| a <= b)
+    if !(form_value < than_value && form_unpriced.len() == than_unpriced.len()) {
+        return false;
+    }
+    let mut within = true;
+    let mut i = 0;
+    while within && i < form_unpriced.len() {
+        within = form_unpriced[i] <= than_unpriced[i];
+        i += 1;
+    }
+    within
 }
 
 // === Shared operation work & product-mode tables (retiring operation_work.py & product_modes.py) ===
@@ -1535,8 +1771,12 @@ mod tests {
             ..Work::default()
         };
         assert!(ws.price(&tpu_w) > 0.0);
-        assert_eq!(waved_spans(192, 32, 296, 1), 64);
-        assert_eq!(waved_spans(192, 32, 296, 65), 192);
+        let wave_296 = NonZeroU64::new(296).unwrap();
+        assert_eq!(waved_spans(192, 32, wave_296, 1).get(), 64);
+        assert_eq!(waved_spans(192, 32, wave_296, 65).get(), 192);
+        // Both splits of 2^62 + 2 programs cost 2^62 + 2 exactly: the first is the fewest.
+        let two = NonZeroU64::new(2).unwrap();
+        assert_eq!(waved_spans(2, (1 << 62) + 2, two, 1).get(), 1);
 
         let store_w = Work {
             chains: vec![Chain {
