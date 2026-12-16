@@ -522,9 +522,9 @@ def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(fi
 
 def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
     """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
-    run (`sharding.scanned_run`, which places its layers' parameters) or outside it: no kernel's body reads
-    that state (`_cache.outside_pricing`, which `options.launch_context` leaves out). A frontier step's
-    launches were each traced outside its scanned run and again in it."""
+    run (`sharding.scanned_run`, which places its layers' parameters) or outside it: no launch's trace reads
+    where parameters are stored (`sharding.STORING`, which `options.launch_context` leaves out). A frontier
+    step's launches were each traced outside its scanned run and again in it."""
     traced = []
 
     @tuning.lowered_once(("scale",))

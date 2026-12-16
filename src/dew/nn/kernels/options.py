@@ -1624,8 +1624,8 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     `facts_apart`, the key of a trace held with the facts it read (`_cache.holding`: a marked span's), the
     contexts it reads only as facts leave it too (`_cache.READ_AS_FACTS`):
     its holding asks each fact again where it is taken. With `launch`, the key of a launch's trace
-    (`launch_context`), the contexts no kernel's body reads, which an outer trace needs alone, leave it too
-    (`_cache.OUTSIDE_PRICING`)."""
+    (`launch_context`), where a module's parameters are stored (`sharding.STORING`), which an outer trace
+    reads and no launch's trace does, leaves it too."""
     import decimal
     import os
 
@@ -1640,7 +1640,7 @@ def trace_context(*, facts_apart: bool = False, launch: bool = False) -> TraceCo
     with _cache.unrecorded():
         traced = jax_config.trace_context()
     apart = (_cache.UNTRACED | sharding.STATED | (_cache.READ_AS_FACTS if facts_apart else set())
-             | (_cache.OUTSIDE_PRICING if launch else set()))
+             | (sharding.STORING if launch else set()))
     # A variable of Dew's a block set to its default reads as one no block set (`_at_default`).
     variables = sorted(((variable, held) for variable, value in contextvars.copy_context().items()
                         if variable not in apart and not isinstance(value, decimal.Context)
@@ -1660,10 +1660,9 @@ def launch_context() -> TraceContext:
     """This thread's context (`trace_context`) as a launch's held trace reads it (`tuning.lowered_once`): the
     program making it (`OuterProgram.trace`) traces it inside a program (`_PASSING`, which `_traced` sets)
     wherever it is asked, within a launch's held body, where it settles nothing (`report.settled_trace`), so
-    whether a program encloses the asking reaches nothing it makes; nor does the state no kernel's body
-    reads, which an outer trace needs alone (`_cache.outside_pricing`: where a module's parameters are
-    stored, a decoder's scanned run), so a launch traced in a scanned run's layer and outside it takes one
-    trace."""
+    whether a program encloses the asking reaches nothing it makes; nor does where a module's parameters
+    are stored (`sharding.STORING`: a decoder's scanned run), which an outer trace reads and no launch's
+    trace does, so a launch traced in a scanned run's layer and outside it takes one trace."""
     with _records.scoped(_PASSING, value=True):
         return trace_context(launch=True)
 
