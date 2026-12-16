@@ -1106,8 +1106,29 @@ pub fn launch_seconds(
     let left = per_sm % chunk;
     let busiest = (full as f64) * resident_wave(resident.min(per_sm))
         + if left > 0 { resident_wave(left) } else { 0.0 };
-    let wave_secs = busiest.max((waves as f64) * walked);
+    let wave_secs = busiest
+        .max((waves as f64) * walked)
+        .max(streamed_busiest(&per_program, count, resident, target));
     (wave_secs + target.launch_seconds().unwrap_or(0.0)).max(seconds(work, target))
+}
+
+/// The seconds a GPU launch's busiest multiprocessor streams its programs' device bytes at its
+/// share of the device's rate (`streamed`, `busiest_programs`): a launch of programs its
+/// multiprocessors take unevenly waits on its busiest's, past the whole launch's bytes at the
+/// device's rate (a B200's decode step at 192 programs, two on some of its 148, ran 200 us, at 256
+/// 164, priced alike at the device bound); 0 where the target states no multiprocessors or device
+/// rate, or is a TPU's, whose cores' copies its programs' price holds (`overlapped`).
+fn streamed_busiest(per_program: &Work, programs: i64, resident: i64, target: &TargetSpec) -> f64 {
+    if target.is_tpu() {
+        return 0.0;
+    }
+    match (target.multiprocessors, rates(target, true).device) {
+        (Some(sms), Some(bandwidth)) if sms != 0 && bandwidth > 0.0 => {
+            let busiest = busiest_programs(programs, wave(Some(sms), resident), sms);
+            streamed(per_program.device_bytes, busiest, bandwidth, sms)
+        }
+        _ => 0.0,
+    }
 }
 
 /// XLA fusion schedule (`dew.algebra.cost.Fused`).
