@@ -22,6 +22,7 @@ import numpy as np
 from dew._records import integer, record
 from dew.batch import Batch
 from dew.data.dataset import IndexedRows, Ranges
+from dew.data.plan import WINDOWS
 from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
@@ -93,8 +94,8 @@ class PassWindows(IndexedRows[Batch]):
     the order's end wrapping into its first rows: its pass drew some of those twice and as many of its last
     never."""
 
-    WINDOWS: ClassVar[str] = "pass-remainder"
-    """How a window shuffle read by index windows each pass (`rules.windows`, docs/design/data.md)."""
+    WINDOWS: ClassVar[str] = WINDOWS
+    """How a window shuffle read by index windows each pass (`rules.windows`, `dew.data.plan.WINDOWS`)."""
 
     def __init__(self, parent: grain.MapDataset[Batch], window: int, seed: int):
         super().__init__(parent)

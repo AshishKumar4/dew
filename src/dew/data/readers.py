@@ -7,7 +7,7 @@ import dataclasses
 import importlib.metadata
 import os
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
 import grain.python as pygrain
@@ -28,7 +28,7 @@ from dew.data.dataset import (
 )
 from dew.data.mixing import CorpusCounts, data_metrics, state_counts
 from dew.data.pipeline import HostStep, Map
-from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged
+from dew.data.plan import COUNTERS, DataResume, Plan, PlanChanged, windowed, windows_alike
 from dew.data.shared import SharedMapping
 from dew.data.storage import MIRRORED, Mirrored, PositionText, carried_mirrors
 
@@ -233,15 +233,19 @@ class _PerShare(Forwarding, Iterator[Batch]):
 
     def __init__(
         self,
-        open_reader: Callable[[], pygrain.DatasetIterator[Batch]],
+        open_reader: Callable[[], pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch]],
         plan: Plan,
         resume: DataResume,
         *,
         stop_seconds: float,
         endless: bool = True,
         replicated: bool = False,
+        windows: Collection[int] = (),
     ):
         self._open, self._plan = open_reader, plan
+        # The window shuffles its lowering draws by index, noted as its read is made, which its positions name
+        # and a restore compares before it restores the read (`dew.data.plan.windows_alike`).
+        self._windows: Collection[int] = windows
         self._resume: DataResume = resume
         self._stop_seconds = stop_seconds
         self._endless = endless
@@ -256,6 +260,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         # written once; its positions' text, each member's written once while its positions hold it
         # (`PositionText`).
         self._plan_record = SharedMapping.of(plan.record())
+        self._drawn_record: SharedMapping | None = None
         self._position_text = PositionText()
 
     def _forwarded(self) -> pygrain.DatasetIterator[Batch] | None:
@@ -280,7 +285,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            self._read = self._open()
+            self._read = iter(self._open())
             self._started = False
             if self._saved is not None:
                 self._read.set_state(self._saved)
@@ -307,8 +312,16 @@ class _PerShare(Forwarding, Iterator[Batch]):
             self._publish(state)
         # The position alone: the loading workers' mirror counters it carried are this read's metrics, not
         # its place (`PositionText` empties them), so every reader of an elastic read saves one position.
-        saved = {_position.PLAN: self._plan_record, "counters": COUNTERS, "iterator": state}
+        saved = {_position.PLAN: self._planned(), "counters": COUNTERS, "iterator": state}
         return self._position_text({_position.REPLICATED: saved} if self._replicated else saved)
+
+    def _planned(self) -> Mapping[str, object]:
+        """Its plan's record, naming the windows its read draws once it is made (`dew.data.plan.windowed`)."""
+        if not self._windows:
+            return self._plan_record
+        if self._drawn_record is None:
+            self._drawn_record = SharedMapping.of(dict(windowed(dict(self._plan_record), drawn=True)))
+        return self._drawn_record
 
     def set_state(self, state: bytes) -> None:
         elastic, read = _position.per_share_read(state)
@@ -327,9 +340,9 @@ class _PerShare(Forwarding, Iterator[Batch]):
         self._saved = saved
         self._statistics.publish(None)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        self._grain_restores(saved, json_value(rules.get("grain"), "saved grain rule"))
+        self._grain_restores(saved, json_value(rules.get("grain"), "saved grain rule"), written)
 
-    def _grain_restores(self, saved: Mapping[str, object], written: JSON) -> None:
+    def _grain_restores(self, saved: Mapping[str, object], written: JSON, plan: Mapping[str, object]) -> None:
         """Restore the saved iterator state (`saved`) now, as its restore is asked, through the iterators that
         own it, so what they refuse is refused where a resume asks it (`dew.training._fit`, which a relaxed
         one reads afresh), never at the first read past it: a position of another cut of its store
@@ -337,10 +350,13 @@ class _PerShare(Forwarding, Iterator[Batch]):
         Grain of another version wrote it (`written`, its `grain` rule), a state that Grain's iterators read
         otherwise than this Grain's, naming both; one they read alike resumes. The read opened before it,
         its failure (a file it cannot open) is its own, never a version's (row 12178)."""
-        read = self._open()
-        # Refused, the reader holds no position of it: a restart (`dew.training._fit.restarted`) reads its
-        # own position afresh.
+        made = self._open()
+        # Its windows as its read draws them, compared before the read restores anything (`plan`, the saved
+        # position's plan); refused, the reader holds no position of it: a restart
+        # (`dew.training._fit.restarted`) reads its own position afresh.
         self._saved = None
+        windows_alike(plan, bool(self._windows))
+        read = iter(made)
         try:
             read.set_state(saved)
         except (_position.MalformedPosition, PlanChanged):

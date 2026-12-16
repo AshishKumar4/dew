@@ -1175,7 +1175,7 @@ class _Build:
     """Each token split's spans (`_TokenSplit`), resolved once for every copy of this build (row 9011)."""
     windows: set[int] = dataclasses.field(default_factory=set, compare=False, hash=False, repr=False)
     """The windows of the shuffles of an order that ends this build and its copies drew by index, each pass's
-    windows its own (`PassWindows`): what a read's plan names (`dew.data.compile._lowered_windows`)."""
+    windows its own (`PassWindows`): what a read's plan names (`dew.data.plan.windows_alike`)."""
     DRAWN: ClassVar[str] = "drawn"
     """The `phases` rule a phase of a global order records where it continues a corpus past places the run
     trained out of order (`skipped`): where an earlier phase read it, as the order's twin of draws traces
@@ -1193,7 +1193,7 @@ class _Build:
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
         (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder holds its counts
         (`completion.HOLDING`); only those the read uses (and how a window shuffle by index windows each
-        pass, as its read lowers it: `dew.data.compile._lowered_windows`). A plan records them
+        pass, as its read lowers it: `dew.data.plan.windows_alike`). A plan records them
         (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
@@ -2182,8 +2182,14 @@ class _Build:
         self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
     ) -> pygrain.DatasetIterator[Batch]:
         """This share's batches, through the stages after the batch."""
+        return iter(self.made(pipeline, partition, offset, fill=fill))
+
+    def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
+             ) -> pygrain.IterDataset:
+        """This share's batches through the stages after the batch as datasets, none started: what a reader
+        restoring a position reads the windows its order draws of (`_Build.windows`) before it starts."""
         stream, after = self.batched(pipeline, partition, offset, fill=fill)
-        return iter(self.after_batch(stream, after, pipeline, partition))
+        return self.after_batch(stream, after, pipeline, partition)
 
     def tuned(self, pipeline: Pipeline, *, batches: int | None = None) -> _Build:
         """This build with automatic loading resolved on the whole order from the host's CPUs and

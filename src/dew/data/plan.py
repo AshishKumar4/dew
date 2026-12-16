@@ -1158,6 +1158,31 @@ def streams_parquet(source: JSON) -> bool:
             return False
 
 
+WINDOWS = "pass-remainder"
+"""How a window shuffle a read draws by index over an order that ends windows each pass
+(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. A read's
+lowering notes the shuffles it draws so (`dew.data.lowering._Build.reordered`), and the reader names the rule
+in the positions it saves (`rules.windows`) and compares it as it restores one (`windows_alike`)."""
+
+
+def windows_alike(saved: Mapping[str, object], drawn: bool) -> None:
+    """Refuse a saved plan whose `rules.windows` is not what this read's lowered datasets draw (`drawn`, a
+    window shuffle of an order that ends by index), naming it: its windows hold other rows."""
+    held = record(saved.get("rules", {}), "saved data plan rules").get("windows")
+    here = WINDOWS if drawn else None
+    if held != here:
+        raise PlanChanged(("rules.windows",), f"the saved data position read its window shuffles by "
+                          f"{held!r}, and this read draws them by {here!r}, whose windows hold other rows "
+                          f"(docs/design/data.md, the rules): {_RESUMED}")
+
+
+def windowed(plan: Mapping[str, object], drawn: bool) -> Mapping[str, object]:
+    """`plan`, a reader's plan record, naming the windows its lowered datasets draw (`windows_alike`)."""
+    if not drawn:
+        return plan
+    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), "windows": WINDOWS}}
+
+
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """Order-defining fields checked before a restored iterator opens readers, recorded under this Dew's
@@ -1438,8 +1463,9 @@ class Plan:
     def _rules_alike(self, saved: Mapping[str, object]) -> None:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
-        compares itself (`dew.data.readers._PerShare.set_state`), is not compared here."""
-        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain"})
+        compares itself (`dew.data.readers._PerShare.set_state`), and the windows a reader's lowering draws
+        (`WINDOWS`, `windows_alike`), which it compares once it is lowered, are not compared here."""
+        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", "windows"})
                   if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).

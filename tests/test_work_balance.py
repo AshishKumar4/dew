@@ -651,12 +651,68 @@ def shaped(dataset):
 def test_a_grain_step_reading_its_rows_before_a_window_shuffle_and_a_take_is_never_run_on_other_data():
     """A Grain step of its own that reads its dataset's first row, before a window shuffle and a take, runs on
     the read's own rows alone: no decision of the read's windows hands it other data (the read's lowered
-    datasets decide them, `dew.data.compile._lowered_windows`), and each row holds the width it read."""
+    datasets decide them, `dew.data.plan.windows_alike`), and each row holds the width it read."""
     rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
     chain = Pipeline(Memory(rows_of)).grain(shaped).shuffle(3, window=8).take(5).batch(1)
     with contextlib.closing(compile(chain, read="indexed", loading=READ).train(DataPartition())) as stream:
         widths = [int(np.asarray(batch["width"]).reshape(-1)[0]) for batch in stream]
     assert widths == [8] * 5, widths
+
+
+def indices(stream, count: int) -> list[list[int]]:
+    """The rows (by index) of `stream`'s next `count` steps."""
+    return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
+
+
+def materialized(dataset):
+    """A Grain step of its own that holds its rows in memory, indexed, however they reach it."""
+    import grain.python as pygrain
+
+    return pygrain.MapDataset.source(list(dataset))
+
+
+@pytest.mark.parametrize("read", ["indexed", "streamed"])
+def test_a_position_names_the_windows_its_own_read_draws_and_a_resume_compares_them(read):
+    """A read whose Grain step holds its rows indexed before a window shuffle, streamed or by index, draws
+    each pass's windows its own (`PassWindows`), which the positions its reader saves name as its read
+    lowers them (`rules.windows`), none of the read made beforehand: a position saved two batches in
+    resumes into the batches the read gives after it, a fresh read's position round-trips, and a position
+    naming no such windows (an earlier Dew's, whose windows wrapped into the order's first rows) is refused
+    naming the rule (`dew.data.plan.windows_alike`), before the read restores anything."""
+    from dew.data.plan import PlanChanged
+
+    rows_of = [{"index": np.asarray(index), "text": np.ones(8, np.int32)} for index in range(20)]
+    chain = Pipeline(Memory(rows_of)).repeat(1).grain(materialized).shuffle(3, window=8).repeat().batch(4)
+    data = compile(chain, read=read, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as fresh:
+        state = fresh.get_state()
+    with contextlib.closing(data.train(DataPartition())) as again:
+        again.set_state(state)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = indices(stream, 6)
+    assert sorted(itertools.chain(*whole[:5])) == list(range(20)), whole
+    with contextlib.closing(data.train(DataPartition())) as saving:
+        assert indices(saving, 2) == whole[:2]
+        state = saving.get_state()
+    assert any(held.get("windows") == "pass-remainder" for held in plan_rules(state))
+    with contextlib.closing(data.train(DataPartition())) as resumed:
+        resumed.set_state(state)
+        assert indices(resumed, 4) == whole[2:]
+    earlier = json.loads(state)
+
+    def unwindowed(value):
+        if isinstance(value, dict):
+            rules = value.get("rules")
+            if isinstance(rules, dict):
+                value = {**value, "rules": {name: rule for name, rule in rules.items() if name != "windows"}}
+            return {name: unwindowed(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [unwindowed(held) for held in value]
+        return value
+
+    with contextlib.closing(data.train(DataPartition())) as refused, pytest.raises(PlanChanged) as why:
+        refused.set_state(json.dumps(unwindowed(earlier)).encode())
+    assert "rules.windows" in why.value.differs, why.value.differs
 
 
 def test_a_window_shuffle_names_its_pass_windows_only_where_it_draws_its_order_by_index():

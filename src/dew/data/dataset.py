@@ -26,7 +26,7 @@ import math
 import statistics
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypeGuard, overload, runtime_checkable
 
@@ -1342,10 +1342,14 @@ class GlobalStream(Cursored):
     A checkpoint written by two processes resumes on one process or four, on
     the same records in the same steps.
 
-    `open_at(offset)` starts the share's read at a record offset. A restore
-    uses it instead of replaying the stream, since an offset is just a slice
-    bound. It is called on the first batch and again after `set_state`, so a
-    stream restored before it is read does not start its workers twice.
+    `open_at(offset)` makes the share's read at a record offset, its datasets
+    (or an iterator) none of them started; the stream starts it at its first
+    batch. A restore uses it instead of replaying the stream, since an offset
+    is just a slice bound, and makes it as it restores a position the run read
+    into: the window shuffles its lowering draws by index (`windows`, noted as
+    it is made) are compared with the position's (`dew.data.plan.windows_alike`),
+    and the datasets kept for its first batch, so no worker starts twice and
+    none for a position it refuses.
 
     The offset alone would resume that many records into whatever order the
     run now has, so the plan's order (`order`) and the plan are saved with
@@ -1361,7 +1365,7 @@ class GlobalStream(Cursored):
 
     def __init__(
         self,
-        open_at: Callable[[int], pygrain.DatasetIterator[Batch]],
+        open_at: Callable[[int], pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch]],
         batch: int,
         plan: Plan,
         loading: Loading,
@@ -1369,8 +1373,12 @@ class GlobalStream(Cursored):
         resume: DataResume = "exact",
         endless: bool = True,
         published: Callable[[Mapping[str, object] | None], None] | None = None,
+        windows: Collection[int] = (),
     ):
         self._open = open_at
+        # The window shuffles its lowering drew by index, noted as its read is made, and the read a restore
+        # made at its offset, which its first batch starts.
+        self._windows, self._made = windows, None
         # Each read's Grain position handed on as it is read, a closed reader's as None: what its loading
         # workers' positions carry beside their rows (`dew.data.readers.WorkerMirrors`, row 4339).
         self._published = published
@@ -1391,7 +1399,9 @@ class GlobalStream(Cursored):
 
     def __next__(self) -> Batch:
         if self._reads is None:
-            self._reads = self._open(self._records)
+            made, self._made = self._made, None
+            self._reads = iter(made[1] if made is not None and made[0] == self._records
+                               else self._open(self._records))
         batch = next(self._reads)
         # Counted after the batch: a step the stream did not deliver is not
         # a step a resume may skip.
@@ -1401,7 +1411,10 @@ class GlobalStream(Cursored):
         return batch
 
     def cursor(self) -> _position.Global:
-        return _position.Global(records=self._records, order=self._order, plan=self._plan_record)
+        from dew.data.plan import windowed
+
+        return _position.Global(records=self._records, order=self._order,
+                                plan=windowed(self._plan_record, bool(self._windows)))
 
 
     @property
@@ -1442,11 +1455,22 @@ class GlobalStream(Cursored):
                 f"is a place in one order and another place in another, so resume "
                 f"the corpus, record count and seed the checkpoint was written with"
             )
+        # The read a restore made at this offset, which a phase's own seek there keeps for its first batch.
+        kept = self._made if self._made is not None and self._made[0] == saved.records else None
         self.close()
         self._records = saved.records
+        if saved.plan is not None and saved.records:
+            # A position the run read into: its windows as its read draws them, the read made at its offset
+            # and kept for the first batch; a fresh read's, or a phase's own seek, holds none to compare.
+            from dew.data.plan import windows_alike
+
+            made = self._open(saved.records)
+            windows_alike(saved.plan, bool(self._windows))
+            kept = saved.records, made
+        self._made = kept
 
     def close(self) -> None:
-        reads, self._reads = self._reads, None
+        reads, self._reads, self._made = self._reads, None, None
         if reads is not None:
             if self._published is not None:
                 self._published(None)
