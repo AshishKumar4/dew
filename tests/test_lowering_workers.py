@@ -326,7 +326,8 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
     def carried(device):
         taken = lowering_workers._Taken(
             op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
-            placement=(mesh, frozenset()), states=((jax_config.default_device, device),),
+            placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
+            states=((jax_config.default_device, device),),
             context=contextvars.Context(), axes=(), inputs=None)
         return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
 
