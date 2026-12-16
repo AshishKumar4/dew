@@ -2054,9 +2054,10 @@ class Trainer(Generic[Loss, Effects]):
             with run.outside_window(), run.held(), region("evaluate"):
                 ranked = plan.saved_suites(paused=paused) if scored else ()
                 names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-                evaluation_due = self._evaluator().midway(
+                scored, state = self._evaluator().midway(
                     run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
-                    examples=self._consumed(interval)) and evaluation_due
+                    examples=self._consumed(interval))
+                evaluation_due = scored and evaluation_due
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
@@ -2189,10 +2190,10 @@ class Trainer(Generic[Loss, Effects]):
             self._display.note(f"The training data ran out {done} steps into the cooldown from step "
                                f"{run.current}, which records no score")
         else:
-            self._evaluator().cooled(run, dataclasses.replace(plan, summaries=()),
-                                     dataclasses.replace(cooled, step=step_at), shardings,
-                                     self._compiler.links(self.device_mesh),
-                                     examples=self._consumed(interval, counted))
+            cooled = self._evaluator().cooled(run, dataclasses.replace(plan, summaries=()),
+                                              dataclasses.replace(cooled, step=step_at), shardings,
+                                              self._compiler.links(self.device_mesh),
+                                              examples=self._consumed(interval, counted))
         if checkpoints is not None and not cut:
             checkpoints.cooling(None)
         released(apart(cooled)[0])
@@ -2331,7 +2332,7 @@ class Trainer(Generic[Loss, Effects]):
             scores = {} if joined is None else joined.scores
             if not plan.suites or missing:
                 run.wait_for_evaluation()
-                final = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
+                final, state = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
                     self.device_mesh), missing, joined, examples=self._consumed(interval))
                 scores = scores if final is None else final.scores
         # A token update may cross the pause and the budget at once, which still saves the whole state.

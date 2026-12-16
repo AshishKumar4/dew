@@ -1209,44 +1209,97 @@ class Evaluator[L, E]:
     there (`TrainerAdvanced(evaluation_faults="raise")`)."""
 
     def midway(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-               links: Mapping[str, Link], names: Sequence[str] | None, *, examples: int | None) -> bool:
+               links: Mapping[str, Link], names: Sequence[str] | None, *, examples: int | None
+               ) -> tuple[bool, TrainState]:
         """A step's midway evaluation (`evaluation`) into `run` (its evaluation, the suites it scored, its
-        seconds): whether it scored. A failure (`Exception`: a device refusing a program, the evaluation's
-        memory, a metric, its data), which every process meets alike, as each of an evaluation's failures is
-        agreed before its next collective, ends the run where it says so (`survives`); else the run trains on
-        once every device of the mesh still answers a collective (`_answering`; one that does not ends the
-        run, its failure the cause), the failure said whole (its traceback logged, shown, and counted to the
-        tracker, `evaluation/failures`) and the step unscored: no ranking or stopping reads a score its
-        evaluation did not make (`survived`); its seconds, to its failure and past the devices' answer, the
-        run's outside its steps as a scored evaluation's are (`FitRun.other`, row 17013). `Evaluation.run`
-        raises as it fails."""
-        evaluated = self._charged(run, int(state.step), "midway", lambda: self.evaluation(
-            plan, state, shardings, links, run.training, names, examples=examples))
+        seconds): whether it scored, and the run's state back (`apart`). A failure (`Exception`: a device
+        refusing a program, the evaluation's memory, a metric, its data), which every process meets alike,
+        as each of an evaluation's failures is agreed before its next collective, ends the run where it
+        says so (`survives`); else the run trains on once every device of the mesh still answers a
+        collective (`_answering`; one that does not ends the run, its failure the cause), the failure said
+        whole (its traceback logged, shown, and counted to the tracker, `evaluation/failures`) and the step
+        unscored: no ranking or stopping reads a score its evaluation did not make (`survived`); its
+        seconds, to its failure and past the devices' answer, the run's outside its steps as a scored
+        evaluation's are (`FitRun.other`, row 17013). `Evaluation.run` raises as it fails."""
+        evaluated, state = self.apart(run, "midway", state, shardings, lambda scoring: self.evaluation(
+            plan, scoring, shardings, links, run.training, names, examples=examples))
         if evaluated is None:
-            return False
+            return False, state
         run.evaluation, run.scored = evaluated, frozenset(plan.suites if names is None else names)
-        return True
+        return True, state
 
     def cooled(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
-               links: Mapping[str, Link], *, examples: int | None) -> None:
+               links: Mapping[str, Link], *, examples: int | None) -> TrainState:
         """A cooldown branch's evaluation of every suite (`evaluation`'s `cooled`) at the run's step, past
         whose failure the run trains on as past a midway one's (`survived`), the branch unscored; its seconds
-        the branch's (`Trainer._cooled`)."""
-        self.survived(run, run.current, "cooldown", lambda: self.evaluation(
-            plan, state, shardings, links, {}, examples=examples, cooled=True))
+        the branch's (`Trainer._cooled`). The branch's state back (`apart`)."""
+        return self.apart(run, "cooldown", state, shardings, lambda scoring: self.evaluation(
+            plan, scoring, shardings, links, {}, examples=examples, cooled=True), charged=False)[1]
 
     def final(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
               links: Mapping[str, Link], missing: Sequence[str], joined: Evaluation | None, *,
-              examples: int | None) -> Evaluation | None:
+              examples: int | None) -> tuple[Evaluation | None, TrainState]:
         """The run's final evaluation of the suites its last step did not score (`missing`), joined to those
         it did (`joined`), into `run` as `midway` takes one; None past its failure (`survived`), the run's
-        last step scored only as `joined` scored it."""
-        evaluated = self._charged(run, int(state.step), "final", lambda: self.evaluation(
-            plan, state, shardings, links, run.training, missing,
+        last step scored only as `joined` scored it. The run's state back (`apart`)."""
+        evaluated, state = self.apart(run, "final", state, shardings, lambda scoring: self.evaluation(
+            plan, scoring, shardings, links, run.training, missing,
             joined=None if joined is None else joined.scores, examples=examples))
         if evaluated is not None:
             run.evaluation = evaluated
-        return evaluated
+        return evaluated, state
+
+    def apart(self, run: FitRun, phase: Phase, state: TrainState, shardings: Placement[TrainState],
+              score: Callable[[TrainState], Evaluation], *, charged: bool = True
+              ) -> tuple[Evaluation | None, TrainState]:
+        """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`,
+        its seconds charged where `charged`, `_charged`): what it made, None past its failure, and the run's
+        state back, its live weights on its devices again however the evaluation ended."""
+        restore: list[Callable[[], TrainState]] = []
+
+        def evaluate() -> Evaluation:
+            scoring, restored = self.evicted(state, shardings)
+            restore.append(restored)
+            return score(scoring)
+
+        try:
+            evaluated = (self._charged if charged else self.survived)(run, int(state.step), phase, evaluate)
+        finally:
+            back = restore[0]() if restore else state
+        return evaluated, back
+
+    def evicted(self, state: TrainState, shardings: Placement[TrainState]
+                ) -> tuple[TrainState, Callable[[], TrainState]]:
+        """The state an evaluation scores, and how the run has its own back after it. Where the layout keeps
+        the average in the host's memory and an evaluation scores it (not an objective's frozen reference),
+        the live leaves the average holds are copied to the host and their device buffers freed, the average
+        fetched in their place (`with_ema`), so the devices hold one copy of those weights, as a step does,
+        not the live and the averaged both (row 17030); the copies go back to the devices after. Else
+        `state` itself."""
+        if ("ema" not in self.layout.host or "variables" in self.layout.host or state.ema is None
+                or self.objective.ema_is_reference):
+            return state, lambda: state
+        from dew.batch import merge, select
+
+        held = {tuple(key.key for key in path)
+                for path, _ in jax.tree_util.tree_flatten_with_path(state.ema)[0]}
+        live = select(state.variables, lambda path: path in held)
+        placed = select(shardings.variables, lambda path: path in held)
+
+        def moved() -> tuple[Variables, Variables]:
+            # The host copies made before any device buffer is freed: a rank that fails here loses nothing.
+            hosted = jax.block_until_ready(jax.device_put(live, shardings.ema))
+            for leaf in jax.tree.leaves(live):
+                leaf.delete()
+            averaged = fetched_state(state, shardings, ("ema",), layout=self.layout).ema
+            return hosted, merge(state.variables, averaged)
+
+        hosted, scored = agreed("evaluation weights placed apart", moved)
+        def restored() -> TrainState:
+            back = jax.device_put(hosted, placed)
+            return dataclasses.replace(state, variables=merge(state.variables, back))
+
+        return dataclasses.replace(state, variables=scored, ema=None), restored
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
