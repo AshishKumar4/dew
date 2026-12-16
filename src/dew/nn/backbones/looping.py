@@ -806,13 +806,13 @@ def _part(model, x, *, decode: bool, **stack):
 
 
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
-             refining=None, piece: LoopPiece | None = None, exiting: Callable | None = None, **inputs):
+             refining=None, piece: LoopPiece | None = None, exiting=None, **inputs):
     """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass count selects iterations of
     one program, shared by all devices. Inference may instead run one piece at a time so the caller can stop
     individual rows. The walk publishes intermediate exits when requested. A refinement time known in
     advance asks the last pass to publish its field estimate too. Queries that depend on the scored exits
-    read the same matrices later. Each part runs as `_part`; after a counted first exit (`_first_exit`) the
-    coda and `exiting`, the caller's final norm and head where given, read its taps (row 17134)."""
+    read the same matrices later. Each part runs as `_part`; after a counted first exit (`_first_exit`)
+    `exiting`, the caller's final norm and head where given, reads its taps (row 17134)."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -889,9 +889,10 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     if handing and at_block:
         x = handed_on(x)
     if end < layers:
-        coda = functools.partial(_part, span=(end, layers), train=train, decode=decode,
-                                 kv_store=None if left is None else dict(left), **inputs)
-        x = taps_read(coda, taps)(model, x)
+        # The coda reads its own parameters directly: through the exit's taps, the step's temporaries grew by
+        # far more than the zero gradient of its layers the exit's skipped branch writes.
+        x = _part(model, x, span=(end, layers), train=train, decode=decode,
+                  kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
         _final_gate(model, model.exit_states(x), valid)
     x = handed_on(x) if handing and not at_block else x
