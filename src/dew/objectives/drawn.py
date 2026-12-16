@@ -207,6 +207,30 @@ class Held:
         return self._hash
 
 
+class Weakly[Owner]:
+    """`function` bound to `owner`, held weakly, called as the bound method is: a function a JIT's argument
+    tree carries (an objective's draw, `Objective.initializer`'s `Partial`, static in the tree's structure),
+    which every cache keyed by that structure holds (JAX's own, process-wide; a kept start's programs,
+    `dew.training.distributed.StartBuild.programs`), so it keeps no released owner alive, nor what the owner
+    holds (an objective's programs and their executables). Equal, while its owner lives, to one of the same
+    function over the same owner, as the bound method is; one whose owner is gone equal to none."""
+
+    __slots__ = ("_function", "_identity", "_owner")
+
+    def __init__(self, owner: Owner, function: Callable):
+        self._owner, self._function, self._identity = weakref.ref(owner), function, id(owner)
+
+    def __call__(self, *args, **kwargs):
+        return self._function(self._owner(), *args, **kwargs)
+
+    def __eq__(self, other) -> bool:
+        return (isinstance(other, Weakly) and self._function is other._function
+                and (owner := self._owner()) is not None and owner is other._owner())
+
+    def __hash__(self) -> int:
+        return hash((self._identity, self._function))
+
+
 def _held_in(key: Hashable | None) -> Iterator[Held]:
     """Each object `key` is kept by (`Held`), within its tuples."""
     if isinstance(key, Held):
