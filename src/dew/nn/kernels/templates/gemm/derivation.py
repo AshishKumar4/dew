@@ -26,7 +26,7 @@ from jax import numpy as jnp
 
 from dew._rime.facts import stored_bytes
 from dew.nn.kernels import generation
-from dew.nn.kernels.templates import axes, bundles, mosaic, resources, stores, swizzling
+from dew.nn.kernels.templates import axes, bundles, issuer, mosaic, resources, stores, swizzling
 from dew.nn.kernels.templates.gemm import pricing
 from dew.nn.kernels.templates.gemm.tiling import PINGPONG_CONSUMERS, Tiles
 
@@ -439,7 +439,7 @@ def _held_row(block_m: int, block_n: int, *, steps: list[int], shaped: Callable,
             # 128 x 128 staged (64, 1), spilled); nor a fed ring whose products
             # stay in flight (warpgroup MMA's: a swapped NVFP4 decode at 128 x 64 x 256 ran slower at
             # four stages staged (32, 1) than at three unstaged on a GH200, row 5874).
-            least = mosaic.HOOK_COLUMNS if tile.stages < busy else mosaic.ACCUMULATOR_COLUMNS
+            least = issuer.HOOK_COLUMNS if tile.stages < busy else issuer.ACCUMULATOR_COLUMNS
             tile = _ring_staged(tile, layout, outputs, candidate=candidate, launch_of=launch_of,
                                 target=target, programs=programs, least=least)
         if tile.stages >= busy or (deep and tile.stages * step >= busy * steps[-1]):
@@ -456,7 +456,7 @@ def busy_stages(family: mosaic.Family) -> int:
 
 def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidate: Callable,
                  launch_of: Callable, target, programs: int,
-                 least: int = mosaic.ACCUMULATOR_COLUMNS) -> Tiles:
+                 least: int = issuer.ACCUMULATOR_COLUMNS) -> Tiles:
     """`tile`, whose ring is short of busy or its consumers feed (`mosaic.Transport.feeds_itself`) at its
     least busy depth, with its outputs (`outputs`, their dtypes) staged in smaller buffers where that leaves
     the ring deeper: of
@@ -474,7 +474,7 @@ def _ring_staged(tile: Tiles, layout: mosaic.Family, outputs: tuple, *, candidat
     128 x 256 forward compiled spill-free at (64, 1) and (32, 1), where CUDA 12.9's
     allocator spilled at (32, 2), its live values no more (row 12667). The tile as
     it was where no smaller staging deepens it. Its chunks no narrower than `least` columns: a hooked
-    epilogue's short ring no narrower than a hook's chunk (`mosaic.HOOK_COLUMNS`), where an 8-column
+    epilogue's short ring no narrower than a hook's chunk (`issuer.HOOK_COLUMNS`), where an 8-column
     staging deepened a row-scaled forward's ring past the registers its schedule left a consumer."""
     columns = pricing.tile_columns(tile, layout)
     piece = layout.chunk_columns(columns)

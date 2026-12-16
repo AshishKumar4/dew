@@ -31,6 +31,7 @@ from dew.nn.kernels.templates import (
     axes,
     handoffs,
     inline_forms,
+    issuer,
     mosaic,
     persistent,
     product,
@@ -921,7 +922,7 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
 
     def hook_columns(self, columns: int) -> int:
         # Its accumulator in registers: a hook takes `HOOK_COLUMNS` of it at a time (`WgmmaIssuer`'s).
-        return min(columns, mosaic.HOOK_COLUMNS)
+        return min(columns, issuer.HOOK_COLUMNS)
 
     def chunks(self, accumulators: tuple, columns: int | None = None) -> Iterator[tuple[int, tuple]]:
         # The accumulators in their own layout, stated: an epilogue's broadcast of a side vector across one
