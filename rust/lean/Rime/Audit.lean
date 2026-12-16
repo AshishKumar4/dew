@@ -27,7 +27,8 @@ strict run that completes is the exact run, so the exact run divided by no zero
 than through the interpretation.
 
 What is assumed, not proved:
-- the shared base above, and each guarantee's external models;
+- the shared base above, and each guarantee's external models, among them the catalog's accessors,
+  whose own arithmetic (`tensor_rate`'s scaling by a quotient) is outside the zero-divisor check;
 - that the allocator returns the memory a valid layout asks for (Aeneas's `Vec` never fails below
   `usize::MAX` elements; Rust's also panics past `isize::MAX` bytes, which the chain lists' guarantees
   rule out by `ChainsFit` at the target's `size_of::<Chain>()`, every other `Vec` the pricing makes

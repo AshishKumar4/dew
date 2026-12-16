@@ -111,7 +111,11 @@ deriving instance Inhabited for catalog.Multiprocessor, catalog.Control, catalog
 /-! `TargetSpec`'s accessors, which read the target facts' tables (maps and strings no theorem
 inspects): each returns a value about which nothing is known (`<accessor>.read`), so what is proved of
 the pricing holds for whatever facts a target states. That each returns, never panicking, is read off
-its Rust: none indexes, unwraps or does arithmetic that can overflow (catalog.rs, `impl TargetSpec`). -/
+its Rust: none indexes, unwraps or does arithmetic that can overflow (catalog.rs, `impl TargetSpec`).
+Their arithmetic is trusted, not proved: `tensor_rate` scales a stated rate by
+`peak / (rate_16 * multiprocessors * clock)`, an IEEE division whose divisor is zero only where the
+table states a zero 16-bit rate (none does); the zero-divisor guarantees cover the pricing these
+accessors feed, not the accessors. -/
 
 opaque catalog.TargetSpec.is_tpu.read : catalog.TargetSpec → Bool
 def catalog.TargetSpec.is_tpu (a0 : catalog.TargetSpec) : Result Bool := ok (catalog.TargetSpec.is_tpu.read a0)
