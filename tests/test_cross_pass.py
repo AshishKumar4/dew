@@ -783,7 +783,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                                                                        log_every=100)
 
     with Checkpoints(directory) as checkpoints:
-        resumed, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
+        resumed, _ = checkpoints.restore(state)
     for field in ("variables", "opt_state", "ema"):
         assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
     saved = SavedRun.pinned(directory)

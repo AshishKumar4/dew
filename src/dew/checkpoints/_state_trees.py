@@ -379,7 +379,7 @@ def _logical_averages(tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyP
     the leaves themselves (`SavedRun.stored`, a migration's derivation, row 17315) reads, not their planes."""
     for path, held in deltas.items():
         tree = _with(tree, path, jax.tree_util.tree_map_with_path(
-            lambda keys, leaf, held=held: held.get(keys, leaf), dict(_at(tree, path))))
+            lambda keys, leaf, held=held: held.get(keys, leaf), _at(tree, path)))
     return tree
 
 

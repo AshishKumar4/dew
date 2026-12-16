@@ -622,6 +622,17 @@ def _host_fields(fields, *, local: bool) -> tuple[dict, dict]:
     return template, jax.tree.map(lambda _: host, template)
 
 
+def _plane_templates(state_tree, deltas):
+    """`state_tree` (a restore's template) with each average the step stores as byte planes (`_ema_deltas`)
+    asked as its planes (`_plane_template`), and the leaves each average's planes decode into."""
+    targets = {}
+    for path, planes in deltas.items():
+        if _at(state_tree, path) is not None:
+            templated, targets[path] = _plane_template(_at(state_tree, path), planes)
+            state_tree = _with(state_tree, path, templated)
+    return state_tree, targets
+
+
 def _fields_of(template, fields: Mapping[str, object]) -> dict | None:
     """`template`'s tree of each of `fields`' names (a restore's template: a mapping of state fields or a
     state holding them), None without a template."""
@@ -2190,14 +2201,9 @@ class Checkpoints:
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
-            # Each leaf an earlier Dew wrote otherwise asked, placed, read and decoded as the step holds it
-            # (an average's byte planes among them), the whole read handed back as the template holds it once
-            # (rows 17119, 17181).
-            state_tree = _state_tree(template, stored)
-            deltas = _ema_deltas(snapshot)
-            # Migrated by the leaves the step holds, an average's as the weights it holds the byte planes of
-            # their differences from: its planes read in their own geometry, decoded, then compacted (row
-            # 17315).
+            # Each leaf an earlier Dew wrote otherwise asked, read and decoded as the step holds it (an
+            # average's planes as the weights they differ from: rows 17119, 17181, 17315), handed back.
+            state_tree, deltas = _state_tree(template, stored), _ema_deltas(snapshot)
             legacy = migration(state_tree, _logical_averages(metadata, deltas))
             state_tree = asked_fields(state_tree, legacy)
             held = _held_apart(state_tree, frozen)
@@ -2205,11 +2211,7 @@ class Checkpoints:
             placement = (snapshot.custom_metadata or {}).get("placement", {})
             if from_local:
                 self._check_placement(step, state_tree, snapshot, recovery)
-            targets = {}
-            for path, planes in deltas.items():
-                if _at(state_tree, path) is not None:
-                    templated, targets[path] = _plane_template(_at(state_tree, path), planes)
-                    state_tree = _with(state_tree, path, templated)
+            state_tree, targets = _plane_templates(state_tree, deltas)
             _refuse_reshaped(state_tree, metadata, where)
             positioned = 'position' in stored and not mapping and share is not None
             if recovery is not None and recovery.lost:
