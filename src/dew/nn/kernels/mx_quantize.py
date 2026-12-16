@@ -7,6 +7,7 @@ for the block maximum, another for the scale's select and another for the codes'
 arithmetic."""
 
 import dataclasses
+import functools
 import math
 
 import jax
@@ -81,15 +82,16 @@ QUANTIZE: Op[QuantizeCase] = Op(
 (`takes_launch`) or a call names it, else XLA's passes (`formats.MxFp8.quantized`)."""
 
 
-def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None
+def quantized(x: jax.Array, *, transpose: bool, live: jax.Array | None = None, rounded_to=None
               ) -> tuple[jax.Array, jax.Array] | None:
     """`x`'s MXFP8 codes and E8M0 scales from the launch where its selector takes it, as
-    `formats.MxFp8.quantized` lays them (its `live`, the bound past which `x`'s rows read as zeros); None
-    where XLA's arithmetic does. Its derivative is zero, a rounding's: the launch reads `x` past a gradient
-    stop."""
+    `formats.MxFp8.quantized` lays them (its `live`, the bound past which `x`'s rows read as zeros; its
+    `rounded_to`, the dtype each value is first rounded to); None where XLA's arithmetic does. Its derivative
+    is zero, a rounding's: the launch reads `x` past a gradient stop."""
     if not launched(QUANTIZE, x, transpose=transpose):
         return None
-    return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpreted(), live=live)
+    return launch(jax.lax.stop_gradient(x), transpose=transpose, interpret=interpreted(), live=live,
+                  rounded_to=rounded_to)
 
 
 def launched(op: Op[QuantizeCase], x: jax.Array, *, transpose: bool) -> bool:
@@ -109,15 +111,18 @@ def interpreted() -> bool:
 
 
 def launch(x: jax.Array, *, transpose: bool, interpret: bool, tile: tuple[int, int] = TILE,
-           warps: int = WARPS, live: jax.Array | None = None) -> tuple[jax.Array, jax.Array]:
+           warps: int = WARPS, live: jax.Array | None = None, rounded_to=None) -> tuple[jax.Array, jax.Array]:
     """The launch over `x` (`[..., rows, depth]`) at `tile` and `warps`: codes float8_e4m3fn and scales
     float8_e8m0fnu, `x`'s shape and `[..., depth / 32]`, or with `transpose` blocked along its rows,
     `[..., depth, rows]` and `[..., depth, rows / 32]`; interpreted by Pallas where `interpret`. `live`, an
-    int32 scalar: each group's rows from it on read as zeros, every row read where None. The shared block map
-    (`rows.map_blocks`) walks its blocks of 32 along the source's columns or, transposed, its rows."""
+    int32 scalar: each group's rows from it on read as zeros, every row read where None. `rounded_to`, a
+    dtype each value is rounded to as it is read (a wider master's compute values), none where None. The
+    shared block map (`rows.map_blocks`) walks its blocks of 32 along the source's columns or, transposed,
+    its rows."""
     from dew.nn.kernels.templates import rows
 
-    codes, scales = rows.map_blocks(x, _coded, block=MXFP8.depth,
+    coded = _coded if rounded_to is None else functools.partial(_coded, rounded_to=jnp.dtype(rounded_to))
+    codes, scales = rows.map_blocks(x, coded, block=MXFP8.depth,
                                     name="mx_quantize", transpose=transpose, interpret=interpret,
                                     code_dtype=jnp.float8_e4m3fn, live=live, tile=tile, warps=warps)
     return codes, jax.lax.bitcast_convert_type(scales, MXFP8.scale)
@@ -134,9 +139,11 @@ def decoded_launch(x: jax.Array, *, transpose: bool, interpret: bool, dtype, til
                            code_dtype=jnp.dtype(dtype), decoded=True, tile=tile, warps=warps)
 
 
-def _coded(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+def _coded(x: jax.Array, rounded_to: np.dtype | None = None) -> tuple[jax.Array, jax.Array]:
     """A float32 tile's E4M3 codes and E8M0 scale bytes (uint8), its blocks of 32 along its last axis
-    (`_blocked`)."""
+    (`_blocked`), each value first rounded to `rounded_to` where given."""
+    if rounded_to is not None:
+        x = x.astype(rounded_to).astype(jnp.float32)
     codes, stored = _blocked(x)
     return codes.reshape(x.shape), stored.astype(jnp.uint8).squeeze(-1)
 

@@ -50,7 +50,9 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
             quantized = [r.kernel for r in routes if r.choice == generation.Choice.MX_QUANTIZE]
             assert scales or (len(quantized) >= 4 and set(quantized) == {"pallas"}), routes
     # A mixture of experts' grouped projection: its kernel gradient over each group's tokens the template's
-    # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too.
+    # grouped launch (`MosaicMxTgmm`), unnamed and unsplit, a long reduction over two output tiles too, its
+    # sums stored in the matrices' bf16 by the launch, never fp32 converted after (a B200 expert layer's
+    # 0.57 ms of 2.1).
     for sizes, (rows, depth, width) in (([32, 0, 64], (12288, 2560, 9216)), ([32, 32], (8192, 128, 128))):
         blocks = jnp.asarray(sizes, jnp.int32)
         def trained(x, w, g, blocks=blocks):
@@ -62,9 +64,11 @@ def test_a_b300_recipe_step_runs_every_planned_product_on_the_template():
               tuning.seen() as seen):
             jax.eval_shape(trained, *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes))
         assert [r.kernel for r in routes if r.choice == generation.Choice.MXFP8] == ["mosaic"] * 3, routes
-        gradients = [each.config for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)
-                     and isinstance(each.config, tiling.Tiles)]
-        assert gradients and all(config.splits == 1 for config in gradients), seen
+        gradients = [each for each in seen if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
+        configs = [each.config for each in gradients if isinstance(each.config, tiling.Tiles)]
+        assert configs and all(config.splits == 1 for config in configs), seen
+        stored = {jnp.dtype(each.arguments.arguments["out_dtype"]) for each in gradients}
+        assert stored == {jnp.dtype(jnp.bfloat16)}, stored
 
 
 @pytest.mark.parametrize("blocks", [(1, 0, 2), (3,)], ids=["groups", "one group"])
@@ -88,6 +92,56 @@ def test_an_mxfp8_projections_training_step_is_on_par(blocks):
     assert_as_exact(jax.jit(with_gradients(projection)), jax.jit(with_gradients(plain)), draw,
                     "mxfp8 training step", seeds=8,
                     truth_fn=with_gradients(mx_matrix.recipe_truth(blocks)))
+
+
+def test_an_mxfp8_bank_rounded_where_its_quantize_reads_it_projects_as_its_rounded_copy():
+    """`projections.mxfp8_projection`'s `rounded_to`: an fp32 master bank taken in bf16 as its quantization
+    reads it projects and differentiates bitwise as the master's rounded copy does
+    (`precision.rounded_operand`, an expert layer's), its gradient fp32, where its quantization of the
+    master's own values differs (a value past an E4M3 midpoint by less than bf16 resolves, so its bf16 value
+    is that midpoint and rounds to even); the quantize launch rounds alike as it reads (interpreted), and a
+    B200's step makes no bf16 copy of the bank, the pair of converts a composed MX expert step paid before its
+    quantize read the master."""
+    from dew.nn import programs
+    from dew.nn.kernels import mx_quantize
+    from dew.nn.precision import rounded_operand
+
+    blocks = jnp.asarray([1, 2], jnp.int32)
+    rng = np.random.default_rng(16999)
+    x = jnp.asarray(rng.standard_normal((384, 128)), jnp.bfloat16)
+    w = rng.uniform(-0.5, 0.5, (2, 128, 64)).astype(np.float32)
+    w[:, ::32, :] = np.float32(1 + 2.0 ** -4 + 2.0 ** -20)
+    w = jnp.asarray(w)
+    cotangent = jnp.asarray(rng.standard_normal((384, 64)), jnp.float32)
+
+    def step(rounded_to, *, rounded):
+        def project(x, w):
+            taken = rounded_operand(w, jnp.bfloat16) if rounded else w
+            return projections.mxfp8_projection(x, taken, blocks, out_dtype=jnp.float32,
+                                                rounded_to=rounded_to)
+
+        out, pull = jax.vjp(project, x, w)
+        return (out, *pull(cotangent))
+
+    with generation.chosen(mx_quantize="xla", mxfp8="xla"):
+        read = jax.jit(functools.partial(step, jnp.bfloat16, rounded=False))()
+        copied = jax.jit(functools.partial(step, None, rounded=True))()
+        unrounded = jax.jit(functools.partial(step, None, rounded=False))()
+    for got, want in zip(read, copied, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    assert read[2].dtype == jnp.float32 and not np.array_equal(np.asarray(read[1]), np.asarray(unrounded[1]))
+    for transpose in (False, True):
+        launched = mx_quantize.launch(w, transpose=transpose, interpret=True, rounded_to=jnp.bfloat16)
+        rounded = mx_quantize.launch(rounded_operand(w, jnp.bfloat16), transpose=transpose, interpret=True)
+        for got, want in zip(launched, rounded, strict=True):
+            np.testing.assert_array_equal(np.asarray(got).view(np.uint8), np.asarray(want).view(np.uint8))
+    with generation.assumed("sm100"), generation.chosen(mx_quantize="pallas"):
+        program = jax.make_jaxpr(functools.partial(step, jnp.bfloat16, rounded=False))()
+    converts = [eqn for eqn in programs.equations(program.jaxpr)
+                if eqn.primitive is jax.lax.convert_element_type_p]
+    narrowed = [eqn for eqn in converts if programs.shape_of(eqn.invars[0]) == w.shape
+                and jnp.dtype(eqn.params["new_dtype"]) == jnp.dtype(jnp.bfloat16)]
+    assert not narrowed, narrowed
 
 
 def test_a_block_scaled_product_runs_the_template_unnamed_wherever_it_plans_a_tile():
@@ -121,7 +175,8 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
     """`gemm.block_scaled_gradient` interpreted as a B200's (`grouped_quantized.MosaicMxTgmm`; its native
     run a Blackwell's): each group's tokens signed powers of two, one or two by each 32-token block and each
     128-feature tile independently, so a group's, a step's or a column tile's scales read wrongly move the
-    sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA."""
+    sums, every sum exact; one group empty; its kernel gradient bitwise the decoded values' product in XLA,
+    stored fp32 or rounded once to bf16 by its stores."""
     blocks = jnp.asarray([1, 0, 2], jnp.int32)
     rng = np.random.default_rng(16507)
 
@@ -136,15 +191,19 @@ def test_a_recipes_grouped_kernel_gradient_through_the_template_is_its_decoded_p
                      }[recipe]
     lhs, rhs = quantized(x), quantized(dy)
 
-    def gradient(kernel):
+    def gradient(kernel, out_dtype):
         with generation.assumed("sm100"), generation.chosen(**{op.choice: kernel}), tuning.seen() as seen:
-            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(lhs, rhs, blocks, op,
-                                                                     interpret_on_cpu=True))(lhs, rhs)
-        return np.asarray(out), [type(each.op) for each in seen]
+            out = jax.jit(lambda lhs, rhs: gemm.block_scaled_gradient(
+                lhs, rhs, blocks, op, out_dtype=out_dtype, interpret_on_cpu=True))(lhs, rhs)
+        return out, [type(each.op) for each in seen]
 
-    (native, launched), (decoded, _) = gradient("mosaic"), gradient("xla")
-    assert grouped_quantized.MosaicMxTgmm in launched, launched
-    np.testing.assert_array_equal(native, decoded)
+    (native, launched), (decoded, _) = gradient("mosaic", jnp.float32), gradient("xla", jnp.float32)
+    rounded, rounded_launched = gradient("mosaic", jnp.bfloat16)
+    assert grouped_quantized.MosaicMxTgmm in launched and grouped_quantized.MosaicMxTgmm in rounded_launched
+    np.testing.assert_array_equal(np.asarray(native), np.asarray(decoded))
+    assert rounded.dtype == jnp.bfloat16, rounded.dtype
+    np.testing.assert_array_equal(np.asarray(rounded, np.float32),
+                                  np.asarray(decoded.astype(jnp.bfloat16), np.float32))
 
 
 def test_a_stated_block_scaled_quantize_is_a_products_quantizing_epilogue_stage():
