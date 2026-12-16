@@ -178,8 +178,8 @@ class Committed(Ring):
 
     def release(self, turn: rings.Turn) -> None:
         # A pair's leader's commit arrives at the slot's release on both CTAs.
-        spread = {'collective_axis': rings.CLUSTER} if self.paired else {}
-        plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)], **spread)
+        plgpu.tcgen05_commit_arrive(self.consumed.at[rings.opaque(turn.slot)],
+                                    collective_axis=rings.CLUSTER if self.paired else None)
 
 
 def barrier_of(memref) -> mgpu_utils.BarrierRef:

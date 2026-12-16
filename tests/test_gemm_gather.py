@@ -550,6 +550,7 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
         jax.eval_shape(fused, *shapes)
     launch = next(each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm))
     tile = launch.config
+    assert isinstance(tile, tiling.Tiles), tile
     assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
     _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
 
