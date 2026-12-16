@@ -483,11 +483,12 @@ class Rematted(Protocol):
 
 
 def saved(modules: Sequence[nn.Module]) -> frozenset[str] | None:
-    """The names `modules`' remat keeps where each that remats saves by a list of them
-    (`RematPolicy.save`), None where none does or one recomputes by another rule."""
+    """The names `modules`' remat keeps where each that remats keeps what its lists say alone
+    (`RematPolicy.listed`), None where none does or one keeps by another rule (a recompute list, a spanned
+    run's reverse keeping more)."""
     policies = [module.remat for module in modules
                 if isinstance(module, Rematted) and module.remat is not None]
-    if not policies or not all(isinstance(each, RematPolicy) and not each.recompute for each in policies):
+    if not policies or not all(isinstance(each, RematPolicy) and each.listed for each in policies):
         return None
     return frozenset(name for each in policies for name in each.save)
 
