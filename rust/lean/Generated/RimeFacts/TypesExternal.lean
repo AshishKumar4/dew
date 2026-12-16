@@ -12,3 +12,7 @@ abbrev core.num.nonzero.NonZero (T : Type) (_Inner : Type) : Type := T
 /-- The niches behind `NonZero<u32>` and `NonZero<u64>`, which no extracted code inspects. -/
 abbrev core.num.niche_types.NonZeroU32Inner : Type := Unit
 abbrev core.num.niche_types.NonZeroU64Inner : Type := Unit
+
+/-- `BTreeMap<K, V>`: its entries in key order. The target facts' tables are maps, which only
+`TargetSpec`'s accessors read (`FunsExternal.lean`): no extracted code inspects one. -/
+abbrev alloc.collections.btree.map.BTreeMap (K : Type) (V : Type) (_A : Type) : Type := List (K × V)

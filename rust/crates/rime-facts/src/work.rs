@@ -64,6 +64,24 @@ pub const ISSUED_UNITS: &[&str] = &[
     "control",
 ];
 
+/// `f64::max` and `f64::min` with a `+0`/`-0` tie settled on the receiver. Rust's may return either
+/// zero of a tie, each evaluation; these return the receiver, so every price is a function of its
+/// inputs. Otherwise they are `max` and `min`: a NaN operand gives the other.
+trait Settled {
+    fn larger(self, other: f64) -> f64;
+    fn smaller(self, other: f64) -> f64;
+}
+
+impl Settled for f64 {
+    fn larger(self, other: f64) -> f64 {
+        if self < other || self.is_nan() { other } else { self }
+    }
+
+    fn smaller(self, other: f64) -> f64 {
+        if other < self || self.is_nan() { other } else { self }
+    }
+}
+
 /// One dependent path through a tile walk, counted for latency pricing (`chained`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chain {
@@ -327,19 +345,21 @@ fn read_maxima(works: &[Work]) -> Vec<f64> {
     let mut out = Vec::with_capacity(len);
     let mut i = 0;
     while i < len {
-        let mut best = read_at(&works[0].device_reads, i);
-        let mut w = 1;
-        while w < works.len() {
-            let v = read_at(&works[w].device_reads, i);
-            if v > best {
-                best = v;
-            }
-            w += 1;
-        }
-        out.push(best);
+        out.push(read_maximum(works, i));
         i += 1;
     }
     out
+}
+
+/// Buffer `i`'s largest device read across `works`, the first work's where none reads more.
+fn read_maximum(works: &[Work], i: usize) -> f64 {
+    let mut best = read_at(&works[0].device_reads, i);
+    let mut w = 1;
+    while w < works.len() {
+        best = best.larger(read_at(&works[w].device_reads, i));
+        w += 1;
+    }
+    best
 }
 
 fn repeated_reads(reads: &[f64], count: f64) -> Vec<f64> {
@@ -408,7 +428,7 @@ impl Work {
             device_reads: by_buffer_add(&self.device_reads, &other.device_reads),
             shared_bytes: self.shared_bytes + other.shared_bytes,
             tf32_flops: self.tf32_flops + other.tf32_flops,
-            span: self.span.max(other.span),
+            span: self.span.larger(other.span),
             fp8_flops: self.fp8_flops + other.fp8_flops,
             nvfp4_flops: self.nvfp4_flops + other.nvfp4_flops,
             nvfp4_k96_flops: self.nvfp4_k96_flops + other.nvfp4_k96_flops,
@@ -570,38 +590,38 @@ pub fn most_works(works: &[Work]) -> Work {
     while next < works.len() {
         let w = &works[next];
         next += 1;
-        acc.flops = acc.flops.max(w.flops);
-        acc.operations = acc.operations.max(w.operations);
-        acc.exponentials = acc.exponentials.max(w.exponentials);
-        acc.conversions = acc.conversions.max(w.conversions);
-        acc.device_bytes = acc.device_bytes.max(w.device_bytes);
-        acc.l2_bytes = acc.l2_bytes.max(w.l2_bytes);
-        acc.shared_bytes = acc.shared_bytes.max(w.shared_bytes);
-        acc.tf32_flops = acc.tf32_flops.max(w.tf32_flops);
-        acc.span = acc.span.max(w.span);
-        acc.fp8_flops = acc.fp8_flops.max(w.fp8_flops);
-        acc.nvfp4_flops = acc.nvfp4_flops.max(w.nvfp4_flops);
-        acc.nvfp4_k96_flops = acc.nvfp4_k96_flops.max(w.nvfp4_k96_flops);
-        acc.kernels = acc.kernels.max(w.kernels);
-        acc.kept_bytes = acc.kept_bytes.max(w.kept_bytes);
-        acc.integer_operations = acc.integer_operations.max(w.integer_operations);
-        acc.integer_multiply_adds = acc.integer_multiply_adds.max(w.integer_multiply_adds);
-        acc.unpriced_operations = acc.unpriced_operations.max(w.unpriced_operations);
-        acc.fused_multiply_adds = acc.fused_multiply_adds.max(w.fused_multiply_adds);
-        acc.shuffles = acc.shuffles.max(w.shuffles);
-        acc.global_reductions = acc.global_reductions.max(w.global_reductions);
-        acc.partial_reductions = acc.partial_reductions.max(w.partial_reductions);
-        acc.whole_reductions = acc.whole_reductions.max(w.whole_reductions);
-        acc.pair_reductions = acc.pair_reductions.max(w.pair_reductions);
-        acc.quad_reductions = acc.quad_reductions.max(w.quad_reductions);
-        acc.bulk_reductions = acc.bulk_reductions.max(w.bulk_reductions);
-        acc.control = acc.control.max(w.control);
+        acc.flops = acc.flops.larger(w.flops);
+        acc.operations = acc.operations.larger(w.operations);
+        acc.exponentials = acc.exponentials.larger(w.exponentials);
+        acc.conversions = acc.conversions.larger(w.conversions);
+        acc.device_bytes = acc.device_bytes.larger(w.device_bytes);
+        acc.l2_bytes = acc.l2_bytes.larger(w.l2_bytes);
+        acc.shared_bytes = acc.shared_bytes.larger(w.shared_bytes);
+        acc.tf32_flops = acc.tf32_flops.larger(w.tf32_flops);
+        acc.span = acc.span.larger(w.span);
+        acc.fp8_flops = acc.fp8_flops.larger(w.fp8_flops);
+        acc.nvfp4_flops = acc.nvfp4_flops.larger(w.nvfp4_flops);
+        acc.nvfp4_k96_flops = acc.nvfp4_k96_flops.larger(w.nvfp4_k96_flops);
+        acc.kernels = acc.kernels.larger(w.kernels);
+        acc.kept_bytes = acc.kept_bytes.larger(w.kept_bytes);
+        acc.integer_operations = acc.integer_operations.larger(w.integer_operations);
+        acc.integer_multiply_adds = acc.integer_multiply_adds.larger(w.integer_multiply_adds);
+        acc.unpriced_operations = acc.unpriced_operations.larger(w.unpriced_operations);
+        acc.fused_multiply_adds = acc.fused_multiply_adds.larger(w.fused_multiply_adds);
+        acc.shuffles = acc.shuffles.larger(w.shuffles);
+        acc.global_reductions = acc.global_reductions.larger(w.global_reductions);
+        acc.partial_reductions = acc.partial_reductions.larger(w.partial_reductions);
+        acc.whole_reductions = acc.whole_reductions.larger(w.whole_reductions);
+        acc.pair_reductions = acc.pair_reductions.larger(w.pair_reductions);
+        acc.quad_reductions = acc.quad_reductions.larger(w.quad_reductions);
+        acc.bulk_reductions = acc.bulk_reductions.larger(w.bulk_reductions);
+        acc.control = acc.control.larger(w.control);
         acc.chains = parallel_chains(&acc.chains, &w.chains);
-        max_issued = max_issued.max(w.issued());
+        max_issued = max_issued.larger(w.issued());
     }
     acc.device_reads = read_maxima(works);
     let excess = acc.issued() - max_issued;
-    acc.issue_excess = excess.max(0.0);
+    acc.issue_excess = excess.larger(0.0);
     acc
 }
 
@@ -719,7 +739,7 @@ pub fn rates(target: &TargetSpec, device: bool) -> Rates {
 
     let half = arch.rates.global_reduction_requests_per_clock;
     let whole = arch.rates.whole_reduction_requests_per_clock;
-    let fast = half.unwrap_or(0.0).max(whole.unwrap_or(0.0));
+    let fast = half.unwrap_or(0.0).larger(whole.unwrap_or(0.0));
     let partial = residual(half, fast, each);
     let filled = residual(whole, fast, each);
 
@@ -838,15 +858,15 @@ impl UnitSeconds {
     /// The busiest unit's seconds.
     pub fn max_unit(self) -> f64 {
         f64::NEG_INFINITY
-            .max(self.tensor)
-            .max(self.cuda)
-            .max(self.special)
-            .max(self.on_chip)
-            .max(self.device)
-            .max(self.integer)
-            .max(self.reductions)
-            .max(self.issue)
-            .max(self.unpriced)
+            .larger(self.tensor)
+            .larger(self.cuda)
+            .larger(self.special)
+            .larger(self.on_chip)
+            .larger(self.device)
+            .larger(self.integer)
+            .larger(self.reductions)
+            .larger(self.issue)
+            .larger(self.unpriced)
     }
 }
 
@@ -947,7 +967,7 @@ pub fn latency_bound(work: &Work, at: &Rates, target: &TargetSpec, held: f64) ->
         return 0.0;
     }
     let schedulers = (mp.issue_per_clock as f64) / 32.0;
-    work.issued() / issue_rate * (interval / (held / schedulers)).max(1.0)
+    work.issued() / issue_rate * (interval / (held / schedulers)).larger(1.0)
 }
 
 pub fn spanned(work: &Work, latency: Option<f64>) -> (f64, f64) {
@@ -1027,10 +1047,10 @@ impl Latencies {
             + chain.reduced_store_bytes * self.per_reduced
             + chain.barriers * self.barrier
             + chain.exposed
-            + (chain.whole_copies * self.copied + chain.whole_copy_bytes * self.per_byte).max(0.0);
+            + (chain.whole_copies * self.copied + chain.whole_copy_bytes * self.per_byte).larger(0.0);
         let ring = (chain.copies * self.copied + chain.copy_bytes * self.per_byte + waited)
             / (chain.stages as f64);
-        waited.max(ring) + chain.seconds
+        waited.larger(ring) + chain.seconds
     }
 }
 
@@ -1039,7 +1059,7 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
     let mut longest = 0.0f64;
     let mut i = 0;
     while i < work.chains.len() {
-        longest = longest.max(latencies.waited(&work.chains[i]));
+        longest = longest.larger(latencies.waited(&work.chains[i]));
         i += 1;
     }
     longest
@@ -1048,7 +1068,7 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
 pub fn path(work: &Work, target: &TargetSpec) -> f64 {
     spanned(work, step_latency(target, false))
         .0
-        .max(chained(work, target))
+        .larger(chained(work, target))
 }
 
 pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
@@ -1058,7 +1078,7 @@ pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
     while i < work.chains.len() {
         let chain = &work.chains[i];
         longest = longest
-            .max(chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed);
+            .larger(chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed);
         i += 1;
     }
     longest
@@ -1086,31 +1106,31 @@ pub fn overlapped(on_units: UnitSeconds, target: &TargetSpec, waited: f64) -> f6
     if !target.is_tpu() {
         return issued.max_unit();
     }
-    issued.device = (issued.device - waited).max(0.0);
+    issued.device = (issued.device - waited).larger(0.0);
     issued.max_unit() + waited
 }
 
 pub fn core_computed(work: &Work, target: &TargetSpec) -> f64 {
     let ran = grouped(units(work, &core_rates(target)).0, target);
-    ran.tensor.max(ran.cuda)
+    ran.tensor.larger(ran.cuda)
 }
 
 pub fn copy_exposed(copied: f64, ran: f64, target: &TargetSpec) -> f64 {
     match core_rates(target).device {
-        Some(rate) if rate != 0.0 => (copied / rate - ran).max(0.0),
+        Some(rate) if rate != 0.0 => (copied / rate - ran).larger(0.0),
         _ => 0.0,
     }
 }
 
 pub fn walked(work: &Work, target: &TargetSpec) -> f64 {
     let at = rates(target, false);
-    overlapped(units(work, &at).0, target, 0.0).max(path(work, target))
+    overlapped(units(work, &at).0, target, 0.0).larger(path(work, target))
 }
 
 pub fn seconds(work: &Work, target: &TargetSpec) -> f64 {
     let launch = target.launch_seconds().unwrap_or(0.0);
     let at = rates(target, true);
-    let worked = overlapped(units(work, &at).0, target, 0.0).max(path(work, target));
+    let worked = overlapped(units(work, &at).0, target, 0.0).larger(path(work, target));
     worked + work.kernels * launch
 }
 
@@ -1229,7 +1249,7 @@ impl Serial {
         if self.consumers < 3 {
             return 0.0;
         }
-        (tensor * self.ahead).min(issue) * ((self.consumers - 2) as f64)
+        (tensor * self.ahead).smaller(issue) * ((self.consumers - 2) as f64)
             / ((self.consumers - 1) as f64)
     }
 }
@@ -1259,10 +1279,10 @@ impl ResidentWave<'_> {
             (1.0 + self.share * ((held - 1) as f64)) * self.warps,
         );
         if !self.turns {
-            return ((held as f64) * self.throughput.max(bound)).max(self.lone);
+            return ((held as f64) * self.throughput.larger(bound)).larger(self.lone);
         }
         let alone = self.chain + if held == 1 { self.exposed } else { 0.0 };
-        ((held as f64) * self.taken.max(bound)).max(alone)
+        ((held as f64) * self.taken.larger(bound)).larger(alone)
     }
 }
 
@@ -1300,7 +1320,7 @@ pub fn launch_seconds(
         None => 0.0,
         Some(s) => on_units.tensor + on_units.issue - s.hidden(on_units.tensor, on_units.issue),
     };
-    let throughput = taken.max(chain);
+    let throughput = taken.larger(chain);
     let mp = target.architecture().multiprocessor;
     let share = match mp {
         Some(m) => m.resident_issue_share,
@@ -1309,7 +1329,7 @@ pub fn launch_seconds(
     let walked = path(&per_program, target);
     let lone = match mp {
         Some(m) if warps > 0.0 && warps <= (m.issue_per_clock as f64) / 32.0 => {
-            throughput.max(latency_bound(&per_program, &at, target, warps)) + walked
+            throughput.larger(latency_bound(&per_program, &at, target, warps)) + walked
         }
         _ => 0.0,
     };
@@ -1334,9 +1354,9 @@ pub fn launch_seconds(
     let busiest = (full as f64) * one_wave.seconds(chunk)
         + if left > 0 { one_wave.seconds(left) } else { 0.0 };
     let wave_secs = busiest
-        .max((waves as f64) * walked)
-        .max(streamed_busiest(&per_program, count, resident, target));
-    (wave_secs + target.launch_seconds().unwrap_or(0.0)).max(seconds(work, target))
+        .larger((waves as f64) * walked)
+        .larger(streamed_busiest(&per_program, count, resident, target));
+    (wave_secs + target.launch_seconds().unwrap_or(0.0)).larger(seconds(work, target))
 }
 
 /// The seconds a GPU launch's busiest multiprocessor streams its programs' device bytes at its
@@ -1380,7 +1400,7 @@ impl FusedSchedule {
         let mut price = self.spanned(done);
         let mut i = 0;
         while i < pieces.len() {
-            price = price.max(pieces[i]);
+            price = price.larger(pieces[i]);
             i += 1;
         }
         price

@@ -41,6 +41,187 @@ structure catalog.RegisterRaises where
   highest : Std.I64
   step : Std.I64
 
+/-- [rime_facts::catalog::Control]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 44:0-56:1
+    Visibility: public -/
+structure catalog.Control where
+  wait : F64
+  turn : F64
+  arrival : F64
+  retire : F64
+  product : F64
+  descriptor : F64
+  advance : F64
+  wide : F64
+  load_coordinates : F64
+  commit : F64
+  trip : F64
+
+/-- [rime_facts::catalog::Multiprocessor]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 60:0-76:1
+    Visibility: public -/
+structure catalog.Multiprocessor where
+  resident_threads : Std.I64
+  resident_blocks : Std.I64
+  registers : Std.I64
+  thread_registers : Std.I64
+  block_registers : Std.I64
+  block_threads : Std.I64
+  block_shared : Std.I64
+  warp_threads : Std.I64
+  register_step : Std.I64
+  reserved_shared : Std.I64
+  shared_bytes_per_clock : Std.I64
+  issue_per_clock : Std.I64
+  issue_interval : Option F64
+  resident_issue_share : F64
+  register_raises : Option catalog.RegisterRaises
+
+/-- [rime_facts::catalog::IsaLegality]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 110:0-128:1
+    Visibility: public -/
+structure catalog.IsaLegality where
+  issuers : alloc.vec.Vec String
+  tma : Bool
+  dependent_launch : Bool
+  tmem_columns : Option Std.I64
+  scoped_vmem : Option Std.I64
+  vmem_bytes : Option Std.I64
+  deep_left_copy : F64
+  cluster : Std.I64
+  portable_max_cluster_ctas : Std.I64
+  nonportable_max_cluster_ctas : Std.I64
+  block_scales : Bool
+  float16 : Bool
+  fp32_by_bf16_precise : Bool
+  accurate_exp : Bool
+
+/-- [rime_facts::catalog::ArchitectureRates]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 153:0-164:1
+    Visibility: public -/
+structure catalog.ArchitectureRates where
+  tensor_rates : alloc.collections.btree.map.BTreeMap String Std.I64
+    alloc.alloc.Global
+  vector_per_clock : Option F64
+  exponentials_per_clock : Option F64
+  integer_per_clock : Option F64
+  integer_multiply_adds_per_clock : Option F64
+  global_reduction_requests_per_clock : Option F64
+  whole_reduction_requests_per_clock : Option F64
+  pair_reduction_requests_per_clock : Option F64
+  l2_reduction_bytes_per_clock : Option F64
+  l2_shares_reductions : Bool
+
+/-- [rime_facts::catalog::Architecture]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 168:0-173:1
+    Visibility: public -/
+structure catalog.Architecture where
+  legality : catalog.IsaLegality
+  rates : catalog.ArchitectureRates
+  multiprocessor : Option catalog.Multiprocessor
+  control : Option catalog.Control
+
+/-- [rime_facts::catalog::Measured]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 200:0-209:1
+    Visibility: public -/
+structure catalog.Measured where
+  fixed : Option F64
+  bytes_per_second : Option F64
+  launch : Option F64
+  handoff : Option F64
+  loaded_clock : Option F64
+  l2_bytes_per_second : Option F64
+  copy : Option (F64 × F64)
+  summed_walks : Bool
+
+/-- [rime_facts::catalog::Clocked]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 213:0-225:1
+    Visibility: public -/
+structure catalog.Clocked where
+  step : Option F64
+  kernel_step : Option F64
+  product : Option (F64 × F64)
+  barrier : Option F64
+  copy : Option (F64 × F64)
+  mma : Option (F64 × F64)
+  fence : Option (F64 × F64)
+  store : Option (F64 × F64)
+  store_reduce : Option (F64 × F64)
+  gather : Option (F64 × F64)
+
+/-- [rime_facts::UnitKind]
+    Source: 'crates/rime-facts/src/lib.rs', lines 349:0-358:1
+    Visibility: public -/
+@[discriminant isize]
+inductive UnitKind where
+| Count : UnitKind
+| Bytes : UnitKind
+| Hertz : UnitKind
+| Seconds : UnitKind
+| BytesPerSecond : UnitKind
+| OpsPerSecond : UnitKind
+| Cycles : UnitKind
+| Ratio : UnitKind
+
+/-- [rime_facts::ProvenanceKind]
+    Source: 'crates/rime-facts/src/lib.rs', lines 302:0-309:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ProvenanceKind where
+| Documented : ProvenanceKind
+| Encoded : ProvenanceKind
+| Inferred : ProvenanceKind
+| Measured : ProvenanceKind
+| Published : ProvenanceKind
+| Simulator : ProvenanceKind
+
+/-- [rime_facts::Provenance]
+    Source: 'crates/rime-facts/src/lib.rs', lines 377:0-383:1
+    Visibility: public -/
+structure Provenance where
+  kind : ProvenanceKind
+  subject_sku : String
+  units : UnitKind
+  source : String
+
+/-- [rime_facts::catalog::FactProvenance]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 229:0-232:1
+    Visibility: public -/
+structure catalog.FactProvenance where
+  field : String
+  provenance : Provenance
+
+/-- [rime_facts::catalog::TargetSpec]
+    Source: 'crates/rime-facts/src/catalog.rs', lines 236:0-257:1
+    Visibility: public -/
+structure catalog.TargetSpec where
+  generation : String
+  device_kind : String
+  shared_limit : Option Std.I64
+  dense_peaks : alloc.collections.btree.map.BTreeMap String
+    (alloc.collections.btree.map.BTreeMap String F64 alloc.alloc.Global)
+    alloc.alloc.Global
+  aliases : alloc.vec.Vec String
+  multiprocessors : Option (core.num.nonzero.NonZero Std.U32
+    core.num.niche_types.NonZeroU32Inner)
+  clock_hz : Option F64
+  memory_bandwidth : Option F64
+  memory : Option Std.I64
+  l2_bytes : Option Std.I64
+  l2_partitions : Option Std.I64
+  measured : alloc.collections.btree.map.BTreeMap String catalog.Measured
+    alloc.alloc.Global
+  clocked : alloc.collections.btree.map.BTreeMap String catalog.Clocked
+    alloc.alloc.Global
+  int8_triton_gemm : Bool
+  triton_gemm_fusions : Bool
+  dot_merger : Bool
+  vmem_rate : Option F64
+  compile_topology : Option String
+  host_links : alloc.collections.btree.map.BTreeMap String F64
+    alloc.alloc.Global
+  provenance : alloc.vec.Vec catalog.FactProvenance
+
 /-- [rime_facts::TargetSm]
     Source: 'crates/rime-facts/src/lib.rs', lines 22:0-47:1
     Visibility: public -/
@@ -70,5 +251,154 @@ inductive TargetSm where
 | TpuV5p : TargetSm
 | TpuV6e : TargetSm
 | Tpu7x : TargetSm
+
+/-- [rime_facts::work::Chain]
+    Source: 'crates/rime-facts/src/work.rs', lines 87:0-107:1
+    Visibility: public -/
+structure work.Chain where
+  span : F64
+  products : F64
+  columns : F64
+  mma_products : F64
+  mma_columns : F64
+  fences : F64
+  fence_bytes : F64
+  barriers : F64
+  copies : F64
+  copy_bytes : F64
+  whole_copies : F64
+  whole_copy_bytes : F64
+  stores : F64
+  store_bytes : F64
+  reduced_stores : F64
+  reduced_store_bytes : F64
+  exposed : F64
+  seconds : F64
+  stages : Std.I64
+
+/-- [rime_facts::work::Work]
+    Source: 'crates/rime-facts/src/work.rs', lines 387:0-417:1
+    Visibility: public -/
+structure work.Work where
+  flops : F64
+  operations : F64
+  exponentials : F64
+  conversions : F64
+  device_bytes : F64
+  l2_bytes : F64
+  device_reads : alloc.vec.Vec F64
+  shared_bytes : F64
+  tf32_flops : F64
+  span : F64
+  fp8_flops : F64
+  nvfp4_flops : F64
+  nvfp4_k96_flops : F64
+  kernels : F64
+  kept_bytes : F64
+  integer_operations : F64
+  integer_multiply_adds : F64
+  unpriced_operations : F64
+  fused_multiply_adds : F64
+  issue_excess : F64
+  shuffles : F64
+  global_reductions : F64
+  partial_reductions : F64
+  whole_reductions : F64
+  pair_reductions : F64
+  quad_reductions : F64
+  bulk_reductions : F64
+  control : F64
+  chains : alloc.vec.Vec work.Chain
+
+/-- [rime_facts::work::Rates]
+    Source: 'crates/rime-facts/src/work.rs', lines 650:0-671:1
+    Visibility: public -/
+structure work.Rates where
+  tensor : Option F64
+  tf32 : Option F64
+  eight : Option F64
+  nvfp4 : Option F64
+  nvfp4_k96 : Option F64
+  cuda : Option F64
+  special : Option F64
+  shared : Option F64
+  kept : Option F64
+  integer : Option F64
+  multiply_adds : Option F64
+  device : Option F64
+  l2 : Option F64
+  reductions : Option F64
+  partial_reductions : F64
+  whole_reductions : F64
+  pair_reductions : Option F64
+  bulk_reductions : Option F64
+  issue : Option F64
+  fused : Option F64
+
+/-- [rime_facts::work::UnitSeconds]
+    Source: 'crates/rime-facts/src/work.rs', lines 818:0-828:1
+    Visibility: public -/
+structure work.UnitSeconds where
+  tensor : F64
+  cuda : F64
+  special : F64
+  on_chip : F64
+  device : F64
+  integer : F64
+  reductions : F64
+  issue : F64
+  unpriced : F64
+
+/-- [rime_facts::work::Latencies]
+    Source: 'crates/rime-facts/src/work.rs', lines 992:0-1007:1 -/
+structure work.Latencies where
+  step : F64
+  fixed : F64
+  per_column : F64
+  mma_fixed : F64
+  mma_per_column : F64
+  fence : F64
+  per_fenced : F64
+  stored : F64
+  per_stored : F64
+  reduced : F64
+  per_reduced : F64
+  barrier : F64
+  copied : F64
+  per_byte : F64
+
+/-- [rime_facts::work::Serial]
+    Source: 'crates/rime-facts/src/work.rs', lines 1233:0-1236:1
+    Visibility: public -/
+structure work.Serial where
+  consumers : Std.I64
+  ahead : F64
+
+/-- [rime_facts::work::ResidentWave]
+    Source: 'crates/rime-facts/src/work.rs', lines 1258:0-1270:1 -/
+structure work.ResidentWave where
+  per_program : work.Work
+  «at» : work.Rates
+  target : catalog.TargetSpec
+  share : F64
+  warps : F64
+  turns : Bool
+  throughput : F64
+  taken : F64
+  chain : F64
+  exposed : F64
+  lone : F64
+
+/-- [rime_facts::work::FusedSchedule]
+    Source: 'crates/rime-facts/src/work.rs', lines 1383:0-1385:1
+    Visibility: public -/
+structure work.FusedSchedule where
+  facts : catalog.TargetSpec
+
+/-- [rime_facts::work::WalkSchedule]
+    Source: 'crates/rime-facts/src/work.rs', lines 1428:0-1430:1
+    Visibility: public -/
+structure work.WalkSchedule where
+  facts : catalog.TargetSpec
 
 end rime_facts

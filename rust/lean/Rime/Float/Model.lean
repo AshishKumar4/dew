@@ -96,6 +96,8 @@ def ofFields (s : Bool) (e t : ℕ) : IEEEFloat f :=
   ⟨BitVec.ofNat _ ((if s then 2 ^ (f.e + f.m) else 0) + e % 2 ^ f.e * 2 ^ f.m + t % 2 ^ f.m)⟩
 
 def zero (s : Bool) : IEEEFloat f := ofFields s 0 0
+
+instance : Inhabited (IEEEFloat f) := ⟨zero false⟩
 def inf (s : Bool) : IEEEFloat f := ofFields s f.top 0
 
 /-- The quiet NaN, which stands for every NaN. -/

@@ -22,6 +22,13 @@ set_option maxHeartbeats 1000000
 set_option maxRecDepth 2048
 open rime_facts
 
+/-- [core::convert::num::{impl core::convert::From<u32> for f64}::from]:
+    Source: '/rustc/library/core/src/convert/num.rs', lines 151:12-151:42; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 242:0-242:83
+    Name pattern: [core::convert::num::{core::convert::From<f64, u32>}::from]
+    Visibility: public -/
+@[rust_fun "core::convert::num::{core::convert::From<f64, u32>}::from"]
+axiom F64.Insts.CoreConvertFromU32.from : Std.U32 → Result F64
+
 /-- [core::convert::num::{impl core::convert::From<core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>> for core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::from]:
     Source: '/rustc/library/core/src/convert/num.rs', lines 595:12-595:51; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 613:0-613:46
     Name pattern: [core::convert::num::{core::convert::From<core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>, core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>>}::from]
@@ -34,6 +41,27 @@ axiom
   core.num.nonzero.NonZero Std.U32 core.num.niche_types.NonZeroU32Inner →
     Result (core.num.nonzero.NonZero Std.U64
     core.num.niche_types.NonZeroU64Inner)
+
+/-- [core::default::{impl core::default::Default for f64}::default]:
+    Source: '/rustc/library/core/src/default.rs', lines 157:12-157:30; this code is generated from a macro invocation at: '/rustc/library/core/src/default.rs', lines 185:0-185:67
+    Name pattern: [core::default::{core::default::Default<f64>}::default]
+    Visibility: public -/
+@[rust_fun "core::default::{core::default::Default<f64>}::default"]
+axiom F64.Insts.CoreDefaultDefault.default : Result F64
+
+/-- [core::f64::{f64}::INFINITY]
+    Source: '/rustc/library/core/src/num/float_macros.rs', lines 156:4-156:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
+    Name pattern: [core::f64::{f64}::INFINITY]
+    Visibility: public -/
+@[rust_const "core::f64::{f64}::INFINITY"]
+axiom core.f64.F64.INFINITY : Result F64
+
+/-- [core::f64::{f64}::NEG_INFINITY]
+    Source: '/rustc/library/core/src/num/float_macros.rs', lines 159:4-159:32; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
+    Name pattern: [core::f64::{f64}::NEG_INFINITY]
+    Visibility: public -/
+@[rust_const "core::f64::{f64}::NEG_INFINITY"]
+axiom core.f64.F64.NEG_INFINITY : Result F64
 
 /-- [core::num::{i64}::saturating_mul]:
     Source: '/rustc/library/core/src/num/int_macros.rs', lines 2224:8-2224:60; this code is generated from a macro invocation at: '/rustc/library/core/src/num/mod.rs', lines 462:4-481:5
@@ -48,6 +76,17 @@ axiom core.num.I64.saturating_mul : Std.I64 → Std.I64 → Result Std.I64
     Visibility: public -/
 @[rust_fun "core::num::{i64}::unsigned_abs"]
 axiom core.num.I64.unsigned_abs : Std.I64 → Result Std.U64
+
+/-- [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU32Inner}::clone]:
+    Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
+    Name pattern: [core::num::niche_types::{core::clone::Clone<core::num::niche_types::NonZeroU32Inner>}::clone]
+    Visibility: public -/
+@[rust_fun
+  "core::num::niche_types::{core::clone::Clone<core::num::niche_types::NonZeroU32Inner>}::clone"]
+axiom core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone
+  :
+  core.num.niche_types.NonZeroU32Inner → Result
+    core.num.niche_types.NonZeroU32Inner
 
 /-- [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU64Inner}::clone]:
     Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
@@ -106,4 +145,145 @@ axiom core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add
   core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner →
     Std.U64 → Result (core.num.nonzero.NonZero Std.U64
     core.num.niche_types.NonZeroU64Inner)
+
+/-- [core::option::{core::option::Option<T>}::or]:
+    Source: '/rustc/library/core/src/option.rs', lines 1619:4-1621:28
+    Name pattern: [core::option::{core::option::Option<@T>}::or]
+    Visibility: public -/
+@[rust_fun "core::option::{core::option::Option<@T>}::or"]
+axiom core.option.Option.or
+  {T : Type _} : Option T → Option T → Result (Option T)
+
+/-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
+    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42
+    Name pattern: [alloc::vec::{alloc::vec::Vec<@T>}::truncate]
+    Visibility: public -/
+@[rust_fun "alloc::vec::{alloc::vec::Vec<@T>}::truncate"]
+axiom alloc.vec.Vec.truncate
+  {T : Type _} (A : Type _) :
+  alloc.vec.Vec T → Std.Usize → Result (alloc.vec.Vec T)
+
+/-- [alloc::vec::{impl core::default::Default for alloc::vec::Vec<T>}::default]:
+    Source: '/rustc/library/alloc/src/vec/mod.rs', lines 4616:4-4616:26
+    Name pattern: [alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default]
+    Visibility: public -/
+@[rust_fun
+  "alloc::vec::{core::default::Default<alloc::vec::Vec<@T>>}::default"]
+axiom alloc.vec.Vec.Insts.CoreDefaultDefault.default
+  (T : Type _) : Result (alloc.vec.Vec T)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::is_tpu]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 260:4-262:5
+    Visibility: public -/
+axiom catalog.TargetSpec.is_tpu : catalog.TargetSpec → Result Bool
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::architecture]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 264:4-266:5
+    Visibility: public -/
+axiom catalog.TargetSpec.architecture
+  : catalog.TargetSpec → Result catalog.Architecture
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::bf16_peak]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 283:4-285:5
+    Visibility: public -/
+axiom catalog.TargetSpec.bf16_peak : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fp8_peak]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 287:4-289:5
+    Visibility: public -/
+axiom catalog.TargetSpec.fp8_peak : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::clocks]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 299:4-301:5
+    Visibility: public -/
+axiom catalog.TargetSpec.clocks : catalog.TargetSpec → Result catalog.Clocked
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::memory_rate]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 303:4-307:5
+    Visibility: public -/
+axiom catalog.TargetSpec.memory_rate
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::loaded_clock_hz]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 309:4-311:5
+    Visibility: public -/
+axiom catalog.TargetSpec.loaded_clock_hz
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::step_seconds]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 313:4-315:5
+    Visibility: public -/
+axiom catalog.TargetSpec.step_seconds
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::kernel_step_seconds]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 317:4-319:5
+    Visibility: public -/
+axiom catalog.TargetSpec.kernel_step_seconds
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::product_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 321:4-323:5
+    Visibility: public -/
+axiom catalog.TargetSpec.product_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::mma_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 325:4-327:5
+    Visibility: public -/
+axiom catalog.TargetSpec.mma_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::store_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 329:4-331:5
+    Visibility: public -/
+axiom catalog.TargetSpec.store_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::store_reduce_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 333:4-335:5
+    Visibility: public -/
+axiom catalog.TargetSpec.store_reduce_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fence_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 341:4-343:5
+    Visibility: public -/
+axiom catalog.TargetSpec.fence_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::barrier_seconds]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 345:4-347:5
+    Visibility: public -/
+axiom catalog.TargetSpec.barrier_seconds
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::l2_rate]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 349:4-351:5
+    Visibility: public -/
+axiom catalog.TargetSpec.l2_rate : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::copy_latency]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 353:4-357:5
+    Visibility: public -/
+axiom catalog.TargetSpec.copy_latency
+  : catalog.TargetSpec → Result (Option (F64 × F64))
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::fixed_seconds]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 359:4-361:5
+    Visibility: public -/
+axiom catalog.TargetSpec.fixed_seconds
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::launch_seconds]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 363:4-365:5
+    Visibility: public -/
+axiom catalog.TargetSpec.launch_seconds
+  : catalog.TargetSpec → Result (Option F64)
+
+/-- [rime_facts::catalog::{rime_facts::catalog::TargetSpec}::tensor_rate]:
+    Source: 'crates/rime-facts/src/catalog.rs', lines 408:4-418:5
+    Visibility: public -/
+axiom catalog.TargetSpec.tensor_rate
+  : catalog.TargetSpec → Str → Result (Option F64)
 
