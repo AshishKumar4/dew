@@ -1553,7 +1553,7 @@ class _Passes:
         self.exits_apart = first_exit_apart(loop) and not self.decode
         self.exiting = loop.exiting and not self.exits_apart
         # A pass recomputed whole whatever the rung, its spans' endpoints kept (`spanned.recomputed_pass`).
-        self.run_block = (recomputed_pass(self.pass_block) if loop.remat and not self.decode
+        self.run_block = (recomputed_pass(self.pass_block, model) if loop.remat and not self.decode
                           else self.pass_block)
         self.exit_states = (self.exiting and loop.exit_threshold is not None
                             and not model.is_mutable_collection(EXITS))
@@ -2347,7 +2347,7 @@ class _Passes:
 
         # A skipped pass hands its carry on: its exits' row as `exit_buffers` wrote it, its taps as is.
         skip, held = (lambda module, carry: carry), (lambda module, carry: ran(module, carry, held=True))
-        run, held = (recomputed_pass(ran), recomputed_pass(held)) if self.loop.remat else (ran, held)
+        run, held = (recomputed_pass(each, self.model) if self.loop.remat else each for each in (ran, held))
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(
             counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)

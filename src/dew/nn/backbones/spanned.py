@@ -36,7 +36,7 @@ from ..derivatives import Realization, Statement, bind
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..sharding import scanned_run, stored_at, with_stacked_axes, with_unstacked_axes
-from .decoder_block import local_period_remat, scanned_remat
+from .decoder_block import RematPolicy, local_period_remat, scanned_remat
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -51,11 +51,13 @@ in the trace's key and read by no kernel's price (`_cache.outside_pricing`), as
 `decoder_block._SCANNED_REMAT`."""
 
 
-def recomputed_pass[**Given, Value](function: Callable[Given, Value]) -> Callable[Given, Value]:
+def recomputed_pass[**Given, Value](function: Callable[Given, Value],
+                                    model: nn.Module | None = None) -> Callable[Given, Value]:
     """A loop's pass `function` (a Flax module function) checkpointed whole whatever the rung
     (`fixed_remat`), its backward recomputing it but for its spans' endpoints and sows
-    (`SPANNED_ENDPOINTS`), which it keeps: a pass kept nothing, and its backward ran every span's sub-blocks
-    forward once more before each span's reverse recomputed them a sub-block at a time."""
+    (`SPANNED_ENDPOINTS`), which it keeps, in pinned host memory where `model`'s rung offloads residuals
+    (`offloads`), on the device otherwise: a pass kept nothing, and its backward ran every span's
+    sub-blocks forward once more before each span's reverse recomputed them a sub-block at a time."""
     @functools.wraps(function)
     def recomputed(*args: Given.args, **kwargs: Given.kwargs) -> Value:
         token = _RECOMPUTED.set(True)
@@ -64,8 +66,20 @@ def recomputed_pass[**Given, Value](function: Callable[Given, Value]) -> Callabl
         finally:
             _RECOMPUTED.reset(token)
 
-    kept = jax.checkpoint_policies.save_only_these_names(SPANNED_ENDPOINTS)
+    kept = (jax.checkpoint_policies.save_and_offload_only_these_names(
+                names_which_can_be_saved=(), names_which_can_be_offloaded=(SPANNED_ENDPOINTS,),
+                offload_src="device", offload_dst="pinned_host")
+            if model is not None and offloads(model)
+            else jax.checkpoint_policies.save_only_these_names(SPANNED_ENDPOINTS))
     return nn.remat(fixed_remat(recomputed), policy=kept)
+
+
+def offloads(model: nn.Module) -> bool:
+    """Whether `model`'s rung offloads residuals to the host (`RematPolicy.offload`; a DiT's or a fallback's
+    remat choice names none), so a pass its loop recomputes offloads its spans' endpoints too
+    (`recomputed_pass`)."""
+    remat = getattr(model, "remat", None)
+    return isinstance(remat, RematPolicy) and bool(remat.offload)
 
 
 def in_recomputed_pass() -> bool:
@@ -295,4 +309,4 @@ def _zeros[T](operand: T) -> T:
     return jax.tree.map(zero_from_primal, operand)
 
 
-__all__ = ["SPANNED_ENDPOINTS", "recomputed_pass", "spanned_run"]
+__all__ = ["SPANNED_ENDPOINTS", "in_recomputed_pass", "offloads", "recomputed_pass", "spanned_run"]
