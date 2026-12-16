@@ -11,13 +11,16 @@ own flags, before anything it imports loads jaxlib.
 
 import ctypes
 import dataclasses
+import functools
 import importlib.util
 import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 from dew import _environment, _xla_flags
 from dew._builds import CUDA_BUILDS, PACKAGE_INDEX, QUERY, listed_gpus, newest_build, runs_on
@@ -443,6 +446,49 @@ def cuda_builds() -> list[str]:
 def cuda_plugin() -> bool:
     """Whether JAX's CUDA plugin is installed, the one reader of XLA's GPU flags."""
     return bool(cuda_builds())
+
+
+_RELEASE = re.compile(r"\bV(\d+(?:\.\d+)+)\b")
+
+CUDA_ROOTS = ("CUDA_HOME", "CUDA_ROOT", "CUDA_PATH")
+"""The environment variables naming a CUDA toolkit's root, as JAX's CUDA directory reads them."""
+
+
+@functools.cache
+def nvdisasm() -> Path | None:
+    """NVIDIA's nvdisasm, which the SASS rules (`dew.nn.kernels.templates.sass`) and Rime's qualification
+    read a kernel's machine code through, found without JAX: the newest release among the NVIDIA wheels'
+    (`nvidia/*/bin`: the cu13 wheel's, `nvidia-cuda-nvdisasm`'s under cuda12, which the `ci` extra installs
+    in every lock the suite runs on), a CUDA toolkit's the environment names (`CUDA_ROOTS`) and the
+    PATH's, which reads every architecture an older one does (a host's older toolkit on the PATH reads no
+    Blackwell Ultra cubin), passing over one that states no release (logged); None where none is installed.
+    Where every one installed fails to state its release, the first's failure is raised."""
+    spec = importlib.util.find_spec("nvidia")
+    roots = [Path(root) for root in (spec.submodule_search_locations or ())] if spec else []
+    found = [*(tool for root in roots for tool in sorted(root.glob("*/bin/nvdisasm"))),
+             *(Path(os.environ[name]) / "bin" / "nvdisasm" for name in CUDA_ROOTS if os.environ.get(name)),
+             *([Path(path)] if (path := shutil.which("nvdisasm")) else [])]
+    released: dict[Path, tuple[int, ...]] = {}
+    failed: list[Exception] = []
+    for tool in dict.fromkeys(tool.resolve() for tool in found if tool.is_file()):
+        try:
+            released[tool] = _release(tool)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            _log.warning("the SASS rules pass over %s, which states no release: %s", tool, error)
+            failed.append(error)
+    if failed and not released:
+        raise failed[0]
+    return max(released, key=released.__getitem__, default=None)
+
+
+def _release(tool: Path) -> tuple[int, ...]:
+    """The CUDA release `tool` states itself of (`--version`'s `V13.4.92`); a ValueError where it runs
+    stating none."""
+    stated = subprocess.run([str(tool), "--version"], capture_output=True, text=True, timeout=60,
+                            check=True).stdout
+    if (release := _RELEASE.search(stated)) is None:
+        raise ValueError(f"{tool} --version states no CUDA release: {stated.strip()!r}")
+    return tuple(map(int, release[1].split(".")))
 
 
 def nvidia_gpus() -> tuple[str, tuple[int, int]] | None:
