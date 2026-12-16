@@ -995,8 +995,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             x = _updated_in_backward(run, x, attention_metadata=attention_metadata, remat=remat,
                                      first=first, period=len(run.specs) if periodic else 1)
         elif len(runs) == 1 and isinstance(x, jax.Array) and _spans_alone(
-                prior_bank, run, periodic=periodic, train=train, decode=decode, fetching=fetching, store=store,
-                inputs=inputs):
+                prior_bank, run, periodic=periodic, train=train, decode=decode, fetching=fetching,
+                store=store, inputs=inputs):
             # The pass's one run, each sub-block's endpoint held once for the reverse (`spanned.spanned_run`).
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
                                read_rows, attention_metadata=attention_metadata, first=first,
