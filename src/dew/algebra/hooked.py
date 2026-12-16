@@ -144,13 +144,12 @@ _FOUND: weakref.WeakKeyDictionary[jcore.Jaxpr, tuple[tuple[int, _Reached], ...]]
 it visits at every depth (`anchored`)."""
 
 
-def _held_pullback(equation: jcore.JaxprEqn, body) -> _Reached | None:
+def _held_pullback(equation: jcore.JaxprEqn, body: jcore.Jaxpr) -> _Reached | None:
     """A call (`equation`, of `body`) whose body runs one pullback stating its call with a hook (`_reached`,
     at any depth of such calls), its first result one of the body's results and read by nothing else of it:
     the call's, its first the call's result of it and its call the body's own with the pullback's hook
     (`_held_call`), a manual mesh's map's on each device's rows, each side split as the result's
     dimensions it spans are; None otherwise (a protected span's body, a checkpoint's: never reached)."""
-    body = getattr(body, "jaxpr", body)
     found = _FOUND.get(body)
     if found is None:
         found = _FOUND.setdefault(body, tuple((place, reached) for place, inner in enumerate(body.eqns)

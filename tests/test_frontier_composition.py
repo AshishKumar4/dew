@@ -181,16 +181,25 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
 
 def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
     """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
-    `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled (`traced_step`)."""
-    return traced_step(model, target, devices, mesh, length, lowered=True)
+    `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled (`_stepping`)."""
+    with _stepping(model, target, devices, mesh, length) as (step, operands):
+        return jax.jit(step).trace(*operands).lower()
 
 
-def traced_step(model, target: str, devices: int, mesh, length: int = SEQ, *, jit=jax.jit, lowered=False):
-    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, traced by
-    `jit` (`dew.jit`: through its compile point, the algebra pass's) for `devices` GPUs of `target` split as
-    `mesh` splits them, its parameters placed as a run's layout places them
-    (`test_each_..._explicit_region`'s contexts), under 'tensorfloat32'; lowered as their programs are
-    compiled where `lowered`."""
+def traced_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
+                jit=jax.jit) -> jax.stages.Traced:
+    """`model`'s training step (`_stepping`) traced by `jit` (`dew.jit`: through its compile point, the
+    algebra pass's)."""
+    with _stepping(model, target, devices, mesh, length) as (step, operands):
+        return jit(step).trace(*operands)
+
+
+@contextlib.contextmanager
+def _stepping(model, target: str, devices: int, mesh, length: int):
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, and its
+    operands, for `devices` GPUs of `target` split as `mesh` splits them, its parameters placed as a run's
+    layout places them (`test_each_..._explicit_region`'s contexts), under 'tensorfloat32', within the
+    contexts it is traced and lowered in."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
@@ -212,8 +221,7 @@ def traced_step(model, target: str, devices: int, mesh, length: int = SEQ, *, ji
 
     with (compiling_for(target, built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32")):
-        traced = jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids)
-        return traced.lower() if lowered else traced
+        yield jax.value_and_grad(loss), (tree["params"], rest, ids)
 
 
 def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
@@ -279,9 +287,9 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     `[t, streams, width]` cotangent its reverse would store is left to read it back (sm103's largest
     boundary row: an add and convert after each read norm's reverse); as `jax.jit` traces the step, each
     is."""
-    import dew
     from jax.extend.core import jaxprs_in_params
 
+    import dew
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.training import MeshSpec
 
