@@ -231,11 +231,11 @@ def _exchange_shard_of(project):
 @pytest.mark.parametrize("dispatch", ["exchange", "global"])
 def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(dispatch):
     """An expert dispatch on an Explicit expert axis, its tokens' rows split over it, summing each token's
-    slots after an initial term typed on no mesh (`ExpertMLP`'s `initial`, a mixture's shared experts'
-    output, here a value the call closes over): each token's output is its initial term plus its routes',
-    exactly (small integers through a squared ReLU), the term placed as the tokens are, where an exchange's
-    sum met it replicated beside the landed slots and the global dispatch's map refused it beside the
-    tokens."""
+    slots after an initial term (`ExpertMLP`'s `initial`, a mixture's shared experts' output), the term and
+    the routing's weights and indices values the call closes over, typed on no mesh: each token's output is
+    its initial term plus its routes', exactly (small integers through a squared ReLU), each operand placed
+    where the dispatch reads it (`sharding.resharded_as`), where an exchange's sum met the term replicated
+    beside the landed slots and the global dispatch's map refused an operand off the mesh."""
     from jax.sharding import PartitionSpec as P
 
     mesh = _exchange_mesh()
@@ -252,7 +252,8 @@ def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(d
         split = [jax.device_put(value, placed) for value in (x, weights, indices)]
         banks = jax.device_put(params, placed)
         alone = jax.jit(layer.apply)(banks, *split)
-        started = jax.jit(lambda banks, *given: layer.apply(banks, *given, initial=initial))(banks, *split)
+        started = jax.jit(lambda banks, x: layer.apply(banks, x, weights, indices, initial=initial))(
+            banks, split[0])
     np.testing.assert_array_equal(np.asarray(started), np.asarray(alone) + np.asarray(initial))
 
 

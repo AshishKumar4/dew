@@ -167,7 +167,9 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     the launches it runs on one device, each device's on its own rows, its streams' norm named its rows'
     axes and its read its up projection's narrowed product (`fusion._narrowed`) on each device's rows, where
     on the data axis the chosen norm refused its unnamed placement and the product's launch its split
-    operands (row 16782)."""
+    operands (row 16782): the launch reading the up projection's kernel writes the read itself, its streams'
+    mean of each device's own rows, where a map of the product alone hid the gating and mean past it from the
+    algebra pass and the launch wrote the projection's every column."""
     from flax import linen as nn
     from jax.sharding import PartitionSpec
     from kernel_compile import Expected, lowered_for
@@ -197,16 +199,25 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     specs = (variables, streams, jax.ShapeDtypeStruct((2, 8, width), jnp.bfloat16))
     rows = PartitionSpec("data")
 
-    def launches(placed: Expected | None) -> list[str]:
-        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped.
+    def launches(placed: Expected | None) -> tuple[list[str], set]:
+        # Each launch by its kernel's name, its digest (`__l...`, the launch's identity) dropped, and what
+        # the launches reading the up projection's kernel write.
         with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
               generation.chosen(rms_norm="pallas")):
             calls = kernel_calls(lowered_for(step, specs, "sm90", placed), unrun=True)
-        return sorted(call.name.split("__l")[0] for call in calls)
+        # The up projection's kernel, a grouped product's of one group where the template takes it so; what
+        # those launches write, each by its rows and width.
+        kernel = (model.hyper_connections.hc_lowrank, hc * width)
+        written = {(math.prod(shape[:-1]), shape[-1]) for call in calls
+                   if any(tuple(shape[-2:]) == kernel for shape, _ in call.signature[0])
+                   for shape, _ in call.signature[1] if shape}
+        return sorted(call.name.split("__l")[0] for call in calls), written
 
-    whole = launches(None)
+    whole, reads = launches(None)
     assert {"rms_norm_forward", "rms_norm_backward", "dew_gmm"} <= set(whole), whole
-    assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
+    assert (16, width) in reads, reads
+    split, shard_reads = launches(Expected((("data", 2),), (None, rows, rows), frozenset()))
+    assert split == whole and (8, width) in shard_reads, (split, shard_reads)
 
 
 def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():

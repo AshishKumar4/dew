@@ -9,6 +9,7 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 (`test_a_frontier_step_lowered_...`, `test_a_qsa_decoder_...`), and every mixer, expert dispatch and
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
+import collections
 import contextlib
 
 import jax
@@ -44,11 +45,12 @@ SHAPE = {"vocab_size": VOCAB, "emb_features": WIDTH, "num_heads": 4, "num_kv_hea
 
 def looped(block: tuple[int, int], *, gathered: bool) -> Loop:
     """Four passes of `block`, the first two backpropagated, their count spread over a run's steps, each
-    pass reading the earlier passes' residuals block by block (`ResidualReads`)."""
+    pass reading the earlier passes' residuals block by block (`ResidualReads`), its routers changing by
+    pass (`Loop.router_deltas`)."""
     reads = ResidualReads(block_size=4, read_at=TimeReads(knots=3, anchor_shift=True, shortcut=True),
                           adapter_rank=4, step_gate=True, memory_lanes=4)
     return Loop(4, layers=block, step_norm=False, backprop_steps=2, exits=False, sampler="spread",
-                rule=reads, gathered=gathered)
+                rule=reads, gathered=gathered, router_deltas=True)
 
 
 EXPERTS = Mixture(experts=4, top_k=2)
@@ -134,6 +136,46 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     same = jax.tree.map(lambda one, other: bool(np.array_equal(one, other)), *jax.device_get(
         (later.variables["params"], unbroken.variables["params"])))
     assert all(jax.tree.leaves(same))
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
+    """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
+    on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
+    (`spanned.spanned_run`): its routers' rows of change by pass (`Loop.router_deltas`) among them, which a
+    reverse recomputing its sub-blocks outside the pass's router weights left at zero."""
+    from flax.traverse_util import flatten_dict
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.objectives.base import Step
+    from dew.objectives.lm import IndexerTraining, LMObjective
+    from dew.training import Layout, MeshSpec
+
+    model = frontier(1, 1, 1)
+    # Its indexers trained as a run trains them past their warm-up, by their selections' own loss.
+    objective = LMObjective(model, SEQ, indexer=IndexerTraining("sparse"))
+    batch = token_rows(VOCAB, ROWS, SEQ + 1)
+    drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
+    mesh = MeshSpec(fsdp=8).build()
+    whole = NamedSharding(mesh, P())
+    variables, batch = jax.device_put((nn.unbox(drawn), batch), whole)
+    rest = {name: tree for name, tree in variables.items() if name != "params"}
+    step = Step(step=jnp.int32(0), key=jax.random.key(1), ema=None)
+
+    def loss(params):
+        return objective.loss({**rest, "params": params}, batch, step)[0].mean()[0]
+
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
+          placing(Layout(min_shard=1))):
+        gradients = flatten_dict(jax.device_get(jax.jit(jax.grad(loss))(variables["params"])))
+    # Each leaf by its name below its layer, counted over the layers holding it.
+    unmoved = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items() if not np.any(leaf))
+    infinite = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
+                                   if not np.isfinite(leaf).all())
+    assert any(path[-1] == "pass_delta" for path in gradients), sorted(gradients)
+    assert not unmoved and not infinite, (unmoved, infinite)
 
 
 @pytest.mark.mesh(devices=8)
