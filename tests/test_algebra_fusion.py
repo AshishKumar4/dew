@@ -1270,15 +1270,18 @@ def _hooked_launch(calls: list):
     """A launch stating its own pullback and that pullback with a hook on its first result (a norm's dx before
     its store, `Realization.hooked`), the hook run over the whole result, each side spread over it by its
     dimensions as a launch spreads a side's tile, each call's stored dtypes and sides' dimensions in
-    `calls`."""
+    `calls`. Its pullback reads its second operand only as its forward saved it, as a norm's reads its input's
+    type alone: the pass's pruning drops the operand from its span (`KernelGlue.read`)."""
     from dew.nn.derivatives import Realization, Statement, bind
 
+    def forward(x, w):
+        return x * w, (w,)
+
     def pulled(saved, operands, cotangent, live):
-        # Every operand read (the pass's pruning keeps the span as it was declared): x * w's own pullback.
-        del saved
-        x, w = operands
+        (kept,) = saved
+        x, _ = operands
         (arrived,) = jax.tree.leaves(cotangent)
-        found = {0: arrived * w, 1: arrived * x}
+        found = {0: arrived * kept, 1: arrived * x}
         return tuple(found[index] for index in live)
 
     def hooked(saved, operands, cotangent, live, *, hook, stored_as):
@@ -1290,7 +1293,8 @@ def _hooked_launch(calls: list):
         return tuple(out.astype(dtype) for out, dtype in zip(fused, stored_as, strict=True)), rest
 
     statement = Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w)
-    return bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, hooked=hooked))
+    return bind(statement, Realization(lambda x, w: x * w, launch=True, pulled=pulled, forward=forward,
+                                       hooked=hooked))
 
 
 def test_a_pullbacks_first_results_consumers_run_in_its_hook_at_the_compile_point():
