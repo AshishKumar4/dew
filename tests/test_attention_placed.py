@@ -479,19 +479,25 @@ def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpret
 
 
 @INTERPRETS
-@pytest.mark.parametrize("width", [128, 256])
-def test_a_blackwell_softcapped_training_backward_walks_tcgen05_and_holds_check_1_interpreted(width):
-    """A B200's softcapped training backward (Gemma 2's, Inkling's) derives tcgen05's role-placed walks, its
-    dQ queries first and its dK and dV keys first, not mma.sync's, and its forward and backward hold Check 1
-    interpreted over a causal call of two query heads a key head."""
+@pytest.mark.parametrize(("hooks", "width"), [("softcap", 128), ("softcap", 256), ("alibi", 128),
+                                              ("key-bias", 128), ("temperature", 128),
+                                              ("softcap-sinks-alibi", 128)])
+def test_a_blackwell_hooked_training_backward_walks_tcgen05_and_holds_check_1_interpreted(hooks, width):
+    """A B200's hooked training backward (a softcap, Gemma 2's and Inkling's; ALiBi's head slopes, BLOOM's; a
+    key's bias; a query's temperature) derives tcgen05's role-placed walks, its dQ queries first and its dK
+    and dV keys first, each reading its hook's parameters a part at a time and summing their slopes, not
+    mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two query heads a
+    key head."""
     from test_attention_mosaic_compile import _gated_backward
+    from test_attention_triton import SCORE_HOOKS
 
-    *_, derived = _gated_backward("sm100", width, accurate=False, hooks="softcap")
+    *_, derived = _gated_backward("sm100", width, accurate=False, hooks=hooks)
     assert (derived is not None and derived.family == "tcgen05.queries"
             and derived.dkv.family.startswith("tcgen05.keys")), derived
     spans = template.spans(256, 256, 1, **CALLS["causal"])
     _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, include_forward=True,
-                 width=width, score=("softcap",), pins=(None, None), target=generation.gpu_target("sm100"))
+                 width=width, score=SCORE_HOOKS[hooks], pins=(None, None),
+                 target=generation.gpu_target("sm100"))
 
 
 @INTERPRETS
@@ -929,7 +935,8 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("hooks", ["sinks", "softcap"])
+@pytest.mark.parametrize("hooks", [
+    "sinks", "softcap", "alibi", "key-bias", "temperature", "softcap-sinks-alibi"])
 @pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):

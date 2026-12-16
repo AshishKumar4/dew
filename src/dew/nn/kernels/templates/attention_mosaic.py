@@ -1723,11 +1723,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                       tiles: BackwardTiles, target: targets.GpuTarget) -> bool:
         """Check legality and TMEM fit for a role-placed (`placed.Tcgen05Walked`) backward launch."""
         query = ba.arguments["query"]
-        # Its operands 16-bit of one part (bf16: fp16's weights and cotangents two scaled parts, whose
-        # products no placed walk issues), a fused walk's dQ products a 64- or 128-row tile of its queries
-        # (tcgen05's M).
-        if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.score_kinds
-                or ba.arguments["drop"] is not None or self.per_span > 1 or config.staged_logits
+        # Its operands bf16's one part, a fused walk's dQ products a 64- or 128-row tile (tcgen05's M), its
+        # hook's parameters a head's, a query's or a key's, read a part at a time, key sums in one launch.
+        if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.per_span > 1
+                or (self.score_kinds and (config.outputs or any(kind in TILED for kind in self.score_kinds)))
+                or ba.arguments["drop"] is not None or config.staged_logits
                 or config.shared_keys or tiles.consumers != family.consumers
                 or (config.fused and (not family.holds_keys or tiles.block_q not in (64, 128)))):
             return False

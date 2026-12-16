@@ -552,9 +552,11 @@ def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
                  or (product.into == placed.COTANGENTS and placed.DK in kept))
 
 
-def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, carry, accumulators, *,
-                 masked: bool = True, tile: Callable | None = None):
-    """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices."""
+def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, index, slots, carry, accumulators,
+                 *, masked: bool = True, tile: Callable | None = None):
+    """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices, its
+    hook's parameters read a slice's queries at a time (`_score_params`), a key parameter's slopes summed in
+    `carry` (`_dkv_step`'s)."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
     # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
@@ -573,14 +575,19 @@ def _placed_step(walk: _Backward, rows_of, coords_of, dq_added, index, slots, ca
         s = family.read(scores, first=first, columns=part, layout=layout)
         dp = family.read(cotangents, first=first, columns=part, layout=layout) if keys else None
         coords = coords_of(q_first + first, shape=(tiles.block_k, part), read=read)
+        params = params_of(q_first + first, s)
         if dp is None:
             peak, total, *_ = rows_of(q_first + first, part)
-            _, alone, _, _ = _score_weights(walk, coords, (), s, peak, total, masked=masked)
+            _, alone, _, _ = _score_weights(walk, coords, params, s, peak, total, masked=masked)
             family.write_left(weights, mosaic.unscaled_part(algebra.value_parts(alone, weights.dtype)[0]),
                               first=first)
             continue
-        scored = _scores(walk, coords, (), s, dp, *rows_of(q_first + first, part), masked=masked)
-        (narrowed,), logits, _ = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype), one_part=False)
+        scored = _scores(walk, coords, params, s, dp, *rows_of(q_first + first, part), masked=masked)
+        (narrowed,), logits, pieces = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype),
+                                               one_part=False)
+        carry = tuple(total + piece for total, piece in zip(
+            carry, (piece for kind, piece in zip(walk.kinds, pieces, strict=True) if kind is Kind.KEY),
+            strict=True))
         if values:
             family.write_left(weights, mosaic.unscaled_part(narrowed), first=first)
         (cotangent,) = algebra.formed_parts(logits * walk.grad_scale, pulled.dtype, accurate=False, rows=True)
@@ -1460,22 +1467,23 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
     tile_refs, tile_stage, spans_of, drop_of, score_refs, k_smem, v_smem, dq_ref, fused_stages = refs
     family = walk.program.family
     row, head = place
-    if family.places_on_role:
-        coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
-                                      draw=None)
-        added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
-        return functools.partial(_placed_step, walk, statistics, coords_of, added, tile=tile)
-    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
-                                    query_first=query_first)
-    coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
-                                  draw=None if drop_of is None else drop_of.draw(row, head))
     # The key block's parameters held across the walk, read once (`held_params`), each query tile's of the
-    # queries' stream its step's, the consumer's queries of the slot (`_score_params`).
+    # queries' stream its step's, the consumer's queries of the slot (`_score_params`); a placed walk's
+    # stream none (`streams_operands`).
     block_k = walk.program.tiles.block_k
     params_of = functools.partial(
         _score_params, family, score_refs, walk.kinds, row, head, k_first=k_first, keys_first=True,
         held=held_params(family, score_refs, walk.kinds, row, head, k_first, block_k, along="queries"),
         streamed=riding(family, walk.kinds, "queries"), at=(0, part[0]))
+    if family.places_on_role:
+        coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
+                                      draw=None)
+        added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
+        return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added, tile=tile)
+    store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
+                                    query_first=query_first)
+    coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
+                                  draw=None if drop_of is None else drop_of.draw(row, head))
     def _adds(part, q_first):
         staged, out_stage = fused_stages
         family.staged(part, staged.at[index])

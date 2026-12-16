@@ -590,7 +590,12 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
             # unspilled within its 152 registers, which their fp32 count put at 168.
             carried += [(held, block_q // family.cluster, dtype)] * family.cluster
         ided = _ids_registers(family, part, ids) + (family.row_registers(held, jnp.int32) if ids else 0)
-        return resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4) + ided
+        # Its hook's parameters a part's (`attention_mosaic_dkv._placed_step`, `attention_mosaic_dq`'s): a
+        # key's and a query's vectors along its rows or its part's columns, a key's slopes summed in its rows.
+        hooked, vectors = (_hook_live(family, held, part, params, grads="queries") if dq else
+                           _hook_live(family, part, held, params, grads="keys", keys_first=True))
+        return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hooked) + ided
+                + vectors)
     logits = (block_q, block_k, jnp.float32)
     held, vectors = _hook_live(family, block_q, block_k, params, grads="queries" if dq else "keys")
     ided = _ids_registers(family, block_k, ids) + (family.row_registers(block_q, jnp.int32) if ids else 0)
