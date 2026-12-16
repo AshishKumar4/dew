@@ -549,9 +549,9 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
     once: each value from its making (an input or a value it captures, a hook's tile its launch made, from
     the start) to its last reader (an output to the end), an equation's operands and results both held while
     it runs. `delayed`, inputs made where first read (a launch's tile loaded at its first use,
-    `on_first_read`): each held from its first reader's equation, counted in that equation's peak, one no
-    equation reads never held. `weight`, each value's size in place of its bytes (a count of a prologue's
-    tiles, `hooks.held_tiles`)."""
+    `on_first_read`): each held from its first reader's equation, counted in that equation's peak; one no
+    equation reads held where the outputs are read if it is one of them (returned as it is), else never.
+    `weight`, each value's size in place of its bytes (a count of a prologue's tiles, `hooks.held_tiles`)."""
     last: dict[jcore.Var, int] = {}
     first: dict[jcore.Var, int] = {}
     for at, equation in enumerate(eqns):
@@ -572,7 +572,9 @@ def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: C
             if computed(value) and last.get(value) == at:
                 held.pop(value, None)
         held.update(made)
-    return peak
+    # A delayed input returned as it is, read by no equation: loaded where the outputs are read, beside them.
+    returned = {var for var in jaxpr.outvars if computed(var) and var in late and var not in first}
+    return max(peak, sum(held.values()) + sum(map(weight, returned)))
 
 
 def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None

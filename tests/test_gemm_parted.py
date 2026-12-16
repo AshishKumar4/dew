@@ -211,7 +211,8 @@ def test_a_parted_kernel_gradient_stored_through_an_epilogue_of_its_extent_holds
 def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
     """`hooks.held_tiles`, `programs.held_bytes` of a prologue's tiles with its side tiles read at their first
     use (`delayed`): eight ranges summed hold three tiles at once (the sum so far, the next range and its
-    widened value), where read from the start all eight are held beside the first one widened."""
+    widened value), where read from the start all eight are held beside the first one widened; a prologue
+    returning a side tile as it is (one range of two) holds that one, loaded as its output is read."""
     tiles = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),) * 8
     jaxpr = jax.make_jaxpr(stream_sum)(*tiles).jaxpr
 
@@ -220,6 +221,7 @@ def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
 
     late = held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:], weight=tiled)
     assert (held_tiles(stream_sum, tiles), late, held_bytes(jaxpr, jaxpr.eqns, weight=tiled)) == (3, 3, 9)
+    assert held_tiles(lambda first, side: side, tiles[:2]) == 1
 
 
 GATHERED = {"one bank": (8, (8,), True), "ragged banks": (200, SIZES, False)}
