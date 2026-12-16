@@ -371,6 +371,14 @@ def declared_objective(record: Mapping[str, object]) -> type[Objective]:
 
 
 @dataclass(frozen=True)
+class _StepPath:
+    """A leaf's path in a step's tree, carried as a leaf through the projections a read of it makes
+    (`SavedRun._placed_rows`)."""
+
+    path: KeyPath
+
+
+@dataclass(frozen=True)
 class SavedRun:
     """One checkpoint of a run, pinned, as every loader of a run reads it (a task's `from_run`,
     `Pretrained.from_run`, `Adapter.from_run`, `dew export`): its inference declaration, not the
@@ -542,8 +550,10 @@ class SavedRun:
 
         with Checkpoints(self.directory) as checkpoints:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
-        # Each leaf at the path the model holds it by, as `variables` hands it (`_as_built`).
-        return resolved.projected(lambda tree: self._as_built(self.objective.model_tree(tree)))
+            placed = self._placed_rows(checkpoints, resolved)
+        # Each leaf at the path the model holds it by, as `variables` hands it (`_as_built`), one whose rows a
+        # migration takes where the layout places the model's count of them.
+        return resolved.projected(lambda tree: self._as_built(self.objective.model_tree(tree), placed))
 
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
@@ -562,9 +572,40 @@ class SavedRun:
             variables = checkpoints.variables(
                 step=self.step, ema=False if objective.ema_is_reference else ema, mesh=mesh, layout=layout,
                 param_dtype=param_dtype, parameter_roots=parameter_roots, unread=self.unread, on_host=on_host)
-        return self._as_built(objective.model_tree(variables))
+            # Read in the step's geometry, each leaf whose rows a migration takes then placed where the layout
+            # places the model's count of them (`_placed_rows`).
+            placed = (None if on_host or not self._migration.rows else self._placed_rows(
+                checkpoints, checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)))
+        return self._as_built(objective.model_tree(variables), placed)
 
-    def _as_built(self, tree: Variables) -> Variables:
+    def _placed_rows(self, checkpoints: Checkpoints, resolved: HostPlacement) -> Variables | None:
+        """Where each leaf the step holds more rows of than the model (`_migration`) lands once its rows are
+        taken: derived by `resolved`'s layout on the rows the model holds, at the leaf's own path in the step
+        under the axes the step's modules boxed, apart from where the step's count of them was placed (row
+        17320); None where the step holds none such, or `resolved` resolves over the tree it is handed."""
+        from flax.traverse_util import unflatten_dict
+
+        from dew.checkpoints._packed import _names
+        from dew.distributed.placement import Layout
+        from dew.nn import sharding
+
+        rows, mesh = self._migration.rows, resolved.mesh
+        if not rows or mesh is None or resolved.shardings is None:
+            return None
+        layout = Layout() if resolved.layout is None else resolved.layout
+        stored = checkpoints.stored(self.step)["variables"]
+        # Each model leaf beside its path in the step, both as the model holds them.
+        shapes = jax.tree_util.tree_flatten_with_path(self._as_built(self.objective.model_tree(stored)))[0]
+        where = jax.tree.leaves(self._as_built(self.objective.model_tree(
+            jax.tree_util.tree_map_with_path(lambda path, _: _StepPath(path), stored))))
+        placed = {}
+        with sharding.boxed(checkpoints.boxed_axes(self.step)):
+            for (path, shape), at in zip(shapes, where, strict=True):
+                if (names := _names(path)) in rows:
+                    placed[names] = NamedSharding(mesh, layout.leaf_spec(mesh, at.path, shape))
+        return unflatten_dict(placed)
+
+    def _as_built(self, tree: Variables, placed: Variables | None = None) -> Variables:
         """`tree`, the model's part of the step as the step holds it (its variables, their shapes or their
         placement, `variables`, `stored`, `placement`), as the run's model holds it (`_migration`): a step an
         earlier Dew wrote holds a loop memory's tables under their earlier names and a message clock's with a
@@ -572,7 +613,7 @@ class SavedRun:
         (rows 17204, 17181)."""
         from dew.checkpoints._legacy import migrated
 
-        return migrated(tree, self._migration)
+        return migrated(tree, self._migration, placed)
 
     @functools.cached_property
     def _migration(self) -> Migration:

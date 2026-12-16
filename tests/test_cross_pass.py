@@ -744,12 +744,17 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
                                           err_msg=jax.tree_util.keystr(path))
 
 
+@pytest.mark.mesh(devices=3)
 def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows(tmp_path):
-    """A saved run (`SavedRun`) of a loop passing messages on a clock of five knots whose step a Dew before
-    row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>` of
-    every knot, its merges' clocks and core read's queries and biases a row a knot) reads its model's
-    variables, placed and on the host alike, as its model holds them, each table the rows some count reaches,
-    so the decoder it rebuilds applies to them (row 17181's review: neither migration read it alone)."""
+    """A run of a loop passing messages on a clock of nine knots, keeping a device average, whose step a Dew
+    before row 17119 wrote (`_every_knot`: its memory's tables `beta_bias_<knot>` and `mix_bias_<knot>_<lane>`
+    of every knot, its merges' clocks and core read's queries and biases a row a knot, the average's as byte
+    planes of their differences from the weights) resumes, its weights, moments and average each the rows
+    some count reaches (row 17315: the average's planes were read as its knots); and its saved run
+    (`SavedRun`) reads its model's variables, live and averaged, on the host and placed over three devices
+    by a layout that splits a table of nine rows and none of five, directly and through its placement of a
+    host copy, each as its model holds it, so the decoder it rebuilds applies to them (rows 17181, 17320:
+    the five rows a table keeps were placed as its nine were)."""
     import optax
 
     from dew.checkpoints import Checkpoints
@@ -757,10 +762,10 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     from dew.data.compile import compile
     from dew.inference.tasks import SavedRun
     from dew.objectives.lm import LMObjective
-    from dew.training import MeshSpec, Trainer
+    from dew.training import Layout, MeshSpec, Trainer
 
-    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
-    model = decoder("attention", steps=5, messages=spec)
+    spec = dataclasses.replace(CLOCKED, read_at=TimeReads(9))
+    model = decoder("attention", steps=9, messages=spec)
     rows = [{"text": (np.arange(13, dtype=np.int32) + index) % VOCAB} for index in range(16)]
     data = compile(Memory(rows).repeat().batch(8), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
@@ -768,23 +773,35 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     class Earlier(Checkpoints):
         # Its steps written as the Dew before row 17119 wrote them.
         def save(self, step, state, *args, **kwargs):
-            return super().save(step, _every_knot(state, spec.clock_rows, 5, renamed=False), *args, **kwargs)
+            return super().save(step, _every_knot(state, spec.clock_rows, 9, renamed=False), *args, **kwargs)
 
     directory = str(tmp_path / "run")
-    state = Trainer(LMObjective(model, seq_len=12), optax.sgd(0.1), key=0,
-                    checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
-        data, steps=1, checkpoint_every=1, log_every=100)
-    saved = SavedRun.pinned(directory)
-    want = dict(jax.tree_util.tree_leaves_with_path(state.variables["params"]))
-    ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
-    for on_host in (False, True):
-        read = saved.variables(ema=False, on_host=on_host)
-        got = dict(jax.tree_util.tree_leaves_with_path(read["params"]))
-        assert got.keys() == want.keys(), sorted(map(jax.tree_util.keystr, got.keys() ^ want.keys()))
-        for path, leaf in want.items():
+    state = Trainer(LMObjective(model, seq_len=12, ema_decay=0.5), optax.sgd(0.1), key=0,
+                    checkpoints=Earlier(directory, keep=1),
+                    mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(data, steps=1, checkpoint_every=1,
+                                                                       log_every=100)
+
+    def assert_read(read, want, where: str) -> None:
+        got, wanted = (dict(jax.tree_util.tree_leaves_with_path(tree)) for tree in (read, want))
+        assert got.keys() == wanted.keys(), (where,
+                                             sorted(map(jax.tree_util.keystr, got.keys() ^ wanted.keys())))
+        for path, leaf in wanted.items():
             np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
-                                          err_msg=jax.tree_util.keystr(path))
-        assert np.isfinite(np.asarray(model.apply(read, ids))).all()
+                                          err_msg=f"{where} {jax.tree_util.keystr(path)}")
+
+    with Checkpoints(directory) as checkpoints:
+        resumed, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
+    for field in ("variables", "opt_state", "ema"):
+        assert_read(getattr(resumed, field), getattr(state, field), f"resumed {field}")
+    saved = SavedRun.pinned(directory)
+    mesh, layout = MeshSpec(fsdp=3), Layout(min_shard=1, tolerance=1.0)
+    ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
+    for ema, want in ((False, state.variables), (True, state.averaged)):
+        host = saved.variables(ema=ema, on_host=True)
+        for read, where in ((host, "host"), (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed"),
+                            (saved.placement(mesh=mesh, layout=layout).place(host), "placed from the host")):
+            assert_read(read["params"], want["params"], f"{where}, ema={ema}")
+            assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
 
 
 @pytest.mark.parametrize("knots", [2, 3, 5, 8, 9])

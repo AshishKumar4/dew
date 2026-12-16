@@ -71,40 +71,56 @@ def migration(template, stored) -> Migration:
 
 def asked(tree, held: Migration):
     """`tree` (a read's template) as the step holds it (`migration`): each leaf stacked over more rows there
-    asked in the step's shape, placed as the template places it, and each mapping keyed by the step's
+    asked in the step's shape, placed as the template places it but whole along its rows (`row_free`),
+    which a template's placement of fewer rows need not divide, and each mapping keyed by the step's
     names."""
     def widened(path, leaf):
         found = held.rows.get(_names(path))
         if found is None:
             return leaf
-        placed = getattr(leaf, "sharding", None)
-        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype, sharding=placed)
+        return jax.ShapeDtypeStruct((found[1], *leaf.shape[1:]), leaf.dtype,
+                                    sharding=row_free(getattr(leaf, "sharding", None)))
 
     return _rekeyed(jax.tree_util.tree_map_with_path(widened, tree) if held.rows else tree, held.renames)
 
 
-def migrated(tree, held: Migration):
+def migrated(tree, held: Migration, placed=None):
     """`tree`, read as the step holds it, as the template holds it (`migration`): each mapping keyed by the
     template's names, the keys holding none of its leaves left out, and each stacked leaf its rows the
-    template keeps, placed as it was read."""
+    template keeps, placed where `placed` (a tree as the template holds it: shardings, or leaves holding
+    one) places the template's leaf, its placement derived on the rows the template holds and not on the
+    step's (rows 17181, 17320), else whole along its rows (`row_free`): a device array put there, a shape
+    or a placement's leaf carrying it, a host array's rows taken."""
     back = {path: {stored: own for own, stored in names.items()} for path, names in held.renames.items()}
     named = _rekeyed(tree, back, dropped=held.dropped)
     if not held.rows:
         return named
+    targets = {} if placed is None else {_names(path): getattr(leaf, "sharding", leaf) for path, leaf
+                                         in jax.tree_util.tree_flatten_with_path(placed)[0]}
 
     def kept(path, leaf):
         found = held.rows.get(_names(path))
-        if found is None:
-            return leaf
+        if found is None or isinstance(leaf, np.ndarray):
+            return leaf if found is None else np.take(leaf, np.asarray(found[0]), axis=0)
         rows = np.asarray(found[0])
+        target = targets.get(_names(path)) or row_free(getattr(leaf, "sharding", leaf))
         if isinstance(leaf, jax.ShapeDtypeStruct):
-            return jax.ShapeDtypeStruct((len(rows), *leaf.shape[1:]), leaf.dtype, sharding=leaf.sharding)
+            return jax.ShapeDtypeStruct((len(rows), *leaf.shape[1:]), leaf.dtype, sharding=target)
         if isinstance(leaf, jax.Array):
-            return jax.device_put(jnp.take(leaf, rows, axis=0), leaf.sharding)
-        # A host array's rows taken; a placement's leaf places any count of rows alike.
-        return np.take(leaf, rows, axis=0) if isinstance(leaf, np.ndarray) else leaf
+            return jax.device_put(jnp.take(leaf, rows, axis=0), target)
+        return target
 
     return jax.tree_util.tree_map_with_path(kept, named)
+
+
+def row_free(placement):
+    """`placement` (a sharding, or None) whole along its leaf's first axis, its other axes placed as it
+    places them: a leaf whose rows a migration takes (`migrated`) read in the step's count of them, which
+    no placement of the template's count need divide, and none derived for its own."""
+    if not isinstance(placement, jax.sharding.NamedSharding) or not placement.spec:
+        return placement
+    return jax.sharding.NamedSharding(placement.mesh, jax.sharding.PartitionSpec(None, *placement.spec[1:]),
+                                      memory_kind=placement.memory_kind)
 
 
 def asked_fields(fields: dict, held: Migration) -> dict:
@@ -112,10 +128,11 @@ def asked_fields(fields: dict, held: Migration) -> dict:
     return {name: asked(tree, _below(held, name)) for name, tree in fields.items()}
 
 
-def migrated_fields(fields: dict, held: Migration) -> dict:
+def migrated_fields(fields: dict, held: Migration, placed: dict | None = None) -> dict:
     """`fields` (a restore's tree, by state field), read as the step holds each, as the template holds it
-    (`migrated`)."""
-    return {name: migrated(tree, _below(held, name)) for name, tree in fields.items()}
+    (`migrated`), each compacted leaf where `placed` (the template, by state field) places it."""
+    return {name: migrated(tree, _below(held, name), None if placed is None else placed.get(name))
+            for name, tree in fields.items()}
 
 
 def holds_legacy(tree) -> bool:

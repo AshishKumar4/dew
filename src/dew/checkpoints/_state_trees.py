@@ -373,6 +373,16 @@ def _ema_deltas(metadata: _StepFacts) -> dict[TreePath, dict[jax.tree_util.KeyPa
     return deltas
 
 
+def _logical_averages(tree, deltas: Mapping[TreePath, Mapping[jax.tree_util.KeyPath, jax.ShapeDtypeStruct]]):
+    """`tree` (a step's shapes, or Orbax's metadata of it) with each leaf an average stores as byte planes
+    (`_ema_deltas`) the shape and dtype of the weight it holds the difference from, its own: what a reader of
+    the leaves themselves (`SavedRun.stored`, a migration's derivation, row 17315) reads, not their planes."""
+    for path, held in deltas.items():
+        tree = _with(tree, path, jax.tree_util.tree_map_with_path(
+            lambda keys, leaf, held=held: held.get(keys, leaf), dict(_at(tree, path))))
+    return tree
+
+
 @runtime_checkable
 class _MetadataTree(Protocol):
     """The state tree exposed by Orbax's PyTree metadata wrapper."""

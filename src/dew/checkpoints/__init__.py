@@ -134,6 +134,7 @@ from dew.checkpoints._state_trees import (
     _from_delta_planes,
     _held_apart,
     _item_metadata,
+    _logical_averages,
     _named,
     _plane_template,
     _profile_record,
@@ -619,6 +620,15 @@ def _host_fields(fields, *, local: bool) -> tuple[dict, dict]:
     template = stored_shapes(fields)
     host = _host_read(from_local=local)
     return template, jax.tree.map(lambda _: host, template)
+
+
+def _fields_of(template, fields: Mapping[str, object]) -> dict | None:
+    """`template`'s tree of each of `fields`' names (a restore's template: a mapping of state fields or a
+    state holding them), None without a template."""
+    if template is None:
+        return None
+    return {name: template.get(name) if isinstance(template, Mapping) else getattr(template, name, None)
+            for name in fields}
 
 
 def _filled(template, restored: dict, step: int):
@@ -1704,7 +1714,7 @@ class Checkpoints:
                 if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
-                values[name] = migrated(tree, legacy)
+                values[name] = migrated(tree, legacy, None if templates is None else templates.get(name))
         return values
 
     def profile_steps(self) -> list[int]:
@@ -1879,7 +1889,7 @@ class Checkpoints:
         """The rung the step trained on, or None for a state saved outside `fit`."""
         return saved_under(self, step, "rung")
 
-    def _boxed(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
+    def boxed_axes(self, step: int | str | None = None) -> dict[tuple[str, ...], LogicalAxes]:
         """The axes the model at `step` boxed on its own parameters, as `save`
         recorded them; a checkpoint saved without them has none."""
         resolved = self.pinned(step)
@@ -1963,7 +1973,7 @@ class Checkpoints:
     def _read_placement(self, step: int, template: Mapping[str, Variables], mesh, layout,
                         kept: Variables | None = None) -> dict[str, Variables]:
         """Each tree of a read's `template` (`variables`') placed onto `layout` over `mesh` under the axes the
-        step's modules boxed (`_boxed`), at the step's own paths and collections, its frozen collection a
+        step's modules boxed (`boxed_axes`), at the step's own paths and collections, its frozen collection a
         layer's row at a time, as the layout places a CPU-owned run's banked one (`spread`), each row of a
         bank where its first layer's places the bank (`banked_placement`) and a restored bank's rows land
         (`placed_rows`), the variables' placement checked (`Layout.check`) over the leaves of them `kept`
@@ -1976,7 +1986,7 @@ class Checkpoints:
         rows = template if frozen is None else {
             **template, "variables": {**template["variables"], FROZEN: spread(frozen, shape_rows)}}
         checked = rows["variables"] if kept is None else narrowed(rows["variables"], kept)
-        with sharding.boxed(self._boxed(step)):
+        with sharding.boxed(self.boxed_axes(step)):
             placement = {name: layout.shardings(mesh, tree) for name, tree in rows.items()}
             layout.check(checked, narrowed(placement["variables"], checked), mesh)
         if frozen is not None:
@@ -2043,10 +2053,7 @@ class Checkpoints:
         step = self.pinned(step)
         snapshot = self._step_metadata(step, local=step == self._local_latest())
         _refuse_profiles_alone(step, snapshot)
-        stored = stored_shapes(_item_metadata(snapshot))
-        for path, deltas in _ema_deltas(snapshot).items():
-            stored = _with(stored, path, jax.tree_util.tree_map_with_path(
-                lambda keys, leaf, deltas=deltas: deltas.get(keys, leaf), _at(stored, path)))
+        stored = _logical_averages(stored_shapes(_item_metadata(snapshot)), _ema_deltas(snapshot))
         frozen = epath.Path(self.directory) / FROZEN_STORE
         with ocp.PyTreeCheckpointer() as checkpointer:
             for tree, names in ((snapshot.custom_metadata or {}).get('frozen') or {}).items():
@@ -2187,14 +2194,18 @@ class Checkpoints:
             # (an average's byte planes among them), the whole read handed back as the template holds it once
             # (rows 17119, 17181).
             state_tree = _state_tree(template, stored)
-            legacy = migration(state_tree, metadata)
+            deltas = _ema_deltas(snapshot)
+            # Migrated by the leaves the step holds, an average's as the weights it holds the byte planes of
+            # their differences from: its planes read in their own geometry, decoded, then compacted (row
+            # 17315).
+            legacy = migration(state_tree, _logical_averages(metadata, deltas))
             state_tree = asked_fields(state_tree, legacy)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
             if from_local:
                 self._check_placement(step, state_tree, snapshot, recovery)
-            targets, deltas = {}, _ema_deltas(snapshot)
+            targets = {}
             for path, planes in deltas.items():
                 if _at(state_tree, path) is not None:
                     templated, targets[path] = _plane_template(_at(state_tree, path), planes)
@@ -2244,7 +2255,9 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy)
+        # Each compacted leaf where the run's template places it, derived on the rows it holds (row 17320).
+        restored = migrated_fields(self._with_frozen(dict(restored), frozen, held), legacy,
+                                   _fields_of(placed, restored))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:
