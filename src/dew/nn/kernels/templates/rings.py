@@ -132,13 +132,29 @@ class Rows:
     (`viewed`'s `Pieces`). A paged pool's key tile across the pages it spans takes a run a key
     (`attention_mosaic_forward.paged_reads`). `tiled`, whether its runs are the same at every step of a tile
     (a gathered product's rows: `start` the tile's, the step in `rest`), so a load reading them ahead reads
-    them once a tile (`Ahead`)."""
+    them once a tile (`Ahead`). `slots`, each entry's run its quotient by them (a gathered product's sorted
+    slots read as their tokens, `gemm.Gather`'s), taken as each entry is read."""
 
     table: Any
     start: Any
     rest: tuple
     rows: int
     tiled: bool = False
+    slots: int = 1
+
+    def window(self, height: int) -> tuple:
+        """The table's entries a step of `height` runs reads, from `start` and at most its last, and how
+        many lie from there to its end (at least one, an int32 scalar): a gathered ring's copies read a run
+        past them at the last (`gathered.row_copies`, `Gathers`, `filled`), so no table is extended to every
+        step's runs. The table holds `height` entries at least (its launch's, `mosaic_gpu._row_table`)."""
+        length = self.table.shape[0]
+        start = jnp.minimum(self.start, length - 1)
+        return self.table.at[pl.ds(start, height)], jnp.asarray(length - start, jnp.int32)
+
+    def entry(self, at):
+        """Run `at`'s entry as its run's row: the table's, its quotient by `slots`."""
+        entry = self.table[self.start + at]
+        return entry if self.slots == 1 else lax.div(entry, jnp.asarray(self.slots, entry.dtype))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -211,7 +227,7 @@ def _at(ref, block: tuple, indices):
         return Split(axes.blocked(ref, pair, indices.indices), indices.along)
     if isinstance(indices, Rows):
         run = (indices.rows, *block[1:])
-        return Pieces(axes.blocked(ref, run, (indices.table[indices.start + each], *indices.rest))
+        return Pieces(axes.blocked(ref, run, (indices.entry(each), *indices.rest))
                       for each in range(block[0] // indices.rows))
     return axes.blocked(ref, block, indices)
 
