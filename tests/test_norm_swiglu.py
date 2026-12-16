@@ -518,7 +518,8 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     reverse): each output the consumers' arithmetic of the reverse's own cotangent, bitwise, its sides read
     at the cotangent's dimensions they span (a value a stream, a token's row, a row a stream and a value a
     token) in their own dtypes, stored as bf16 and fp32; the collapsed read's each stream's own tile, its
-    streams' own cotangent not stored and its other cotangents its unhooked reverse's; a side spanning a
+    streams' own cotangent not stored and its other cotangents its unhooked reverse's (each weight's a row's
+    sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
     leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
     side's rows bucketed as the cotangent's."""
     from dew.nn.kernels.selection import KernelRefused
@@ -574,8 +575,15 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
         own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
     assert own is None
     want = consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])
-    for got, expected in zip((*fused, *hooked_others), (*want, *others), strict=True):
+    (dpre, dscale), (hooked_dpre, hooked_dscale) = others, hooked_others
+    for got, expected in zip((*fused, hooked_dscale), (*want, dscale), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    # Each weight's cotangent a row's sum, its stream times the read's over the features, in the tiles the
+    # launch's live operands leave room for (its sides among them): reassociated within its bound, each
+    # read's cotangent within a bf16 rounding of its stream's over its weight.
+    read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
+    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
+    assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
     (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
     arrays, fill = tuning.materialized(launch.op, launch.arguments)
     args, kwargs = fill(arrays)
