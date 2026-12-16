@@ -1801,9 +1801,6 @@ def _training_reader(
     statistics: _Statistics,
 ) -> Iterator[Batch]:
     named = _training_plan(partition, pipeline=pipeline, build=build, plan=plan, host=host)
-    # Its own note of the rules its lowering takes (`_Build.noted`), which it names in its positions and
-    # compares as it restores one (`dew.data.plan.lowered_alike`).
-    build = dataclasses.replace(build, noted={})
     # Its automatic workers, none it writes, kept to its run's step (`TrainingRead.kept`), its pool's alike.
     if (kept := build.loading.kept_up(partition.step)) is not build.loading and not pipeline.writes_workers:
         pool = None if build.pool is None else dataclasses.replace(build.pool, count=kept.worker_count)
@@ -1818,7 +1815,6 @@ def _training_reader(
             resume=resume,
             endless=build.lowering.endless,
             published=statistics.mirrored(),
-            noted=build.noted,
         )
     else:
         opened = _PerShare(
@@ -1828,7 +1824,6 @@ def _training_reader(
             stop_seconds=build.loading.stop_seconds,
             endless=build.lowering.endless,
             replicated=build.elastic,
-            noted=build.noted,
         )
         statistics.observe(opened)
     return _Host(opened, host) if host else opened

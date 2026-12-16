@@ -22,6 +22,7 @@ from dew.data.dataset import (
     Ends,
     Forwarding,
     GlobalReader,
+    Lowered,
     Position,
     Reader,
     _CheckpointableMapping,
@@ -233,19 +234,15 @@ class _PerShare(Forwarding, Iterator[Batch]):
 
     def __init__(
         self,
-        open_reader: Callable[[], pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch]],
+        open_reader: Callable[[], Lowered],
         plan: Plan,
         resume: DataResume,
         *,
         stop_seconds: float,
         endless: bool = True,
         replicated: bool = False,
-        noted: Mapping[str, str] | None = None,
     ):
         self._open, self._plan = open_reader, plan
-        # The rules its lowering takes, noted as its read is made, which its positions name and a restore
-        # compares before it restores the read (`dew.data.plan.lowered_alike`).
-        self._noted: Mapping[str, str] = {} if noted is None else noted
         self._resume: DataResume = resume
         self._stop_seconds = stop_seconds
         self._endless = endless
@@ -260,7 +257,9 @@ class _PerShare(Forwarding, Iterator[Batch]):
         # written once; its positions' text, each member's written once while its positions hold it
         # (`PositionText`).
         self._plan_record = SharedMapping.of(plan.record())
-        self._drawn_record: SharedMapping | None = None
+        # The record its positions name: its plan's, naming the rules the read it reads took as its lowering
+        # made it (`dew.data.plan.lowered`), which a restore compares before it restores the read.
+        self._named_record: Mapping[str, object] = self._plan_record
         self._position_text = PositionText()
 
     def _forwarded(self) -> pygrain.DatasetIterator[Batch] | None:
@@ -285,7 +284,9 @@ class _PerShare(Forwarding, Iterator[Batch]):
         before the first read (a resume's fresh state, `dew.training._fit.resumed_on`) starts none, so a
         replacement whose saved plan `set_state` refuses never started its prefetch (data.md §10)."""
         if self._read is None:
-            self._read = iter(self._open())
+            made = self._open()
+            self._name(made.rules)
+            self._read = iter(made.read)
             self._started = False
             if self._saved is not None:
                 self._read.set_state(self._saved)
@@ -312,16 +313,13 @@ class _PerShare(Forwarding, Iterator[Batch]):
             self._publish(state)
         # The position alone: the loading workers' mirror counters it carried are this read's metrics, not
         # its place (`PositionText` empties them), so every reader of an elastic read saves one position.
-        saved = {_position.PLAN: self._planned(), "counters": COUNTERS, "iterator": state}
+        saved = {_position.PLAN: self._named_record, "counters": COUNTERS, "iterator": state}
         return self._position_text({_position.REPLICATED: saved} if self._replicated else saved)
 
-    def _planned(self) -> Mapping[str, object]:
-        """Its plan's record, naming the rules its read took once it is made (`dew.data.plan.lowered`)."""
-        if not self._noted:
-            return self._plan_record
-        if self._drawn_record is None:
-            self._drawn_record = SharedMapping.of(dict(lowered(dict(self._plan_record), self._noted)))
-        return self._drawn_record
+    def _name(self, rules: Mapping[str, str]) -> None:
+        """Its positions naming `rules`, the rules its read's lowering took (`dew.data.plan.lowered`)."""
+        self._named_record = self._plan_record if not rules else SharedMapping.of(
+            dict(lowered(dict(self._plan_record), rules)))
 
     def set_state(self, state: bytes) -> None:
         elastic, read = _position.per_share_read(state)
@@ -336,26 +334,28 @@ class _PerShare(Forwarding, Iterator[Batch]):
         written = record(decoded.get(_position.PLAN), "saved data plan")
         self._plan.check(written, resume=self._resume)
         saved = record(decoded.get("iterator"), "saved Grain iterator")
-        self.close()
-        self._saved = saved
-        self._statistics.publish(None)
         rules = record(written.get("rules", {}), "saved data plan rules")
-        self._grain_restores(saved, json_value(rules.get("grain"), "saved grain rule"), written)
-
-    def _grain_restores(self, saved: Mapping[str, object], written: JSON, plan: Mapping[str, object]) -> None:
-        """Restore the saved iterator state (`saved`) now, as its restore is asked, through the iterators that
-        own it, so what they refuse is refused where a resume asks it (`dew.training._fit`, which a relaxed
-        one reads afresh), never at the first read past it: a position of another cut of its store
-        (`dew.data.shards._Passing`), a corrupt cursor of Dew's own (`MalformedPosition`), and, where a
-        Grain of another version wrote it (`written`, its `grain` rule), a state that Grain's iterators read
-        otherwise than this Grain's, naming both; one they read alike resumes. The read opened before it,
-        its failure (a file it cannot open) is its own, never a version's (row 12178)."""
         made = self._open()
-        # The rules its read takes as it is made, compared before the read restores anything (`plan`, the
-        # saved position's plan); refused, the reader holds no position of it: a restart
-        # (`dew.training._fit.restarted`) reads its own position afresh.
-        self._saved = None
-        lowered_alike(plan, self._noted)
+        # The rules its read takes as it is made, compared before the read restores anything; refused, the
+        # reader reads on as it stood.
+        lowered_alike(written, made.rules)
+        read = self._grain_restores(made.read, saved, json_value(rules.get("grain"), "saved grain rule"))
+        # Every check passed: the read, the rules its positions name and its position taken together.
+        self.close()
+        self._statistics.publish(None)
+        self._name(made.rules)
+        self._read, self._started, self._saved = read, False, saved
+
+    def _grain_restores(self, made: pygrain.IterDataset[Batch] | pygrain.DatasetIterator[Batch],
+                        saved: Mapping[str, object], written: JSON) -> pygrain.DatasetIterator[Batch]:
+        """`made`, a read, restored to the saved iterator state (`saved`) now, as its restore is asked,
+        through the iterators that own it, so what they refuse is refused where a resume asks it
+        (`dew.training._fit`, which a relaxed one reads afresh), never at the first read past it: a position
+        of another cut of its store (`dew.data.shards._Passing`), a corrupt cursor of Dew's own
+        (`MalformedPosition`), and, where a Grain of another version wrote it (`written`, its `grain` rule), a
+        state that Grain's iterators read otherwise than this Grain's, naming both; one they read alike
+        resumes. The read opened before it, its failure (a file it cannot open) is its own, never a
+        version's (row 12178)."""
         read = iter(made)
         try:
             read.set_state(saved)
@@ -373,7 +373,7 @@ class _PerShare(Forwarding, Iterator[Batch]):
                               f"which this grain {GRAIN} does not read (docs/design/data.md, the rules): "
                               f"resume with grain=={written}, or go on from the run's weights as a new run "
                               "that reads its data afresh") from error
-        self._read, self._started, self._saved = read, False, saved
+        return read
 
     def identity(self) -> str:
         """What every share of the pool reads, which the pool agrees before it
