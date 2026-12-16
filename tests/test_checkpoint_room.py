@@ -140,13 +140,14 @@ def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path
     assert making.committed() == [2, 3, 4]
 
 
-@pytest.mark.parametrize("after", ["wait", "close", "save", "scored"])
+@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried"])
 def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits_for_it(tmp_path, after):
     """A save whose asynchronous write lands short of room (`Landing`), its checkpointer's `faults`
     "continue": whichever wait meets it, the run's, a close's, the next save's or that of a score published
     for its step (`_room.landed`), skips it and goes on: the close closes, the next save lands, and the score
-    names no step (row 17194: a close, a projection and a next save met it in Orbax's own wait and raised;
-    row 17178: a score named the absent step)."""
+    names no step; the step saved again once there is room lands, and a score of it is published, as its
+    last outcome says (row 17194: a close, a projection and a next save met it in Orbax's own wait and
+    raised; row 17178: a score named the absent step)."""
     checkpoints = Landing(str(tmp_path / "run"), {2}, keep=10)
     tree = {"x": np.arange(4.0, dtype=np.float32)}
     checkpoints.save(1, tree)
@@ -159,10 +160,16 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
     elif after == "save":
         checkpoints.save(3, tree)
         checkpoints.wait()
-    else:
+    elif after == "scored":
         checkpoints.scored(2, {"loss": 1.0})
+    else:
+        checkpoints.wait()
+        checkpoints.save(2, tree)
+        checkpoints.wait()
+        checkpoints.scored(2, {"loss": 1.0})
+        assert {kept.step: dict(kept.metrics) for kept in checkpoints.kept()}[2]["loss"] == 1.0
     assert checkpoints.skipped == [2]
-    assert checkpoints.committed() == ([1, 3] if after == "save" else [1])
+    assert checkpoints.committed() == ([1, 3] if after == "save" else [1, 2] if after == "retried" else [1])
 
 
 class Based(Regression):
