@@ -1253,7 +1253,8 @@ class Evaluator[L, E]:
               ) -> tuple[Evaluation | None, TrainState]:
         """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`):
         what it made, None past its failure, and the run's state back, its live weights on its devices again
-        however the evaluation ended, wherever it failed (`restored`). Where `charged`, the whole span, the
+        however the evaluation ended, wherever it failed (`restored`), every rank agreeing they are: one that
+        cannot put them back ends the run on every rank. Where `charged`, the whole span, the
         weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
         branch charges its own)."""
         began, hosted = time.perf_counter(), []
@@ -1261,7 +1262,11 @@ class Evaluator[L, E]:
             evaluated = self.survived(run, int(state.step), phase,
                                       lambda: score(self.evicted(state, shardings, hosted)))
         finally:
-            back = self.restored(state, shardings, hosted)
+            # The live weights back on every rank before any trains on, agreed: a rank that cannot put them
+            # back ends the run on every rank, none training past it into a collective it left.
+            back = state if not self._evicts(state) else agreed(
+                f"the {phase} evaluation's live weights restored",
+                lambda: self.restored(state, shardings, hosted))
             if charged:
                 run.other += time.perf_counter() - began
         return evaluated, back
@@ -1329,9 +1334,9 @@ class Evaluator[L, E]:
         except BaseException as raised:
             failure, evaluated = raised, None
         outcome = f"the {phase} evaluation at step {step}"
-        if (agreed := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
+        if (gone_past := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
             return evaluated
-        self._survived(agreed, run, step, phase)
+        self._survived(gone_past, run, step, phase)
         return None
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],

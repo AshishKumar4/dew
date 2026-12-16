@@ -170,7 +170,7 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
         checkpoints.wait()
     elif after == "scored":
         checkpoints.scored(2, {"loss": 1.0})
-    else:
+    elif after == "retried":
         checkpoints.wait()
         checkpoints.save(2, tree)
         checkpoints.wait()
