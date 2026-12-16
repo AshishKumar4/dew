@@ -1000,7 +1000,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             # The pass's one run, each sub-block's endpoint held once for the reverse (`spanned.spanned_run`).
             return spanned_run(run, x if prior_bank is None else SpanCarry(x, prior_bank.state), prior_bank,
                                read_rows, attention_metadata=attention_metadata, first=first,
-                               period=len(run.specs),
+                               period=len(run.specs) if periodic else 1,
                                kept=_kept_without_a_rung(remat) if remat is None or remat.recompute else None)
         else:
             # The run's scope is the decoder's own, its iterations' parameters stored at its layers
@@ -1113,17 +1113,17 @@ def _scanned_run(run: nn.Module, x, step: Callable, store, inputs, *, count: int
 def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead | None, run: nn.Module, *,
                  periodic: bool, train: bool, decode: bool, fetching: bool, store,
                  inputs) -> TypeIs[SpanReads | None]:
-    """Whether a run takes the write-once reverse (`spanned.spanned_run`): a residual-read pass's
-    (`SpanReads`: a later evaluation's reading its finished offsets, a first pass's reading none), or one
-    reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), whose checkpoint then
-    keeps its endpoints, not its layers' scan replayed whole; a training forward over its period's repeats,
-    its layers' parameters stacked as its scan reads them (made: no initialization's), reading no store,
-    per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), under no interceptor (an
-    adapter's, a quantizer's), in no quantized trace and under no capture of its modules' outputs (an
-    `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied on its own
-    would leave."""
-    return ((isinstance(bank, SpanReads) or (bank is None and in_recomputed_pass()))
-            and periodic and train and not decode and not run.is_initializing()
+    """Whether a run takes the write-once reverse (`spanned.spanned_run`): a residual-read pass's over its
+    period's repeats (`SpanReads`: a later evaluation's reading its finished offsets, a first pass's reading
+    none), or one reading no bank in a pass the loop recomputes (`spanned.in_recomputed_pass`), a layer or a
+    period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
+    training forward, its layers' parameters stacked as its scan reads them (made: no initialization's),
+    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), under no
+    interceptor (an adapter's, a quantizer's), in no quantized trace and under no capture of its modules'
+    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied
+    on its own would leave."""
+    return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
+            and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
             and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
             and not run.is_mutable_collection('intermediates'))
