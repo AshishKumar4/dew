@@ -614,12 +614,15 @@ def test_a_server_over_a_pool_draws_what_each_request_draws_alone(tmp_path, page
     (MeshSpec(), {}),
     (MeshSpec(tensor=2), {"cache": PagedKV(page_size=4, pages=64, prefix_cache=True), "chunk": 3}),
     (MeshSpec(fsdp=2, tensor=2), {"cache": PagedKV(page_size=16, pages=16), "decode_steps": 4}),
-], ids=["data", "data-tensor-chunked-prefix", "data-fsdp-tensor-paged-four-steps"])
+    (MeshSpec(sequence=2), {"cache": PagedKV(page_size=4, pages=64), "chunk": 4}),
+], ids=["data", "data-tensor-chunked-prefix", "data-fsdp-tensor-paged-four-steps", "data-sequence-chunked"])
 def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
     """Weights placed on a mesh serve on it: the slots and the pool's pages
     split over the row axes, one group of rows per device group, the heads
-    over the tensor axis. Every row is still the lone single-device call, a
-    chunked prompt included, and the repeated prompt starts from the page the
+    over the tensor axis, and on a sequence axis each prompt's chunk and cache
+    whole (`sharding.whole`: no operand of the attention split over positions
+    its exchange no longer gathers, row 17061). Every row is still the lone
+    single-device call, a chunked prompt included, and the repeated prompt starts from the page the
     first one published in its group: over weights drawn from each declared
     seed, its tokens, lengths and terminations are the lone call's, its
     behaviour log-likelihoods (the greedy policy's, exactly zero) and the
@@ -639,7 +642,7 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
             placed = bound.bind(place(bound.variables, mesh, layout))
         server, tickets = served_alongside(placed, slots=8, admission=8, **options)
         assert_sharded(placed.variables["params"], server.mesh)
-        assert server.groups == jax.device_count() // mesh.tensor
+        assert server.groups == jax.device_count() // (mesh.tensor * mesh.sequence)
         assert server.prefix_hits == shared_page(options)
         if "cache" in options:
             pool = next(leaf for leaf in jax.tree.leaves(server.cache) if leaf.ndim == 4)
