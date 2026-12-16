@@ -131,6 +131,11 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
     assert len(trained) == len(set(trained)) == 32, trained
 
 
+def kept(row: dict) -> bool:
+    """Every record kept: a filter, which an elastic read's readers each run over its whole order."""
+    return True
+
+
 def texted(row: dict) -> dict:
     """A record of `length` tokens laid as one document of a row of 8 (`rows`), made by a map of it alone."""
     length = int(row["length"])
@@ -144,7 +149,10 @@ def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it
     ones) each one stratum of its window's work, and two readers' rows of a step are the step one reader
     reads."""
     records = [{"index": np.asarray(index), "length": np.asarray(index % 8 + 1)} for index in range(32)]
-    chain = Pipeline(Memory(records)).repeat().map(texted).batch(4, balance=WorkBalance(split=2, steps=2))
+    # A filter makes the read one of a stream its readers each read whole (`Pipeline.elastic`); the map after it
+    # runs on each reader's own rows unless the balance reads what it makes.
+    chain = (Pipeline(Memory(records)).repeat().filter(kept).map(texted)
+             .batch(4, balance=WorkBalance(split=2, steps=2)))
 
     def steps(partition: DataPartition) -> list[list[int]]:
         with contextlib.closing(compile(chain.elastic(), loading=READ).train(partition)) as stream:
