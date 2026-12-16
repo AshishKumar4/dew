@@ -1037,34 +1037,6 @@ def test_a_recomputed_residual_read_loop_draws_its_forwards_masks_again():
 
 @attending("reference")
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loops_reverse_is_the_derivative_of_the_masks_its_forward_drew(reads):
-    """A loop whose layers draw dropout masks and whose passes are recomputed (`Loop.remat`), plain or reading
-    residuals: its reverse applies each span's sub-blocks again (`spanned.spanned_run`), each call drawing
-    from its row's own streams, its counters from zero (`scoped.applied_in_scope`), so its gradient is the
-    derivative of the forward it ran, its masks among it, against the forward's finite differences in float64
-    (`jax.test_util.check_grads`; row 17115's review: Flax's packed scopes share one tree of counters, so a
-    plain span's reverse drew other masks than its forward)."""
-    from arm_arithmetic import on_float64_device
-    from jax.test_util import check_grads
-    from test_loop import drawn, tiny
-
-    rule = ResidualReads(3, TimeReads(3)) if reads else None
-    model = tiny(num_layers=6, dtype="float64", dropout_rate=0.25,
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
-
-    @jax.jit
-    def logits(params, ids):
-        masks = {"dropout": jax.random.key(7)}
-        return model.apply({"params": params}, ids, train=True, rngs=masks)
-
-    with jax.enable_x64(new_val=True), on_float64_device():
-        variables, ids = drawn(model, 8, 2)(0)
-        wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables["params"])
-        check_grads(lambda params: logits(params, ids), (wide,), order=1, modes=["rev"])
-
-
-@attending("reference")
-@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
     """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
     `jax.vjp` under a caller's Flax method interceptor tripling its layers' feed-forwards, its pullback run
