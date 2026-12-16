@@ -3,8 +3,11 @@ replayed on and its replay lowered alone, as its program traced it, and compiled
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import jax
 import numpy as np
+from jax._src.core import ManualAxisType
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report
@@ -52,34 +55,44 @@ def _avals(closed) -> list:
     return [*map(jax.typeof, closed.consts), *closed.in_avals, *closed.out_avals]
 
 
-def _varying(aval) -> tuple[str, ...]:
-    """The manual axes `aval` varies over inside a shard_map (its checked type), none outside one."""
-    return tuple(sorted(aval.manual_axis_type.varying))
-
-
-def as_mapped(run, varies: list[tuple[str, ...]]):
-    """`run` as its program's map ran it where any operand varied there (`varies`, each operand's axes,
-    sorted), the map then checking variance: each operand cast to the axes it varied over, each output summed
-    over the axes it varies over, so the certification's own map (`jax.shard_map`'s, `check_vma` where any
-    varies; its outputs stated whole) types its operands as the program did and its kernels are named and
-    keyed as the program's (`report._named`); `run` itself, traced as it is, where none varied. The one
-    construction both certifications of a launch in a map lower (`report.lowered_launch`, `replayed`)."""
-    if not any(varies):
+def as_mapped(run, typed: Sequence[ManualAxisType], checked: bool):
+    """`run` as its program's map ran it where that map checked variance (`checked`, as its call's trace
+    recorded it): each operand, whole on each device, cast to its manual axis type there (`typed`, each its
+    `ManualAxisType`: JAX's casts to reduced, to varying, and from varying to unreduced), each output summed
+    over the axes it varies over or is unreduced along, so the certification's own map (`jax.shard_map`'s,
+    its outputs stated whole) types its operands as the program did and its kernels are named and keyed as
+    the program's (`report._named`); `run` itself, traced as it is, where the map checked none or no operand
+    is of any. The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
+    `replayed`)."""
+    if not checked or all(each.empty for each in typed):
         return run
 
+    def cast(value, manual):
+        if manual.reduced:
+            value = jax.lax.pcast(value, tuple(sorted(manual.reduced)), to="reduced")
+        if axes := tuple(sorted(manual.varying | manual.unreduced)):
+            value = jax.lax.pcast(value, axes, to="varying")
+        if manual.unreduced:
+            value = jax.lax.pcast(value, tuple(sorted(manual.unreduced)), to="unreduced")
+        return value
+
+    def whole(each):
+        manual = jax.typeof(each).mat
+        for axes in (manual.varying, manual.unreduced):
+            if axes:
+                each = jax.lax.psum(each, tuple(sorted(axes)))
+        return each
+
     def mapped(*values):
-        outputs = run(*(jax.lax.pcast(value, axes, to="varying") if axes else value
-                        for value, axes in zip(values, varies, strict=True)))
-        return jax.tree.map(lambda each: jax.lax.psum(each, axes) if (axes := _varying(jax.typeof(each)))
-                            else each, outputs)
+        return jax.tree.map(whole, run(*map(cast, values, typed)))
     return mapped
 
 
-def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.stages.Lowered:
+def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str, checked: bool) -> jax.stages.Lowered:
     """A captured launch (`capture`) lowered alone on `mesh` as its program traced it, inside a shard_map of
-    its manual axes if traced in one (each operand cast to the axes it varied over, each output summed over
-    its), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback of
-    a unit cotangent), named `name`."""
+    its manual axes if traced in one, checking variance where its call's map did (`checked`, as its call's
+    trace recorded it: each operand of its type there, `as_mapped`), as a gradient-free call runs it or,
+    `reverse`, as reverse mode does (forward plus pullback of a unit cotangent), named `name`."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
     from jax.sharding import NamedSharding, PartitionSpec
@@ -93,8 +106,6 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
     operands = [*map(jax.typeof, closed.consts), *closed.in_avals]
     manual = frozenset(axis for aval in _avals(closed) if getattr(aval, "sharding", None) is not None
                        for axis in aval.sharding.mesh.manual_axes)
-    varies = [_varying(aval) for aval in operands]
-
     def replayed(*values):
         if not reverse:
             return list(launch(*values))
@@ -104,10 +115,10 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
                 for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
         return [*outputs, *(each for each in pullback(ones) if each.dtype != jax.dtypes.float0)]
 
-    certified = as_mapped(replayed, varies)
+    certified = as_mapped(replayed, [aval.mat for aval in operands], checked)
     if manual:
         certified = jax.shard_map(certified, mesh=mesh, in_specs=tuple(PartitionSpec() for _ in operands),
-                                  out_specs=PartitionSpec(), axis_names=manual, check_vma=any(varies))
+                                  out_specs=PartitionSpec(), axis_names=manual, check_vma=checked)
     certified.__name__ = certified.__qualname__ = name
     specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
         mesh, PartitionSpec() if manual or getattr(aval, "sharding", None) is None else aval.sharding.spec))

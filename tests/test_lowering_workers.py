@@ -230,7 +230,8 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
     from dew.nn.kernels import options
 
     parent = kc._device("sm90")
-    rebuilt = lowering_workers.Placement.of((parent, frozenset(), True)).mesh()
+    taken = lowering_workers.Certifying(parent, frozenset(), concrete=True, checked=False)
+    rebuilt = lowering_workers.Placement.of(taken).mesh()
     attached = types.SimpleNamespace(empty=False, shape=parent.shape, axis_types=parent.axis_types,
                                      devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
     assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)

@@ -100,21 +100,27 @@ def installed_directory() -> str | None:
     return _INSTALLED[0].directory if _INSTALLED else None
 
 
-def received(made: "tuple[Made, ...]") -> None:
+def received(made: "tuple[Made, ...]", taken: tuple[str, ...]) -> None:
     """Hold each lowering a lowering worker `made` (`lowering_workers`) as this process's own provider holds
-    one it lowered (`PallasLowerings.kept`), so this process asking it by the same key reads it."""
+    one it lowered (`PallasLowerings.kept`), so this process asking it by the same key reads it; `taken`, the
+    keys of those it read where this process's directory held them."""
     for each in made:
         _INSTALLED[0].kept(each.key, each.artifact)
-    _noted(lambda ledger: ledger.made.extend(each.key for each in made))
+    if _LEDGERS:
+        _noted("made", *(each.key for each in made))
+        _noted("taken", *taken)
 
 
 class Ledger(NamedTuple):
-    """While a block watches (`watched`): each kernel lowering workers made for this process, by its key, and
-    each key this process read a kernel under, so which worker kernels it took is read by key, never by
-    counts of requests and kernels alike (a certification's check of its workers)."""
+    """While a block watches (`watched`), by key: each kernel lowering workers made for this process (`made`)
+    and each they read where its directory held it (`taken`), each key this process read a kernel under
+    (`read`) and each it lowered and kept itself (`kept`); so which worker kernels it took is read by key,
+    never by counts of requests and kernels alike (a certification's check of its workers)."""
 
-    made: list[str]
+    made: set[str]
+    taken: set[str]
     read: set[str]
+    kept: set[str]
 
 
 _LEDGERS: list[Ledger] = []
@@ -124,7 +130,7 @@ _WATCHING = threading.Lock()
 @contextlib.contextmanager
 def watched() -> Iterator[Ledger]:
     """Within the block, each kernel a worker made and each key read (`Ledger`), on every thread."""
-    ledger = Ledger([], set())
+    ledger = Ledger(set(), set(), set(), set())
     with _WATCHING:
         _LEDGERS.append(ledger)
     try:
@@ -134,14 +140,13 @@ def watched() -> Iterator[Ledger]:
             _LEDGERS.remove(ledger)
 
 
-def _noted(note: Callable[[Ledger], None]) -> None:
-    """`note` of each ledger a block watches with (`watched`); no lock taken where none watches (every hit
-    asks)."""
-    if not _LEDGERS:
-        return
+def _noted(part: str, *keys: str) -> None:
+    """`keys` noted in `part` of each ledger a block watches with (`watched`): its callers ask only where one
+    watches (`_LEDGERS`), so a lookup's hit, every lowering's, takes no lock and makes nothing where none
+    does."""
     with _WATCHING:
         for ledger in _LEDGERS:
-            note(ledger)
+            getattr(ledger, part).update(keys)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -507,7 +512,8 @@ class PallasLowerings:
             self._hold(key, artifact)
         if artifact is not None:
             jax.monitoring.record_event(events + "hit")
-            _noted(lambda ledger: ledger.read.add(key))
+            if _LEDGERS:
+                _noted("read", key)
             return artifact
         jax.monitoring.record_event(events + "miss")
         self._said("missed", request)
@@ -549,6 +555,8 @@ class PallasLowerings:
             return
         self.kept(key, artifact)
         self._said("kept", request)
+        if _LEDGERS:
+            _noted("kept", key)
 
     def kept(self, key: str, artifact: bytes) -> None:
         """`artifact`, a lowering made under `key` here or by another process (`received`), held and kept in

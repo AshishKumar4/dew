@@ -994,7 +994,7 @@ class _AsideLaunch:
     target: "targets.GpuTarget"
     """The GPU it was queued for, its identity's (`_identity`), which its derivation is read for as it
     settles (`_offered_again`), whatever GPU is in effect as the block drains."""
-    placement: tuple[jax.sharding.Mesh, frozenset, bool]
+    placement: lowering_workers.Certifying
     """Where its call was taken (`_certifying_placement`'s, as queued), which a certification of it alone
     lowers it on (`_alone`)."""
     kernels: Future | None = None
@@ -1732,7 +1732,7 @@ def _certifying_device():
 
 
 def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
-                   placement: tuple[jax.sharding.Mesh, frozenset, bool], reverse: bool,
+                   placement: lowering_workers.Certifying, reverse: bool,
                    lowering: contextlib.AbstractContextManager | None = None) -> jax.stages.Lowered:
     """Lower the launch alone at the caller's placement, including its pullback in reverse mode, its lowering
     (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
@@ -1740,9 +1740,8 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     from dew.nn.kernels.options import owned_program
     from dew.nn.kernels.templates.replay import as_mapped
     from dew.nn.programs import meshless, within_map
-    from dew.nn.sharding import varying
 
-    mesh, manual, concrete = placement
+    mesh, manual, concrete, checked = placement
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     # A program of its own (`meshless`), on the mesh its program runs on where that holds `device`
     # (`_certifying_placement`; JAX's concrete one where its call's trace held it so, as its kernels' names
@@ -1750,10 +1749,10 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     # each operand varying as it did there (`replay.as_mapped`).
     with meshless(mesh if concrete else None):
         launch, shapes = op.lowering(arguments, config)
-        varies = [tuple(sorted(varying(shape))) for shape in shapes]
         if manual:
-            launch = jax.shard_map(as_mapped(launch, varies), mesh=mesh, in_specs=placed.spec,
-                                   out_specs=placed.spec, axis_names=manual, check_vma=any(varies))
+            launch = jax.shard_map(as_mapped(launch, [jax.typeof(shape).mat for shape in shapes], checked),
+                                   mesh=mesh, in_specs=placed.spec, out_specs=placed.spec, axis_names=manual,
+                                   check_vma=checked)
         specs = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed) for shape in shapes]
 
         def certified(*operands):
@@ -1762,7 +1761,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         # Its identity as its call reads it, within the map holding its axes manual (`programs.within_map`):
         # its hooks' sides are typed there (a fused epilogue's scalar a step's map made), whose arithmetic
         # binds under the map's mesh alone, as the call's own trace took it.
-        with within_map(mesh, manual, check_vma=any(varies)) if manual else contextlib.nullcontext():
+        with within_map(mesh, manual, check_vma=checked) if manual else contextlib.nullcontext():
             identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
                                                                           reverse)
@@ -1879,7 +1878,8 @@ def capture(key: tuple, closed) -> None:
     name = _certification_name(type(each.op).__name__, key[0], each.config, each.reverse)
     def replayed_here() -> tuple[dict, str | None, bool]:
         with lowering_workers.awaited(each.shipped):
-            return _assembled_launch(replayed(closed, mesh, each.reverse, name), each.device)
+            return _assembled_launch(replayed(closed, mesh, each.reverse, name, each.placement.checked),
+                                     each.device)
 
     aside.submit(key, replayed_here)
 
@@ -1949,29 +1949,28 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
     return entries
 
 
-def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset, bool]:
-    """The mesh certification places a launch's operands on `device` on and sets its program on
-    (`lowered_launch`), and the axes its launch holds manual: its program's mesh (`jax.set_mesh`'s; its
-    axes manual where the call is in a `sharding.manual_map` holding them) where that holds `device` and the
-    call holds every axis of more than one device manual, as a kernel's launch needs (`sharding.per_shard`),
-    so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
-    lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no concrete mesh holding
-    every such axis manual, its abstract mesh on `device`'s GPU (`lowering_workers.Placement.mapped`), set
-    as no concrete mesh, as its call's trace held none; else a mesh of its own on `device`."""
-    from jax._src import mesh as mesh_lib
+def _certifying_placement(device) -> lowering_workers.Certifying:
+    """Where certification lowers a launch taken on `device` (`lowered_launch`, `Certifying`): its program's
+    mesh (`jax.set_mesh`'s) where that holds `device` and the call holds every axis of more than one device
+    manual (`sharding.per_shard`), so the launch lowers to the jaxpr and mesh its call does and the program
+    reads its kernels' lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no
+    concrete mesh holding every such axis manual, its abstract mesh on `device`'s GPU
+    (`lowering_workers.Placement.mapped`), set as no concrete mesh, as its call held none; else a mesh of its
+    own on `device`. Its map's check of variance (`check_vma`) as its call's trace recorded it."""
+    from jax._src import config as jax_config, mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
     held = jax.sharding.get_abstract_mesh()
     manual = frozenset(held.manual_axes)
+    checked = bool(manual) and jax_config._check_vma.value
     if (not placed.empty and device in placed.devices.flat
             and all(size == 1 or name in manual for name, size in placed.shape.items())):
-        return placed, manual, True
+        return lowering_workers.Certifying(placed, manual, True, checked)
     if (placed.empty and manual and not held.empty
             and all(size == 1 or name in manual for name, size in held.shape.items())):
-        from dew.nn.kernels.templates.lowering_workers import Placement
-
-        return Placement.mapped(device, held).mesh(), manual, False
-    return jax.sharding.Mesh([device], ("launch",)), frozenset(), True
+        mapped = lowering_workers.Placement.mapped(device, held, checked).mesh()
+        return lowering_workers.Certifying(mapped, manual, False, checked)
+    return lowering_workers.Certifying(jax.sharding.Mesh([device], ("launch",)), frozenset(), True, False)
 
 
 def _unit_cotangent(out: jax.Array) -> jax.Array | np.ndarray:
