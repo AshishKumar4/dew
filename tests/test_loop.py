@@ -866,9 +866,9 @@ def test_a_counted_decoders_looped_override_takes_its_stream():
     pair, then a keyword of the relay's own)."""
     class Doubled(CausalTransformer):
         def looped(self, x, *, train, decode, per_layer_input, attention_metadata, passes):
-            def doubled(module, x):
-                return 2 * super(Doubled, module).looped(
-                    x, train=train, decode=decode, per_layer_input=per_layer_input,
+            def doubled(module: CausalTransformer, x):
+                return 2 * CausalTransformer.looped(
+                    module, x, train=train, decode=decode, per_layer_input=per_layer_input,
                     attention_metadata=attention_metadata, passes=passes)
             return nn.jit(doubled)(self, x)
 
