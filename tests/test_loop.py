@@ -867,9 +867,13 @@ def test_a_gathered_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_tab
 
 CUT = {**{name: loop for name, loop in COUNTED.items() if loop.get("backprop_steps")},
        "residual reads, its last pass trained": {"layers": (1, 3), "step_norm": False, "backprop_steps": 1,
-                                                 "rule": ResidualReads(1, TimeReads(3))}, **SCORED_FIRST}
+                                                 "rule": ResidualReads(1, TimeReads(3))},
+       "residual reads two layers at a time, its last pass trained": {
+           "layers": (0, 4), "step_norm": False, "backprop_steps": 1, "rule": ResidualReads(2, TimeReads(3))},
+       **SCORED_FIRST}
 """The cut loops a count of passes runs over as held passes and a window (`loop_window`): a residual-read
-loop's passes read the block's input, a value of the step's that a held pass reads stopped; a loop scoring
+loop's passes read the block's input, a value of the step's that a held pass reads stopped, its first pass's
+sub-blocks of two layers a span (`spanned.spanned_run`) whose keys draw nothing; a loop scoring
 its first pass's exit alone runs it after the passes, so its later passes are one run (`exit_runs`)."""
 
 
