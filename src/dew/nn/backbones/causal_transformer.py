@@ -1517,8 +1517,8 @@ class CausalTransformer(LinearProducts):
         if loop_passes is None:
             return self._exited(residual)
         # What the count's exiting returned (`run_loop`): the final states and the depths' input.
-        assert isinstance(residual, tuple) and len(residual) == 2, "a counted call's exiting returns a pair"
-        return residual
+        hidden, prediction = tuple(residual)
+        return hidden, prediction
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,
