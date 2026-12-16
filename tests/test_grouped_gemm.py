@@ -892,8 +892,9 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
 
     def loss(rows, down, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[order])
-        out = gemm.gemm(rows, down, sizes, prologue=Hook(ColumnLocal(_converted)), compute=jnp.bfloat16,
-                        out_dtype=jnp.bfloat16, scatter=Combined(order, table, weights, scales))
+        out = gemm.gemm(rows, down, sizes, prologue=Hook(ColumnLocal(_converted, rows_local=True)),
+                        compute=jnp.bfloat16, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
         return jnp.sum(out.astype(jnp.float32) * cotangent)
 
     found = {}
@@ -908,22 +909,29 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
 
 
 def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
-    """Row 16796: a mixture's down projection of a gated product its prologue, its VJP formed where a block
-    names XLA's prologue pullback and its returned pullback called past the block: the reverse keeps the
-    named route (`gemm._grouped_bound`, the product's and the pullback's choices held at the derivative's
+    """Row 16796: a mixture's down projection of a gated product its prologue, summed into its tokens
+    (`combined.Combined`, whose reverse pulls the prologue back apart), its VJP formed where a block names
+    XLA's prologue pullback and its returned pullback called past the block: the reverse keeps the named
+    route (`gemm._grouped_bound`, the product's and the pullback's choices held at the derivative's
     boundary), where it decided again where it ran and took the rows' launch."""
     from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
 
-    rows, hidden, width = 16, 64, 32
+    tokens, top_k, hidden, width = 8, 2, 64, 32
     sizes = jnp.asarray([5, 6, 5], jnp.int32)
     draw = np.random.default_rng(16798)
-    gate, up = (jnp.asarray(draw.standard_normal((rows, hidden)), jnp.bfloat16) for _ in range(2))
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
     down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
-    cotangent = jnp.asarray(draw.standard_normal((rows, width)), jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.bfloat16)
 
     def projected(gate, up):
+        scales = weights.ravel()[order]
         prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
-        return gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16)
+        return gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                         scatter=Combined(order, table, weights, scales))
 
     with generation.assumed("sm90", interpreted=True):
         with generation.chosen(prologue_pullback="xla"):
