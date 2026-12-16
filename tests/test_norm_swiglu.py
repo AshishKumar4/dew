@@ -512,6 +512,117 @@ def test_a_hyper_connections_read_and_its_norm_hold_the_float64_gate(streams, wi
             ("read", "streams", "pre", "scale"), SEEDS[f"collapsed {streams} x {width}"])
 
 
+def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
+    """An injected seam's reverse with its streams' cotangent's consumers fused (`_rms_backward_call`'s hook,
+    the algebra pass's fill of a norm's hooked reverse): each output the consumers' arithmetic of the
+    reverse's own cotangent, bitwise, its sides read at the cotangent's dimensions they span (a value a
+    stream, a token's row, a row a stream and a value a token) in their own dtypes, stored as bf16 and fp32;
+    a side spanning a stream's dimension alone, laid on none of the reverse's rows, refused; timed at its
+    key's shapes, each side's rows bucketed as the cotangent's."""
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    (x, branch, inject, scale), _ = injected_operands((2, 3, 4, 256), bf16)
+    keys = jax.random.split(jax.random.key(17007), 4)
+    weights = jax.random.normal(keys[0], (2, 3, 4), f32)
+    other = jax.random.normal(keys[1], (2, 3, 4, 256), f32)
+    rows = jax.random.normal(keys[2], (2, 3), f32)
+    dy = jax.random.normal(keys[3], (2, 3, 4, 256), bf16)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+
+    def consumers(dx, weight, token, other, row):
+        # The streams' cotangent's consumers as XLA writes them: its own, a weighted token's and another
+        # product's terms summed in bf16, written bf16 and fp32.
+        total = (dx.astype(bf16) + (weight * token.astype(f32)).astype(bf16)
+                 + (other + 2 * row * dx.astype(bf16).astype(f32)).astype(bf16))
+        return total, total.astype(f32)
+
+    (stream, _), mean_square = norm_swiglu._rms_with_mean_square(x, branch, scale, None, norm, inject=inject)
+    reverse = functools.partial(norm_swiglu._rms_backward_call, stream, scale, None, mean_square, dy, None,
+                                norm, branch=branch)
+    dstream, *_ = reverse()
+    hook = Hook(consumers, (Side(weights, (0, 1, 2)), Side(branch, (0, 1, 3)), Side(other, (0, 1, 2, 3)),
+                            Side(rows, (0, 1))))
+    with tuning.seen() as seen:
+        *_, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
+    want = consumers(dstream, weights[..., None], branch[..., None, :], other, rows[..., None, None])
+    for got, expected in zip(fused, want, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    # Timed at its key's shapes: its sides' rows bucketed as every row operand's, so the launch the tuner
+    # measures reads them as the call does.
+    (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
+    arrays, fill = tuning.materialized(launch.op, launch.arguments)
+    args, kwargs = fill(arrays)
+    jax.block_until_ready(launch.op(*args, **kwargs))
+    with pytest.raises(KernelRefused):
+        reverse(hook=Hook(consumers, (Side(weights[0, 0], (2,)),)), stored_as=("float32",))
+
+
+def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
+    """A pre-norm seam's bound launch states its pullback hooked (`Realization.hooked`, `_realized`'s
+    `hooking`), as the algebra pass calls it at the compile point: the consumers' outputs of its stream's
+    cotangent as they read it (rounded to its dtype), and the pullback's other results bitwise its own, its
+    first dropped."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    x, branch, dy, ds = (jax.random.normal(jax.random.key(seed), (4, 256), bf16) for seed in range(4))
+    scale = 1 + 0.1 * jax.random.normal(jax.random.key(4), (256,), f32)
+    rows = jax.random.normal(jax.random.key(5), (4,), f32)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=False, after_cast=False, scale=scale)
+    (stream, _), mean_square = norm_swiglu._rms_with_mean_square(x, branch, scale, None, norm)
+    saved, operands, cotangents = (stream, mean_square), (x, branch, scale), (ds, dy)
+
+    def backward(saved, operands, cotangents, **hooked):
+        stream, mean_square = saved
+        made = norm_swiglu._rms_backward_call(stream, operands[2], None, mean_square, cotangents[1],
+                                              cotangents[0], norm, **hooked)
+        gradients = (made[0], made[0].astype(bf16), made[2])
+        return (gradients, made[4]) if hooked else gradients
+
+    realization = norm_swiglu._realized(lambda *operands: None, norm_swiglu._typed(backward, parameters=1),
+                                        hooking=True)
+    hook = Hook(lambda dx, row: ((dx * row).astype(bf16),), (Side(rows, (0,)),))
+    fused, rest = realization.hooked(saved, operands, cotangents, (0, 1, 2), hook=hook,
+                                     stored_as=("bfloat16",))
+    pulled = realization.pulled(saved, operands, cotangents, (0, 1, 2))
+    np.testing.assert_array_equal(np.asarray(fused[0]),
+                                  np.asarray((pulled[0].astype(f32) * rows[:, None]).astype(bf16)))
+    for got, own in zip(rest, pulled[1:], strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(own))
+
+
+def test_a_hooked_reverse_whose_cotangent_is_a_sum_still_to_take_refuses_its_hook():
+    """A norm's typed reverse in a checked shard map whose input's cotangent varies over a manual axis its
+    input does not (a replicated input's per-device partials, summed after the launch): hooked, it refuses
+    (`KernelRefused`), its consumers left to run as written on the sum, never on each device's partial;
+    unhooked, its cotangent is summed and typed as its input."""
+    from jax.sharding import Mesh, PartitionSpec
+
+    from dew.nn.kernels.selection import KernelRefused
+    from dew.nn.kernels.templates.hooks import Hook
+
+    def backward(saved, operands, cotangents, **hooked):
+        gradients = (2 * cotangents[0],)
+        return (gradients, (cotangents[0],)) if hooked else gradients
+
+    typed = norm_swiglu._typed(backward)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("x",))
+    x, dy = jnp.ones((4, 8), jnp.float32), jnp.arange(32, dtype=jnp.float32).reshape(4, 8)
+
+    def mapped(**hooked):
+        def body(x, dy):
+            made = typed((), (x,), (dy,), **hooked)
+            return made[0][0] if hooked else made[0]
+        return jax.shard_map(body, mesh=mesh, in_specs=(PartitionSpec(), PartitionSpec("x")),
+                             out_specs=PartitionSpec())
+
+    with pytest.raises(KernelRefused):
+        jax.eval_shape(mapped(hook=Hook(lambda dx: (dx,), ()), stored_as=("float32",)), x, dy)
+    np.testing.assert_array_equal(np.asarray(mapped()(x, dy)), np.asarray(2 * dy))
+
+
 def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_shard_on_whole_rows():
     """The read's norm takes each row's mean square over its whole features from every stream (row 17025):
     a mesh splitting the streams' features or the streams themselves moves the split onto the tokens, each
