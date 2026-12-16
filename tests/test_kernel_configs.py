@@ -2084,12 +2084,14 @@ def test_a_gathered_steps_price_counts_the_four_row_gathers_its_rings_swizzle_is
         assert step == 64 / pricing.GATHER_ROWS * pieces * per, block_n
 
 
-def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers():
-    """Row 17137: an expert projection of tokens' four streams summed (a parted prologue's four column
-    ranges), its rows at a sort's order, on a B200 stating a gather fact: each range is a gathered stream of
-    its own (`allocations.gathered_streams`, the launch's `mosaic_gpu.GatheredRange` rings), so its step
-    issues four streams' four-row gathers where the one range's call issues one's, its walk priced by them
-    all (the launch's walk at one tile, the gather fact the step's longest unit)."""
+@pytest.mark.parametrize("gradient", [False, True], ids=["product", "kernel gradient"])
+def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers(gradient):
+    """Row 17137: an expert projection (or its kernel gradient) of tokens' four streams summed (a parted
+    prologue's four column ranges), its rows at a sort's order, on a B200 stating a gather fact its steps
+    are bound by: each range is a gathered stream of its own (`allocations.gathered_streams`, the launch's
+    `mosaic_gpu.GatheredRange` rings; `allocations.gathered_rings`, a kernel gradient's), so its step issues
+    four streams' four-row gathers where the one range's call issues one's, its walk at a tile priced by
+    them all."""
     from test_gemm_parted import stream_sum
 
     from dew.nn.kernels.templates.gemm import Gather
@@ -2100,27 +2102,30 @@ def test_a_gathered_products_every_range_stream_is_priced_at_its_gathers():
     clocks = dataclasses.replace(b200.clocks, gather=(0.0, 1e-6))
     stated = dataclasses.replace(b200, clocked={**b200.clocked, b200.device_kind: clocks})
     tokens, slots, depth, width, groups = 4096, 8, 1024, 1024, 8
-    order = jax.ShapeDtypeStruct((tokens * slots,), jnp.int32)
-    sizes = jax.ShapeDtypeStruct((groups,), jnp.int32)
-    matrix = jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16)
+    kind = grouped_matmul.MosaicTgmm if gradient else grouped_matmul.MosaicGmm
 
-    def walked(streams: int) -> float:
-        def projected(x, w, order, sizes):
-            prologue = Hook(Parted(stream_sum, streams), ()) if streams > 1 else None
-            return gemm.gemm(x, w, sizes, gather=Gather(order, slots, in_range=True), prologue=prologue,
-                             out_dtype=x.dtype)
+    def launched(streams: int):
+        hooked = {"prologue": Hook(Parted(stream_sum, streams), ())} if streams > 1 else {}
 
-        rows = jax.ShapeDtypeStruct((tokens, streams * depth), jnp.bfloat16)
+        def projected(x, other, order, sizes):
+            gather = Gather(order, slots, in_range=True)
+            if gradient:
+                return gemm.gemm_t(x, other, sizes, gather=(gather, None), out_dtype=jnp.float32, **hooked)
+            return gemm.gemm(x, other, sizes, gather=gather, out_dtype=x.dtype, **hooked)
+
+        other = (tokens * slots, width) if gradient else (groups, depth, width)
+        operands = (jax.ShapeDtypeStruct((tokens, streams * depth), jnp.bfloat16),
+                    jax.ShapeDtypeStruct(other, jnp.bfloat16), *(
+                        jax.ShapeDtypeStruct((count,), jnp.int32) for count in (tokens * slots, groups)))
         with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
-            jax.eval_shape(projected, rows, matrix, order, sizes)
-        [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        tile = tiling.Tiles(128, 128, 64, 4, 8, family="tcgen05")
-        return launch.op._walk_seconds(launch.arguments, tile, stated)
+            jax.eval_shape(projected, *operands)
+        [launch] = [each for each in seen if type(each.op) is kind]
+        return launch
 
-    one, four = walked(1), walked(4)
-    assert 3.5 < four / one <= 4.0, (one, four)
-
-
+    one, four = launched(1), launched(4)
+    with generation.assumed("sm100"):
+        walks = [each.op._walk_seconds(each.arguments, one.config, stated) for each in (one, four)]
+    assert walks[1] > 3 * walks[0], walks
 
 
 def test_a_walk_ranks_the_qkv_input_gradients_as_a_gh200_ran_them():

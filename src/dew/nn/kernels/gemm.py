@@ -1955,11 +1955,10 @@ def _cotangents(lhs, matrices: tuple, group_sizes, prologue, prologue_arrays, pr
     epilogue reads its accumulator through that output's rounding alone (`_rounded_accumulators`, a pair's
     alike). An output no reverse pass reaches is no part of the VJP, so an output formed for a product of
     its own (`gemm`'s `applied`) recomputes nothing."""
-    from dew.nn.kernels.gemm_route import product_dtype
     count = len(matrices)
     if epilogue is None:
         d_accs = tuple(cotangents[:count])
-        return d_accs, (), tuple(d is None or product_dtype(d.dtype, compute) == compute for d in d_accs)
+        return d_accs, (), tuple(d is None or float_bits.dtype_lossless_in(d.dtype, compute) for d in d_accs)
     # An integer output (a quantizing epilogue's codes and scale bytes) carries no cotangent: its tangent
     # space is float0's, so its zeros join no VJP.
     reached = tuple(at for at, cotangent in enumerate(cotangents)
@@ -2037,7 +2036,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396)."""
-    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch, product_dtype
+    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
@@ -2046,11 +2045,10 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
     # The forward's operand: the prologue's, or a widened read's rows at the compute dtype; its routes wide.
-    operand_dtype = jnp.dtype(compute if prologue is not None or product_dtype(lhs.dtype, compute) == compute
-                              else lhs.dtype)
-    wide = at_least_fp32(functools.reduce(product_dtype, (lhs.dtype, operand_dtype,
-                                                          *(d.dtype for d, _ in reached if wide_rows))))
-    rounded, d_operand = wide if wide_rows else operand_dtype, None
+    at_compute = prologue is not None or float_bits.dtype_lossless_in(lhs.dtype, compute)
+    operand_dtype = jnp.dtype(compute if at_compute else lhs.dtype)
+    wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
+    rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
