@@ -123,7 +123,7 @@ def scattered(outs, scatter):
     are without one. An output an Explicit axis splits along its rows is read at the inverse permutation
     instead, placed as it was (`rows_permuted`): the same rows, where JAX takes no scatter into a split axis
     without its output's placement; a `kernels.combined.Combined`'s rows weighed and summed into their
-    tokens."""
+    tokens, after its initial addend where it holds one."""
     if scatter is None:
         return outs
     # A combined product's rows summed into their tokens as XLA sums them, a meaning no launch differentiates
@@ -131,7 +131,7 @@ def scattered(outs, scatter):
     from dew.nn.kernels.combined import Combined, weighted
 
     if isinstance(scatter, Combined):
-        return weighted(outs, scatter.table, scatter.weights)
+        return weighted(outs, scatter.table, scatter.weights, scatter.initial)
 
     def written(out):
         if explicit_spec(out) is None:
