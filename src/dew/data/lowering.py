@@ -59,6 +59,7 @@ from dew.data.analysis import (
     groups_held,
     indexable,
     position_span,
+    reach as order_reach,
 )
 from dew.data.cache import _Mapped
 from dew.data.completion import (
@@ -114,7 +115,7 @@ from dew.data.mixing import (
     TokenDeficit,
     mixed_indexed,
 )
-from dew.data.ordering import PassWindows, Places, Skipping
+from dew.data.ordering import PassWindows, Places, Skipping, WindowShuffle
 from dew.data.passes import Passes, barren_bound, varies
 from dew.data.pipeline import (
     ACCOUNTS,
@@ -1100,12 +1101,15 @@ def _for_read(pipeline: Pipeline, read: Read) -> Pipeline:
         stage.streaming() if isinstance(stage, Shuffle) else stage for stage in pipeline.stages))
 
 
-def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
-    """An order stage over an indexed dataset."""
+def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset, *, passes: bool
+               ) -> pygrain.MapDataset:
+    """An order stage over an indexed dataset, a window shuffle's windows each pass's where `passes`."""
     if isinstance(stage, Shuffle):
         if stage.window is None:
             return rows.shuffle(stage.seed)
-        return PassWindows(rows, stage.window, stage.seed)
+        if passes:
+            return PassWindows(rows, stage.window, stage.seed)
+        return gx.WindowShuffleMapDataset(rows, window_size=stage.window, seed=stage.seed)
     if isinstance(stage, Slice):
         return rows.slice(stage.selection)
     return rows[: min(stage.count, len(rows))]
@@ -1196,8 +1200,6 @@ class _Build:
 
         mixed = any(isinstance(chain.source, Mixture) for chain in chains(pipeline))
         shuffled = any(isinstance(stage, Shuffle) for stage in _steps(pipeline))
-        windowed = self.read != "streamed" and any(isinstance(stage, Shuffle) and stage.window is not None
-                                                   for stage in _steps(pipeline))
         batched = any(isinstance(stage, Batched) for stage in _steps(pipeline))
         # Held layouts have already left the stage list. Both readers previously scored the private
         # columns of a counted or numbered multi-axis best-fit as if the caller had declared them.
@@ -1217,7 +1219,7 @@ class _Build:
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
                 **({"balance": WorkBalance.DEALING} if balanced else {}),
                 **({"completion": HOLDING} if holding else {}),
-                **({"windows": PassWindows.WINDOWS} if windowed else {})}
+                **({"windows": PassWindows.WINDOWS} if self.windowed(pipeline) else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
@@ -1231,10 +1233,28 @@ class _Build:
         return _consumes(pipeline) or bool(self.stamped)
 
     def held(self, pipeline: Pipeline, at: int) -> Held | None:
-        """How a reorder at `at` in `pipeline` holds the counts of the examples its units carry
-        (`dew.data.completion.held`), over the stages written before it, a memory read's held ones first
-        (`_written`); None where none is held."""
-        return held(_written(pipeline.source, pipeline.stages[:at]), counting=self.counting(pipeline))
+        """How a reorder at `at` in `pipeline` holds the counts its units carry (`dew.data.completion.held`),
+        over the stages written before it (`_written`): counted past the bound's marks before it, or from a
+        root whose mix stamps its draws (`stamped`); a mark after it, uncounted there, holds none."""
+        written = _written(pipeline.source, pipeline.stages[:at])
+        return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
+
+    def windows(self, pipeline: Pipeline, at: int) -> bool:
+        """Whether a window shuffle at `at` in `pipeline` draws an order that ends by index, each pass's
+        windows its own (`dew.data.ordering.PassWindows`, `rules.windows`): a global order's rows reach it
+        indexed, a share's from an indexed root (cached one for one) through no step that streams them."""
+        before = pipeline.stages[:at]
+        if self.read == "streamed" or order_reach(before, self.lowering.parts_unending)[0]:
+            return False
+        streams = any(_drops(stage) or isinstance(stage, (Workers, Prefetch, Interleave)) for stage in before)
+        cached = self.lowering.cache is None or self.lowering.one_to_one
+        return self.global_order or (not isinstance(pipeline.source, Combined) and cached and not streams)
+
+    def windowed(self, pipeline: Pipeline) -> bool:
+        """Whether a window shuffle in `pipeline`'s tree windows each pass (`windows`)."""
+        return (any(isinstance(stage, Shuffle) and stage.window and self.windows(pipeline, at)
+                    for at, stage in enumerate(pipeline.stages))
+                or any(self.child(index).windowed(child) for index, child in enumerate(children(pipeline))))
 
     @property
     def global_order(self) -> bool:
@@ -1983,24 +2003,24 @@ class _Build:
             varying = () if certain else moving
             share = f"{_name(pipeline)} (share {partition.index} of {partition.count})"
             return _repeated(rows, stage.epochs, share, self.loading, certain=certain, varying=varying)
-        from dew.data.ordering import WindowShuffle
-
         if isinstance(stage, Shuffle) and counted and (hold := self.held(pipeline, at)) is not None:
             # Each example's count waits for every unit holding a piece of it (`dew.data.completion`): a row
             # before the batch, a batch after it; an indexed order's in place, so it stays indexed.
             units = BATCHES if at > pipeline.batch_at else ROWS
             # A window's places draw its own units (`PassWindows`), so an endless order holds one's table.
             if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
-                held_rows = released_in_place(rows, functools.partial(_reordered, stage), hold, units,
-                                              block=stage.window)
+                order = functools.partial(_reordered, stage, passes=self.windows(pipeline, at))
+                held_rows = released_in_place(rows, order, hold, units, block=stage.window)
                 return self.skipping(held_rows, pipeline, at)
             numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
-            if self.read == "memory" and not self.lowering.endless:
-                return released(numbered, stage.window, stage.seed, units)
-            if stage.window is not None:
+            if stage.window is not None:  # Released as each is drawn, however far the stream reads.
                 return Completed(WindowShuffle(numbered, window=stage.window, seed=stage.seed), units)
+            # A memory read's whole order of a stream that ends, read through once to place each count.
+            if self.read == "memory" and not order_reach(pipeline.stages[:at],
+                                                          self.lowering.parts_unending)[0]:
+                return released(numbered, None, stage.seed, units)
         if isinstance(stage, (Shuffle, Slice, Limit)) and isinstance(rows, pygrain.MapDataset):
-            return self.skipping(_reordered(stage, rows), pipeline, at)
+            return self.skipping(_reordered(stage, rows, passes=self.windows(pipeline, at)), pipeline, at)
         if isinstance(stage, Shuffle) and stage.window is not None:
             rows = WindowShuffle(_as_iter(rows, self.loading), window=stage.window, seed=stage.seed)
         elif isinstance(stage, (Shuffle, Slice)):

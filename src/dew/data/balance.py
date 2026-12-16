@@ -160,14 +160,17 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
 
     def record(self, index: int) -> Item | None:
         block, place = divmod(index, self._size)
-        if self._block is None or self._block[0] != block:
+        # One snapshot of a block's order: loading threads ask items of other blocks at once.
+        dealt = self._block
+        if dealt is None or dealt[0] != block:
             start = block * self._size
             held = range(start, min(start + self._size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
-                                                shards=self._shards)
-        return self._given[block * self._size + self._block[1][place]]
+            dealt = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
+                                          shards=self._shards)
+            self._block = dealt
+        return self._given[block * self._size + dealt[1][place]]
 
 
 def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, partition: DataPartition,

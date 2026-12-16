@@ -9,7 +9,6 @@ from __future__ import annotations
 import dataclasses
 
 from dew.data.analysis import _name, _steps, rejects
-from dew.data.completion import held, reorders
 from dew.data.pipeline import (
     Configured,
     FlatMap,
@@ -93,10 +92,9 @@ def _placement(pipeline: Pipeline, *, passes: bool, counting: bool) -> int | str
     by. Neither stands in phases, which end by steps, nor in a mixed corpus that packs on its own, whose
     records reach the mix as windows. A bound refuses a repeat with a count before it, or any repeat after
     it, the batch's included, which would cut or repeat what it bounds; a count, which bounds nothing,
-    reads every repeat as written, and stands nowhere a native Grain step after it would drop its count, or
-    a reorder after it (a shuffle, a balanced batch) would hold each count back until its example's every
-    unit was drawn (`dew.data.completion.held`: past a layout cutting examples or a step splitting rows),
-    which a read counting none would not; a whole-document pack reordered holds none."""
+    reads every repeat as written, and stands nowhere a native Grain step after it would drop its count. A
+    reorder after it that holds each count back until its example's every unit is drawn
+    (`dew.data.completion.held`) defers the count and loses none, so it counts there too."""
     name = _name(pipeline)
     if isinstance(pipeline.source, Phases):
         return "phases end each phase at a step, so their run is bounded in steps, not examples"
@@ -106,12 +104,8 @@ def _placement(pipeline: Pipeline, *, passes: bool, counting: bool) -> int | str
     at = _one_example_until(pipeline, passes=passes)
     stages = pipeline.stages
     if counting:
-        after = stages[at:]
-        # A reorder past the mark that holds its counts back (`completion.held`, the counts starting there).
-        holds = any(held(after[:place], counting=True) is not None
-                    for place, stage in enumerate(after) if reorders((stage,)))
-        if holds or any(isinstance(stage, Native) for stage in after):
-            return f"{name} drops or holds back the count of what it consumes after its pass is counted"
+        if any(isinstance(stage, Native) for stage in stages[at:]):
+            return f"{name} drops the count of what it consumes after its pass is counted"
         return at
     if any(isinstance(stage, Repeat) and (index >= at or stage.epochs is not None)
            for index, stage in enumerate(stages)):
