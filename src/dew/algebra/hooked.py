@@ -124,12 +124,14 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     first = pullback.first
     shape = shape_of(first)
+    # The span's other results, which its launch makes only as it stores the hook's: none a side of it.
+    others = {var for var, _ in pullback.rest}
     made, chain, sides = {first}, [], {}
     for at in range(place + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[at]
         if at in held or not any(isinstance(var, jcore.Var) and var in made for var in equation.invars):
             continue
-        read = [_side(index, var, shape) for var in equation.invars
+        read = [None if var in others else _side(index, var, shape) for var in equation.invars
                 if isinstance(var, jcore.Var) and var not in made]
         laid = [side for side in read if side is not None]
         if (not entrywise(equation.primitive) or equation.effects or len(laid) != len(read)
