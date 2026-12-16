@@ -1296,6 +1296,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     from dew.nn import norms
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.programs import shape_of
     from dew.nn.sharding import RESIDUAL
     from dew.training import MeshSpec
 
@@ -1333,12 +1334,17 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     operands = (streams, jnp.asarray(rng.integers(1, 4, (2, 8, 4)) / 4, f32),
                 jnp.asarray(rng.integers(2, 6, (256,)) / 4, f32), residual,
                 jnp.asarray(rng.integers(-3, 4, (2, 8, 4)), f32))
-    # The B200's route on the host, its kernels interpreted (`generation.assumed`'s `interpreted`).
+    # The B200's route on the host, its kernels interpreted (`generation.assumed`'s `interpreted`): the
+    # consumers leave the step for the region's call, and the step computes as written.
     with generation.assumed("sm100", interpreted=True):
         closed = jax.make_jaxpr(step)(*operands)
-        with tuning.seen() as launches:
-            program = algebra.rewritten_program(closed)
-        assert {len(roles) for roles in hooked_sides(launches)} == {2}, hooked_sides(launches)
+        program = algebra.rewritten_program(closed)
+
+        def gated(jaxpr):
+            return sum(equation.primitive is jax.lax.mul_p and shape_of(equation.outvars[0]) == streamed
+                       for equation in jaxpr.eqns)
+
+        assert gated(closed.jaxpr) == 1 and gated(program.jaxpr) == 0, program
         assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(jaxpr_as_fun(closed))(*operands))
 
 
