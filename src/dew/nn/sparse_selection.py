@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import kept_axes, logical_spec, mesh_axes
+from dew.mesh import logical_spec, mesh_axes
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -373,19 +373,26 @@ def _laid_keys(values, rows: int, fill: int) -> jax.Array:
 def _rows_of(array) -> P:
     """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
     selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
-    T]` row's batch): each dimension's Explicit axes its type places it on, then the Auto axes the residual
-    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit placement
-    states. An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole
-    on each of its shards, as the template takes its words (`on_attention_shards`: replicated past their
-    batch)."""
+    T]` row's batch): each dimension's Explicit axes its type places it on and the Auto axes the residual
+    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep and its attention reads its
+    words by), in the layout's order where the Explicit placement keeps it, else the placement's axes first.
+    An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole on each
+    of its shards, as the template takes its words (`on_attention_shards`: replicated past their batch)."""
     lead = min(array.ndim - 1, 2)
     auto = set(jax.sharding.get_abstract_mesh().auto_axes)
     placed = explicit_placement(jax.typeof(array))
     stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
-    laid = (*kept_axes(logical_spec(RESIDUAL[:lead], array.shape[:lead]), auto.__contains__),
-            *(None,) * lead)[:lead]
-    rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
-    return P(*(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows))
+    laid = (*logical_spec(RESIDUAL[:lead], array.shape[:lead]), *(None,) * lead)[:lead]
+
+    def joined(explicit, logical):
+        explicit, logical = mesh_axes(explicit), mesh_axes(logical)
+        if [axis for axis in logical if axis in explicit] == list(explicit):
+            axes = tuple(axis for axis in logical if axis in explicit or axis in auto)
+        else:
+            axes = explicit + tuple(axis for axis in logical if axis in auto)
+        return None if not axes else axes[0] if len(axes) == 1 else axes
+
+    return P(*(joined(each, logical) for each, logical in zip(stated, laid, strict=True)))
 
 
 def _packed_on_shards(chosen, groups, own, documents):

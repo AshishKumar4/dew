@@ -322,18 +322,19 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
-def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int]]:
+def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int], list]:
     """`fn`'s launches (custom calls of `target`, its program's one kernel) of the arguments `args_of(rows)`
     builds, lowered for B300s: their count on two devices whose Auto data axis splits the rows (two of
-    them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and each
-    launch's first operand's leading dimension, the rows a device holds, on four of Auto data replicas beside
-    an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis splitting the batch
-    (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s)."""
+    them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and on four of
+    Auto data replicas beside an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis
+    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s), each launch's first operand's
+    leading dimension (the rows a device holds) and its map's placement of that operand's batch."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
     from dew.nn.kernels.generation import compile_only_gpus
     from dew.nn.kernels.lowered import custom_calls
 
@@ -344,7 +345,7 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int]]
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
     heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
     devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
-    rows = []
+    rows, batches = [], []
     with nn.logical_axis_rules(DEFAULT_RULES):
         counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
         for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
@@ -352,11 +353,14 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int]]
             # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
             # alone, which names no device to lower for.
             with compiling_for("sm103", mixed), jax.set_mesh(mixed):
-                lowered = jax.jit(fn).trace(*(
+                traced = jax.jit(fn).trace(*(
                     jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
-                    for arg in args_of(batch))).lower()
+                    for arg in args_of(batch)))
+                lowered = traced.lower()
             rows += [call.operands[0][0] for call in launches(lowered)]
-    return counts, rows
+            batches += [eq.params["in_specs"][0][0] for eq in programs.equations(traced.jaxpr.jaxpr)
+                        if eq.primitive.name == "shard_map"]
+    return counts, rows, batches
 
 
 @COMPILES_ON_CPU
@@ -390,7 +394,9 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
     # One launch a device, each of the mixed meshes' on a device's one batch row.
-    assert _launched_on_meshes(packed, selection, TRITON_TARGET) == ([1, 1], [1, 1])
+    # The rows placed as the attention reads its words, the layout's batch axes in its order.
+    launched = _launched_on_meshes(packed, selection, TRITON_TARGET)
+    assert launched == ([1, 1], [1, 1], ["data", ("data", "fsdp")]), launched
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
@@ -456,7 +462,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
             assembled.MOSAIC_TARGET.decode())
-        assert launched == ([1, 1], [512, 512]), launched
+        assert launched == ([1, 1], [512, 512], ["data", ("data", "fsdp")]), launched
 
 
 @pytest.mark.mesh(devices=4)
