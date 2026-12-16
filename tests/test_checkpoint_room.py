@@ -1,0 +1,119 @@
+"""A run whose checkpoint directory fills up (`dew.checkpoints._room`; checkpoints.md, a full disk): its saves
+recover as `Checkpoints.faults` says, its last known-good step untouched, on one process and across a pool."""
+
+import errno
+import hashlib
+import os
+import signal
+import threading
+import time
+from pathlib import Path
+
+import jax
+import numpy as np
+import optax
+import pytest
+from affine_run import BATCH, Counting, Regression
+from process_support import run_pool
+from recording import RecordingTracker
+from room_support import Quota, Quoted, nospace, wrapped
+
+from dew.checkpoints._room import MARGIN
+from dew.data.dataset import Loader
+from dew.telemetry.records import CheckpointSkipped
+from dew.training import Trainer
+
+ROOM_WORKER = Path(__file__).with_name("checkpoint_room_worker.py")
+
+
+def digest(directory: Path) -> dict[str, str]:
+    """Each file under `directory` by its path, as its bytes hash."""
+    return {str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*")) if path.is_file()}
+
+
+def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_until_room(tmp_path):
+    """One run resumed across a disk that fills. With room for half a step more, each save fails with no
+    space, deletes the step before the last known-good one and lands. With room for none even then, a save
+    mid-run that fails as a store's wrapped error (no errno, the directory's room short of it) deletes what it
+    may, is skipped and reported, and the run trains on; the run's last save waits for room, a SIGUSR1 ending
+    its wait once the disk takes it, and lands. The last known-good step stays bit-identical and restorable
+    throughout. Under `faults="raise"` the first save short of room ends the run, deleting nothing."""
+    directory = str(tmp_path / "run")
+    quota, tracker, refusing = Quota(1 << 60), RecordingTracker(), [True]
+
+    def checkpointer(failure=nospace, **options) -> Quoted:
+        return Quoted(directory, lambda step, size: refusing[0] and quota.refuses(directory, size), failure,
+                      room=quota, keep=10, **options)
+
+    def run(checkpoints: Quoted, steps: int):
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                          tracker=tracker)
+        return trainer, trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=steps,
+                                    checkpoint_every=1)
+
+    first = checkpointer()
+    run(first, 2)
+    assert first.committed() == [1, 2] and first.refused == []
+
+    quota.limit = MARGIN + 2 * quota.unit + quota.unit // 2
+    making = checkpointer()
+    _, good = run(making, 4)
+    assert making.refused == [3, 4] and making.skipped == []
+    assert making.committed() == [3, 4]
+    held = digest(Path(directory) / "4")
+
+    quota.limit = MARGIN + 2 * quota.unit - 1
+    full = checkpointer(wrapped, wait=60.0)
+    done, lifted = threading.Event(), []
+
+    def lift() -> None:
+        while 6 not in full.refused and not done.is_set():
+            done.wait(0.05)
+        refusing[0] = False
+        lifted.append(time.monotonic())
+        while not done.is_set():
+            os.kill(os.getpid(), signal.SIGUSR1)
+            done.wait(0.2)
+
+    previous = signal.signal(signal.SIGUSR1, lambda number, frame: None)
+    lifter = threading.Thread(target=lift, name="room lifter")
+    lifter.start()
+    try:
+        trainer, last = run(full, 6)
+    finally:
+        done.set()
+        lifter.join()
+        signal.signal(signal.SIGUSR1, previous)
+    # The last save's wait (15 s before its first retry) was ended by the signal once the disk took the save.
+    assert time.monotonic() - lifted[0] < 10.0
+    assert full.refused == [5, 5, 6] and full.skipped == [5]
+    assert [(step, record.step) for step, record in tracker.artifacts
+            if isinstance(record, CheckpointSkipped)] == [(5, 5)]
+    assert full.committed() == [4, 6]
+    assert digest(Path(directory) / "4") == held
+    assert not list(Path(directory).glob("*.orbax-checkpoint-tmp*"))
+    for step, expected in ((4, good), (6, last)):
+        read, _ = full.restore(None, step)
+        for mine, theirs in zip(jax.tree.leaves(read["variables"]), jax.tree.leaves(expected.variables),
+                                strict=True):
+            np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+    refusing[0] = True
+    raising = checkpointer(faults="raise")
+    with pytest.raises(OSError) as raised:
+        run(raising, 8)
+    assert raised.value.errno == errno.ENOSPC and raising.refused == [7]
+    assert raising.committed() == [4, 6]
+
+
+@pytest.mark.distributed
+def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
+    """Two processes whose saves fail alike for room, rank 0's as a store's wrapped error with its directory
+    short of room and rank 1's with no space: every process makes room through Orbax's barriered deletes as
+    process 0 decides them, lands the retried save, skips the save no room is made for, and reports alike."""
+    reports = run_pool("full_disk", tmp_path, 2, script=ROOM_WORKER, devices=1)
+    for report in reports:
+        assert (report["refused"], report["skipped"], report["committed"], report["steps"]) == (
+            [3, 5, 5], [5], [4, 6], 6), reports
+    assert [report["reported"] for report in reports] == [[5], []]

@@ -120,6 +120,7 @@ from dew.checkpoints._published import (
     swept,
 )
 from dew.checkpoints._replicas import Grid, _covered, _from_replicas, _zeros
+from dew.checkpoints._room import Room, need, settled, written
 from dew.checkpoints._state_trees import (
     TreePath,
     _at,
@@ -966,20 +967,38 @@ class Checkpoints:
     pool's local checkpoint restores onto the placement it was written with,
     because no process holds another process's shards (`_check_placement`);
     one process's, and the persistent checkpoint, restore onto any mesh.
+
+    A save the directory has no room for (`dew.checkpoints._room`), with `faults="continue"`, clears its
+    partial write and deletes the steps older than the last known-good one until it fits, then tries once
+    more; still short, a step mid-run is skipped (`skipped`, the run training on) and a run's last waits up
+    to `wait` seconds for room, tried again as room appears, on SIGUSR1 or on Enter. `faults="raise"`
+    ends the run at the first such failure.
     """
 
     def __init__(self, directory: str, *, keep: int | Keep = Keep.latest,
-                 local_directory: str | None = None, local_every: int | str | None = None):
+                 local_directory: str | None = None, local_every: int | str | None = None,
+                 faults: Literal["continue", "raise"] = "continue", wait: float = 3600.0,
+                 room: Room | None = None):
         if (local_directory is None) != (local_every is None):
             raise ValueError(
                 "local checkpoints take both local_directory and local_every: where "
                 "every host writes its copy, and every how many steps")
+        if faults not in ("continue", "raise"):
+            raise ValueError(f'faults is "continue" or "raise", got {faults!r}')
         if isinstance(local_every, str):
             share(local_every)
         elif local_every is not None and local_every < 1:
             raise ValueError(f"local_every must be at least 1, got {local_every}")
         self.directory = str(location(directory))
         self.keep = Keep(latest=keep) if isinstance(keep, int) else keep
+        # A save its directory has no room for (`dew.checkpoints._room`): "continue" recovers it, a step
+        # mid-run skipped and a run's last waited for up to `wait` seconds; "raise" ends the run. `room`
+        # reads the directory's room; `skipped` holds the steps whose saves were skipped, in order.
+        self.faults, self.wait_seconds, self.room = faults, wait, room or Room()
+        self.skipped: list[int] = []
+        self._said = 0
+        # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`).
+        self._unlanded: tuple[int, int] | None = None
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
         self._pending: int | None = None
@@ -1015,8 +1034,9 @@ class Checkpoints:
         if not eligible:
             return ()
         store = self._open()
-        store.check_for_errors()
-        # A save can commit while kept() reads the directory. Its published ranking takes precedence.
+        # A save can commit while kept() reads the directory. Its published ranking takes precedence. A save
+        # in flight's failure is read where the run waits for it (`_room.settled`), not here: Orbax raises it
+        # once, and its own wait, read without it, would finalize the failed save as landed.
         if self._pending is not None and not store.is_saving_in_progress():
             self._pending = None
         retained = {checkpoint.step: checkpoint.metrics for checkpoint in self.kept()}
@@ -1487,7 +1507,7 @@ class Checkpoints:
             self._provisional = held
             raise
         self._committed.pop(step, None)
-        self._pending = step
+        self._pending, self._unlanded = step, (step, need(payloads))
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         _landed_in_place(persistent, state_tree)
@@ -2398,7 +2418,7 @@ class Checkpoints:
         opened = [writer for writer in (self._manager, self._local_manager) if writer is not None]
 
         def detached():
-            self._manager, self._local_manager, self._pending = None, None, None
+            self._manager, self._local_manager, self._pending, self._unlanded = None, None, None, None
             self._metadata = self._recovery = None
             self._committed.clear()
             self._staged.clear()
@@ -2416,8 +2436,34 @@ class Checkpoints:
         anything that reads a checkpoint back has to call this first.
         """
         with region("checkpoint.wait"):
-            attempted([*(("Checkpoint wait", writer.wait_until_finished)
-                         for writer in (self._manager, self._local_manager) if writer is not None),
-                       ("Checkpoint compiles ahead", ahead_done)])
+            failed = None
+            try:
+                attempted([*(("Checkpoint wait", writer.wait_until_finished)
+                             for writer in (self._manager, self._local_manager) if writer is not None),
+                           ("Checkpoint compiles ahead", ahead_done)])
+            except Exception as failure:
+                failed = failure
+            # A save that landed short of room is skipped, every process alike (`_room.settled`).
+            settled(self, failed)
             self._pending = None
             self._project()
+
+    def written(self, step: int, write: Callable[[], None], tree: object, *, final: bool,
+                say: Callable[[str], None]) -> bool:
+        """`write`, the save of step `step`'s `tree`, whether it saved, recovered where its directory has no
+        room as `faults` says (`dew.checkpoints._room.written`): a step mid-run skipped, a run's last
+        (`final`) waited for, the save in flight before it settled first."""
+        return written(self, step, write, need(tree), final=final, say=say)
+
+    def unsaid(self) -> list[int]:
+        """The steps whose saves were skipped (`skipped`) since this was last read: those a run reports
+        (`dew.telemetry.records.CheckpointSkipped`), a save in flight's among them once a wait settled it."""
+        unsaid, self._said = self.skipped[self._said:], len(self.skipped)
+        return unsaid
+
+    def lost(self, step: int) -> bool:
+        """Whether step `step`'s save was skipped for room (`skipped`), a save of it in flight landed first,
+        every process alike: a run's last step, saved before the run knew it was its last, saved again."""
+        if self._unlanded is not None and self._unlanded[0] == step:
+            self.wait()
+        return step in self.skipped

@@ -28,7 +28,7 @@ from dew.checkpoints._step_records import (
 from dew.data.dataset import DataPartition
 from dew.state import TrainState, local_count, occupied, replays_window
 from dew.telemetry.profile import region
-from dew.telemetry.records import CheckpointRequested, FitEnded
+from dew.telemetry.records import CheckpointRequested, CheckpointSkipped, FitEnded
 from dew.training._fit import FitRun, _rollout_saved
 from dew.training._lowering import Lowered
 from dew.training.display import goodput
@@ -90,8 +90,17 @@ def saved_checkpoint[L, E](
                              _save=paired, **durable)
 
         if persistent:
-            trainer._report(CheckpointRequested(checkpoints.directory), step, write)
-            interval.saved(step, resumable=not weights_only)
+            # A directory short of room for the save recovers as the checkpointer's faults say
+            # (`Checkpoints.written`): a run's last save, its stream closed (`Trainer._wind_down`), waits for
+            # room where a step mid-run is skipped, as a save in flight before it that landed short is.
+            saved: list[bool] = []
+            trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
+                checkpoints.written(step, write, envelope["state"], final=run.train is None,
+                                    say=trainer._display.note)))
+            for skipped in checkpoints.unsaid():
+                trainer._report(CheckpointSkipped(checkpoints.directory, skipped), step)
+            if saved == [True]:
+                interval.saved(step, resumable=not weights_only)
         if local:
             if promoted:
                 checkpoints.wait()
