@@ -1236,7 +1236,7 @@ def _in_layer_product(xla, dimension_numbers, precision, preferred_element_type,
                 Realization(portable, launch=True, placed=placed))
 
 
-def rows_split(lhs: jax.Array) -> jax.sharding.PartitionSpec | None:
+def rows_split(lhs: jax.Array | jax.ShapeDtypeStruct) -> jax.sharding.PartitionSpec | None:
     """A projection or router can run locally when every active mesh axis splits complete rows.
 
     Use the actual Explicit partitions for a gathered region. On Auto axes use the logical
