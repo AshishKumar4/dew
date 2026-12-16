@@ -14,3 +14,16 @@
 --start-from=rime_facts::TargetSm::supports_wgmma
 --start-from=rime_facts::TargetSm::supports_tcgen05
 --start-from=rime_facts::TargetSm::supports_tma
+--start-from=rime_facts::work::seconds
+--start-from=rime_facts::work::launch_seconds
+--start-from=rime_facts::work::walked
+--start-from=rime_facts::work::most_works
+--start-from=rime_facts::work::Work::then
+--start-from=rime_facts::work::Work::add_parallel
+--start-from=rime_facts::work::Work::repeated
+--start-from=rime_facts::work::cheaper_values
+--start-from=rime_facts::work::FusedSchedule::price
+--start-from=rime_facts::work::WalkSchedule::price
+--start-from=rime_facts::work::sharing
+--opaque=rime_facts::catalog::_::_
+--include=rime_facts::catalog::_::below

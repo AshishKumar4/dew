@@ -1,6 +1,7 @@
 import Lean
 import Rime.Facts.Wave
 import Rime.Facts.Target
+import Rime.Facts.Pricing
 
 /-!
 # Rime's guarantees, and the audit every build runs over them
@@ -57,6 +58,28 @@ def widensNonZeroU32 : List Name :=
   [`core.num.niche_types.NonZeroU32Inner,
     `core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from]
 
+/-- What every function given a target reaches through its type: the catalog's maps and its
+`Option<NonZeroU32>` multiprocessor count. -/
+def targetTypes : List Name :=
+  [`alloc.collections.btree.map.BTreeMap, `core.num.niche_types.NonZeroU32Inner,
+    `core.num.nonzero.NonZero]
+
+/-- The derived `Default`s of an architecture's records, which its accessor's model needs. -/
+def inhabitedArchitecture : List Name :=
+  [`instInhabitedArchitecture, `instInhabitedArchitecture.default, `instInhabitedArchitectureRates,
+    `instInhabitedArchitectureRates.default, `instInhabitedIsaLegality,
+    `instInhabitedIsaLegality.default]
+
+/-- Reading a `NonZero<u32>` (`get`, through `ZeroablePrimitive`'s `Clone` of the niche). -/
+def readsNonZeroU32 : List Name :=
+  [`core.num.nonzero.NonZero, `core.num.niche_types.NonZeroU32Inner, `core.num.nonzero.NonZero.get,
+    `core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone]
+
+/-- A target's facts, each read through its uninterpreted accessor: `TargetSpec::<fact>` and the
+`read` its model returns. -/
+def reads (facts : List String) : List Name :=
+  facts.flatMap fun f => [.str `catalog.TargetSpec f, .str (.str `catalog.TargetSpec f) "read"]
+
 def guarantees : List Guarantee := [
   { entry := `rime_facts.work.spread, proof := `Rime.Facts.spread_spec
     domain := "every programs: i64 and over: NonZeroU64", trusts := readsNonZeroU64 },
@@ -81,7 +104,149 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.as_u16_from_u16
     domain := "every code: u16" },
   { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
-    domain := "every TargetSm" }
+    domain := "every TargetSm" },
+  { entry := `rime_facts.work.Chain.copied, proof := `Rime.Facts.copied_spec
+    domain := "every chain" },
+  { entry := `rime_facts.work.Chain.then, proof := `Rime.Facts.chain_then_spec
+    domain := "every two chains" },
+  { entry := `rime_facts.work.Chain.times, proof := `Rime.Facts.chain_times_spec
+    domain := "every chain and count: f64" },
+  { entry := `rime_facts.work.Chain.outlasts, proof := `Rime.Facts.outlasts_spec
+    domain := "every two chains" },
+  { entry := `rime_facts.work.kept_chains, proof := `Rime.Facts.kept_chains_spec
+    domain := "every chains"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.parallel_chains, proof := `Rime.Facts.parallel_chains_spec
+    domain := "every left and right chains with left.len() + right.len() ≤ usize::MAX"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.followed_chains, proof := `Rime.Facts.followed_chains_spec
+    domain := "every first and then chains with first.len() * then.len() ≤ usize::MAX"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.by_buffer_add, proof := `Rime.Facts.by_buffer_add_spec
+    domain := "every left and right" },
+  { entry := `rime_facts.work.Work.add_parallel, proof := `Rime.Facts.add_parallel_spec
+    domain := "every two works with at most usize::MAX chains together"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.Work.then, proof := `Rime.Facts.work_then_spec
+    domain := "every two works whose chain counts multiply to at most usize::MAX"
+    trusts := [`alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.Work.repeated, proof := `Rime.Facts.work_repeated_spec
+    domain := "every work and count: f64" },
+  { entry := `rime_facts.work.Work.issued, proof := `Rime.Facts.issued_spec
+    domain := "every work" },
+  { entry := `rime_facts.work.Work.scaled_per_program, proof := `Rime.Facts.scaled_per_program_spec
+    domain := "every work and count: f64" },
+  { entry := `rime_facts.work.most_works, proof := `Rime.Facts.most_works_spec
+    domain := "every works with at most usize::MAX chains together"
+    trusts := [`F64.Insts.CoreDefaultDefault.default,
+      `alloc.vec.Vec.Insts.CoreDefaultDefault.default, `alloc.vec.Vec.truncate] },
+  { entry := `rime_facts.work.rates, proof := `Rime.Facts.rates_spec
+    domain := "every target and device: bool"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "bf16_peak", "fp8_peak", "is_tpu", "l2_rate", "loaded_clock_hz", "memory_rate", "tensor_rate"]
+      ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY, `core.option.Option.or] },
+  { entry := `rime_facts.work.core_rates, proof := `Rime.Facts.core_rates_spec
+    domain := "every target"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "bf16_peak", "fp8_peak", "is_tpu", "l2_rate", "loaded_clock_hz", "memory_rate", "tensor_rate"]
+      ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY, `core.option.Option.or] },
+  { entry := `rime_facts.work.UnitSeconds.sum, proof := `Rime.Facts.unit_sum_spec
+    domain := "every unit seconds" },
+  { entry := `rime_facts.work.UnitSeconds.max_unit, proof := `Rime.Facts.max_unit_spec
+    domain := "every unit seconds"
+    trusts := [`core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.units, proof := `Rime.Facts.units_spec
+    domain := "every work and rates" },
+  { entry := `rime_facts.work.latency_bound, proof := `Rime.Facts.latency_bound_spec
+    domain := "every work, rates, target and held: f64"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture"] },
+  { entry := `rime_facts.work.spanned, proof := `Rime.Facts.spanned_spec
+    domain := "every work and latency: Option<f64>" },
+  { entry := `rime_facts.work.step_latency, proof := `Rime.Facts.step_latency_spec
+    domain := "every target and device: bool"
+    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.chained, proof := `Rime.Facts.chained_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ reads ["barrier_seconds", "copy_latency", "fence_latency",
+      "kernel_step_seconds", "mma_latency", "product_latency", "store_latency",
+      "store_reduce_latency"] },
+  { entry := `rime_facts.work.path, proof := `Rime.Facts.path_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ reads ["barrier_seconds", "copy_latency", "fence_latency",
+      "kernel_step_seconds", "mma_latency", "product_latency", "step_seconds", "store_latency",
+      "store_reduce_latency"] },
+  { entry := `rime_facts.work.waited_whole, proof := `Rime.Facts.waited_whole_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ reads ["copy_latency"] },
+  { entry := `rime_facts.work.grouped, proof := `Rime.Facts.grouped_spec
+    domain := "every unit seconds and target"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] },
+  { entry := `rime_facts.work.overlapped, proof := `Rime.Facts.overlapped_spec
+    domain := "every unit seconds, target and waited: f64"
+    trusts := targetTypes ++ inhabitedArchitecture ++ reads ["architecture", "is_tpu"] ++
+      [`core.f64.F64.NEG_INFINITY] },
+  { entry := `rime_facts.work.walked, proof := `Rime.Facts.walked_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "bf16_peak", "copy_latency", "fence_latency", "fp8_peak", "is_tpu",
+      "kernel_step_seconds", "l2_rate", "loaded_clock_hz", "memory_rate", "mma_latency",
+      "product_latency", "step_seconds", "store_latency", "store_reduce_latency", "tensor_rate"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY,
+      `core.option.Option.or] },
+  { entry := `rime_facts.work.seconds, proof := `Rime.Facts.seconds_spec
+    domain := "every work and target"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "bf16_peak", "copy_latency", "fence_latency", "fp8_peak", "is_tpu",
+      "kernel_step_seconds", "l2_rate", "launch_seconds", "loaded_clock_hz", "memory_rate",
+      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency",
+      "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY,
+      `core.f64.F64.NEG_INFINITY, `core.option.Option.or] },
+  { entry := `rime_facts.work.sharing, proof := `Rime.Facts.sharing_spec
+    domain := "every programs, resident: i64 and target whose multiprocessors are nonzero, as \
+      NonZeroU32 makes them"
+    trusts := readsNonZeroU64 ++ widensNonZeroU32 ++ targetTypes },
+  { entry := `rime_facts.work.streamed, proof := `Rime.Facts.streamed_spec
+    domain := "every bytes, bandwidth: f64, busiest: i64 and multiprocessors: NonZeroU32"
+    trusts := readsNonZeroU32 ++ [`F64.Insts.CoreConvertFromU32.from] },
+  { entry := `rime_facts.work.Serial.hidden, proof := `Rime.Facts.hidden_spec
+    domain := "every serial schedule and tensor, issue: f64" },
+  { entry := `rime_facts.work.launch_seconds, proof := `Rime.Facts.launch_seconds_spec
+    domain := "every work, programs, resident: i64, warps: f64, serial schedule and target whose \
+      multiprocessors are nonzero, as NonZeroU32 makes them"
+    trusts := readsNonZeroU64 ++ atLeastOne ++ widensNonZeroU32 ++ targetTypes ++
+      inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture", "barrier_seconds",
+      "bf16_peak", "clocks", "copy_latency", "fence_latency", "fp8_peak", "is_tpu",
+      "kernel_step_seconds", "l2_rate", "launch_seconds", "loaded_clock_hz", "memory_rate",
+      "mma_latency", "product_latency", "step_seconds", "store_latency", "store_reduce_latency",
+      "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY,
+      `core.f64.F64.NEG_INFINITY, `core.num.I64.saturating_mul,
+      `core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul, `core.option.Option.or,
+      `instInhabitedClocked, `instInhabitedClocked.default] },
+  { entry := `rime_facts.work.FusedSchedule.pieces, proof := `Rime.Facts.fused_pieces_spec
+    domain := "every fused schedule and work"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "bf16_peak", "fixed_seconds", "fp8_peak", "is_tpu", "l2_rate", "loaded_clock_hz",
+      "memory_rate", "tensor_rate"] ++ [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY,
+      `core.option.Option.or] },
+  { entry := `rime_facts.work.FusedSchedule.spanned, proof := `Rime.Facts.fused_spanned_spec
+    domain := "every fused schedule and work"
+    trusts := targetTypes ++ reads ["kernel_step_seconds", "step_seconds"] },
+  { entry := `rime_facts.work.FusedSchedule.price, proof := `Rime.Facts.fused_price_spec
+    domain := "every fused schedule and work"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "bf16_peak", "fixed_seconds", "fp8_peak", "is_tpu", "kernel_step_seconds", "l2_rate",
+      "loaded_clock_hz", "memory_rate", "step_seconds", "tensor_rate"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY, `core.option.Option.or] },
+  { entry := `rime_facts.work.WalkSchedule.price, proof := `Rime.Facts.walk_price_spec
+    domain := "every walk schedule and work"
+    trusts := targetTypes ++ inhabitedArchitecture ++ readsNonZeroU32 ++ reads ["architecture",
+      "barrier_seconds", "bf16_peak", "copy_latency", "fence_latency", "fp8_peak", "is_tpu",
+      "kernel_step_seconds", "l2_rate", "loaded_clock_hz", "memory_rate", "mma_latency",
+      "product_latency", "step_seconds", "store_latency", "store_reduce_latency", "tensor_rate"] ++
+      [`F64.Insts.CoreConvertFromU32.from, `core.f64.F64.INFINITY, `core.f64.F64.NEG_INFINITY,
+      `core.option.Option.or] },
+  { entry := `rime_facts.work.cheaper_values, proof := `Rime.Facts.cheaper_values_spec
+    domain := "every two values and their unpriced slices" }
 ]
 
 /-- The module that declares `n`, where it is an extracted one. -/
