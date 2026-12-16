@@ -1343,9 +1343,10 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
     # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
     # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
-    # (`report._certifying_placement`).
-    around = contextlib.nullcontext() if placed == "map alone" else jax.set_mesh(mesh)
-    with (compiling_for("sm103", mesh), around,
+    # (`report._certifying_placement`). `jax.set_mesh` sets the mesh as it is made: made within the block,
+    # after `compiling_for`, whose exit would restore it past the block if made first.
+    around = contextlib.nullcontext if placed == "map alone" else functools.partial(jax.set_mesh, mesh)
+    with (compiling_for("sm103", mesh), around(),
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as found, kept_lowerings.watched() as ledger):
         mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
