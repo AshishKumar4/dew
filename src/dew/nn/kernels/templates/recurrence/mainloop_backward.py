@@ -1195,7 +1195,12 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
             family.stored([grad], weights, smem=landing["weights"])
             return
         if split_first is not None:
-            pl.when(split_first)(lambda: family.stored([grad], weights, smem=landing["weights"]))
+            @pl.when(split_first)
+            def _():
+                # Its writes landed before a later split's reduction adds into them (`Family.store_wait`).
+                family.stored([grad], weights, smem=landing["weights"])
+                family.store_wait(0, landed=True)
+
             pl.when(jnp.logical_not(split_first))(
                 lambda: family.added(grad, weights[0], call.interpret, smem=landing["weights"]))
             return
@@ -1206,7 +1211,10 @@ def _gradient_stored(call: Call, kind: str, block: int, grad, *, weights: Sequen
     if held_sums is None:
         @pl.when(first)
         def _():
+            # Its writes landed before the reductions adding into them, the scores' of this step
+            # (`_scores_summed`) and later steps' (`Family.store_wait`).
             family.stored([grad], [sums[kind]], smem=landing["sums"])
+            family.store_wait(0, landed=True)
 
         # A walk of one step (a key head's one value head, whole) has none later to add: its sums stored
         # once, in their dtype.

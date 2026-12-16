@@ -999,7 +999,9 @@ class VmemRings(mosaic.Family[dict, Streams, jax.Array]):
             else:
                 pltpu.sync_copy(smem, view)
 
-    def store_wait(self, pending: int) -> None:
+    def store_wait(self, pending: int, *, landed: bool = False) -> None:
+        # A copy's wait is its writes' landing (`landed` its own).
+        del landed
         # A store awaits its own tile's copy in flight before writing it (`stored`), wherever a wait traced:
         # at `pending` 0 every copy in flight out of the program scopes' tiles awaited (a walk's after its
         # last step, `mainloop.sequence_walk`), past it none, each running on under the work until its tile

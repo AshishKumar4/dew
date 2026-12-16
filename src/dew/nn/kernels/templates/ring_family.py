@@ -580,15 +580,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
         stored(parts, views, smem=smem, wait=wait)
 
-    def store_wait(self, pending: int) -> None:
-        plgpu.wait_smem_to_gmem(pending, wait_read_only=True)
+    def store_wait(self, pending: int, *, landed: bool = False) -> None:
+        plgpu.wait_smem_to_gmem(pending, wait_read_only=not landed)
 
     def visible(self, interpret: bool) -> None:
-        # Every store's writes landed (a store waits for its reads of shared memory alone, `stores.stored`);
-        # TMA wrote them in the async proxy, the threads' loads read in the generic one (PTX's proxy fence).
+        # Every store's writes landed (`store_wait`'s `landed`); TMA wrote them in the async proxy, the
+        # threads' loads read in the generic one (PTX's proxy fence).
         if interpret:
             return
-        plgpu.wait_smem_to_gmem(0)
+        self.store_wait(0, landed=True)
         plgpu.inline_mgpu()(Fenced())()
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
