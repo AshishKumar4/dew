@@ -1946,7 +1946,7 @@ class _Held:
             opened = _CanonicalPass(functools.partial(build.batches, self.pipeline, fill=False), partition,
                                     build.batch)
         else:
-            opened = iter(build.made(self.pipeline, partition).read)
+            opened = build.batches(self.pipeline, partition)
         return _Host(opened, self.host) if self.host else opened
 
 
@@ -2079,7 +2079,7 @@ def _diagnostic(pipeline: Pipeline, *, records: int | None = None) -> _Host:
     # A token budget is fixed-length rows by now (`_budgeted`).
     build = _build(pipeline, read, loading, batch=pipeline.fixed_batch.size, training=True,
                    lowering=lowering).tuned(pipeline).pooled(pipeline)
-    return _Host(iter(build.made(pipeline, DataPartition()).read), packed + _batch_steps(pipeline)[0])
+    return _Host(build.batches(pipeline, DataPartition()), packed + _batch_steps(pipeline)[0])
 
 
 @compiling

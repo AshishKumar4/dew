@@ -2183,6 +2183,11 @@ class _Build:
                             members=self.counted_members(pipeline))
         return rows
 
+    def batches(self, pipeline: Pipeline, partition: DataPartition, *, fill: bool = True
+                ) -> pygrain.DatasetIterator[Batch]:
+        """This share's batches, through the stages after the batch."""
+        return iter(self.made(pipeline, partition, fill=fill).read)
+
     def made(self, pipeline: Pipeline, partition: DataPartition, offset: int = 0, *, fill: bool = True
              ) -> Lowered:
         """This share's batches past its batch, as datasets none started, with the rules its lowering took."""
