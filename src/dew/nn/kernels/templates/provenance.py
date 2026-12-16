@@ -22,6 +22,7 @@ from jax.experimental.mosaic.gpu import fragmented_array as fragments, utils as 
 from jax.experimental.mosaic.gpu.mma import MMALayouts
 from jax.extend.mlir import ir
 
+from dew._rime.op_work import ELEMENTWISE
 from dew.nn import programs
 
 
@@ -545,3 +546,55 @@ def _strided_layout(shape: tuple[int, ...], dtype: jnp.dtype) -> fragments.WGStr
     with jax_mlir.make_ir_context(), ir.Location.unknown():
         return fragments.WGStridedFragLayout.from_shaped_type(
             ir.MemRefType.get(list(shape), mgpu_utils.dtype_to_ir_type(dtype)))
+
+
+class Numbering:
+    """The value numbers of a body's static values (`emission._Counting.number`), interned: each a small
+    integer from 1, a key of integers and its operation's own data alone (`operation`: an operation, its
+    parameters, its operands' numbers), so a key is shallow however deep the value it numbers; which numbers
+    are constants (of literals alone), whose work the compile folds."""
+
+    def __init__(self) -> None:
+        self.ids: dict[Hashable, int] = {}
+        self.constants: set[int] = set()
+        self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
+        self.literals: dict[int, tuple] = {}
+        self.varying: dict[int, frozenset[int] | None] = {}  # by number (`varying`)
+
+    def of(self, key: Hashable, *, constant: bool) -> int:
+        """`key`'s number, a new one the first time it is asked for."""
+        if (number := self.ids.get(key)) is None:
+            number = self.ids[key] = len(self.ids) + 1
+            if constant:
+                self.constants.add(number)
+        return number
+
+    def literal(self, atom: jax_core.Literal) -> tuple:
+        """A literal's concrete value and number. The shared lifetime plans hold each owning
+        Jaxpr while its loops and roles revisit the same unhashable literal objects."""
+        if (found := self.literals.get(id(atom))) is None:
+            held = np.asarray(atom.val)
+            number = self.of(("literal", str(held.dtype), held.shape, held.tobytes()), constant=True)
+            self.varying.setdefault(number, None if held.ndim else frozenset())
+            found = self.literals[id(atom)] = (atom.val if held.ndim else held[()], number)
+        return found
+
+    def fresh(self) -> int:
+        """A number of its own: a static value its binder names none of (`emission._Counting.mark`)."""
+        return self.of(("bound", len(self.ids)), constant=False)
+
+    def operation(self, equation, given: Sequence[int | bool]) -> int:
+        """A static equation's number: its primitive, its parameters' structural key (`terms.parameter_key`)
+        and its operands' numbers, as the compile's CSE keys it; a constant where its operands are, which
+        the compile folds."""
+        # The algebra reads emission's counts as it is imported (`emission.expanded`).
+        from dew.algebra import terms
+
+        constant = bool(given) and all(number in self.constants for number in given)
+        if equation not in self.parameters:
+            self.parameters[equation] = terms.parameter_key(dict(equation.params))
+        number = self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
+        if number not in self.varying:
+            self.varying[number] = varying(equation, [
+                self.varying.get(each) if type(each) is int else None for each in given], ELEMENTWISE)
+        return number
