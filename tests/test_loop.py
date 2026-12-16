@@ -1665,18 +1665,25 @@ def test_a_recomputed_passs_kernels_price_as_the_step_does():
     assert outside is not None and priced and all(context == outside for context in priced), priced
 
 
-def test_a_residual_read_pass_recomputing_nothing_takes_each_sub_blocks_residuals_from_its_forward():
-    """A training step of a loop that recomputes nothing (no rung, `Loop.remat` off) whose later passes read
-    their residuals a sub-block at a time (`_spanned_step`): each span's reverse forms its sub-blocks'
-    derivatives from the residuals their forward kept, as a run of layers keeps them
-    (`decoder_stack._kept_without_a_rung`), computing fewer products than the span of a pass the loop
+@pytest.mark.parametrize("rung", ["none", "saving", "offloading"])
+def test_a_residual_read_pass_not_recomputed_takes_each_sub_blocks_residuals_from_its_forward(rung):
+    """A training step of a loop that does not recompute its passes (`Loop.remat` off) whose later passes
+    read their residuals a sub-block at a time (`_spanned_step`), its blocks under no rung or under one
+    keeping a named residual on device or offloaded: each span's reverse forms its sub-blocks' derivatives
+    from what their forward kept, as a run of layers keeps it (`decoder_stack._kept_without_a_rung` under no
+    rung, the rung's own checkpoints under one), computing fewer products than the span of a pass the loop
     recomputes (`Loop.remat`), whose reverse recomputes each sub-block's forward from the endpoints the
     pass's checkpoint keeps. A span's reverse recomputed every sub-block whatever the run asked to keep (row
-    16972)."""
+    16972), and under a rung naming what it keeps whatever the rung kept (row 17070)."""
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
+
+    kept = (Residual.GATED_PRODUCT,)
+    remat = {"none": None, "saving": RematPolicy(save=kept), "offloading": RematPolicy(offload=kept)}[rung]
 
     def reverse_products(**loop) -> int:
-        params, loss = _spanned_step(**loop)
+        params, loss = _spanned_step(remat, **loop)
         program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
         bodies = [eqn.params["jaxpr"].jaxpr for eqn in equations(program) if _span_scan(eqn, reverse=True)]
         assert bodies
