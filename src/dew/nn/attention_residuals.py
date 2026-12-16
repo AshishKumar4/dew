@@ -384,11 +384,11 @@ class DepthAttention(nn.Module):
     def shifted(self, state, values, at, keys=None, valid=None) -> AppliedShift:
         """An anchored site's read (`__call__`) applied to the stream `state` it departs from: the stream it
         hands on and the shift that stream retained (`AppliedShift`), the departure added inside the read's
-        launch, so no wide copy of the stream leaves it."""
-        attended, operands = self._anchored_read(values, at, keys, valid)
+        launch, so no wide copy of the stream leaves it. A call a watch, a provider or a quantization takes
+        (`watched_or_owned`) is the module's own call, which they see, its departure then added apart."""
         if watched_or_owned(self):
-            return shifted_input(state, attended(*operands))
-        return _bound_shift(state, attended, operands)
+            return shifted_input(state, self(values, at, keys, valid))
+        return _bound_shift(state, *self._anchored_read(values, at, keys, valid))
 
     def _anchored_read(self, values, at, keys, valid):
         """An anchored site's read of its operands and those operands, its tables last."""
