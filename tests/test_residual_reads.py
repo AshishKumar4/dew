@@ -425,6 +425,30 @@ def test_a_watched_read_site_reports_its_read(case):
     assert all(any(f"'{site}'" in path for path in reported) for site in sites), reported
 
 
+@pytest.mark.parametrize("window", [None, 2], ids=["every pass one scan", "a training window"])
+def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
+    """A residual-read loop of four passes run at a count of two given per call (a batch's `LOOP_PASSES`),
+    its read sites watched (`inspection.watching`): its later passes one scan, or its training window's
+    (`Loop.backprop_steps`), each pass past the count skipped, sowing zeros. A site reports the last pass
+    that ran, which the skipped passes' zeros, appended after it, stood in for (row 17129)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    looped = decoder(Loop(4, step_norm=False, backprop_steps=window, rule=ResidualReads(1, TimeReads(3))))
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 3)
+
+    @jax.jit
+    def reported(variables, count):
+        return looped.apply(variables, tokens, train=window is not None, loop_passes=count,
+                            mutable=[INSPECTED])[1][INSPECTED]
+
+    with watching(("loop_read_*",)):
+        sown = reported(variables, jnp.int32(2))
+    maxima = [leaf for path, leaf in jax.tree_util.tree_leaves_with_path(sown)
+              if all(name in jax.tree_util.keystr(path) for name in ("'loop_read_0'", "'abs_max'"))]
+    assert maxima and all(float(leaf) > 0 for leaf in maxima), maxima
+
+
 def test_a_pass_read_memorys_every_table_trains():
     """A memory over pass reads (`ResidualReads.memory_lanes`, `PassReads`): its first later pass moves the
     lanes the first pass leaves at zero, whose mixing moves nothing, so the memory holds no mixing row of

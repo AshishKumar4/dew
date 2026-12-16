@@ -1738,6 +1738,41 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     assert local == none < alone, (alone, local, none)
 
 
+@pytest.mark.mesh(devices=4)
+def test_a_gathered_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does():
+    """The same over four devices splitting its parameters (FSDP), its passes reading them gathered
+    (`Loop.gathered`): the region's passes run their layers' scan, each pass's run one span, so the step
+    under the local list computes the products a step under no rung computes. The region ran each layer of
+    a pass apart, a run of one, which no span takes, its checkpoint kept (row 17118)."""
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.programs import equations
+    from dew.nn.sharding import placing
+    from dew.training import MeshSpec
+
+    layout, listed = Layout(min_shard=1), REMAT_POLICIES["minimal"]
+    mesh = MeshSpec(fsdp=4).build(jax.devices()[:4])
+    ids = jnp.zeros((4, 8), jnp.int32)
+
+    def products(rung) -> int:
+        loop = Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)), remat=True,
+                    gathered=True)
+        model = tiny(num_layers=6, dtype="float32", remat=rung, loop=loop)
+        tree = nn.unbox(model.init(jax.random.key(0), ids))
+        with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout):
+            placed = jax.device_put(tree, layout.shardings(mesh, tree))
+
+            def loss(params):
+                return jnp.sum(model.apply({**placed, "params": params}, ids, train=True))
+            program = jax.make_jaxpr(jax.grad(loss))(placed["params"]).jaxpr
+        return sum(eqn.primitive is jax.lax.dot_general_p for eqn in equations(program))
+
+    alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
+                          products(None))
+    assert local == none < alone, (alone, local, none)
+
+
 @pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
