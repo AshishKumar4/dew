@@ -36,9 +36,9 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
         query = tile * QUERIES + jnp.arange(QUERIES)
         word = block * WORDS + jnp.arange(WORDS)
         held, within = query < queries, word < words
-        if own_ref is not None:
-            first = triton.load(own_ref.at[row, query, 0], mask=held, other=0)[:, None]
-            last = triton.load(own_ref.at[row, query, 1], mask=held, other=0)[:, None]
+        # Each query's own run `[first, last)`, where given.
+        run = None if own_ref is None else tuple(
+            triton.load(own_ref.at[row, query, end], mask=held, other=0)[:, None] for end in (0, 1))
         own_id = triton.load(ids[0].at[row, query], mask=held, other=0)[:, None] if ids else None
         packed = jnp.zeros((QUERIES, WORDS), jnp.int32)
         for bit in range(32):
@@ -47,8 +47,8 @@ def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = Fa
             named = (at >= 0) & (at < entries)
             seen = triton.load(chosen_ref.at[row, query[:, None], jnp.clip(at, 0, entries - 1)[None, :]],
                                mask=held[:, None] & named[None, :], other=0) != 0
-            if own_ref is not None:
-                seen = seen | ((key[None, :] >= first) & (key[None, :] < last))
+            if run is not None:
+                seen = seen | ((key[None, :] >= run[0]) & (key[None, :] < run[1]))
             if ids:
                 key_id = triton.load(ids[1].at[row, key], mask=within, other=0)[None, :]
                 seen = seen & (key_id == own_id) & (key_id != 0)
