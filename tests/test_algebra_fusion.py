@@ -1244,6 +1244,7 @@ def projected_flat_rows_with_a_column_bias(x, w, bias):
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize(("axis_type", "term"), [("Auto", "rows"), ("Explicit", "rows"), ("Auto", "flat"),
                                                  ("Explicit", "rows in one axis"),
+                                                 ("Explicit", "unit row bias"),
                                                  ("Auto", "permuted"), ("Auto", "its matrix"),
                                                  ("Auto", "column bias"), ("Auto", "scalar"),
                                                  ("Auto", "widened rows"), ("Auto", "widened 8-bit rows")])
@@ -1256,10 +1257,10 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows; a column bias as wide as the rows' sequence axis is long is whole on each device, the
-    region mapped; rows held in one axis, placed Explicit, a column bias as wide as they are many, the
-    region mapped, its bias whole (`fusion.along_rows`); an epilogue scaling by a traced scalar's
-    reciprocal formed in a call, which the launch's
-    analysis runs inlined under the map's own mesh (`programs.bound`), the region mapped; and a B300's bare
+    region mapped; rows held in one axis, placed Explicit, a column bias as wide as they are many or a unit
+    row's (`[1, C]`), the region mapped, its bias whole (`fusion.along_rows`); an epilogue scaling by a
+    traced scalar's reciprocal formed in a call, which the launch's analysis runs inlined under the map's
+    own mesh (`programs.bound`), the region mapped; and a B300's bare
     fp32 product of bf16 or 8-bit rows widened before it reads them narrow, one part of them (its widening
     the launch's prologue, `fused_gemm.Analysis.widened`, its selector deciding it alone), the region
     mapped. Rewritten
@@ -1280,8 +1281,8 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     layer = {"permuted": projected_with_a_permuted_term, "its matrix": projected_with_its_matrix,
              "scalar": projected_over_a_scalar, "column bias": projected_with_a_column_bias,
              "widened rows": projected_from_widened_rows, "widened 8-bit rows": projected_from_widened_rows,
-             "rows in one axis": projected_flat_rows_with_a_column_bias}.get(
-                 term, projected_with_a_float32_term)
+             "rows in one axis": projected_flat_rows_with_a_column_bias,
+             "unit row bias": projected_flat_rows_with_a_column_bias}.get(term, projected_with_a_float32_term)
     added = drawn.astype(jnp.float32)
     if term in ("rows", "flat"):
         added = added.reshape(-1 if term == "flat" else (2, 128, 256))
@@ -1296,8 +1297,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     if term == "widened 8-bit rows":
         x = x.astype(jnp.float8_e5m2)
     operands = (jax.device_put(x.reshape(2, 128, -1), rows), w, jax.device_put(added, rows))
-    if term == "rows in one axis":
-        operands = (jax.device_put(x, rows), w, draw()[2])
+    if term in ("rows in one axis", "unit row bias"):
+        bias = draw()[2]
+        operands = (jax.device_put(x, rows), w, bias if term == "rows in one axis" else bias[None])
     # Widened rows on a B300, whose launches multiply an fp32 product as its operands' bf16 parts.
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
           generation.assumed("sm103" if term.startswith("widened") else "sm90"),
@@ -1319,9 +1321,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         assert {rows for rows, _ in tokens} == {128}, tokens
         assert sum(depth for _, depth in tokens) == 3 * x.shape[-1], tokens
     if term in ("rows", "flat", "column bias", "scalar", "widened rows", "widened 8-bit rows",
-                "rows in one axis"):
+                "rows in one axis", "unit row bias"):
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
-    if term in ("rows", "column bias", "rows in one axis"):
+    if term in ("rows", "column bias", "rows in one axis", "unit row bias"):
         assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}

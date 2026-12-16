@@ -47,9 +47,8 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     are typed on, `forms.meshed`), whether they are held in one axis or several (`fusion._Laid`), each input
     by how the region reads it (`fusion.along_rows`); None where none does (a launch reads them whole
     already), where its rows are contracted (a kernel gradient's, whose sums a split leaves partial) or
-    grouped (group sizes counted over every device's rows), for a narrowed read (its own call), and where a
-    value of it is held reduced or read along the rows though no row axes lead it, its matrix none laid
-    onto its rows."""
+    grouped (group sizes counted over every device's rows), for a narrowed read (its own call), where a
+    value of it is held reduced, and where its matrix is laid onto its rows."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN, along_rows
     from dew.nn.kernels.projections import rows_split
     from dew.nn.sharding import automatic_axes, shard_shapes
@@ -78,19 +77,17 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     if rowed is None or along is None or matrix in rowed:
         return None
     # Each input by how the region reads it (`fusion.along_rows`): along the rows, led by every row axis,
-    # or laid onto them by a reshape of its own (`_rowed`), split as the rows are; any other read as written
-    # (the matrix, a scalar, a column's vector a broadcast spreads over the rows), whole on every device,
-    # whatever its extents (a column bias as wide as a row axis is long).
+    # or laid onto them by a reshape of its own (`_rowed`), split as the rows are; any other whole on every
+    # device: one read as written (the matrix, a scalar, a column's vector a broadcast spreads over the
+    # rows) whatever its extents (a column bias as wide as a row axis is long), and one unit row read along
+    # them (`[1, C]`), which each device's rows read alike, laid as it is (`fusion._Laid.shape`).
     whole = []
     for place, var in enumerate(region.inputs):
         shape = shape_of(var)
         if var in rowed:
             if shape[0] % devices:
                 return None
-        elif var in along:
-            if shape[:len(rows)] != rows:
-                return None
-        else:
+        elif var not in along or shape[:len(rows)] != rows:
             whole.append(place)
     return Shards(spec, tuple(whole), rows, along, first.shape[0] * math.prod(rows[1:]))
 
