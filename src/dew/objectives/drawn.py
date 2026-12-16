@@ -221,6 +221,11 @@ class Weakly[Owner]:
     def __init__(self, owner: Owner, function: Callable):
         self._owner, self._function, self._identity = weakref.ref(owner), function, id(owner)
 
+    @property
+    def owner(self) -> Owner | None:
+        """The object it is bound to, None once that is gone."""
+        return self._owner()
+
     def __call__(self, *args, **kwargs):
         return self._function(self._owner(), *args, **kwargs)
 
@@ -232,19 +237,31 @@ class Weakly[Owner]:
         return hash((self._identity, self._function))
 
 
-_BOUND_OWNERS: weakref.WeakKeyDictionary[Partial, object] = weakref.WeakKeyDictionary()
-"""Each bound draw's owner (`bound_draw`), alive while the value is: its structure holds it weakly."""
+class BoundDraw[Owner](Partial):
+    """A function bound to its owner (`Weakly`) as one value a JIT takes, a `Partial` over its keywords (its
+    children, the JIT's arguments): its structure, which every cache keyed by it holds past a fit (JAX's own;
+    a kept start's programs), holds the owner weakly; the value holds it (`owner`), as the bound method did,
+    and so does every value rebuilt from its structure and children (`jax.device_put`'s, `jax.tree.map`'s),
+    so a caller holding any one of them alone (an initializer a factory returned and placed) calls it
+    whatever else let the owner go (row 17117). A value its owner caches (in its own programs) is a cycle the
+    collector frees: no table outside them holds either."""
+
+    owner: Owner | None
+
+    def __new__(cls, func: Weakly[Owner], *args, **keywords):
+        bound = super().__new__(cls, func, *args, **keywords)
+        bound.owner = func.owner
+        return bound
 
 
-def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> Partial:
-    """`function` bound to `owner` as one value a JIT takes (a `Partial` over `keywords`, its children, its
-    arguments): its structure holds `owner` weakly (`Weakly`), so a cache keyed by the structure past a fit
-    keeps none alive; the value keeps `owner` alive as the bound method did (`_BOUND_OWNERS`), so a caller
-    holding the value alone (an initializer a factory returned, `Trainer.initial_state`'s given one) calls it
-    whatever else let `owner` go (row 17117)."""
-    bound = Partial(Weakly(owner, function), **keywords)
-    _BOUND_OWNERS[bound] = owner
-    return bound
+jax.tree_util.register_pytree_node(
+    BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.func),
+    lambda func, children: BoundDraw(func, *children[0], **children[1]))
+
+
+def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> BoundDraw[Owner]:
+    """`function` bound to `owner` as one value a JIT takes over `keywords` (`BoundDraw`)."""
+    return BoundDraw(Weakly(owner, function), **keywords)
 
 
 def _held_in(key: Hashable | None) -> Iterator[Held]:

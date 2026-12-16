@@ -346,10 +346,11 @@ def test_a_fit_lets_go_its_objective_and_the_executables_its_programs_compiled()
 
 
 def test_an_initializer_kept_alone_keeps_its_objective_and_draws_what_the_objective_draws():
-    """An objective's initializer is a value its caller may keep alone, a factory's returned one: it keeps
-    its objective alive past the objective's other references, so it draws, and a trainer's start drawn from
-    it is, what an equal objective's own draws (row 17117), while its structure holds the objective weakly
-    (a fit's release, the test above)."""
+    """An objective's initializer is a value its caller may keep alone, a factory's returned one, placed or
+    mapped as the public pytree it is (rebuilt from its structure and children): it keeps its objective alive
+    past the objective's other references, so it draws, and a trainer's start drawn from it is, what an equal
+    objective's own draws (row 17117), while its structure holds the objective weakly (a fit's release, the
+    test above). An objective caching its own initializer in its programs is a cycle the collector frees."""
     import gc
     import weakref
 
@@ -359,7 +360,7 @@ def test_an_initializer_kept_alone_keeps_its_objective_and_draws_what_the_object
 
     def made():
         objective = LMObjective(tiny(max_seq_len=16), 16)
-        return objective.initializer, weakref.ref(objective)
+        return jax.tree.map(lambda leaf: leaf, objective.initializer), weakref.ref(objective)
 
     initializer, kept = made()
     gc.collect()
@@ -373,6 +374,12 @@ def test_an_initializer_kept_alone_keeps_its_objective_and_draws_what_the_object
     del initializer
     gc.collect()
     assert kept() is None
+    caching = LMObjective(tiny(max_seq_len=16), 16)
+    caching.program("init", caching.initializer)
+    cached = weakref.ref(caching)
+    del caching
+    gc.collect()
+    assert cached() is None
 
 
 @pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
