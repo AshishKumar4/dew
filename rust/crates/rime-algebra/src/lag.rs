@@ -20,10 +20,44 @@ use crate::proofs::DtypeInfo;
 pub enum LagError {
     #[error("lag graph node index {index} out of bounds (len={len})")]
     NodeOutOfBounds { index: usize, len: usize },
+    #[error("lag graph contains a cycle involving node {0}")]
+    CycleDetected(usize),
     #[error("invalid lag parameter {0}")]
     InvalidLag(String),
     #[error("invalid axis move parameters: {0}")]
     InvalidAxisMove(String),
+}
+
+/// Validates that every axis in `axes` is strictly `< rank` and appears at most once.
+fn validate_unique_axes(axes: &[usize], rank: usize, label: &str) -> Result<(), LagError> {
+    let mut seen = vec![false; rank];
+    for &ax in axes {
+        if ax >= rank {
+            return Err(LagError::InvalidAxisMove(format!(
+                "{label} axis {ax} out of bounds for rank {rank}"
+            )));
+        }
+        if seen[ax] {
+            return Err(LagError::InvalidAxisMove(format!(
+                "{label} contains duplicate axis {ax}"
+            )));
+        }
+        seen[ax] = true;
+    }
+    Ok(())
+}
+
+/// Validates that `axes` contains no duplicate entries (when target rank is implicit).
+fn validate_distinct_axes(axes: &[usize], label: &str) -> Result<(), LagError> {
+    let mut seen = BTreeSet::new();
+    for &ax in axes {
+        if !seen.insert(ax) {
+            return Err(LagError::InvalidAxisMove(format!(
+                "{label} contains duplicate axis {ax}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Computes where each axis of each operand lies in the output (`derive._axis_moves` + `_moved`).
@@ -49,11 +83,13 @@ pub fn axis_moves(
     if prim_name == "broadcast_in_dim" {
         let dims = broadcast_dimensions
             .ok_or_else(|| LagError::InvalidAxisMove("broadcast_in_dim missing dimensions".into()))?;
+        validate_distinct_axes(dims, "broadcast_in_dim")?;
         return Ok(Some(vec![dims.iter().copied().map(Some).collect()]));
     }
     if prim_name == "transpose" {
         let perm = permutation
             .ok_or_else(|| LagError::InvalidAxisMove("transpose missing permutation".into()))?;
+        validate_unique_axes(perm, perm.len(), "transpose")?;
         let mut moves = Vec::with_capacity(perm.len());
         for axis in 0..perm.len() {
             let pos = perm.iter().position(|&p| p == axis).ok_or_else(|| {
@@ -69,6 +105,7 @@ pub fn axis_moves(
     if prim_name == "squeeze" {
         let dropped = squeeze_dimensions
             .ok_or_else(|| LagError::InvalidAxisMove("squeeze missing dimensions".into()))?;
+        validate_unique_axes(dropped, lay.len(), "squeeze")?;
         let mut moves = vec![None; lay.len()];
         let mut out_ax = 0usize;
         for (ax, slot) in moves.iter_mut().enumerate() {
@@ -84,14 +121,14 @@ pub fn axis_moves(
             .ok_or_else(|| LagError::InvalidAxisMove("reshape missing new_sizes".into()))?;
         let default_order: Vec<usize> = (0..lay.len()).collect();
         let order = reshape_dimensions.unwrap_or(&default_order);
-        for &ax in order {
-            if ax >= lay.len() {
-                return Err(LagError::InvalidAxisMove(format!(
-                    "reshape dimension {ax} out of bounds for rank {}",
-                    lay.len()
-                )));
-            }
+        if order.len() != lay.len() {
+            return Err(LagError::InvalidAxisMove(format!(
+                "reshape dimensions length {} != rank {}",
+                order.len(),
+                lay.len()
+            )));
         }
+        validate_unique_axes(order, lay.len(), "reshape")?;
         let source: Vec<usize> = order.iter().copied().filter(|&ax| lay[ax] != 1).collect();
         let target: Vec<usize> = after
             .iter()
@@ -117,6 +154,7 @@ pub fn axis_moves(
         };
         let reduced = reduce_axes
             .ok_or_else(|| LagError::InvalidAxisMove("reduction missing axes".into()))?;
+        validate_unique_axes(reduced, rank, "reduction")?;
         let mut moves = Vec::with_capacity(rank);
         for ax in 0..rank {
             if reduced.contains(&ax) {
@@ -145,8 +183,24 @@ pub fn axis_moves(
                 "product missing dimension_numbers".into(),
             ));
         };
+        if lc.len() != rc.len() || lb.len() != rb.len() {
+            return Err(LagError::InvalidAxisMove(
+                "product contracted/batch axis counts mismatch between lhs and rhs".into(),
+            ));
+        }
         let contracted = [lc, rc];
         let batch = [lb, rb];
+        for side in 0..2 {
+            validate_unique_axes(contracted[side], lay[side], "product contracted")?;
+            validate_unique_axes(batch[side], lay[side], "product batch")?;
+            for &ax in contracted[side] {
+                if batch[side].contains(&ax) {
+                    return Err(LagError::InvalidAxisMove(format!(
+                        "product axis {ax} appears in both contracted and batch dimensions"
+                    )));
+                }
+            }
+        }
         let mut free: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
         for side in 0..2 {
             for ax in 0..lay[side] {
@@ -241,7 +295,14 @@ fn placed(found: Option<ScaleMap>, axes: &[Option<usize>]) -> Option<ScaleMap> {
         }
         let mut next_axes = Vec::with_capacity(held.len());
         for axis in held {
-            let mapped = axis.and_then(|ax| axes.get(ax).copied().flatten());
+            let mapped = match axis {
+                None => None,
+                Some(ax) => {
+                    // Reject out-of-range axis maps instead of silently treating them as reduced.
+                    let &dst = axes.get(ax)?;
+                    dst
+                }
+            };
             next_axes.push(mapped);
         }
         *out.entry((named, next_axes)).or_insert(0) += count;
@@ -300,8 +361,6 @@ impl<'a> Anchored<'a> {
         if let Some(v) = self.reads_cache[id] {
             return v;
         }
-        // Break cycles conservatively with `false` while visiting.
-        self.reads_cache[id] = Some(false);
         let res = if self.maxima.contains(&id) {
             true
         } else {
@@ -731,8 +790,8 @@ impl<'a> Anchored<'a> {
     }
 }
 
-/// Validates `graph` indices and proves whether lagging the walked maxima by `graph.lag` cancels
-/// out of every region output (`derive._lag_cancels`).
+/// Validates `graph` indices and strict DAG acyclicity, then proves whether lagging the walked
+/// maxima by `graph.lag` cancels out of every region output (`derive._lag_cancels`).
 pub fn lag_cancels(graph: &LagGraph) -> Result<bool, LagError> {
     if !graph.lag.is_finite() || graph.lag < 0.0 {
         return Err(LagError::InvalidLag(format!(
@@ -756,6 +815,34 @@ pub fn lag_cancels(graph: &LagGraph) -> Result<bool, LagError> {
     {
         if idx >= n {
             return Err(LagError::NodeOutOfBounds { index: idx, len: n });
+        }
+    }
+    // Iterative 3-color DFS (`0` = unvisited, `1` = on stack, `2` = finished) guarantees strict
+    // DAG acyclicity across ALL nodes before scale/reads analysis runs.
+    let mut color = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if color[start] != 0 {
+            continue;
+        }
+        color[start] = 1;
+        stack.push((start, 0));
+        while let Some((u, next_idx)) = stack.pop() {
+            let children = &graph.nodes[u].children;
+            if next_idx < children.len() {
+                stack.push((u, next_idx + 1));
+                let ch = children[next_idx];
+                match color[ch] {
+                    1 => return Err(LagError::CycleDetected(ch)),
+                    0 => {
+                        color[ch] = 1;
+                        stack.push((ch, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u] = 2;
+            }
         }
     }
     let mut anchored = Anchored::new(graph);
@@ -1027,5 +1114,133 @@ mod tests {
             .unwrap(),
             Some(vec![vec![Some(0), None], vec![None, Some(1)]])
         );
+        // Duplicate or out-of-range reduction / squeeze / transpose / product axes MUST error,
+        // never underflow/panic or wrap silently!
+        assert!(axis_moves(
+            "reduce_sum",
+            Some("reduction"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[0, 0]),
+            None,
+            None,
+            None,
+            None,
+            Some(&[2]),
+        )
+        .is_err());
+        assert!(axis_moves(
+            "reduce_sum",
+            Some("reduction"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[3]),
+            None,
+            None,
+            None,
+            None,
+            Some(&[2]),
+        )
+        .is_err());
+        assert!(axis_moves(
+            "squeeze",
+            None,
+            None,
+            None,
+            Some(&[0, 0]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[1, 4]),
+        )
+        .is_err());
+        assert!(axis_moves(
+            "transpose",
+            None,
+            None,
+            Some(&[0, 0]),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .is_err());
+        assert!(axis_moves(
+            "dot_general",
+            Some("product"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&[0]),
+            Some(&[0]),
+            Some(&[0]),
+            Some(&[0]),
+            Some(&[2, 2]),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn lag_cancels_rejects_cycles_and_out_of_range_axis_maps() {
+        // Self-cycle unconnected to maxima MUST be rejected loudly by DAG acyclicity validation.
+        let mut cyc = mk_softmax_graph(false, false, 1.0);
+        let self_id = cyc.nodes.len();
+        cyc.nodes.push(LagNode {
+            op: "TermUnary".into(),
+            children: vec![self_id],
+            text_arg: Some("neg".into()),
+            int_arg: None,
+            int_vec_arg: vec![],
+            shape: vec![4],
+            dtype: Some("float32".into()),
+        });
+        assert!(matches!(lag_cancels(&cyc), Err(LagError::CycleDetected(id)) if id == self_id));
+
+        // 2-cycle MUST also be rejected loudly.
+        let mut cyc2 = mk_softmax_graph(false, false, 1.0);
+        let a = cyc2.nodes.len();
+        let b = a + 1;
+        cyc2.nodes.push(LagNode {
+            op: "TermUnary".into(),
+            children: vec![b],
+            text_arg: Some("neg".into()),
+            int_arg: None,
+            int_vec_arg: vec![],
+            shape: vec![4],
+            dtype: Some("float32".into()),
+        });
+        cyc2.nodes.push(LagNode {
+            op: "TermUnary".into(),
+            children: vec![a],
+            text_arg: Some("neg".into()),
+            int_arg: None,
+            int_vec_arg: vec![],
+            shape: vec![4],
+            dtype: Some("float32".into()),
+        });
+        assert!(matches!(lag_cancels(&cyc2), Err(LagError::CycleDetected(_))));
+
+        // Out-of-range axis map in `placed` MUST return `None` instead of treating it as reduced.
+        let mut sm = ScaleMap::new();
+        sm.insert((4, vec![Some(5)]), 1);
+        assert!(placed(Some(sm), &[Some(0), None]).is_none());
     }
 }

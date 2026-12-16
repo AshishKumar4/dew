@@ -26,8 +26,56 @@ pub enum ProofError {
     InvalidBroadcastDims(&'static str),
     #[error("unknown dtype: {0}")]
     UnknownDtype(String),
+    #[error("unknown proof op tag: {0}")]
+    InvalidOpTag(u8),
     #[error("arithmetic or capacity overflow")]
     ArithmeticOverflow,
+}
+
+/// Closed native tag for verified `jax.lax` non-language equations whose fact transfer is known
+/// (classified strictly by `jax.lax` primitive identity at the Python boundary, never by name).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NonLangProofOp {
+    Slice = 1,
+    DynamicSlice = 2,
+    StopGradient = 3,
+    Concatenate = 4,
+}
+
+impl NonLangProofOp {
+    pub const fn from_tag(tag: u8) -> Result<Self, ProofError> {
+        match tag {
+            1 => Ok(Self::Slice),
+            2 => Ok(Self::DynamicSlice),
+            3 => Ok(Self::StopGradient),
+            4 => Ok(Self::Concatenate),
+            _ => Err(ProofError::InvalidOpTag(tag)),
+        }
+    }
+}
+
+/// Closed native tag for deep equation proof refinement (classified strictly by `jax.lax`
+/// primitive identity at the Python boundary, never by primitive string name).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefineProofOp {
+    Other = 0,
+    ConvertElementType = 1,
+    SelectN = 2,
+    Log = 3,
+}
+
+impl RefineProofOp {
+    pub const fn from_tag(tag: u8) -> Result<Self, ProofError> {
+        match tag {
+            0 => Ok(Self::Other),
+            1 => Ok(Self::ConvertElementType),
+            2 => Ok(Self::SelectN),
+            3 => Ok(Self::Log),
+            _ => Err(ProofError::InvalidOpTag(tag)),
+        }
+    }
 }
 
 /// Power-of-two magnitude bound `|x| <= 2^bound` (`NOTHING` for exact 0).
@@ -1427,48 +1475,49 @@ pub struct NanGuardContext {
     pub true_matches_sub_operand_or_sum: bool,
 }
 
-/// Native Rust non-language equation fact transfer (`slice`, `dynamic_slice`, `stop_gradient`,
-/// `concatenate`), keeping 100% of fact-transfer policy in Rust.
+/// Native Rust non-language equation fact transfer (`Slice`, `DynamicSlice`, `StopGradient`,
+/// `Concatenate`), taking a closed `NonLangProofOp` tag classified strictly by `jax.lax`
+/// primitive identity (never by arbitrary string name).
 pub fn transfer_nonlang_proof(
-    name: &str,
+    op: NonLangProofOp,
     out_dtype: Option<DtypeInfo>,
     out_rank: usize,
     concat_dim: Option<usize>,
     operands: &[Apart],
     bounds: &[Option<Magnitude>],
-) -> Result<Option<(Option<Magnitude>, Apart)>, ProofError> {
+) -> Result<(Option<Magnitude>, Apart), ProofError> {
     if operands.len() != bounds.len() {
         return Err(ProofError::LengthMismatch {
             left: operands.len(),
             right: bounds.len(),
         });
     }
-    for op in operands {
-        validate_sign(op.sign)?;
+    for operand in operands {
+        validate_sign(operand.sign)?;
     }
-    match name {
-        "slice" | "dynamic_slice" | "stop_gradient" => {
+    match op {
+        NonLangProofOp::Slice | NonLangProofOp::DynamicSlice | NonLangProofOp::StopGradient => {
             if operands.is_empty() {
                 return Err(ProofError::InvalidArity {
-                    op: match name {
-                        "slice" => "slice",
-                        "dynamic_slice" => "dynamic_slice",
-                        _ => "stop_gradient",
+                    op: match op {
+                        NonLangProofOp::Slice => "slice",
+                        NonLangProofOp::DynamicSlice => "dynamic_slice",
+                        NonLangProofOp::StopGradient => "stop_gradient",
+                        NonLangProofOp::Concatenate => "concatenate",
                     },
                     expected: 1,
                     got: 0,
                 });
             }
-            Ok(Some((bounds[0], operands[0])))
+            Ok((bounds[0], operands[0]))
         }
-        "concatenate" => {
+        NonLangProofOp::Concatenate => {
             if out_dtype.is_none_or(|dt| dt.is_opaque()) {
-                return Ok(Some((None, NOWHERE)));
+                return Ok((None, NOWHERE));
             }
             let keep_unit = out_rank > 0 && concat_dim != Some(out_rank - 1);
-            Ok(Some(concat_facts(operands, bounds, out_dtype, keep_unit)))
+            Ok(concat_facts(operands, bounds, out_dtype, keep_unit))
         }
-        _ => Ok(None),
     }
 }
 
@@ -1594,10 +1643,11 @@ pub fn transfer_equation_proof(
     Ok((if proved.finite { bound } else { None }, proved))
 }
 
-/// Deep equation proof refinement replacing Python `_deep_refine` + `_nan_guard_apart`.
+/// Deep equation proof refinement replacing Python `_deep_refine` + `_nan_guard_apart`,
+/// dispatched on closed `RefineProofOp` tags classified by `jax.lax` primitive identity.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_equation_proof(
-    name: &str,
+    op: RefineProofOp,
     out_dtype: Option<DtypeInfo>,
     src_apart: Option<Apart>,
     select_false_apart: Option<Apart>,
@@ -1606,14 +1656,14 @@ pub fn refine_equation_proof(
     nan_guard: Option<NanGuardContext>,
     src_is_logistic: bool,
 ) -> (Option<Magnitude>, Apart) {
-    if name == "convert_element_type"
+    if op == RefineProofOp::ConvertElementType
         && proved.finite
         && src_apart.is_some_and(|a| a.unit_norm)
         && out_dtype.is_some_and(|dt| dt.is_floating && dt.itemsize >= 2)
     {
         proved.unit_norm = true;
     }
-    if name == "select_n"
+    if op == RefineProofOp::SelectN
         && let (Some(false_apart), Some(ng)) = (select_false_apart, nan_guard)
         && let Some(guarded) = nan_guard_apart(
             ng.left_apart,
@@ -1630,7 +1680,7 @@ pub fn refine_equation_proof(
             guarded
         };
     }
-    if matches!(name, "log" | "log2") && src_is_logistic {
+    if op == RefineProofOp::Log && src_is_logistic {
         proved.sign = -1;
     }
     (bound, proved)

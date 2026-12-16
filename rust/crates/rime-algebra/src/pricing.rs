@@ -14,11 +14,11 @@ use rime_facts::op_work::{
     product_mode_rules,
 };
 use rime_facts::work::{
-    Rates, Work, by_buffer_add, grouped, multiplied, parallel_chains, path, rates, spanned,
+    Rates, Work, by_buffer_add, chained, multiplied, parallel_chains, path, rates, spanned,
     step_latency, UnitSeconds,
 };
 
-use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost};
+use crate::extract::{ExactSum, ExtractGraph, MultiLevelCost, UNCHOSEN};
 use crate::rules::{CONTRACTED_MUL, bound_as};
 
 /// Order-independent exact `Work` + `extra` accumulator built on `ExactSum` (Shewchuk 1997).
@@ -136,24 +136,736 @@ impl ExactWorkSum {
     }
 }
 
-/// Computes `UnitSeconds` divided once by `rate * unit` directly from raw `Work` counters using
-/// `ExactSum` so MILP rows share the exact raw-work linear model with `FusedSchedule`/`WalkSchedule`.
-fn unit_seconds_scaled(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
+/// Allocation-free scalar snapshot of accumulated `Work` counters (used inside zero-allocation
+/// branch-and-bound evaluators so candidate pricing performs zero `Vec`/`Work`/`TargetSpec` clones).
+#[derive(Debug, Clone, Copy, Default)]
+struct ScalarWork {
+    flops: f64,
+    operations: f64,
+    exponentials: f64,
+    conversions: f64,
+    device_bytes: f64,
+    l2_bytes: f64,
+    shared_bytes: f64,
+    tf32_flops: f64,
+    fp8_flops: f64,
+    nvfp4_flops: f64,
+    nvfp4_k96_flops: f64,
+    kernels: f64,
+    kept_bytes: f64,
+    integer_operations: f64,
+    integer_multiply_adds: f64,
+    fused_multiply_adds: f64,
+    issue_excess: f64,
+    shuffles: f64,
+    global_reductions: f64,
+    partial_reductions: f64,
+    whole_reductions: f64,
+    pair_reductions: f64,
+    bulk_reductions: f64,
+    control: f64,
+}
+
+impl ScalarWork {
+    #[inline]
+    fn issued(&self) -> f64 {
+        self.operations
+            + self.conversions
+            + self.integer_operations
+            + self.integer_multiply_adds
+            + self.exponentials
+            + self.shuffles
+            + self.control
+            - self.issue_excess
+    }
+}
+
+/// Reusable allocation-free exact scalar `Work` + `extra` accumulator backed by `ExactSum`.
+#[derive(Debug, Clone, Default)]
+struct ExactWorkAcc {
+    flops: ExactSum,
+    operations: ExactSum,
+    exponentials: ExactSum,
+    conversions: ExactSum,
+    device_bytes: ExactSum,
+    l2_bytes: ExactSum,
+    shared_bytes: ExactSum,
+    tf32_flops: ExactSum,
+    fp8_flops: ExactSum,
+    nvfp4_flops: ExactSum,
+    nvfp4_k96_flops: ExactSum,
+    kernels: ExactSum,
+    kept_bytes: ExactSum,
+    integer_operations: ExactSum,
+    integer_multiply_adds: ExactSum,
+    fused_multiply_adds: ExactSum,
+    issue_excess: ExactSum,
+    shuffles: ExactSum,
+    global_reductions: ExactSum,
+    partial_reductions: ExactSum,
+    whole_reductions: ExactSum,
+    pair_reductions: ExactSum,
+    bulk_reductions: ExactSum,
+    control: ExactSum,
+    extra: ExactSum,
+    span: f64,
+    max_chain_secs: f64,
+}
+
+impl ExactWorkAcc {
+    #[inline]
+    fn reset(&mut self) {
+        self.flops.reset();
+        self.operations.reset();
+        self.exponentials.reset();
+        self.conversions.reset();
+        self.device_bytes.reset();
+        self.l2_bytes.reset();
+        self.shared_bytes.reset();
+        self.tf32_flops.reset();
+        self.fp8_flops.reset();
+        self.nvfp4_flops.reset();
+        self.nvfp4_k96_flops.reset();
+        self.kernels.reset();
+        self.kept_bytes.reset();
+        self.integer_operations.reset();
+        self.integer_multiply_adds.reset();
+        self.fused_multiply_adds.reset();
+        self.issue_excess.reset();
+        self.shuffles.reset();
+        self.global_reductions.reset();
+        self.partial_reductions.reset();
+        self.whole_reductions.reset();
+        self.pair_reductions.reset();
+        self.bulk_reductions.reset();
+        self.control.reset();
+        self.extra.reset();
+        self.span = 0.0;
+        self.max_chain_secs = 0.0;
+    }
+
+    #[inline]
+    fn add_work(&mut self, w: &Work, extra: f64, chain_secs: f64, min_span_one: bool, track_span: bool) {
+        self.flops.add(w.flops);
+        self.operations.add(w.operations);
+        self.exponentials.add(w.exponentials);
+        self.conversions.add(w.conversions);
+        self.device_bytes.add(w.device_bytes);
+        self.l2_bytes.add(w.l2_bytes);
+        self.shared_bytes.add(w.shared_bytes);
+        self.tf32_flops.add(w.tf32_flops);
+        self.fp8_flops.add(w.fp8_flops);
+        self.nvfp4_flops.add(w.nvfp4_flops);
+        self.nvfp4_k96_flops.add(w.nvfp4_k96_flops);
+        self.kernels.add(w.kernels);
+        self.kept_bytes.add(w.kept_bytes);
+        self.integer_operations.add(w.integer_operations);
+        self.integer_multiply_adds.add(w.integer_multiply_adds);
+        self.fused_multiply_adds.add(w.fused_multiply_adds);
+        self.issue_excess.add(w.issue_excess);
+        self.shuffles.add(w.shuffles);
+        self.global_reductions.add(w.global_reductions);
+        self.partial_reductions.add(w.partial_reductions);
+        self.whole_reductions.add(w.whole_reductions);
+        self.pair_reductions.add(w.pair_reductions);
+        self.bulk_reductions.add(w.bulk_reductions);
+        self.control.add(w.control);
+        self.extra.add(extra);
+        if track_span {
+            let s = if min_span_one && w.span < 1.0 { 1.0 } else { w.span };
+            if s.is_nan() || s > self.span {
+                self.span = s;
+            }
+        }
+        if chain_secs.is_nan() || chain_secs > self.max_chain_secs {
+            self.max_chain_secs = chain_secs;
+        }
+    }
+
+    #[inline]
+    fn finish_scalars(&self) -> (ScalarWork, f64, f64, f64) {
+        let sw = ScalarWork {
+            flops: self.flops.finish(),
+            operations: self.operations.finish(),
+            exponentials: self.exponentials.finish(),
+            conversions: self.conversions.finish(),
+            device_bytes: self.device_bytes.finish(),
+            l2_bytes: self.l2_bytes.finish(),
+            shared_bytes: self.shared_bytes.finish(),
+            tf32_flops: self.tf32_flops.finish(),
+            fp8_flops: self.fp8_flops.finish(),
+            nvfp4_flops: self.nvfp4_flops.finish(),
+            nvfp4_k96_flops: self.nvfp4_k96_flops.finish(),
+            kernels: self.kernels.finish(),
+            kept_bytes: self.kept_bytes.finish(),
+            integer_operations: self.integer_operations.finish(),
+            integer_multiply_adds: self.integer_multiply_adds.finish(),
+            fused_multiply_adds: self.fused_multiply_adds.finish(),
+            issue_excess: self.issue_excess.finish(),
+            shuffles: self.shuffles.finish(),
+            global_reductions: self.global_reductions.finish(),
+            partial_reductions: self.partial_reductions.finish(),
+            whole_reductions: self.whole_reductions.finish(),
+            pair_reductions: self.pair_reductions.finish(),
+            bulk_reductions: self.bulk_reductions.finish(),
+            control: self.control.finish(),
+        };
+        (sw, self.span, self.max_chain_secs, self.extra.finish())
+    }
+}
+
+/// Allocation-free equivalent of `rime_facts::work::units(work, at).0`, executing the exact same
+/// IEEE-754 operations in the exact same order without allocating the `unpriced` vector.
+#[inline]
+fn units_seconds_no_alloc(work: &ScalarWork, at: &Rates) -> UnitSeconds {
+    #[inline]
+    fn acc_one(sum: &mut f64, amount: f64, per_second: Option<f64>) {
+        if let Some(ps) = per_second
+            && amount != 0.0
+        {
+            *sum += amount / ps;
+        }
+    }
+    let mut tensor = 0.0;
+    acc_one(&mut tensor, work.flops, at.tensor);
+    acc_one(&mut tensor, work.tf32_flops, at.tf32);
+    acc_one(&mut tensor, work.fp8_flops, at.eight);
+    acc_one(&mut tensor, work.nvfp4_flops, at.nvfp4);
+    acc_one(&mut tensor, work.nvfp4_k96_flops, at.nvfp4_k96);
+
+    let mut cuda = 0.0;
+    acc_one(&mut cuda, work.operations + work.conversions, at.cuda);
+    acc_one(&mut cuda, work.fused_multiply_adds, at.fused);
+    acc_one(&mut cuda, work.integer_multiply_adds, at.multiply_adds);
+
+    let mut special = 0.0;
+    acc_one(&mut special, work.exponentials, at.special);
+
+    let mut on_chip = 0.0;
+    acc_one(&mut on_chip, work.shared_bytes, at.shared);
+    acc_one(&mut on_chip, work.kept_bytes, at.kept);
+
+    let mut device = 0.0;
+    acc_one(&mut device, work.device_bytes, at.device);
+    acc_one(&mut device, work.l2_bytes, at.l2);
+
+    let mut integer = 0.0;
+    acc_one(&mut integer, work.integer_operations, at.integer);
+
+    let mut reductions = 0.0;
+    acc_one(&mut reductions, work.global_reductions, at.reductions);
+    acc_one(
+        &mut reductions,
+        work.partial_reductions,
+        Some(at.partial_reductions),
+    );
+    acc_one(
+        &mut reductions,
+        work.whole_reductions,
+        Some(at.whole_reductions),
+    );
+    acc_one(&mut reductions, work.pair_reductions, at.pair_reductions);
+    acc_one(&mut reductions, work.bulk_reductions, at.bulk_reductions);
+
+    let mut issue = 0.0;
+    acc_one(&mut issue, work.issued(), at.issue);
+
+    UnitSeconds {
+        tensor,
+        cuda,
+        special,
+        on_chip,
+        device,
+        integer,
+        reductions,
+        issue,
+        unpriced: 0.0,
+    }
+}
+
+/// Checks whether a single `Work` + `extra` entry has strictly non-negative, non-NaN counters
+/// and zero `issue_excess` subtraction, guaranteeing exact subset monotonicity and sound
+/// lower-bound MILP coefficients.
+pub fn work_is_monotone_and_certifiable(w: &Work, extra: f64) -> bool {
+    let nonneg_finite = |v: f64| v.is_finite() && v >= 0.0;
+    if extra.is_nan() || extra < 0.0 {
+        return false;
+    }
+    if w.issue_excess != 0.0 {
+        return false;
+    }
+    nonneg_finite(w.flops)
+        && nonneg_finite(w.operations)
+        && nonneg_finite(w.exponentials)
+        && nonneg_finite(w.conversions)
+        && nonneg_finite(w.device_bytes)
+        && nonneg_finite(w.l2_bytes)
+        && nonneg_finite(w.shared_bytes)
+        && nonneg_finite(w.tf32_flops)
+        && nonneg_finite(w.span)
+        && nonneg_finite(w.fp8_flops)
+        && nonneg_finite(w.nvfp4_flops)
+        && nonneg_finite(w.nvfp4_k96_flops)
+        && nonneg_finite(w.kernels)
+        && nonneg_finite(w.kept_bytes)
+        && nonneg_finite(w.integer_operations)
+        && nonneg_finite(w.integer_multiply_adds)
+        && nonneg_finite(w.fused_multiply_adds)
+        && nonneg_finite(w.shuffles)
+        && nonneg_finite(w.global_reductions)
+        && nonneg_finite(w.partial_reductions)
+        && nonneg_finite(w.whole_reductions)
+        && nonneg_finite(w.pair_reductions)
+        && nonneg_finite(w.bulk_reductions)
+        && nonneg_finite(w.control)
+}
+
+fn rates_are_positive_non_nan(at: &Rates) -> bool {
+    let ok = |opt: Option<f64>| match opt {
+        None => true,
+        Some(v) => !v.is_nan() && v > 0.0,
+    };
+    ok(at.tensor)
+        && ok(at.tf32)
+        && ok(at.eight)
+        && ok(at.nvfp4)
+        && ok(at.nvfp4_k96)
+        && ok(at.cuda)
+        && ok(at.special)
+        && ok(at.shared)
+        && ok(at.kept)
+        && ok(at.integer)
+        && ok(at.multiply_adds)
+        && ok(at.device)
+        && ok(at.l2)
+        && ok(at.reductions)
+        && !at.partial_reductions.is_nan()
+        && at.partial_reductions > 0.0
+        && !at.whole_reductions.is_nan()
+        && at.whole_reductions > 0.0
+        && ok(at.pair_reductions)
+        && ok(at.bulk_reductions)
+        && ok(at.issue)
+        && ok(at.fused)
+}
+
+/// Precomputed hardware schedule parameters shared across zero-allocation B&B candidate evaluations.
+#[derive(Debug, Clone, Copy)]
+struct PreparedSchedule {
+    schedule: PriceSchedule,
+    at: Rates,
+    fixed_seconds: f64,
+    step_lat: Option<f64>,
+    is_tpu: bool,
+    l2_shares_reductions: bool,
+    rates_monotone: bool,
+}
+
+impl PreparedSchedule {
+    fn new(target: &TargetSpec, schedule: PriceSchedule) -> Self {
+        let device = schedule != PriceSchedule::Walk;
+        let at = rates(target, device);
+        let fixed_seconds = target.fixed_seconds().unwrap_or(0.0);
+        let step_lat = step_latency(target, device);
+        let rates_monotone = rates_are_positive_non_nan(&at)
+            && !fixed_seconds.is_nan()
+            && fixed_seconds >= 0.0
+            && step_lat.is_none_or(|lat| !lat.is_nan() && lat >= 0.0);
+        Self {
+            schedule,
+            at,
+            fixed_seconds,
+            step_lat,
+            is_tpu: target.is_tpu(),
+            l2_shares_reductions: target.architecture().rates.l2_shares_reductions,
+            rates_monotone,
+        }
+    }
+
+    #[inline]
+    fn eval_fused_pair(&self, sw: &ScalarWork, span: f64, extra: f64) -> (f64, f64) {
+        let on_units = units_seconds_no_alloc(sw, &self.at);
+        let piece = on_units.sum() + sw.kernels * self.fixed_seconds;
+        let peak = if span == 0.0 {
+            0.0
+        } else {
+            self.step_lat.map_or(0.0, |lat| span * lat)
+        };
+        let best = if piece > peak { piece } else { peak };
+        (best + extra, 0.0)
+    }
+
+    #[inline]
+    fn eval_walk_pair(&self, sw: &ScalarWork, span: f64, chain_secs: f64, extra: f64) -> (f64, f64) {
+        let on_units = units_seconds_no_alloc(sw, &self.at);
+        let grouped_units = if !self.is_tpu {
+            if self.l2_shares_reductions {
+                UnitSeconds {
+                    device: on_units.device + on_units.reductions,
+                    ..on_units
+                }
+            } else {
+                on_units
+            }
+        } else {
+            UnitSeconds {
+                cuda: on_units.cuda + on_units.special,
+                special: 0.0,
+                ..on_units
+            }
+        };
+        let spanned_secs = if span == 0.0 {
+            0.0
+        } else {
+            self.step_lat.map_or(0.0, |lat| span * lat)
+        };
+        let peak = spanned_secs.max(chain_secs);
+        let mut best = peak;
+        for v in grouped_units.as_array() {
+            if v > best {
+                best = v;
+            }
+        }
+        (best + extra, on_units.sum())
+    }
+}
+
+/// Zero-allocation production B&B objective evaluator for `Region` e-graphs (`Fused`, `Walk`,
+/// and `Carry` schedules). Precomputes hardware rates and per-node chain latencies once and
+/// reuses caller-owned `ExactWorkAcc` scratch across every candidate evaluation.
+pub struct RegionRawWorkEvaluator<'a> {
+    prepared: PreparedSchedule,
+    node_works: &'a [(Work, bool, f64)],
+    node_chain_secs: Vec<f64>,
+    can_prune: bool,
+    main_acc: ExactWorkAcc,
+    seq_acc: ExactWorkAcc,
+}
+
+impl<'a> RegionRawWorkEvaluator<'a> {
+    pub fn new(spec: &RegionPriceSpec, node_works: &'a [(Work, bool, f64)]) -> Self {
+        let prepared = PreparedSchedule::new(&spec.target, spec.schedule);
+        let is_walk = spec.schedule == PriceSchedule::Walk;
+        let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
+        let mut can_prune = prepared.rates_monotone;
+        for (w, _, extra) in node_works {
+            if !work_is_monotone_and_certifiable(w, *extra) {
+                can_prune = false;
+            }
+            if is_walk {
+                let cs = if w.chains.is_empty() {
+                    0.0
+                } else {
+                    chained(w, &spec.target)
+                };
+                if cs.is_nan() || cs < 0.0 {
+                    can_prune = false;
+                }
+                node_chain_secs.push(cs);
+            }
+        }
+        Self {
+            prepared,
+            node_works,
+            node_chain_secs,
+            can_prune,
+            main_acc: ExactWorkAcc::default(),
+            seq_acc: ExactWorkAcc::default(),
+        }
+    }
+
+    pub const fn can_prune(&self) -> bool {
+        self.can_prune
+    }
+
+    /// Evaluates exact canonical raw-work level values directly into `out_vals` with zero heap
+    /// allocations.
+    pub fn eval_into(&mut self, chosen_nodes: &[usize], out_vals: &mut [f64]) {
+        let carry_mode = self.prepared.schedule == PriceSchedule::Carry;
+        let is_walk = self.prepared.schedule == PriceSchedule::Walk;
+        self.main_acc.reset();
+        if carry_mode {
+            self.seq_acc.reset();
+        }
+        for &nid in chosen_nodes {
+            if let Some((done, reads_state, extra)) = self.node_works.get(nid) {
+                let cs = if is_walk {
+                    self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if carry_mode && *reads_state {
+                    self.seq_acc.add_work(done, *extra, 0.0, true, true);
+                } else {
+                    self.main_acc.add_work(done, *extra, cs, false, true);
+                }
+            }
+        }
+        match self.prepared.schedule {
+            PriceSchedule::Fused => {
+                let (sw, span, _, extra) = self.main_acc.finish_scalars();
+                let (l0, l1) = self.prepared.eval_fused_pair(&sw, span, extra);
+                if !out_vals.is_empty() {
+                    out_vals[0] = l0;
+                }
+                if out_vals.len() > 1 {
+                    out_vals[1] = l1;
+                }
+            }
+            PriceSchedule::Walk => {
+                let (sw, span, chain_secs, extra) = self.main_acc.finish_scalars();
+                let (l0, l1) = self.prepared.eval_walk_pair(&sw, span, chain_secs, extra);
+                if !out_vals.is_empty() {
+                    out_vals[0] = l0;
+                }
+                if out_vals.len() > 1 {
+                    out_vals[1] = l1;
+                }
+            }
+            PriceSchedule::Carry => {
+                let (seq_sw, seq_span, _, seq_extra) = self.seq_acc.finish_scalars();
+                let (s0, s1) = self.prepared.eval_fused_pair(&seq_sw, seq_span, seq_extra);
+                let (main_sw, main_span, _, main_extra) = self.main_acc.finish_scalars();
+                let (m0, m1) = self.prepared.eval_fused_pair(&main_sw, main_span, main_extra);
+                if !out_vals.is_empty() {
+                    out_vals[0] = s0;
+                }
+                if out_vals.len() > 1 {
+                    out_vals[1] = s1;
+                }
+                if out_vals.len() > 2 {
+                    out_vals[2] = m0;
+                }
+                if out_vals.len() > 3 {
+                    out_vals[3] = m1;
+                }
+            }
+        }
+    }
+}
+
+/// Zero-allocation production B&B objective evaluator for `Chunk` e-graphs using the ONE unified
+/// dependency-chain critical-path span objective (identical across greedy, B&B, MILP, and reported
+/// `critical_work`).
+pub struct ChunkCriticalPathEvaluator<'a> {
+    graph: &'a ExtractGraph,
+    prepared: PreparedSchedule,
+    node_works: &'a [(Work, f64)],
+    node_chain_secs: Vec<f64>,
+    can_prune: bool,
+    acc: ExactWorkAcc,
+    span_dp: Vec<f64>,
+    seen_epoch: Vec<u32>,
+    epoch: u32,
+    dfs_cls: Vec<usize>,
+    dfs_ready: Vec<bool>,
+}
+
+impl<'a> ChunkCriticalPathEvaluator<'a> {
+    pub fn new(
+        graph: &'a ExtractGraph,
+        spec: &ChunkPriceSpec,
+        node_works: &'a [(Work, f64)],
+    ) -> Self {
+        let eff_schedule = match spec.schedule {
+            PriceSchedule::Walk => PriceSchedule::Walk,
+            PriceSchedule::Fused | PriceSchedule::Carry => PriceSchedule::Fused,
+        };
+        let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
+        let is_walk = eff_schedule == PriceSchedule::Walk;
+        let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
+        let mut can_prune = prepared.rates_monotone;
+        for (w, extra) in node_works {
+            if !work_is_monotone_and_certifiable(w, *extra) {
+                can_prune = false;
+            }
+            if is_walk {
+                let cs = if w.chains.is_empty() {
+                    0.0
+                } else {
+                    chained(w, &spec.target)
+                };
+                if cs.is_nan() || cs < 0.0 {
+                    can_prune = false;
+                }
+                node_chain_secs.push(cs);
+            }
+        }
+        let n_cls = graph.num_classes;
+        Self {
+            graph,
+            prepared,
+            node_works,
+            node_chain_secs,
+            can_prune,
+            acc: ExactWorkAcc::default(),
+            span_dp: vec![0.0; n_cls],
+            seen_epoch: vec![0u32; n_cls],
+            epoch: 0,
+            dfs_cls: Vec::with_capacity(n_cls * 2),
+            dfs_ready: Vec::with_capacity(n_cls * 2),
+        }
+    }
+
+    pub const fn can_prune(&self) -> bool {
+        self.can_prune
+    }
+
+    /// Computes exact partial longest-chain `span(root_cls)` over `chosen_by_cls` (with unchosen
+    /// children contributing `0.0`, preserving subset monotonicity `span(partial) <= span(full)`)
+    /// using preallocated scratch with zero heap allocations.
+    fn compute_critical_span(&mut self, chosen_by_cls: &[usize], root_cls: usize) -> f64 {
+        if root_cls >= chosen_by_cls.len() || chosen_by_cls[root_cls] == UNCHOSEN {
+            return 0.0;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.seen_epoch.fill(0);
+            self.epoch = 1;
+        }
+        let epoch = self.epoch;
+        self.dfs_cls.clear();
+        self.dfs_ready.clear();
+        self.dfs_cls.push(root_cls);
+        self.dfs_ready.push(false);
+        while let Some(cls) = self.dfs_cls.pop() {
+            let ready = self.dfs_ready.pop().unwrap_or(false);
+            if self.seen_epoch[cls] == epoch {
+                continue;
+            }
+            let nid = chosen_by_cls[cls];
+            if nid == UNCHOSEN {
+                continue;
+            }
+            let children = &self.graph.nodes[nid].unique_children;
+            if ready {
+                let mut max_child = 0.0f64;
+                for &ch_cls in children {
+                    if ch_cls < chosen_by_cls.len()
+                        && chosen_by_cls[ch_cls] != UNCHOSEN
+                        && self.seen_epoch[ch_cls] == epoch
+                    {
+                        let s = self.span_dp[ch_cls];
+                        if s.is_nan() || s > max_child {
+                            max_child = s;
+                        }
+                    }
+                }
+                let own_span = self.node_works.get(nid).map_or(0.0, |p| p.0.span);
+                self.span_dp[cls] = own_span + max_child;
+                self.seen_epoch[cls] = epoch;
+            } else {
+                self.dfs_cls.push(cls);
+                self.dfs_ready.push(true);
+                for &ch_cls in children.iter().rev() {
+                    if ch_cls < chosen_by_cls.len()
+                        && chosen_by_cls[ch_cls] != UNCHOSEN
+                        && self.seen_epoch[ch_cls] != epoch
+                    {
+                        self.dfs_cls.push(ch_cls);
+                        self.dfs_ready.push(false);
+                    }
+                }
+            }
+        }
+        if self.seen_epoch[root_cls] == epoch {
+            self.span_dp[root_cls]
+        } else {
+            0.0
+        }
+    }
+
+    /// Evaluates exact dependency-aware chunk level values directly into `out_vals` with zero
+    /// per-candidate heap allocation.
+    pub fn eval_into(
+        &mut self,
+        chosen_by_cls: &[usize],
+        chosen_nodes: &[usize],
+        root_cls: usize,
+        out_vals: &mut [f64],
+    ) {
+        let is_walk = self.prepared.schedule == PriceSchedule::Walk;
+        self.acc.reset();
+        for &nid in chosen_nodes {
+            if let Some((done, extra)) = self.node_works.get(nid) {
+                let cs = if is_walk {
+                    self.node_chain_secs.get(nid).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                self.acc.add_work(done, *extra, cs, false, false);
+            }
+        }
+        let critical_span = self.compute_critical_span(chosen_by_cls, root_cls);
+        let (sw, _, chain_secs, extra) = self.acc.finish_scalars();
+        let (l0, l1) = match self.prepared.schedule {
+            PriceSchedule::Walk => self
+                .prepared
+                .eval_walk_pair(&sw, critical_span, chain_secs, extra),
+            PriceSchedule::Fused | PriceSchedule::Carry => {
+                self.prepared.eval_fused_pair(&sw, critical_span, extra)
+            }
+        };
+        if !out_vals.is_empty() {
+            out_vals[0] = l0;
+        }
+        if out_vals.len() > 1 {
+            out_vals[1] = l1;
+        }
+    }
+}
+
+/// Directed-downward sound lower bound for `amount / (per_second * unit)` guaranteeing
+/// `lower_div_real(amount, per_second, unit) <= exact_real(amount / (per_second * unit))` for
+/// all non-negative finite `amount` and positive `per_second`, `unit`.
+#[inline]
+pub fn lower_div_real(amount: f64, per_second: f64, unit: f64) -> f64 {
+    if amount <= 0.0 || per_second.is_infinite() || !amount.is_finite() {
+        return 0.0;
+    }
+    if !per_second.is_finite() || per_second <= 0.0 || !unit.is_finite() || unit <= 0.0 {
+        return 0.0;
+    }
+    let denom_hi = (per_second * unit).next_up();
+    let q = if denom_hi.is_finite() && denom_hi > 0.0 {
+        amount / denom_hi
+    } else {
+        let step1 = (amount / per_second).next_down().max(0.0);
+        step1 / unit.next_up()
+    };
+    q.next_down().max(0.0)
+}
+
+/// Conservative downward margin (`<= exact * (1 - 32*eps)`) ensuring the sum of node-level MILP
+/// lower bounds NEVER exceeds canonical `E_canon(y) / unit` (which divides summed raw work once
+/// and sums at most 10 unit seconds in IEEE-754 RNE).
+#[inline]
+pub fn lower_bound_margin_down(v: f64) -> f64 {
+    if v <= 0.0 || !v.is_finite() {
+        return v;
+    }
+    (v * (1.0 - 32.0 * f64::EPSILON)).next_down().max(0.0)
+}
+
+/// Computes directed-downward sound lower-bound `UnitSeconds` divided once by `rate * unit`
+/// directly from raw `Work` counters so MILP objective `L_lo(y) <= E_canon(y) / unit` holds for
+/// EVERY feasible DAG `y` (eliminating `1/10 + 2/10 != 3/10` per-node upward rounding drift).
+fn unit_seconds_scaled_lower(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
     let sum_scaled = |items: &[(f64, Option<f64>)]| -> f64 {
         let mut acc = ExactSum::new();
         for &(amount, per_second) in items {
             if let Some(ps) = per_second
-                && amount != 0.0
+                && amount > 0.0
             {
-                let denom = ps * unit;
-                if denom.is_finite() && denom > 0.0 {
-                    acc.add(amount / denom);
-                } else {
-                    acc.add((amount / ps) / unit);
-                }
+                acc.add(lower_div_real(amount, ps, unit));
             }
         }
-        acc.finish()
+        let s = acc.finish();
+        if s > 0.0 && s.is_finite() {
+            s.next_down().max(0.0)
+        } else {
+            s
+        }
     };
     UnitSeconds {
         tensor: sum_scaled(&[
@@ -185,8 +897,15 @@ fn unit_seconds_scaled(done: &Work, at: &Rates, unit: f64) -> UnitSeconds {
     }
 }
 
-/// Linear `(summed_pieces, peak, added)` coefficients for ONE node's raw `Work` at level `depth`,
-/// scaled directly by `1 / unit` with a single division per raw hardware rate.
+/// Directed-downward sound lower-bound linear `(summed_pieces, peak, added)` coefficients for ONE
+/// node's raw `Work` at level `depth`, scaled by `1 / unit`.
+///
+/// Guarantees that for every feasible DAG `y` with non-negative work counters (`issue_excess == 0`),
+/// the MILP objective satisfies `L_lo(y) <= E_canon(y)[depth] / unit`, enabling mathematically
+/// sound lower-bound certification of global optimality against canonical raw-work pricing.
+/// When `include_span == false` (Chunk mode), `span` latency is omitted from per-node `peak`
+/// because Chunk MILP models longest dependency-chain `span(root)` via explicit linear `t_c` vars.
+#[allow(clippy::too_many_arguments)]
 pub fn raw_work_milp_level(
     target: &TargetSpec,
     schedule: PriceSchedule,
@@ -195,27 +914,68 @@ pub fn raw_work_milp_level(
     extra: f64,
     depth: usize,
     unit: f64,
+    include_span: bool,
 ) -> (Vec<f64>, f64, f64) {
     let eff_unit = if unit > 0.0 && unit.is_finite() {
         unit
     } else {
         1.0
     };
+    let lower_sum = |vals: &[f64]| -> f64 {
+        let mut acc = ExactSum::new();
+        for &v in vals {
+            acc.add(v);
+        }
+        let s = acc.finish();
+        if s > 0.0 && s.is_finite() {
+            lower_bound_margin_down(s.next_down().max(0.0))
+        } else {
+            s
+        }
+    };
+    let lower_extra = |ex: f64| -> f64 {
+        if !ex.is_finite() {
+            ex
+        } else if ex > 0.0 {
+            lower_bound_margin_down(lower_div_real(ex, 1.0, eff_unit))
+        } else if ex < 0.0 {
+            (ex / eff_unit.next_down()).next_down()
+        } else {
+            0.0
+        }
+    };
     let fused_level = |w: &Work, ex: f64, sub_lvl: usize| -> (Vec<f64>, f64, f64) {
         if sub_lvl == 0 {
             let at = rates(target, true);
-            let on_units = unit_seconds_scaled(w, &at, eff_unit);
+            let on_units = unit_seconds_scaled_lower(w, &at, eff_unit);
             let mut sum = ExactSum::new();
             for v in on_units.as_array() {
                 sum.add(v);
             }
             let fixed = target.fixed_seconds().unwrap_or(0.0);
-            if w.kernels != 0.0 && fixed != 0.0 {
-                sum.add(w.kernels * (fixed / eff_unit));
+            if w.kernels > 0.0 && fixed > 0.0 {
+                let k_secs_lo = (w.kernels * fixed).next_down().max(0.0);
+                sum.add(lower_div_real(k_secs_lo, 1.0, eff_unit));
             }
-            let pk = spanned(w, step_latency(target, true)).0 / eff_unit;
-            let add = if ex.is_finite() { ex / eff_unit } else { ex };
-            (vec![sum.finish()], pk, add)
+            let piece_lo = {
+                let s = sum.finish();
+                if s > 0.0 && s.is_finite() {
+                    lower_bound_margin_down(s.next_down().max(0.0))
+                } else {
+                    s
+                }
+            };
+            let pk = if include_span {
+                let sp = spanned(w, step_latency(target, true)).0;
+                if sp > 0.0 {
+                    lower_bound_margin_down(lower_div_real(sp, 1.0, eff_unit))
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            (vec![piece_lo], pk, lower_extra(ex))
         } else {
             (vec![0.0], 0.0, 0.0)
         }
@@ -224,22 +984,49 @@ pub fn raw_work_milp_level(
         PriceSchedule::Fused => fused_level(done, extra, depth),
         PriceSchedule::Walk => {
             let at = rates(target, false);
-            let on_units = unit_seconds_scaled(done, &at, eff_unit);
+            let on_units = unit_seconds_scaled_lower(done, &at, eff_unit);
             if depth == 0 {
-                let pieces = grouped(on_units, target).as_array().to_vec();
-                let pk = path(done, target) / eff_unit;
-                let add = if extra.is_finite() {
-                    extra / eff_unit
+                let grouped_arr = if !target.is_tpu() {
+                    if target.architecture().rates.l2_shares_reductions {
+                        let mut arr = on_units.as_array();
+                        arr[4] = lower_sum(&[on_units.device, on_units.reductions]);
+                        for (idx, v) in arr.iter_mut().enumerate() {
+                            if idx != 4 {
+                                *v = lower_bound_margin_down(*v);
+                            }
+                        }
+                        arr
+                    } else {
+                        let mut arr = on_units.as_array();
+                        for v in &mut arr {
+                            *v = lower_bound_margin_down(*v);
+                        }
+                        arr
+                    }
                 } else {
-                    extra
+                    let mut arr = on_units.as_array();
+                    arr[1] = lower_sum(&[on_units.cuda, on_units.special]);
+                    arr[2] = 0.0;
+                    for (idx, v) in arr.iter_mut().enumerate() {
+                        if idx != 1 && idx != 2 {
+                            *v = lower_bound_margin_down(*v);
+                        }
+                    }
+                    arr
                 };
-                (pieces, pk, add)
+                let raw_pk = if include_span {
+                    path(done, target)
+                } else {
+                    chained(done, target)
+                };
+                let pk = if raw_pk > 0.0 {
+                    lower_bound_margin_down(lower_div_real(raw_pk, 1.0, eff_unit))
+                } else {
+                    0.0
+                };
+                (grouped_arr.to_vec(), pk, lower_extra(extra))
             } else {
-                let mut sum = ExactSum::new();
-                for v in on_units.as_array() {
-                    sum.add(v);
-                }
-                (vec![sum.finish()], 0.0, 0.0)
+                (vec![lower_sum(&on_units.as_array())], 0.0, 0.0)
             }
         }
         PriceSchedule::Carry => {
@@ -1875,26 +2662,27 @@ impl ChunkPriceSpec {
         )
         .unwrap_or_default()
     }
-    /// Sums exact `Work` and `extra` over unique `chosen_nodes` using `ExactWorkSum` and divides
-    /// by hardware rates ONCE (shared single objective across chunk greedy, B&B, checked, MILP).
-    pub fn sum_nodes_to_cost(
+    /// Single canonical dependency-aware Chunk DAG pricer shared across greedy selection, exact
+    /// B&B, MILP verification, and reported `critical_work`: sums non-span `Work` + `extra` via
+    /// `ExactWorkSum` over unique reachable chosen nodes, computes `span` along the longest
+    /// dependency chain from `root_class`, and prices the combined `Work` once against hardware
+    /// rates.
+    pub fn price_dag_work_and_cost(
         &self,
+        graph: &ExtractGraph,
         node_works: &[(Work, f64)],
-        chosen_nodes: &[usize],
-    ) -> MultiLevelCost {
-        let mut acc = ExactWorkSum::default();
-        for &nid in chosen_nodes {
-            if let Some((done, extra)) = node_works.get(nid) {
-                acc.add(done, *extra);
-            }
-        }
-        let (total_work, total_extra) = acc.finish();
-        match self.schedule {
+        chosen_by_class: &BTreeMap<usize, usize>,
+        root_class: usize,
+    ) -> (Work, MultiLevelCost) {
+        let (total_work, total_extra) =
+            accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class);
+        let cost = match self.schedule {
             PriceSchedule::Walk => MultiLevelCost::from_walk(&total_work, &self.target, total_extra),
             PriceSchedule::Fused | PriceSchedule::Carry => {
                 MultiLevelCost::from_fused(&total_work, &self.target, total_extra)
             }
-        }
+        };
+        (total_work, cost)
     }
 }
 
@@ -2139,16 +2927,14 @@ pub fn build_priced_chunk_graph(
     Ok((graph, root_class, node_works))
 }
 
-/// Computes exact deduplicated work + critical-path `span` summed along longest chains
-/// over an extracted `Chunk` DAG (`linear_scan._priced`).
-pub fn chunk_critical_path_work(
+fn accumulate_chunk_dag_work(
     graph: &ExtractGraph,
     node_works: &[(Work, f64)],
     chosen_by_class: &BTreeMap<usize, usize>,
     root_class: usize,
-) -> Work {
+) -> (Work, f64) {
     let mut visited: BTreeMap<usize, f64> = BTreeMap::new();
-    let mut total = Work::default();
+    let mut acc = ExactWorkSum::default();
     let mut stack: Vec<(usize, bool)> = vec![(root_class, false)];
 
     while let Some((cls, ready)) = stack.pop() {
@@ -2160,14 +2946,14 @@ pub fn chunk_critical_path_work(
         };
         let node = &graph.nodes[nid];
         if ready {
-            let own = &node_works[nid].0;
+            let (own, extra) = &node_works[nid];
             let mut own_no_span = own.clone();
             own_no_span.span = 0.0;
-            total = total.add_parallel(&own_no_span);
+            acc.add(&own_no_span, *extra);
             let mut max_child_span = 0.0f64;
             for &ch_cls in &node.unique_children {
                 if let Some(&s) = visited.get(&ch_cls)
-                    && s > max_child_span
+                    && (s.is_nan() || s > max_child_span)
                 {
                     max_child_span = s;
                 }
@@ -2183,8 +2969,20 @@ pub fn chunk_critical_path_work(
         }
     }
 
+    let (mut total, total_extra) = acc.finish();
     total.span = visited.get(&root_class).copied().unwrap_or(0.0);
-    total
+    (total, total_extra)
+}
+
+/// Computes exact deduplicated work + critical-path `span` summed along longest chains
+/// over an extracted `Chunk` DAG (`linear_scan._priced`) using `ExactWorkSum`.
+pub fn chunk_critical_path_work(
+    graph: &ExtractGraph,
+    node_works: &[(Work, f64)],
+    chosen_by_class: &BTreeMap<usize, usize>,
+    root_class: usize,
+) -> Work {
+    accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class).0
 }
 
 #[cfg(test)]
@@ -2288,5 +3086,167 @@ mod tests {
             .filter(|&&nid| sat.extract_graph.nodes[nid].op == "TermBinary")
             .count();
         assert_eq!(binary_count, 2);
+    }
+
+    #[test]
+    fn zero_alloc_region_and_chunk_evaluators_match_canonical_pricers_bit_for_bit() {
+        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+        let w0 = Work {
+            operations: 1_000_000.0,
+            exponentials: 12_345.0,
+            flops: 4_096.0,
+            kept_bytes: 8_192.0,
+            span: 12.0,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let w1 = Work {
+            operations: 2_500_000.0,
+            conversions: 512.0,
+            integer_operations: 9_000.0,
+            device_bytes: 16_384.0,
+            span: 8.0,
+            ..Work::default()
+        };
+        let region_works = vec![(w0.clone(), true, 1e-3), (w1.clone(), false, 0.0)];
+
+        for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
+            let spec = RegionPriceSpec {
+                target: h100.clone(),
+                schedule: sched,
+                stable: false,
+                forbid_derivation_markers: false,
+                forms_table: FormsTable::None,
+                leaves: BTreeMap::new(),
+                params: Vec::new(),
+            };
+            let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
+            assert!(eval.can_prune());
+            let mut out = vec![0.0; spec.num_levels()];
+            for subset in [&[0usize][..], &[1usize][..], &[0, 1][..], &[1, 0][..]] {
+                eval.eval_into(subset, &mut out);
+                let ref_cost = spec.sum_nodes_to_cost(&region_works, subset);
+                for (i, lvl) in ref_cost.levels.iter().enumerate() {
+                    assert_eq!(
+                        out[i].to_bits(),
+                        lvl.valued().to_bits(),
+                        "schedule={sched:?} subset={subset:?} level={i}"
+                    );
+                }
+            }
+        }
+
+        // Chunk dependency-chain span: ChunkPlain (2*64 = 128) over ChunkSubstituted (2*64 = 128)
+        // MUST sum spans along the chain to 256, matching ChunkPriceSpec::price_dag_work_and_cost!
+        let cspec = ChunkPriceSpec {
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            decay_keys: 1,
+            apart: 1,
+            across: false,
+            readout_stride: 1,
+            target: h100,
+            schedule: PriceSchedule::Walk,
+            precision_names: vec!["default".into()],
+            asks_default: true,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let w_sub = Work {
+            operations: 500_000.0,
+            span: 128.0,
+            ..Work::default()
+        };
+        let w_plain = Work {
+            operations: 200_000.0,
+            span: 128.0,
+            ..Work::default()
+        };
+        let mut g = ExtractGraph::new(2, 2);
+        let n_plain = g.add_node(0, "ChunkPlain", vec![1], MultiLevelCost::zero(2));
+        let n_sub = g.add_node(1, "ChunkSubstituted", vec![], MultiLevelCost::zero(2));
+        let cworks = vec![(w_plain, 0.0), (w_sub, 0.0)];
+
+        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+        assert!(ceval.can_prune());
+        // Partial DAG (only root chosen) must be <= full DAG (subset monotonicity).
+        let mut partial_vals = [0.0; 2];
+        ceval.eval_into(&[n_plain, UNCHOSEN], &[n_plain], 0, &mut partial_vals);
+        let mut full_vals = [0.0; 2];
+        ceval.eval_into(&[n_plain, n_sub], &[n_plain, n_sub], 0, &mut full_vals);
+        assert!(partial_vals[0] <= full_vals[0] && partial_vals[1] <= full_vals[1]);
+
+        let mut map = BTreeMap::new();
+        map.insert(0, n_plain);
+        map.insert(1, n_sub);
+        let (work, cost) = cspec.price_dag_work_and_cost(&g, &cworks, &map, 0);
+        assert_eq!(work.span, 256.0);
+        assert_eq!(full_vals[0].to_bits(), cost.levels[0].valued().to_bits());
+        assert_eq!(full_vals[1].to_bits(), cost.levels[1].valued().to_bits());
+    }
+
+    #[test]
+    fn milp_lower_bound_coefficients_never_exceed_canonical_raw_work_cost() {
+        let h100 = target_by_sku("h100", "sm_90a").expect("H100 SXM present");
+        // Verify sound lower-bound property `L_lo(y) <= E_canon(y) / unit` including `1/10 + 2/10`
+        // rounding cases across all three schedules.
+        let wa = Work {
+            operations: 1.0,
+            exponentials: 3.0,
+            device_bytes: 7.0,
+            span: 11.0,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let wb = Work {
+            operations: 2.0,
+            exponentials: 5.0,
+            device_bytes: 13.0,
+            span: 19.0,
+            kernels: 1.0,
+            ..Work::default()
+        };
+        let works = vec![(wa, true, 0.1), (wb, false, 0.2)];
+        for sched in [PriceSchedule::Fused, PriceSchedule::Walk, PriceSchedule::Carry] {
+            let spec = RegionPriceSpec {
+                target: h100.clone(),
+                schedule: sched,
+                stable: false,
+                forbid_derivation_markers: false,
+                forms_table: FormsTable::None,
+                leaves: BTreeMap::new(),
+                params: Vec::new(),
+            };
+            let canon = spec.sum_nodes_to_cost(&works, &[0, 1]);
+            for depth in 0..spec.num_levels() {
+                let canon_v = canon.levels[depth].valued();
+                let unit = if canon_v > 0.0 { canon_v } else { 1.0 };
+                let (sa, pa, aa) =
+                    raw_work_milp_level(&h100, sched, &works[0].0, works[0].1, works[0].2, depth, unit, true);
+                let (sb, pb, ab) =
+                    raw_work_milp_level(&h100, sched, &works[1].0, works[1].1, works[1].2, depth, unit, true);
+                let mut best_piece = pa.max(pb);
+                for (x, y) in sa.iter().zip(sb.iter()) {
+                    let s = x + y;
+                    if s > best_piece {
+                        best_piece = s;
+                    }
+                }
+                let milp_lo = best_piece + (aa + ab);
+                let canon_scaled = canon_v / unit;
+                assert!(
+                    milp_lo <= canon_scaled,
+                    "MILP lower bound exceeded canonical cost at sched={sched:?} depth={depth}: {milp_lo} > {canon_scaled}"
+                );
+                if canon_scaled > 0.0 {
+                    assert!(
+                        (canon_scaled - milp_lo) <= 1e-11 * canon_scaled.max(1.0),
+                        "MILP lower bound unexpectedly loose at sched={sched:?} depth={depth}: gap={}",
+                        canon_scaled - milp_lo
+                    );
+                }
+            }
+        }
     }
 }

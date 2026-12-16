@@ -590,6 +590,21 @@ def _extract_nan_guard_context(
     return apart_of(left), magnitude_of(left), apart_of(right), magnitude_of(right), true_matches
 
 
+_NONLANG_PRIMITIVES: dict[object, int] = {
+    jax.lax.slice_p: _rime.NONLANG_OP_SLICE,
+    jax.lax.dynamic_slice_p: _rime.NONLANG_OP_DYNAMIC_SLICE,
+    jax.lax.stop_gradient_p: _rime.NONLANG_OP_STOP_GRADIENT,
+    jax.lax.concatenate_p: _rime.NONLANG_OP_CONCATENATE,
+}
+
+_REFINE_PRIMITIVES: dict[object, int] = {
+    jax.lax.convert_element_type_p: _rime.REFINE_OP_CONVERT,
+    jax.lax.select_n_p: _rime.REFINE_OP_SELECT_N,
+    jax.lax.log_p: _rime.REFINE_OP_LOG,
+    jax.lax.log2_p: _rime.REFINE_OP_LOG,
+}
+
+
 def _deep_refine(
     equation: jcore.JaxprEqn,
     bound: Magnitude | None,
@@ -623,7 +638,7 @@ def _deep_refine(
         and src_eq.primitive is jax.lax.logistic_p
     )
     return _rime.algebra_refine_equation_proof(
-        str(equation.primitive.name),
+        _REFINE_PRIMITIVES.get(equation.primitive, _rime.REFINE_OP_OTHER),
         bound,
         proved,
         out_dtype=out_dtype,
@@ -646,24 +661,23 @@ def _deep_nonlang(
     walk_fn: Callable,
     called_fn: Callable[[jcore.JaxprEqn], jcore.Jaxpr | None],
 ) -> bool:
-    if len(equation.outvars) == 1:
+    op_tag = _NONLANG_PRIMITIVES.get(equation.primitive)
+    if op_tag is not None and len(equation.outvars) == 1:
         out = equation.outvars[0]
         out_aval = out.aval
         out_dtype = _dtype_name(out_aval.dtype) if isinstance(out_aval, ShapedArray) else None
         out_rank = out_aval.ndim if isinstance(out_aval, ShapedArray) else 0
         raw_dim = equation.params.get("dimension")
         concat_dim = int(raw_dim) if isinstance(raw_dim, int) and not isinstance(raw_dim, bool) else None
-        transferred = _rime.algebra_transfer_nonlang_proof(
-            str(equation.primitive.name),
+        held[out], apart[out] = _rime.algebra_transfer_nonlang_proof(
+            op_tag,
             out_dtype,
             out_rank,
             [apart_of(atom) for atom in equation.invars],
             [magnitude_of(atom) for atom in equation.invars],
             concat_dim=concat_dim,
         )
-        if transferred is not None:
-            held[out], apart[out] = transferred
-            return True
+        return True
     if (
         (body := called_fn(equation)) is not None
         and id(body.jaxpr) not in seen_jaxprs

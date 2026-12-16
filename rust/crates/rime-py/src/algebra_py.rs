@@ -550,7 +550,7 @@ fn audit_report_to_py<'py>(
 #[pyfunction]
 #[pyo3(signature = (exact_only=false))]
 fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<Bound<'py, PyList>> {
-    let sets = smt_cert::all_compiler_rulesets();
+    let sets = smt_cert::all_compiler_rulesets().map_err(val_err)?;
     let obligations = if exact_only {
         smt_cert::exact_rule_obligations(&sets)
     } else {
@@ -574,7 +574,7 @@ fn algebra_smt_obligations<'py>(py: Python<'py>, exact_only: bool) -> PyResult<B
 
 #[pyfunction]
 fn algebra_smt_audit<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-    let sets = smt_cert::all_compiler_rulesets();
+    let sets = smt_cert::all_compiler_rulesets().map_err(val_err)?;
     let report = smt_cert::audit_rulesets(&sets);
     audit_report_to_py(py, report)
 }
@@ -903,14 +903,26 @@ pub struct PyRimeMilpSession {
 #[pymethods]
 impl PyRimeMilpSession {
     fn next_step<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
-        match self.inner.next_step() {
+        match self.inner.next_step().map_err(alg_err)? {
             Some(step) => Ok(Some(milp_step_to_py(py, &step)?)),
             None => Ok(None),
         }
     }
 
-    fn submit_solution(&mut self, opt_value: f64, sol: Vec<f64>) -> PyResult<()> {
-        self.inner.submit_solution(opt_value, &sol).map_err(alg_err)
+    #[pyo3(signature = (opt_value, sol, dual_bound=None))]
+    fn submit_solution(
+        &mut self,
+        opt_value: f64,
+        sol: Vec<f64>,
+        dual_bound: Option<f64>,
+    ) -> PyResult<()> {
+        self.inner
+            .submit_solution(opt_value, &sol, dual_bound)
+            .map_err(alg_err)
+    }
+
+    fn is_certified(&self) -> bool {
+        self.inner.is_certified()
     }
 
     fn finish<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -921,6 +933,19 @@ impl PyRimeMilpSession {
         d.set_item("total_work", PyWork { inner: resolved.total_work })?;
         d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
         d.set_item("total_extra", resolved.total_extra)?;
+        d.set_item("certified_global", resolved.certified_global)?;
+        Ok(d)
+    }
+
+    fn finish_feasible<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let resolved = self.inner.finish_feasible().map_err(alg_err)?;
+        let d = PyDict::new(py);
+        d.set_item("arena", arena_to_py(py, &resolved.arena)?)?;
+        d.set_item("total_cost", cost_to_py(py, &resolved.total_cost)?)?;
+        d.set_item("total_work", PyWork { inner: resolved.total_work })?;
+        d.set_item("total_seq_work", PyWork { inner: resolved.total_seq_work })?;
+        d.set_item("total_extra", resolved.total_extra)?;
+        d.set_item("certified_global", resolved.certified_global)?;
         Ok(d)
     }
 }
@@ -2740,7 +2765,7 @@ fn algebra_transfer_equation_proof(
 ))]
 #[allow(clippy::too_many_arguments)]
 fn algebra_refine_equation_proof(
-    name: &str,
+    op_tag: u8,
     bound: Option<Magnitude>,
     proved: PyRef<'_, PyApart>,
     out_dtype: Option<&str>,
@@ -2755,6 +2780,7 @@ fn algebra_refine_equation_proof(
     )>,
     src_is_logistic: bool,
 ) -> PyResult<(Option<Magnitude>, PyApart)> {
+    let op = proofs::RefineProofOp::from_tag(op_tag).map_err(val_err)?;
     let out_dt = parse_opt_dtype(out_dtype)?;
     let ng = nan_guard.map(
         |(left_a, left_b, right_a, right_b, true_matches)| NanGuardContext {
@@ -2766,7 +2792,7 @@ fn algebra_refine_equation_proof(
         },
     );
     let (b, a) = proofs::refine_equation_proof(
-        name,
+        op,
         out_dt,
         src_apart.map(|a| a.inner),
         select_false_apart.map(|a| a.inner),
@@ -2779,20 +2805,21 @@ fn algebra_refine_equation_proof(
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, out_dtype, out_rank, operands, bounds, concat_dim=None))]
+#[pyo3(signature = (op_tag, out_dtype, out_rank, operands, bounds, concat_dim=None))]
 fn algebra_transfer_nonlang_proof(
-    name: &str,
+    op_tag: u8,
     out_dtype: Option<&str>,
     out_rank: usize,
     operands: Vec<PyRef<'_, PyApart>>,
     bounds: Vec<Option<Magnitude>>,
     concat_dim: Option<usize>,
-) -> PyResult<Option<(Option<Magnitude>, PyApart)>> {
+) -> PyResult<(Option<Magnitude>, PyApart)> {
+    let op = proofs::NonLangProofOp::from_tag(op_tag).map_err(val_err)?;
     let dt = parse_opt_dtype(out_dtype)?;
     let ops: Vec<Apart> = operands.iter().map(|a| a.inner).collect();
-    let res = proofs::transfer_nonlang_proof(name, dt, out_rank, concat_dim, &ops, &bounds)
+    let (b, a) = proofs::transfer_nonlang_proof(op, dt, out_rank, concat_dim, &ops, &bounds)
         .map_err(val_err)?;
-    Ok(res.map(|(b, a)| (b, PyApart { inner: a })))
+    Ok((b, PyApart { inner: a }))
 }
 
 #[pyfunction]
@@ -3001,6 +3028,26 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_transfer_equation_proof, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_transfer_nonlang_proof, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_refine_equation_proof, m)?)?;
+    m.add("NONLANG_OP_SLICE", proofs::NonLangProofOp::Slice as u8)?;
+    m.add(
+        "NONLANG_OP_DYNAMIC_SLICE",
+        proofs::NonLangProofOp::DynamicSlice as u8,
+    )?;
+    m.add(
+        "NONLANG_OP_STOP_GRADIENT",
+        proofs::NonLangProofOp::StopGradient as u8,
+    )?;
+    m.add(
+        "NONLANG_OP_CONCATENATE",
+        proofs::NonLangProofOp::Concatenate as u8,
+    )?;
+    m.add("REFINE_OP_OTHER", proofs::RefineProofOp::Other as u8)?;
+    m.add(
+        "REFINE_OP_CONVERT",
+        proofs::RefineProofOp::ConvertElementType as u8,
+    )?;
+    m.add("REFINE_OP_SELECT_N", proofs::RefineProofOp::SelectN as u8)?;
+    m.add("REFINE_OP_LOG", proofs::RefineProofOp::Log as u8)?;
     m.add_function(wrap_pyfunction!(algebra_merge_proven, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_axis_moves, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_lag_cancels, m)?)?;

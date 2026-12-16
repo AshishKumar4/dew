@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import hashlib
 import importlib
+import math
 from collections.abc import Callable, Sequence
 from typing import Protocol, Self
 
@@ -117,7 +118,7 @@ def _drive_milp_session(
             var_lower,
             var_upper,
         )
-        opt_value, sol = _solved(
+        solved = _solved(
             _verdict_name(arrays),
             width,
             cost_vec,
@@ -127,7 +128,9 @@ def _drive_milp_session(
             integrality,
             (var_lower, var_upper),
         )
-        session.submit_solution(float(opt_value), sol.tolist())
+        opt_value, sol = solved
+        dual_bound = solved.dual_bound if isinstance(solved, _SolvedResult) else None
+        session.submit_solution(float(opt_value), sol.tolist(), dual_bound)
 
     resolved = session.finish()
     return (
@@ -183,6 +186,18 @@ def resolve_chunk_outcome(
     return node, critical_work
 
 
+class _SolvedResult(tuple[float, np.ndarray]):
+    """2-tuple `(opt_value, sol)` carrying HiGHS's optional verified `dual_bound`."""
+
+    __slots__ = ("dual_bound",)
+    dual_bound: float | None
+
+    def __new__(cls, opt_value: float, sol: np.ndarray, dual_bound: float | None) -> _SolvedResult:
+        inst = super().__new__(cls, (opt_value, sol))
+        inst.dual_bound = dual_bound
+        return inst
+
+
 def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.ndarray, upper: np.ndarray,
             integrality: np.ndarray, bounds: tuple[np.ndarray, np.ndarray], *,
             read: Callable[[str, int], stored.Verdict] = stored.verdict) -> tuple[float, np.ndarray]:
@@ -197,7 +212,7 @@ def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.nd
         found = read(name, width)
         if found.held is not None:
             records.record_verdict("held")
-            return found.held
+            return _SolvedResult(found.held[0], found.held[1], found.dual_bound)
         records.record_verdict("refused" if found.refused else "solved")
     optimum = milp(cost, constraints=(matrix, lower, upper), integrality=integrality, bounds=bounds,
                    options=dict(ALGEBRA.value.oracle))
@@ -206,9 +221,17 @@ def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.nd
     if not optimum.success or optimum.x is None:
         raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
                            f"{optimum.message}")
+    opt_val = float(optimum.fun)
+    raw_db = getattr(optimum, "mip_dual_bound", None)
+    if isinstance(raw_db, (int, float)) and math.isfinite(float(raw_db)):
+        dual_bound: float | None = float(raw_db)
+    elif optimum.status == 0 and not np.any(integrality):
+        dual_bound = opt_val
+    else:
+        dual_bound = None
     if name is not None:
-        stored.keep_verdict(name, float(optimum.fun), optimum.x)
-    return float(optimum.fun), optimum.x
+        stored.keep_verdict(name, opt_val, optimum.x, dual_bound=dual_bound)
+    return _SolvedResult(opt_val, optimum.x, dual_bound)
 
 
 def _verdict_name(arrays: Sequence[np.ndarray]) -> str | None:

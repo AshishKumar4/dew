@@ -28,6 +28,9 @@ pub struct ExactSum {
     inline: [f64; 8],
     overflow: Vec<f64>,
     len: usize,
+    /// Exact multiples of `2^1023` stripped via Sterbenz's Lemma so intermediate `TwoSum` never
+    /// overflows `f64::MAX` for any finite input sequence.
+    overflow_units: i128,
     non_finite: f64,
 }
 
@@ -37,6 +40,7 @@ impl Default for ExactSum {
             inline: [0.0; 8],
             overflow: Vec::new(),
             len: 0,
+            overflow_units: 0,
             non_finite: 0.0,
         }
     }
@@ -44,6 +48,23 @@ impl Default for ExactSum {
 
 impl ExactSum {
     const INLINE_CAP: usize = 8;
+    const SPLIT_2P1023: f64 = f64::from_bits((1023u64 + 1023) << 52);
+    const SPLIT_2P1022: f64 = f64::from_bits((1023u64 + 1022) << 52);
+    const SPLIT_2P1021: f64 = f64::from_bits((1023u64 + 1021) << 52);
+    const TINY_SCALE_CUTOFF: f64 = f64::from_bits((1023u64 - 1020) << 52);
+    const STICKY_SCALED: f64 = f64::from_bits((1023u64 + 900) << 52);
+
+    #[inline]
+    fn strip_overflow(x: &mut f64, units: &mut i128) {
+        if *x >= Self::SPLIT_2P1023 {
+            // Exact by Sterbenz's Lemma (`2^1023 <= x < 2^1024`).
+            *x -= Self::SPLIT_2P1023;
+            *units += 1;
+        } else if *x <= -Self::SPLIT_2P1023 {
+            *x += Self::SPLIT_2P1023;
+            *units -= 1;
+        }
+    }
 
     #[inline]
     pub fn new() -> Self {
@@ -97,6 +118,7 @@ impl ExactSum {
             self.overflow.clear();
         }
         self.len = 0;
+        self.overflow_units = 0;
         self.non_finite = 0.0;
     }
 
@@ -106,6 +128,7 @@ impl ExactSum {
             self.overflow.clear();
         }
         self.len = 0;
+        self.overflow_units = 0;
     }
 
     #[inline]
@@ -127,10 +150,15 @@ impl ExactSum {
                 self.clear();
             } else {
                 self.len = 0;
+                self.overflow_units = 0;
             }
             return;
         }
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
+            return;
+        }
+        Self::strip_overflow(&mut x, &mut self.overflow_units);
+        if x == 0.0 {
             return;
         }
         let len = if self.len < max_len { self.len } else { max_len };
@@ -146,19 +174,22 @@ impl ExactSum {
                 x = y;
                 y = tmp;
             }
-            let hi = x + y;
-            if !hi.is_finite() {
-                self.non_finite += hi;
-                self.len = 0;
-                return;
-            }
+            // Both `|x|, |y| < 2^1023`, so `|x + y| <= f64::MAX` is strictly finite.
+            let mut hi = x + y;
             let lo = y - (hi - x);
-            if lo != 0.0 {
+            Self::strip_overflow(&mut hi, &mut self.overflow_units);
+            if lo != 0.0 && hi != 0.0 {
                 self.inline[0] = lo;
                 self.inline[1] = hi;
                 self.len = 2;
-            } else {
+            } else if hi != 0.0 {
                 self.inline[0] = hi;
+                self.len = 1;
+            } else if lo != 0.0 {
+                self.inline[0] = lo;
+                self.len = 1;
+            } else {
+                self.len = 0;
             }
             return;
         }
@@ -177,17 +208,9 @@ impl ExactSum {
                 x = y;
                 y = tmp;
             }
-            let hi = x + y;
-            if !hi.is_finite() {
-                self.non_finite += hi;
-                if max_len > Self::INLINE_CAP {
-                    self.clear();
-                } else {
-                    self.len = 0;
-                }
-                return;
-            }
+            let mut hi = x + y;
             let lo = y - (hi - x);
+            Self::strip_overflow(&mut hi, &mut self.overflow_units);
             if lo != 0.0 {
                 self.inline[write] = lo;
                 write += 1;
@@ -213,13 +236,9 @@ impl ExactSum {
                     x = y;
                     y = tmp;
                 }
-                let hi = x + y;
-                if !hi.is_finite() {
-                    self.non_finite += hi;
-                    self.clear();
-                    return;
-                }
+                let mut hi = x + y;
                 let lo = y - (hi - x);
+                Self::strip_overflow(&mut hi, &mut self.overflow_units);
                 if lo != 0.0 {
                     self.set(write, lo);
                     write += 1;
@@ -234,6 +253,72 @@ impl ExactSum {
         }
     }
 
+    #[cold]
+    fn finish_overflow(&self) -> f64 {
+        let units = self.overflow_units;
+        if units >= 3 {
+            return f64::INFINITY;
+        }
+        if units <= -3 {
+            return f64::NEG_INFINITY;
+        }
+        let top = if self.len > 0 {
+            self.get(self.len - 1)
+        } else {
+            0.0
+        };
+        if units == 2 && top >= 0.0 {
+            return f64::INFINITY;
+        }
+        if units == -2 && top <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        // When `units == ±1` and the expansion opposes by `> 2^1022`, total magnitude is `< 2^1022`
+        // (potentially down to subnormals): fold `±2^1022` twice back into an unscaled expansion
+        // without overflow so all subnormal bits stay exact.
+        if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
+            let mut folded = self.clone();
+            folded.overflow_units = 0;
+            let half = if units > 0 {
+                Self::SPLIT_2P1022
+            } else {
+                -Self::SPLIT_2P1022
+            };
+            folded.add(half);
+            folded.add(half);
+            return folded.finish();
+        }
+        // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale by `0.25` (exact for
+        // all limbs `>= 2^-1020`, preserving any tinier tail's exact sign as a sticky limb well
+        // below `ulp(2^1021) = 2^969`) and round once to nearest-even.
+        let mut scaled = ExactSum::new();
+        let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
+        scaled.add(unit_scaled);
+        let mut tiny_acc = ExactSum::new();
+        for i in 0..self.len {
+            let v = self.get(i);
+            if v.abs() >= Self::TINY_SCALE_CUTOFF {
+                scaled.add(v * 0.25);
+            } else if v != 0.0 {
+                tiny_acc.add(v);
+            }
+        }
+        let tiny = tiny_acc.finish();
+        if tiny > 0.0 {
+            scaled.add(Self::STICKY_SCALED);
+        } else if tiny < 0.0 {
+            scaled.add(-Self::STICKY_SCALED);
+        }
+        let r = scaled.finish();
+        if r >= Self::SPLIT_2P1022 {
+            f64::INFINITY
+        } else if r <= -Self::SPLIT_2P1022 {
+            f64::NEG_INFINITY
+        } else {
+            r * 4.0
+        }
+    }
+
     #[inline]
     pub fn finish(&self) -> f64 {
         self.finish_bounded(usize::MAX)
@@ -244,6 +329,9 @@ impl ExactSum {
     pub fn finish_bounded(&self, max_len: usize) -> f64 {
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return self.non_finite;
+        }
+        if self.overflow_units != 0 {
+            return self.finish_overflow();
         }
         let mut n = if self.len < max_len { self.len } else { max_len };
         if max_len == 0 || n == 0 {
@@ -491,40 +579,6 @@ impl MultiLevelCost {
                 return true;
             }
             if ours < theirs {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// Exact conservative lexicographic lower-bound pruning check for branch-and-bound.
-    ///
-    /// Assumes `self` is a true order-independent lower bound (`self.level[i] <= full.level[i]`
-    /// for every level `i`, guaranteed by `ExactSum` over non-negative costs). Returns `true`
-    /// ONLY when every completion is guaranteed lexicographically strictly worse than `best`:
-    /// - If `cur > lim` at level `i`, every completion has `full_i >= cur > lim` -> prune (`true`).
-    /// - If `cur < lim` at level `i` (by ANY amount, even `2^-45`), a completion can strictly beat
-    ///   `best` at level `i` -> NEVER advance to level `i+1` (`false`).
-    /// - Only on exact equality `cur == lim` (where no completion can strictly beat `lim` at level
-    ///   `i`) may level `i+1` decide pruning.
-    pub fn strictly_worse_lower_bound(&self, best: &Self) -> bool {
-        let len = self.levels.len().max(best.levels.len());
-        for i in 0..len {
-            let cur = self.levels.get(i).map_or(0.0, Level::valued);
-            let lim = best.levels.get(i).map_or(0.0, Level::valued);
-            if cur.is_nan() || lim.is_nan() {
-                return false;
-            }
-            if cur.is_infinite()
-                && lim.is_infinite()
-                && cur.is_sign_positive() == lim.is_sign_positive()
-            {
-                continue;
-            }
-            if cur > lim {
-                return true;
-            }
-            if cur < lim {
                 return false;
             }
         }
@@ -808,14 +862,15 @@ pub struct ExtractionResult {
 }
 
 /// Native Rust `greedy-dag` fixed-point extractor with caller-supplied DAG cost aggregation
-/// (allowing exact `Work` summation before dividing by hardware rates once).
-pub fn extract_greedy_dag_with<F>(
+/// over `(chosen_by_class, chosen_nodes)` (allowing dependency-aware objectives such as chunk
+/// critical-path span to share ONE exact price across greedy, B&B, MILP, and reporting).
+pub fn extract_greedy_dag_with_choices<F>(
     graph: &ExtractGraph,
     root: usize,
-    mut price_nodes: F,
+    mut price_dag: F,
 ) -> Option<ExtractionResult>
 where
-    F: FnMut(&[usize]) -> MultiLevelCost,
+    F: FnMut(&BTreeMap<usize, usize>, &[usize], usize) -> MultiLevelCost,
 {
     #[derive(Clone)]
     struct ClassChoice {
@@ -880,7 +935,7 @@ where
                 };
                 scratch_nodes.clear();
                 scratch_nodes.extend(pruned.values().copied());
-                let total = price_nodes(&scratch_nodes);
+                let total = price_dag(&pruned, &scratch_nodes, cls);
                 let take = match &best[cls] {
                     None => true,
                     Some(prev) => total.cmp_exact(&prev.cost) == Ordering::Less,
@@ -900,12 +955,24 @@ where
     let chosen_by_class: BTreeMap<usize, usize> = root_best.dag.iter().copied().collect();
     let mut chosen_nodes: Vec<usize> = chosen_by_class.values().copied().collect();
     sort_unique_nodes(&mut chosen_nodes);
-    let total_cost = price_nodes(&chosen_nodes);
+    let total_cost = price_dag(&chosen_by_class, &chosen_nodes, root);
     Some(ExtractionResult {
         chosen_by_class,
         chosen_nodes,
         total_cost,
     })
+}
+
+/// Native Rust `greedy-dag` fixed-point extractor with caller-supplied node-set cost aggregation.
+pub fn extract_greedy_dag_with<F>(
+    graph: &ExtractGraph,
+    root: usize,
+    mut price_nodes: F,
+) -> Option<ExtractionResult>
+where
+    F: FnMut(&[usize]) -> MultiLevelCost,
+{
+    extract_greedy_dag_with_choices(graph, root, |_, nodes, _| price_nodes(nodes))
 }
 
 /// Sorts and deduplicates node indices in canonical ascending order, using an inline insertion
@@ -1779,7 +1846,7 @@ fn heapsort_nodes<C>(
 
 /// Sentinel for an unchosen class inside dense branch-and-bound arrays (half the footprint of
 /// `Option<usize>` with zero discriminant branching).
-const UNCHOSEN: usize = usize::MAX;
+pub const UNCHOSEN: usize = usize::MAX;
 
 /// Borrowed flat CSR view of an e-graph's non-self-loop candidates and node child adjacency
 /// (zero heap allocations, zero `ExtractNode`/`Level`/`String` indirections — Aeneas/Kani-clean).
@@ -1826,7 +1893,7 @@ fn search_exact_dag_csr<V, F>(
 ) -> Option<bool>
 where
     V: CostVal,
-    F: FnMut(&[usize], usize, &mut [V]),
+    F: FnMut(&[usize], &[usize], usize, &mut [V]),
 {
     let num_classes = csr.num_classes;
     if num_classes == 0 || root >= num_classes {
@@ -1913,7 +1980,7 @@ where
             continue;
         }
 
-        price_vals(scratch.chosen_buf, chosen_len, scratch.cur_vals);
+        price_vals(scratch.chosen, scratch.chosen_buf, chosen_len, scratch.cur_vals);
         if can_prune
             && strictly_worse_vals_slice(scratch.cur_vals, scratch.best_vals, val_levels)
         {
@@ -2024,7 +2091,7 @@ fn extract_exact_dag_dense_core<V, C, F>(
 where
     V: CostVal,
     C: Fn(usize, usize) -> Ordering,
-    F: FnMut(&[usize], usize, &mut [V]),
+    F: FnMut(&[usize], &[usize], usize, &mut [V]),
 {
     let num_classes = graph.num_classes;
     if num_classes == 0 || root >= num_classes {
@@ -2118,11 +2185,83 @@ where
     Some((best_choices, best_vals, improved))
 }
 
-/// Exact multi-level DAG extraction via native Rust branch-and-bound sharing the exact same
-/// reachable-DAG objective `price_nodes` as greedy, checked, and MILP extraction.
+/// Exact multi-level DAG extraction for a concrete, verified monotone production objective
+/// (`RegionRawWorkEvaluator`, `ChunkCriticalPathEvaluator`) that writes level values directly into
+/// caller-owned `out_vals` with ZERO per-candidate heap allocation.
 ///
-/// When `greedy_seed` is provided (e.g. checked extraction), preserves that exact checked candidate
-/// both as the initial upper bound and as `greedy_fallback` on budget exhaustion.
+/// `can_prune` MUST ONLY be `true` when the concrete objective mathematically guarantees
+/// `price_vals(partial)[i] <= price_vals(full)[i]` for every level `i` and every valid completion
+/// `full ⊇ partial`.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_exact_dag_monotone_slice<F, G>(
+    graph: &ExtractGraph,
+    root: usize,
+    step_budget: usize,
+    can_prune: bool,
+    greedy_seed: ExtractionResult,
+    price_vals: F,
+    finalize_cost: G,
+) -> Option<ExactExtraction>
+where
+    F: FnMut(&[usize], &[usize], usize, &mut [f64]),
+    G: FnOnce(&BTreeMap<usize, usize>, &[usize]) -> MultiLevelCost,
+{
+    let mut seed_choices: Vec<usize> = vec![UNCHOSEN; graph.num_classes];
+    for (&cls, &nid) in &greedy_seed.chosen_by_class {
+        seed_choices[cls] = nid;
+    }
+    let flat = FlatGraphCosts::from_graph(graph);
+    let val_levels = graph.num_levels.max(greedy_seed.total_cost.levels.len());
+    let mut seed_vals = vec![0.0f64; val_levels];
+    for (i, slot) in seed_vals.iter_mut().enumerate() {
+        *slot = greedy_seed.total_cost.levels.get(i).map_or(0.0, Level::valued);
+    }
+
+    let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
+        graph,
+        can_prune,
+        root,
+        step_budget,
+        seed_choices,
+        seed_vals,
+        |a, b| flat.cmp_nodes(a, b),
+        price_vals,
+    ) else {
+        let milp = build_milp_base(graph, root);
+        return Some(ExactExtraction::NeedsExternalMilp {
+            greedy_fallback: greedy_seed,
+            milp,
+        });
+    };
+
+    let mut chosen_by_class = BTreeMap::new();
+    let mut chosen_nodes = Vec::new();
+    for (cls, nid) in best_choices.into_iter().enumerate() {
+        if nid != UNCHOSEN {
+            chosen_by_class.insert(cls, nid);
+            chosen_nodes.push(nid);
+        }
+    }
+    sort_unique_nodes(&mut chosen_nodes);
+    let total_cost = if improved {
+        finalize_cost(&chosen_by_class, &chosen_nodes)
+    } else {
+        greedy_seed.total_cost
+    };
+    Some(ExactExtraction::Solved(ExtractionResult {
+        chosen_by_class,
+        chosen_nodes,
+        total_cost,
+    }))
+}
+
+/// Exact multi-level DAG extraction with an unrestricted caller callback `price_nodes`.
+///
+/// Because an arbitrary callback is NOT guaranteed to be subset-monotone (e.g. a fusion discount
+/// where a root+child pair prices cheaper than the root alone), branch-and-bound lower-bound
+/// pruning is unconditionally disabled (`can_prune = false`). Concrete monotone production
+/// objectives (`RegionRawWorkEvaluator`, `ChunkCriticalPathEvaluator`) call
+/// `extract_exact_dag_monotone_slice` instead.
 pub fn extract_exact_dag_with<F>(
     graph: &ExtractGraph,
     root: usize,
@@ -2150,13 +2289,13 @@ where
 
     let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
         graph,
-        flat.can_prune,
+        false,
         root,
         step_budget,
         seed_choices,
         seed_vals,
         |a, b| flat.cmp_nodes(a, b),
-        |nodes, len, out| {
+        |_chosen, nodes, len, out| {
             let c = price_nodes(&nodes[..len]);
             for (i, slot) in out.iter_mut().enumerate() {
                 *slot = c.levels.get(i).map_or(0.0, Level::valued);
@@ -2219,7 +2358,7 @@ pub fn extract_exact_dag(
         seed_choices,
         seed_vals,
         |a, b| flat.cmp_nodes(a, b),
-        |nodes, len, out| flat.price_vals_into(&nodes[..len], max_nodes, &mut scratch, out),
+        |_chosen, nodes, len, out| flat.price_vals_into(&nodes[..len], max_nodes, &mut scratch, out),
     ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
@@ -2531,6 +2670,83 @@ mod tests {
     }
 
     #[test]
+    fn exact_bnb_with_unrestricted_callback_never_prunes_fusion_discount() {
+        // Exact non-monotone counterexample: incumbent leaf priced 1.0, alternate root priced 2.0
+        // alone but 0.0 once combined with its child (fusion discount). Because `extract_exact_dag_with`
+        // accepts an unrestricted callback, it MUST NOT prune using stored `graph.nodes[*].cost`!
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::new(2, 1);
+        let n_incumbent = g.add_node(0, "incumbent_leaf", vec![], one(1.0));
+        let n_alt_root = g.add_node(0, "alt_root", vec![1], one(2.0));
+        let n_child = g.add_node(1, "child", vec![], one(0.0));
+
+        let mut seed_map = BTreeMap::new();
+        seed_map.insert(0, n_incumbent);
+        let seed = ExtractionResult {
+            chosen_by_class: seed_map,
+            chosen_nodes: vec![n_incumbent],
+            total_cost: one(1.0),
+        };
+        let price_fusion = |nodes: &[usize]| -> MultiLevelCost {
+            if nodes.contains(&n_alt_root) && nodes.contains(&n_child) {
+                one(0.0)
+            } else if nodes.contains(&n_alt_root) {
+                one(2.0)
+            } else {
+                one(1.0)
+            }
+        };
+        let ExactExtraction::Solved(exact) =
+            extract_exact_dag_with(&g, 0, 1024, Some(seed), price_fusion).unwrap()
+        else {
+            panic!("expected exact solution");
+        };
+        assert_eq!(exact.chosen_by_class.get(&0), Some(&n_alt_root));
+        assert_eq!(exact.chosen_by_class.get(&1), Some(&n_child));
+        assert_eq!(exact.total_cost.levels[0].valued(), 0.0);
+    }
+
+    #[test]
+    fn exact_sum_handles_intermediate_overflow_near_f64_max_bit_exactly() {
+        // Exact boundary counterexample:
+        // M = f64::MAX = 2^1024 - 2^971, b = 2^970 - 2^917, c = 2^917 - 2^864.
+        // Exact sum M + b + c = (2^1024 - 2^970) - 2^864 < overflow tie threshold (2^1024 - 2^970),
+        // so exact IEEE-754 RNE rounds to `f64::MAX` in EVERY permutation, while adding +2^864 hits
+        // the exact halfway tie (even target = +inf) and rounds to `+inf`.
+        let m = f64::MAX;
+        let p970 = f64::from_bits((1023u64 + 970) << 52);
+        let p917 = f64::from_bits((1023u64 + 917) << 52);
+        let p864 = f64::from_bits((1023u64 + 864) << 52);
+        let b = p970 - p917;
+        let c = p917 - p864;
+        for perm in [
+            [m, b, c],
+            [m, c, b],
+            [b, m, c],
+            [b, c, m],
+            [c, m, b],
+            [c, b, m],
+        ] {
+            let mut acc = ExactSum::new();
+            for v in perm {
+                acc.add(v);
+            }
+            assert_eq!(acc.finish(), f64::MAX, "perm {perm:?} must round to f64::MAX");
+            acc.add(p864);
+            assert_eq!(acc.finish(), f64::INFINITY, "adding +2^864 must tie-to-even to +inf");
+        }
+        // Full cancellation across f64::MAX preserves subnormal residuals down to 2^-1074.
+        let sub = f64::from_bits(1);
+        let mut cancel = ExactSum::new();
+        cancel.add(m);
+        cancel.add(sub);
+        cancel.add(-m);
+        assert_eq!(cancel.finish().to_bits(), sub.to_bits());
+    }
+
+    #[test]
     fn flat_graph_costs_match_price_chosen_exact() {
         let mut g = ExtractGraph::new(3, 2);
         let n0 = g.add_node(
@@ -2712,17 +2928,17 @@ mod kani_proofs {
 
     /// Proves compositional pricing equivalence: on the 4-class diamond graph's `2^-45` dyadic
     /// level-0 costs, `FlatGraphCosts::price_vals_into` (running real `ExactSum` + scratch reuse
-    /// after dirty state) matches direct `f64` summation over `flat.node_summed` bit-for-bit
-    /// (`to_bits()`) for EVERY subset/order of length `1..=4`. Together with
-    /// `kani_flat_graph_costs_price_vals_exact_sum_matches_int`, `kani_branching_diamond_*`, and
-    /// `kani_two_level_diamond_*`, this establishes end-to-end exactness of
-    /// `extract_exact_dag_dense_core` with `FlatGraphCosts`.
+    /// Proves compositional pricing equivalence for the `2^-45`-scaled cost domain of the 4-class
+    /// diamond graph: `FlatGraphCosts::price_vals_into` (including dirty scratch reuse) matches an
+    /// independent exact integer-numerator mathematical oracle computed directly from the raw
+    /// symbolic inputs (NOT `flat.node_summed`) bit-for-bit across every sequence of length `1..=4`.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(8)]
     fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
         // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
         const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
+        const SCALE: u64 = 1u64 << 45;
         const ONE_MINUS: [f64; 4] = [
             1.0,
             1.0 - EPS_2M45,
@@ -2763,18 +2979,29 @@ mod kani_proofs {
         let seq = [n0, n1, n2, n3];
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-        let mut ref0 = 0.0f64;
+
+        // Independent exact integer-numerator oracle over raw inputs (zero reliance on `flat.node_summed`).
+        let raw_nums: [u64; 6] = [
+            0,
+            SCALE - (d1_eps as u64),
+            SCALE - (u1_eps as u64),
+            SCALE - (d2_eps as u64),
+            SCALE - (u2_eps as u64),
+            sh_eps as u64,
+        ];
+        let mut num_sum = 0u64;
         let mut i = 0usize;
         while i < 4 && i < k {
-            ref0 += flat.node_summed[seq[i]];
+            num_sum += raw_nums[seq[i]];
             i += 1;
         }
-        assert_eq!(out[0].to_bits(), ref0.to_bits());
+        let expected = (num_sum as f64) * EPS_2M45;
+        assert_eq!(out[0].to_bits(), expected.to_bits());
     }
 
     /// Proves compositional pricing equivalence for the integer cost domain (`0..=15`) of the
-    /// 4-class diamond graph: `FlatGraphCosts::price_vals_into` matches direct `f64` summation
-    /// bit-for-bit across all node sequences of length `1..=4` and dirty scratch reuse.
+    /// 4-class diamond graph: `FlatGraphCosts::price_vals_into` matches an independent integer
+    /// mathematical oracle over the raw symbolic inputs (NOT `flat.node_summed`) bit-for-bit.
     #[kani::proof]
     #[kani::solver(cadical)]
     #[kani::unwind(8)]
@@ -2811,18 +3038,64 @@ mod kani_proofs {
         let seq = [n0, n1, n2, n3];
         let mut out = [0.0f64; 1];
         flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-        let mut ref0 = 0.0f64;
+
+        // Independent exact integer oracle over raw inputs (zero reliance on `flat.node_summed`).
+        let raw_ints: [u64; 6] = [0, d1 as u64, u1 as u64, d2 as u64, u2 as u64, sh as u64];
+        let mut int_sum = 0u64;
         let mut i = 0usize;
         while i < 4 && i < k {
-            ref0 += flat.node_summed[seq[i]];
+            int_sum += raw_ints[seq[i]];
             i += 1;
         }
-        assert_eq!(out[0].to_bits(), ref0.to_bits());
+        assert_eq!(out[0].to_bits(), (int_sum as f64).to_bits());
     }
 
-    /// Proves the exact `CostVal` order-isomorphism between non-negative IEEE-754 `f64` (including
-    /// `+0.0`, subnormals, `2^-45` dyadic values, and `+inf`) and `u64` bit/scaled representations,
-    /// bridging `extract_exact_dag_dense_core::<u64, _, _>` directly to production `f64` costs.
+    /// Proves that `FlatGraphCosts::price_vals_into` preserves sub-ULP rounding residuals across
+    /// node-to-flat conversion and matches exact IEEE-754 RNE of `1.0 + (a + b) * 2^-53` in ALL 6
+    /// node permutations (where naive left-to-right `f64` addition loses `2^-53` residuals!).
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(6)]
+    fn kani_flat_graph_costs_price_vals_rounding_residual_exact() {
+        const EPS_2M53: f64 = f64::from_bits((1023u64 - 53) << 52);
+        const EPS_2M52: f64 = f64::from_bits((1023u64 - 52) << 52);
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let perm_idx: usize = kani::any();
+        kani::assume(a <= 7 && b <= 7 && perm_idx < 6);
+
+        let one = |v: f64| MultiLevelCost {
+            levels: vec![Level::new(vec![v], 0.0, 0.0)],
+        };
+        let mut g = ExtractGraph::with_capacity(3, 3, 1);
+        g.add_node(0, "", vec![], one(1.0));
+        g.add_node(1, "", vec![], one((a as f64) * EPS_2M53));
+        g.add_node(2, "", vec![], one((b as f64) * EPS_2M53));
+
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+        const PERMS: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let seq = PERMS[perm_idx];
+        let mut out = [0.0f64; 1];
+        flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+
+        // Exact RNE of `1.0 + s * 2^-53` (`s in 0..=14`): half-ULP ties (`s` odd) round to even ULP.
+        let s = (a as u64) + (b as u64);
+        let ulps = (s >> 1) + ((s & 1) & ((s >> 1) & 1));
+        let expected = 1.0 + (ulps as f64) * EPS_2M52;
+        assert_eq!(out[0].to_bits(), expected.to_bits());
+    }
+
+    /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754
+    /// `f64` values (`-0.0` normalized to `+0.0`, including subnormals, `2^-45` dyadic sums, and
+    /// `+inf`) and `u64` bit/scaled representations.
     #[kani::proof]
     #[kani::solver(cadical)]
     fn kani_f64_nonneg_order_matches_u64_bits() {
@@ -2850,6 +3123,94 @@ mod kani_proofs {
         assert_eq!(f64::strictly_worse_lb(f0, f1), u64::strictly_worse_lb(m0, m1));
     }
 
+    /// Independent Kani witness checker verifying that `best_choices` encodes a valid, rooted,
+    /// closed, strictly acyclic DAG with exact root reachability (no dead/orphan classes) and
+    /// independently recomputed cost matching `expected_cost`.
+    fn assert_valid_dag_choice_and_cost<const N: usize, const L: usize>(
+        csr: &DenseBnbCsr<'_>,
+        root: usize,
+        best_choices: &[usize; N],
+        node_costs: &[[u64; L]],
+        expected_cost: [u64; L],
+    ) {
+        assert!(best_choices[root] != UNCHOSEN);
+        // 1. Every chosen class picks a candidate node belonging to that class.
+        let mut c = 0usize;
+        while c < N {
+            let nid = best_choices[c];
+            if nid != UNCHOSEN {
+                let start = csr.class_offsets[c];
+                let end = csr.class_offsets[c + 1];
+                let mut found = false;
+                let mut k = start;
+                while k < end {
+                    if csr.sorted_nodes[k] == nid {
+                        found = true;
+                    }
+                    k += 1;
+                }
+                assert!(found, "chosen node does not belong to class");
+            }
+            c += 1;
+        }
+        // 2. Exact reachability, closure, and acyclicity via independent iterative 3-color DFS.
+        let mut color = [0u8; N];
+        let mut st_cls = [0usize; N];
+        let mut st_idx = [0usize; N];
+        color[root] = 1;
+        st_cls[0] = root;
+        st_idx[0] = 0;
+        let mut sp = 1usize;
+        let mut dfs_steps = 0usize;
+        while sp > 0 && dfs_steps < N * 4 {
+            dfs_steps += 1;
+            let top = sp - 1;
+            let u = st_cls[top];
+            let nid = best_choices[u];
+            assert!(nid != UNCHOSEN);
+            let ch_start = csr.node_child_offsets[nid];
+            let ch_end = csr.node_child_offsets[nid + 1];
+            let idx = st_idx[top];
+            if ch_start + idx < ch_end {
+                st_idx[top] = idx + 1;
+                let ch = csr.node_children[ch_start + idx];
+                assert!(best_choices[ch] != UNCHOSEN, "chosen DAG missing child class");
+                assert!(color[ch] != 1, "chosen DAG contains a cycle");
+                if color[ch] == 0 {
+                    color[ch] = 1;
+                    st_cls[sp] = ch;
+                    st_idx[sp] = 0;
+                    sp += 1;
+                }
+            } else {
+                color[u] = 2;
+                sp -= 1;
+            }
+        }
+        assert_eq!(sp, 0, "DFS did not finish");
+        // 3. Exact reachability (no orphan chosen classes) + independent cost recomputation.
+        let mut recomputed = [0u64; L];
+        let mut ci = 0usize;
+        while ci < N {
+            let is_chosen = best_choices[ci] != UNCHOSEN;
+            assert_eq!(color[ci] == 2, is_chosen, "chosen set must equal reachable set");
+            if is_chosen {
+                let nc = node_costs[best_choices[ci]];
+                let mut li = 0usize;
+                while li < L {
+                    recomputed[li] += nc[li];
+                    li += 1;
+                }
+            }
+            ci += 1;
+        }
+        let mut li = 0usize;
+        while li < L {
+            assert_eq!(recomputed[li], expected_cost[li]);
+            li += 1;
+        }
+    }
+
     /// Proves `heapsort_nodes` + `sift_down_nodes` produces a sorted permutation of `[0, 1, 2]`
     /// for ALL arbitrary `u16` costs without overflow or panic.
     #[kani::proof]
@@ -2871,7 +3232,8 @@ mod kani_proofs {
 
     /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
     /// kernel on the 1-level 4-class shared-diamond e-graph over ALL `u16^5` costs for any given
-    /// candidate ordering `(c1, c2)` (proving optimality even when candidates are reverse-ordered).
+    /// candidate ordering `(c1, c2)`, proving BOTH optimal cost AND valid rooted acyclic DAG
+    /// witness in `best_choices`.
     fn prove_branching_diamond_csr(c1: [usize; 2], c2: [usize; 2]) {
         let d1: u16 = kani::any();
         let u1: u16 = kani::any();
@@ -2924,7 +3286,7 @@ mod kani_proofs {
             best_choices: &mut best_choices,
             best_vals: &mut best_vals,
         };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
             let mut s = 0u64;
             let mut i = 0usize;
             while i < 4 && i < len {
@@ -2940,6 +3302,15 @@ mod kani_proofs {
         let c_ss = (u1 as u64) + (u2 as u64) + (sh as u64);
         let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss);
         assert_eq!(best_vals[0], gt_min);
+        let node_costs_1: [[u64; 1]; 6] = [
+            [node_cost[0]],
+            [node_cost[1]],
+            [node_cost[2]],
+            [node_cost[3]],
+            [node_cost[4]],
+            [node_cost[5]],
+        ];
+        assert_valid_dag_choice_and_cost(&csr, 0, &best_choices, &node_costs_1, [gt_min]);
     }
 
     #[kani::proof]
@@ -3044,9 +3415,11 @@ mod kani_proofs {
         }
     }
 
-    /// Proves that across arbitrary 3-level symbolic `f64` costs (including `+inf` and sub-`1e-12`
-    /// `2^-45` perturbations), whenever `partial[i] <= full[i]` at every level,
-    /// `partial.strictly_worse_lower_bound(&best)` strictly implies `full > best` lexicographically.
+    /// Proves directly on the SINGLE production slice predicate `strictly_worse_vals_slice` that
+    /// across arbitrary 3-level symbolic `f64` costs (including `+inf` and sub-`1e-12` `2^-45`
+    /// perturbations), whenever `partial[i] <= full[i]` at every level,
+    /// `strictly_worse_vals_slice(&partial, &best, 3)` strictly implies `full > best` under an
+    /// independent 3-level lexicographic tuple comparison.
     #[kani::proof]
     #[kani::unwind(6)]
     fn kani_multilevel_lower_bound_pruning_soundness() {
@@ -3066,24 +3439,20 @@ mod kani_proofs {
         kani::assume(b0 >= 0.0 && b1 >= 0.0 && b2 >= 0.0);
         kani::assume(f0 >= p0 && f1 >= p1 && f2 >= p2);
 
-        let mk = |x0: f64, x1: f64, x2: f64| MultiLevelCost {
-            levels: vec![
-                Level::new(vec![x0], 0.0, 0.0),
-                Level::new(vec![x1], 0.0, 0.0),
-                Level::new(vec![x2], 0.0, 0.0),
-            ],
-        };
-        let partial = mk(p0, p1, p2);
-        let full = mk(f0, f1, f2);
-        let best = mk(b0, b1, b2);
-        if partial.strictly_worse_lower_bound(&best) {
-            assert_eq!(full.cmp_exact(&best), Ordering::Greater);
+        let partial = [p0, p1, p2];
+        let best = [b0, b1, b2];
+        if strictly_worse_vals_slice(&partial, &best, 3) {
+            let full_gt_best = (f0 > b0)
+                || (f0 == b0 && f1 > b1)
+                || (f0 == b0 && f1 == b1 && f2 > b2);
+            assert!(full_gt_best);
         }
     }
 
     /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
     /// kernel on the 2-level 4-class shared-diamond e-graph with exact `2^-45`-scaled level-0 gaps
-    /// (`2^45 - k`, `k in 0..=3`) and arbitrary `u16` level-1 tiebreaks across any candidate order.
+    /// (`2^45 - k`, `k in 0..=3`) and arbitrary `u16` level-1 tiebreaks across any candidate order,
+    /// checked against an independent native lex-tuple oracle AND `assert_valid_dag_choice_and_cost`.
     fn prove_two_level_diamond_csr(c1: [usize; 2], c2: [usize; 2]) {
         const SCALE: u64 = 1u64 << 45;
         let d1_eps: u8 = kani::any();
@@ -3154,7 +3523,7 @@ mod kani_proofs {
             best_choices: &mut best_choices,
             best_vals: &mut best_vals,
         };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
             let mut s0 = 0u64;
             let mut s1 = 0u64;
             let mut i = 0usize;
@@ -3169,30 +3538,38 @@ mod kani_proofs {
         })
         .expect("2-level 4-class diamond must solve within budget");
 
-        let dags: [[u64; 2]; 4] = [
-            [v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)],
-            [
+        // Independent native lex-tuple oracle (never reuses `cmp_vals_slice`).
+        let dags: [(u64, u64); 4] = [
+            (v_d1 + v_d2, (d1_l1 as u64) + (d2_l1 as u64)),
+            (
                 v_d1 + v_u2 + v_sh,
                 (d1_l1 as u64) + (u2_l1 as u64) + (sh_l1 as u64),
-            ],
-            [
+            ),
+            (
                 v_u1 + v_d2 + v_sh,
                 (u1_l1 as u64) + (d2_l1 as u64) + (sh_l1 as u64),
-            ],
-            [
+            ),
+            (
                 v_u1 + v_u2 + v_sh,
                 (u1_l1 as u64) + (u2_l1 as u64) + (sh_l1 as u64),
-            ],
+            ),
         ];
         let mut gt_best = dags[0];
         let mut di = 1usize;
         while di < 4 {
-            if cmp_vals_slice(&dags[di], &gt_best, 2) == Ordering::Less {
+            if dags[di] < gt_best {
                 gt_best = dags[di];
             }
             di += 1;
         }
-        assert_eq!(cmp_vals_slice(&best_vals, &gt_best, 2), Ordering::Equal);
+        assert_eq!((best_vals[0], best_vals[1]), gt_best);
+        assert_valid_dag_choice_and_cost(
+            &csr,
+            0,
+            &best_choices,
+            &node_vals,
+            [gt_best.0, gt_best.1],
+        );
     }
 
     #[kani::proof]
@@ -3226,8 +3603,24 @@ mod kani_proofs {
     /// Shared proof body calling the single allocation-free production `search_exact_dag_csr`
     /// kernel on a cyclic 3-class e-graph (`0 <-> 1` and `0 -> 1 -> 2 -> 0`, forcing
     /// `strictly_ordered_dag == false` and exercising `is_partial_acyclic_dense`) over ALL `u16`
-    /// node costs (including zero-cost cyclic back-edges sorted first in classes 1 and 2).
-    fn prove_cyclic_egraph_csr(c0: [usize; 2], c1: [usize; 3]) {
+    /// node costs and ALL 24 candidate permutations (`2! * 3! * 2!`, partitioned across 4 harnesses
+    /// via symbolic `(p1_off in 0..3, swap2 in {false, true})`), verifying BOTH optimal cost AND
+    /// valid rooted acyclic DAG witness in `best_choices`.
+    fn prove_cyclic_egraph_csr(c0: [usize; 2], perm1_base: usize) {
+        const P1: [[usize; 3]; 6] = [
+            [2, 3, 4],
+            [2, 4, 3],
+            [3, 2, 4],
+            [3, 4, 2],
+            [4, 2, 3],
+            [4, 3, 2],
+        ];
+        let p1_off: usize = kani::any();
+        let swap2: bool = kani::any();
+        kani::assume(p1_off < 3);
+        let c1 = P1[perm1_base + p1_off];
+        let c2 = if swap2 { [6, 5] } else { [5, 6] };
+
         let c0_leaf: u16 = kani::any();
         let c0_1: u16 = kani::any();
         let c1_0: u16 = kani::any();
@@ -3239,7 +3632,7 @@ mod kani_proofs {
         // Node 0(cls0): [], Node 1(cls0): [1], Node 2(cls1): [0] (cycle), Node 3(cls1): [],
         // Node 4(cls1): [2], Node 5(cls2): [0] (cycle), Node 6(cls2): [].
         let class_offsets = [0usize, 2, 5, 7];
-        let sorted_nodes = [c0[0], c0[1], c1[0], c1[1], c1[2], 5, 6];
+        let sorted_nodes = [c0[0], c0[1], c1[0], c1[1], c1[2], c2[0], c2[1]];
         let node_child_offsets = [0usize, 0, 1, 2, 2, 3, 4, 4];
         let node_children = [1usize, 0, 2, 0];
         let csr = DenseBnbCsr {
@@ -3289,7 +3682,7 @@ mod kani_proofs {
             best_choices: &mut best_choices,
             best_vals: &mut best_vals,
         };
-        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |nodes, len, out| {
+        search_exact_dag_csr(&csr, true, 0, 128, &mut scratch, |_chosen, nodes, len, out| {
             let mut s = 0u64;
             let mut i = 0usize;
             while i < 3 && i < len {
@@ -3305,33 +3698,43 @@ mod kani_proofs {
         let dag2 = (c0_1 as u64) + (c1_2 as u64) + (c2_leaf as u64);
         let gt_min = dag0.min(dag1).min(dag2);
         assert_eq!(best_vals[0], gt_min);
+        let node_costs_1: [[u64; 1]; 7] = [
+            [node_cost[0]],
+            [node_cost[1]],
+            [node_cost[2]],
+            [node_cost[3]],
+            [node_cost[4]],
+            [node_cost[5]],
+            [node_cost[6]],
+        ];
+        assert_valid_dag_choice_and_cost(&csr, 0, &best_choices, &node_costs_1, [gt_min]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
-    fn kani_cyclic_egraph_exact_0l_1l() {
-        prove_cyclic_egraph_csr([0, 1], [2, 3, 4]);
+    #[kani::unwind(14)]
+    fn kani_cyclic_egraph_exact_0l_p1_lo() {
+        prove_cyclic_egraph_csr([0, 1], 0);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
-    fn kani_cyclic_egraph_exact_0l_1e() {
-        prove_cyclic_egraph_csr([0, 1], [2, 4, 3]);
+    #[kani::unwind(14)]
+    fn kani_cyclic_egraph_exact_0l_p1_hi() {
+        prove_cyclic_egraph_csr([0, 1], 3);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
-    fn kani_cyclic_egraph_exact_0e_1l() {
-        prove_cyclic_egraph_csr([1, 0], [2, 3, 4]);
+    #[kani::unwind(14)]
+    fn kani_cyclic_egraph_exact_0e_p1_lo() {
+        prove_cyclic_egraph_csr([1, 0], 0);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(10)]
-    fn kani_cyclic_egraph_exact_0e_1e() {
-        prove_cyclic_egraph_csr([1, 0], [2, 4, 3]);
+    #[kani::unwind(14)]
+    fn kani_cyclic_egraph_exact_0e_p1_hi() {
+        prove_cyclic_egraph_csr([1, 0], 3);
     }
 }

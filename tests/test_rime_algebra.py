@@ -17,12 +17,25 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.core import ShapedArray
+from jax.extend.core import Primitive
 from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
 from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
-from dew.algebra import carry, cost, engine, extract, linear_scan, program, rules, setting, stored, terms
+from dew.algebra import (
+    carry,
+    cost,
+    derive,
+    engine,
+    extract,
+    linear_scan,
+    program,
+    rules,
+    setting,
+    stored,
+    terms,
+)
 from dew.nn import activations
 
 
@@ -142,6 +155,8 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
         adv_sess.finish()
     adv_step = adv_sess.next_step()
     assert adv_step is not None
+    with pytest.raises(ValueError):
+        adv_sess.next_step()
     adv_w = int(adv_step["width"])
     nonbin = [0.0] * adv_w
     nonbin[0] = 0.6
@@ -242,8 +257,16 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
         "undifferentiated extrema",
         "carrying",
         "carried",
+        "a scan's chunk [scalar]",
+        "a scan's chunk [per_key]",
+        "a scan's chunk [corrected]",
+        "a scan's chunk [corrected_before]",
+        "a scan's chunk [erased]",
+        "a scan's chunk [across]",
+        "a scan's chunk [values_read]",
+        "a scan's chunk [strided]",
     } <= audited_sets
-    assert len(audited_sets) >= 16
+    assert len(audit["rulesets_audited"]) == 40
     assert len(obligations) + len(classified) == int(audit["total_union_actions"])
     # Exact verified count across all compiler rulesets (no loose `>= 10` lower bound).
     assert len(obligations) == 16
@@ -381,6 +404,28 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     good_apart = apart_good[closed_good.jaxpr.outvars[0]]
     assert good_apart.number and good_apart.finite
 
+    # Foreign primitive with a colliding name ("slice") computing `sqrt` MUST stay opaque (never
+    # inherit finiteness from `jax.lax.slice_p` by string name!), while real `jax.lax.slice` does.
+    foreign_slice_p = Primitive("slice")
+    foreign_slice_p.def_impl(lambda x: jnp.sqrt(x))
+    foreign_slice_p.def_abstract_eval(lambda x: ShapedArray(x.shape, x.dtype))
+
+    def uses_foreign_slice(x):
+        return foreign_slice_p.bind(jnp.tanh(x))
+
+    assert bool(np.isnan(np.asarray(uses_foreign_slice(jnp.asarray([-1.0, 4.0], jnp.float32)))[0]))
+    closed_foreign = jax.make_jaxpr(uses_foreign_slice)(jax.ShapeDtypeStruct((2,), jnp.float32))
+    _, apart_foreign = terms.proven(closed_foreign.jaxpr, deep=True)
+    foreign_out = apart_foreign[closed_foreign.jaxpr.outvars[0]]
+    assert not foreign_out.finite and not foreign_out.number
+
+    closed_real_slice = jax.make_jaxpr(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)))(
+        jax.ShapeDtypeStruct((4,), jnp.float32)
+    )
+    _, apart_real_slice = terms.proven(closed_real_slice.jaxpr, deep=True)
+    real_slice_out = apart_real_slice[closed_real_slice.jaxpr.outvars[0]]
+    assert real_slice_out.finite and real_slice_out.number
+
     # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `priced`.
     def stochastic(key, x):
         noise = jax.random.normal(key, x.shape, dtype=jnp.float32)
@@ -465,6 +510,39 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
     assert _rime.algebra_transcendental_apart("rsqrt", pos_fin, -(1 << 63)).floor == (1 << 62) - 1
     with pytest.raises(ValueError):
         _rime.algebra_lag_cancels([], [], [], [], [], [], -1.0)
+    # Duplicate/out-of-range reduction axes and cyclic LagGraph MUST raise ValueError (never panic/wrap).
+    with pytest.raises(ValueError):
+        _rime.algebra_axis_moves("reduce_sum", kind="reduction", reduce_axes=[0, 0], layout=[2])
+    with pytest.raises(ValueError):
+        _rime.algebra_axis_moves("reduce_sum", kind="reduction", reduce_axes=[5], layout=[2])
+    with pytest.raises(ValueError):
+        _rime.algebra_lag_cancels(
+            [{
+                "op": "TermUnary",
+                "children": [0],
+                "text_arg": "neg",
+                "int_arg": 0,
+                "int_vec_arg": [],
+                "shape": [4],
+                "dtype": "float32",
+            }],
+            [],
+            [None],
+            [0],
+            [],
+            [],
+            1.0,
+        )
+    # Deep lag term chain beyond Python's recursion limit serializes iteratively without RecursionError.
+    closed_deep_lag = jax.make_jaxpr(lambda x: jnp.sum(x, axis=-1))(
+        jax.ShapeDtypeStruct((4,), jnp.float32)
+    )
+    deep_region = terms.region(closed_deep_lag)
+    deep_term: Term = Term.leaf(0)
+    for _ in range(sys.getrecursionlimit() + 200):
+        deep_term = Term.unary("neg", deep_term, 0)
+    deep_region.outputs = [deep_term]
+    assert derive._lag_cancels(deep_region, (), 1.0) is True
     with pytest.raises(ValueError):
         _rime.algebra_saturate_and_extract(
             '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',

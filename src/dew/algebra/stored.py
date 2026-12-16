@@ -410,17 +410,18 @@ VERDICTS = "verdicts"
 (`dew.algebra.extract._Program._least`), named by the program, its solver's identity and the code that
 writes and reads it (`verdict_code`)."""
 
-VERDICT_FORMAT = 1
-"""The layout of a verdict's record (`keep_verdict`): its optimum and each variable's value."""
+VERDICT_FORMAT = 2
+"""The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual bound."""
 
 
 class Verdict(NamedTuple):
     """The oracle's verdict as one read of the store found it (`verdict`): `held` its optimum and its
     variables' values, None where it was `missing` (no file) or `refused` (a file whose text is not its own,
-    `_record`, or a record of another layout, width or no finite optimum)."""
+    `_record`, or a record of another layout, width or no finite optimum), plus optional `dual_bound`."""
 
     held: tuple[float, np.ndarray] | None
     refused: bool
+    dual_bound: float | None = None
 
 
 def verdict(name: str, width: int) -> Verdict:
@@ -440,22 +441,33 @@ def verdict(name: str, width: int) -> Verdict:
     try:
         record = _decode_payload(payload, VERDICT_FORMAT)
         optimum, chosen = float(record["optimum"]), np.asarray(record["chosen"], float)
+        raw_db = record.get("dual_bound")
+        dual_bound = None if raw_db is None else float(raw_db)
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         _log.debug("the oracle's verdict %s not read: %s", name, error)
         return Verdict(None, refused=True)
-    if chosen.shape != (width,) or not math.isfinite(optimum):
+    if (chosen.shape != (width,) or not math.isfinite(optimum)
+            or (dual_bound is not None and not math.isfinite(dual_bound))):
         _log.debug("the oracle's verdict %s is of another program's width or holds no finite optimum", name)
         return Verdict(None, refused=True)
-    return Verdict((optimum, chosen), refused=False)
+    return Verdict((optimum, chosen), refused=False, dual_bound=dual_bound)
 
 
-def keep_verdict(name: str, optimum: float, chosen: np.ndarray) -> None:
-    """The oracle's verdict `name`, `optimum` at `chosen`, written where the store is written, as `written`
-    writes an entry (not flushed: a torn one is no verdict, `verdict`); none where it is the read-only store
-    or cannot be written, the program solved again where next asked."""
+def keep_verdict(
+    name: str, optimum: float, chosen: np.ndarray, *, dual_bound: float | None = None
+) -> None:
+    """The oracle's verdict `name`, `optimum` at `chosen` (with optional verified `dual_bound`), written
+    where the store is written, as `written` writes an entry (not flushed: a torn one is no verdict,
+    `verdict`); none where it is the read-only store or cannot be written, the program solved again where
+    next asked."""
     try:
-        record = {"format": VERDICT_FORMAT, "optimum": float(optimum),
-                  "chosen": np.asarray(chosen, float).tolist()}
+        record: dict[str, object] = {
+            "format": VERDICT_FORMAT,
+            "optimum": float(optimum),
+            "chosen": np.asarray(chosen, float).tolist(),
+        }
+        if dual_bound is not None:
+            record["dual_bound"] = float(dual_bound)
         _write_framed(_verdict_path(name), name, record)
     except (OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)

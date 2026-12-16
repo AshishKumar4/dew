@@ -47,7 +47,7 @@ import _rime
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
-from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew._rime.algebra import ProgramBuilder, iter_subterms, shape_sexpr
 from dew._rime.algebra_proofs import dtype_name_and_bytes
 from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.forms import Refused, inlined
@@ -1004,23 +1004,25 @@ def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
 
 
 def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float) -> bool:
-    """Lowers `region` metadata and delegates `Reduction.lag` legality to Rust `rime_algebra::lag`."""
+    """Lowers `region` metadata iteratively and delegates `Reduction.lag` legality to `rime_algebra::lag`."""
     shapes = {terms.key(term): [int(dim) for dim in shape] for term, shape in region.shapes}
     ids: dict[Hashable, int] = {}
     nodes: list[dict[str, object]] = []
 
-    def intern(term: Term) -> int:
+    raw_outputs = [out for out in region.outputs if out is not None]
+    raw_maxima = [term for term in reductions if _role(term) == "max"]
+    raw_sums = [term for term in reductions if _role(term) != "max"]
+    for term in iter_subterms([*raw_outputs, *raw_maxima, *raw_sums]):
         named = terms.key(term)
-        found = ids.get(named)
-        if found is not None:
-            return found
+        if named in ids:
+            continue
         children: list[int] = []
         text_arg: str | None = None
         int_arg: int | None = None
         int_vec_arg: list[int] = []
         for arg in terms.arguments(term):
             if isinstance(arg, Term):
-                children.append(intern(arg))
+                children.append(ids[terms.key(arg)])
             elif isinstance(arg, str):
                 text_arg = arg
             elif isinstance(arg, int) and not isinstance(arg, bool):
@@ -1030,8 +1032,7 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
                 if len(axes) == len(arg):
                     int_vec_arg = axes
         dtype = region.dtypes.get(named)
-        node_id = len(nodes)
-        ids[named] = node_id
+        ids[named] = len(nodes)
         nodes.append({
             "op": term.op,
             "children": children,
@@ -1041,11 +1042,10 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
             "shape": shapes.get(named, []),
             "dtype": None if dtype is None else dtype_name_and_bytes(dtype)[0],
         })
-        return node_id
 
-    outputs = [intern(out) for out in region.outputs if out is not None]
-    maxima = [intern(term) for term in reductions if _role(term) == "max"]
-    sums = [intern(term) for term in reductions if _role(term) != "max"]
+    outputs = [ids[terms.key(out)] for out in raw_outputs]
+    maxima = [ids[terms.key(term)] for term in raw_maxima]
+    sums = [ids[terms.key(term)] for term in raw_sums]
     literals: list[tuple[bool, float | None]] = []
     for raw in region.literals:
         if terms.typed_key(raw):

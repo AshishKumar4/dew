@@ -946,6 +946,7 @@ class MilpFinishDict(TypedDict):
     total_work: Work
     total_seq_work: Work
     total_extra: float
+    certified_global: bool
 
 class ExtractedRegionCompleteDict(TypedDict):
     status: Literal["complete"]
@@ -1020,8 +1021,12 @@ class CustomSaturationDict(TypedDict):
 
 class RimeMilpSession:
     def next_step(self) -> MilpStepProblemDict | None: ...
-    def submit_solution(self, opt_value: float, sol: Sequence[float]) -> None: ...
+    def submit_solution(
+        self, opt_value: float, sol: Sequence[float], dual_bound: float | None = None
+    ) -> None: ...
+    def is_certified(self) -> bool: ...
     def finish(self) -> MilpFinishDict: ...
+    def finish_feasible(self) -> MilpFinishDict: ...
 
 class RimeEGraph:
     def __init__(self, header: str) -> None: ...
@@ -1312,16 +1317,24 @@ def algebra_transfer_equation_proof(
     dot_contracted_len: int | None = None,
     dot_slack: int | None = None,
 ) -> tuple[int | None, Apart]: ...
+NONLANG_OP_SLICE: int
+NONLANG_OP_DYNAMIC_SLICE: int
+NONLANG_OP_STOP_GRADIENT: int
+NONLANG_OP_CONCATENATE: int
+REFINE_OP_OTHER: int
+REFINE_OP_CONVERT: int
+REFINE_OP_SELECT_N: int
+REFINE_OP_LOG: int
 def algebra_transfer_nonlang_proof(
-    name: str,
+    op_tag: int,
     out_dtype: str | None,
     out_rank: int,
     operands: Sequence[Apart],
     bounds: Sequence[int | None],
     concat_dim: int | None = None,
-) -> tuple[int | None, Apart] | None: ...
+) -> tuple[int | None, Apart]: ...
 def algebra_refine_equation_proof(
-    name: str,
+    op_tag: int,
     bound: int | None,
     proved: Apart,
     out_dtype: str | None = None,

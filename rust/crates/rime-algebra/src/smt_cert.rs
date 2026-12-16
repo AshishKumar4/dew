@@ -87,10 +87,154 @@ pub struct SmtAuditReport {
     pub classified_non_smt: Vec<NonSmtAuditEntry>,
 }
 
+/// Complete covering family of legal `ChunkSpec` configurations exercising every branch in
+/// `scan_rules::chunk_rulesets` (scalar, per-key, corrected `before=false`, corrected `before=true`,
+/// erased, across-decay, values-read, and strided readout).
+pub fn legal_chunk_audit_specs() -> [(&'static str, &'static str, ChunkSpec); 8] {
+    [
+        (
+            "a scan's chunk [scalar]",
+            "chunk shapes [scalar]",
+            ChunkSpec {
+                corrects: false,
+                scalar: true,
+                values_read: false,
+                apart: 0,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [per_key]",
+            "chunk shapes [per_key]",
+            ChunkSpec {
+                corrects: false,
+                scalar: false,
+                values_read: false,
+                apart: 1,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [corrected]",
+            "chunk shapes [corrected]",
+            ChunkSpec {
+                corrects: true,
+                scalar: false,
+                values_read: false,
+                apart: 1,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [corrected_before]",
+            "chunk shapes [corrected_before]",
+            ChunkSpec {
+                corrects: true,
+                scalar: false,
+                values_read: false,
+                apart: 1,
+                across: false,
+                before: true,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [erased]",
+            "chunk shapes [erased]",
+            ChunkSpec {
+                corrects: true,
+                scalar: false,
+                values_read: false,
+                apart: 1,
+                across: false,
+                before: true,
+                erased: true,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [across]",
+            "chunk shapes [across]",
+            ChunkSpec {
+                corrects: false,
+                scalar: false,
+                values_read: false,
+                apart: 1,
+                across: true,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [values_read]",
+            "chunk shapes [values_read]",
+            ChunkSpec {
+                corrects: false,
+                scalar: false,
+                values_read: true,
+                apart: 0,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
+        ),
+        (
+            "a scan's chunk [strided]",
+            "chunk shapes [strided]",
+            ChunkSpec {
+                corrects: true,
+                scalar: false,
+                values_read: false,
+                apart: 0,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 4,
+            },
+        ),
+    ]
+}
+
 /// Collects EVERY built-in compiler ruleset across `rules`, `carry`, `derive_rules` (including
-/// moments), and `scan_rules` (token + chunk variants) so the SMT audit covers 100% of compiler
-/// rewrite rules with zero omitted subsystems.
-pub fn all_compiler_rulesets() -> Vec<RulesetSpec> {
+/// moments), and `scan_rules` (token + ALL 8 legal chunk variants). Fails hard on any construction
+/// error instead of silently dropping rulesets via `if let Ok`.
+pub fn all_compiler_rulesets() -> Result<Vec<RulesetSpec>, &'static str> {
     let mut all = Vec::new();
     all.push(rules::facts_ruleset());
     all.extend(rules::sourced_rulesets());
@@ -113,42 +257,15 @@ pub fn all_compiler_rulesets() -> Vec<RulesetSpec> {
 
     all.push(scan_rules::token_affine_ruleset(true));
     all.push(scan_rules::token_affine_ruleset(false));
-    let spec_full = ChunkSpec {
-        corrects: true,
-        scalar: false,
-        values_read: true,
-        apart: 1,
-        across: true,
-        before: true,
-        erased: true,
-        tokens: 64,
-        keys: 64,
-        values: 64,
-        readout_stride: 1,
-    };
-    if let Ok((c_id, c_sh)) = scan_rules::chunk_rulesets(spec_full) {
-        all.push(c_id);
-        all.push(c_sh);
-    }
-    let spec_scalar = ChunkSpec {
-        corrects: false,
-        scalar: true,
-        values_read: false,
-        apart: 1,
-        across: false,
-        before: false,
-        erased: false,
-        tokens: 64,
-        keys: 64,
-        values: 64,
-        readout_stride: 1,
-    };
-    if let Ok((c_id, c_sh)) = scan_rules::chunk_rulesets(spec_scalar) {
+    for (id_label, sh_label, spec) in legal_chunk_audit_specs() {
+        let (mut c_id, mut c_sh) = scan_rules::chunk_rulesets(spec)?;
+        c_id.name = id_label;
+        c_sh.name = sh_label;
         all.push(c_id);
         all.push(c_sh);
     }
     all.push(scan_rules::chunk_stateful_ruleset());
-    all
+    Ok(all)
 }
 
 /// Outcome of attempting to lower a single equivalence into `QF_NRA` SMT-LIB2.
@@ -692,22 +809,26 @@ pub fn check_runtime_ruleset(
     }
 }
 
-/// Lowers one `RuleSpec` into an SMT-LIB2 `QF_NRA` refutation script when it expresses a
-/// non-reflexive real-arithmetic equivalence whose preconditions discharge all divisor domains.
-pub fn lower_rule_to_smt(
+/// Lowers every `Action::Union` equivalence in `rule` independently into SMT-LIB2 `QF_NRA`
+/// refutation obligations or explicit non-SMT classifications (never dropping secondary actions).
+pub fn lower_rule_actions_to_smt(
     ruleset: &str,
     family: &str,
     rule_index: usize,
     rule: &RuleSpec,
-) -> SmtLowering {
+) -> Vec<SmtLowering> {
     let eqs = extract_equivalences(rule);
-    let Some((act_idx, lhs, rhs, facts)) = eqs.first() else {
-        return SmtLowering::NonSmt(
+    if eqs.is_empty() {
+        return vec![SmtLowering::NonSmt(
             NonSmtReason::StructuralOrTensorTerm,
             "fact-only rule with no union action",
-        );
-    };
-    lower_equivalence_to_smt(ruleset, family, rule_index, *act_idx, lhs, rhs, facts)
+        )];
+    }
+    eqs.iter()
+        .map(|(act_idx, lhs, rhs, facts)| {
+            lower_equivalence_to_smt(ruleset, family, rule_index, *act_idx, lhs, rhs, facts)
+        })
+        .collect()
 }
 
 /// Generates SMT-LIB2 verification obligations for every `RoundingClass::Exact` ruleset.
@@ -732,9 +853,37 @@ mod tests {
 
     #[test]
     fn audit_accounts_for_every_union_across_all_compiler_and_runtime_rulesets() {
-        let mut sets = all_compiler_rulesets();
-        // Also verify runtime-declared rulesets flow through the exact same SMT audit!
+        let mut sets = all_compiler_rulesets().expect("all compiler audit rulesets must be legal");
+        assert_eq!(sets.len(), 40);
+        // Verify multi-action rules lower every `Action::Union` independently.
         let x = Expr::var("x");
+        let p = Expr::var("p");
+        let multi_action_rule = RuleSpec::Rule {
+            facts: vec![],
+            actions: vec![
+                Action::Union(
+                    x.clone()
+                        .term_unary(Expr::str_lit("neg"), p.clone())
+                        .term_unary(Expr::str_lit("neg"), p.clone()),
+                    x.clone(),
+                ),
+                Action::Union(
+                    x.clone()
+                        .term_binary(Expr::str_lit("add"), x.clone(), p.clone()),
+                    x.clone()
+                        .term_binary(Expr::str_lit("add"), x.clone(), p),
+                ),
+            ],
+        };
+        let lowered_multi = lower_rule_actions_to_smt("rt_multi", "f", 0, &multi_action_rule);
+        assert_eq!(lowered_multi.len(), 2);
+        assert!(matches!(lowered_multi[0], SmtLowering::Obligation(_)));
+        assert!(matches!(
+            lowered_multi[1],
+            SmtLowering::NonSmt(NonSmtReason::MarkerErasureIdentity, _)
+        ));
+
+        // Also verify runtime-declared rulesets flow through the exact same SMT audit!
         let p = Expr::var("p");
         let runtime_rs = RulesetSpec {
             name: "runtime_double_neg",
@@ -756,7 +905,8 @@ mod tests {
         sets.push(runtime_rs);
         let report = audit_rulesets(&sets);
 
-        // Every compiler subsystem (sourced + carry + derive + moments + scan + runtime) is audited.
+        // Every compiler subsystem (sourced + carry + derive + moments + ALL 8 legal scan chunk
+        // variants + runtime) is audited with zero silently dropped specs.
         for expected_rs in [
             "identities",
             "contracted",
@@ -768,6 +918,14 @@ mod tests {
             "undifferentiated extrema",
             "carrying",
             "carried",
+            "a scan's chunk [scalar]",
+            "a scan's chunk [per_key]",
+            "a scan's chunk [corrected]",
+            "a scan's chunk [corrected_before]",
+            "a scan's chunk [erased]",
+            "a scan's chunk [across]",
+            "a scan's chunk [values_read]",
+            "a scan's chunk [strided]",
             "runtime_double_neg",
         ] {
             assert!(
