@@ -246,8 +246,10 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
         return assemble(ptx, generation, ptxas)
 
     monkeypatch.setattr(kc, "_assembled", counted)
-    monkeypatch.setattr(compile_evidence, "read", lambda _: None)
-    monkeypatch.setattr(compile_evidence, "write", lambda *_: None)
+    # A shared store of this test's own, empty: the build cold, each assembly kept under its key.
+    store: dict = {}
+    monkeypatch.setattr(compile_evidence, "read", store.get)
+    monkeypatch.setattr(compile_evidence, "write", lambda key, body: store.__setitem__(key, body()))
     kc._assembly.cache_clear()
     tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     copy = kc.staged_copy(tile.shape, tile.dtype, name="cold_copy")
@@ -273,12 +275,23 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
 
     assert losses(lost) == ("C7512",)
     assert not losses(dataclasses.replace(lost, spilled=None))
-    assembled_before = len(paths)
-    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
-    assert not losses(lost) and not losses(lost)
     # The assembler's added flags are part of its assembly (`kc.assembly_flags`, in both caches' keys): under
-    # -O0 the module assembles afresh, the default assembly never read back for it, and once.
+    # -O0 the module assembles afresh, neither cache reading back the default assembly kept in it, and once,
+    # read back after from the store under its own key, as the default one is under its.
+    assembled_before = len(paths)
+    kc._assemblies(modules.values(), "sm90", native, decoded=False)
+    kc._assembly.cache_clear()
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    assert not losses(lost)
+    kc._assembly.cache_clear()
+    assert not losses(lost)
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    kc._assembly.cache_clear()
+    kc._assemblies(modules.values(), "sm90", native, decoded=False)
     assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
+    # Its arguments as the fork forwards them: split at spaces alone.
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", " -O0  --fmad=false\t-v ")
+    assert kc.assembly_flags() == ("-O0", "--fmad=false\t-v")
 
 
 @lowers("sm80")

@@ -921,7 +921,7 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str, *
     for name, module in pending.items():
         if module not in made:
             continue
-        _, binary, refusal = made[module]
+        binary, refusal = made[module]
         if binary is None:
             found[name] = {"unassembled": (refusal or "")[-400:]}
         else:
@@ -1220,19 +1220,19 @@ def _rebuilt(original: assembled.Binary, binary: assembled.Binary) -> assembled.
 
 
 class Assembly(NamedTuple):
-    """A module's PTX as one build's ptxas compiles it (`_assembly`): its report, read (`ptxas_read`), and
-    its cubin's binary, None where ptxas made none, then why (`refusal`)."""
+    """A module's PTX as one build's ptxas compiles it (`_assembly`): its cubin's binary, ptxas's verdict of
+    it, None where ptxas made none, then why (`refusal`)."""
 
-    read: Assembled
     binary: assembled.Binary | None
     refusal: str | None
 
 
 def assembly_flags() -> tuple[str, ...]:
-    """The flags Mosaic GPU's assembler adds to each ptxas run of this process (`assembly_report`'s options:
-    `JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS`, split at spaces as it splits them): what an assembly is beside its
-    PTX, target and tools, so each cache of one keys them (`_assembly`, `compile_evidence.key`)."""
-    return tuple(os.environ.get("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "").split())
+    """The arguments Mosaic GPU's assembler adds to each ptxas run of this process, as it forwards them
+    (`assembly_report`'s options: `JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS` split at each space, empty parts
+    skipped, a tab kept inside its part): what an assembly is beside its PTX, target and tools, so each cache
+    of one keys them (`_assembly`, `compile_evidence.key`)."""
+    return tuple(part for part in os.environ.get("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "").split(" ") if part)
 
 
 def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
@@ -1271,15 +1271,15 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool, flags: tuple
         compile_evidence.key(ptx, _arch(generation), relocatable=False, ptxas=ptxas,
                              disassembler=disassembler, flags=flags), made)
     entry = compile_records.PTX_ENTRY.search(ptx)
-    read = ptxas_read(kept)
     if kept.cubin is None:
-        return Assembly(read, None, kept.refusal)
+        return Assembly(None, kept.refusal)
     if entry is None:
-        return Assembly(read, None, "its PTX defines no kernel entry")
+        return Assembly(None, "its PTX defines no kernel entry")
+    read = ptxas_read(kept)
     binary = assembled.binary_of(entry.group(1), kept.cubin, decoded=decoded, spilled=read.spilled,
                                  listing=kept.listing)
     # One verdict: ptxas's own report of the entry's registers where it states one, its spills and losses.
-    return Assembly(read, dataclasses.replace(
+    return Assembly(dataclasses.replace(
         binary, registers=binary.registers if read.registers is None else read.registers, notes=read.notes),
         None)
 
