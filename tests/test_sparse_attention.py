@@ -288,9 +288,10 @@ def test_a_selection_of_no_keys_packs_one_empty_word():
 
 def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
     """`packed_bits`, a GPU's own launch packing a selection's keys (row 17106: XLA's packing took 6.13 ms of
-    a B200's QSA step at 32768 queries), interpreted over blocks it fills in part (100 queries, 11 words):
-    key k's bit of a query's word is its entry's choice, a key of no entry none's, or within the query's own
-    run; with documents, for the queries of its id alone, a key of id 0 for none."""
+    a B200's QSA step at 32768 queries, the launch 1.26 ms), interpreted over blocks it fills in part (100
+    queries, 11 words): key k's bit of a query's word is its entry's choice, a key of no entry none's, or
+    within the query's own run where it has one; with documents, for the queries of its id alone, a key of
+    id 0 for none."""
     from dew.nn.kernels.packed_bits import packed_bits
 
     rng = np.random.default_rng(17106)
@@ -305,32 +306,38 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
     named = (entry >= 0) & (entry < entries)
     read = np.broadcast_to(np.clip(entry, 0, entries - 1)[:, None, :], (rows, queries, keys))
     place = np.arange(keys)[None, None]
-    seen = (np.take_along_axis(chosen, read, axis=2) & named[:, None, :]) | (
-        (place >= own[..., :1]) & (place < own[..., 1:]))
+    picked = np.take_along_axis(chosen, read, axis=2) & named[:, None, :]
+    seen = picked | ((place >= own[..., :1]) & (place < own[..., 1:]))
     alike = (key_ids[:, None, :] == query_ids[..., None]) & (key_ids[:, None, :] != 0)
 
     def words_of(bits):
         weighed = bits.reshape(rows, queries, words, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)
         return weighed.sum(-1).astype(np.uint32).view(np.int32).transpose(0, 2, 1)
 
-    for documents, expected in ((None, seen), ((query_ids, key_ids), seen & alike)):
+    for runs, documents, expected in ((own, None, seen), (own, (query_ids, key_ids), seen & alike),
+                                      (None, (query_ids, key_ids), picked & alike)):
         held = None if documents is None else tuple(map(jnp.asarray, documents))
-        got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own), held, interpret=True)
+        bounds = None if runs is None else jnp.asarray(runs)
+        got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), bounds, held, interpret=True)
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
 @COMPILES_ON_CPU
 def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
-    """A B300's QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024
-    windows of 4 keys, with documents): its words a `packed_bits` launch's, which compiles, where XLA's
-    reduction laid them out down the selection's columns."""
-    from kernel_compile import lowered_for
+    """A QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024 windows of
+    4 keys, with documents): on a B300 its words a `packed_bits` launch's, which compiles, where XLA's
+    reduction laid them out down the selection's columns; on two B300s whose automatic data axis splits its
+    rows, the launch on each device's own; on a T4, whose compiler Pallas Triton does not take, XLA's."""
+    from flax import linen as nn
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
 
+    from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.lowered import triton_kernels
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
-    rows, queries, entries = 1, 4096, 1024
+    rows, queries, entries = 2, 4096, 1024
     args = (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
             *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
                                                                      (rows, queries))))
@@ -341,6 +348,10 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
+    split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
+    with nn.logical_axis_rules(DEFAULT_RULES):
+        assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", split)) == {"packed_bits": 1}
+    assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():

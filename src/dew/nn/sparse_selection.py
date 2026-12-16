@@ -361,8 +361,28 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
     return KeyBits(row_shards(_row_selected_bits, chosen, groups, own, *documents), documented=True)
 
 
-def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
+def _packed_on_shards(chosen, entry, own, documents):
+    """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes split them as its
+    layout does (`projections.rows_split`: its batch's and its queries'), the keys' entries and ids whole on
+    each (every query reads every key's); the call's own arrays where none splits them."""
     from dew.nn.kernels.packed_bits import packed_bits
+
+    operands = (chosen, entry, *(() if own is None else (own,)), *(documents or ()))
+
+    def local(chosen, entry, *rest):
+        mine, ids = (None, rest) if own is None else (rest[0], rest[1:])
+        return packed_bits(chosen, entry, mine, ids or None)
+
+    if not automatic_axes():
+        return local(*operands)
+    batch, queries = (*projections.rows_split(chosen), None, None)[:2]
+    by_query, by_key = P(batch, queries), P(batch, None)
+    specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
+             *(() if documents is None else (by_query, by_key)))
+    return manual_map(local, specs, P(batch, None, queries))(*operands)
+
+
+def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     from dew.nn.kernels.templates.attention import bits_words
 
     rows, queries, entries = chosen.shape
@@ -372,12 +392,12 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
-    if entries and backend() == "gpu":
-        # A GPU's packing its own launch's, its words written where the walks read them (`packed_bits`).
+    if entries and generation.triton_runs() and (not automatic_axes() or projections.rows_split(chosen)):
+        # A GPU's packing its own launch's, its words written where the walks read them (`packed_bits`), on
+        # each shard of the rows where a mesh's automatic axes split them (`_packed_on_shards`).
         documents = None if query_ids is None or key_ids is None else (
             query_ids, jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys))))
-        bound = jnp.zeros((rows, queries, 2), jnp.int32) if own is None else own
-        return jax.lax.stop_gradient(packed_bits(chosen, entry, bound, documents))
+        return jax.lax.stop_gradient(_packed_on_shards(chosen, entry, own, documents))
     named = (entry >= 0) & (entry < entries)
     # Each query's choices read along its own row of the selection (`[Q, T]`, an entry's neighbours
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks

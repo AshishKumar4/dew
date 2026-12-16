@@ -19,24 +19,26 @@ WORDS = 8
 """The words a program packs for each of its queries, 32 keys each."""
 
 
-def packed_bits(chosen, entry, own, documents=None, *, interpret: bool = False):
+def packed_bits(chosen, entry, own=None, documents=None, *, interpret: bool = False):
     """The words `[B, W, Q]` (int32, bit `b` of word `w` key `32 w + b`) of a selection `chosen` `[B, Q, T]`:
     key `k`'s bit its entry's choice (`entry` `[B, 32 W]`, outside `[0, T)` none), or within its query's own
-    run (`own` `[B, Q, 2]`), and where `documents` `([B, Q], [B, 32 W])` are given, only for the queries of
-    its id, a key of id 0 none's (`sparse_selection._row_selected_bits`' bits)."""
+    run (`own` `[B, Q, 2]`, where given), and where `documents` `([B, Q], [B, 32 W])` are given, only for the
+    queries of its id, a key of id 0 none's (`sparse_selection._row_selected_bits`' bits)."""
     rows, queries, entries = chosen.shape
     words = entry.shape[-1] // 32
-    operands = (chosen.astype(jnp.int8), entry.astype(jnp.int32), own.astype(jnp.int32),
+    operands = (chosen.astype(jnp.int8), entry.astype(jnp.int32),
+                *(() if own is None else (own.astype(jnp.int32),)),
                 *(() if documents is None else tuple(ids.astype(jnp.int32) for ids in documents)))
 
-    def kernel(chosen_ref, entry_ref, own_ref, *refs):
-        *ids, out_ref = refs
+    def kernel(chosen_ref, entry_ref, *refs):
+        own_ref, *ids, out_ref = (None, *refs) if own is None else refs
         row, block, tile = pl.program_id(0), pl.program_id(1), pl.program_id(2)
         query = tile * QUERIES + jnp.arange(QUERIES)
         word = block * WORDS + jnp.arange(WORDS)
         held, within = query < queries, word < words
-        first = triton.load(own_ref.at[row, query, 0], mask=held, other=0)[:, None]
-        last = triton.load(own_ref.at[row, query, 1], mask=held, other=0)[:, None]
+        if own_ref is not None:
+            first = triton.load(own_ref.at[row, query, 0], mask=held, other=0)[:, None]
+            last = triton.load(own_ref.at[row, query, 1], mask=held, other=0)[:, None]
         own_id = triton.load(ids[0].at[row, query], mask=held, other=0)[:, None] if ids else None
         packed = jnp.zeros((QUERIES, WORDS), jnp.int32)
         for bit in range(32):
@@ -45,7 +47,8 @@ def packed_bits(chosen, entry, own, documents=None, *, interpret: bool = False):
             named = (at >= 0) & (at < entries)
             seen = triton.load(chosen_ref.at[row, query[:, None], jnp.clip(at, 0, entries - 1)[None, :]],
                                mask=held[:, None] & named[None, :], other=0) != 0
-            seen = seen | ((key[None, :] >= first) & (key[None, :] < last))
+            if own_ref is not None:
+                seen = seen | ((key[None, :] >= first) & (key[None, :] < last))
             if ids:
                 key_id = triton.load(ids[1].at[row, key], mask=within, other=0)[None, :]
                 seen = seen & (key_id == own_id) & (key_id != 0)
