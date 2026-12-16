@@ -235,10 +235,8 @@ def dkv_launches(family: mosaic.Family, tiles: BackwardTiles, width: int, value_
     apart by output (`BackwardTiles.outputs`) each pass's, its streams what its products read alone."""
     summed = _dkv_summed_allocations(family, tiles, width, value_width, columns=tiles.columns,
                                      key_grads=key_grads)
-    walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False))
-             if tiles.outputs else (family,))
     return [(False, each, tiles, dkv_allocations(each, tiles, width, value_width, dtype, **allocated), summed)
-            for each in walks]
+            for each in placed.launch_walks(family, apart=tiles.outputs)]
 
 
 def dkv_allocations(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
@@ -499,11 +497,9 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
         # Its turn laid in its collective layout, whose tiles take a power-of-two step of queries: a width-64
         # walk's 192-query step did not lower (its tiling's `(3, 64)` rows).
         return False
-    walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
-             else (family,))
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
                                                    else widths[:1])["products"]) <= (target.tmem_columns or 0)
-               for each in walks)
+               for each in placed.launch_walks(family, apart=apart))
 
 
 def launch_products(layout: mosaic.Family, tiles: BackwardTiles, widths: tuple[int, int], dtype, *,

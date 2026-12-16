@@ -703,9 +703,9 @@ def _backward_registers_for(spec: "BackwardRegisters", tiles: BackwardTiles, dq:
     if family is None:
         family = bundle_of(tiles, spec.dtype, target=target)
         if tiles.outputs and not dq:
-            # A launch apart by output, its passes' most (`placed.by_output`).
-            return max(_backward_registers_for(spec, tiles, dq, target, placed.by_output(family, keys=keys))
-                       for keys in (True, False))
+            # A launch apart by output, its passes' most (`placed.launch_walks`).
+            return max(_backward_registers_for(spec, tiles, dq, target, each)
+                       for each in placed.launch_walks(family, apart=True))
     width, value_width = (_width(each, family, spec.dtype) for each in (spec.width, spec.value_width))
     return backward_registers(family, tiles, width, value_width, spec.dtype, accurate=spec.accurate,
                               dq=dq, split=split_queries(family) and not spec.queries_first,

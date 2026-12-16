@@ -1261,6 +1261,12 @@ def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
         raise ValueError(f"{family.name} takes {family.turns} turns, which no pass takes")
     return turned
 
+
+def launch_walks(family: mosaic.Family, *, apart: bool) -> tuple[mosaic.Family, ...]:
+    """The walks a dK/dV launch of `family` runs: its passes by output, dK's then dV's (`by_output`), where
+    `apart` (`BackwardTiles.outputs`), else the one walk."""
+    return (by_output(family, keys=True), by_output(family, keys=False)) if apart else (family,)
+
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA
 M=128, each CTA's half 64, the least 2-CTA product (Mosaic GPU's `tcgen05.mma` takes M 64 or 128 a CTA)."""
