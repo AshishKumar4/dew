@@ -257,11 +257,13 @@ class BlockProcess:
         plan = request.plan
         # The canvas sampler draws one batch-wide key per refinement, so its
         # repeats stay as they are and its rows take the request's own key.
-        generation, undefined = program(_generate, static_argnames=("model", "plan", "n"),
-                                        in_shardings=(None, plan.sharding, None),
-                                        out_shardings=(plan.sharding, None))(
-            model, decoding_storage(model, variables), plan.place(plan.pad(request.inputs)), request.key,
-            CanvasPlan(self, tuple(eos_token_ids), pad_token_id, max_new_tokens), n)
+        storage, rows = decoding_storage(model, variables), plan.place(plan.pad(request.inputs))
+        with plan.running():
+            generation, undefined = program(_generate, static_argnames=("model", "plan", "n"),
+                                            in_shardings=(None, plan.sharding, None),
+                                            out_shardings=(plan.sharding, None))(
+                model, storage, rows, request.key,
+                CanvasPlan(self, tuple(eos_token_ids), pad_token_id, max_new_tokens), n)
         if bool(jax.device_get(undefined)):
             raise ValueError(CANVAS_UNDEFINED)
         return replace(generation, rows=plan.rows * n, prompt_width=request.inputs.tokens.shape[1])
