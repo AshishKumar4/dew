@@ -68,14 +68,15 @@ impl CanonSession {
             .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
         let (id, is_new) = self
             .arena
-            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload);
+            .intern_or_alloc(obj_key, policy_ctx, node_kind, payload)
+            .map_err(val_err)?;
         Ok((id.0, is_new))
     }
 
     fn alloc_node(&mut self, kind: u8, payload: &[u8]) -> PyResult<u32> {
         let node_kind = NodeKind::from_u8(kind)
             .ok_or_else(|| val_err(format!("unknown NodeKind tag {kind}")))?;
-        Ok(self.arena.alloc_node(node_kind, payload).0)
+        Ok(self.arena.alloc_node(node_kind, payload).map_err(val_err)?.0)
     }
 
     fn set_node_meta(&mut self, node: u32, kind: u8, payload: &[u8]) -> PyResult<()> {
