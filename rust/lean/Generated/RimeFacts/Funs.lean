@@ -425,9 +425,9 @@ def work.wide_product
     Source: 'crates/rime-facts/src/work.rs', lines 1151:0-1153:1 -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
-  let i1 ← x % d
-  let i2 ← lift (UScalar.cast_fromBool .U128 (i1 != 0#u128))
-  i + i2
+  let b ← core.num.U128.is_multiple_of x d
+  let i1 ← lift (UScalar.cast_fromBool .U128 (¬ b))
+  i + i1
 
 /-- [rime_facts::work::cheaper]:
     Source: 'crates/rime-facts/src/work.rs', lines 1156:0-1158:1 -/
