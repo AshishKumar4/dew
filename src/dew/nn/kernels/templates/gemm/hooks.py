@@ -134,9 +134,10 @@ def lazily_called(fn, first, loads: tuple):
         return env[var]
 
     for eqn in jaxpr.eqns:
-        subfuns, params = eqn.primitive.get_bind_params(eqn.params)
+        # As `jax.core.eval_jaxpr` binds an equation.
+        params = eqn.primitive.get_bind_params(eqn.params)
         with eqn.ctx.manager:
-            out = eqn.primitive.bind(*subfuns, *map(read, eqn.invars), **params)
+            out = eqn.primitive.bind(*map(read, eqn.invars), **params)
         env.update(zip(eqn.outvars, out if eqn.primitive.multiple_results else (out,), strict=True))
     (result,) = map(read, jaxpr.outvars)
     return result
