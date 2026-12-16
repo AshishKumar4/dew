@@ -800,6 +800,48 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
     assert skips and not filled, filled
 
 
+@pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated hyper-connections"])
+def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_that_many(gated):
+    """A count of passes given per call over a loop scoring its first pass's exit run apart after its passes
+    (`looping._first_exit`), its passes recomputed (`Loop.remat`), its streams hyper-connected under a gated
+    head or none: the exit's switch hands its taps on to the coda, the last gate and the final norm and head
+    that read them after it, so no switch's skipped branch, forward or transposed, fills an output with a
+    zero of a parameter's type, where the exit's skipped branch wrote a zero gradient of every coda layer, the
+    final norm and the gated head (row 17134); its spans run their forward once, the passes' checkpoints
+    keeping their endpoints (`spanned.recomputed_pass`); and its logits and every gradient are a loop's of that
+    many passes, at counts 1, 2 and 4."""
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.programs import equations
+
+    streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
+               "pre_norms": False, "final_norm": False} if gated else {}
+    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT], remat=True)
+    capped = tiny(num_layers=4, loop=loop, dtype="float32", **streams)
+    counted = _scored(capped, counted=True)
+    tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)(0)
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    program = jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr
+    skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program)]
+    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
+    assert skips and not filled, filled
+
+    def forward(tree, ids, cotangent, count):
+        return capped.apply(tree, ids, train=True, loop_passes=count, mutable=["exits"])
+
+    def scans(program) -> int:
+        return sum(eqn.primitive is jax.lax.scan_p and not eqn.params["reverse"] for eqn in equations(program))
+    ran = scans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
+    assert ran and scans(program) == ran, (ran, scans(program))
+    for count in (1, 2, COUNTED_CAP):
+        fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=min(2, count),
+                                                      exits=loop.exits if count > 1 else loop.exiting))
+        want = _scored(fixed, counted=False)(tree, *rest, jnp.int32(count))
+        got = counted(tree, *rest, jnp.int32(count))
+        for (path, mine), theirs in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want),
+                                        strict=True):
+            np.testing.assert_allclose(mine, theirs, rtol=1e-5, atol=1e-5, err_msg=f"{count}: {path}")
+
+
 @pytest.mark.mesh(devices=4)
 def test_a_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_codes():
     """A count of passes given per call over a block whose layer holds a leaf no gradient reaches (integer
