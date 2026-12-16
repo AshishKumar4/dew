@@ -455,8 +455,8 @@ def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
 
 MEMORIES = {"pass reads": lambda: Loop(3, step_norm=False,
                                        rule=ResidualReads(1, PassReads(3), memory_lanes=2)),
-            "messages, one later pass": lambda: Loop(2, step_norm=False,
-                                                     messages=CrossPass(block_size=1, memory_lanes=2)),
+            "messages, two later passes": lambda: Loop(3, step_norm=False,
+                                                       messages=CrossPass(block_size=1, memory_lanes=2)),
             "messages at a clock": lambda: Loop(4, step_norm=False, messages=CrossPass(
                 block_size=1, memory_lanes=2, read_at=TimeReads(3)))}
 """Loops a memory updates lanes the first pass leaves at zero in, by pass reads or passing messages."""
@@ -466,8 +466,9 @@ MEMORIES = {"pass reads": lambda: Loop(3, step_norm=False,
 def test_a_loop_memorys_every_table_trains(case):
     """A loop memory (`pass_rules.CrossPassMemory`) of residual reads by pass or of passed messages, plain or
     at a clock of knots: its first later pass's update moves the lanes the first pass leaves at zero, whose
-    mixing moves nothing, so the memory holds no mixing row no later update reads, and every table it holds
-    takes a gradient (row 17116, a messaged loop's among them)."""
+    mixing moves nothing, so the memory holds no mixing row no later update of a loop of any count reads, and
+    in a loop whose later passes reach every row it holds, every table takes a gradient (row 17116, a
+    messaged loop's among them)."""
     looped = decoder(MEMORIES[case]())
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
@@ -507,7 +508,8 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
 
     rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
     looped = decoder(Loop(3, step_norm=False, rule=rule))
-    params = moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"]
+    # Unboxed, as a run's state holds its weights (their axes recorded apart).
+    params = nn.unbox(moved_reads(looped.init(jax.random.key(0), ids()), 1)["params"])
     optimizer = optax.adam(1e-3)
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
@@ -537,8 +539,8 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
             children = [earlier(child) for child in node]
             return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
         if isinstance(node, TrainState):
-            return node.replace(variables=earlier(node.variables), opt_state=earlier(node.opt_state),
-                                ema=earlier(node.ema))
+            return dataclasses.replace(node, variables=earlier(node.variables),
+                                       opt_state=earlier(node.opt_state), ema=earlier(node.ema))
         return node
 
     def trees(state):

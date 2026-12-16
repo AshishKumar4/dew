@@ -2178,7 +2178,8 @@ class Checkpoints:
             # template's names once (row 17119).
             state_tree = _state_tree(template, stored)
             renames = legacy_renames(state_tree, metadata)
-            state_tree = rekeyed(state_tree, renames)
+            for name in {path[0] for path in renames}:
+                state_tree[name] = rekeyed(state_tree[name], renames, (name,))
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2234,7 +2235,9 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = rekeyed(self._with_frozen(dict(restored), frozen, held), inverse(renames))
+        restored = self._with_frozen(dict(restored), frozen, held)
+        for name in {path[0] for path in renames}:
+            restored[name] = rekeyed(restored[name], inverse(renames), (name,))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:
