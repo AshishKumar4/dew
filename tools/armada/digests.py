@@ -337,7 +337,7 @@ FIXTURES = Path("tests/fixtures")
 directories up to it (`native_inputs`)."""
 
 
-NATIVE_BUILD = ("rust", "rust-toolchain.toml", "tools/build_rust.sh")
+NATIVE_BUILD = ("rust", "rust-toolchain.toml", "tools/build_rust.sh", "tools/sync_tree.py")
 """What rust/'s Python extension is built from (tools/build_rust.sh): its sources, toolchain and build."""
 
 

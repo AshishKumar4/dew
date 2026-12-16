@@ -4,5 +4,5 @@ prune tests
 # Rime, the wheel's native module's source (setup.py builds it through tools/build_rust.sh), without a build of it.
 graft rust
 prune rust/target
-include rust-toolchain.toml tools/build_rust.sh tools/rust_toolchain.sh
+include rust-toolchain.toml tools/build_rust.sh tools/rust_toolchain.sh tools/sync_tree.py
 exclude src/_rime*.so
