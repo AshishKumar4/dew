@@ -1322,7 +1322,14 @@ def exact_products_over_a_scalar(x, scale, *matrices):
             for w in matrices]
 
 
-def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
+def narrow_products_over_a_scalar(x, scale, *matrices):
+    """Projections of bf16 rows by bf16 matrices into float32, each dividing its product by a step's traced
+    scalar: the rows read by the product as its map holds them, no operation between."""
+    return [jnp.einsum("sk,kn->sn", x, w, preferred_element_type=jnp.float32) / scale for w in matrices]
+
+
+@pytest.mark.parametrize("placed", ["set mesh", "map alone", "unchecked map", "nested map"])
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
     compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
@@ -1331,29 +1338,59 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus():
     last's. Each launch past a block's first few ships to a lowering worker
     (`templates.lowering_workers`), whose identity of it traces the epilogue at its sides' types, the
     scalar typed on the map's manual mesh: within the map's context, as the call's own trace took it
-    (`programs.within_map`), never under the step's own, so no worker raises on it and leaves its launch
-    to the process's own thread, and the process reads each kernel a worker lowered under its own key."""
+    (`programs.within_map`), never under the step's own, each operand varying as the call's
+    (`replay.as_mapped`): each shipped launch's recipe pickled, no raise, no fallback to the process's own
+    thread; each kernel a worker lowered read back by the process under that kernel's own key, and each the
+    process kept already read by the worker under the process's key. On the mesh set as JAX's concrete one,
+    or the map alone, or a map checking no variance (`check_vma=False`, which certification replays as its
+    call's trace recorded it), or one checking none within the fsdp map's check (bf16 projections reading the
+    rows as the outer map holds them, varying over fsdp still, which certification seeds at its map's
+    boundary, the launch traced under the call's own check), each of rows of its own (which one process
+    names apart from another's), named in the context its call's were."""
     from jax.sharding import NamedSharding
     from kernel_compile import certifying_aside_afresh, compiling_for
 
     import dew
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import kept_lowerings
     from dew.training import MeshSpec
 
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
     whole = NamedSharding(mesh, P())
-    typed = (jax.ShapeDtypeStruct((2, 128, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
+    rows = {"set mesh": 128, "map alone": 192, "unchecked map": 256, "nested map": 320}[placed]
+    nested = placed == "nested map"
+    typed = (jax.ShapeDtypeStruct((2 * rows, 512) if nested else (2, rows, 512), jnp.bfloat16,
+                                  sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
-             *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
-    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`): each launch certified on
-    # the mesh its program's call runs on.
-    with (compiling_for("sm103", mesh), jax.set_mesh(mesh),
+             *(jax.ShapeDtypeStruct((512, width), jnp.bfloat16 if nested else jnp.float32, sharding=whole)
+               for width in (32, 48, 64)))
+    # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
+    # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
+    # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
+    # (`report._certifying_placement`). `jax.set_mesh` sets the mesh as it is made: made within the block,
+    # after `compiling_for`, whose exit would restore it past the block if made first.
+    around = contextlib.nullcontext if placed == "map alone" else functools.partial(jax.set_mesh, mesh)
+    with (compiling_for("sm103", mesh), around(),
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
-          generation.routes() as found):
-        dew.jit(jax.shard_map(exact_products_over_a_scalar, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
-                              out_specs=P("fsdp"))).lower(*typed)
+          generation.routes() as found, kept_lowerings.watched() as ledger):
+        mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
+                                   out_specs=P("fsdp"))
+        if nested:
+            within = jax.shard_map(narrow_products_over_a_scalar, in_specs=P(), out_specs=P(),
+                                   axis_names={"tensor"}, check_vma=False)
+            program = mapped(within, axis_names={"fsdp"})
+        else:
+            program = mapped(exact_products_over_a_scalar, check_vma=placed != "unchecked map")
+        dew.jit(program).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
-    assert told["workers/shipped"] and not told["workers/failed"] and not told["lowerings/unshared"], told
+    # Each launch past the block's first few (a later region's scalar epilogue's among them) shipped, its
+    # recipe pickled, lowered by a worker: none raised, none unkeyed, none fell back to the process's own
+    # thread. Each kernel a worker made read back by the process under that kernel's own key; each it read
+    # where the process's directory held it one the process lowered or read under that key itself.
+    assert told["workers/shipped"] and not told["workers/unshipped"] and not told["workers/failed"], told
+    assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
+    assert ledger.made | ledger.taken, (told, ledger)
+    assert ledger.made <= ledger.read and ledger.taken <= ledger.read | ledger.kept, (told, ledger)
 
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])

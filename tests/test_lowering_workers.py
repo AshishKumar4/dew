@@ -230,7 +230,8 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
     from dew.nn.kernels import options
 
     parent = kc._device("sm90")
-    rebuilt = lowering_workers.Placement.of((parent, frozenset())).mesh()
+    taken = lowering_workers.Certifying(parent, frozenset(), concrete=True, checked=False)
+    rebuilt = lowering_workers.Placement.of(taken).mesh()
     attached = types.SimpleNamespace(empty=False, shape=parent.shape, axis_types=parent.axis_types,
                                      devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
     assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
@@ -325,7 +326,8 @@ def test_a_recipe_carries_its_placements_own_device_and_none_of_another_clients_
     def carried(device):
         taken = lowering_workers._Taken(
             op=None, arguments=types.SimpleNamespace(arguments={}), config=None, reverse=False, target=None,
-            placement=(mesh, frozenset()), states=((jax_config.default_device, device),),
+            placement=lowering_workers.Certifying(mesh, frozenset(), concrete=True, checked=False),
+            states=((jax_config.default_device, device),),
             context=contextvars.Context(), axes=(), inputs=None)
         return [pickle.loads(value) for *_, value in lowering_workers._recipe(taken).states]
 

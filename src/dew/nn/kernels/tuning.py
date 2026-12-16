@@ -1034,7 +1034,9 @@ class KernelOp(tokamax.Op):
         None at the config `__call__` takes (derived; where a device certifies launches as it traces,
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
         arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
-        their abstract values; compiled, not interpreted, where the launch takes `interpret`."""
+        their abstract values, each of its array's manual axis type in its call's map
+        (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
+        compiled, not interpreted, where the launch takes `interpret`."""
         dynamic, fill = programs.holes((ba.args, ba.kwargs),
                                        lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
         walk = None if config is None else self.certified_walk(ba, config)
@@ -1050,7 +1052,9 @@ class KernelOp(tokamax.Op):
             with report.launching(self, ba, config) as hooks:
                 return self._captured(config, args, kwargs, hooks, walk)
 
-        return fn, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in dynamic)
+        typed = [jax.typeof(leaf) for leaf in dynamic]
+        return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
+                         for leaf, each in zip(dynamic, typed, strict=True))
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""
