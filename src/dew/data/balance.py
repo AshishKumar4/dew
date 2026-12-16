@@ -390,8 +390,8 @@ def payloads(build: _Build, batches: pygrain.MapDataset, pipeline: Pipeline, par
         def staged(slot: pygrain.MapDataset[Batch], at: int = at) -> pygrain.MapDataset:
             made = build.stage(slot, pipeline.stages[at], pipeline, partition, at)
             if not isinstance(made, pygrain.MapDataset):
-                raise ValueError(f"{type(pipeline.stages[at]).__name__} after the batch of a global order has "
-                                 "no place in it")
+                raise ValueError(f"{type(pipeline.stages[at]).__name__} after the batch of a global order "
+                                 "has no place in it")
             return made
 
         batches = Written(batches, written[at], staged)
