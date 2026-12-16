@@ -1695,6 +1695,22 @@ def test_a_residual_read_pass_recomputing_nothing_takes_each_sub_blocks_residual
     assert 0 < keeping < recomputing, (keeping, recomputing)
 
 
+def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints():
+    """A training step of a loop recomputing its passes (`Loop.remat`) whose blocks offload a named residual
+    to the host (`RematPolicy.offload`): each pass's checkpoint offloads its spans' endpoints too
+    (`spanned.recomputed_pass`), each `[sub-blocks, rows, length, width]`, where it kept them on the device
+    whatever the rung offloaded."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.programs import equations, shape_of
+    from dew.nn.residuals import Residual
+
+    params, loss = _spanned_step(RematPolicy(offload=(Residual.GATED_PRODUCT,)), remat=True)
+    program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
+    moved = [shape_of(var) for eqn in equations(program)
+             if eqn.primitive.name == "device_put" and "pinned_host" in str(eqn.params) for var in eqn.invars]
+    assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in moved), moved
+
+
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
 def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
