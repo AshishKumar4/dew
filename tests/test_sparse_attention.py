@@ -426,14 +426,15 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
 @COMPILES_ON_CPU
 def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_for_an_observer():
     """QSA's selection (`qsa_bits`) of 4096 bf16 queries over 1024 windows, 8 indexer heads of 96 (a
-    contraction its tile pads), on a B300: its scores summed in an `indexer_scores` launch and no `[B, S, H,
-    G]` agreements in its program, under a gradient as without one (its mask integers: its scores' operands'
-    tangents stop before the launch); where its caller opens the selections (`SELECTIONS`), the same launch's
-    scores ranking and the agreements formed beside for the observer; on a T4, XLA's. Its launch alone
-    (`summed_agreements`), one a device on meshes as `packed_bits`' is, on a device's own rows."""
+    contraction its tile pads), on a B300: its scores summed in an `indexer_scores` launch reading its
+    operands unpadded and no `[B, S, H, G]` agreements in its program, under a gradient as without one (its
+    mask integers: its scores' operands' tangents stop before the launch); where its caller opens the
+    selections (`SELECTIONS`), the same launch's scores ranking and the agreements formed beside for the
+    observer; on a T4, XLA's. Its launch alone (`summed_agreements`), one a device on meshes as
+    `packed_bits`' is, on a device's own rows."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import TRITON_TARGET, read_operations, triton_kernels, typed
+    from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
@@ -477,11 +478,15 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
         assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
         assert not formed(lowered)
+        # The launch reads the queries and windows as they are, its tile's lanes past 96 none of theirs.
+        read = [call.signature[0] for call in kernel_calls(lowered) if call.name == "indexer_scores"]
+        assert read == [(((1, length, 8 * 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
     # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
     assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
     on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
     assert "indexer_scores" not in triton_kernels(on_t4)
+
     def heads(rows):
         return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
                 jax.ShapeDtypeStruct((rows, length // 4, 96), jnp.bfloat16))

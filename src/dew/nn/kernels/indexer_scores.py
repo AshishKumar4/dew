@@ -22,29 +22,26 @@ KEYS = 128
 def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
     """`sum_h relu(query[:, :, h] . keys) * scale` `[B, S, T]` in fp32 of 16-bit `query` `[B, S, H, D]`
     against the keys every query shares, `keys` `[B, T, D]`: each head's product summed in fp32, as
-    `index_agreements`' fp32 product of 16-bit values is, exactly, but for the order of its sums. Its
-    contraction padded to the least power of two at or past `D` and 16 a tile takes, the lanes past `D`
-    zeros, which add nothing to a product."""
+    `index_agreements`' fp32 product of 16-bit values is, exactly, but for the order of its sums. A tile's
+    contraction the least power of two at or past `D` and 16, its lanes past `D` loaded as zeros, which
+    add nothing to a product: the operands as they are, a query's heads its lanes' runs of `D`."""
     rows, length, heads, width = query.shape
     total = keys.shape[1]
     reach = max(16, pl.next_power_of_2(width))
-    if reach != width:
-        query = jnp.pad(query, ((0, 0), (0, 0), (0, 0), (0, reach - width)))
-        keys = jnp.pad(keys, ((0, 0), (0, 0), (0, reach - width)))
 
     def kernel(query_ref, keys_ref, out_ref):
         row, tile, block = pl.program_id(0), pl.program_id(1), pl.program_id(2)
-        at = tile * QUERIES + jnp.arange(QUERIES)
+        lanes, at = jnp.arange(reach), tile * QUERIES + jnp.arange(QUERIES)
         key = block * KEYS + jnp.arange(KEYS)
-        held, within = at < length, key < total
-        taken = triton.load(keys_ref.at[row, pl.ds(block * KEYS, KEYS), :],
-                            mask=jnp.broadcast_to(within[:, None], (KEYS, reach)), other=0)
-        asking = jnp.broadcast_to(held[:, None], (QUERIES, reach))
+        held, within, used = at < length, key < total, (lanes < width)[None, :]
+        # The masks read none of the queries, keys or lanes past the operands' own.
+        taken = triton.load(keys_ref.at[row, key[:, None], lanes[None, :]], mask=within[:, None] & used,
+                            other=0)
+        asking = held[:, None] & used
         summed = jnp.zeros((QUERIES, KEYS), jnp.float32)
         for head in range(heads):
-            # Its head a traced index, as its row is: an interpreted load reads no Python int's shape.
-            asked = triton.load(query_ref.at[row, pl.ds(tile * QUERIES, QUERIES), jnp.int32(head), :],
-                                mask=asking, other=0)
+            asked = triton.load(query_ref.at[row, at[:, None], lanes[None, :] + head * width], mask=asking,
+                                other=0)
             summed += jnp.maximum(jnp.dot(asked, taken.T, preferred_element_type=jnp.float32), 0.0)
         triton.store(out_ref.at[row, pl.ds(tile * QUERIES, QUERIES), pl.ds(block * KEYS, KEYS)],
                      summed * scale, mask=held[:, None] & within[None, :])
@@ -57,4 +54,4 @@ def indexer_scores(query, keys, scale: float, *, interpret: bool = False):
         interpret=interpret,
         compiler_params=triton.CompilerParams(num_warps=4, num_stages=2),
         cost_estimate=pl.CostEstimate(flops=2 * rows * length * heads * total * width, transcendentals=0,
-                                      bytes_accessed=moved))(query, keys)
+                                      bytes_accessed=moved))(query.reshape(rows, length, heads * width), keys)

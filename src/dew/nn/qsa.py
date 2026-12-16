@@ -40,6 +40,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.nn.dense import Dense
 
 from .attention_masks import KeyBits
+from .derivatives import straight_through
 from .documents import document_windows
 from .flops import real_lengths
 from .joined import members_apart
@@ -127,7 +128,7 @@ def _scores(spec, query, mean, first, turn, indexer):
     relu, summed in a launch of their own where one runs (`summed_agreements`, the agreements never in
     memory), and those agreements `[B, S, heads, G]` where a caller opening the selections reads them
     (`mla.sow_selection`), else None. The scores rank alike either way: an observer's are the launch's,
-    their derivative the written agreements' sum's (its own value less itself, held), so observing a
+    their derivative the written agreements' sum's (`derivatives.straight_through`), so observing a
     selection changes none of it."""
     from .mla import SELECTIONS  # mla reads the attention mixers, which read this module
 
@@ -139,7 +140,7 @@ def _scores(spec, query, mean, first, turn, indexer):
         return summed, None
     agreements = index_agreements(query, block_keys)
     written = jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
-    return (written if summed is None else summed + (written - jax.lax.stop_gradient(written))), agreements
+    return (written if summed is None else straight_through(written, summed)), agreements
 
 
 def _sown(indexer, scores, agreements, complete, budget: int) -> None:
