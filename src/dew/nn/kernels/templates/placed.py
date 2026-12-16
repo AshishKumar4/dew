@@ -470,7 +470,8 @@ class Tcgen05Placed(Tcgen05Rings):
                 whole = stage >= acc.shape[1]
                 plgpu.copy_smem_to_gmem(smem, view if whole else view.at[:, pl.ds(column, stage)])
         if wait:
-            plgpu.wait_smem_to_gmem(0)
+            # Its reads of `smem` alone, as `stores.stored` waits: a reader of its writes waits in `visible`.
+            plgpu.wait_smem_to_gmem(0, wait_read_only=True)
         return None
 
 

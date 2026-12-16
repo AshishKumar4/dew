@@ -736,9 +736,10 @@ class _PlacedDq:
             return last
 
         last = lax.fori_loop(0, self._steps(lo, hi, role), step, jnp.int32(-1))
+        # The last adds' reads of the ring waited for; no load in the launch reads dQ back, and the adds are
+        # reductions, so no wait for their writes follows (a full one an L1 invalidate on a B200).
         plgpu.wait_smem_to_gmem(0, wait_read_only=True)
         freed(last)
-        plgpu.wait_smem_to_gmem(0)
 
     def read(self, lo, hi) -> None:
         """The launch's dQ reader warpgroup (`handoffs.DQ_READER`) over the walk's steps `lo` to `hi`: each

@@ -249,7 +249,7 @@ CASES = (
     ('sm80', '64', 'mha', 'causal', 'plain', 'two', 'bfloat16', 'accurate'),
     ('sm90', '64', 'gqa-8-4', 'causal', 'key-bias', 'two', 'bfloat16', 'fast'),
     ('sm80', '64', 'gqa-8-2', 'documents', 'plain', 'one', 'bfloat16', 'fast'),
-    ('sm80', '256', 'gqa-8-4', 'causal', 'plain', 'shared-keys', 'bfloat16', 'fast'),
+    ('sm80', '256', 'gqa-8-4', 'causal', 'plain', 'one', 'bfloat16', 'fast'),
     ('sm80', '256', 'mha', 'documents', 'plain', 'shared-keys', 'bfloat16', 'fast'),
     ('sm80', '64', 'mha', 'causal', 'plain', 'one', 'bfloat16', 'fast'),
     ('sm80', '128', 'gqa-8-4', 'causal', 'plain', 'shared-keys', 'float16', 'fast'),

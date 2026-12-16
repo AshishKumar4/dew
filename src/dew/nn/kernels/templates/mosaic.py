@@ -2059,10 +2059,12 @@ class Transport[Allocated, Opened](abc.ABC):
         several parts still waits for each part's reads, every earlier store group with it, before writing the
         next."""
 
-    def store_wait(self, pending: int) -> None:
+    def store_wait(self, pending: int, *, landed: bool = False) -> None:
         """Waits until at most `pending` of this thread's deferred stores (`stored(wait=False)`) still read
-        their shared tiles: a family that stores through registers has none."""
-        del pending
+        their shared tiles, with `landed` until their writes to global memory have landed too (a store waits
+        for its reads alone, `stores.stored`), as a reduction into what they stored (`added`) and a read of
+        it (`visible`) need first: a family that stores through registers has none."""
+        del pending, landed
 
     def kept(self, parts, views, interpret: bool, *, smem) -> None:
         """Each of `parts` written to its view of `views` in global memory for the program's own loads to read
