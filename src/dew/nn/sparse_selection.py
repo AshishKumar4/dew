@@ -24,7 +24,7 @@ from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_do
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.inputs import sequence_blocks
-from dew.nn.kernels import decode_attention, generation, projections, router
+from dew.nn.kernels import decode_attention, generation, router
 from dew.nn.kernels.generation import INHERENT, Choice, Route, backend
 from dew.nn.kernels.selection import Kernel, Op, Requirement, select
 from dew.nn.precision import accumulated, at_least_fp32, exact_products, float32_einsum
@@ -57,7 +57,7 @@ def summed_agreements(query, keys, scale: float) -> jax.Array | None:
     """`sum_h relu(q_h . k) * scale` `[B, S, T]` of `query` `[B, S, H, D]` against the keys every query
     shares, `keys` `[B, T, D]`, in a launch of its own (`indexer_scores`) where a GPU's Pallas Triton runs and
     both are 16-bit, its heads' agreements never in memory: on each shard of the queries' rows where a mesh's
-    automatic axes are active (`_query_rows`), the keys whole on each. None elsewhere, the agreements
+    automatic axes are active (`_rows_of`), the keys whole on each. None elsewhere, the agreements
     `index_agreements`' to sum. A score no derivative reads (a selection's, its mask integers): its operands'
     tangents stop before the launch, which has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
@@ -73,7 +73,7 @@ def summed_agreements(query, keys, scale: float) -> jax.Array | None:
 
     if not automatic_axes():
         return local(*operands)
-    batch, queries = _query_rows(query)
+    batch, queries = _rows_of(query)
     return manual_map(local, (P(batch, queries, None, None), P(batch, None, None)), P(batch, queries, None))(
         *operands)
 
@@ -164,23 +164,18 @@ def _top_k_fits(case: "TopKCase") -> bool:
 
 @dataclasses.dataclass(frozen=True)
 class TopKCase:
-    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries` and the `top_k` they keep,
-    whether their order keys are 64-bit (`wide`, a float64 score's) and whether each shard holds whole rows
-    (`whole`)."""
+    """A top-k mask as its selector reads it (`TOP_K`): its rows' `entries` and the `top_k` they keep, and
+    whether their order keys are 64-bit (`wide`, a float64 score's)."""
 
     entries: int
     top_k: int
     wide: bool
-    whole: bool
 
 
 TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
     Requirement('capability', lambda case: router.placed(),
                 "no GPU a Mosaic GPU bundle claims (`router.placed`): off one the kernel interprets, as the "
                 "CPU suite runs it where a call names it", row=INHERENT, kind='measured'),
-    Requirement('placement', lambda case: case.whole,
-                "a mesh's automatic axes split the rows otherwise than its rows' layout (`rows_split`); the "
-                "kernel reads a shard's rows whole", row='ledger 1306'),
     Requirement('keys', lambda case: not case.wide,
                 "a float64 score's 64-bit order keys; the kernel compares 32-bit ones", row=INHERENT),
     Requirement('entries', _top_k_fits,
@@ -188,8 +183,7 @@ TOP_K_SUPPORTS: tuple[Requirement[TopKCase], ...] = (
                              f"{TOP_K_ROWS} rows of them in a thread's registers, which hold fewer, and a "
                              f"block's top k past half the widest they hold", row=INHERENT),
 )
-"""What the top-k mask kernel needs: a GPU it compiles for, a shard's rows whole, 32-bit order keys and a
-row it holds."""
+"""What the top-k mask kernel needs: a GPU it compiles for, 32-bit order keys and a row it holds."""
 
 TOP_K: Op[TopKCase] = Op(Choice.TOP_K, (Kernel('mosaic', TOP_K_SUPPORTS), Kernel('xla', (), generic=True)),
                          lambda case: 'mosaic' if backend() == 'gpu' else 'xla')
@@ -214,24 +208,18 @@ def top_k_keys(scores, keep, top_k: int) -> jax.Array:
     if count == 0:
         return jnp.zeros(scores.shape, bool)
     scores = jax.lax.stop_gradient(scores)
-    # A mesh's automatic axes splitting the rows as their layout does map the kernel on each shard's own,
-    # as the router's (`moe.Router.counted`): the rows as the order keys formed of both operands split
-    # them (`_keys_rows`), each dimension as either does.
-    rows = _keys_rows(scores, keep)
     wide = at_least_fp32(scores.dtype).itemsize > 4
-    case = TopKCase(entries, count, wide, rows is not None or not automatic_axes())
-    found = _top_k_xla if select(TOP_K, case).kernel == 'xla' else _top_k_found
+    found = _top_k_xla if select(TOP_K, TopKCase(entries, count, wide)).kernel == 'xla' else _top_k_found
     held = functools.partial(_top_k_held, found=found, top_k=count)
-    return row_shards(held, scores, keep) if rows is None else on_shards(held, rows, (scores, keep))
-
-
-def _keys_rows(scores, keep) -> P | None:
-    """The rows the order keys of `scores` and `keep` split (`projections.rows_split`), each dimension as
-    either operand splits it (scores split by row beside a `keep` split by query, or replicated beside a
-    split one), read off the keys' abstract type alone (`jax.eval_shape`): no keys formed."""
-    found: list[P | None] = []
-    jax.eval_shape(lambda s, k: found.append(projections.rows_split(_order_keys(s, k))), scores, keep)
-    return found[0]
+    if not automatic_axes():
+        return row_shards(held, scores, keep)
+    # A mesh's automatic axes active map the search on each shard of the rows (`_rows_of`): as the order
+    # keys formed of both operands lie (scores split by row beside a `keep` split by query, or replicated
+    # beside a split one), read off their abstract type alone (`jax.eval_shape`), no keys formed; any other
+    # active axis (a tensor axis splitting heads, which the scores have summed) holding each shard's rows.
+    rows: list[P] = []
+    jax.eval_shape(lambda s, k: rows.append(_rows_of(_order_keys(s, k))), scores, keep)
+    return on_shards(held, rows[0], (scores, keep))
 
 
 def _top_k_held(scores, keep, *, found: Callable, top_k: int) -> jax.Array:
@@ -304,19 +292,19 @@ def _top_k_blocked(keys, *, top_k: int) -> jax.Array:
 
 
 TOP_K_BITS = 3
-"""The bits of its threshold (and of its last tie's index) a top-k mask kernel decides at once (`_top_k_rows`,
-`scan.Ranked`): their `2^3 - 1` candidates counted together, one barrier and exchange of the warpgroup's
-four warps' counts a decision (16 for a row of 8192 entries), against one each bit (45)."""
+"""The bits of its threshold a top-k mask kernel decides at once (`_top_k_rows`, `scan.Ranked`): their `2^3 -
+1` candidates counted together, one barrier and exchange of the warpgroup's four warps' counts a decision
+(11 for its 32 bits), against one each bit (32)."""
 
 
-def _decisions(bits: int, first: int = 0) -> tuple:
+def _decisions(bits: int) -> tuple:
     """The decisions of a `bits`-bit search from its top bit down, `TOP_K_BITS` at a time (the last the rest),
-    their parities alternating from `first`'s."""
+    their parities alternating."""
     from dew.nn.kernels.templates import scan
 
     shifts = range(bits - TOP_K_BITS, -TOP_K_BITS, -TOP_K_BITS)
-    return tuple(scan.Ranked(max(shift, 0), TOP_K_BITS + min(shift, 0), ties=False,
-                             parity=(first + index) % 2) for index, shift in enumerate(shifts))
+    return tuple(scan.Ranked(max(shift, 0), TOP_K_BITS + min(shift, 0), parity=index % 2)
+                 for index, shift in enumerate(shifts))
 
 
 def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
@@ -326,17 +314,17 @@ def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
     key: the k-th largest key, built from the top as
     the largest whose count of keys at or above it reaches `top_k` (a bit set in the keys' offset order is
     that bit flipped in their signed one), `TOP_K_BITS` bits a decision (`Row.ranked`: their candidates
-    counted together); then the ties at it, the last one taken the largest index whose count of ties before
-    it falls short of what the row has left, as many bits a decision; no sort. Interpreted off a GPU."""
+    counted together); then its ties at it in index order, as many as it has left: each tie's count of the
+    ties before it (`Row.counted_before`, a warpgroup scan); no sort. Interpreted off a GPU."""
     from dew.nn.kernels.templates import outputs, rows
 
     least = jnp.iinfo(jnp.int32).min
 
     def choose(row, held, *allowed):
-        # The row's keys alone held across its searches: its positions read after them (`row.iota`), its
-        # mask's forbidden entries the least key (`_order_keys`), which no allowed entry's is, and the keys
-        # above and at its threshold formed again past its ties' search. Holding them across its searches
-        # took a masked row of 8192 entries to 226 registers a thread on sm100 and sm103 (162 without).
+        # The row's keys alone held across its search, its mask's forbidden entries the least key
+        # (`_order_keys`), which no allowed entry's is, and the keys above and at its threshold formed past
+        # it. Holding more across its search took a masked row of 8192 entries to 226 registers a thread on
+        # sm100 and sm103 (162 without).
         if allowed:
             held = _order_keys(held, allowed[0] != 0)
         width = held.size
@@ -344,27 +332,26 @@ def _top_k_rows(values, keep=None, *, top_k: int) -> jax.Array:
         # scalar predicate.
         bound = row.full(width, top_k, jnp.int32)
         threshold = row.full(width, least, jnp.int32)
-        keyed = _decisions(32)
-        for decision in keyed:
-            taken = row.ranked(held, threshold, threshold, bound, decision)
+        for decision in _decisions(32):
+            taken = row.ranked(held, threshold, bound, decision)
             threshold = threshold ^ jnp.left_shift(taken, decision.shift)
         above = row.sum(jnp.where(held > threshold, 1.0, 0.0))
-        left = bound - row.full(width, above, jnp.float32).astype(jnp.int32)
-        # The last tied entry taken, the lowest-indexed `left` of them.
-        last = row.full(width, 0, jnp.int32)
-        for decision in _decisions(max(width - 1, 1).bit_length(), len(keyed)):
-            tie = dataclasses.replace(decision, ties=True)
-            last = last | jnp.left_shift(row.ranked(held, threshold, last, left, tie), decision.shift)
-        taken = (held > threshold) | ((held == threshold) & (row.iota(width) <= last))
+        # The lowest-indexed ties, as many as it has left: a tie's count of ties before it (exact in fp32,
+        # a row's at most 2^24) below it. A search of the last tie's index took a third of the row's counts.
+        tied = held == threshold
+        room = row.full(width, top_k - above, jnp.float32)
+        taken = (held > threshold) | (tied & (row.counted_before(tied) < room))
         return (jnp.where(taken & (held != least) if allowed else taken, 1, 0).astype(jnp.int8),)
 
     def out_type(padded):
         return (outputs.output(jnp.int8, outputs.axis(padded, 0), outputs.axis(padded, 1)),)
 
-    # Scores' padding a zero no entry allows (its key the least), keys' the least key.
+    # Scores' padding a zero no entry allows (its key the least), keys' the least key. The rows held at
+    # once its keys and its mask (`held`), `keep` spent forming the keys: a masked row of 8192 entries held
+    # 142 registers at its peak on sm100, unmasked 141, both within an unmasked launch's residency.
     beside = () if keep is None else ((keep.astype(jnp.int8), 0),)
     (chosen,) = rows.map_rows(values, choose, out_type=out_type, name="top_k_mask",
-                              pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside)
+                              pad=least if keep is None else 0, ranked=TOP_K_BITS, beside=beside, held=2)
     return chosen[:, :values.shape[1]] != 0
 
 
@@ -391,24 +378,27 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
                    documented=True)
 
 
-def _query_rows(array) -> tuple:
-    """The axes an array of a call's queries `[B, Q, ...]` lays its batch and queries on (a selection, an
-    indexer's query heads), each dimension's: the Explicit axes its type places it on, then the Auto axes the
-    residual stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit
-    placement states. An active axis neither names (a tensor axis splitting heads) holds a launch over them
-    whole on each of its shards, as the template takes its words (`on_attention_shards`: replicated past
-    their batch)."""
+def _rows_of(array) -> P:
+    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
+    selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
+    T]` row's batch): each dimension's Explicit axes its type places it on, then the Auto axes the residual
+    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep), which no Explicit placement
+    states. An active axis neither names (a tensor axis splitting heads) holds a launch over the rows whole
+    on each of its shards, as the template takes its words (`on_attention_shards`: replicated past their
+    batch)."""
+    lead = min(array.ndim - 1, 2)
     auto = set(jax.sharding.get_abstract_mesh().auto_axes)
     placed = explicit_placement(jax.typeof(array))
-    stated = (*(() if placed is None else placed.spec), None, None)[:2]
-    laid = (*kept_axes(logical_spec(RESIDUAL[:2], array.shape[:2]), auto.__contains__), None, None)[:2]
+    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
+    laid = (*kept_axes(logical_spec(RESIDUAL[:lead], array.shape[:lead]), auto.__contains__),
+            *(None,) * lead)[:lead]
     rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
-    return tuple(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows)
+    return P(*(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows))
 
 
 def _packed_on_shards(chosen, entry, own, documents):
     """`packed_bits` on each shard of a selection's rows where a mesh's automatic axes are active, its batch
-    and queries split as they lie (`_query_rows`), the keys' entries and ids whole on each (every query
+    and queries split as they lie (`_rows_of`), the keys' entries and ids whole on each (every query
     reads every key's); the call's own arrays where none is."""
     from dew.nn.kernels.packed_bits import packed_bits
 
@@ -420,7 +410,7 @@ def _packed_on_shards(chosen, entry, own, documents):
 
     if not automatic_axes():
         return local(*operands)
-    batch, queries = _query_rows(chosen)
+    batch, queries = _rows_of(chosen)
     by_query, by_key = P(batch, queries), P(batch, None)
     specs = (P(batch, queries, None), by_key, *(() if own is None else (P(batch, queries, None),)),
              *(() if documents is None else (by_query, by_key)))

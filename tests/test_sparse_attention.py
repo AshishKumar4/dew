@@ -322,18 +322,21 @@ def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
         np.testing.assert_array_equal(np.asarray(got), words_of(expected))
 
 
-def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[int]]:
-    """`fn`'s launches of `name` lowered for B300s, each argument replicated: their count on two devices
-    whose Auto data axis splits its rows (each argument's), on two whose tensor axis splits a layer's heads,
-    and on four of an Explicit tensor axis beside two Auto data replicas; and on the four, each launch's
-    first operand's leading dimension, its rows a device holds."""
+def _launched_on_meshes(fn, args, target: str) -> tuple[list[int], list[int]]:
+    """`fn`'s launches (custom calls of `target`, its program's one kernel) lowered for B300s, each argument
+    replicated: their count on two devices whose Auto data axis splits its rows (each argument's), on two
+    whose tensor axis splits a layer's heads, and on four of an Explicit tensor axis beside two Auto data
+    replicas; and on the four, each launch's first operand's leading dimension, the rows a device holds."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
 
     from dew.mesh import DEFAULT_RULES
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.kernels.lowered import TRITON_TARGET, custom_calls, triton_kernels
+    from dew.nn.kernels.lowered import custom_calls
+
+    def launches(lowered) -> list:
+        return [call for call in custom_calls(lowered) if call.target == target]
 
     split = Expected((("data", 2),), (PartitionSpec("data"),) * len(args), frozenset())
     heads = Expected((("tensor", 2),), (PartitionSpec(),) * len(args), frozenset())
@@ -341,12 +344,11 @@ def _launched_on_meshes(fn, args, name: str) -> tuple[list[int], list[int]]:
                  axis_types=(AxisType.Auto, AxisType.Explicit))
     whole = NamedSharding(mixed, PartitionSpec())
     with nn.logical_axis_rules(DEFAULT_RULES):
-        counts = [triton_kernels(lowered_for(jax.jit(fn), args, "sm103", mesh)).get(name, 0)
-                  for mesh in (split, heads)]
+        counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
         with compiling_for("sm103", mixed):
             lowered = jax.jit(fn).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
                                           for arg in args)).lower()
-    return counts, [call.operands[0][0] for call in custom_calls(lowered) if call.target == TRITON_TARGET]
+    return counts, [call.operands[0][0] for call in launches(lowered)]
 
 
 @COMPILES_ON_CPU
@@ -360,7 +362,7 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     does not take, XLA's."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import triton_kernels
+    from dew.nn.kernels.lowered import TRITON_TARGET, triton_kernels
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
@@ -376,7 +378,7 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
     # One launch a device, each of the mixed mesh's on its replica's one batch row of the two.
-    assert _launched_on_meshes(packed, args, "packed_bits") == ([1, 1], [1])
+    assert _launched_on_meshes(packed, args, TRITON_TARGET) == ([1, 1], [1])
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
@@ -413,7 +415,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     device's own rows."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import read_operations, triton_kernels, typed
+    from dew.nn.kernels.lowered import TRITON_TARGET, read_operations, triton_kernels, typed
     from dew.nn.mla import SELECTIONS
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
@@ -463,7 +465,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     heads = (jax.ShapeDtypeStruct((2, length, 8, 64), jnp.bfloat16),
              jax.ShapeDtypeStruct((2, length // 4, 64), jnp.bfloat16))
     assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
-                               "indexer_scores") == ([1, 1], [1])
+                               TRITON_TARGET) == ([1, 1], [1])
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
@@ -499,7 +501,9 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
     call's 4-token blocks, 32768 a 131072-token one's) compiled for a compile-only H100
     (`kernel_compile.lowered_for`): its Mosaic launches (`top_k_mask`, one a row its threads' registers
     hold, a wider row's blocks and their candidates one more) spilling nothing, and no sort in the program;
-    a block's top k past half the widest row they hold (`sparse_selection.TOP_K_ROWS`) XLA's."""
+    a block's top k past half the widest row they hold (`sparse_selection.TOP_K_ROWS`) XLA's. On B300s whose
+    Auto data axis splits the rows, whose tensor axis splits a layer's heads (which the scores have summed),
+    or of an Explicit tensor axis beside Auto data replicas, the launch on each device's own rows."""
     from kernel_compile import lowered_for
 
     from dew.nn import programs, sparse_selection
@@ -514,14 +518,15 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
     keep = jax.ShapeDtypeStruct((2, 512, entries), jnp.bool_)
     with generation.assumed("sm90"):
         equations = list(programs.equations(jax.make_jaxpr(chosen)(scores, keep).jaxpr))
-        widest = selection.select(sparse_selection.TOP_K,
-                                  sparse_selection.TopKCase(16384, 8192, wide=False, whole=True))
+        widest = selection.select(sparse_selection.TOP_K, sparse_selection.TopKCase(16384, 8192, wide=False))
     assert [eq.params.get("name") for eq in equations if eq.primitive in programs.NATIVE_KERNELS] == [
         "top_k_mask"] * launches and not any(eq.primitive is jax.lax.sort_p for eq in equations), equations
     assert widest.kernel == "xla", widest
     compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
+    if entries == 8192:
+        assert _launched_on_meshes(chosen, (scores, keep), assembled.MOSAIC_TARGET.decode()) == ([1, 1], [1])
 
 
 @pytest.mark.mesh(devices=4)
