@@ -1739,14 +1739,37 @@ def selective_token(states: list, decays: list, written, b: list) -> list:
     return [decay * state + written * b_n for state, decay, b_n in zip(states, decays, b, strict=True)]
 
 
+class Pairwise:
+    """A sum of terms taken as they arrive in `pairwise_sum`'s tree, an adjacent-pair balanced one with
+    odd-tail carry: each partial joined with the one before it of as many terms (a binary counter's
+    carries), the partials left joined from the last at the total, a partial a level held, so a walk adds a
+    term a token as it forms it (`templates.recurrence.selective.walked_backward`'s gradients over its
+    tokens) where a running sum's error grows with its count."""
+
+    def __init__(self, combine=operator.add):
+        self.combine = combine
+        self.levels: list = []
+
+    def add(self, term) -> None:
+        count = 1
+        while self.levels and self.levels[-1][0] == count:
+            term, count = self.combine(self.levels.pop()[1], term), 2 * count
+        self.levels.append((count, term))
+
+    def total(self):
+        total = self.levels[-1][1]
+        for _, partial in reversed(self.levels[:-1]):
+            total = self.combine(partial, total)
+        return total
+
+
 def pairwise_sum(terms: Sequence, *, combine=operator.add):
-    """Sum nonempty `terms` as an adjacent-pair balanced tree with odd-tail carry, shared by
+    """Sum nonempty `terms` as an adjacent-pair balanced tree with odd-tail carry (`Pairwise`), shared by
     `selective_read` and decode (`step.py`, row 9080)."""
-    parts = list(terms)
-    while len(parts) > 1:
-        paired = [combine(x, y) for x, y in zip(parts[::2], parts[1::2], strict=False)]
-        parts = [*paired, *parts[len(parts) // 2 * 2:]]
-    return parts[0]
+    summed = Pairwise(combine)
+    for term in terms:
+        summed.add(term)
+    return summed.total()
 
 
 def selective_read(states: list, c: list, skip, value):
