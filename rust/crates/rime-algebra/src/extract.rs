@@ -30,7 +30,7 @@ pub struct ExactSum {
     len: usize,
     /// Exact multiples of `2^1023` stripped via Sterbenz's Lemma so intermediate `TwoSum` never
     /// overflows `f64::MAX` for any finite input sequence.
-    overflow_units: i128,
+    overflow_units: i64,
     non_finite: f64,
 }
 
@@ -55,14 +55,14 @@ impl ExactSum {
     const STICKY_SCALED: f64 = f64::from_bits((1023u64 + 900) << 52);
 
     #[inline]
-    fn strip_overflow(x: &mut f64, units: &mut i128) {
+    fn strip_overflow(x: &mut f64, units: &mut i64) {
         if *x >= Self::SPLIT_2P1023 {
             // Exact by Sterbenz's Lemma (`2^1023 <= x < 2^1024`).
             *x -= Self::SPLIT_2P1023;
-            *units += 1;
+            *units = units.saturating_add(1);
         } else if *x <= -Self::SPLIT_2P1023 {
             *x += Self::SPLIT_2P1023;
-            *units -= 1;
+            *units = units.saturating_sub(1);
         }
     }
 
@@ -140,7 +140,12 @@ impl ExactSum {
     /// prior to this call (e.g. loop iteration index `ci` after `reset`). When `max_len < INLINE_CAP`,
     /// the result is guaranteed to stay within `self.inline` with zero heap `overflow` access.
     #[inline]
-    pub fn add_bounded(&mut self, mut x: f64, max_len: usize) {
+    pub fn add_bounded(&mut self, x: f64, max_len: usize) {
+        self.add_core_bounded::<true>(x, max_len);
+    }
+
+    #[inline]
+    fn add_core_bounded<const STRIP: bool>(&mut self, mut x: f64, max_len: usize) {
         if x == 0.0 {
             return;
         }
@@ -157,9 +162,11 @@ impl ExactSum {
         if self.non_finite != 0.0 || self.non_finite.is_nan() {
             return;
         }
-        Self::strip_overflow(&mut x, &mut self.overflow_units);
-        if x == 0.0 {
-            return;
+        if STRIP {
+            Self::strip_overflow(&mut x, &mut self.overflow_units);
+            if x == 0.0 {
+                return;
+            }
         }
         let len = if self.len < max_len { self.len } else { max_len };
         if max_len == 0 || len == 0 {
@@ -177,7 +184,9 @@ impl ExactSum {
             // Both `|x|, |y| < 2^1023`, so `|x + y| <= f64::MAX` is strictly finite.
             let mut hi = x + y;
             let lo = y - (hi - x);
-            Self::strip_overflow(&mut hi, &mut self.overflow_units);
+            if STRIP {
+                Self::strip_overflow(&mut hi, &mut self.overflow_units);
+            }
             if lo != 0.0 && hi != 0.0 {
                 self.inline[0] = lo;
                 self.inline[1] = hi;
@@ -210,7 +219,9 @@ impl ExactSum {
             }
             let mut hi = x + y;
             let lo = y - (hi - x);
-            Self::strip_overflow(&mut hi, &mut self.overflow_units);
+            if STRIP {
+                Self::strip_overflow(&mut hi, &mut self.overflow_units);
+            }
             if lo != 0.0 {
                 self.inline[write] = lo;
                 write += 1;
@@ -238,7 +249,9 @@ impl ExactSum {
                 }
                 let mut hi = x + y;
                 let lo = y - (hi - x);
-                Self::strip_overflow(&mut hi, &mut self.overflow_units);
+                if STRIP {
+                    Self::strip_overflow(&mut hi, &mut self.overflow_units);
+                }
                 if lo != 0.0 {
                     self.set(write, lo);
                     write += 1;
@@ -253,8 +266,10 @@ impl ExactSum {
         }
     }
 
+    /// Non-recursive finalizer for `overflow_units != 0`. Keeps small `max_len <= 4` expansions
+    /// strictly inline (zero `Vec` clone/grow) so bounded proofs stay heap-free and non-recursive.
     #[cold]
-    fn finish_overflow(&self) -> f64 {
+    fn finish_overflow_bounded(&self, max_len: usize) -> f64 {
         let units = self.overflow_units;
         if units >= 3 {
             return f64::INFINITY;
@@ -262,8 +277,13 @@ impl ExactSum {
         if units <= -3 {
             return f64::NEG_INFINITY;
         }
-        let top = if self.len > 0 {
-            self.get(self.len - 1)
+        let n = if self.len < max_len { self.len } else { max_len };
+        let top = if n > 0 {
+            if max_len <= Self::INLINE_CAP {
+                self.inline[n - 1]
+            } else {
+                self.get(n - 1)
+            }
         } else {
             0.0
         };
@@ -277,39 +297,79 @@ impl ExactSum {
         // (potentially down to subnormals): fold `±2^1022` twice back into an unscaled expansion
         // without overflow so all subnormal bits stay exact.
         if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
-            let mut folded = self.clone();
-            folded.overflow_units = 0;
             let half = if units > 0 {
                 Self::SPLIT_2P1022
             } else {
                 -Self::SPLIT_2P1022
             };
-            folded.add(half);
-            folded.add(half);
-            return folded.finish();
+            if max_len <= 4 {
+                let mut folded = ExactSum {
+                    inline: self.inline,
+                    overflow: Vec::new(),
+                    len: n,
+                    overflow_units: 0,
+                    non_finite: 0.0,
+                };
+                folded.add_core_bounded::<false>(half, max_len);
+                folded.add_core_bounded::<false>(half, max_len + 1);
+                return folded.finish_shewchuk_core(max_len + 2);
+            }
+            let mut folded = self.clone();
+            folded.overflow_units = 0;
+            folded.add_core_bounded::<false>(half, usize::MAX);
+            folded.add_core_bounded::<false>(half, usize::MAX);
+            return folded.finish_shewchuk_core(usize::MAX);
         }
         // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale by `0.25` (exact for
         // all limbs `>= 2^-1020`, preserving any tinier tail's exact sign as a sticky limb well
-        // below `ulp(2^1021) = 2^969`) and round once to nearest-even.
+        // below `ulp(2^1021) = 2^969`) and round once to nearest-even. Because `|units| <= 2` and
+        // `|sum(v * 0.25)| < 2^1021`, neither `scaled` nor `tiny_acc` can ever reach `2^1023`.
         let mut scaled = ExactSum::new();
         let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
-        scaled.add(unit_scaled);
         let mut tiny_acc = ExactSum::new();
+        if max_len <= 4 {
+            scaled.add_core_bounded::<false>(unit_scaled, 0);
+            let mut i = 0usize;
+            while i < max_len && i < n {
+                let v = self.inline[i];
+                if v.abs() >= Self::TINY_SCALE_CUTOFF {
+                    scaled.add_core_bounded::<false>(v * 0.25, i + 1);
+                } else if v != 0.0 {
+                    tiny_acc.add_core_bounded::<false>(v, i);
+                }
+                i += 1;
+            }
+            let tiny = tiny_acc.finish_shewchuk_core(max_len);
+            if tiny > 0.0 {
+                scaled.add_core_bounded::<false>(Self::STICKY_SCALED, max_len + 1);
+            } else if tiny < 0.0 {
+                scaled.add_core_bounded::<false>(-Self::STICKY_SCALED, max_len + 1);
+            }
+            let r = scaled.finish_shewchuk_core(max_len + 2);
+            return if r >= Self::SPLIT_2P1022 {
+                f64::INFINITY
+            } else if r <= -Self::SPLIT_2P1022 {
+                f64::NEG_INFINITY
+            } else {
+                r * 4.0
+            };
+        }
+        scaled.add_core_bounded::<false>(unit_scaled, usize::MAX);
         for i in 0..self.len {
             let v = self.get(i);
             if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                scaled.add(v * 0.25);
+                scaled.add_core_bounded::<false>(v * 0.25, usize::MAX);
             } else if v != 0.0 {
-                tiny_acc.add(v);
+                tiny_acc.add_core_bounded::<false>(v, usize::MAX);
             }
         }
-        let tiny = tiny_acc.finish();
+        let tiny = tiny_acc.finish_shewchuk_core(usize::MAX);
         if tiny > 0.0 {
-            scaled.add(Self::STICKY_SCALED);
+            scaled.add_core_bounded::<false>(Self::STICKY_SCALED, usize::MAX);
         } else if tiny < 0.0 {
-            scaled.add(-Self::STICKY_SCALED);
+            scaled.add_core_bounded::<false>(-Self::STICKY_SCALED, usize::MAX);
         }
-        let r = scaled.finish();
+        let r = scaled.finish_shewchuk_core(usize::MAX);
         if r >= Self::SPLIT_2P1022 {
             f64::INFINITY
         } else if r <= -Self::SPLIT_2P1022 {
@@ -331,8 +391,13 @@ impl ExactSum {
             return self.non_finite;
         }
         if self.overflow_units != 0 {
-            return self.finish_overflow();
+            return self.finish_overflow_bounded(max_len);
         }
+        self.finish_shewchuk_core(max_len)
+    }
+
+    #[inline]
+    fn finish_shewchuk_core(&self, max_len: usize) -> f64 {
         let mut n = if self.len < max_len { self.len } else { max_len };
         if max_len == 0 || n == 0 {
             return 0.0;
