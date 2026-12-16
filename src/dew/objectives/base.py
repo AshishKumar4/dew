@@ -988,6 +988,30 @@ _ruled = contracted("test_a_ruled_loss_holds_every_order")(
 (`dew.nn.derivatives.surrogate`), the loss's own derivative replaced by a learning rule's."""
 
 
+class _Weakly:
+    """`function` bound to `owner`, held weakly, called as the bound method is: a function a JIT's argument
+    tree carries (a `Partial`'s, static in the tree's structure), which every cache keyed by that structure
+    holds (JAX's own, process-wide; a kept start's programs, `dew.training.distributed.StartBuild.programs`),
+    so it keeps no released owner alive, nor what the owner holds (an objective's programs and their
+    executables). Equal, while its owner lives, to one of the same function over the same owner, as the bound
+    method is; one whose owner is gone equal to none."""
+
+    __slots__ = ("_function", "_identity", "_owner")
+
+    def __init__(self, owner: object, function: Callable) -> None:
+        self._owner, self._function, self._identity = weakref.ref(owner), function, id(owner)
+
+    def __call__(self, *args, **kwargs):
+        return self._function(self._owner(), *args, **kwargs)
+
+    def __eq__(self, other: object) -> bool:
+        return (isinstance(other, _Weakly) and self._function is other._function
+                and (owner := self._owner()) is not None and owner is other._owner())
+
+    def __hash__(self) -> int:
+        return hash((self._identity, self._function))
+
+
 class Objective(ABC, Generic[Loss, Effects]):
     """Defines what is learned: the parameters, the loss and what evaluation produces."""
 
@@ -1398,10 +1422,14 @@ class Objective(ABC, Generic[Loss, Effects]):
         This property is the one place where held variables enter that JIT as
         data. `Partial` is a pytree whose bound arguments are its children, so
         they arrive as JIT arguments however deeply `init` nests its own
-        compilation, and the call always goes through the public `init`.
+        compilation, and the call always goes through the public `init`. Its
+        function holds the objective weakly (`_Weakly`): the tree's structure
+        keys caches that outlive a fit, which a bound method would keep the
+        objective alive through, its programs and their executables with it.
         """
         held = self.held_variables()
-        return Partial(self._drawn) if held is None else Partial(self._drawn, variables=held)
+        drawn = _Weakly(self, type(self)._drawn)
+        return Partial(drawn) if held is None else Partial(drawn, variables=held)
 
     def _drawn(self, key: jax.Array, variables: Variables | None = None) -> Variables:
         """`init` within a fresh draw (`dew.objectives.drawn.fresh_draw`): its forward runs for the variables
