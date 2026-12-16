@@ -1436,6 +1436,7 @@ class CausalSelfAttention(nn.Module):
     def _windows_closed(self, held, keys, append, turn) -> tuple[jax.Array, jax.Array, jax.Array]:
         """The cache's window keys and first slots with each window the call's keys close written
         (`cached_windows`), and its slots' documents' first slots `[B, T]` (`document_starts`)."""
+        assert self.qsa is not None
         starts = document_starts(append.store.read_slots(DOCUMENTS))
         slots = append.positions
         written = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
@@ -1450,6 +1451,7 @@ class CausalSelfAttention(nn.Module):
         their slots, their count its reads (`_attended`), the decode route's over them (Mosaic GPU's
         FlashDecode split where it runs), so neither its selection nor its attention passes over the
         cache's capacity."""
+        assert self.qsa is not None
         place = append.positions[:, 0]
         start = jnp.take_along_axis(starts, jnp.maximum(place, 0)[:, None], axis=1)[:, 0]
         slots, count = decode_slots(self.qsa, query, windows, firsts, start, place, self.indexer)

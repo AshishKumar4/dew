@@ -4,6 +4,7 @@ their full forwards."""
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
 from serving_support import Served, assert_served_as_exact
 from test_causal_transformer import decoded_against_full, tiny as decoder
@@ -131,7 +132,8 @@ def test_a_qsa_decode_step_reads_no_product_over_its_caches_capacity():
 
     traced = jax.make_jaxpr(step)(params, cache, ids)
     products = [tuple(var.aval.shape) for eq in programs.equations(traced.jaxpr)
-                if eq.primitive is jax.lax.dot_general_p for var in eq.invars]
+                if eq.primitive is jax.lax.dot_general_p for var in eq.invars
+                if isinstance(var.aval, ShapedArray)]
     assert products and not [shape for shape in products if capacity in shape], products
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
