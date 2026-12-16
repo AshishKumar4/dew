@@ -525,7 +525,8 @@ class SavedRun:
         variables = without(stored["variables"], self.unread)
         averages = (without(stored["ema"], self.unread) if self._averaged(ema, stored) and stored.get("ema")
                     else None)
-        return self.objective.model_tree(variables if averages is None else merge(variables, averages))
+        return self._as_built(self.objective.model_tree(variables if averages is None
+                                                        else merge(variables, averages)))
 
     def placement(self, *, mesh: MeshSpec | Mesh | None = None, layout: Layout | None = None
                   ) -> HostPlacement:
@@ -559,7 +560,19 @@ class SavedRun:
             variables = checkpoints.variables(
                 step=self.step, ema=False if objective.ema_is_reference else ema, mesh=mesh, layout=layout,
                 param_dtype=param_dtype, parameter_roots=parameter_roots, unread=self.unread, on_host=on_host)
-        return objective.model_tree(variables)
+        return self._as_built(objective.model_tree(variables))
+
+    def _as_built(self, tree: Variables) -> Variables:
+        """`tree`, the model's variables as the step holds them, under the names the run's model gives them
+        (`checkpoints._legacy.named_as`): a step an earlier Dew wrote holds a loop memory's tables under
+        their earlier names, which its placed read and its host read alike hand back under the model's own,
+        as its resume restores them (row 17204); the model's shapes traced only for such a step."""
+        from dew.checkpoints._legacy import holds_legacy, named_as
+
+        if not holds_legacy(tree):
+            return tree
+        built = self.objective.model_tree(jax.eval_shape(self.objective.init, jax.random.key(0)))
+        return named_as(tree, built)
 
     @property
     def unread(self) -> tuple[tuple[str, ...], ...]:

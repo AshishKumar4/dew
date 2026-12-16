@@ -35,6 +35,14 @@ def legacy_renames(template, stored) -> dict[tuple[str, ...], dict[str, str]]:
             if (renamed := legacy_tables(names, held.get(path, set())))}
 
 
+def holds_legacy(tree) -> bool:
+    """Whether `tree` (a step's tree, or Orbax's metadata of it) holds a leaf under an earlier Dew's name
+    (`pass_rules.legacy_named`): the one cheap check before a reader derives its renames."""
+    from dew.nn.pass_rules import legacy_named
+
+    return any(legacy_named(str(names[-1])) for names in ocp.tree.to_flat_dict(tree))
+
+
 def rekeyed(tree, renames: Renames, path: tuple[str, ...] = ()):
     """`tree` with each mapping at a path `renames` names keyed as it says there, every other node and leaf
     as it is."""
@@ -58,6 +66,25 @@ def rekeyed_fields(fields: dict, renames: Renames) -> dict:
     renamed = {path[0] for path in renames}
     return {name: rekeyed(tree, renames, (name,)) if name in renamed else tree
             for name, tree in fields.items()}
+
+
+def named_as(tree, template):
+    """`tree`, read as a step holds it, under the names `template` (the run's model's tree, its shapes)
+    gives each leaf an earlier Dew wrote under another (`legacy_renames`), every other as it is, and without
+    those no table of the model reads (a shortcut's jump rows), which a resume's template asks none of: a
+    saved model's read named as a resume names it (row 17204)."""
+    return _unread_dropped(rekeyed(tree, inverse(legacy_renames(template, tree))))
+
+
+def _unread_dropped(tree):
+    """`tree` without each mapping's entries still under an earlier Dew's names (`named_as`)."""
+    from dew.nn.pass_rules import legacy_named
+
+    if not isinstance(tree, Mapping):
+        return tree
+    held = {key: _unread_dropped(value) for key, value in tree.items()
+            if not (isinstance(key, str) and legacy_named(key))}
+    return FrozenDict(held) if isinstance(tree, FrozenDict) else held
 
 
 def inverse(renames: Renames) -> dict[tuple[str, ...], dict[str, str]]:

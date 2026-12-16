@@ -416,6 +416,11 @@ def legacy_tables(names: Collection[str], stored: Collection[str]) -> dict[str, 
     return legacy
 
 
+def legacy_named(name: str) -> bool:
+    """Whether `name` is a memory table's under the names an earlier Dew gave them (`legacy_tables`)."""
+    return re.fullmatch(rf"(?:{'|'.join(_LEGACY.values())})_\d+(?:_\d+)?", name) is not None
+
+
 def _memory_logits(rows, inverse, weights, query, bias):
     """Each lane's normalized rows' logit against its `query`, `rows` the lanes `[h, ..., d]` in at least fp32
     and `inverse` their inverse RMS `[h, ..., 1]` (`_rows_and_inverse`), which scales the product's sums."""

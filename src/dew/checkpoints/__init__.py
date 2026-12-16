@@ -90,7 +90,7 @@ from dew.checkpoints import _host
 from dew.checkpoints._handlers import CODEC, ORDERED_DIRECTORIES, CompressionSpec, _handler
 from dew.checkpoints._integrity import _digest
 from dew.checkpoints._laid import NOT_LAID, Envelope as Envelope, _Laid, _Snapshot
-from dew.checkpoints._legacy import inverse, legacy_renames, rekeyed_fields
+from dew.checkpoints._legacy import inverse, legacy_renames, rekeyed, rekeyed_fields
 from dew.checkpoints._packed import _stored, _stored_template, _unstored
 from dew.checkpoints._payloads import (
     _NEEDS,
@@ -1669,6 +1669,10 @@ class Checkpoints:
                 # A collection's records' digests asked in the shapes its store holds (`_stored_template`).
                 template = (None if templates is None or name not in templates
                             else _stored_template(templates[name], stored))
+                # A collection an earlier Dew wrote under other names (a loop memory's tables), asked under
+                # those and handed back under the template's (row 17203).
+                renames = {} if template is None else legacy_renames(template, stored)
+                template = rekeyed(template, renames)
                 # A template may ask for part of the collection, as a bank reader does
                 # one layer of a frozen base; the part is read through the same partial
                 # restore a step's own leaves take, and only a whole read can check the
@@ -1699,7 +1703,7 @@ class Checkpoints:
                 if template is not None and not on_host:
                     # A stored collection holds no key.
                     tree = _placed(tree, template, {})
-                values[name] = tree
+                values[name] = rekeyed(tree, inverse(renames))
         return values
 
     def profile_steps(self) -> list[int]:
