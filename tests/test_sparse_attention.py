@@ -475,10 +475,12 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     assert "indexer_scores" not in triton_kernels(lowered) and formed(lowered)
     on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
     assert "indexer_scores" not in triton_kernels(on_t4)
-    heads = (jax.ShapeDtypeStruct((2, length, 8, 64), jnp.bfloat16),
-             jax.ShapeDtypeStruct((2, length // 4, 64), jnp.bfloat16))
+    def heads(rows):
+        return (jax.ShapeDtypeStruct((rows, length, 8, 64), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, length // 4, 64), jnp.bfloat16))
+
     assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
-                               TRITON_TARGET) == ([1, 1], [1])
+                               TRITON_TARGET) == ([1, 1], [1, 1])
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
