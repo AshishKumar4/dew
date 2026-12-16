@@ -1954,8 +1954,9 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
     so the launch lowers to the jaxpr and mesh its program's call does and the program reads its kernels'
     lowerings back (`kept_lowerings.PallasLowerings` keys both); a map staged on no concrete mesh
     (`jax.shard_map` under a compile point with no `jax.set_mesh` around it) holding every such axis
-    manual, its abstract mesh's shape over compile-only GPUs of the certifying target, its axes held
-    manual as the map's call holds them; else a mesh of its own on `device`."""
+    manual, its abstract mesh over compile-only GPUs of `device`'s own kind and multiprocessors as a
+    lowering worker stands for them (`lowering_workers.Placement`), each axis of its own type but those
+    the map holds manual, which the call's map makes so; else a mesh of its own on `device`."""
     from jax._src import mesh as mesh_lib
 
     placed = mesh_lib.get_concrete_mesh()
@@ -1966,8 +1967,14 @@ def _certifying_placement(device) -> tuple[jax.sharding.Mesh, frozenset]:
         return placed, manual
     if (placed.empty and manual and not held.empty
             and all(size == 1 or name in manual for name, size in held.shape.items())):
-        devices = generation.compile_only_gpus(generation.gpu_target().generation, held.size)
-        return jax.sharding.Mesh(np.asarray(devices).reshape(held.axis_sizes), held.axis_names), manual
+        from dew.nn.kernels.templates.lowering_workers import Placement
+
+        stood = Placement.of((jax.sharding.Mesh([device], ("launch",)), frozenset()))
+        types = tuple(jax.sharding.AxisType.Auto if kind == jax.sharding.AxisType.Manual else kind
+                      for kind in held.axis_types)
+        return dataclasses.replace(stood, ids=tuple(range(held.size)), shape=tuple(held.axis_sizes),
+                                   axis_names=tuple(held.axis_names), axis_types=types,
+                                   manual=manual).mesh(), manual
     return jax.sharding.Mesh([device], ("launch",)), frozenset()
 
 

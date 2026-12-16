@@ -1299,7 +1299,7 @@ def exact_products_over_a_scalar(x, scale, *matrices):
 
 
 @pytest.mark.parametrize("placed", ["set mesh", "map alone"])
-def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
+def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed, monkeypatch):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
     compile-only B300s (a router's, `moe.Router.counted`), lowered at the compile point (`dew.jit`) as a
@@ -1316,7 +1316,26 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
 
     import dew
     from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.kernels.templates import kept_lowerings
     from dew.training import MeshSpec
+
+    # Each kernel a lowering worker made, by its key, and each key this process read a kernel under.
+    made: list[str] = []
+    read: set[str] = set()
+    received, lookup = kept_lowerings.received, kept_lowerings.PallasLowerings.lookup
+
+    def receiving(kernels):
+        made.extend(each.key for each in kernels)
+        return received(kernels)
+
+    def looking(self, request):
+        artifact = lookup(self, request)
+        if artifact is not None:
+            read.add(kept_lowerings.lowering_key(request, self.identity(request.name)))
+        return artifact
+
+    monkeypatch.setattr(kept_lowerings, "received", receiving)
+    monkeypatch.setattr(kept_lowerings.PallasLowerings, "lookup", looking)
 
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
     whole = NamedSharding(mesh, P())
@@ -1335,12 +1354,11 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
                               out_specs=P("fsdp"))).lower(*typed)
     assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
     # Each launch past the block's first few (a later region's scalar epilogue's among them) shipped, its
-    # recipe pickled, lowered by a worker and read back by the process under its own key: none raised, none
-    # fell back to the process's own thread, none lowered again here.
-    shipped = told["workers/shipped"]
-    assert shipped and not told["workers/unshipped"] and not told["workers/failed"], told
-    assert told["workers/lowered"] >= shipped and told["lowerings/hit"] >= shipped, told
-    assert not told["lowerings/unshared"], told
+    # recipe pickled, lowered by a worker, and each kernel it made read back by the process under that
+    # kernel's own key: none raised, none unkeyed, none fell back to the process's own thread.
+    assert told["workers/shipped"] and not told["workers/unshipped"] and not told["workers/failed"], told
+    assert not (told["workers/unkeyed"] or told["lowerings/unkeyed"] or told["lowerings/unshared"]), told
+    assert made and set(made) <= read, (made, read)
 
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])
