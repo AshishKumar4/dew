@@ -82,6 +82,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -1085,7 +1086,7 @@ class Widened(NamedTuple):
 
 
 def _cast_from(jaxpr) -> int | None:
-    """The input `jaxpr`'s one output is cast from alone, each cast exact (`gemm.widens_exactly`: bf16 or fp16
+    """The input `jaxpr`'s one output is cast from alone, each cast exact (`dtype_lossless_in`: bf16 or fp16
     into fp32), by its place among the inputs: its value unchanged, only its dtype wider. None where the
     output is computed, or cast from an input of fewer than 16 bits (an 8-bit float's products scaled
     launches of their own take) or of its own dtype."""
@@ -1093,7 +1094,7 @@ def _cast_from(jaxpr) -> int | None:
     if len(jaxpr.outvars) != 1 or not isinstance(var := jaxpr.outvars[0], jax_core.Var):
         return None
     while (eqn := made.get(var)) is not None:
-        if eqn.primitive is not jax.lax.convert_element_type_p or not gemm.widens_exactly(
+        if eqn.primitive is not jax.lax.convert_element_type_p or not dtype_lossless_in(
                 programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
             return None
         var = eqn.invars[0]
