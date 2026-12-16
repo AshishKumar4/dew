@@ -29,6 +29,53 @@ def test_a_program_kept_for_one_device_runs_on_no_other(tmp_path):
             assert (costs.totals["deserialized_seconds"] > 0) == (device == first)
 
 
+def test_two_lowerings_of_one_text_reading_other_arguments_or_typing_other_results_are_two_programs():
+    """JAX prunes an argument a program never reads, so `x * 2` and `y * 2` of `(x, y)` lower to one text
+    over one arguments' types, as do a weak-typed result (`1.0`) and a strong one (`jnp.float32(1.0)`):
+    each pair is two programs to every match within a process (`program_key`) and across them
+    (`program_digest`), so a block compiling programs once (`compiling.compiled_once`) hands each its own
+    executable, which answers its own sum and its own type, never the other's."""
+    from dew.nn.kernels.options import program_digest, program_key, text_digest
+    from dew.nn.kernels.templates import compiling
+
+    x, y = jnp.arange(4.0), jnp.arange(4.0) + 10.0
+    pairs = [((jax.jit(lambda a, b: a * 2.0).lower(x, y), jax.jit(lambda a, b: b * 2.0).lower(x, y)), (x, y)),
+             ((jax.jit(lambda: 1.0).lower(), jax.jit(lambda: jnp.float32(1.0)).lower()), ())]
+    for (first, second), args in pairs:
+        assert text_digest(first) == text_digest(second), "the texts differ: the premise fails"
+        assert program_key(first) != program_key(second)
+        assert program_digest(first) != program_digest(second)
+        with compiling.compiled_once():
+            compiling.xla_compiled(first, None)
+            handed = compiling.xla_compiled(second, None)(*args)
+        own = second.compile()(*args)
+        np.testing.assert_array_equal(np.asarray(handed), np.asarray(own))
+        assert jax.typeof(handed) == jax.typeof(own)
+
+
+def test_two_traces_computing_one_host_table_are_one_program_and_another_tables_another():
+    """A step computing a NumPy table as it traces holds it as a constant JAX hoists (`options.constants`),
+    a new array each trace: two traces of it are one program within a process (`program_key`), so a
+    relowered step takes the executable its first lowering compiled, while a table of other content is
+    another program, which a block compiling programs once (`compiling.compiled_once`) compiles apart."""
+    from dew.nn.kernels.options import constants, program_key
+    from dew.nn.kernels.templates import compiling
+
+    def step(x, scale):
+        positions = np.arange(64, dtype=np.float32)[:, None] * np.arange(32, dtype=np.float32)[None, :]
+        return x @ np.cos(positions / scale)
+
+    x = jnp.ones((8, 64))
+    first, again, other = (jax.jit(lambda a, scale=scale: step(a, scale)).lower(x) for scale in (64, 64, 32))
+    assert [len(constants(each)) for each in (first, again, other)] == [1, 1, 1], "no table hoisted"
+    assert program_key(first) == program_key(again)
+    assert program_key(first) != program_key(other)
+    with compiling.compiled_once():
+        assert compiling.xla_compiled(again, None) is compiling.xla_compiled(first, None)
+        handed = compiling.xla_compiled(other, None)(x)
+    np.testing.assert_array_equal(np.asarray(handed), np.asarray(other.compile()(x)))
+
+
 def test_two_lowerings_of_one_text_over_other_constants_are_two_programs():
     """A program closing over an array lowers it as a constant JAX hoists to an argument
     (`options.constants`), its text the same over any array of that shape and dtype: two such lowerings are
