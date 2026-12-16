@@ -882,11 +882,6 @@ def test_a_grain_step_reading_its_rows_before_a_window_shuffle_and_a_take_is_nev
     assert widths == [8] * 5, widths
 
 
-def indices(stream, count: int) -> list[list[int]]:
-    """The rows (by index) of `stream`'s next `count` steps."""
-    return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
-
-
 def materialized(dataset):
     """A Grain step of its own that holds its rows in memory, indexed, however they reach it."""
     import grain.python as pygrain

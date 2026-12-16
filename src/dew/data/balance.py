@@ -21,7 +21,7 @@ import dataclasses
 import functools
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -248,7 +248,7 @@ class Delivered[Item](IndexedRows[Item]):
 
     def _batch(self, slot: int) -> int:
         """The place among the rows' batches of the batch delivered `slot`th."""
-        return int(cast(int, self._order[slot]))
+        return int(np.asarray(self._order[slot]))
 
     def __len__(self) -> int:
         if self._slots is not None:

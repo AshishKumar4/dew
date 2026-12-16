@@ -38,7 +38,7 @@ import numpy as np
 
 from dew._records import integer, record, strings
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, Batch, Draws
-from dew.data import shards as passes
+from dew.data import balance as balancing, shards as passes
 from dew.data.analysis import (
     _LOCAL,
     _VIEWS,
@@ -61,7 +61,6 @@ from dew.data.analysis import (
     position_span,
     reach as order_reach,
 )
-from dew.data import balance as balancing
 from dew.data.cache import _Mapped
 from dew.data.completion import (
     BATCHES,
