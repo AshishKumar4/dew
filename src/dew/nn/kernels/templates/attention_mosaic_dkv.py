@@ -1082,17 +1082,16 @@ def _dkv_launch(query, key, value, dout, peak, total, anchor, delta, key_index, 
         return _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index, spans,
                             score_params, drop, scaled, walk=at, shares=shares, name=col)
 
-    def by_output(*, keys: bool) -> _Backward:
-        family = placed.by_output(walk.program.family, keys=keys)
-        return dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=family))
-
     widths = (query.shape[-1], value.shape[-1])
     if not walk.program.tiles.outputs:
         return column_launches(walk.program.tiles.columns, widths, name, launched)
-    # Apart by output (`BackwardTiles.outputs`): dK's pass, its hook gradients and key sums its, then dV's.
+    # Apart by output (`BackwardTiles.outputs`): its passes as every price reads them (`placed.launch_walks`),
+    # dK's with its hook gradients and key sums, then dV's.
     whole = tuple((0, width) for width in widths)
-    keyed = launched(whole, f"{name}_keys", by_output(keys=True))
-    valued = launched(whole, f"{name}_values", by_output(keys=False))
+    passes = (dataclasses.replace(walk, program=dataclasses.replace(walk.program, family=each))
+              for each in placed.launch_walks(walk.program.family, apart=True))
+    keyed, valued = (launched(whole, f"{name}_{output}", each)
+                     for each, output in zip(passes, ("keys", "values"), strict=True))
     return keyed[0], valued[1], *keyed[2:]
 
 
