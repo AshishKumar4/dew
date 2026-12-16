@@ -445,6 +445,42 @@ def test_a_read_bounded_in_examples_counts_each_once_its_every_row_is_given_past
     assert consumed == len(LENGTHS), consumed
 
 
+def test_a_position_its_read_held_no_split_rows_counts_in_is_refused_naming_the_completion_rule():
+    """A read bounded in examples, split past its bound and shuffled, whose plan states how it holds each
+    count until its example's every row is drawn (`rules.completion`): a position saved by a read that held
+    none, whose plan named no such rule, is refused naming it, not restored into iterators it saved no
+    state of."""
+    from dew.data.completion import SPLIT_ROWS
+    from dew.data.plan import PlanChanged
+
+    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(LENGTHS)]
+    chain = (Pipeline(Memory(documents)).pack(8, fields=("id",)).flat_map(Split()).shuffle(3, window=8)
+             .batch(4))
+    data = compile(chain, read="streamed", loading=READ, examples=len(LENGTHS))
+    with contextlib.closing(data.train(DataPartition())) as saving:
+        assert len(list(itertools.islice(saving, 2))) == 2
+        state = json.loads(saving.get_state())
+    found = []
+
+    def unruled(value):
+        if isinstance(value, dict):
+            rules = value.get("rules")
+            if isinstance(rules, dict) and rules.get("completion") == SPLIT_ROWS:
+                found.append(rules)
+                value = {**value, "rules": {name: rule for name, rule in rules.items()
+                                            if name != "completion"}}
+            return {name: unruled(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [unruled(held) for held in value]
+        return value
+
+    earlier = json.dumps(unruled(state)).encode()
+    assert len(found) == 1, found
+    with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
+        resumed.set_state(earlier)
+    assert "rules.completion" in refused.value.differs, refused.value.differs
+
+
 def test_a_run_counting_its_passes_counts_none_through_a_balanced_batch_after_its_pack():
     """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts none through
     a batch whose balance deals its packed windows out of their order, as through a shuffle after its pack:

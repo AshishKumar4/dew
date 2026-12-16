@@ -65,6 +65,13 @@ def cuts(stages: Sequence[Stage]) -> bool:
                for stage in stages)
 
 
+SPLIT_ROWS = "split-rows"
+"""How a reorder after a step making several rows of one (`splits`) gives the examples a read counts: each
+count held until its example's every row is drawn (`dew.data.lowering._completes`). Recorded in the plan of
+a read whose counts a reorder holds past such a step and no layout (docs/design/data.md, the rules), so a
+position saved where such a read held none is refused, not restored into iterators it holds no state of."""
+
+
 def splits(stages: Sequence[Stage]) -> bool:
     """Whether `stages` may make several rows of one, its count carried to the last of them (`CONSUMED`): an
     expansion (`FlatMap`), a batched step whose rows replace its records' (`Batched.same_rows` False), a host

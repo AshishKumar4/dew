@@ -61,7 +61,7 @@ from dew.data.analysis import (
     position_span,
 )
 from dew.data.cache import _Mapped
-from dew.data.completion import Completed, Numbered, cuts, reach, released, reorders, splits
+from dew.data.completion import SPLIT_ROWS, Completed, Numbered, cuts, reach, released, reorders, splits
 from dew.data.concurrent import Concurrently, Made, Pool, absl_flags_parsed, started_worker
 from dew.data.dataset import (
     SHARED_BYTES,
@@ -1206,8 +1206,9 @@ class _Build:
         (`dew.data.elastic_order.DEALING`), how a phase continues a corpus an earlier phase read out of
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
-        (`dew.data.handoff.EXPANDED_DRAWS`) and how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`); only those the read uses. A plan records them
+        (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
+        (`dew.data.pipeline.WorkBalance.DEALING`) and how a reorder past a step splitting its rows holds
+        their counts (`dew.data.completion.SPLIT_ROWS`); only those the read uses. A plan records them
         (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
@@ -1224,13 +1225,18 @@ class _Build:
         drawn = self.in_order and draws_after_expansion(pipeline)[1]
         balanced = self.training and any(isinstance(stage, BatchStage) and stage.balance is not None
                                          for chain in chains(pipeline) for stage in chain.stages)
+        # A reorder holding its counts past a step that splits its rows, and no layout (`_completes`).
+        held = self.training and self.counting(pipeline) and any(
+            _completes(pipeline, at, True) and not cuts(_written(pipeline.source, pipeline.stages[:at]))
+            for at, stage in enumerate(pipeline.stages) if reorders((stage,)))
         return {"identity": IDENTITY, **({"shuffle": self.SHUFFLE} if shuffled else {}),
                 **({"mix": MIX} if mixed else {}), **({"dealing": DEALING} if self.in_order else {}),
                 **({"phases": self.DRAWN} if self.skipped else {}),
                 **({"batched": BatchedGroups.REFUSALS} if batched else {}),
                 **({"best_fit": Pack.RANKING} if ranked else {}),
                 **({"expanded_draws": EXPANDED_DRAWS} if drawn else {}),
-                **({"balance": WorkBalance.DEALING} if balanced else {})}
+                **({"balance": WorkBalance.DEALING} if balanced else {}),
+                **({"completion": SPLIT_ROWS} if held else {})}
 
     def accepted(self, parent: pygrain.IterDataset, name: str, label: str, **counter: Unpack[_Counter]
                  ) -> Accepted:
