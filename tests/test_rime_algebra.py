@@ -601,8 +601,16 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_zero_stage_chain():
     target = setting.target("sm90")
     zero_stage_chain = _rime.Chain(exposed=1.0, stages=0, copies=0.0, copy_bytes=0.0)
     leaves_clean = {
-        0: {"shape": [64], "dtype": "float32", "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0)},
-        1: {"shape": [64], "dtype": "float32", "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0)},
+        0: {
+            "shape": [64],
+            "dtype": "float32",
+            "outside_work": _rime.Work(operations=1024.0, device_bytes=4096.0),
+        },
+        1: {
+            "shape": [64],
+            "dtype": "float32",
+            "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0),
+        },
     }
     leaves_chained = {
         0: {
