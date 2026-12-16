@@ -1475,11 +1475,11 @@ class Checkpoints:
             _landed_in_place(persistent, state_tree)
 
     def _submit(self, persistent: ocp.CheckpointManager, step: int, payloads: Mapping[str, object],
-                scores: Mapping[str, float], custom: dict[str, object], held_apart: bool) -> None:
+                scores: Mapping[str, float], custom: Mapping[str, object], held_apart: bool) -> None:
         """Hand Orbax step `step`'s `payloads` to write, its `scores` and `custom` metadata beside them."""
         persistent.save(step, args=ocp.args.Composite(**{
             name: ocp.args.PyTreeSave(tree, save_args=save_args(tree, held_apart))
-            for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=custom)
+            for name, tree in payloads.items()}), metrics=scores, force=True, custom_metadata=dict(custom))
 
     @contextlib.contextmanager
     def _storage(self) -> Iterator[None]:
