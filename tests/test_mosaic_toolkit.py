@@ -17,6 +17,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 from kernel_compile import gate_generations, lowered_for, stated_outputs
 from reference_error import ahead_arm, equations
 
+from dew._rime import facts as cost, op_work as operation_work
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, targets, tuning
 from dew.nn.kernels.templates import (
@@ -1954,7 +1955,7 @@ def test_a_split_exponential_moves_columns_onto_the_lanes_within_a_16_bit_roundi
     mix)."""
     from reference_error import assert_within_roundings
 
-    from dew.nn.kernels.templates import cost, exponentials, operation_work
+    from dew.nn.kernels.templates import exponentials
 
     split = jax.jit(functools.partial(exponentials.exp2_split, emulated=64))
     for dtype, lowest in ((jnp.float16, -14), (jnp.bfloat16, -126)):
@@ -2179,8 +2180,6 @@ def _counted(kernel, target: str, **settings):
     """`kernel`'s body as the counter counts a launch's (`emission.emitted`) on `target`, in a kernel's
     forms (so its controls are priced as its architecture lowers them): each role's work."""
     from jax.extend import core as jcore
-
-    from dew.nn.kernels.templates import emission, operation_work
 
     closed = jax.make_jaxpr(kernel)()
     (body,) = [inner for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS
@@ -2465,8 +2464,7 @@ def test_a_persistent_tiles_finish_is_counted_once_whether_it_walks_the_tile_or_
     an inactive tile finished from a walk of no steps), is one arm of one conditional: an H100 count takes
     the costlier arm, its store of one 128-element fp32 row, once a tile (row 16687: two `when`s, each
     storing, counted both)."""
-    from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission, mosaic_sm90, persistent
+    from dew.nn.kernels.templates import mosaic_sm90, persistent
 
     family, tiles = mosaic_sm90.WGMMA, 4
 

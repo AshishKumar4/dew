@@ -27,21 +27,13 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew._devices import deterministic_ops_requested
+from dew._rime import facts as cost
+from dew._rime.facts import Stated
 from dew.nn import derivative_kinds, derivatives, precision
 from dew.nn.kernels import generation, launches, recurrence_algebra as algebra, targets, tuning
 from dew.nn.kernels.chunked_launch import Forked, zero_padded
-from dew.nn.kernels.templates import (
-    base,
-    cost,
-    emission,
-    mosaic,
-    report,
-    resources,
-    scan as block_scan,
-    swizzling,
-)
+from dew.nn.kernels.templates import base, emission, mosaic, report, resources, scan as block_scan, swizzling
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.cost import Stated
 from dew.nn.kernels.templates.recurrence import mainloop
 
 RESET_WIDTH = 32

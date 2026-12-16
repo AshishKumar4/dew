@@ -189,7 +189,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
     """Scheduled wave count and per-CTA output area for `tile` on `case`'s `pricing.gmm_walk` grid
     (group boundaries, clusters, splits, and swapped axes)."""
-    from dew.nn.kernels.templates import cost as unit_cost
+    from dew._rime import facts as unit_cost
     from dew.nn.kernels.templates.gemm import pricing
 
     target = case.call.target

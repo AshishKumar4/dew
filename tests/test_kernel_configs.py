@@ -1578,8 +1578,9 @@ def test_block_scaled_steps_charge_the_emitted_instruction_lengths(platform):
     from kernel_compile import _device, compiling_for
     from reference_error import assert_within_roundings
 
+    from dew._rime import facts as cost
     from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     with compiling_for(platform, _device(platform)):
         rates = cost.rates(generation.gpu_target(), device=False)

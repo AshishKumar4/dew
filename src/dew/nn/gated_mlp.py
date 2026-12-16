@@ -648,8 +648,8 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
     below the products
     apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused where
     `target` states no tensor rate, the hook untraced."""
+    from dew._rime import facts as cost
     from dew.nn.kernels import fused_gemm
-    from dew.nn.kernels.templates import cost
 
     if cost.rates(target, device=True).tensor is None:
         return _PairedPrice((None, None), fused=False)

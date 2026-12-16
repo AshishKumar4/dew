@@ -14,6 +14,7 @@ from jax.core import ShapedArray
 from reference_error import assert_as_exact, equations
 from test_attention_mosaic import _sd
 
+from dew._rime import facts as cost
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
@@ -22,7 +23,6 @@ from dew.nn.kernels.templates import (
     attention_mosaic,
     attention_mosaic_forward,
     bundles,
-    cost,
     emission,
     merged,
 )

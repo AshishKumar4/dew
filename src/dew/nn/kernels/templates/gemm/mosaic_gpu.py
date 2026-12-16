@@ -55,13 +55,13 @@ from jax import lax, numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     after_walk,
     axes,
     bodies,
     compiling,
-    cost as unit_cost,
     mosaic,
     mosaic_sm100,
     outputs,

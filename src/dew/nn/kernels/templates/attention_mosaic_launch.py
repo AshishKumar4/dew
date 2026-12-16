@@ -13,6 +13,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime.facts import estimate
 from dew.nn.kernels import generation, tuning
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
@@ -64,7 +65,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters, staged_prologue_for
 from dew.nn.kernels.templates.attention_mosaic_scores import launch_grid
 from dew.nn.kernels.templates.attention_mosaic_trig import prologue_out_widths
-from dew.nn.kernels.templates.cost import estimate
 from dew.nn.kernels.templates.ring_family import RingFamily
 
 
