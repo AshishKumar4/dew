@@ -454,9 +454,10 @@ def test_a_counts_last_pass_reports_its_reads_past_the_passes_it_skips(window):
 
 MEMORIES = {"pass reads": lambda: Loop(3, step_norm=False,
                                        rule=ResidualReads(1, PassReads(3), memory_lanes=2)),
-            "messages, one later pass": lambda: Loop(2, messages=CrossPass(block_size=1, memory_lanes=2)),
-            "messages at a clock": lambda: Loop(4, messages=CrossPass(block_size=1, memory_lanes=2,
-                                                                      read_at=TimeReads(3)))}
+            "messages, one later pass": lambda: Loop(2, step_norm=False,
+                                                     messages=CrossPass(block_size=1, memory_lanes=2)),
+            "messages at a clock": lambda: Loop(4, step_norm=False, messages=CrossPass(
+                block_size=1, memory_lanes=2, read_at=TimeReads(3)))}
 """Loops a memory updates lanes the first pass leaves at zero in, by pass reads or passing messages."""
 
 
