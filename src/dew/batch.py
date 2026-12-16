@@ -286,12 +286,13 @@ def _per_token[Out](method: Callable[..., Out]) -> Callable[..., Out]:
     derivation (`xp` NumPy's) as it is."""
     @functools.wraps(method)
     def placed(self, segments, *args, **kwargs) -> Out:
-        if kwargs.get("xp", jnp) is np:
-            return method(self, segments, *args, **kwargs)
+        if kwargs.pop("xp", jnp) is np:
+            return method(self, segments, *args, xp=np, **kwargs)
         from dew.nn.sharding import inferred_like
 
+        # The forks themselves an argument, so their tables read on the automatic axes too.
         segments = jnp.asarray(segments, jnp.int32)
-        return inferred_like(functools.partial(method, self), segments)(segments, *args, **kwargs)
+        return inferred_like(method, segments)(self, segments, *args, **kwargs)
     return placed
 
 
