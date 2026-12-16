@@ -1328,7 +1328,8 @@ def narrow_products_over_a_scalar(x, scale, *matrices):
     return [jnp.einsum("sk,kn->sn", x, w, preferred_element_type=jnp.float32) / scale for w in matrices]
 
 
-@pytest.mark.parametrize("placed", ["set mesh", "map alone", "unchecked map", "nested map"])
+@pytest.mark.parametrize("placed", ["set mesh", "map alone", "map alone on fewer SMs", "unchecked map",
+                                    "nested map"])
 def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
     (`exact_products_over_a_scalar`, three matrices' widths) in a step's own map over the fsdp axis of two
@@ -1342,7 +1343,9 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     (`replay.as_mapped`): each shipped launch's recipe pickled, no raise, no fallback to the process's own
     thread; each kernel a worker lowered read back by the process under that kernel's own key, and each the
     process kept already read by the worker under the process's key. On the mesh set as JAX's concrete one,
-    or the map alone, or a map checking no variance (`check_vma=False`, which certification replays as its
+    or the map alone (on B300s of fewer multiprocessors than the canonical one's too, which the captured
+    launches' replay and the workers both lower over, never the generation's canonical GPU), or a map
+    checking no variance (`check_vma=False`, which certification replays as its
     call's trace recorded it), or one checking none within the fsdp map's check (bf16 projections reading the
     rows as the outer map holds them, varying over fsdp still, which certification seeds at its map's
     boundary, the launch traced under the call's own check), each of rows of its own (which one process
@@ -1355,9 +1358,11 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     from dew.nn.kernels.templates import kept_lowerings
     from dew.training import MeshSpec
 
-    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
+    fewer = {"multiprocessors": 144} if placed == "map alone on fewer SMs" else {}
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2, **fewer))
     whole = NamedSharding(mesh, P())
-    rows = {"set mesh": 128, "map alone": 192, "unchecked map": 256, "nested map": 320}[placed]
+    rows = {"set mesh": 128, "map alone": 192, "map alone on fewer SMs": 384, "unchecked map": 256,
+            "nested map": 320}[placed]
     nested = placed == "nested map"
     typed = (jax.ShapeDtypeStruct((2 * rows, 512) if nested else (2, rows, 512), jnp.bfloat16,
                                   sharding=NamedSharding(mesh, P("fsdp"))),
@@ -1369,7 +1374,8 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
     # (`report._certifying_placement`). `jax.set_mesh` sets the mesh as it is made: made within the block,
     # after `compiling_for`, whose exit would restore it past the block if made first.
-    around = contextlib.nullcontext if placed == "map alone" else functools.partial(jax.set_mesh, mesh)
+    around = (contextlib.nullcontext if placed.startswith("map alone")
+              else functools.partial(jax.set_mesh, mesh))
     with (compiling_for("sm103", mesh), around(),
           certifying_aside_afresh(mesh.devices.flat[0]) as told, generation.chosen(grouped_matmul="mosaic"),
           generation.routes() as found, kept_lowerings.watched() as ledger):
