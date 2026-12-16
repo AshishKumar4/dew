@@ -208,3 +208,31 @@ def test_an_expert_bank_splits_its_experts_over_fsdp_where_no_expert_axis_does(a
     mesh = jax.sharding.AbstractMesh(tuple(axes.values()), tuple(axes))
     spec = logical_spec(("exp", "embed", "mlp"), (experts, 64, 128), mesh=mesh)
     assert tuple(spec) + (None,) * (3 - len(spec)) == split, spec
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_per_shard_maps_side_operand_given_whole_takes_its_cotangent_whole_on_a_mixed_mesh():
+    """On a mesh of an Auto axis beside an Explicit one, a per-shard map (`sharding.on_shards`) splitting a
+    side operand's rows over the Explicit axis though it is given whole places it so first (`manual_map`),
+    and its cotangent leaves the map whole, as its type is: d(sum(x * side))/d(side) is `x` (a collapsed
+    norm's gradient over its tensor axis refused a cotangent split against its operand's replicated type)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.sharding import on_shards
+
+    mesh = jax.make_mesh((2, 2), ("data", TENSOR_AXIS), axis_types=(AxisType.Auto, AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    spec = P(None, TENSOR_AXIS)
+    x = jnp.arange(32, dtype=jnp.float32).reshape(2, 4, 4) / 7
+    side = jnp.linspace(-1, 1, 32, dtype=jnp.float32).reshape(2, 4, 4)
+
+    def loss(x, side):
+        return jnp.sum(on_shards(lambda x, side: x * side, spec, (x, side)))
+
+    with jax.set_mesh(mesh):
+        x = jax.device_put(x, NamedSharding(mesh, spec))
+        side = jax.device_put(side, NamedSharding(mesh, P()))
+        d_x, d_side = jax.jit(jax.grad(loss, argnums=(0, 1)))(x, side)
+    assert all(entry is None for entry in jax.typeof(d_side).sharding.spec), jax.typeof(d_side)
+    np.testing.assert_array_equal(np.asarray(d_side), np.asarray(x))
+    np.testing.assert_array_equal(np.asarray(d_x), np.asarray(side))
