@@ -714,6 +714,36 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
         assert [sorted(step) for step in indices(fresh, 3)] == whole[1:]
 
 
+def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows():
+    """A read of one corpus of 20 rows in two phases, batched by 8 under a two-step balance and a shuffle of
+    its batches, ramped from 4 records a step, its first phase one step long: over shuffles that deliver the
+    short batch, filled out with repeats of its own rows (`Filled`), among the first step's, the second phase
+    continues past the real rows the first trained alone, each of the others its own once in its first 20 -
+    4 rows, a repeat training no place (`_drawn_order`, row 17316: its twin of draws counted a repeat's
+    place trained, and the second phase skipped a row no phase had trained)."""
+    from dew.data.dataset import Ramp
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(13).integers(1, 9, 20)
+    corpus = Pipeline(Memory(rows(20, lengths)), name="docs")
+    for seed in range(6):
+        written = Pipeline(Phases((corpus, corpus), (1, None))).batch(8, balance=WorkBalance(steps=2))
+        data = compile(written.shuffle(seed), read="indexed", seed=0, loading=READ)
+        train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+        with contextlib.closing(train(DataPartition())) as stream:
+            first, *later = itertools.islice(stream, 4)
+
+        def real(batch):
+            valid = np.broadcast_to(np.asarray(batch.get(VALID_ROWS, True)), np.shape(batch["index"]))
+            return [index for index, kept in zip(np.asarray(batch["index"]).tolist(), valid.tolist(),
+                                                 strict=True) if kept]
+
+        trained = real(first)
+        continued = [index for batch in later for index in real(batch)][:20 - len(trained)]
+        assert sorted(trained + continued) == list(range(20)), (seed, trained, continued)
+
+
 def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
     """A ramped balanced read of 20 rows read once, restarted at the run's step 1 (`RampedStream.restarted`):
     its read reopens at its first row, so the run delivers every one of its 20 rows once past the 4 records

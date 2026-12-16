@@ -21,7 +21,7 @@ import dataclasses
 import functools
 import sys
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
 import grain.python as pygrain
@@ -226,16 +226,22 @@ class WorkBalancedRows[Item](Placed[Item]):
         return start + order[index - start]
 
 
+type Repeats = Literal["marked", "kept", "untrained"]
+"""How a filled batch's repeats stand among its items (`Filled`): the read's own rows each saying whether it
+is real (`VALID_ROWS`, "marked"), a repeat consuming nothing; a twin's rows, which deal as the read's do, as
+they are ("kept"); a twin's places, a repeat none ("untrained"), for a repeat trains no place of its
+corpus."""
+
+
 class Filled(IndexedRows[Batch]):
     """`rows` in batches of `size`, the short last one filled out with repeats of its own rows as the read
     fills a short batch (`dew.data.dataset.FilledBatch`, `dew.batch.padded_rows`), so each batch the stages
-    after the batch deliver holds `size` rows wherever they deliver it (`Delivered`). Where `marked`, the
-    read's own rows, each says whether it is real (`VALID_ROWS`), a repeat consuming nothing; a twin's items,
-    places or numbers, are repeated as they are."""
+    after the batch deliver holds `size` rows wherever they deliver it (`Delivered`), its repeats standing as
+    `repeats` says."""
 
-    def __init__(self, rows: pygrain.MapDataset, size: int, *, marked: bool):
+    def __init__(self, rows: pygrain.MapDataset, size: int, *, repeats: Repeats):
         super().__init__(rows)
-        self._rows, self._size, self._marked = rows, size, marked
+        self._rows, self._size, self._repeats = rows, size, repeats
         self._whole, self._tail = divmod(len(rows), size)
 
     def __len__(self) -> int:
@@ -247,7 +253,11 @@ class Filled(IndexedRows[Batch]):
         batch, place = divmod(local, self._size)
         held = self._size if batch < self._whole else self._tail
         row = self._rows[epoch * len(self._rows) + batch * self._size + place % held]
-        return row if not self._marked or row is None else marked(row, real=place < held)
+        if row is None or self._repeats == "kept":
+            return row
+        if self._repeats == "untrained":
+            return row if place < held else None
+        return marked(row, real=place < held)
 
 
 def marked(row: Batch, *, real: bool) -> Batch:
@@ -314,11 +324,13 @@ def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: 
 
 
 def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition,
-              size: int, *, counted: bool = True) -> tuple[pygrain.MapDataset, tuple[int, ...]]:
+              size: int, *, counted: bool = True, repeats: Repeats | None = None
+              ) -> tuple[pygrain.MapDataset, tuple[int, ...]]:
     """A global order's `rows` in the order the stages after its batch of `size` deliver them (`Delivered`),
     where a batch ramp's steps, which a balance deals, cut them (`DataPartition.ramp`): the places the stages
     that move its batches (`_MOVES`) draw over their numbers, a short last batch filled as the read fills one
-    (`Filled`, its rows marked where `counted`, the read's own), each rows' counts held where the stage holds
+    (`Filled`, its repeats as `repeats` says: marked where `counted`, the read's own rows, else kept), each
+    rows' counts held where the stage holds
     a batch's (`dew.data.completion`, a row at a time, over the batches a window draws; none where not
     `counted`); and the stages after the batch left to run, in their order: those that hold no place in it,
     and those that make each batch's payload (a map), which run on the batches the balance deals. With no
@@ -333,7 +345,8 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
     if len(rows) != sys.maxsize and len(rows) % size:
         # A short last batch dropped where the batch drops it, else filled as the read fills one.
         drop = pipeline.fixed_batch.drop_remainder
-        rows = rows[: len(rows) // size * size] if drop else Filled(rows, size, marked=counted)
+        kind: Repeats = repeats or ("marked" if counted else "kept")
+        rows = rows[: len(rows) // size * size] if drop else Filled(rows, size, repeats=kind)
     for at in placing:
         # The batches' numbers: as many as the rows make, or, where they never end, an order of them that
         # never does either.
