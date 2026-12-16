@@ -3095,8 +3095,16 @@ mod tests {
     #[test]
     fn pow2_f64_matches_std_powi_all_exponents() {
         for e in -1074..=1023i32 {
-            assert_eq!(pow2_f64(e).to_bits(), 2.0_f64.powi(e).to_bits(), "e={e}");
+            assert_eq!(
+                pow2_f64(e).to_bits(),
+                2.0_f64.powf(e as f64).to_bits(),
+                "e={e}"
+            );
+            if e >= -1022 {
+                assert_eq!(pow2_f64(e).to_bits(), 2.0_f64.powi(e).to_bits(), "e={e}");
+            }
         }
+        assert_eq!(pow2_f64(-1074).to_bits(), 1);
     }
 }
 
