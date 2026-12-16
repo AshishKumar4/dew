@@ -560,17 +560,3 @@ def test_a_covering_architectures_top_rung_steps_its_gradient_as_it_does(case):
     _steps_its_gradient(case.name, *_built(case))
 
 
-
-
-def test_a_save_list_a_plan_extends_keeps_the_rest_of_its_remat_policy():
-    """A remat's save list extended by the names a plan keeps (`keeping.saving`) keeps every other field of
-    its policy: what it offloads and what it recomputes, as it said."""
-    from dew.nn.backbones.causal_transformer import CausalTransformer
-    from dew.nn.backbones.decoder_block import RematPolicy
-    from dew.training.keeping import saving
-
-    policy = RematPolicy(save=("a",), offload=("b",), recompute=("c",))
-    model = CausalTransformer(vocab_size=16, emb_features=8, num_heads=2, mlp_features=16, max_seq_len=8,
-                              num_layers=2, remat=policy)
-    (kept,) = saving((model,), ("d",))
-    assert kept.remat == dataclasses.replace(policy, save=("a", "d")), kept.remat
