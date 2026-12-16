@@ -1121,7 +1121,8 @@ def _gdn_make_scan(step_fn, *, clamp_g: bool = True, reverse: bool = False,
 def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
     """Unbounded bf16 `Q=K=2^80` scans stay token scans; closed-over tracers, effect-free token carries and
     accurate numerics trace; a forward-only per-key GLA route leaves `jax.vjp` of the scan as written; the
-    scalar-decay GLA of an fp32 state stays as written on a TPU, its training's kernel the template's."""
+    scalar-decay GLA takes the TPU Pallas scan on a TPU at the compile point, and under `jax.vjp`, whose
+    training kernel holds its fp32 state inexactly, stays as written."""
     import dew
     from dew.nn.numerics import Numerics
 
@@ -1224,13 +1225,14 @@ def test_recurrence_recognition_guards_range_tracers_tokens_and_training_vjp():
             *gla_shapes)
         assert vjp_out[1].shape == (seq, batch, hv, dv) and len(vjp_grads) == len(gla_shapes)
 
-    # 5. The scalar-decay GLA (Mamba-3's unrated scan) of an fp32 state on a TPU stays as written, as on a
-    # GPU: its forward takes the TPU Pallas scan (`recognize._tpu_layout`, fp32), but its training the
-    # template (row 17160), which holds fp32 operands in bf16 parts ending at 2^-133, past which an fp32
-    # state's subnormals are inexact (`recognize._operand_precision`, `_lossless_in_layout`): no rewrite
-    # holds both products' layouts.
+    # 5. The scalar-decay GLA (Mamba-3's unrated scan) on a TPU takes the TPU Pallas scan, whose fp32 layout
+    # its bounds are read in (`recognize._tpu_layout`), at the compile point, past every derivative: its
+    # training's kernel, the template's (row 17160), holds an fp32 state in bf16 parts ending at 2^-133,
+    # which no derivative there forms (row 17274); under one, its pullback's layout holds it as written.
     with generation.assumed("v5e"):
-        assert not _routes("gated_delta_rule", lambda: dew.jit(bf16_gla_scan).trace(*std_shapes))
+        assert "tpu" in _routes("gated_delta_rule", lambda: dew.jit(bf16_gla_scan).trace(*std_shapes))
+        assert not _routes("gated_delta_rule", lambda: jax.eval_shape(
+            lambda *a: jax.vjp(dew.jit(bf16_gla_scan), *a)[0], *std_shapes))
 
 
 def test_a_region_traced_again_under_an_explicit_mesh_keeps_its_operands_shardings():

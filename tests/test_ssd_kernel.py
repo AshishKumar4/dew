@@ -537,8 +537,9 @@ def _narrowed_entries(hooks, seed: int):
 @pytest.mark.parametrize("case", ["siso", "mimo", "packed", "forked"])
 def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
     """Row 7940: turned scalar-decay calls (Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with
-    entry writes and load rotations) route to `'tpu'` under `GATED_DELTA` on an assumed v5e and lower both
-    forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
+    entry writes and load rotations), the TPU's scan named (a training call's automatic route takes the
+    template where it trains the call, row 17160), route to `'tpu'` under `GATED_DELTA` on an assumed v5e and
+    lower both forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
     from test_recurrence_chunk import TURNED, entering_documents
 
@@ -575,7 +576,8 @@ def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
 
     device = AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=None, platform="tpu")
     mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as found:
+    with (assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.chosen(gated_delta_rule="tpu"),
+          generation.routes() as found):
         lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
     routed = {taken.kernel for taken in found if taken.choice == recurrence_chunk.GATED_DELTA.choice}
     assert routed == {"tpu"}, (case, routed)
