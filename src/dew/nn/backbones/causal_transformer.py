@@ -58,16 +58,23 @@ from dew.nn.dense import Dense, pre_call_capture
 from dew.quantization import LinearProducts
 
 from ..activations import GatedActivation
-from ..attention_residuals import AttentionResiduals
+from ..attention_residuals import AttentionResiduals, shifted_input
 from ..block_draft import BlockDrafter, MarkovBlockDraft
 from ..cross_attention import CrossBlocks, crossed_flops
-from ..cross_pass import CrossPass
+from ..cross_pass import CrossPass, message_modules
 from ..dex import DexStart, DifferentialExtension, HeadOutputs, LayerDex, folded
 from ..dspark import DSpark
 from ..engram import Engram, EngramHashes
 from ..flops import counted_flops, parameter_flops
 from ..gemma3n import AltUp, clamped_predictions, rescale_to
-from ..hyper_connections import Carried, HyperConnections, enter_streams, leave_streams, stream_head
+from ..hyper_connections import (
+    Carried,
+    HyperConnections,
+    collapse_streams,
+    enter_streams,
+    leave_streams,
+    stream_head,
+)
 from ..inputs import LayerInputs, PredictionPhase, coordinates_of
 from ..kernels import generation
 from ..kv_cache import CacheSpec, KVCache, put_opened
@@ -899,6 +906,9 @@ class CausalTransformer(LinearProducts):
             self.loop_rule = {name: self.param(f'loop_rule_{name}', held.init, (*rows, *held.shape),
                                                jnp.float32)
                               for name, held in declared.items()}
+        if self.loop is not None and self.loop.messages is not None:
+            # Its passes' memory and core read (`CrossPass`), drawn so a later pass is the first.
+            message_modules(self, self.emb_features, self.norm_eps)
         if residual_reads(self.loop) is not None:
             # A read at each layer of the block (`ResidualReads`), drawn at zero (`pass_rules.read_modules`).
             computed = jnp.dtype(self.dtype or jnp.float32)
@@ -1664,9 +1674,21 @@ class CausalTransformer(LinearProducts):
 
     def residual_summary(self, x) -> jax.Array:
         """The `[B, S, D]` summary of the residual `x` a block of a looped pass leaves its pass after
-        (`Loop.messages`): the stream itself, or under attention residuals the block's partial sum, the
-        last slot of the depth state."""
-        return x if self.attention_residuals is None else x[:, :, -1]
+        (`Loop.messages`): the stream itself; under attention residuals the block's partial sum, the last
+        slot of the depth state; over hyper-connections' streams `[B, S, H, D]` their mean, as a
+        stream-collapsing cross reads them (`collapse_streams`)."""
+        if self.attention_residuals is not None:
+            return x[:, :, -1]
+        return collapse_streams(x, None) if x.ndim == 4 else x
+
+    def residual_moved(self, x, departure):
+        """The residual `x` with its summary (`residual_summary`) moved by `departure` `[B, S, D]` (a
+        pass's core read, `CrossPass.core_read`), rounded as a read's shift is (`shifted_input`): the stream
+        itself, the depth state's last slot, or each of hyper-connections' streams alike, their mean so
+        moved."""
+        if self.attention_residuals is not None:
+            return x.at[:, :, -1].set(shifted_input(x[:, :, -1], departure)[0])
+        return shifted_input(x, departure[:, :, None] if x.ndim == 4 else departure)[0]
 
     def stage_sites(self, store: Variables, stages: int) -> tuple[DecoderBank, ...]:
         """Locate the stage-local rows. A plain call may open a state written by a scan.

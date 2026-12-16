@@ -655,6 +655,38 @@ def token_rows_draw(rows: int, length: int, salt: int):
                          .astype(np.int32),)
 
 
+@pytest.mark.mesh(devices=2)
+@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
+def test_a_pipelines_boxed_parameters_train_as_its_unboxed_ones(explicit):
+    """A decoder pipelined over two stages of two microbatches, its stages a mapped axis and its iterations a
+    scan, each naming its stacked axis none (`decoder_stack.pipelined_blocks`), applied with the boxed
+    variables its `init` returns on a mesh under the logical rules, its data axis explicit or not: a
+    training step's loss and gradients those of its unboxed variables (row 16971's sibling scans), its
+    program the pipeline's: one scan of the microbatches' iterations through the stages."""
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import programs
+
+    model = tiny()
+    ids = jnp.asarray(np.random.default_rng(16971).integers(0, VOCAB, size=(4, SEQ_LEN)), jnp.int32)
+
+    def step(variables):
+        def loss(params):
+            return jnp.sum(model.apply({**variables, "params": params}, ids, train=True))
+
+        return jax.value_and_grad(loss)(variables["params"])
+
+    mesh = MeshSpec(stage=2, explicit=explicit).build(jax.devices()[:2])
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), pipeline_microbatches(2):
+        boxed = model.init(jax.random.key(0), ids)
+        program = jax.make_jaxpr(step)(boxed).jaxpr
+        boxed_step, plain_step = jax.jit(step)(boxed), jax.jit(step)(nn.unbox(boxed))
+    # Two microbatches through two stages: three iterations.
+    assert any(eqn.primitive is jax.lax.scan_p and eqn.params["length"] == 3
+               for eqn in programs.equations(program))
+    for got, want in zip(jax.tree.leaves(nn.unbox(boxed_step)), jax.tree.leaves(plain_step), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
 PIPELINE_SEEDS = {"exchange": 32, "scanned": 16, "bf16": 8, "stage4": 16, "stage2_sequence2": 8}
 """Each pipeline cell's declared draws of token rows for check 1 against its plain step's (`assert_as_exact`),
 sized by `seeds_for` paired with the plain step on the CPU, which every lane keeps for float64."""

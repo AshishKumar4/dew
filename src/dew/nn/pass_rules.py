@@ -22,7 +22,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -140,10 +140,25 @@ def latest_time(sampler: str, step: int, horizon: int) -> float:
     a trained one reading on toward the same limit."""
     walk = WALKS[sampler]
     if walk.halving:
-        return 1.0 - 2.0 ** -(step - 1)
+        return halving_time(step)
     if not walk.spaced:
         return 0.0 if step == 1 else 1.0
     return min(1.0, (step - 1) / max(1, horizon - 2))
+
+
+@overload
+def halving_time(step: int) -> float: ...
+
+
+@overload
+def halving_time(step: jax.Array) -> jax.Array: ...
+
+
+def halving_time(step):
+    """Later pass `step`'s time (1 the second, static or traced) on the halving walk, `1 - 2^-(step - 1)`:
+    0, 1/2, 3/4 and on toward 1 whatever the count of passes (`latest_time`'s `exp`, a message clock's); a
+    static step's a float, exact."""
+    return 1.0 - 2.0 ** -(step - 1)
 
 
 def later_times(loop, steps: Iterable[int]) -> list[float]:
@@ -224,7 +239,9 @@ class TimedStep(NamedTuple):
 
 
 class MemoryBank(NamedTuple):
-    """Offsets and memory share the token axes. Blocks and lanes occupy axis zero."""
+    """A bank and the memory lanes beside it, sharing its token axes: a residual-read loop's offsets lead with
+    their blocks (`[blocks, B, S, D]`), a messaged loop's summaries with their rows (`[B, S, blocks, D]`); the
+    lanes lead with the lanes, their rows after (`[lanes, B, S, D]`)."""
 
     point: jax.Array
     lanes: jax.Array
@@ -910,12 +927,12 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     (`taps_stopped`), and a skipped pass hands the taps on as they came. The skipped branch's transpose is
     then the identity and the run's adds its gradients to the carry in place, where a switch reading the
     parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
-    looped step's hundreds). The entries of the layers `views` run (a pass's block and, exiting, its coda)
-    and of no layer, floating throughout and typed on the trace's mesh: inside an explicit region
-    (`sharding.explicit_over`) an entry typed on the mesh outside it is one the region reads where it lies
-    (`looping._placed_passes`: the embedding and the head, which no pass reads, a table a layer looks rows up
-    in), which the passes read as it is, no tap of it carried across them; None while the parameters are
-    made."""
+    looped step's hundreds). Each leaf of the layers `views` run (a pass's block and, exiting, its coda) and
+    of no layer, floating and typed on the trace's mesh: inside an explicit region (`sharding.explicit_over`)
+    a leaf typed on the mesh outside it is one the region reads where it lies (`looping._placed_passes`: the
+    embedding and the head, which no pass reads). A leaf untapped, such a one or integer codes (a frozen
+    low-precision bank's), the passes read as it is, None in its place, no tap of it carried across them,
+    beside its layer's tapped leaves; None while the parameters are made."""
     from .backbones.decoder_stack import PassView
     from .backbones.layer_names import group_layers
 
@@ -926,13 +943,20 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
     mesh = jax.sharding.get_abstract_mesh()
 
-    def tapped(leaf) -> bool:
-        return jnp.issubdtype(leaf.dtype, jnp.inexact) and (
-            not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh)
+    def tapped(leaf):
+        return _tap(leaf) if jnp.issubdtype(leaf.dtype, jnp.inexact) and (
+            not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh) else None
 
-    return {name: jax.tree.map(_tap, tree) for name, tree in model.variables.get('params', {}).items()
-            if ((run := group_layers(name)) is None or not read.isdisjoint(run))
-            and all(tapped(leaf) for leaf in jax.tree.leaves(tree))}
+    taps = {name: jax.tree.map(tapped, tree) for name, tree in model.variables.get('params', {}).items()
+            if (run := group_layers(name)) is None or not read.isdisjoint(run)}
+    return {name: tree for name, tree in taps.items() if jax.tree.leaves(tree)}
+
+
+def _through_taps(read: Callable, params: dict, taps: dict) -> dict:
+    """`params` with each tapped leaf (`gradient_taps`) `read(leaf, tap)`, every other as it is."""
+    return {**params, **{name: jax.tree.map(lambda tap, leaf: leaf if tap is None else read(leaf, tap), tap,
+                                            params[name], is_leaf=lambda leaf: leaf is None)
+                         for name, tap in taps.items()}}
 
 
 def taps_stopped(function: Callable, taps: dict | None) -> Callable:
@@ -942,9 +966,8 @@ def taps_stopped(function: Callable, taps: dict | None) -> Callable:
         return function
 
     def stopped(variables):
-        params = variables['params']
-        stopped = {name: jax.lax.stop_gradient(params[name]) for name in taps}
-        return {**variables, 'params': {**params, **stopped}}
+        return {**variables, 'params': _through_taps(lambda leaf, _: jax.lax.stop_gradient(leaf),
+                                                     variables['params'], taps)}
     return nn.map_variables(function, 'params', trans_in_fn=stopped)
 
 
@@ -960,7 +983,5 @@ def taps_read(function: Callable, taps: dict | None) -> Callable:
         return function
 
     def read(variables):
-        params = variables['params']
-        return {**variables, 'params': {
-            **params, **{name: jax.tree.map(_tapped, params[name], tap) for name, tap in taps.items()}}}
+        return {**variables, 'params': _through_taps(_tapped, variables['params'], taps)}
     return nn.map_variables(function, 'params', trans_in_fn=read)

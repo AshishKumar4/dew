@@ -49,6 +49,7 @@ import jax
 import jax.numpy as jnp
 import optax
 from flax import linen as nn
+from flax.core import meta
 from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.lax import lax as lax_internal
@@ -1715,6 +1716,23 @@ def stored_path(path) -> tuple:
         tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
     return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
+
+
+def with_stacked_axes(tree, count: int):
+    """`tree`, its leaves stacked on `count` new leading axes, with a parameter its module boxed with its axes
+    (`nn.with_logical_partitioning`) keeping its box, which names the new axes none (`meta.add_axis`), as a
+    scan stacking it does (`metadata_params`)."""
+    for _ in range(count):
+        tree = meta.add_axis(tree, 0, {nn.PARTITION_NAME: None})
+    return tree
+
+
+def with_unstacked_axes(tree, count: int):
+    """`tree`, its leaves a row of a stacked run's with `count` leading axes taken off, its boxes keeping the
+    names of the axes the row keeps (`meta.remove_axis`), `with_stacked_axes`' inverse."""
+    for _ in range(count):
+        tree = meta.remove_axis(tree, 0, {nn.PARTITION_NAME: None})
+    return tree
 
 
 __all__ = ["ADAPTER_RANK", "RESIDUAL", "Link", "Schedule", "layers_of"]

@@ -27,7 +27,9 @@ from dew.batch import sows_appended
 from ..dropout import adapter_dropout
 from ..pass_rules import exit_buffers, exits_filled, gradient_taps, taps_read, taps_relayed, taps_stopped
 from ..protocols import fixed_remat
+from ..sharding import explicit_placement
 from .loop_stopping import sown_switch
+from .spanned import recomputed_pass
 
 
 def counted_branch(step, passes, backprop_steps: int | None) -> jax.Array:
@@ -158,8 +160,10 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
     inside the scan (`looping._Passes.gathered`). Elsewhere it runs under no branch and is dropped, its state
     and exit row those it was handed: an ungathered window's switch would keep each pass's reduction in its
     backward's loop (row 16817), and a window of one pass runs one such step, at a count of one pass. Its
-    sows unpublished either way (`_published`). Its state, bank and exits as `cut_window` leaves them, and its
-    sows, a row a window step."""
+    sows unpublished either way (`_published`). Where the loop recomputes its passes (`Loop.remat`), the pass
+    is checkpointed, not the step whose switch runs it, so its spans' endpoints are kept
+    (`spanned.recomputed_pass`). Its state, bank and exits as `cut_window` leaves them, and its sows, a row a
+    window step."""
     window = looped.loop.backprop_steps
     steps = cut + jnp.arange(window, dtype=jnp.int32)
     skips = window > 1 and looped.gathered
@@ -174,6 +178,8 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
             module, (x, bank), theta if rows is None else rows, step=step, exit_stop=at_cut,
             enter_stop=at_cut, block=looped.pass_block, exits=exits)
         return state, exited, taps_relayed(taps)
+
+    passed = recomputed_pass(passed) if looped.loop.remat else passed
 
     def later(module, carry, step_inputs):
         rows, step = step_inputs
@@ -197,11 +203,9 @@ def window_passes(looped, x, bank, cut, thetas, theta, buffers: tuple, *, exits:
                        for buffer, leaf in zip(buffers, exited, strict=True))
         return (x, bank, exits_filled(buffers, exited, index), None), None
 
-    stepping = nn.remat(fixed_remat(later)) if looped.loop.remat else later
     rows = None if thetas is None else jax.tree.map(
         lambda leaf: jnp.take(leaf, jnp.maximum(steps - 1, 0), axis=0), thetas)
-    (state, _), sown = _scanned(looped, stepping, range(1, window + 1), (x, bank, buffers, taps),
-                                (rows, steps))
+    (state, _), sown = _scanned(looped, later, range(1, window + 1), (x, bank, buffers, taps), (rows, steps))
     return state[:3], sown
 
 
@@ -226,7 +230,10 @@ def _published(looped, length: int, cut, held, window) -> None:
     at = jnp.where(rows >= 0, rows, length)
 
     def placed(base, own):
-        base = jnp.zeros((length, *own.shape[1:]), own.dtype) if base is None else base
+        if base is None:
+            # A row a later pass, placed as the window's rows are on a mesh of Explicit axes.
+            base = jnp.zeros((length, *own.shape[1:]), own.dtype,
+                             out_sharding=explicit_placement(jax.typeof(own)))
         return base.at[at].set(own.astype(base.dtype), mode='drop')
 
     stitched = _merged(held, window, placed)

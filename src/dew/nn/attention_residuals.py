@@ -370,9 +370,10 @@ class DepthAttention(nn.Module):
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
         # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, its rows' weights `at` and,
         # where it reads them, the loop's `keys` of those sources (`identity_keys`), and those it reads where
-        # not all (`valid`, `anchored_departure`'s).
+        # not all (`valid`, `anchored_departure`'s). Its tables are the launch's last operand, the one whose
+        # reads wait for the cotangent and whose gradients leave with the values' (`derivatives._launched`).
         if self.anchored is not None:
-            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters(keys), valid)
+            operands = (tuple(values), jnp.asarray(at, jnp.float32), valid, self.read_parameters(keys))
             attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps,
                                          scaled=self.scaled)
         else:
@@ -384,6 +385,8 @@ class DepthAttention(nn.Module):
 
 
 def _bound_read(attended, operands):
+    # A launch's last operand is its tables' (`derivatives._launched`): its reverse reads them once their
+    # cotangent has arrived and returns the values' cotangents with their gradients formed.
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
                 Realization(attended, launch=True))(*operands)
 
@@ -438,7 +441,7 @@ class ReadBank:
 
     def departure(self, state, parameters):
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters, None))
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, None, parameters))
 
 
 @struct.dataclass
@@ -587,7 +590,7 @@ class PeriodReads:
         tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
         read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, tables, starts, valid))
+        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, starts, valid, tables))
 
 
 def shifted_input(state, departure):
@@ -656,12 +659,12 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, tables, valid, *, starts, eps, scaled):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
 
-def _masked(values, at, tables, starts, valid, *, eps, scaled):
+def _masked(values, at, starts, valid, tables, *, eps, scaled):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
@@ -736,19 +739,22 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     else:
         read = jnp.sum(valid.astype(wide))
         shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
+    adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed = jnp.zeros(values[0].shape, wide)
+    # The stream the starts weigh, which the adapters read, summed in the same pass over the sources.
+    stream = jnp.zeros(values[0].shape, wide) if adapted else None
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
-        share = shares[..., index, None]
+        share, held, start = shares[..., index, None], value.astype(wide), jnp.asarray(start, wide)
         if tables.bias is not None:
-            share = share * (jnp.asarray(start, wide)
-                             + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
-        departed = departed + (share - jnp.asarray(start, wide)) * value.astype(wide)
-    if tables.adapter_a is not None and tables.adapter_b is not None:
-        # Interpolate the low-rank maps' results. Multiplying interpolated factors
-        # instead would introduce cross terms between neighbouring rows.
-        stream = sum(jnp.asarray(start, wide) * value.astype(wide)
-                     for value, start in zip(values, starts, strict=True))
-        normalized = residual_rmsnorm(stream, norm_eps)
-        low = jnp.einsum('...d,rdk->...rk', normalized, tables.adapter_a.astype(wide))
-        departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b.astype(wide))
+            share = share * (start + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
+        departed = departed + (share - start) * held
+        stream = None if stream is None else stream + start * held
+    if stream is not None:
+        # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
+        # cross terms between neighbouring rows. Each product the sources' compute dtype's
+        # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
+        compute = values[0].dtype
+        low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
+                              dtype=compute)
+        departed += computed_einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b, dtype=compute)
     return departed

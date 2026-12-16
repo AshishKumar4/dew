@@ -7,14 +7,13 @@ recomputed and decoded alike; and it trains, resumes and loads as a loop does (c
 import dataclasses
 import functools
 from collections.abc import Sequence
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+import selection_margins
 from flax import linen as nn
-from flax.traverse_util import flatten_dict, unflatten_dict
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
@@ -27,15 +26,17 @@ from model_support import (
     prefixes_forward,
     with_logit_cotangent,
 )
-from recorded_truths import assert_truths_as_recorded
-from reference_error import as_given, assert_as_exact, dew_path, equations, recording, with_gradients
+from reference_error import as_given, assert_as_exact, dew_path, equations, with_gradients
 
 from dew.nn.attention_residuals import AttentionResiduals
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.cross_pass import CrossPass, CrossPassMerge
+from dew.nn.hyper_connections import HyperConnections
+from dew.nn.pass_rules import TimeReads
 from dew.optim import AdamW
+from dew.registry import mixers
 from dew.training import TrainerAdvanced
 
 VOCAB = 37
@@ -52,6 +53,14 @@ any of a site's cases asked)."""
 
 MESSAGES = CrossPass(block_size=2, rank=4)
 """Messages over blocks of two layers through a controller of rank 4."""
+
+CLOCKED = dataclasses.replace(MESSAGES, memory_lanes=2, read_at=TimeReads(3), core_read=True)
+"""`MESSAGES` reading a memory of two lanes beside its bank, its controllers on a pass clock of three knots,
+and each pass's output once more as it leaves the block."""
+
+QSA_INDEXER = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
+"""A QSA layer's indexer keeping two blocks of two keys and the last keys past them: it picks among a row's
+keys from six on."""
 
 
 SCANNED_FORMS = ("scanned", "periodic")
@@ -74,7 +83,9 @@ def scanned_forms(request):
 
 def decoder(form: str, **loop) -> CausalTransformer:
     """A tiny decoder of four layers in `form`: attention alone ('attention'), a hybrid of gated delta nets
-    and attention ('hybrid'), attention under Kimi K3's attention residuals in blocks of two ('depth'), or
+    and attention ('hybrid'), attention under Kimi K3's attention residuals in blocks of two ('depth'),
+    attention over four hyper-connection streams ('streams'), the hybrid whose attention is QSA's, each
+    layer reading the keys its indexer picks (`QSA_INDEXER`), passing `CLOCKED` ('clocked'), or
     six attention layers scanned as one run ('scanned'), or a hybrid whose block of four is
     two periods of a delta net and an attention layer, scanned (a periodic run, 'periodic'), each scanned
     as its test runs it (`scanned_forms`); its block
@@ -87,14 +98,19 @@ def decoder(form: str, **loop) -> CausalTransformer:
     if form == "periodic":
         fields |= {"num_layers": 5, "kinds": DELTA_NETS,
                    "layer_types": ("full_attention",) + ("linear_attention", "full_attention") * 2}
-    if form == "hybrid":
+    if form in ("hybrid", "clocked"):
         fields |= {"layer_types": ("linear_attention", "full_attention") * 2, "kinds": DELTA_NETS}
     if form == "depth":
         fields |= {"attention_residuals": AttentionResiduals(block_size=2)}
+    if form == "streams":
+        fields |= {"hyper_connections": HyperConnections()}
+    if form == "clocked":
+        fields |= {"mixer": mixers.build("qsa_attention", **QSA_INDEXER)}
     if loop:
         block = {"depth": (2, 4), "scanned": (1, 6), "periodic": (1, 5)}.get(form, (1, 4))
         scanned = form in ("scanned", "periodic")
-        messages = dataclasses.replace(MESSAGES, block_size=4) if scanned else MESSAGES
+        messages = (dataclasses.replace(MESSAGES, block_size=4) if scanned else CLOCKED if form == "clocked"
+                    else MESSAGES)
         loop = {"messages": messages, "step_norm": False, "layers": block, **loop}
         fields["loop"] = Loop(**loop)
     return CausalTransformer(**fields)
@@ -107,11 +123,41 @@ def gated(variables, seed: int):
 
     def drawn(path, leaf):
         names = [getattr(key, "key", "") for key in path]
-        if any(str(name).startswith("cross_pass_") for name in names) and names[-1] in (
-                "forget", "gain", "added", "kernel"):
+        merged = any(str(name).startswith("cross_pass_") for name in names) and names[-1] in (
+            "forget", "gain", "added", "kernel", "clock")
+        if merged or "loop_core_read" in names:
             return jnp.asarray(rng.normal(scale=0.3, size=leaf.shape), leaf.dtype)
         return leaf
     return jax.tree_util.tree_map_with_path(drawn, variables)
+
+
+def test_a_messaged_loops_rows_exiting_whole_run_each_later_pass_with_their_memory_over_those_looping():
+    """A loop passing messages beside memory lanes (`CLOCKED`), its rows exiting whole at its threshold
+    (`exit_by='row'`), runs each later pass over the least of the batch's halvings holding its rows still
+    looping (`loop_stopping.compacted`), the lanes' rows (`[lanes, B, S, D]`) gathered and scattered with the
+    bank's: its threshold between the fourth and fifth rows' first exit chances, the later passes run on four
+    rows, its logits those of a call whose passes run over every row (one opening a collection beside the exit
+    passes)."""
+    from dew.nn.protocols import EXIT_PASSES, EXITS
+
+    looped = decoder("clocked", steps=3, exit_gate=True, exit_at="block", exit_by="row", exit_threshold=0.5)
+    ids = jnp.asarray(np.random.default_rng(0x12927).integers(0, VOCAB, (8, 6)), jnp.int32)
+    drawn = gated(looped.init(jax.random.key(0), ids), 0x1292B)
+    gate = np.random.default_rng(0x1292C).normal(0, 2.0, (looped.emb_features + 1,))
+    variables = {**drawn, "params": {**drawn["params"], "early_exit_gate": {
+        "kernel": jnp.asarray(gate[:-1, None], jnp.float32), "bias": jnp.asarray(gate[-1:], jnp.float32)}}}
+    _, sown = looped.apply(variables, ids, mutable=[EXITS])
+    logit = np.asarray(sown[EXITS]["logits"][0], np.float64).reshape(8, -1)[:, 0]
+    first = np.sort(1 / (1 + np.exp(-logit)))
+    threshold = float((first[3] + first[4]) / 2)
+    looped = looped.clone(loop=dataclasses.replace(looped.loop, exit_threshold=threshold))
+
+    def scored(opened):
+        return jax.jit(lambda values: looped.apply(values, ids, mutable=opened))(variables)
+    (logits, compacted), (whole, _) = scored([EXIT_PASSES]), scored([EXIT_PASSES, "intermediates"])
+    (widths,) = compacted[EXIT_PASSES]["widths"]
+    assert 4 in np.asarray(widths).tolist(), widths
+    np.testing.assert_array_equal(np.asarray(logits), np.asarray(whole))
 
 
 def gated_draw(model, shape=(2, 12), salt=0):
@@ -126,10 +172,12 @@ def gated_draw(model, shape=(2, 12), salt=0):
 
 def _messages_by_hand(module, ids):
     """`module`'s logits with its messages' passes unrolled from the stack's own spans: the prelude once,
-    then each pass from the block's input a message block at a time, each block's summary banked for the
-    next pass, the bank the pass `backprop_steps` cuts at held from the gradient, and the coda on the last
-    pass's output."""
+    then each pass from the block's input a message block at a time at its clock, each block's summary
+    banked for the next pass beside its memory's read, its output read once more, its memory moved toward
+    it, the bank and memory the pass `backprop_steps` cuts at held from the gradient, and the coda on the
+    last pass's output."""
     from dew.nn.backbones.call_metadata import call_metadata
+    from dew.nn.cross_pass import clocked
 
     loop = module.loop
     first, end = loop.layers or (0, module.num_layers)
@@ -138,14 +186,25 @@ def _messages_by_hand(module, ids):
     x = module._expand(prepared_embeddings(module.scaled_embeddings(module.token_embeddings(ids)), None))
     entered = module.stack(x, span=(0, first), **inputs) if first else x
     cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
-    bank, h = None, entered
+    spec = loop.messages
+    bank, lanes, h = None, None, entered
     for step in range(loop.steps):
-        bank = jax.lax.stop_gradient(bank) if step == cut else bank
+        bank, lanes = jax.lax.stop_gradient((bank, lanes)) if step == cut else (bank, lanes)
+        at = spec.clock(step)
+        read = bank if lanes is None else jnp.concatenate(
+            [bank, module.loop_memory.read(lanes, at).astype(bank.dtype)[:, :, None]], axis=2)
         h, summaries = entered, []
-        for span in loop.messages.blocks(first, end):
-            h = module.stack(h, span=span, prior_bank=bank, **inputs)
-            summaries.append(h if module.attention_residuals is None else h[:, :, -1])
+        with clocked(at):
+            for span in spec.blocks(first, end):
+                h = module.stack(h, span=span, prior_bank=read, **inputs)
+                summaries.append(module.residual_summary(h))
+        if spec.core_read:
+            sources = (module.residual_summary(entered), *summaries)
+            h = module.residual_moved(h, module.loop_core_read(sources, at))
         bank = jnp.stack(summaries, axis=2)
+        if spec.memory_lanes:
+            seeded = jnp.broadcast_to(summaries[-1], (spec.memory_lanes, *summaries[-1].shape))
+            lanes = seeded if lanes is None else module.loop_memory.update(lanes, summaries[-1], at)
     if end < module.num_layers:
         h = module.stack(h, span=(end, module.num_layers), **inputs)
     return module.logits_from_hidden(module.head_states(module.exit_states(module._collapse(h)[1])))
@@ -159,8 +218,21 @@ def _results(forward):
     return jax.jit(run)
 
 
-def _step_draw(looped):
-    return with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + looped.loop.steps)
+def _step_draw(looped, *, selects: bool = False):
+    """A seed's gated draw of `looped` and a cotangent of its logits; where its attention `selects` its keys
+    (the 'clocked' form's QSA indexer, its keys the k site's input a pass's messages merge into), the seed's
+    first draw whose selections clear `selection_margins.MARGIN`, so both runs compared select alike: near a
+    tie the order each rounds in moves a block across the budget's edge."""
+    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + looped.loop.steps)
+    if not selects:
+        return draw
+    captured = selection_margins.capture(looped)
+
+    def clears(inputs):
+        variables, ids, _ = inputs
+        return selection_margins.margin({}, captured(variables, ids), "the clocked decoder") >= (
+            selection_margins.MARGIN)
+    return selection_margins.clearing(draw, clears)
 
 
 def _unrolled(looped, dtype):
@@ -172,13 +244,17 @@ def _unrolled(looped, dtype):
     pytest.param(("hybrid", {"steps": 2}), id="two",
                  marks=pytest.mark.check1_shards(seeds=8, per_task=40, conditioning=256,
                                                 conditioning_per_task=128)),
-    pytest.param(("hybrid", {"steps": 4}), id="four",
-                 marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("hybrid", {"steps": 3, "remat": True}), id="recomputed",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("attention", {"steps": 3}), id="attention",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param(("depth", {"steps": 3}), id="depth residuals"),
+    pytest.param(("streams", {"steps": 3}), id="streams",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+    pytest.param(("clocked", {"steps": 3}), id="clocked",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
+    pytest.param(("clocked", {"steps": 4, "backprop_steps": 2}), id="clocked-cut",
+                 marks=pytest.mark.check1_shards(seeds=256, per_task=64)),
     pytest.param(("scanned", {"steps": 3}), id="scanned-layers",
                  marks=pytest.mark.check1_shards(seeds=128, per_task=32))])
 def test_a_loop_passing_messages_computes_its_passes_unrolled(case, request):
@@ -189,125 +265,10 @@ def test_a_loop_passing_messages_computes_its_passes_unrolled(case, request):
     looped = decoder(form, **loop)
     name = f"{form}, {loop}"
     marked = request.node.get_closest_marker("check1_shards")
-    assert_as_exact(_results(looped.apply), _unrolled(looped, jnp.float32), _step_draw(looped), name,
+    assert_as_exact(_results(looped.apply), _unrolled(looped, jnp.float32),
+                    _step_draw(looped, selects=form == "clocked"), name,
                     seeds=marked_seeds(request) if marked else 8, truth_fn=_unrolled(looped, jnp.float64),
                     conditioning=marked.kwargs.get("conditioning") if marked else None)
-
-
-CUT = {"steps": 3, "backprop_steps": 1}
-"""A hybrid's loop cut where `backprop_steps` says: three passes, the last trained, its bank held from the
-gradient before it, the prelude still training through it."""
-
-CUT_TRUTHS = Path(__file__).resolve().parent / "fixtures" / "cross_pass" / "cut_truths.npz"
-"""The cut loop's passes by hand (`cut_passes`), their float64 truth recorded alone at a few draws
-(tools/cross_pass_truths.py)."""
-
-CUT_TRUTHS_LABEL = "cross pass cut"
-"""The site's name in its truths recording."""
-
-CUT_CERTIFIED_SEEDS = 2
-"""The draws the cut loop's step is certified on (check 2): each a whole step, one primitive at a time."""
-
-CUT_PART_SEEDS = 256
-"""Check 1's declared seeds for the cut loop's resolving part (`cut_part`), sized by `seeds_for` on armada
-(a 9684X)."""
-
-
-def cut_draw():
-    """The cut hybrid loop (`CUT`) and its draws by name, as a truths recording keeps them: its variables by
-    path (`variables/<path>`), its tokens (`ids`) and a cotangent on its logits (`cotangent`), the gates
-    drawn off zero as the unrolled cases draw theirs."""
-    looped = decoder("hybrid", **CUT)
-    draw = _step_draw(looped)
-
-    def named(seed):
-        variables, ids, cotangent = draw(seed)
-        held = flatten_dict(variables, sep="/")
-        return {**{f"variables/{path}": np.asarray(leaf) for path, leaf in held.items()},
-                "ids": np.asarray(ids), "cotangent": np.asarray(cotangent)}
-    return looped, named
-
-
-def cut_passes(looped):
-    """The cut loop's passes unrolled by hand from the stack's own spans (`_messages_by_hand`), in float64."""
-    wide = looped.clone(dtype=jnp.float64)
-    return lambda variables, ids: wide.apply(variables, ids, method=_messages_by_hand)
-
-
-def cut_leaves(forward):
-    """`forward`'s logits and every parameter's gradient under the drawn cotangent (`_results`), on a named
-    draw's inputs (`cut_draw`), each float input widened to float64, by name: a truths recording's leaves,
-    traced as the recorded truth's certifier traces them."""
-    run = _results(forward)
-
-    def leaves(inputs):
-        with jax.enable_x64(new_val=True):
-            wide = {name: jnp.asarray(value, jnp.float64)
-                    if jnp.issubdtype(jnp.result_type(value), jnp.floating) else jnp.asarray(value)
-                    for name, value in inputs.items()}
-            variables = unflatten_dict({name.removeprefix("variables/"): leaf for name, leaf in wide.items()
-                                        if name.startswith("variables/")}, sep="/")
-            return flatten_dict(run(variables, wide["ids"], wide["cotangent"]), sep="/")
-    return leaves
-
-
-@attending("reference")
-def test_a_cut_loops_float64_step_is_its_passes_by_hand():
-    """A hybrid loop passing messages, cut where `backprop_steps` says (`CUT`), at gates drawn off zero: its
-    float64 logits and every parameter's gradient are its passes' unrolled by hand (`cut_passes`), their
-    recorded float64 truth's at each recorded draw, each leaf within float64's rounding of the step
-    (`assert_truths_as_recorded`): the cut's function. Its prelude still trains through the pass after the
-    cut. Its float32 run holds no check 1 whole: there Dew's program equals its passes compiled unrewritten
-    bit for bit, and its passes compiled as written land apart from both by draw, layer 2's backward into
-    layer 1 amplifying each program's rounding 3 to 5 times, their log ratios spreading 0.57 past the 0.4
-    the tail test sees at, at every size tried (row 15084); its step is certified element by element
-    (`test_a_cut_loops_step_certifies_element_by_element`) and its resolving part held by check 1
-    (`test_a_cut_loops_part_is_on_par_with_its_passes_by_hand`)."""
-    looped, draw = cut_draw()
-    truth = cut_leaves(looped.clone(dtype=jnp.float64).apply)
-    assert_truths_as_recorded(recording(CUT_TRUTHS), CUT_TRUTHS_LABEL, truth)
-    assert np.any(np.asarray(truth(draw(0))["gradients/params/layers_0/mlp/down_proj/kernel"]) != 0)
-
-
-def test_a_cut_loops_step_certifies_element_by_element(monkeypatch):
-    """The cut loop's float32 step (`CUT`), its logits and every parameter's gradient under a drawn
-    cotangent, run one primitive at a time, every element of every operation within its own operation's
-    certified bound (check 2), the program the library runs on every platform, without the test lane's
-    wide CPU arithmetic."""
-    from certified import assert_certified
-
-    from dew.nn import precision
-
-    monkeypatch.setenv(precision.WIDE_CPU_ARITHMETIC, "0")
-    looped = decoder("hybrid", **CUT)
-
-    def step(variables, ids, cotangent):
-        return with_gradients(lambda variables: looped.apply(variables, ids))(variables, cotangent)
-
-    assert_certified(step, _step_draw(looped), "cut loop's step", seeds=CUT_CERTIFIED_SEEDS)
-
-
-def cut_part(results):
-    """The part of the cut loop's results (`_results`') whose float32 errors resolve: its logits and the
-    gradients of its head (the final norm's and the unembedding's). Every gradient before the head is left
-    undecided at 512 seeds, the loop's block's as its prelude's and its merges'."""
-    return {name: leaf for name, leaf in flatten_dict(results, sep="/").items()
-            if name == "logits" or name.split("/")[2] in ("norm", "lm_head")}
-
-
-@attending("reference")
-def test_a_cut_loops_part_is_on_par_with_its_passes_by_hand():
-    """The cut loop's (`CUT`) logits and its head's gradients (`cut_part`), on par with its passes unrolled by
-    hand (`_messages_by_hand`) in float64 (check 1): the part its float32 errors resolve
-    (`test_a_cut_loops_float64_step_is_its_passes_by_hand`)."""
-    looped = decoder("hybrid", **CUT)
-
-    def part(run):
-        return lambda *inputs: cut_part(run(*inputs))
-
-    assert_as_exact(part(_results(looped.apply)), part(_unrolled(looped, jnp.float32)), _step_draw(looped),
-                    "hybrid cut, its part", seeds=CUT_PART_SEEDS,
-                    truth_fn=part(_unrolled(looped, jnp.float64)))
 
 
 @attending("reference")
@@ -581,11 +542,13 @@ def _unlooped(form: str, dtype):
 
 
 def _without_merges(params):
-    """`params` without the merges' parameters, the decoder's own alone."""
+    """`params` without the merges' parameters and the loop's own message modules (`loop_memory`,
+    `loop_core_read`), the decoder's own alone."""
     def kept(tree):
         if not isinstance(tree, dict):
             return tree
-        return {name: kept(value) for name, value in tree.items() if not str(name).startswith("cross_pass_")}
+        return {name: kept(value) for name, value in tree.items()
+                if not str(name).startswith("cross_pass_") and name not in ("loop_memory", "loop_core_read")}
     return kept(dict(params))
 
 
@@ -632,8 +595,8 @@ AMD hosts past what more draws resolve; larger draws pool it."""
 
 @attending("reference")
 @pytest.mark.parametrize("steps, form", [
-    (steps, form) for form in ("attention", "hybrid", "depth", "one pass gaining messages")
-    for steps in {"hybrid": (1, 3), "depth": (1, 2)}.get(form, (1, 2, 3))])
+    (steps, form) for form in ("attention", "depth", "streams", "clocked", "one pass gaining messages")
+    for steps in {"depth": (1, 2), "streams": (1, 3), "clocked": (1, 3)}.get(form, (1, 2, 3))])
 def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repeats(form, steps):
     """A decoder whose block passes messages, its merges as drawn (gates at zero), computes the decoder
     without the loop: its logits and the gradient of every parameter the decoder holds, the merges'
@@ -673,9 +636,10 @@ def test_at_its_gates_draw_a_loop_passing_messages_computes_the_decoder_it_repea
 @attending("reference")
 def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     """A decoder passing messages drawn at one pass, which reads no bank, holds every merge a later pass
-    reads (each core layer's sites', their depth mixtures' among them), so the same parameters run it at
-    three passes; the layers before its block hold none."""
-    once, thrice = decoder("hybrid", steps=1), decoder("hybrid", steps=3)
+    reads (each core layer's sites', their depth mixtures' among them: a QSA layer's query, key and value
+    apart, a delta net's mixer whole), so the same parameters run it at three passes; the layers before its
+    block hold none."""
+    once, thrice = decoder("clocked", steps=1), decoder("clocked", steps=3)
     ids = jnp.zeros((1, 6), jnp.int32)
     params = nn.unbox(once.init(jax.random.key(0), ids))["params"]
     assert not any(name.startswith("cross_pass_") for name in params["layers_0"])

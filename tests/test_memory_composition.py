@@ -167,26 +167,28 @@ def test_a_looped_memory_decoders_training_step_draws_its_networks_dropout_in_ev
     assert any(not np.array_equal(one, two) for one, two in zip(first, other, strict=True))
 
 
-def test_a_looped_memory_decoders_cut_count_drawing_its_networks_dropout_keeps_one_scan_of_every_pass():
+def test_a_looped_memory_decoders_cut_count_drawing_its_networks_dropout_draws_as_the_uncut_loop():
     """A count of passes given per call under a cut (`Loop.backprop_steps`) over a decoder looping its memory
-    layers, the model drawing no dropout of its own and its memories' networks drawing theirs, keeps one scan
-    of every pass (`loop_window`'s `_draws_by_pass`, the draws its first pass made), whose split of the
-    step's key gives each pass its masks: its switch chooses between skipped, held and run, where a held
-    scan and a window would split the key apart (row 16817)."""
-    from test_loop import _handing_on, _switches
-
+    layers, the model drawing no dropout of its own and its memories' networks drawing theirs, computes the
+    logits of the uncut count and of a loop of a fixed count, whose one scan gives each pass its own row of
+    the step's key: a held pass draws the masks its run would (row 16817: a held scan and a window each
+    split the key apart)."""
     from dew.nn.backbones.decoder_stack import Loop
 
     memory = InContextMemory(network=_DroppedMemory(), heads=2, head_features=8, chunk=4, normalize=True,
                              learning_rate=Gate(scale=STEP))
-    model = decoder(memory, loop=Loop(4, layers=(0, 2), backprop_steps=1))
+    cut = decoder(memory, loop=Loop(4, layers=(0, 2), backprop_steps=1))
+    uncut = cut.clone(loop=Loop(4, layers=(0, 2)))
     ids = jax.random.randint(jax.random.key(3), (ROWS, LENGTH), 0, 37)
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-    program = jax.make_jaxpr(lambda variables: model.apply(
-        variables, ids, train=True, loop_passes=jnp.int32(4), rngs={"dropout": jax.random.key(3)}))
-    switches = [eqn for eqn in _switches(program(variables).jaxpr)
-                if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert [len(eqn.params["branches"]) for eqn in switches] == [3], switches
+    variables = nn.unbox(cut.init(jax.random.key(0), ids))
+
+    def logits(model, **given):
+        return model.apply(variables, ids, train=True, rngs={"dropout": jax.random.key(3)}, **given)
+
+    computed = {"cut count": logits(cut, loop_passes=jnp.int32(4)),
+                "uncut count": logits(uncut, loop_passes=jnp.int32(4)), "fixed loop": logits(uncut)}
+    assert {each: np.array_equal(computed["cut count"], value) for each, value in computed.items()} == (
+        dict.fromkeys(computed, True))
 
 
 def test_a_looped_memory_decoders_step_rounding_its_inner_gradients_traces_its_passes_apart():

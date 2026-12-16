@@ -18,23 +18,33 @@ is the first again, and a pretrained decoder gains passes without changing what 
 its products in the sublayer's compute dtype under the run's precision (`dew.nn.precision.computed_dot`),
 its statistics, gates and mix in at least fp32, cast back to `u`'s dtype; `additive` drops `add`, and
 without `scale_by_input_rms` the message joins at unit scale rather than at the input's.
+
+A deep loop's passes may also read a memory of every pass before the last (`CrossPass.memory_lanes`: one
+more slot of the bank), condition each controller on a continuous pass clock (`CrossPass.read_at`: `h`
+gains its time's row), and read each pass's output once more as it leaves the block (`CrossPass.core_read`);
+each drawn so a later pass is still the first (`message_pass`).
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp
 from flax import linen as nn
 
+from .. import _cache
+from .._records import ADDED
 from .attention_residuals import DepthAttention, depth_read
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
 from .norms import residual_rmsnorm
+from .pass_rules import CrossPassMemory, MemoryBank, TimeReads, halving_time, knot_weights
 from .precision import at_least_fp32, computed_dot
 from .sharding import declared
 
@@ -69,12 +79,43 @@ class CrossPass:
     """Each message score over the root of the width (Inkling 2's, `AttentionResiduals.scaled`)."""
     gained: bool = True
     """Whether each site's message query holds a gain (`AttentionResiduals.gained`; Inkling 2's none)."""
+    memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
+    """Lanes of a memory of every pass before the last (`pass_rules.CrossPassMemory`, the loop's
+    `loop_memory`): seeded with the first pass's output summary, each lane moved toward each later pass's at
+    its learned rate, and read into one more slot of the bank after the blocks' summaries; zero for none."""
+    read_at: TimeReads | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
+    """The passes' clock (`clock`): a pass's time τ, 0 at its first two and `1 - 2^-(p - 1)` at pass p after
+    them, toward 1 whatever the count (`pass_rules.halving_time`), weighed over `knots`
+    (`knot_weights`), which each controller's state reads by a row of its own (`CrossPassMerge.clock`, drawn
+    at zero) and the memory's rates and the core read by; None, one row every pass reads."""
+    core_read: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
+    """Whether each pass's output departs, as it leaves the block, toward the block's input and its blocks'
+    summaries by one read of the loop's (`loop_core_read`, an anchored `DepthAttention`), zero at its draw."""
 
     def __post_init__(self):
         if self.block_size < 1 or self.rank < 1:
             raise ValueError(f"cross-pass messages summarize blocks of at least one layer through a "
                              f"controller of rank at least 1, got block_size={self.block_size}, "
                              f"rank={self.rank}")
+        if type(self.memory_lanes) is not int or self.memory_lanes < 0:
+            raise ValueError(f"memory_lanes counts lanes, a nonnegative integer, got {self.memory_lanes!r}")
+        if self.read_at is not None and (not isinstance(self.read_at, TimeReads) or self.read_at.anchor_shift
+                                         or self.read_at.shortcut):
+            raise ValueError("a message clock weighs its knots alone (TimeReads(knots)): an anchor shift and "
+                             "a shortcut are residual reads' own")
+        if not isinstance(self.core_read, bool):
+            raise TypeError("core_read must be a boolean")
+
+    @property
+    def rows(self) -> int:
+        """The rows a pass's clock weighs (`clock`): its knots' (`read_at`), else one."""
+        return 1 if self.read_at is None else self.read_at.knots
+
+    def clock(self, step) -> jax.Array:
+        """Pass `step`'s (0 the first, static or traced) weights over the clock's rows `[rows]`."""
+        if self.read_at is None:
+            return jnp.ones((1,), jnp.float32)
+        return knot_weights(halving_time(jnp.maximum(jnp.asarray(step), 1)), self.read_at.knots)
 
     def merge_flops(self, lengths, width: int, blocks: int, *, trained: bool = False) -> float:
         """One merge's work (`CrossPassMerge`) over `lengths` tokens of `width` and `blocks` summaries: its
@@ -90,6 +131,78 @@ class CrossPass:
         `block_size` does not divide them."""
         return tuple((start, min(start + self.block_size, end))
                      for start in range(first, end, self.block_size))
+
+    def slots(self, first: int, end: int) -> int:
+        """The summaries a later pass's bank holds: a block's each (`blocks`), and the memory's read."""
+        return len(self.blocks(first, end)) + bool(self.memory_lanes)
+
+
+_CLOCK: contextvars.ContextVar[jax.Array | None] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_message_clock", default=None))
+"""The open later pass's clock weights (`clocked`), None outside one: its merges' traces read it, no kernel's
+price does (`_cache.outside_pricing`), so a kernel priced within a clocked pass keeps its portable price."""
+
+
+@contextlib.contextmanager
+def clocked(weights: jax.Array | None) -> Iterator[None]:
+    """Within the block, a loop's later pass's clock `weights` (`CrossPass.clock`), which its merges'
+    controllers read (`merged_sites`); None, a pass that reads none."""
+    token = _CLOCK.set(weights)
+    try:
+        yield
+    finally:
+        _CLOCK.reset(token)
+
+
+def message_modules(model, features: int, norm_eps: float) -> None:
+    """Declare a loop's own message modules in the decoder's scope: its memory (`loop_memory`,
+    `CrossPass.memory_lanes`) and its core read (`loop_core_read`, `CrossPass.core_read`), whose stream is
+    the last block's summary, a weight of one on it and none on the block's input or the blocks before."""
+    spec, loop = model.loop.messages, model.loop
+    blocks = len(spec.blocks(*loop.span(model.num_layers)))
+    if spec.core_read:
+        model.loop_core_read = DepthAttention(
+            emb_features=features, norm_eps=norm_eps, sources=blocks + 1, rows=spec.rows,
+            anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
+    if spec.memory_lanes:
+        model.loop_memory = CrossPassMemory(spec.rows, spec.memory_lanes, features, norm_eps,
+                                            name='loop_memory')
+
+
+def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
+                 ) -> tuple[jax.Array, jax.Array | MemoryBank]:
+    """One pass of a loop passing messages over its block `span` from its input `x`, the block a message
+    block at a time (`CrossPass.blocks`, `stack(x, block, read)`), every layer reading the bank the pass
+    before left (None in a first pass; under `memory_lanes` its summaries and the memory's read, one slot
+    more), each block's residual summary (`residual_summary`) banked on axis 2 `[B, S, blocks, D]`. Its
+    output read once more as it leaves the block (`core_read`), and the memory moved toward the output's
+    summary at the pass's clock (`clock`, a first pass's at its first row), seeded with it by a first pass.
+    Its output, and the bank it leaves: the summaries, a `MemoryBank` of them and the lanes under
+    `memory_lanes`."""
+    spec = module.loop.messages
+    at = _CLOCK.get()
+    at = spec.clock(0) if at is None else at
+    read = bank
+    if isinstance(bank, MemoryBank):
+        held = module.loop_memory.read(bank.lanes, at)
+        read = jnp.concatenate([bank.point, held.astype(bank.point.dtype)[:, :, None]], axis=2)
+    summaries, entered = [], x
+    for block in spec.blocks(*span):
+        x = stack(x, block, read)
+        summaries.append(module.residual_summary(x))
+    point = jnp.stack(summaries, axis=2)
+    if spec.core_read:
+        sources = (module.residual_summary(entered), *summaries)
+        x = module.residual_moved(x, module.loop_core_read(sources, at))
+    if not spec.memory_lanes:
+        return x, point
+    if isinstance(bank, MemoryBank):
+        return x, MemoryBank(point, module.loop_memory.update(bank.lanes, summaries[-1], at))
+    lanes = jnp.broadcast_to(summaries[-1], (spec.memory_lanes, *summaries[-1].shape))
+    if module.is_initializing():
+        # Its memory's parameters drawn whatever count of passes a model is first drawn at.
+        module.loop_memory.read(lanes, at)
+    return x, MemoryBank(point, lanes)
 
 
 class CrossPassMerge(nn.Module):
@@ -114,6 +227,14 @@ class CrossPassMerge(nn.Module):
         self.gain = self.param('gain', up, (rank, width), jnp.float32)
         if self.spec.additive:
             self.added = self.param('added', up, (rank, width), jnp.float32)
+        if self.spec.read_at is not None:
+            # A row of the controller's state a knot of the passes' clock (`CrossPass.read_at`).
+            self.clock = self.param('clock', declared(nn.initializers.zeros, (None, None)),
+                                    (self.spec.rows, rank), jnp.float32)
+
+    def timing(self) -> jax.Array | None:
+        """The clock's rows the controller's state reads (`CrossPass.read_at`), None where it reads none."""
+        return self.clock if self.spec.read_at is not None else None
 
     def declare(self) -> tuple[jax.Array, jax.Array]:
         """The merge's parameters declared where no pass reads a bank: its depth mixture's scale and its
@@ -133,7 +254,7 @@ class CrossPassMerge(nn.Module):
         if watched_or_owned(self) or watched_or_owned(self.depth):
             # The bank in the read's dtype, as the sites read it together.
             return _merged(read, self.depth(bank.astype(read.dtype)), self.controller(), self.spec,
-                           self.norm_eps)
+                           self.norm_eps, _timed(_CLOCK.get(), self.timing()))
         return merged_sites((self,), read, bank)[0]
 
 
@@ -161,22 +282,36 @@ def merged_sites(merges: Sequence[CrossPassMerge], read: jax.Array | tuple[jax.A
     # states recomputed from their operands in the reverse mode (a launch of its meaning, `bind`): XLA
     # otherwise puts the controllers' low-rank products' and the depth queries' gradients off to the step's
     # end, holding those states live across layers and an exit-gated loop's unrolled passes (row 11713).
-    def merged(reads, bank, parameters):
+    # Each controller's state reads the pass's clock where the loop holds one (`CrossPass.read_at`), an
+    # operand before the parameters: a launch's last operand is its parameters' tree, which its reverse reads
+    # once their cotangent has arrived and forms the gradients of (`derivatives._launched`).
+    def merged(reads, bank, at, parameters):
         wide = at_least_fp32(reads[0].dtype)
         queries = jnp.stack([scale.astype(wide) * kernel[:, 0].astype(wide)
                              for scale, kernel, *_ in parameters], axis=1)
         mixed = depth_read(bank.astype(reads[0].dtype), queries, norm_eps=depth.norm_eps,
                            normalize_values=depth.normalize_values, scaled=depth.scaled)
-        return tuple(_merged(each, mixed[:, :, site], controller, spec, eps)
-                     for site, (each, (_, _, *controller)) in enumerate(zip(reads, parameters, strict=True)))
-    parameters = tuple((merge.depth.scale, merge.depth.kernel, *merge.controller()) for merge in merges)
+        return tuple(_merged(each, mixed[:, :, site], controller, spec, eps, _timed(at, clock))
+                     for site, (each, (_, _, clock, *controller))
+                     in enumerate(zip(reads, parameters, strict=True)))
+    parameters = tuple((merge.depth.scale, merge.depth.kernel, merge.timing(), *merge.controller())
+                       for merge in merges)
+    at = _CLOCK.get() if spec.read_at is not None else None
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=merged),
-                Realization(merged, launch=True))(reads, bank, parameters)
+                Realization(merged, launch=True))(reads, bank, at, parameters)
 
 
-def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps: float) -> jax.Array:
+def _timed(at: jax.Array | None, clock: jax.Array | None) -> jax.Array | None:
+    """The controller state's row of the pass's clock weights `at` (`[rows]`) over `clock` `[rows, rank]`,
+    None where either is."""
+    return None if at is None or clock is None else jnp.einsum('r,rk->k', at, clock)
+
+
+def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps: float,
+            timed: jax.Array | None = None) -> jax.Array:
     """`CrossPassMerge`'s merge of `read` `[B, S, D]` with the bank's depth mixture `mixed` `[B, S, D]` by
-    its `controller` (input and message down projections, gain, forget, and an additive's added), in
+    its `controller` (input and message down projections, gain, forget, and an additive's added), its state
+    beside the pass clock's row `timed` `[rank]` where the loop holds a clock (`_timed`), in
     `read`'s dtype: its two down projections one product over the joined input and message, its up
     projections one product over their joined kernels (row 12922), each in `read`'s compute dtype under
     the run's precision (`dew.nn.precision.computed_dot`: a bf16 run's Tensor Cores, `ACCURATE`'s exact
@@ -190,6 +325,8 @@ def _merged(read: jax.Array, mixed: jax.Array, controller, spec: CrossPass, eps:
     sigma = jnp.sqrt(jnp.mean(jnp.square(u), axis=-1, keepdims=True) + jnp.asarray(eps, wide))
     state = computed_dot(jnp.concatenate([u / sigma, message], axis=-1),
                          jnp.concatenate([input_down, message_down], axis=0), dtype=compute)
+    if timed is not None:
+        state = state + timed.astype(state.dtype)
     gates = jnp.tanh(computed_dot(state, jnp.concatenate(ups, axis=1), dtype=compute))
     gain, forget, *added = jnp.split(gates, len(ups), axis=-1)
     sent = gain * (message if spec.normalize_message else raw) + (added[0] if added else 0)
