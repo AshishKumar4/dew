@@ -244,18 +244,20 @@ def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cota
     tokens where they lie (`moe.expert_dispatch`, `dispatch="global"`), its tokens split over both axes and
     its sums' initial term given whole, places every operand as its map takes it (`sharding.placed_for_map`,
     as `manual_map` does): the initial term's cotangent leaves whole, as its type is, and every gradient is
-    the dispatch's off the mesh (its map took the whole term against the tokens' split spec, placing only on
-    a mesh whose every manual axis is Explicit, and returned a cotangent split against its type)."""
+    the dispatch's off the mesh, bit for bit, its values small integers and halves whose every product and
+    sum float32 holds exactly (its map took the whole term against the tokens' split spec, placing only on a
+    mesh whose every manual axis is Explicit, and returned a cotangent split against its type)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.mesh import DATA_AXIS, EXPERT_AXIS
     from dew.nn.moe import expert_dispatch
 
     rng = np.random.default_rng(17176)
-    x = jnp.asarray(rng.normal(size=(8, 16)), jnp.float32)
-    scale = jnp.asarray(rng.normal(size=(4, 16)), jnp.float32)
-    weights = jnp.asarray(rng.uniform(0.2, 1.0, (8, 2)), jnp.float32)
-    initial = jnp.asarray(rng.normal(size=(8, 16)), jnp.float32)
+    x = jnp.asarray(rng.integers(-3, 4, (8, 16)), jnp.float32)
+    scale = jnp.asarray(rng.integers(-2, 3, (4, 16)), jnp.float32)
+    weights = jnp.asarray(rng.choice([0.25, 0.5, 1.0], (8, 2)), jnp.float32)
+    initial = jnp.asarray(rng.integers(-3, 4, (8, 16)), jnp.float32)
+    cotangent = jnp.asarray(rng.integers(-2, 3, (8, 16)), jnp.float32)
     ids = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(8)]), jnp.int32)
 
     def project(rows, sizes, experts, scale):
@@ -265,7 +267,7 @@ def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cota
         out, _ = expert_dispatch(project, x, ids, scale, (("exp", "embed"),), num_experts=4,
                                  dispatch="global", output_dtype=x.dtype, input_weights=weights,
                                  combined=True, initial=initial)
-        return jnp.sum(jnp.sin(out))
+        return jnp.sum(out * cotangent)
 
     step = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3)))
     want = step(x, scale, weights, initial, ids)
@@ -279,4 +281,4 @@ def test_a_combined_expert_dispatch_on_a_mixed_mesh_takes_its_initial_terms_cota
         got = step(*given)
     assert all(entry is None for entry in jax.typeof(got[3]).sharding.spec), jax.typeof(got[3])
     for name, one, other in zip(("x", "scale", "weights", "initial"), got, want, strict=True):
-        np.testing.assert_allclose(np.asarray(one), np.asarray(other), rtol=1e-5, atol=1e-6, err_msg=name)
+        np.testing.assert_array_equal(np.asarray(one), np.asarray(other), err_msg=name)
