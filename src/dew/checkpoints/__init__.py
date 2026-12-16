@@ -134,9 +134,10 @@ from dew.checkpoints._state_trees import (
     _from_delta_planes,
     _held_apart,
     _item_metadata,
+    _fields_of,
     _logical_averages,
     _named,
-    _plane_template,
+    _plane_templates,
     _profile_record,
     _profiles_at,
     _snapshot_weights,
@@ -620,26 +621,6 @@ def _host_fields(fields, *, local: bool) -> tuple[dict, dict]:
     template = stored_shapes(fields)
     host = _host_read(from_local=local)
     return template, jax.tree.map(lambda _: host, template)
-
-
-def _plane_templates(state_tree, deltas):
-    """`state_tree` (a restore's template) with each average the step stores as byte planes (`_ema_deltas`)
-    asked as its planes (`_plane_template`), and the leaves each average's planes decode into."""
-    targets = {}
-    for path, planes in deltas.items():
-        if _at(state_tree, path) is not None:
-            templated, targets[path] = _plane_template(_at(state_tree, path), planes)
-            state_tree = _with(state_tree, path, templated)
-    return state_tree, targets
-
-
-def _fields_of(template, fields: Mapping[str, object]) -> dict | None:
-    """`template`'s tree of each of `fields`' names (a restore's template: a mapping of state fields or a
-    state holding them), None without a template."""
-    if template is None:
-        return None
-    return {name: template.get(name) if isinstance(template, Mapping) else getattr(template, name, None)
-            for name in fields}
 
 
 def _filled(template, restored: dict, step: int):
