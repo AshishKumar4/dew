@@ -427,6 +427,30 @@ def answered(identity):
     yield Answered()
 
 
+@pytest.mark.parametrize("reward_kl", [0.0, 0.5])
+def test_a_rollout_copies_the_average_onto_its_devices_only_where_its_reward_reads_the_reference(reward_kl):
+    """A GRPO run whose state its step's device does not hold (on another device, as a host run keeps it on
+    its CPU companion): its rollout copies onto that device, and admits beside what it holds, the average
+    (`TrainState.ema`, the frozen reference) only where its reward pays the reward-side reference penalty
+    (`reads_reference`, `reward_kl` > 0), the variables always; an average no rollout reads stays where the
+    run keeps it (row 17180: every rollout copied and charged it)."""
+    from dew.objectives.rl.scheduler import reads_reference
+    from dew.training.rollout import on_devices
+
+    objective = GRPOObjective(decoder(), seq_len=7, reward_kl=reward_kl)
+    state = Trainer(objective, optax.sgd(.01), key=jax.random.key(1)).initial_state()
+    device, apart = jax.devices()[:2]
+    state = jax.device_put(state, jax.sharding.SingleDeviceSharding(apart))
+    assert state.ema is not None
+    mesh = jax.sharding.Mesh(np.array([device]), ("data",))
+    policy, _, held = on_devices(state, jax.random.key(0), mesh, reference=reads_reference(objective))
+    variables, ema = (sum(leaf.nbytes for leaf in jax.tree.leaves(tree)) for tree in (state.variables,
+                                                                                    state.ema))
+    assert held[device][0] == variables + (ema if reward_kl else 0), (held, variables, ema)
+    assert jax.tree.leaves(policy.variables)[0].sharding.device_set == {device}
+    assert jax.tree.leaves(policy.ema)[0].sharding.device_set == ({device} if reward_kl else {apart})
+
+
 def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does():
     """A native episodes rollout (`RolloutScheduler.episodes`) trains a GRPO objective as a sampled one
     does (one policy, `_trained_by`): reading its ratio at `sampling_temperature` 0.7, its packed proximal

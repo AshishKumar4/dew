@@ -594,14 +594,21 @@ class Scorer(Protocol):
     def shares_prefixes(self, train: bool = False) -> bool: ...
 
 
+def reads_reference(objective: object) -> bool:
+    """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
+    holds: a reward that pays its reward-side reference penalty where it states one
+    (`GRPOObjective.reward_kl`). The one rule a collection's rows (`_trained_by`, `penalized`) and a
+    rollout's copy of the run's weights onto its devices (`dew.training.rollout.on_devices`) read."""
+    return isinstance(objective, GRPOObjective) and objective.reward_kl > 0
+
+
 def _trained_by(objective: Scorer) -> tuple[bool, bool]:
     """What a collection's rows owe the objective they train, one policy every factory reads: rescored at
     the step's weights where a GRPO objective's ratio reads its policy at another `sampling_temperature`
     than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights give a ratio of 1; and
-    a reward that pays its reward-side reference penalty where it states one (`GRPOObjective.reward_kl`,
-    `penalized`)."""
+    a reward that pays its reward-side reference penalty (`reads_reference`, `penalized`)."""
     grpo = isinstance(objective, GRPOObjective)
-    return grpo and objective.sampling_temperature != 1.0, grpo and objective.reward_kl > 0
+    return grpo and objective.sampling_temperature != 1.0, reads_reference(objective)
 
 
 class RolloutScheduler:

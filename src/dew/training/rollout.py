@@ -129,7 +129,9 @@ def rolled_out[LossT, EffectsT](rollout: Rollout | None, state: TrainState, batc
     consumed = _Consumed(batch)
     further = {"further": consumed.reading(run.further(interval))} if _draws_further(rollout) else {}
     with run.held():
-        policy, key, held = on_devices(state, key, mesh)
+        from dew.objectives.rl.scheduler import reads_reference
+
+        policy, key, held = on_devices(state, key, mesh, reference=reads_reference(objective))
         # The copy's bytes on a device, each call's (`Interval.rollout_copied`): what a run that keeps its
         # variables on the host moves to sample, the step aside.
         interval.rollout_copied += max((copy for copy, _ in held.values()), default=0)
@@ -152,21 +154,22 @@ type Held = Mapping[Hashable, tuple[int, int]]
 rollout's policy reads there (`policy_bytes`): the copy of the host's, and the rest it holds."""
 
 
-def on_devices(state: TrainState, key: jax.Array, mesh: Mesh
+def on_devices(state: TrainState, key: jax.Array, mesh: Mesh, *, reference: bool
                ) -> tuple[TrainState, jax.Array, Held]:
     """`state` and its rollout's `key` as the rollout's policy reads them on `mesh`, the devices the run's
-    step runs on: each leaf of its weights (its variables, its EMA's) and the key held on other
-    devices (a host run's, `Layout(host=("variables",))`, on its CPU companion) copied there, placed as a
-    device run places it (its partition spec, `execution.spec_on`), once a call; every leaf `mesh`'s devices
-    hold already (a frozen tree beside the accelerator, a device run's whole state) as it is. With each
-    device's bytes of the weights it holds in its own memory, the copy's and the rest's. A copy the room
-    its devices' allocators leave beside the rest cannot hold is refused by name before it is made
-    (`refuse_past`, the planner's admission of the copy beside them)."""
+    step runs on: each leaf of the weights it reads (its variables, and its EMA's where it reads its
+    `reference`, `dew.objectives.rl.scheduler.reads_reference`) and the key held on other devices (a host
+    run's, `Layout(host=("variables",))`, on its CPU companion) copied there, placed as a device run places
+    it (its partition spec, `execution.spec_on`), once a call; every leaf `mesh`'s devices hold already (a
+    frozen tree beside the accelerator, a device run's whole state) as it is, and an EMA no rollout reads
+    where the run keeps it. With each device's bytes of the weights it holds in its own memory, the copy's
+    and the rest's. A copy the room its devices' allocators leave beside the rest cannot hold is refused by
+    name before it is made (`refuse_past`, the planner's admission of the copy beside them)."""
     from dew.distributed.host import transfer
     from dew.training.execution import spec_on
 
     devices = set(mesh.devices.flat)
-    weights = (state.variables, state.ema)
+    weights = (state.variables, state.ema if reference else None)
     counted = policy_bytes(weights, jax.tree.map(lambda leaf: leaf.sharding, weights), mesh)
     refuse_past(counted)
 
@@ -174,7 +177,8 @@ def on_devices(state: TrainState, key: jax.Array, mesh: Mesh
         return transfer(leaf, spec_on(mesh)(leaf)) if copied_in(leaf.sharding, devices) else leaf
 
     variables, ema = jax.tree.map(placed, weights)
-    return dataclasses.replace(state, variables=variables, ema=ema), placed(key), counted
+    policy = dataclasses.replace(state, variables=variables, ema=ema if reference else state.ema)
+    return policy, placed(key), counted
 
 
 def copied_in(sharding: jax.sharding.Sharding, devices: set) -> bool:
