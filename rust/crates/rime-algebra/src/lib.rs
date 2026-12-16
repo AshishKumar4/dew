@@ -17,3 +17,4 @@ pub mod rules;
 pub mod scan_rules;
 pub mod smt_cert;
 pub mod store;
+pub mod validate;

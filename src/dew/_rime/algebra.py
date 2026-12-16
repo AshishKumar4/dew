@@ -72,6 +72,9 @@ class ParamPricePayload(TypedDict):
     reduce_precision_bits: tuple[int, int] | None
     int_pow_exponent: int | None
     product: ProductPricePayload | None
+    shaped_kind: str | None
+    shaped_dims: list[int]
+    shaped_axes: list[int]
 
 
 class ArenaPayload(TypedDict):
@@ -845,6 +848,8 @@ class _PriceableRegion(Protocol):
     @property
     def leaves(self) -> int: ...
     @property
+    def literals(self) -> Sequence[object]: ...
+    @property
     def products(self) -> Mapping[int, _ProductMeta]: ...
     @property
     def params(self) -> Sequence[tuple[jcore.Primitive, Mapping[str, object]]]: ...
@@ -941,6 +946,24 @@ def build_region_price_payload(
         conv_dtype: str | None = None
         if "new_dtype" in params:
             conv_dtype = _rime_proofs._dtype_name(_as_proof_dtype(params["new_dtype"]))
+        shaped_kind: str | None = None
+        shaped_dims: list[int] = []
+        shaped_axes: list[int] = []
+        if primitive is jax.lax.broadcast_in_dim_p and "shape" in params and "broadcast_dimensions" in params:
+            shaped_kind = "broadcast_in_dim"
+            shaped_dims = _req_int_list(params["shape"])
+            shaped_axes = _req_int_list(params["broadcast_dimensions"])
+        elif primitive is jax.lax.transpose_p and "permutation" in params:
+            shaped_kind = "transpose"
+            shaped_axes = _req_int_list(params["permutation"])
+        elif primitive is jax.lax.reshape_p and "new_sizes" in params:
+            shaped_kind = "reshape"
+            shaped_dims = _req_int_list(params["new_sizes"])
+            if params.get("dimensions") is not None:
+                shaped_axes = _req_int_list(params["dimensions"])
+        elif primitive is jax.lax.squeeze_p and "dimensions" in params:
+            shaped_kind = "squeeze"
+            shaped_axes = _req_int_list(params["dimensions"])
         entry: ParamPricePayload = {
             "prim_name": primitive.name,
             "reduce_axes": _req_int_list(params["axes"]) if "axes" in params else [],
@@ -954,6 +977,9 @@ def build_region_price_payload(
                 _req_int(params["y"]) if primitive is jax.lax.integer_pow_p and "y" in params else None
             ),
             "product": None,
+            "shaped_kind": shaped_kind,
+            "shaped_dims": shaped_dims,
+            "shaped_axes": shaped_axes,
         }
         if primitive is jax.lax.dot_general_p and param_index in products:
             prod = products[param_index]
@@ -980,6 +1006,39 @@ def build_region_price_payload(
                 }
         params_out.append(entry)
     return leaves, params_out
+
+
+def build_region_contract(
+    region: _PriceableRegion,
+    roots: Sequence[Term] | None = None,
+) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
+    """Freezes independent `(literals, expected_roots)` typing contracts directly from `region`
+    BEFORE `egglog` runs so the Rust `CheckedDag` boundary validates outputs against the input
+    region without trusting `egglog`'s own fact tables."""
+    extents = region.extents
+    dtypes = region.dtypes
+    literals_out: list[tuple[list[int], str]] = []
+    for lit_idx, lit_val in enumerate(region.literals):
+        lit_term = Term.literal(lit_idx)
+        ext = extents.get(lit_term)
+        dt = dtypes.get(lit_term)
+        shape = [int(d) for d in (ext if ext is not None else np.shape(lit_val))]
+        raw_dt = dt if dt is not None else getattr(lit_val, "dtype", None)
+        if raw_dt is None:
+            raw_dt = np.asarray(lit_val).dtype
+        dt_name, _ = _rime_proofs.dtype_name_and_bytes(_as_proof_dtype(raw_dt))
+        literals_out.append((shape, dt_name))
+
+    expected_out: list[tuple[list[int] | None, str | None]] | None = None
+    if roots is not None:
+        expected_out = []
+        for root in roots:
+            ext = extents.get(root)
+            dt = dtypes.get(root)
+            shape_opt = [int(d) for d in ext] if ext is not None else None
+            dt_opt = _rime_proofs.dtype_name_and_bytes(dt)[0] if dt is not None else None
+            expected_out.append((shape_opt, dt_opt))
+    return literals_out, expected_out
 
 
 type AstDict = Mapping[str, object]

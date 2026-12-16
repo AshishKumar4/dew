@@ -19,8 +19,9 @@ from jax._src import ad_util
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
 from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
-from dew.algebra import rules, terms
+from dew.algebra import cost, extract, rules, terms
 from dew.nn import programs
+from dew.nn.kernels import targets
 
 
 @dataclasses.dataclass(frozen=True)
@@ -241,6 +242,34 @@ def emit_bundle(
     bundle = terms.Term.bundle(resolved)
     builder.emit_root("rime_root", root_name, bundle)
     return bundle, resolved
+
+
+def price_fused_unsaturated(
+    region: terms.Region,
+    target: targets.GpuTarget,
+    roots: Sequence[terms.Term] | None = None,
+) -> cost.Seconds:
+    """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
+    schedule = cost.fused(target)
+    builder = ProgramBuilder()
+    _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
+    leaves_payload, params_payload = cost.region_payload(region, target)
+    literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
+    outcome = _rime.algebra_saturate_and_extract(
+        builder.build(),
+        region.equations,
+        region.depth,
+        [],
+        target,
+        "fused",
+        leaves_payload,
+        params_payload,
+        root_name="main",
+        literals=literals_contract,
+        expected_roots=expected_roots,
+    )
+    _, _, total_work, _, total_extra = extract.resolve_outcome(outcome)
+    return cost.Seconds(total_work, schedule, total_extra)
 
 
 def reach_of(dtype) -> int:

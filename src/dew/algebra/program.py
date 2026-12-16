@@ -885,6 +885,7 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
     region_program = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
+    literals_contract, expected_roots = cost.region_contract(region, roots=roots)
     builtin, extra = engine.split_rulesets(firing)
     outcome = _rime.algebra_saturate_and_extract(
         region_program,
@@ -901,6 +902,8 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
         extra_rulesets=extra,
         root_name="main",
         compute_before=False,
+        literals=literals_contract,
+        expected_roots=expected_roots,
     )
     used_exact = int(outcome["report"]["fired"].get("reuse", 0)) > 0
     chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
@@ -911,7 +914,14 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms_out, strict=True))
     if changed:
         traced = _rime.algebra_price_traced_region(
-            region_program, target, "fused", leaves_payload, params_payload, root_name="main"
+            region_program,
+            target,
+            "fused",
+            leaves_payload,
+            params_payload,
+            root_name="main",
+            literals=literals_contract,
+            expected_roots=expected_roots,
         )
         before = cost.Seconds(traced["work"], schedule)
     else:
@@ -1361,23 +1371,7 @@ def priced(closed: jcore.Jaxpr, target: targets.GpuTarget) -> cost.Seconds:
     gives an XLA program it does not rewrite (a fused GEMM's prologue sides, `fused_gemm.priced`); its
     `Seconds`, whose work no rate of `target` prices its schedule tells (`Schedule.unpriced`)."""
     region = terms.region(_read(closed))
-    schedule = cost.fused(target)
-    builder = ProgramBuilder()
-    engine.emit_bundle(builder, region, root_name="main", include_summed=True)
-    leaves_payload, params_payload = cost.region_payload(region, target)
-    outcome = _rime.algebra_saturate_and_extract(
-        builder.build(),
-        region.equations,
-        region.depth,
-        [],
-        target,
-        "fused",
-        leaves_payload,
-        params_payload,
-        root_name="main",
-    )
-    _, _, total_work, _, total_extra = extract.resolve_outcome(outcome)
-    found = cost.Seconds(total_work, schedule, total_extra)
+    found = engine.price_fused_unsaturated(region, target)
     launched = cost.Work(kernels=max(0.0, 1.0 - found.work.kernels))  # its outputs' fusion, at least one
-    return found + cost.Seconds(launched, schedule)
+    return found + cost.Seconds(launched, found.schedule)
 

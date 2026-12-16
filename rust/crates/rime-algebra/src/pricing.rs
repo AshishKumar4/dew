@@ -1273,6 +1273,18 @@ pub struct ProductParamInfo {
     pub asks_default: bool,
 }
 
+/// Closed shape-op classification for `TermShaped` parameters (`broadcast_in_dim`, `transpose`,
+/// `reshape`, `squeeze`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapedParamKind {
+    BroadcastInDim,
+    Transpose,
+    Reshape,
+    Squeeze,
+    #[default]
+    Other,
+}
+
 /// Per-parameter metadata captured once from `Region.params`.
 #[derive(Debug, Clone)]
 pub struct ParamPriceInfo {
@@ -1282,6 +1294,9 @@ pub struct ParamPriceInfo {
     pub reduce_precision_bits: Option<(u32, u32)>,
     pub int_pow_exponent: Option<i64>,
     pub product: Option<ProductParamInfo>,
+    pub shaped_kind: ShapedParamKind,
+    pub shaped_dims: Vec<usize>,
+    pub shaped_axes: Vec<usize>,
 }
 
 /// Region-scoped pricing inputs passed once from the caller (zero per-node FFI callbacks).
@@ -1297,6 +1312,11 @@ pub struct RegionPriceSpec {
     pub forms_table: FormsTable,
     pub leaves: BTreeMap<i64, LeafPriceInfo>,
     pub params: Vec<ParamPriceInfo>,
+    /// Optional trusted `(shape, dtype)` table for `TermLiteral(i)` entries (`Region.literals`).
+    pub literals: Vec<(Vec<usize>, String)>,
+    /// Optional frozen ordered `(shape, dtype)` contract for the region's output root(s), captured
+    /// from `Region` BEFORE `egglog` runs (never derived from `egglog`'s own fact tables).
+    pub expected_roots: Option<Vec<(Option<Vec<usize>>, Option<String>)>>,
 }
 
 impl RegionPriceSpec {
@@ -3170,6 +3190,9 @@ mod tests {
                 reduce_precision_bits: None,
                 int_pow_exponent: None,
                 product: None,
+                shaped_kind: ShapedParamKind::Other,
+                shaped_dims: Vec::new(),
+                shaped_axes: Vec::new(),
             },
             ParamPriceInfo {
                 prim_name: "add".to_string(),
@@ -3178,6 +3201,9 @@ mod tests {
                 reduce_precision_bits: None,
                 int_pow_exponent: None,
                 product: None,
+                shaped_kind: ShapedParamKind::Other,
+                shaped_dims: Vec::new(),
+                shaped_axes: Vec::new(),
             },
         ];
 
@@ -3189,6 +3215,8 @@ mod tests {
             forms_table: FormsTable::None,
             leaves,
             params,
+            literals: Vec::new(),
+            expected_roots: None,
         };
 
         let region_program = r#"
@@ -3273,6 +3301,8 @@ mod tests {
                 forms_table: FormsTable::None,
                 leaves: BTreeMap::new(),
                 params: Vec::new(),
+                literals: Vec::new(),
+                expected_roots: None,
             };
             let mut eval = RegionRawWorkEvaluator::new(&spec, &region_works);
             assert!(eval.can_prune());
@@ -3371,6 +3401,8 @@ mod tests {
                 forms_table: FormsTable::None,
                 leaves: BTreeMap::new(),
                 params: Vec::new(),
+                literals: Vec::new(),
+                expected_roots: None,
             };
             let canon = spec.sum_nodes_to_cost(&works, &[0, 1]);
             for depth in 0..spec.num_levels() {
@@ -3406,7 +3438,7 @@ mod tests {
 
     #[test]
     fn lower_div_real_encloses_two_round_subnormal_underflow() {
-        // Exact Astra counterexample: `2^-1074 / 4.0` underflows to `0.0` in `rime_facts::work::units`
+        // Subnormal counterexample: `2^-1074 / 4.0` underflows to `0.0` in `rime_facts::work::units`
         // before scaling by `unit = 2^-10`, while combined `2^-1074 / (4.0 * 2^-10) = 2^-1066 > 0`.
         let tiny = f64::from_bits(1); // 2^-1074
         let rate = 4.0;

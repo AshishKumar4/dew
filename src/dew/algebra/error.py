@@ -112,6 +112,7 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
         if (made := region.outputs[output]) is not None:
             builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
     leaves_payload, params_payload = cost.region_payload(region, facts)
+    literals_contract, expected_roots = cost.region_contract(region, roots=roots)
     builtin, extra = engine.split_rulesets(admitted)
     outcome = _rime.algebra_saturate_and_extract(
         builder.build(),
@@ -129,6 +130,8 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
         compute_before=True,
         also_extract_stable=True,
         per_root_variants=variants,
+        literals=literals_contract,
+        expected_roots=expected_roots,
     )
     before_cost = outcome["before_cost"]
     if before_cost is None:
@@ -347,22 +350,7 @@ def _lowered(found: Sequence[jax.lax.DotAlgorithmPreset],
 def _priced(region: terms.Region, chosen: list[terms.Term], target) -> float:
     """The price of `chosen` together on `target`, each shared value once: extracted from an unsaturated
     graph of `region`'s facts holding them, where no rule has made another form of theirs."""
-    builder = ProgramBuilder()
-    engine.emit_bundle(builder, region, roots=chosen, root_name="main", include_summed=True)
-    leaves_payload, params_payload = cost.region_payload(region, target)
-    outcome = _rime.algebra_saturate_and_extract(
-        builder.build(),
-        region.equations,
-        region.depth,
-        [],
-        target,
-        "fused",
-        leaves_payload,
-        params_payload,
-        root_name="main",
-    )
-    _, levels, _, _, _ = extract.resolve_outcome(outcome)
-    return float(levels[0]["valued"])
+    return engine.price_fused_unsaturated(region, target, roots=chosen).value
 
 
 def _valued(region: terms.Region, consts, chosen: dict[Hashable, terms.Term], tree) -> Callable:
