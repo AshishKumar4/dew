@@ -175,17 +175,27 @@ def loaded(tmp_path: Path, populate, inherited: str = "/elsewhere") -> tuple[str
     return path, Path(preload), cublas == "True"
 
 
+def linked(site: Path, files: tuple[str, ...], cache: Path) -> None:
+    """`files` of `site` moved into `cache` and linked back in place, as `uv --link-mode=symlink` installs."""
+    cache.mkdir(exist_ok=True)
+    for file in files:
+        (site / file).replace(cache / Path(file).name)
+        (site / file).symlink_to(cache / Path(file).name)
+
+
 def test_a_cuda13_environment_runs_on_its_own_cudnn_first_on_both_paths(tmp_path):
     """The main tier's emulated runs on a Colab L4 run in the cuda13 lock's environment, which installs cuDNN
-    with its plugin: the plugin preloads that one, and its directory goes ahead of an inherited one holding
-    the cuda12 libraries on the library path, which the core looks up its engines on before its own directory
-    (row 17097: cuda12 engines beside a cuda13 core aborted XLA's compile); nothing is installed."""
+    with its plugin (its files linked from uv's cache or not): the plugin preloads that one, and its directory
+    goes ahead of an inherited one holding the cuda12 libraries on the library path, which the core looks up
+    its engines on before its own directory (row 17097: cuda12 engines beside a cuda13 core aborted XLA's
+    compile); nothing is installed."""
     foreign = tmp_path / "foreign"
     installed(foreign, "nvidia-cudnn-cu12", "9.27.0.42", (LIB, ENGINES))
 
     def populate(site):
         installed(site, "jax-cuda13-plugin", "1")
         installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
+        linked(site, (LIB, ENGINES), tmp_path / "uv-cache")
 
     inherited = str(foreign / "nvidia/cudnn/lib")
     path, preload, _ = loaded(tmp_path, populate, inherited)
@@ -249,5 +259,20 @@ def test_a_cudnn_whose_engines_another_wheel_overwrote_is_not_the_plugins(tmp_pa
         installed(site, "jax-cuda13-plugin", "1")
         installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
         installed(site, "nvidia-cudnn-cu12", "9.27.0.42", (ENGINES,))
+
+    given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
+
+
+def test_a_cudnn_whose_linked_engines_are_another_wheels_is_not_the_plugins(tmp_path):
+    """A cuda13 cuDNN whose core is its own file but whose engines are a link to a cuda12 wheel's is not whole
+    either: each of its files is read through its link, and the runner installs the cuda13 one."""
+    foreign = tmp_path / "foreign"
+    installed(foreign, "nvidia-cudnn-cu12", "9.27.0.42", (ENGINES,))
+
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
+        (site / ENGINES).unlink()
+        (site / ENGINES).symlink_to(foreign / ENGINES)
 
     given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)

@@ -78,7 +78,7 @@ def sha256(path):
 def owns(dist, lib):
     """Whether `lib` holds `dist`'s libraries whole, the core among them, each as its RECORD hashes it."""
     files = [(file, Path(dist.locate_file(file))) for file in dist.files or ()]
-    held = [(file, path) for file, path in files if path.resolve().parent == lib.resolve()]
+    held = [(file, path) for file, path in files if path.parent.resolve() == lib.resolve()]
     return any(file.name == "libcudnn.so.9" for file, _ in held) and all(
         file.hash and file.hash.mode == "sha256" and path.is_file() and sha256(path) == file.hash.value
         for file, path in held)
