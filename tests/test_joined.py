@@ -499,10 +499,11 @@ def test_an_attention_layers_query_key_and_value_under_a_recipe_are_one_product_
                            else JOINED_SEEDS["qkv", False])
 
 
-@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+@pytest.mark.parametrize("recipe", ["blockwise_fp8"])
 def test_an_mlps_gate_and_up_under_a_recipe_the_chain_declines_are_one_product_as_exact_as_apart(recipe):
     """A gated MLP's gate and up (256 wide each, 128 deep) under a recipe whose scales are its blocks' alone,
-    where the recipe's chain declines the MLP (a policy keeping its gated product, `GatedMLP._chained`): one
+    where the recipe's chain declines the MLP (a policy keeping its gated product, which blockwise FP8's chain
+    cannot keep; MXFP8's keeps it as its residual, row 17029, `GatedMLP._chained`): one
     recipe product of the two kernels side by side, a product fewer than apart, its output and every gradient
     on par with apart from float64 (check 1): their input quantized once, each weight block and cotangent
     block as apart, the input's gradient summed over both before it rounds."""
