@@ -7,7 +7,7 @@
 //! - Checks node growth via `(print-size)` (`CommandOutput::PrintAllFunctionsSize`) and fixpoint via
 //!   `CommandOutput::RunSchedule(report)` (`report.updated`), never serializing per iteration,
 //! - Extracts directly from in-memory `SerializeOutput.egraph` without JSON or Python callbacks,
-//! - Validates EVERY extracted DAG at the Rust boundary via Aeneas-clean `CheckedDag` before
+//! - Validates EVERY extracted DAG at the Rust boundary via pure-safe `CheckedDag` before
 //!   returning any term to Python,
 //! - Saturates independent program windows concurrently across CPU cores via `rayon`.
 
