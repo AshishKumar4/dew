@@ -2754,7 +2754,7 @@ fn algebra_transfer_equation_proof(
 
 #[pyfunction]
 #[pyo3(signature = (
-    name,
+    op_tag,
     bound,
     proved,
     out_dtype=None,
