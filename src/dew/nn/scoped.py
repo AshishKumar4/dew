@@ -5,13 +5,11 @@ module's own path, and draws from its own streams alone."""
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 
 import jax
 from flax import linen as nn
 from flax.core import lift
-from flax.linen import module as flax_module
 from flax.linen.transforms import lift_direct_transform
 
 
@@ -26,13 +24,10 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[[Callable], Value]
     module's own collections are left as they were; it runs at its one scope, sharing no other module's.
 
     Each call draws from its streams as a call of its own does, its counters from zero (`Scope.rewound`):
-    `lift.pack`'s scopes share one tree of counters, so a call applied again, a reverse recomputing its
-    forward, drew other keys from the same streams than its first did, and `nn.map_variables`, which filters
-    the enclosing scope's streams, draws one key for every row and token a scan or a vmap holds. Each call
-    runs under the method interceptors installed where `applied_in_scope` is called (`interceptors`), in
-    place of those installed where it runs (`intercepted_by`): a reverse run after their blocks closed
-    applies what its forward applied."""
-    installed = interceptors()
+    `lift.pack`'s scopes share one tree of counters, so a call applied again, the program a reverse
+    recomputes staged beside its forward's (`spanned._staged`), drew other keys from the same streams than the
+    first did, and `nn.map_variables`, which filters the enclosing scope's streams, draws one key for every
+    row and token a scan or a vmap holds."""
 
     def transform(call, scope):
         def inner(scope_fn, repack_fn, variable_groups, rng_groups):
@@ -44,8 +39,7 @@ def applied_in_scope[Value](module: nn.Module, body: Callable[[Callable], Value]
             def apply(variables: Mapping, rngs: Mapping[str, jax.Array], *args, **kwargs):
                 own = scope_fn(((dict(variables),),), ((dict(rngs),),), mutable_filter=writes)
                 own = own.rewound(rewind_rngs=True)
-                with intercepted_by(installed):
-                    out = call(own, *args, **kwargs)
+                out = call(own, *args, **kwargs)
                 ((written,),) = repack_fn(own)
                 return out, {name: tree for name, tree in written.items() if name != "params"}
 
@@ -62,32 +56,6 @@ def row_streams(module: nn.Module, count: int) -> dict[str, jax.Array]:
     if not module.has_rng("dropout"):
         return {}
     return {"dropout": jax.random.split(module.make_rng("dropout"), count)}
-
-
-def interceptors() -> tuple[Callable, ...]:
-    """The Flax method interceptors installed here (`nn.intercept_methods`, Flax's own stack), the innermost
-    first, as the stack iterates them."""
-    return tuple(flax_module._global_interceptor_stack)
-
-
-@contextlib.contextmanager
-def intercepted_by(installed: tuple[Callable, ...]) -> Iterator[None]:
-    """Within the block, Flax's interceptor stack holding `installed` (`interceptors`') in place of what it
-    holds, restored after."""
-    stack = flax_module._global_interceptor_stack
-    if tuple(stack) == installed:
-        yield
-        return
-    held = [stack.pop() for _ in range(len(stack))]
-    for interceptor in reversed(installed):
-        stack.push(interceptor)
-    try:
-        yield
-    finally:
-        for _ in installed:
-            stack.pop()
-        for interceptor in reversed(held):
-            stack.push(interceptor)
 
 
 def _called(module: nn.Module, *args, **kwargs):

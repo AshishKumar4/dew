@@ -1066,10 +1066,10 @@ def test_a_recomputed_loops_reverse_is_the_derivative_of_the_masks_its_forward_d
 def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_under(reads):
     """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, its forward run inside
     `jax.vjp` under a caller's Flax method interceptor tripling its layers' feed-forwards, its pullback run
-    after the interceptor's block closed: its reverse applies each span's sub-blocks again under the
-    interceptors its forward ran under (`scoped.intercepted_by`), so its logits and every gradient are those
-    of the same loop keeping its forward's residuals (check 1; row 17115's review: the reverse applied them
-    under whatever was installed where it ran, here none)."""
+    after the interceptor's block closed: its reverse recomputes each span's sub-blocks by the program its
+    forward staged, intercepted (`spanned._staged`), so its logits and every gradient are those of the same
+    loop keeping its forward's residuals (check 1; row 17115's review: the reverse applied them under
+    whatever was installed where it ran, here none)."""
     from model_support import with_logit_cotangent
     from test_loop import VOCAB, drawn, tiny
 
@@ -1093,6 +1093,45 @@ def test_a_recomputed_loops_reverse_applies_the_interceptors_its_forward_ran_und
     draw = with_logit_cotangent(drawn(kept, 16, 8), VOCAB, 0x116)
     assert_as_exact(run(recomputed), run(kept), draw, "a recomputed loop's reverse, its forward intercepted",
                     seeds=SPAN_SEEDS, truth_fn=run(kept.clone(dtype=jnp.float64)))
+
+
+@attending("reference")
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loop_quantized_by_qwix_alone_takes_its_quantized_forwards_gradient(reads):
+    """A loop whose passes are recomputed (`Loop.remat`), plain or reading residuals, quantized by Qwix's
+    QAT provider directly (`qwix.quantize_model`, which sets none of Dew's own quantization contexts and
+    installs its hooks for the model's call alone): its reverse recomputes each span's sub-blocks by the
+    program its forward staged, quantized (`spanned._staged`), so its gradient is that of the same loop
+    keeping its forward's residuals, but for a rare activation float32 rounds across a step of its four-bit
+    grid (row 17115's review: the reverse, run after the call returned, recomputed its sub-blocks' products
+    unquantized, a step's error in every one)."""
+    qwix = pytest.importorskip("qwix")
+    from test_loop import drawn, tiny
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    kept = tiny(num_layers=6, dtype="float32", loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule))
+    variables, ids = drawn(kept, 8, 2)(0)
+
+    def gradient(model):
+        rules = [qwix.QtRule(module_path=".*_proj", weight_qtype=jnp.int4, act_qtype=jnp.int4)]
+        # Its jit off, where Qwix finds a weight by its value.
+        made = qwix.QtProvider(rules, disable_jit=True)
+        quantized = qwix.quantize_model(model, made)
+
+        def loss(params):
+            logits = quantized.apply({**variables, "params": params}, ids, train=True)
+            return jnp.sum(jnp.sin(logits.astype(jnp.float32)))
+        found = jax.grad(loss)(variables["params"])
+        assert not made.get_unused_rules()
+        return found
+
+    want = jax.tree.leaves(gradient(kept))
+    got = jax.tree.leaves(gradient(kept.clone(loop=dataclasses.replace(kept.loop, remat=True))))
+    # The whole gradient's relative distance, which a rare rounding across a step moves by far less.
+    apart = sum(float(np.sum(np.square(np.asarray(g) - np.asarray(w))))
+                for g, w in zip(got, want, strict=True))
+    whole = sum(float(np.sum(np.square(np.asarray(w)))) for w in want)
+    assert apart <= 1e-6 * whole, (apart, whole)
 
 
 @pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
