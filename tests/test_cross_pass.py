@@ -17,6 +17,7 @@ from flax import linen as nn
 from map_judge import marked_seeds
 from model_support import (
     TINY_DECODER,
+    assert_leaves_equal,
     attending,
     compiled_apply,
     decode_steps,
@@ -781,18 +782,10 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
                     mesh=MeshSpec(fsdp=1).build(jax.devices()[:1])).fit(data, steps=1, checkpoint_every=1,
                                                                        log_every=100)
 
-    def assert_read(read, want, where: str) -> None:
-        got, wanted = (dict(jax.tree_util.tree_leaves_with_path(tree)) for tree in (read, want))
-        assert got.keys() == wanted.keys(), (where,
-                                             sorted(map(jax.tree_util.keystr, got.keys() ^ wanted.keys())))
-        for path, leaf in wanted.items():
-            np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
-                                          err_msg=f"{where} {jax.tree_util.keystr(path)}")
-
     with Checkpoints(directory) as checkpoints:
         resumed, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
     for field in ("variables", "opt_state", "ema"):
-        assert_read(getattr(resumed, field), getattr(state, field), f"resumed {field}")
+        assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
     saved = SavedRun.pinned(directory)
     mesh, layout = MeshSpec(fsdp=3), Layout(min_shard=1, tolerance=1.0)
     ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
@@ -800,7 +793,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
         host = saved.variables(ema=ema, on_host=True)
         for read, where in ((host, "host"), (saved.variables(ema=ema, mesh=mesh, layout=layout), "placed"),
                             (saved.placement(mesh=mesh, layout=layout).place(host), "placed from the host")):
-            assert_read(read["params"], want["params"], f"{where}, ema={ema}")
+            assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
             assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
 
 

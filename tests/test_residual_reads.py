@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import TINY_DECODER, decode_steps, model_draw, prefixes_forward
+from model_support import TINY_DECODER, assert_leaves_equal, decode_steps, model_draw, prefixes_forward
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
@@ -605,14 +605,9 @@ def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models
                     checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
         data, steps=1, checkpoint_every=1, log_every=100)
     saved = SavedRun.pinned(directory)
-    want = dict(jax.tree_util.tree_leaves_with_path(state.variables["params"]))
     for on_host in (False, True):
         read = saved.variables(ema=False, on_host=on_host)
-        got = dict(jax.tree_util.tree_leaves_with_path(read["params"]))
-        assert got.keys() == want.keys(), sorted(map(jax.tree_util.keystr, got.keys() ^ want.keys()))
-        for path, leaf in want.items():
-            np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
-                                          err_msg=jax.tree_util.keystr(path))
+        assert_leaves_equal(read["params"], state.variables["params"], f"on_host={on_host}")
         assert np.isfinite(np.asarray(looped.apply(read, tokens))).all()
     task = TextGeneration.from_saved(saved, ema=False, mesh=MeshSpec(), dtype=jnp.bfloat16)
     placed = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(task.placed)]
