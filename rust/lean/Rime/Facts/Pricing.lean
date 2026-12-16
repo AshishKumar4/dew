@@ -12,8 +12,8 @@ open Aeneas Aeneas.Std Result rime_facts
 
 namespace Rime.Facts
 
-/-- Closes `e ⦃ _ => True ⦄` for code built of `ok` steps, branches and tuple bindings, which returns
-on every path. -/
+/-- Closes `e ⦃ _ => True ⦄` for code built of `ok` steps, branches and tuple bindings, which
+returns on every path. -/
 macro "returns" : tactic => `(tactic|
   (repeat' (first
      | (guard_target =ₛ True; exact True.intro)
@@ -23,7 +23,7 @@ macro "returns" : tactic => `(tactic|
      | simp [WP.spec_ok])))
 
 open Lean Meta Elab Tactic in
-/-- The program of a goal `m ⦃ p ⦄`, and whether it branches at its head. -/
+/-- The program of a goal `m ⦃ p ⦄`. -/
 def specProgram? (goal : Expr) : MetaM (Option Expr) := do
   let goal ← instantiateMVars goal
   return if goal.isAppOfArity ``Aeneas.Std.WP.spec 3 then some (goal.getArg! 1) else none
@@ -57,15 +57,21 @@ elab "guard_bound_branch" : tactic => do
   let some m := bound? | throwError "the program does not bind"
   unless ← branches m do throwError "the program does not bind a branch"
 
+/-- Unfolds the library functions the extraction models as `ok` of a value
+(`Generated/RimeFacts/FunsExternal.lean`), and the binds and tuple destructurings they leave. -/
+macro "models" : tactic => `(tactic|
+  simp only [lift, bind_ok, uncurry, core.num.nonzero.NonZero.get,
+    F64.Insts.CoreConvertFromU32.from, core.f64.F64.INFINITY, core.f64.F64.NEG_INFINITY, core.option.Option.or,
+    F64.Insts.CoreDefaultDefault.default, core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
+    core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from])
+
 /-- Walks code that returns on every path: each call by its spec, each branch, each `ok` binding,
 and the library functions modelled as `ok` of a value. -/
 macro "walk" : tactic => `(tactic|
   (repeat' (first
      | (guard_target =ₛ True; exact True.intro)
      | step
-     | simp only [lift, core.num.nonzero.NonZero.get, F64.Insts.CoreConvertFromU32.from,
-         core.f64.F64.INFINITY, core.f64.F64.NEG_INFINITY, core.option.Option.or,
-         F64.Insts.CoreDefaultDefault.default]
+     | models
      | split_head
      | split
      | simp [WP.spec_ok])))
@@ -83,10 +89,7 @@ macro "flow" : tactic => `(tactic|
         beta_reduce)
      | step
      | split_head
-     | simp only [lift, bind_ok, uncurry, core.num.nonzero.NonZero.get, F64.Insts.CoreConvertFromU32.from,
-         core.f64.F64.INFINITY, core.f64.F64.NEG_INFINITY, core.option.Option.or,
-         F64.Insts.CoreDefaultDefault.default, core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN,
-         core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from]
+     | models
      | simp only [WP.spec_ok])))
 
 /-! ## The settled `max` and `min`, and a chain's own arithmetic -/
@@ -213,7 +216,8 @@ theorem extend_chains_spec (v : alloc.vec.Vec work.Chain) (s : Slice work.Chain)
 theorem parallel_chains_spec (left right : Slice work.Chain)
     (h : left.length + right.length ≤ Usize.max) :
     work.parallel_chains left right ⦃ r => r.length ≤ left.length + right.length ⦄ := by
-  have hclone : ∀ (l : Slice work.Chain), ∀ x ∈ l.val, work.Chain.Insts.CoreCloneClone.clone x = ok x :=
+  have hclone :
+      ∀ (l : Slice work.Chain), ∀ x ∈ l.val, work.Chain.Insts.CoreCloneClone.clone x = ok x :=
     fun _ _ _ => rfl
   unfold work.parallel_chains
   step*
@@ -273,7 +277,8 @@ theorem followed_chains_spec (first then_ : Slice work.Chain)
     (h : first.length * then_.length ≤ Usize.max) :
     work.followed_chains first then_
       ⦃ r => r.length ≤ first.length * then_.length + first.length + then_.length ⦄ := by
-  have hclone : ∀ (l : Slice work.Chain), ∀ x ∈ l.val, work.Chain.Insts.CoreCloneClone.clone x = ok x :=
+  have hclone :
+      ∀ (l : Slice work.Chain), ∀ x ∈ l.val, work.Chain.Insts.CoreCloneClone.clone x = ok x :=
     fun _ _ _ => rfl
   unfold work.followed_chains
   step*
@@ -492,28 +497,40 @@ theorem chainsUpTo_mono (l : List work.Work) {n m : ℕ} (h : n ≤ m) :
   unfold chainsUpTo
   exact ((List.take_sublist_take_left h).map _).sum_le_sum (fun _ _ => Nat.zero_le _)
 
-/-- `most_works`'s loop: every work's chains joined to those kept, where all fit a `Vec`. -/
+/-- `Work::widened(other)`: the counts raised, the other's chains beside these, where both fit a
+`Vec`. -/
 @[step]
-theorem most_works_loop_spec (works : Slice work.Work) (f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 : F64)
-    (v : alloc.vec.Vec work.Chain) (most : F64) (next : Std.Usize)
-    (hn : next.val ≤ works.length) (hv : v.length ≤ chainsUpTo works.val next.val)
+theorem widened_spec (a b : work.Work) (h : a.chains.length + b.chains.length ≤ Usize.max) :
+    work.Work.widened a b ⦃ r => r.chains.length ≤ a.chains.length + b.chains.length ⦄ := by
+  unfold work.Work.widened
+  step*
+  all_goals
+    simp only [deref_length] at *
+    assumption
+
+/-- `most_works`'s loop: every work widened into the kept one, where all their chains fit a
+`Vec`. -/
+@[step]
+theorem most_works_loop_spec (works : Slice work.Work) (acc : work.Work) (most : F64)
+    (next : Std.Usize) (hn : next.val ≤ works.length)
+    (hv : acc.chains.length ≤ chainsUpTo works.val next.val)
     (h : chainsUpTo works.val works.length ≤ Usize.max) :
-    work.most_works_loop works f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15 f16 f17 f18 f19 f20 f21 f22 f23 f24 f25 v most next ⦃ _ => True ⦄ := by
+    work.most_works_loop works acc most next ⦃ _ => True ⦄ := by
   unfold work.most_works_loop
-  apply loop.spec_decr_nat
-    (fun (s : F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × alloc.vec.Vec work.Chain × F64 × Std.Usize) => match s with | (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, next) => works.length - next.val)
-    (fun s => match s with
-      | (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, v, _, next) => next.val ≤ works.length ∧ v.length ≤ chainsUpTo works.val next.val)
-  · rintro ⟨f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, v', most', next'⟩ ⟨hn', hv'⟩
+  apply loop.spec_decr_nat (fun (s : work.Work × F64 × Std.Usize) => works.length - s.2.2.val)
+    (fun s => s.2.2.val ≤ works.length ∧ s.1.chains.length ≤ chainsUpTo works.val s.2.2.val)
+  · rintro ⟨acc', most', next'⟩ ⟨hn', hv'⟩
+    simp only at hn' hv'
     unfold work.most_works_loop.body
     step*
-    all_goals have hlt : next'.val < works.length := by scalar_tac
-    all_goals have hmono := chainsUpTo_mono works.val (show next'.val + 1 ≤ works.length by omega)
-    all_goals have key : v'.length + w.chains.length ≤ chainsUpTo works.val (next'.val + 1) := by rw [chainsUpTo_succ works.val next'.val hlt, w_post]; exact Nat.add_le_add_right hv' _
-    · simp only [deref_length]; exact le_trans key (le_trans hmono h)
+    all_goals have hk := chainsUpTo_succ works.val next'.val (by scalar_tac)
+    · rw [w_post]
+      have := le_trans (chainsUpTo_mono works.val (show next'.val + 1 ≤ works.length by scalar_tac)) h
+      omega
     · refine ⟨by scalar_tac, ?_, by scalar_tac⟩
       rw [next1_post]
-      exact le_trans (by simpa only [deref_length] using v1_post) key
+      rw [w_post] at acc1_post
+      omega
   · exact ⟨hn, hv⟩
 
 /-- `most_works(works)` never fails where all the works' chains fit a `Vec`. -/
@@ -565,7 +582,8 @@ theorem target_memory_rate_spec (t : catalog.TargetSpec) :
 
 @[step]
 theorem target_loaded_clock_hz_spec (t : catalog.TargetSpec) :
-    catalog.TargetSpec.loaded_clock_hz t ⦃ r => r = catalog.TargetSpec.loaded_clock_hz.read t ⦄ := by
+    catalog.TargetSpec.loaded_clock_hz t
+      ⦃ r => r = catalog.TargetSpec.loaded_clock_hz.read t ⦄ := by
   simp [catalog.TargetSpec.loaded_clock_hz, WP.spec_ok]
 
 @[step]
@@ -575,12 +593,14 @@ theorem target_step_seconds_spec (t : catalog.TargetSpec) :
 
 @[step]
 theorem target_kernel_step_seconds_spec (t : catalog.TargetSpec) :
-    catalog.TargetSpec.kernel_step_seconds t ⦃ r => r = catalog.TargetSpec.kernel_step_seconds.read t ⦄ := by
+    catalog.TargetSpec.kernel_step_seconds t
+      ⦃ r => r = catalog.TargetSpec.kernel_step_seconds.read t ⦄ := by
   simp [catalog.TargetSpec.kernel_step_seconds, WP.spec_ok]
 
 @[step]
 theorem target_product_latency_spec (t : catalog.TargetSpec) :
-    catalog.TargetSpec.product_latency t ⦃ r => r = catalog.TargetSpec.product_latency.read t ⦄ := by
+    catalog.TargetSpec.product_latency t
+      ⦃ r => r = catalog.TargetSpec.product_latency.read t ⦄ := by
   simp [catalog.TargetSpec.product_latency, WP.spec_ok]
 
 @[step]
@@ -595,7 +615,8 @@ theorem target_store_latency_spec (t : catalog.TargetSpec) :
 
 @[step]
 theorem target_store_reduce_latency_spec (t : catalog.TargetSpec) :
-    catalog.TargetSpec.store_reduce_latency t ⦃ r => r = catalog.TargetSpec.store_reduce_latency.read t ⦄ := by
+    catalog.TargetSpec.store_reduce_latency t
+      ⦃ r => r = catalog.TargetSpec.store_reduce_latency.read t ⦄ := by
   simp [catalog.TargetSpec.store_reduce_latency, WP.spec_ok]
 
 @[step]
@@ -605,7 +626,8 @@ theorem target_fence_latency_spec (t : catalog.TargetSpec) :
 
 @[step]
 theorem target_barrier_seconds_spec (t : catalog.TargetSpec) :
-    catalog.TargetSpec.barrier_seconds t ⦃ r => r = catalog.TargetSpec.barrier_seconds.read t ⦄ := by
+    catalog.TargetSpec.barrier_seconds t
+      ⦃ r => r = catalog.TargetSpec.barrier_seconds.read t ⦄ := by
   simp [catalog.TargetSpec.barrier_seconds, WP.spec_ok]
 
 @[step]
@@ -644,12 +666,14 @@ theorem per_second_spec (a b : Option F64) : work.per_second a b ⦃ _ => True �
   walk
 
 @[step]
-theorem residual_spec (a : Option F64) (f : F64) (b : Option F64) : work.residual a f b ⦃ _ => True ⦄ := by
+theorem residual_spec (a : Option F64) (f : F64) (b : Option F64) :
+    work.residual a f b ⦃ _ => True ⦄ := by
   unfold work.residual
   walk
 
 @[step]
-theorem rates_spec (t : catalog.TargetSpec) (device : Bool) : work.rates t device ⦃ _ => True ⦄ := by
+theorem rates_spec (t : catalog.TargetSpec) (device : Bool) :
+    work.rates t device ⦃ _ => True ⦄ := by
   unfold work.rates
   flow
 
@@ -669,7 +693,8 @@ theorem max_unit_spec (u : work.UnitSeconds) : work.UnitSeconds.max_unit u ⦃ _
   walk
 
 @[step]
-theorem latency_bound_spec (w : work.Work) (r : work.Rates) (t : catalog.TargetSpec) (held : F64) : work.latency_bound w r t held ⦃ _ => True ⦄ := by
+theorem latency_bound_spec (w : work.Work) (r : work.Rates) (t : catalog.TargetSpec) (held : F64) :
+    work.latency_bound w r t held ⦃ _ => True ⦄ := by
   unfold work.latency_bound
   walk
 
@@ -679,7 +704,8 @@ theorem spanned_spec (w : work.Work) (l : Option F64) : work.spanned w l ⦃ _ =
   walk
 
 @[step]
-theorem step_latency_spec (t : catalog.TargetSpec) (device : Bool) : work.step_latency t device ⦃ _ => True ⦄ := by
+theorem step_latency_spec (t : catalog.TargetSpec) (device : Bool) :
+    work.step_latency t device ⦃ _ => True ⦄ := by
   unfold work.step_latency
   walk
 
@@ -689,7 +715,8 @@ theorem latencies_of_spec (t : catalog.TargetSpec) : work.Latencies.of t ⦃ _ =
   walk
 
 @[step]
-theorem latencies_waited_spec (l : work.Latencies) (c : work.Chain) : work.Latencies.waited l c ⦃ _ => True ⦄ := by
+theorem latencies_waited_spec (l : work.Latencies) (c : work.Chain) :
+    work.Latencies.waited l c ⦃ _ => True ⦄ := by
   unfold work.Latencies.waited
   walk
 
@@ -703,7 +730,8 @@ theorem price_group_loop_spec (items : Slice (F64 × Option F64)) (out : alloc.v
   unfold work.price_group_loop
   apply loop.spec_decr_nat
     (fun (s : alloc.vec.Vec F64 × F64 × Std.Usize) => items.length - s.2.2.val)
-    (fun s => s.2.2.val ≤ items.length ∧ s.1.length + (items.length - s.2.2.val) = out.length + (items.length - i.val))
+    (fun s => s.2.2.val ≤ items.length ∧
+      s.1.length + (items.length - s.2.2.val) = out.length + (items.length - i.val))
   · rintro ⟨out', sum', i'⟩ ⟨hi', ho'⟩
     simp only at hi' ho'
     unfold work.price_group_loop.body
@@ -716,7 +744,8 @@ theorem price_group_loop_spec (items : Slice (F64 × Option F64)) (out : alloc.v
       simp only [x_post, List.length_append, List.length_singleton]
       scalar_tac
     · split <;> step* <;>
-        (simp_all only [alloc.vec.Vec.length, Slice.length, List.length_append, List.length_singleton]
+        (simp_all only [alloc.vec.Vec.length, Slice.length, List.length_append,
+           List.length_singleton]
          scalar_tac)
   · exact ⟨hi, rfl⟩
 
@@ -725,7 +754,8 @@ theorem units_spec (w : work.Work) (r : work.Rates) : work.units w r ⦃ _ => Tr
   unfold work.units
   walk
   all_goals
-    simp only [Array.to_slice, Array.make, Slice.length, alloc.vec.Vec.length, with_capacity_length] at *
+    simp only [Array.to_slice, Array.make, Slice.length, alloc.vec.Vec.length,
+      with_capacity_length] at *
     simp_all
     scalar_tac
 
@@ -782,7 +812,8 @@ theorem waited_whole_spec (w : work.Work) (t : catalog.TargetSpec) :
   unfold work.waited_whole
   flow
 
-/-- `walked(work, target)`: a work's seconds walked on a multiprocessor, for every work and target. -/
+/-- `walked(work, target)`: a work's seconds walked on a multiprocessor, for every work and
+target. -/
 @[step]
 theorem walked_spec (w : work.Work) (t : catalog.TargetSpec) : work.walked w t ⦃ _ => True ⦄ := by
   unfold work.walked

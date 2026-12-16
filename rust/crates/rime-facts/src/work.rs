@@ -539,6 +539,39 @@ impl Work {
         Ok(out)
     }
 
+    /// Each count raised to the other's where the other's is larger, and the other's chains run
+    /// beside these: `most_works`' fold. The device reads and issue excess are the caller's.
+    fn widened(mut self, other: &Self) -> Self {
+        self.flops = self.flops.larger(other.flops);
+        self.operations = self.operations.larger(other.operations);
+        self.exponentials = self.exponentials.larger(other.exponentials);
+        self.conversions = self.conversions.larger(other.conversions);
+        self.device_bytes = self.device_bytes.larger(other.device_bytes);
+        self.l2_bytes = self.l2_bytes.larger(other.l2_bytes);
+        self.shared_bytes = self.shared_bytes.larger(other.shared_bytes);
+        self.tf32_flops = self.tf32_flops.larger(other.tf32_flops);
+        self.span = self.span.larger(other.span);
+        self.fp8_flops = self.fp8_flops.larger(other.fp8_flops);
+        self.nvfp4_flops = self.nvfp4_flops.larger(other.nvfp4_flops);
+        self.nvfp4_k96_flops = self.nvfp4_k96_flops.larger(other.nvfp4_k96_flops);
+        self.kernels = self.kernels.larger(other.kernels);
+        self.kept_bytes = self.kept_bytes.larger(other.kept_bytes);
+        self.integer_operations = self.integer_operations.larger(other.integer_operations);
+        self.integer_multiply_adds = self.integer_multiply_adds.larger(other.integer_multiply_adds);
+        self.unpriced_operations = self.unpriced_operations.larger(other.unpriced_operations);
+        self.fused_multiply_adds = self.fused_multiply_adds.larger(other.fused_multiply_adds);
+        self.shuffles = self.shuffles.larger(other.shuffles);
+        self.global_reductions = self.global_reductions.larger(other.global_reductions);
+        self.partial_reductions = self.partial_reductions.larger(other.partial_reductions);
+        self.whole_reductions = self.whole_reductions.larger(other.whole_reductions);
+        self.pair_reductions = self.pair_reductions.larger(other.pair_reductions);
+        self.quad_reductions = self.quad_reductions.larger(other.quad_reductions);
+        self.bulk_reductions = self.bulk_reductions.larger(other.bulk_reductions);
+        self.control = self.control.larger(other.control);
+        self.chains = parallel_chains(&self.chains, &other.chains);
+        self
+    }
+
     pub fn scaled_per_program(&self, count: f64) -> Self {
         Self {
             flops: self.flops / count,
@@ -590,33 +623,7 @@ pub fn most_works(works: &[Work]) -> Work {
     while next < works.len() {
         let w = &works[next];
         next += 1;
-        acc.flops = acc.flops.larger(w.flops);
-        acc.operations = acc.operations.larger(w.operations);
-        acc.exponentials = acc.exponentials.larger(w.exponentials);
-        acc.conversions = acc.conversions.larger(w.conversions);
-        acc.device_bytes = acc.device_bytes.larger(w.device_bytes);
-        acc.l2_bytes = acc.l2_bytes.larger(w.l2_bytes);
-        acc.shared_bytes = acc.shared_bytes.larger(w.shared_bytes);
-        acc.tf32_flops = acc.tf32_flops.larger(w.tf32_flops);
-        acc.span = acc.span.larger(w.span);
-        acc.fp8_flops = acc.fp8_flops.larger(w.fp8_flops);
-        acc.nvfp4_flops = acc.nvfp4_flops.larger(w.nvfp4_flops);
-        acc.nvfp4_k96_flops = acc.nvfp4_k96_flops.larger(w.nvfp4_k96_flops);
-        acc.kernels = acc.kernels.larger(w.kernels);
-        acc.kept_bytes = acc.kept_bytes.larger(w.kept_bytes);
-        acc.integer_operations = acc.integer_operations.larger(w.integer_operations);
-        acc.integer_multiply_adds = acc.integer_multiply_adds.larger(w.integer_multiply_adds);
-        acc.unpriced_operations = acc.unpriced_operations.larger(w.unpriced_operations);
-        acc.fused_multiply_adds = acc.fused_multiply_adds.larger(w.fused_multiply_adds);
-        acc.shuffles = acc.shuffles.larger(w.shuffles);
-        acc.global_reductions = acc.global_reductions.larger(w.global_reductions);
-        acc.partial_reductions = acc.partial_reductions.larger(w.partial_reductions);
-        acc.whole_reductions = acc.whole_reductions.larger(w.whole_reductions);
-        acc.pair_reductions = acc.pair_reductions.larger(w.pair_reductions);
-        acc.quad_reductions = acc.quad_reductions.larger(w.quad_reductions);
-        acc.bulk_reductions = acc.bulk_reductions.larger(w.bulk_reductions);
-        acc.control = acc.control.larger(w.control);
-        acc.chains = parallel_chains(&acc.chains, &w.chains);
+        acc = acc.widened(w);
         max_issued = max_issued.larger(w.issued());
     }
     acc.device_reads = read_maxima(works);
