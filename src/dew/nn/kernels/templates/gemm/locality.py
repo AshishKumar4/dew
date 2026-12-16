@@ -445,15 +445,17 @@ _SUMMED_ROWS = -1
 """Sum of row-local cotangent contributions for a shared argument, no remaining row coordinate."""
 
 
-def _same_rows(jaxpr, axes):
+def _same_rows(jaxpr, axes, along: int = 0):
     """Prove the *executed pullback* is row-local. Each varying value has one row axis. A shared
     input's gradient may sum zero-cotangent-preserving contributions over rows, but a row-dependent
-    primal may not reduce across them, and a sum may never be broadcast back into a per-row gradient."""
+    primal may not reduce across them, and a sum may never be broadcast back into a per-row gradient.
+    `along`, the cotangent's tracked axis: its rows (0), or its columns (1) to prove the pullback local
+    along them."""
     flat = programs.flattened(jaxpr)[0]
     if flat.effects:
         return False
     cotangent = flat.invars[-1]
-    tracks = dict(zip(flat.invars, (*axes, 0), strict=True))
+    tracks = dict(zip(flat.invars, (*axes, along), strict=True))
     zeros = {cotangent}
     producers = {out: eq for eq in flat.eqns for out in eq.outvars}
     invariant: dict = {}
@@ -636,17 +638,41 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
                       for extent, name in zip(array.shape, names, strict=True))
         args.append(jax.ShapeDtypeStruct(shape, array.dtype))
     inputs, row_axes = tuple(args), tuple(axes)
-    def build():
-        def formed(*values):
-            return prologue(*values).astype(dtype)
+    return tuning.once_a_call(prologue, ('row-local pullback', inputs, row_axes),
+                              lambda: _same_rows(_reverse(prologue, inputs, dtype), row_axes))
 
-        def reverse(*values):
-            *primals, cotangent = values
-            return jax.vjp(formed, *primals)[1](cotangent)
-        # The cotangent its output's: a parted prologue's (`hooks.Parted`) one range's, narrower than rows.
-        graph = jax.make_jaxpr(reverse)(*inputs, jax.eval_shape(formed, *inputs)).jaxpr
-        return _same_rows(graph, row_axes)
-    return tuning.once_a_call(prologue, ('row-local pullback', inputs, row_axes), build)
+
+def entrywise_pullback(prologue, lhs, arrays, dtype) -> bool:
+    """May a launch pull `prologue` back a tile at a time, whatever its tile (`pulled.launched`'s rows launch,
+    each program a block of rows' columns): its actual pullback each entry's own, its reverse traced once
+    and proven local along the rows and along the columns (`_same_rows` each way), every operand `lhs`'s
+    `[rows, depth]`. A preformed operand's prologue (`gemm`'s `applied`) ran on no tile, so a dense call's
+    tiles prove nothing of it (row 17305: a centring across rows pulled back a row at a time gave zeros)."""
+    rows, width = lhs.shape
+    if not rows or not width:
+        return True
+    inputs = (jax.ShapeDtypeStruct(lhs.shape, dtype),
+              *(jax.ShapeDtypeStruct(lhs.shape, array.dtype) for array in arrays))
+
+    def build() -> bool:
+        graph = _reverse(prologue, inputs, dtype)
+        return all(_same_rows(graph, (axis,) * len(inputs), axis) for axis in (0, 1))
+
+    return tuning.once_a_call(prologue, ('entrywise pullback', inputs), build)
+
+
+def _reverse(prologue, inputs: tuple, dtype) -> core.Jaxpr:
+    """`prologue`'s reverse at `inputs` (its operands' specs), its output rounded to `dtype`: the traced
+    pullback, the cotangent its output's (a parted prologue's, `hooks.Parted`, one range's, narrower than
+    rows) its last input."""
+    def formed(*values):
+        return prologue(*values).astype(dtype)
+
+    def reverse(*values):
+        *primals, cotangent = values
+        return jax.vjp(formed, *primals)[1](cotangent)
+
+    return jax.make_jaxpr(reverse)(*inputs, jax.eval_shape(formed, *inputs)).jaxpr
 
 
 def bound(hooks, ba, *, epilogue: bool | None = None):

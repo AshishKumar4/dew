@@ -884,7 +884,9 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
     products at bf16 compute, summed into their tokens (`combined.Combined`): its pullback's selector reads
     each operand's storage dtype (`pulled.PulledCase.dtypes`), where promoting an 8-bit row beside a bf16
     cotangent raised before either route was chosen, so it takes XLA's pullback, named or not, every gradient
-    alike."""
+    alike; a call naming the rows' launch, which reads no 8-bit rows, is refused, not handed to XLA (row
+    17309)."""
+    from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.combined import Combined
     from dew.nn.kernels.templates.gemm.hooks import ColumnLocal
 
@@ -914,6 +916,73 @@ def test_a_combined_products_8bit_rows_converted_in_their_prologue_pull_back_on_
         assert taken <= {"xla"}, taken
     for ours, theirs in zip(found[None], found["xla"], strict=True):
         np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+            pytest.raises(KernelRefused):
+        jax.grad(loss, argnums=(0, 1, 2))(rows, down, weights)
+
+
+def test_a_dense_products_prologue_reading_other_rows_pulls_back_whole():
+    """Row 17305: a dense product on a B200 (interpreted) whose prologue centres its operand across the rows,
+    its operand preformed (`gemm`'s `applied`, so no tile of the product ran the prologue), differentiated:
+    its pullback reads every row's entries, which no tile of the rows' launch holds
+    (`locality.entrywise_pullback`), so XLA's pullback runs it (a row a program gave zeros), every gradient as
+    a call naming XLA's has it, and a call naming the rows' launch is refused."""
+    from dew.nn.kernels.selection import KernelRefused
+
+    draw = np.random.default_rng(17305)
+    x = jnp.asarray(draw.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(draw.standard_normal((128, 64)) / 8, jnp.bfloat16)
+    cotangent = jnp.asarray(draw.standard_normal((256, 64)), jnp.float32)
+
+    def centred(rows):
+        return (rows.astype(jnp.float32) - jnp.mean(rows.astype(jnp.float32), axis=0)).astype(rows.dtype)
+
+    def loss(x, w):
+        out = gemm.gemm(x, w, prologue=Hook(centred), applied=jax.lax.stop_gradient(centred(x)),
+                        out_dtype=jnp.float32)
+        return jnp.sum(out * cotangent)
+
+    found = {}
+    for named in (None, "xla"):
+        with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1))(x, w)
+        taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+        assert taken <= {"xla"}, taken
+    assert float(jnp.max(jnp.abs(found["xla"][0].astype(jnp.float32)))) > 0
+    for ours, theirs in zip(found[None], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
+    with generation.assumed("sm100", interpreted=True), generation.chosen(prologue_pullback="pallas"), \
+            pytest.raises(KernelRefused):
+        jax.grad(loss, argnums=(0, 1))(x, w)
+
+
+def test_a_gated_experts_pullback_lowers_once_however_many_layers_call_it():
+    """Row 17311: a B200 step's gated experts layers, two of one shape, their gated products' pullbacks on
+    the rows' launch, lowered for the GPU: the launch lowered once (`pulled._pulled`, `tuning.lowered_once`,
+    its hook a key), where each layer built and lowered a Triton kernel of its own, none keyed."""
+    from dew.nn import moe
+    from dew.nn.kernels import lowered
+
+    rows, depth, width, experts = 8192, 512, 256, 16
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
+              jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
+
+    def pullbacks(count: int) -> int:
+        def loss(x, gate, up, down):
+            outs = [moe.gated_experts(x * (layer + 1), gate, up, down, sizes, jnp.bfloat16, "auto", None,
+                                      "swiglu", None) for layer in range(count)]
+            return sum(jnp.sum(out.astype(jnp.float32)) for out in outs)
+
+        with generation.assumed("sm100"), generation.chosen(prologue_pullback="pallas"):
+            program = jax.jit(jax.grad(loss, argnums=(0, 1, 2, 3))).trace(*shapes).lower(
+                lowering_platforms=("cuda",))
+        return len([call for call in lowered.kernel_calls(program) if "prologue_pullback" in call.name])
+
+    one = pullbacks(1)
+    assert one > 0 and pullbacks(2) == one
 
 
 def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
