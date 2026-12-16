@@ -159,7 +159,13 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     call = functools.partial(_call, pullback.kind, tuple(jaxpr.eqns[at] for at in chain), first, sided,
                              outputs, tuple(place for _, place in pullback.rest), pullback.given, len(unread))
-    key = ("hooked", pullback.kind.hooked, index.structure(inputs, places, (*outputs, *rest)))
+    # Its identity: the region over the values its equations read (a side's as the program reads it, its
+    # broadcast's result), each side's array and the dimensions of the result it spans, and the span's own
+    # operands' places among those it was bound over.
+    bounded = (*pullback.operands, *unread, *(side.read for side in sided))
+    key = ("hooked", pullback.kind.hooked, pullback.given,
+           tuple((forms.aval(side.value), side.dims) for side in sided),
+           index.structure(bounded, places, (*outputs, *rest)))
     return Written(places, inputs, (*outputs, *rest), at, call, key)
 
 
