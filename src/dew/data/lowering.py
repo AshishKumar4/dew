@@ -60,6 +60,7 @@ from dew.data.analysis import (
     indexable,
     position_span,
     reach as order_reach,
+    streams,
 )
 from dew.data.cache import _Mapped
 from dew.data.completion import (
@@ -1190,10 +1191,9 @@ class _Build:
         order (`DRAWN`), how a batched step's empty groups are refused
         (`dew.data.pipeline.BatchedGroups.REFUSALS`), how a random step after an expansion draws
         (`dew.data.handoff.EXPANDED_DRAWS`), how a training read's balance deals its rows
-        (`dew.data.pipeline.WorkBalance.DEALING`), how a reorder holds the counts of the examples it
-        gives out of their order (`dew.data.completion.HOLDING`) and how a window shuffle read by index
-        windows each pass (`dew.data.ordering.PassWindows.WINDOWS`); only those the read uses. A plan records
-        them (`dew.data.plan.Plan.rules`) and a resume compares them."""
+        (`dew.data.pipeline.WorkBalance.DEALING`), how a reorder holds its counts (`completion.HOLDING`)
+        and how a window shuffle by index windows each pass (`PassWindows.WINDOWS`); only those the read
+        uses. A plan records them (`dew.data.plan.Plan.rules`) and a resume compares them."""
         from dew.data.elastic_order import DEALING
         from dew.data.mixing import MIX
         from dew.data.plan import IDENTITY
@@ -1240,15 +1240,15 @@ class _Build:
         return held(written, counting=examples_bound(written) is not None or bool(self.stamped))
 
     def windows(self, pipeline: Pipeline, at: int) -> bool:
-        """Whether a window shuffle at `at` in `pipeline` draws an order that ends by index, each pass's
-        windows its own (`dew.data.ordering.PassWindows`, `rules.windows`): a global order's rows reach it
-        indexed, a share's from an indexed root (cached one for one) through no step that streams them."""
+        """Whether a window shuffle at `at` in `pipeline` draws an order that ends by index (`PassWindows`,
+        `rules.windows`): a global order's rows reach it indexed, a share's from an indexed root through no
+        step that streams them (`analysis.streams`). The lowering windows by it and the plan records it."""
         before = pipeline.stages[:at]
         if self.read == "streamed" or order_reach(before, self.lowering.parts_unending)[0]:
             return False
-        streams = any(_drops(stage) or isinstance(stage, (Workers, Prefetch, Interleave)) for stage in before)
         cached = self.lowering.cache is None or self.lowering.one_to_one
-        return self.global_order or (not isinstance(pipeline.source, Combined) and cached and not streams)
+        return self.global_order or (not isinstance(pipeline.source, Combined) and cached
+                                     and not any(streams(stage) for stage in before))
 
     def windowed(self, pipeline: Pipeline) -> bool:
         """Whether a window shuffle in `pipeline`'s tree windows each pass (`windows`)."""
