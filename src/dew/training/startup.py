@@ -183,14 +183,14 @@ class Warmup:
     began: float | None = None
     ended: float | None = None
 
-    def start(self, prepare: Callable[[], None], *, background: bool) -> None:
-        enter = carried() if background else contextlib.nullcontext
+    def start(self, prepare: Callable[[], None]) -> None:
+        """`prepare` beside training, on a thread of its own, which `finish` waits for."""
 
         def measured() -> None:
             began = time.perf_counter()
             if self.began is None:
                 self.began = began
-            with enter(), owning() as owner, recording(Recorded()) as algebra:
+            with carried(), owning() as owner, recording(Recorded()) as algebra:
                 costs = Costs(owner)
                 with costs:
                     prepare()
@@ -199,17 +199,12 @@ class Warmup:
             for key, value in {**costs.totals, "algebra_seconds": sum(algebra.passes)}.items():
                 self.work[key] = self.work.get(key, 0.) + value
 
-        if background:
-            pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
-            try:
-                self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
-            finally:
-                if self.pending is None:
-                    pool.shutdown()
-        else:
-            began = time.perf_counter()
-            measured()
-            self.waiting += time.perf_counter() - began
+        pool = ThreadPoolExecutor(1, thread_name_prefix="dew-evaluation")
+        try:
+            self.pending = pool, pool.submit(contextvars.copy_context().run, measured)
+        finally:
+            if self.pending is None:
+                pool.shutdown()
 
     def finish(self) -> None:
         pending, self.pending = self.pending, None

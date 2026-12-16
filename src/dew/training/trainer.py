@@ -999,8 +999,8 @@ class Trainer(Generic[Loss, Effects]):
 
     def _warmed(self, plan: FitPlan, run: FitRun, state: TrainState, shardings: Placement[TrainState],
                 interval: Interval) -> None:
-        """Warm validation over its shapes once a rung: beside training where it may, else once the first
-        checkpoint is saved; one with no shapes, or no save before its first evaluation, compiles there."""
+        """Warm validation over its shapes once a rung, beside training where it may; where it may not (a
+        pool's, a profiled or tuned run's), or with no shapes, the evaluation compiles where it first runs."""
         if (not plan.evaluates_midway or (rung := self._compiler.current()) == run.warmed
                 or (batches := run.validation_shapes) is None):
             return
@@ -1012,18 +1012,17 @@ class Trainer(Generic[Loss, Effects]):
                       and active_profile() is None and not self.phase_passes.phased
                       and not self.tune_kernels and not pgle_runs()
                       and self.profile is None and (devices[0].platform == "cpu" or not autotuned(devices)))
-        if not background and run.saved is None:
-            return
-        if not background and self.checkpoints is not None:
-            self.checkpoints.wait()  # The first save lands before a warm that may fail takes the step.
         run.warmed = rung
+        if not background:
+            # A warm the loop would wait out, every process's beside a pool's or a profile's: each evaluation
+            # compiles its own programs where it first runs, the loop never blocked for it.
+            return
         state = shapes_of(dataclasses.replace(state, opt_state=(), accumulation=None, scale=None,
                                               compute=None, inner=None))
         warm = functools.partial(self._evaluator().warmed, run, plan, state, shardings,
                                  self._compiler.links(self.device_mesh), batches)
         began = time.perf_counter()
-        with contextlib.nullcontext() if background else run.held():
-            run.startup.warm.start(warm, background=background)
+        run.startup.warm.start(warm)
         run.other += (blocked := time.perf_counter() - began)
         interval.compiling += blocked
 
