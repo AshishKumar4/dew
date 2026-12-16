@@ -1810,7 +1810,7 @@ def _training_reader(
         opened = GlobalStream(
             functools.partial(build.batches, pipeline, partition),
             build.batch,
-            plan,
+            named,
             build.loading,
             resume=resume,
             endless=build.lowering.endless,
