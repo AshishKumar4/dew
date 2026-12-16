@@ -1812,7 +1812,8 @@ def _dispatched[Parameters](
                                       dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
                                       capacity=capacity)
         placed = explicit_placement(jax.typeof(slots))
-        started = _placed_initial(initial, None if placed is None else _token_spec(placed.spec, slots.ndim))
+        parts = () if placed is None else (*placed.spec, *(None,) * (slots.ndim - len(placed.spec)))
+        started = _placed_initial(initial, P(*parts[:-2], parts[-1]) if parts else None)
         return weighted_slots(slots, input_weights, started), observed
     rows = x.shape[0]
     if exchanging:
@@ -1945,13 +1946,6 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, *, own_experts: int | 
     if own is not None:
         parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
     return gathered_whole(parameter, spec, dtype)
-
-
-def _token_spec(spec: P, ndim: int) -> P:
-    """The placement of the tokens slots `[..., top_k, width]` placed at `spec` sum into: theirs but the
-    slots' axis."""
-    parts = (*spec, *(None,) * (ndim - len(spec)))
-    return P(*parts[:-2], parts[-1])
 
 
 def _placed_initial(initial: jax.Array | None, spec: P | None) -> jax.Array | None:
