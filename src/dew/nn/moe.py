@@ -72,8 +72,17 @@ from .blocks import normal_kernel
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
+from .expert_routes import (
+    _combined_routes,
+    _combined_with,
+    _inverted,
+    _permute,
+    _routes,
+    _sums_after,
+    expert_order,
+)
 from .kernels.combined import Combined, weighted, weighted_slots
-from .kernels.routed import gather_sum, interpreted, routed_launch, routes_summed
+from .kernels.routed import routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
@@ -242,160 +251,6 @@ def _blocked(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs) 
     rows, held = placed(received)
     return output.at[jnp.where(held, rows, output.shape[0]).ravel()].set(
         arrived.reshape(-1, *operand.shape[1:]).astype(output.dtype), mode='drop')
-
-
-def _permute(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """`x`'s rows at `permutation` (`x[permutation]`), a bijection of its rows whose inverse is `inverse`
-    (`inverse[permutation]` counts its rows): its reverse gathers the cotangent's rows at `inverse`, each
-    read once, where JAX's transpose of the gather scatters them back with atomic adds."""
-    return _permuted(x, permutation, inverse)
-
-
-def _permuted_rows(x: jax.Array, permutation: jax.Array, inverse: jax.Array) -> jax.Array:
-    """`_permute`'s value and meaning: `x[permutation]`."""
-    del inverse
-    return x[permutation]
-
-
-def _permuted_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_permute`'s reverse: the cotangent's rows at the inverse, the indices' float0 zeros."""
-    del saved
-    return tuple(cotangent[operands[2]] if index == 0 else zero_from_primal(operands[index])
-                 for index in live)
-
-
-_permuted = bind(Statement("test_an_expert_permutation_holds_every_order", meaning=_permuted_rows),
-                 Realization(_permuted_rows, pulled=_permuted_pulled))
-
-
-def expert_order(ids: jax.Array, bound: int, **sort) -> jax.Array:
-    """`jnp.argsort(ids, **sort)` of expert ids in `[0, bound]` (a dropped slot's sentinel `bound` among
-    them), keyed as the unsigned integers of the fewest of 16 and 32 bits that hold them, int32 out: XLA's
-    GPU sort runs an unsigned or 32-bit key beside its order as one radix sort (CUB's) and a signed 16-bit
-    one, a router's int16 ids, as a bitonic network of stages over every element."""
-    keys = ids.astype(jnp.uint16 if bound <= jnp.iinfo(jnp.uint16).max else jnp.uint32)
-    return jnp.argsort(keys, **sort).astype(jnp.int32)
-
-
-def _inverted(order: jax.Array) -> jax.Array:
-    """The inverse of the permutation `order` (`inverted[order] == arange`), each place written once."""
-    return jnp.zeros_like(order).at[order].set(jnp.arange(order.size, dtype=order.dtype), unique_indices=True)
-
-
-def _routes(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
-    """Each slot's token row (`tokens[rows]`: `rows` the slots' tokens in the experts' order, `order // top_k`
-    of the sorted slots `order`, and `table` each token's `top_k` slots, `[tokens, top_k]`, the order's
-    inverse), bound with a reverse that reads each route's cotangent at its slot (`table`) and sums a
-    token's `top_k` in at least fp32, rounded once: no scatter, where JAX's transpose of the gather adds
-    every route's row into its token atomically."""
-    return _routed(tokens, rows, table)
-
-
-def _routes_value(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
-    """`_routes`' value: the rows as they are."""
-    del table
-    return tokens[rows]
-
-
-def _routes_meaning(tokens: jax.Array, rows: jax.Array, table: jax.Array) -> jax.Array:
-    """`_routes`' meaning: the gather of the rows widened (exact either way), whose transpose sums each
-    token's routes wide (`gemm.rows_gathered_wide`'s)."""
-    return _routes_value(tokens.astype(at_least_fp32(tokens.dtype)), rows, table).astype(tokens.dtype)
-
-
-def _routes_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_routes`' reverse: the cotangent's rows at their slots, a token's `top_k` summed wide."""
-    del saved
-    tokens, _, table = operands
-
-    def cotangent_of(index: int):
-        if index:
-            return zero_from_primal(operands[index])
-        return routes_summed(cotangent, table, tokens.dtype)
-
-    return tuple(cotangent_of(index) for index in live)
-
-
-_routed = bind(Statement("test_an_expert_routes_gather_holds_every_order", meaning=_routes_meaning),
-               Realization(_routes_value, pulled=_routes_pulled))
-
-
-def _combined_routes(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                     initial: jax.Array | None = None) -> jax.Array:
-    """Each token's routes' rows weighed and summed (`[tokens, width]`): `projected` the routes' rows in the
-    experts' order (`[tokens * top_k, width]`), `weights` each token's routes' (`[tokens, top_k]`), `order`
-    the sorted slots and `inverse` its inverse; after `initial` (`[tokens, width]`, a mixture's shared
-    experts' output) where given, the sum's first term; at least fp32, rounded once to the rows' dtype. Its
-    rows are read at their slots where it sums them, no `[tokens, top_k, width]` copy of them in slot order
-    made, and its reverse reads the token's cotangent at each sorted row (`order`), no scatter of them
-    either, the initial's cotangent the token's own."""
-    return _combined(projected, weights, order, inverse, *(() if initial is None else (initial,)))
-
-
-def _sums_after(scatter, refused: bool) -> bool:
-    """Whether a down projection given `scatter` sums a `combined.Combined` after its product
-    (`_combined_with`): where its product takes none in its call (`refused`: a packed or recipe's bank, a
-    stacked layer, a bias's epilogue)."""
-    return isinstance(scatter, Combined) and refused
-
-
-def _combined_with(projected: jax.Array, combine: Combined) -> jax.Array:
-    """`projected`'s rows weighed and summed into their tokens as `combine` states them (`_combined_routes`),
-    after its `initial`: a down projection's that takes no `combined.Combined` in its own call."""
-    return _combined_routes(projected, combine.weights, combine.order, combine.table.ravel(), combine.initial)
-
-
-def _combined_meaning(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                      *initial: jax.Array) -> jax.Array:
-    """`_combined_routes`' meaning: the routes' rows at their slots, weighed and summed wide after the
-    `initial` term where given."""
-    del order
-    return weighted(projected, inverse.reshape(weights.shape), weights, *initial)
-
-
-def _combined_value(projected: jax.Array, weights: jax.Array, order: jax.Array, inverse: jax.Array,
-                    *initial: jax.Array) -> jax.Array:
-    """`_combined_routes`' value: its meaning, summed by the rows' launch where its selector takes it
-    (`routed.ROUTED`), from the `initial` term where given."""
-    table = inverse.reshape(weights.shape)
-    if routed_launch(projected, table, weights, *initial):
-        return gather_sum(projected, table, weights, name="combined_routes",
-                          initial=next(iter(initial), None))
-    return _combined_meaning(projected, weights, order, inverse, *initial)
-
-
-def _combined_pulled(saved, operands, cotangent, live) -> tuple:
-    """`_combined_routes`' reverse: each sorted row's cotangent its token's times its weight, and each
-    weight's its token's cotangent against its route's row, both wide and rounded once."""
-    del saved
-    projected, weights, order, inverse, *_ = operands
-    rows, top_k = weights.shape
-    wide = jnp.result_type(at_least_fp32(projected.dtype), weights.dtype)
-    summed = cotangent.astype(wide)
-
-    def cotangent_of(index: int):
-        if index == 0:
-            return (summed[order // top_k] * weights.astype(wide).ravel()[order][:, None]).astype(
-                projected.dtype)
-        if index == 1:
-            table = inverse.reshape(rows, top_k)
-            if routed_launch(projected, table, cotangent):
-                from dew.nn.kernels.templates.rows import gather_dot
-
-                return gather_dot(projected, table, cotangent, dtype=weights.dtype, name="combined_weights",
-                                  interpret=interpreted())
-            slots = projected[inverse].reshape(rows, top_k, projected.shape[-1]).astype(wide)
-            return jnp.sum(slots * summed[:, None, :], axis=-1).astype(weights.dtype)
-        if index == 4:
-            # The initial term's, the token's own.
-            return cotangent.astype(operands[4].dtype)
-        return zero_from_primal(operands[index])
-
-    return tuple(cotangent_of(index) for index in live)
-
-
-_combined = bind(Statement("test_an_expert_routes_combine_holds_every_order", meaning=_combined_meaning),
-                 Realization(_combined_value, pulled=_combined_pulled))
 
 
 class Landed(NamedTuple):
