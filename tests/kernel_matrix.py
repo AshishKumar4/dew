@@ -192,6 +192,11 @@ AXES: dict[str, dict[str, tuple[str, ...]]] = {
         "dtype": ("bfloat16", "float32"),
         "top_k": ("2", "8"),
     },
+    "prologue_pullback": {
+        "generation": ("sm90", "sm80"),
+        "activation": ("swiglu", "geglu"),
+        "dtype": ("bfloat16", "float32"),
+    },
     "memory": {
         "memory": ("ttt_linear", "titans_linear"),
         "rows": ("whole", "padded"),
@@ -244,6 +249,8 @@ The MoE router's (the choice `router`): the GPU; its experts (Qwen1.5-MoE's 60, 
 Qwen3-MoE's 128, Qwen3-Next's 512); the experts a token chooses; their weights renormalized over the chosen or
 as scored. The MoE routed sums' (the choice `routed_sum`): the GPU; the routes' gather, whose reverse sums a
 token's routes, or their weighed combine; the rows' dtype; the experts a token chooses.
+The prologue pullback's (the choice `prologue_pullback`): the GPU; the gated product its down projection's
+prologue forms; its rows' dtype.
 The in-context memories' (the choice `memory_form`): TTT-Linear's or Titans' linear memory; whole rows of one
 document or rows padded left and right of it (no GPU: its form is XLA's arithmetic, its cells the CPU's)."""
 
@@ -317,6 +324,7 @@ CELLS: dict[str, tuple[str, str]] = {
     "narrow_copies": ("narrow_copies_matrix", "a_narrow_copy_training_run_is_on_par"),
     "router": ("router_matrix", "a_routers_choice_is_on_par"),
     "routed_sum": ("routed_sum_matrix", "a_routed_sum_is_on_par"),
+    "prologue_pullback": ("prologue_pullback_matrix", "a_prologue_pullback_is_on_par"),
     "memory": ("memory_matrix", "a_memorys_training_step_is_on_par"),
 }
 """Each family's matrix cell function, by its module and name (`gpu_flow.cell`)."""
