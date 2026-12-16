@@ -566,8 +566,12 @@ def test_a_fused_walk_of_each_key_heads_group_holds_every_property_in_every_inte
     assert explore(threads, arrivals) > 0
 
 
-def test_the_paired_keys_walk_holds_every_property_in_every_interleaving():
-    """The dK/dV walk over a pair of CTAs (`KEYS_TILES["paired"]`, `placed.Tcgen05PairedKeys`): each CTA's
+@pytest.mark.parametrize(("pair", "width"), [("paired", 64), ("paired 64", 128)])
+def test_the_paired_keys_walk_holds_every_property_in_every_interleaving(pair, width):
+    """The dK/dV walk over a pair of CTAs (`KEYS_TILES["paired"]`, `placed.Tcgen05PairedKeys`; at 64 key rows
+    a CTA, `["paired 64"]`, `placed.Tcgen05PairedKeys64`, its turns read whole in the collective layout, its
+    lefts staged in shared memory and given past their stores' fence, each sum stored through the stage its
+    resident keys and values hold, `plgpu.RefUnion`, once the walk's last products are done): each CTA's
     resident keys copied partitioned onto the leader's barrier, its halves of each step's streams, the
     leader's products over both CTAs and their commits on both, and both CTAs' given lefts at the leader's
     barrier hold every interleaving of a step (one tile of queries: a second's interleavings over the pair's
@@ -575,10 +579,10 @@ def test_the_paired_keys_walk_holds_every_property_in_every_interleaving():
     wait."""
     from ring_protocol import Violation, explore, programs
 
-    query, key = jnp.ones((1, 64, 1, 64), jnp.bfloat16), jnp.ones((1, 256, 1, 64), jnp.bfloat16)
+    query, key = jnp.ones((1, 64, 1, width), jnp.bfloat16), jnp.ones((1, 256, 1, width), jnp.bfloat16)
     spans = template.spans(64, 256, 1)
     # The dK/dV launch, after the dQ launch's.
-    threads, arrivals = programs(_placed_backward(KEYS_TILES["paired"], spans), query, key, query,
+    threads, arrivals = programs(_placed_backward(KEYS_TILES[pair], spans), query, key, query,
                                  _residuals(query.shape), threads=3, launch=1, cluster=2)
     assert explore(threads, arrivals) > 0
     partner = range(len(threads) // 2, len(threads))
@@ -741,22 +745,6 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
                                    _abstract_residuals(query.shape), tiles)
         found = compile_mosaic_kernels([case], target)
     assert not (failed := mosaic_failures(found)), "\n".join(failed)
-
-
-def test_the_64_row_paired_keys_walk_holds_every_property_in_every_interleaving():
-    """The dK/dV walk over a pair of CTAs at 64 key rows a CTA (`KEYS_TILES["paired 64"]`,
-    `placed.Tcgen05PairedKeys64`): each CTA's compute warpgroups reading a turn whole in the collective layout
-    and staging its narrowed lefts in shared memory, given to the leader's products past their stores' fence,
-    the products over both CTAs, and each sum stored through the stage its resident keys and values hold
-    (`plgpu.RefUnion`, its members aliased across the union's arms) once the walk's last products are done,
-    hold every interleaving of a step."""
-    from ring_protocol import explore, programs
-
-    query, key = jnp.ones((1, 64, 1, 128), jnp.bfloat16), jnp.ones((1, 256, 1, 128), jnp.bfloat16)
-    spans = template.spans(64, 256, 1)
-    threads, arrivals = programs(_placed_backward(KEYS_TILES["paired 64"], spans), query, key, query,
-                                 _residuals(query.shape), threads=3, launch=1, cluster=2)
-    assert explore(threads, arrivals) > 0
 
 
 @COMPILES_ON_CPU
