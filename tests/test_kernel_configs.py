@@ -737,17 +737,18 @@ def test_every_optional_compile_record_is_sealed_locally_while_the_store_is_down
     monkeypatch.setattr(compile_evidence.records, "written", never_write)
     def produce(i):
         key = compile_evidence.PREFIX + f"{i:064x}"
-        return compile_evidence.evidence(key, lambda: compile_evidence.Evidence(str(i), None, None))
+        refused = compile_evidence.Evidence(None, None, (), str(i), None, None)
+        return compile_evidence.evidence(key, lambda: refused)
 
     with ThreadPoolExecutor(8) as pool:
         values = list(pool.map(produce, range(128)))
     files = tmp_path / "compile-cache-outbox" / compile_evidence.PREFIX
-    kept = [json.loads((files / f"{i:064x}").read_bytes())["text"] for i in range(128)]
-    assert kept == [x.text for x in values]
+    kept = [json.loads((files / f"{i:064x}").read_bytes())["refusal"] for i in range(128)]
+    assert kept == [x.refusal for x in values]
     assert (writer.queued, writer.skipped) == (128, 0)
     # Re-publishing an existing key via written_once preserves the first writer's bytes with no stray temps.
-    writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"text":"overwrite"}')
-    assert json.loads((files / f"{0:064x}").read_bytes())["text"] == "0"
+    writer.put(compile_evidence.PREFIX + f"{0:064x}", "test", b'{"refusal":"overwrite"}')
+    assert json.loads((files / f"{0:064x}").read_bytes())["refusal"] == "0"
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
 
 
@@ -1654,7 +1655,9 @@ def test_records_a_failed_process_of_their_own_wrote_are_refused():
 
 
 def _scratch_estimate(size=1024):
-    return f"Resources(smem_scratch_bytes={size}, tmem_scratch_cols=0, tmem_collective_scratch_cols=0)"
+    """A body's scratch as its lowering states it (`lowered.MosaicLaunch`): `size` shared bytes, no tensor
+    memory."""
+    return size, 0
 
 
 @COMPILES_ON_CPU
@@ -1675,7 +1678,7 @@ def test_the_resource_gate_refuses_spills_and_invalid_allocations():
     complete = _scratch_estimate()
     compiled = {"a": {"registers": 168, "spilled": 0}, "b": {"registers": 255, "spilled": 40}}
     binary = assembled.Binary("a", None, 168, 0, "mosaic_gpu", shared=1024)
-    partial = reports({"a": complete, "c": "Resources(smem_scratch_bytes=1024)"},
+    partial = reports({"a": complete, "c": (1024, None)},
                       [binary, dataclasses.replace(binary, kernel="b", registers=255, frame=40)])
     a, b, c = [inherited(dataclasses.asdict(held), compiled, "sm90") for held in partial]
     assert not a["unread"]

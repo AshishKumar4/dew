@@ -36,7 +36,8 @@ import jax
 import jax.experimental.topologies as topologies
 import jax.numpy as jnp
 import numpy as np
-from jax.experimental.mosaic.gpu import core as mgpu_core
+from jax.experimental.mosaic.gpu import SharedMemoryExceeded, core as mgpu_core
+from jax.extend import mosaic_gpu as mosaic_gpu_records
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
 from sharded import collective_axes
 
@@ -49,27 +50,17 @@ from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, 
 from dew.nn.kernels.targets import TARGETS, capability
 from dew.nn.kernels.templates import assembled, compiling, report, resources, sass
 
-MOSAIC_REFUSED = re.compile(r"smem_bytes=(\d+) > max_smem_bytes=\d+")
-"""Mosaic GPU's refusal, as it lowers, of a kernel whose shared memory a block of the GPU does not hold."""
-
-SHARED = re.compile(r"smem_scratch_bytes=(\d+)")
-TENSOR_MEMORY = re.compile(r"tmem_scratch_cols=(\d+), tmem_collective_scratch_cols=(\d+)")
-"""A Mosaic GPU kernel's resource estimate as Pallas prints it while it lowers the kernel (its `Resources`,
-under MOSAIC_GPU_DUMP_RESOURCES)."""
-REGISTERS = re.compile(r"Used (\d+) registers")
-SPILLS = re.compile(r"(\d+) bytes spill stores, (\d+) bytes spill loads")
 LOSSES = assembled.SERIALIZED | {assembled.IGNORED_RAISE}
 """ptxas's notes of a performance loss the gate fails a kernel for, as assembled.py states them: its
 warpgroup MMAs serialized (`assembled.SERIALIZED`, which a run refuses too), or its setmaxnreg ignored, its
 roles left at the entry's registers (`assembled.IGNORED_RAISE`, a derived kernel's structure the gate
 holds)."""
-LOSS = re.compile(r"\((C75\d\d)\) Potential Performance Loss: ")
-"""A note of ptxas's of a performance loss, `ptxas_read`."""
 
 
 @dataclasses.dataclass(frozen=True)
 class Assembled:
-    """All resource evidence ptxas printed, in issue order for its loss diagnostics."""
+    """What ptxas reported of a kernel's assembly (`assembly_report`): its entry's registers, its spilled
+    bytes, and its notes of a loss the gate fails a kernel for (`LOSSES`), in ptxas's order."""
     registers: int | None
     spilled: int | None
     notes: tuple[assembled.AssemblerNote, ...]
@@ -79,19 +70,31 @@ class Assembled:
         return tuple(note.code for note in self.notes)
 
 
-def ptxas_read(text: str) -> Assembled:
-    notes = tuple(assembled.AssemblerNote(match[1], line[match.end():].strip())
-                  for line in text.splitlines() if (match := LOSS.search(line)) and match[1] in LOSSES)
-    return Assembled(max(map(int, REGISTERS.findall(text)), default=None),
-                     max((int(w) + int(r) for w, r in SPILLS.findall(text)), default=None), notes)
+def ptxas_read(evidence: compile_evidence.Evidence) -> Assembled:
+    """`evidence`'s report of ptxas's, its notes those of a loss the gate fails a kernel for (`LOSSES`)."""
+    return Assembled(evidence.registers, evidence.spilled,
+                     tuple(assembled.AssemblerNote(code, message) for code, message in evidence.notes
+                           if code in LOSSES))
+
+
+def shared_exceeded(error: BaseException) -> int | None:
+    """The shared memory bytes a kernel asked for where `error` is, or was raised from, Mosaic GPU's refusal
+    as it lowers of a kernel whose shared memory a block of the GPU does not hold (`SharedMemoryExceeded`);
+    None where it is no such refusal."""
+    seen: BaseException | None = error
+    while seen is not None:
+        if isinstance(seen, SharedMemoryExceeded):
+            return seen.requested
+        seen = seen.__cause__ or seen.__context__
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
 class Report:
     """One GPU entry, including both the judged build's evidence and the executable's original figures.
 
-    Mosaic bodies have a launch plan and resource estimate. Each Triton entry, including an XLA
-    uniquification, has its own cubin instead. The launch digest names the body. A distinct caller
+    Mosaic bodies have a launch plan and the scratch their lowering states. Each Triton entry, including an
+    XLA uniquification, has its own cubin instead. The launch digest names the body. A distinct caller
     (`launched`) supplies its model. A missing field is never a zero.
     """
     kernel: str
@@ -151,10 +154,11 @@ class Report:
                 f"(limit {tmem_limit}), {self.spilled} bytes spilled")
 
 
-def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
+def reports(scratch: Mapping[str, tuple[int | None, int | None]], binaries: list[assembled.Binary],
             modules: dict[str, str] | None = None, *, allocated: Mapping[str, int | None] | None = None
             ) -> list[Report]:
-    """Join Mosaic resource estimates to binaries by body. A Triton launch has no estimate,
+    """Join the scratch each Mosaic body's lowering states (its shared bytes and tensor memory columns,
+    `lowered.MosaicLaunch`) to binaries by body. A Triton launch states none,
     so its own cubin supplies the register and spill counts and disassembly must rule out TMEM."""
     indexed: dict[tuple[bool, str], assembled.Binary] = {}
     for binary in binaries:
@@ -164,23 +168,20 @@ def reports(estimates: dict[str, str], binaries: list[assembled.Binary],
             raise ValueError(f"two binaries of {name}")
 
     found = []
-    for triton, name in sorted(indexed.keys() | {(False, name) for name in estimates}):
+    for triton, name in sorted(indexed.keys() | {(False, name) for name in scratch}):
         binary = indexed.get((triton, name))
-        estimate = estimates.get(name, "")
-        shared = SHARED.search(estimate)
-        tmem = TENSOR_MEMORY.search(estimate)
-        columns = sum(map(int, tmem.groups())) if tmem else None
+        shared, columns = scratch.get(name, (None, None))
         if triton:
             columns = 0 if binary is not None and binary.uses_tmem is False else None
-        elif shared and binary is not None and binary.shared is not None:
-            size = int(shared.group(1))
+        elif shared is not None and binary is not None and binary.shared is not None:
             # Zero scratch with a nonzero allocation requires independent launch evidence.
             expected = (allocated or {}).get(name)
-            if size > binary.shared or (not size and (expected or 0) != binary.shared):
-                raise ValueError(f"{name}'s estimate of {size} shared bytes cannot describe "
+            if shared > binary.shared or (not shared and (expected or 0) != binary.shared):
+                raise ValueError(f"{name}'s lowering's scratch of {shared} shared bytes cannot describe "
                                  f"a binary asking for {binary.shared}")
         unread = tuple(field for field, read in (
-            ("shared bytes", (triton or shared) and binary is not None and binary.shared is not None),
+            ("shared bytes", (triton or shared is not None) and binary is not None
+             and binary.shared is not None),
             ("tensor memory columns", columns is not None), ("binary", binary),
             ("machine code", binary is None or binary.sass is not None)) if not read)
         module = None if triton else (modules or {}).get(name)
@@ -400,7 +401,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
               ) -> tuple[list[tuple[str, int]], dict[str, int]] | None:
     """Lower the case under the target GPU's compiler and retain the evidence its gate reads.
     Without a dump directory, return the executable's Triton launches and lowered calls.
-    Otherwise collect estimates, PTX and binaries. Builds that select identical programs can
+    Otherwise collect each body's stated scratch, PTX and binaries. Builds that select identical programs can
     share compilation and judge their own binaries against the same modules and caller list."""
     fn, args = case.call()
     expected = getattr(case, "expected", None)
@@ -409,21 +410,21 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     for dumped in (lowering, compiling):
         if dumped is not None:
             dumped.mkdir()
-    estimating = _dumped(str(lowering)) if lowering is not None else contextlib.nullcontext()
+    dumping = _dumped(str(lowering)) if lowering is not None else contextlib.nullcontext()
     uncertified = report.uncertified()
     certifying = len(report.certifications())
     try:
-        with estimating, report.certifying(compile_only_gpus(generation)[0]):
+        with dumping, report.certifying(compile_only_gpus(generation)[0]):
             evidence = getattr(case, "trace_evidence", None)
             kept = [] if evidence is not None else None
             lowered = lowered_for(fn, args, generation, expected, kept=kept)
     except Exception as error:  # A case that does not lower is its own failure.
         # One a block's shared memory does not hold asks its bytes, as XLA's refusal of a Triton kernel does.
-        refused = MOSAIC_REFUSED.search(str(error))
+        refused = shared_exceeded(error)
         if refused is None:
             record["error"] = f"it does not lower: {str(error)[-800:]}"
         else:
-            record["shared"] = int(refused.group(1))
+            record["shared"] = refused
         # A derivation the assembler exhausted refuses at trace: preserve typed exhaustion, uncertified
         # failures and certifications so unrelated lowering failures cannot masquerade as exhaustion (6730).
         record["exhausted"] = isinstance(error, report.Exhausted)
@@ -440,7 +441,7 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     calls = [call for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     # Synchronization is a property of the module, independent of which launch called it.
     bodies = {body: mosaic_launch(body) for body in dict.fromkeys(call.ir for call in calls)}
-    if unsynced := [issue for _, issues in bodies.values() for issue in issues]:
+    if unsynced := [issue for launch in bodies.values() for issue in launch.unsynced]:
         record["error"] = "its tensor-core commits pass another warp's wait: " + "; ".join(unsynced)
         return None
     modules = record["modules"] = report.kernel_modules(calls)
@@ -449,9 +450,9 @@ def _compiled(case, generation: str, record: dict, directory: str | None = None,
     record["certified"] = {name: module for found in held for name, (module, _) in found.kernels.items()
                            if modules.get(name) == module}
     if directory is not None:
-        record["estimates"] = _estimates(calls, dumps(str(lowering), ".resources.txt"))
-        record["allocated"] = {assembled.launch_name(call.name, call.launch): bodies[call.ir][0]
-                               for call in calls}
+        named = {assembled.launch_name(call.name, call.launch): bodies[call.ir] for call in calls}
+        record["scratch"] = {name: [launch.scratch, launch.columns] for name, launch in named.items()}
+        record["allocated"] = {name: launch.allocated for name, launch in named.items()}
     printing = _dumped(str(compiling)) if compiling is not None else contextlib.nullcontext()
     mesh = _device(generation, expected.axes) if expected is not None else None
 
@@ -550,28 +551,6 @@ def _executable_binaries(entries: list[tuple[assembled.Binary, bytes]], modules:
     return [dataclasses.asdict(item) for item in assembled.decoded_entries(entries, decoded=decoded)]
 
 
-def _estimates(calls: list, printed: str) -> dict[str, str]:
-    """Each Mosaic GPU call's resource estimate by its kernel's name and launch (`assembled.launch_name`),
-    from what its lowering printed: Mosaic prints one each time it builds a kernel's module, beside the hash
-    that names its kernel (`<name> <hash> Resources(...)`), which a call's `config` holds (its first 16 hex
-    digits). A module built once and reused (a lowering JAX cached, a launch certified as it traced,
-    `report.certified`) prints one, its estimate kept by its module (`ESTIMATES`)."""
-    for name, hashed, estimate in PRINTED_ESTIMATE.findall(printed):
-        del name
-        ESTIMATES[hashed[:16]] = estimate
-    return {assembled.launch_name(call.name, call.launch): ESTIMATES[call.config] for call in calls
-            if call.config in ESTIMATES}
-
-
-PRINTED_ESTIMATE = re.compile(r"^(\S+) ([0-9a-f]{64}) (Resources\(.*\))$", re.M)
-"""A Mosaic GPU kernel's resource estimate as it prints it (`core.py`'s dump: its module's name, its kernel's
-hash and the estimate)."""
-
-
-ESTIMATES: dict[str, str] = {}
-"""Each Mosaic GPU kernel's resource estimate this process read, by its module (its kernel hash)."""
-
-
 def _route(lowered, module: bytes, mesh: Mesh) -> dict:
     """What a compiled route shows (`Expected`): its launches by name, the operands each of their calls
     reads, and its collectives over `mesh` in its compiled `module` (its serialized `HloModuleProto`), JSON's
@@ -644,14 +623,14 @@ _DUMPING = threading.Lock()
 
 @contextlib.contextmanager
 def _dumped(directory: str):
-    """Mosaic GPU's PTX and resource estimates of each module the block builds or compiles written into
-    `directory`, each module's own files (`<basename>.ptx`, `<basename>.resources.txt`): the dumps a module's
-    options take (`get_or_set_dump_options`, MOSAIC_GPU_DUMP_TO with only these kinds named), read back by
-    `dumps`, never a print. MOSAIC_GPU_DUMP_TO with no kind named turns every dump on, its layout inference's
-    constraint system among them, each variable printing its operation: 47.6 of a Kimi Linear A100 forward
-    cell's 138 seconds (cProfile, armada, 9e65ee222). The gate compiles one case at a time in its process,
-    which sets nothing else, as Mosaic reads these settings in every compile."""
-    switches = {"MOSAIC_GPU_DUMP_TO": directory, "MOSAIC_GPU_DUMP_PTX": "1", "MOSAIC_GPU_DUMP_RESOURCES": "1"}
+    """Mosaic GPU's PTX of each module the block builds or compiles written into `directory`, each module's
+    own file (`<basename>.ptx`): the dump a module's options take (`get_or_set_dump_options`,
+    MOSAIC_GPU_DUMP_TO with only this kind named), never a print. MOSAIC_GPU_DUMP_TO with no kind named turns
+    every dump on, its layout inference's constraint system among them, each variable printing its
+    operation: 47.6 of a Kimi Linear A100 forward cell's 138 seconds (cProfile, armada, 9e65ee222). The gate
+    compiles one case at a time in its process, which sets nothing else, as Mosaic reads these settings in
+    every compile."""
+    switches = {"MOSAIC_GPU_DUMP_TO": directory, "MOSAIC_GPU_DUMP_PTX": "1"}
     with _DUMPING:
         before = {name: os.environ.get(name) for name in switches}
         os.environ.update(switches)
@@ -663,11 +642,6 @@ def _dumped(directory: str):
                     os.environ.pop(name, None)
                 else:
                     os.environ[name] = value
-
-
-def dumps(directory: str, suffix: str) -> str:
-    """The text of every dump of `suffix` in `directory` (`_dumped`), in its files' order."""
-    return "".join(path.read_text() for path in sorted(Path(directory).glob(f"*{suffix}")))
 
 
 def stated_outputs(lowered: jax.stages.Lowered, target: str | None = None) -> list[tuple[int, list | None]]:
@@ -896,15 +870,17 @@ def _arch(generation: str) -> str:
     return f"sm_{major}{minor}{'a' if major >= 9 else ''}"
 
 
-def _ptxas_cubin(ptx: str, generation: str, ptxas: Path) -> tuple[str, bytes | None]:
-    """Assemble a whole PTX module as Mosaic does so ptxas honors register transfers."""
-    with tempfile.TemporaryDirectory(prefix="dew-ptxas-") as directory:
-        source, target = Path(directory, "kernel.ptx"), Path(directory, "kernel.cubin")
-        source.write_text(ptx)
-        ran = subprocess.run([str(ptxas), f"-arch={_arch(generation)}", "-v", str(source),
-                              "-o", str(target)], capture_output=True, text=True, check=False)
-        cubin = target.read_bytes() if ran.returncode == 0 and target.exists() else None
-        return ran.stdout + ran.stderr, cubin
+def _assembled(ptx: str, generation: str, ptxas: Path) -> compile_evidence.Evidence:
+    """A whole PTX module assembled by `ptxas` for `generation` as Mosaic GPU assembles a kernel's
+    (`assembly_report`: whole, so ptxas honors register transfers, its report kept), and what ptxas reported
+    of it, typed; ptxas's refusal (its error) where it made no binary. No listing."""
+    major, minor = capability(generation) or (0, 0)
+    try:
+        cubin, registers, spilled, notes = mosaic_gpu_records.assembly_report(
+            ptx, f"{major}.{minor}{'a' if major >= 9 else ''}", str(ptxas))
+    except RuntimeError as refused:
+        return compile_evidence.Evidence(None, None, (), str(refused), None, None)
+    return compile_evidence.Evidence(registers, spilled, tuple(map(tuple, notes)), None, cubin, None)
 
 
 def _native_reports(modules: Mapping[str, str], generation: str, build: str,
@@ -948,9 +924,9 @@ def _compiled_reports(modules: Mapping[str, str], generation: str, build: str, *
     for name, module in pending.items():
         if module not in made:
             continue
-        read, binary, text = made[module]
+        read, binary, refusal = made[module]
         if binary is None:
-            found[name] = {"unassembled": text[-400:]}
+            found[name] = {"unassembled": (refusal or "")[-400:]}
         else:
             found[name] = {"registers": binary.registers if read.registers is None else read.registers,
                            "spilled": binary.spills, "losses": read.losses,
@@ -1092,7 +1068,7 @@ def _read_kernels(record: dict, generation: str, build: str, judge: report.Judge
     target = gpu_target(generation)
     modules = record.get("modules") or {}
     binaries = _judged_binaries(record, modules, judge)
-    entries = reports(record.get("estimates", {}), binaries, modules, allocated=record.get("allocated"))
+    entries = reports(record.get("scratch", {}), binaries, modules, allocated=record.get("allocated"))
     compiled = _compiled_reports(modules, generation, build, binaries=binaries, judge=judge)
     models, kernels = {}, []
     with assumed(target):
@@ -1149,8 +1125,7 @@ def _read_printed(dumps: Iterable[Path], modules: Mapping[str, str]) -> None:
     own compile wrote, `_Bound.compiling`), each dump read again only once it changes (`_READ`: Mosaic
     numbers each compile's dumps afresh, so a later module may be written over an earlier one's file); two
     fresh dumps of one name bound to neither (`compile_records.usable_dumps`, which a kept record's PTX is
-    held to). A module's dumps share no name of its own, so its resource estimate, dumped as it lowers, and
-    its PTX, as it compiles, are not paired by their files; nor is a module's PTX ever another's of its name:
+    held to). A module's PTX is never another's of its name:
     Mosaic compiles a module once a process, so a later run's certification of it prints none and reads the
     PTX its first compile printed, by its module (`_Rebuilt`)."""
     fresh: dict[Path, tuple[tuple[int, int], str]] = {}
@@ -1237,7 +1212,7 @@ class _Rebuilt(_Bound):
             self.unjudged.append(name)
             return binary
         if (rebuilt := made.binary) is None:
-            self.rejected[name] = made.text[-400:]
+            self.rejected[name] = (made.refusal or "")[-400:]
             return binary
         return _rebuilt(binary, rebuilt)
 
@@ -1248,12 +1223,12 @@ def _rebuilt(original: assembled.Binary, binary: assembled.Binary) -> assembled.
 
 
 class Assembly(NamedTuple):
-    """A module's PTX as one build's ptxas compiles it (`_assembly`): its report (`text`), read
-    (`ptxas_read`), and its cubin's binary, None where ptxas took none."""
+    """A module's PTX as one build's ptxas compiles it (`_assembly`): its report, read (`ptxas_read`), and
+    its cubin's binary, None where ptxas made none, then why (`refusal`)."""
 
     read: Assembled
     binary: assembled.Binary | None
-    text: str
+    refusal: str | None
 
 
 def _assemblies(modules: Iterable[str | None], generation: str, build: str, *,
@@ -1273,27 +1248,30 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
     """The exact PTX as JAX's CUDA `build`'s ptxas (`ptxas_of`) compiles it for
     `generation` as the GPU does, once a process: its report, read (`ptxas_read`), and its
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
-    ptxas took none."""
+    ptxas made none."""
     ptxas = ptxas_of(build)
     disassembler = nvdisasm() if decoded else None
 
     def made() -> compile_evidence.Evidence:
-        text, cubin = _ptxas_cubin(ptx, generation, ptxas)
-        listing = None if (cubin is None or not decoded) else sass.sass_listing(cubin)
-        return compile_evidence.Evidence(text, cubin, listing)
+        report = _assembled(ptx, generation, ptxas)
+        if report.cubin is None or not decoded:
+            return report
+        return report._replace(listing=sass.sass_listing(report.cubin))
 
     # What ptxas and nvdisasm say of it, kept by what decides it (`compile_evidence`): read where a run made
     # it before, every check below reading it afresh.
-    text, cubin, listing = compile_evidence.evidence(
+    kept = compile_evidence.evidence(
         compile_evidence.key(ptx, _arch(generation), relocatable=False, ptxas=ptxas,
                              disassembler=disassembler), made)
     entry = compile_records.PTX_ENTRY.search(ptx)
-    read = ptxas_read(text)
-    if cubin is None or entry is None:
-        return Assembly(read, None, text)
-    binary = assembled.binary_of(entry.group(1), cubin, decoded=decoded, spilled=read.spilled,
-                                 listing=listing)
-    return Assembly(read, dataclasses.replace(binary, notes=read.notes), text)
+    read = ptxas_read(kept)
+    if kept.cubin is None:
+        return Assembly(read, None, kept.refusal)
+    if entry is None:
+        return Assembly(read, None, "its PTX defines no kernel entry")
+    binary = assembled.binary_of(entry.group(1), kept.cubin, decoded=decoded, spilled=read.spilled,
+                                 listing=kept.listing)
+    return Assembly(read, dataclasses.replace(binary, notes=read.notes), None)
 
 
 def runs(found: list[dict]) -> list[dict]:
