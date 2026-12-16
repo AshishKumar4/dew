@@ -137,10 +137,10 @@ class CrossPass:
         return len(self.blocks(first, end)) + bool(self.memory_lanes)
 
 
-_CLOCK: contextvars.ContextVar[jax.Array | None] = _cache.outside_pricing(
+_CLOCK: contextvars.ContextVar[jax.Array | None] = _cache.traced_ambient(
     contextvars.ContextVar("dew_message_clock", default=None))
-"""The open later pass's clock weights (`clocked`), None outside one: its merges' traces read it, no kernel's
-price does (`_cache.outside_pricing`), so a kernel priced within a clocked pass keeps its portable price."""
+"""The open later pass's clock weights (`clocked`), None outside one: a traced value its merges read, which a
+reverse applying a layer again binds again, and no kernel's price reads (`_cache.traced_ambient`)."""
 
 
 @contextlib.contextmanager

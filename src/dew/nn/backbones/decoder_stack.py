@@ -28,7 +28,7 @@ from jax.ad_checkpoint import checkpoint_name
 from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
-from dew._cache import INTERCEPTED, QUANTIZED_TRACE
+from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
@@ -1174,12 +1174,15 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     constants = {name: tree for name, tree in held.items() if name not in updated}
     alone = run.clone(parent=None)
 
-    def applied(weights_i, carry, own, metadata):
+    def applied(weights_i, carry, own, metadata, held):
         key, constants_i = own
         rngs = None if key is None else {"dropout": key}
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`, the layers from `first` of its `period`).
-        with scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path):
+        # layers (`scanned_run`, the layers from `first` of its `period`), under what the model's own
+        # context held for its layers (`_cache.ambient`), an operand every layer reads: the backward applies
+        # each layer again after that context closed.
+        with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
+              ambient_as(held)):
             return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
                                kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
 
@@ -1190,7 +1193,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     return in_backward.scanned_run(
         (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
         {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-        (keys, constants), (attention_metadata,))
+        (keys, constants), (attention_metadata, ambient()))
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],

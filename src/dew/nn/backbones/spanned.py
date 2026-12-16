@@ -79,8 +79,10 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
-    theirs over the sub-blocks. `kept`, the residuals a run that recomputes nothing keeps
-    (`decoder_stack._kept_without_a_rung`), None under a rung that recomputes: there, outside a pass the loop
+    theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
+    routers' pass weights) enters beside the reads' row weights, an operand. `kept`, the residuals a run
+    that recomputes nothing keeps (`decoder_stack._kept_without_a_rung`), None under a rung that
+    recomputes: there, outside a pass the loop
     recomputes (`recomputed_pass`), each sub-block's forward keeps its derivative's residuals as the run's
     checkpoint of a layer keeps them, its pullback the reverse's, and no sub-block runs again (row 16972)."""
     held = run.variables
@@ -99,12 +101,15 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
     policy = (jax.checkpoint_policies.save_only_these_names(*kept)
               if kept is not None and not _RECOMPUTED.get() else None)
 
-    def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, row_weights, metadata):
+    def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, weighing, metadata):
+        # The reads' row weights and what the model's own context holds for its layers (`_cache.ambient`),
+        # operands both, so a sub-block the reverse recomputes after that context closed reads them as it did.
+        row_weights, held = weighing
         reads = span_reading(bank, fixed, row_weights, opened, finished, index, row_i)
         rngs = None if key_i is None else {"dropout": key_i}
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
         # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
-        with scanned_remat(), scanned_run(path, first, period), stored_at(*path):
+        with scanned_remat(), scanned_run(path, first, period), stored_at(*path), _cache.ambient_as(held):
             out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
                                        kv_store=None, per_layer_input=None,
                                        attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
@@ -158,7 +163,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry, bank: SpanReads, rows, *, atte
                    Realization(value, forward=forward, nested=False,
                                pulled=functools.partial(_pulled, differentiated, count, moving)))
     endpoints, sown = spanned(weights, others, keys, rows, carry.stream, state.finished, bank.fixed,
-                              bank.weights, arrays)
+                              (bank.weights, _cache.ambient()), arrays)
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
