@@ -9,7 +9,6 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 (`test_a_frontier_step_lowered_...`, `test_a_qsa_decoder_...`), and every mixer, expert dispatch and
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
-import collections
 import contextlib
 
 import jax
@@ -18,6 +17,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from recording import RecordingTracker
+from test_confidence_exit import _perturbed
 from test_mixers import KIND_FIELDS
 from token_support import token_rows
 
@@ -142,8 +142,13 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
 def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
-    (`spanned.spanned_run`): its routers' rows of change by pass (`Loop.router_deltas`) among them, which a
-    reverse recomputing its sub-blocks outside the pass's router weights left at zero."""
+    (`spanned.spanned_run`). Its routers' rows of change by pass (`Loop.router_deltas`) take theirs from
+    the walk's prediction alone, which a reverse recomputing its sub-blocks outside the pass's router weights
+    left at zero (its refinement term's query, which evaluates the block apart, trained them all the same).
+    The objective is the one such a loop trains under: its prediction and its refinement term, whose query
+    at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
+    them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
+    rows train at the knots a backpropagated pass writes and a later one reads, some of each table's."""
     from flax.traverse_util import flatten_dict
     from jax.sharding import NamedSharding, PartitionSpec as P
 
@@ -151,32 +156,49 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
     from dew.objectives.lm import LMObjective
+    from dew.objectives.refinement import RefinementLoss
     from dew.training import Layout, MeshSpec
 
     model = frontier(1, 1, 1)
-    objective, batch = LMObjective(model, SEQ), token_rows(VOCAB, ROWS, SEQ + 1)
+    predicting, objective = LMObjective(model, SEQ), LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
+    batch = token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
     mesh = MeshSpec(fsdp=8).build()
     whole = NamedSharding(mesh, P())
-    variables, batch = jax.device_put((nn.unbox(drawn), batch), whole)
+    # Every weight moved off its initialization, where a branch initialized to zero (a read's adapter, its
+    # gates) leaves the leaves behind it no gradient: a step at a generic point, as a run's after its first.
+    variables, batch = jax.device_put((_perturbed(nn.unbox(drawn), jax.random.key(17044)), batch), whole)
     rest = {name: tree for name, tree in variables.items() if name != "params"}
     step = Step(step=jnp.int32(0), key=jax.random.key(1), ema=None)
 
-    def loss(params):
-        return objective.reduce_loss(objective.loss({**rest, "params": params}, batch, step)[0])[0]
+    def gradient(objective):
+        def loss(params):
+            return objective.reduce_loss(objective.loss({**rest, "params": params}, batch, step)[0])[0]
+        return jax.grad(loss)
 
     with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1))):
-        gradients = flatten_dict(jax.device_get(jax.jit(jax.grad(loss))(variables["params"])))
-    # Each leaf by its name below its layer, counted over the layers holding it.
+        predicted, gradients = map(flatten_dict, jax.device_get(jax.jit(
+            lambda params: (gradient(predicting)(params), gradient(objective)(params)))(variables["params"])))
+    deltas = {"/".join(path): bool(np.any(leaf))
+              for path, leaf in predicted.items() if path[-1] == "pass_delta"}
+    assert deltas and all(deltas.values()), deltas
+    # Each leaf by its name below its layer, a memory lane's update rows by their table (`CrossPassMemory`).
     # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
     # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
-    unmoved = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
-                                  if not np.any(leaf) and "indexer" not in path)
-    infinite = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
-                                   if not np.isfinite(leaf).all())
-    assert any(path[-1] == "pass_delta" for path in gradients), sorted(gradients)
-    assert not unmoved and not infinite, (unmoved, infinite)
+    tables = ("beta_bias", "mix_bias")
+
+    def named(path) -> str:
+        table = next((table for table in tables if path[-1].startswith(f"{table}_")), None)
+        return "/".join((*path[1:-1], table or path[-1]))
+
+    moved: dict[str, bool] = {}
+    for path, leaf in gradients.items():
+        if "indexer" not in path:
+            moved[named(path)] = moved.get(named(path), False) or bool(np.any(leaf))
+    unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
+    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
+    assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
 @pytest.mark.mesh(devices=8)
