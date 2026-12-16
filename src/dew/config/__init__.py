@@ -1500,10 +1500,15 @@ class RunConfig:
 
     def skipped_preview(self, objective: Objective[Loss, Effects]) -> str | None:
         """Why the run previews its model at no validation where it would by default, a tracker's run: its
-        objective cannot sample (`Objective.preview_refusal`, a model that refuses generation), where a
-        preview asked of `Trainer.fit` is refused. The run records it in its summary (`train`); None where
-        it previews, or tracks nothing to preview to."""
-        return None if self.trainer.wandb is None else objective.preview_refusal()
+        objective draws no preview (`Objective.draws_preview`, an LM objective naming no samples or a budget
+        of no new tokens), or cannot sample (`Objective.preview_refusal`, a model that refuses generation),
+        where a preview asked of `Trainer.fit` is refused. The run records it in its summary (`train`); None
+        where it previews, or tracks nothing to preview to."""
+        if self.trainer.wandb is None:
+            return None
+        if not objective.draws_preview:
+            return "the objective draws no preview: it names no samples, or a budget of no new tokens"
+        return objective.preview_refusal()
 
     def readied(self, objective: Objective[Loss, Effects], dataset: Dataset | Loader,
                 validation: Dataset | Mapping[str, Dataset | Split] | None, metrics: Sequence[Metric],

@@ -1436,11 +1436,15 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         _, inputs = self._input_shape(tokens.shape, _finals(prepared.token_fields))
         return tokens[:, :inputs], tokens[:, 1:]
 
+    @property
+    def draws_preview(self) -> bool:
+        """Whether the preview samples: it names `samples` of a budget of new tokens."""
+        return self.samples is not None and self.samples.max_new_tokens > 0
+
     def preview_refusal(self) -> str | None:
         """The model's generation refusal (`generation_refusal`, a block-sparse selection reading a row's own
-        tokens uncached) where the preview samples (`samples`, a token budget), None otherwise."""
-        settings = self.samples
-        if settings is None or settings.max_new_tokens <= 0:
+        tokens uncached) where the preview samples (`draws_preview`), None otherwise."""
+        if not self.draws_preview:
             return None
         return self.model.generation_refusal() if isinstance(self.model, Generating) else None
 
@@ -1453,7 +1457,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         settings = self.samples
 
         def setup():
-            if settings is None or settings.max_new_tokens <= 0:
+            if settings is None or not self.draws_preview:
                 return None
             weights = self.evaluation_variables(params, step)
             return self.policy(weights, settings.sampling), self._prompt, settings.max_new_tokens

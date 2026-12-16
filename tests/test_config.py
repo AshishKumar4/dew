@@ -158,3 +158,22 @@ def test_a_run_branches_into_the_cooldowns_its_command_line_names():
     assert run.trainer.cooldowns == Cooldowns(at=("20%", "40%"), length="10%", shape="linear")
     assert LMRunConfig.from_dict(run.to_dict()).trainer.cooldowns == run.trainer.cooldowns
     assert LMRunConfig.cli(["--trainer.multi-host", "False"]).trainer.cooldowns is None
+
+
+def test_a_tracked_run_previews_by_default_only_an_objective_that_draws_one():
+    """A run whose tracker takes previews previews its validation by default (`RunConfig.skipped_preview`
+    None) where its objective draws one: an LM objective that names samples of new tokens; one naming none,
+    or a budget of none, draws nothing, and the run skips its preview, saying why."""
+    from dew.config import TrainerConfig
+    from dew.nn.backbones.causal_transformer import CausalTransformer
+    from dew.objectives.lm import LMObjective, Samples
+    from dew.training import Wandb
+
+    model = CausalTransformer(vocab_size=64, emb_features=32, num_layers=1, num_heads=2, mlp_features=64,
+                              max_seq_len=16)
+    tracked = RunConfig(trainer=TrainerConfig(name="previewed", wandb=Wandb("dew", offline=True)))
+    for samples in (None, Samples(prompt=[1, 2], max_new_tokens=0)):
+        assert "draws no preview" in tracked.skipped_preview(LMObjective(model, seq_len=16, samples=samples))
+    assert tracked.skipped_preview(LMObjective(model, seq_len=16, samples=Samples([1, 2], 4))) is None
+    assert RunConfig(trainer=TrainerConfig(name="untracked")).skipped_preview(
+        LMObjective(model, seq_len=16)) is None

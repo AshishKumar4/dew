@@ -964,6 +964,17 @@ class LiveSet:
         return sum(size for size, op_name, names in self.made
                    if forward_made(op_name) and dropped(op_name, names))
 
+    def heaviest(self, count: int) -> list[tuple[int, int, str, tuple[str, ...]]]:
+        """Its peak's buffers (`made`) grouped by the op that made them and the names they carry, heaviest
+        first, the first `count`: each group's bytes, its buffers, the op and the names."""
+        groups: dict[tuple[str, tuple[str, ...]], list[int]] = {}
+        for size, op_name, names in self.made:
+            group = groups.setdefault((op_name, names), [0, 0])
+            group[0] += size
+            group[1] += 1
+        ranked = sorted(groups.items(), key=lambda grouped: grouped[1][0], reverse=True)[:count]
+        return [(size, buffers, op_name, names) for (op_name, names), (size, buffers) in ranked]
+
     def updating(self) -> int:
         """The bytes its peak holds of values its optimizer's update made (`UPDATE_SCOPE` in their op),
         where its working values (a Newton-Schulz iteration's joined stacks) lie: none of a peak within the

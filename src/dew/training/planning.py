@@ -1405,6 +1405,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                            "outside_assignment": probe.temp - live.allocation["allocated"]}
                 work["schedule"] = "complete" if live.profile is not None else (
                     "missing" if not self.asked or self.rung_now() == self.jumping else "not_requested")
+                # A miss says what its peak holds: its heaviest buffers by the op and names that made them.
+                heaviest = live.heaviest(12)
+                work["peak_buffers"] = [{"bytes": size, "buffers": buffers, "op": op, "names": list(names)}
+                                        for size, buffers, op, names in heaviest]
+                held = live.allocation["allocated"]
+                said = (f"{gib(size)} ({buffers}x {', '.join(names) or 'unnamed'} @ {op[-64:]})"
+                        for size, buffers, op, names in heaviest)
+                _log.warning("%s at %d microbatches: %s of temporaries assigned, %s outside; its heaviest "
+                             "buffers at the peak: %s", key[1], split, gib(held), gib(probe.temp - held),
+                             "; ".join(said))
             else:
                 work["schedule"] = "no_assignment"
         if fit:
