@@ -486,8 +486,9 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_f
         return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
                 jax.ShapeDtypeStruct((rows, length // 4, 96), jnp.bfloat16))
 
-    assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
-                               TRITON_TARGET) == ([1, 1], [1, 1])
+    launched = _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
+                                   TRITON_TARGET)
+    assert launched == ([1, 1], [1, 1], ["data", ("data", "fsdp")]), launched
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
