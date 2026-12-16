@@ -1158,6 +1158,38 @@ def streams_parquet(source: JSON) -> bool:
             return False
 
 
+WINDOWS = "pass-remainder"
+"""How a window shuffle a read draws by index over an order that ends windows each pass
+(`dew.data.ordering.PassWindows`): in windows of its own, the last holding the pass's remainder. Taken only
+where the window does not divide the order, which Grain's window shuffle draws alike."""
+
+LOWERED = ("windows", "completion")
+"""The rules a read's lowering takes as it makes its datasets (`dew.data.lowering._Build.noted`): how a window
+shuffle by index windows each pass (`WINDOWS`), and how a reorder holds the counts of its examples where it
+holds them otherwise than a Dew before it did (`dew.data.completion.HOLDING`). A reader names them in the
+positions it saves and compares them as it restores one (`lowered_alike`), on the read it makes there."""
+
+
+def lowered_alike(saved: Mapping[str, object], noted: Mapping[str, str]) -> None:
+    """Refuse a saved plan whose rules a read's lowering takes (`LOWERED`) are not those this read's lowered
+    datasets took (`noted`), naming each: its rows come next otherwise."""
+    held = record(saved.get("rules", {}), "saved data plan rules")
+    differ = [name for name in LOWERED if held.get(name) != noted.get(name)]
+    if differ:
+        read = "; ".join(f"{name} {held.get(name)!r} where this read takes {noted.get(name)!r}"
+                         for name in differ)
+        raise PlanChanged(tuple(f"rules.{name}" for name in differ),
+                          f"the saved data position read by other rules ({read}), which decide other rows "
+                          f"next (docs/design/data.md, the rules): {_RESUMED}")
+
+
+def lowered(plan: Mapping[str, object], noted: Mapping[str, str]) -> Mapping[str, object]:
+    """`plan`, a reader's plan record, naming the rules its lowered datasets took (`noted`, `LOWERED`)."""
+    if not noted:
+        return plan
+    return {**plan, "rules": {**record(plan.get("rules", {}), "data plan rules"), **noted}}
+
+
 @dataclasses.dataclass(frozen=True)
 class Plan:
     """Order-defining fields checked before a restored iterator opens readers, recorded under this Dew's
@@ -1438,8 +1470,9 @@ class Plan:
     def _rules_alike(self, saved: Mapping[str, object]) -> None:
         """Refuse a saved plan that read by a rule (`rules`) whose value is not this Dew's, naming the rule:
         its rows come next by another rule than this read's. Grain's, whose iterator state a reader
-        compares itself (`dew.data.readers._PerShare.set_state`), is not compared here."""
-        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain"})
+        compares itself (`dew.data.readers._PerShare.set_state`), and those a reader's lowering takes
+        (`LOWERED`, `lowered_alike`), which it compares once it is lowered, are not compared here."""
+        differ = [name for name in sorted((set(saved) | set(self.rules)) - {"grain", *LOWERED})
                   if saved.get(name) != self.rules.get(name)]
         if differ:
             # Every rule that differs, named at once (the restart's record names each).
