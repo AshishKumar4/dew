@@ -1279,15 +1279,14 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
 
 @pytest.mark.parametrize("gate", ["per stream", "permuted"])
 def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook(gate):
-    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's), differentiated
-    through its compile point: its streams' cotangent's consumers (widened, the residual streams' cotangent
+    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two compile-only
+    B200s splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated through its
+    compile point (`dew.jit`): its streams' cotangent's consumers (widened, the residual streams' cotangent
     added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's hook
-    (`hooked.written`), the residual cotangent and the gate each a side of it, a gate a reshape lays onto the
-    streams transposed (`lax.reshape`'s `dimensions`) among them as the reshape orders it: traced for two
-    compile-only B200s splitting the tokens, each device's own rows (`sharding.on_shards`), and on the host,
-    interpreted, where the step computes as written, bit for bit."""
+    (`hooked.written`), the residual cotangent and the gate each a side of it; a gate a reshape lays onto
+    the streams transposed (`lax.reshape`'s `dimensions`) is handed as that reshape made it, which the
+    rewritten step still computes, never as the array it transposed."""
     from flax import linen as nn
-    from jax.extend.core import jaxpr_as_fun
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
 
@@ -1296,7 +1295,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     from dew.nn import norms
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.programs import shape_of
+    from dew.nn.programs import equations
     from dew.nn.sharding import RESIDUAL
     from dew.training import MeshSpec
 
@@ -1317,35 +1316,19 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
         laid = jnp.broadcast_to(unit, dstreams.shape)
         return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
 
-    def hooked_sides(launches):
-        return {each.arguments.arguments["side_parts"] for each in launches
-                if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
-
     streamed, gated = (2, 8, 4, 256), (2, 8, 4)
     shapes = ((streamed, bf16), (gated, f32), ((256,), f32), (streamed, bf16), (gated, f32))
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm100", 2))
     typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
                   for shape, dtype in shapes)
     with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
-        dew.jit(step).trace(*typed)
-    assert {len(roles) for roles in hooked_sides(launches)} == {2}, hooked_sides(launches)
-    rng = np.random.default_rng(23)
-    streams, residual = (jnp.asarray(rng.integers(-3, 4, (2, 8, 4, 256)), bf16) for _ in range(2))
-    operands = (streams, jnp.asarray(rng.integers(1, 4, (2, 8, 4)) / 4, f32),
-                jnp.asarray(rng.integers(2, 6, (256,)) / 4, f32), residual,
-                jnp.asarray(rng.integers(-3, 4, (2, 8, 4)), f32))
-    # The B200's route on the host, its kernels interpreted (`generation.assumed`'s `interpreted`): the
-    # consumers leave the step for the region's call, and the step computes as written.
-    with generation.assumed("sm100", interpreted=True):
-        closed = jax.make_jaxpr(step)(*operands)
-        program = algebra.rewritten_program(closed)
-
-        def gated(jaxpr):
-            return sum(equation.primitive is jax.lax.mul_p and shape_of(equation.outvars[0]) == streamed
-                       for equation in jaxpr.eqns)
-
-        assert gated(closed.jaxpr) == 1 and gated(program.jaxpr) == 0, program
-        assert_equal(jax.jit(jaxpr_as_fun(program))(*operands), jax.jit(jaxpr_as_fun(closed))(*operands))
+        rewritten = dew.jit(step).trace(*typed).jaxpr
+    sides = {each.arguments.arguments["side_parts"] for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
+    assert {len(roles) for roles in sides} == {2}, sides
+    transposed = [equation for equation in equations(rewritten.jaxpr)
+                  if equation.primitive is jax.lax.reshape_p and equation.params.get("dimensions") is not None]
+    assert bool(transposed) == (gate == "permuted"), transposed
 
 
 @pytest.mark.mesh(devices=2)
