@@ -386,13 +386,15 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     target = _target()
     elements = _capacity(target, live) if block is None else block
     columns = min(elements, pl.next_power_of_2(width))
-    height = 1 if block is None and width % scan.THREADS == 0 else elements // columns
     threads = _warps() if warps is None else warps
+    # A whole contiguous tile needs no masks: the warpgroups' direct form, a row a program. Any other is
+    # masked, a tail's reads and writes and the last column of every packed range, its program the rows its
+    # registers hold: a row a program there made a B200's 262144 x 512 pullback 262144 programs of 5 KB each,
+    # 2.2 TB/s.
+    direct = (warpgroups(target, mosaic) and threads == _warps() and width % columns == 0
+              and columns % scan.THREADS == 0 and (block is None or elements == columns))
+    height = 1 if direct else elements // columns
     grid = (pl.cdiv(rows, height), pl.cdiv(width, columns))
-    # A whole contiguous tile needs no masks. For a tail both reads and writes
-    # need masking, including the last column of every packed range.
-    direct = (warpgroups(target, mosaic) and not (rows % height or width % columns) and height == 1
-              and columns % scan.THREADS == 0 and threads == _warps())
     m, n = outputs.axis(reference, -2), outputs.axis(reference, -1)
     out_type = tuple(outputs.output(dtype, part.count, m, n.sized(width)) if isinstance(part, Planes)
                      else outputs.output(dtype, m, n.sized(width * part))
