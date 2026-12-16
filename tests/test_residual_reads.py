@@ -588,8 +588,9 @@ def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models
     looped = decoder(Loop(3, step_norm=False, rule=rule))
     tokens = ids()
     rows = [{"text": np.asarray(np.concatenate([tokens[0], tokens[0][:1]]) + index) % looped.vocab_size}
-            for index in range(8)]
-    data = compile(Memory(rows).repeat().batch(4), read="memory",
+            for index in range(16)]
+    # A row a device of the eight.
+    data = compile(Memory(rows).repeat().batch(8), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
     class Earlier(Checkpoints):
         # Its steps written as the earlier Dew wrote them.
