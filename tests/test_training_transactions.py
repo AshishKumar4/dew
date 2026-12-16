@@ -16,7 +16,7 @@ from flax.training import dynamic_scale as dynamic_scale_lib
 from placement_parity import layouts_agree, widened_start, x64
 from reference_error import as_given, assert_as_exact, widened
 
-from dew.batch import under
+from dew.batch import FROZEN, under
 from dew.objectives import Aux, EMASpec, Objective, Ratio
 from dew.optim import OptimConfig
 from dew.state import TrainState
@@ -71,6 +71,32 @@ class Tiny(Objective[Ratio | Terms, None]):
         positions = jnp.where(stats.positions > 0, stats.positions, 1)
         auxiliary = .2 * 3 * jnp.vdot(jax.lax.stop_gradient(stats.counts), stats.scores) / positions ** 2
         return main + .1 * row + auxiliary, a | b | (stats.positions > 0)
+
+class FrozenBase(Objective[Ratio, None]):
+    """A weight trained beside a frozen base, averaged by a spec of every leaf (`EMASpec`'s default)."""
+
+    ema = EMASpec(optax.constant_schedule(.5))
+
+    def fresh_variables(self, key, held):
+        return {"params": {"w": jnp.array(.2)}, FROZEN: {"base": jnp.arange(4.)}}
+
+    def loss(self, variables, batch, step):
+        prediction = variables["params"]["w"] + jnp.sum(variables[FROZEN]["base"])
+        errors = jnp.sum((prediction - batch["y"]) ** 2)
+        return Ratio(errors, jnp.asarray(batch["y"].size, jnp.float32)), Aux({})
+
+
+def test_a_runs_average_holds_none_of_a_collection_that_holds_still():
+    """An average of every leaf holds the weights that move alone, none of a frozen base's, whose average is
+    itself (`EMASpec.follows`), its averaged weights reading the base from the live tree (row 17030: a frozen
+    base averaged was its bytes again, a host-kept average fetched whole beside it at each evaluation)."""
+    from dew.training.transaction import with_ema
+
+    state = Trainer(FrozenBase(), optax.sgd(.1), key=jax.random.key(0)).initial_state()
+    assert state.ema is not None and set(state.ema) == {"params"}, state.ema
+    averaged = with_ema(state.variables, state.ema)
+    assert averaged is not None and np.array_equal(np.asarray(averaged[FROZEN]["base"]), np.arange(4.))
+
 
 SHORT_SCALE = dynamic_scale_lib.DynamicScale(growth_interval=1)
 """A dynamic loss scale that grows after every finite step, so a few steps reach its growth."""

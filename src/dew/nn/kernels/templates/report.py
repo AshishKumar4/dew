@@ -61,17 +61,11 @@ if TYPE_CHECKING:
     from dew.nn.kernels.templates.resources import RegisterModel
     from dew.nn.kernels.tuning import KernelOp
 
-SHARED_REFUSED = re.compile(r"Shared memory size limit exceeded: requested (\d+)")
-"""XLA's refusal of a program one of whose Triton kernels asks more shared memory than a block holds,
-which names no kernel (`shared_asked`)."""
-
-
-def shared_asked(error: BaseException) -> int | None:
-    """The shared bytes a Triton kernel of a program XLA refused asked past a block, or None where `error`
-    is not that refusal: the one reading of XLA's text (`kept`, `tuning`'s fitting, the compile-only
-    harness)."""
-    asked = SHARED_REFUSED.search(str(error))
-    return None if asked is None else int(asked.group(1))
+def shared_asked(payloads: Mapping[str, bytes]) -> int | None:
+    """The shared bytes a Triton kernel of a program XLA refused asked past a block, read from its error's
+    `payloads` (`JaxRuntimeError.payloads`, `compiling.resource_asked`), or None where they state no such
+    refusal; never its message's text (`kept`, `tuning`'s fitting, the compile-only harness)."""
+    return compiling.resource_asked(payloads, "SHARED_MEMORY_BYTES")
 
 
 _log = logging.getLogger("dew.kernels")
@@ -1936,7 +1930,7 @@ def _launch_binaries(lowered: jax.stages.Lowered, modules: dict, triton: set[str
         with compiling.kernels_read():
             thunks = compiled(lowered) if alone is None else alone(lowered, compiled)
     except jax.errors.JaxRuntimeError as error:
-        if (asked := shared_asked(error)) is None:
+        if (asked := shared_asked(error.payloads)) is None:
             raise
         for kind, names in (("mosaic_gpu", modules), ("triton", sorted(triton))):
             for name in names:

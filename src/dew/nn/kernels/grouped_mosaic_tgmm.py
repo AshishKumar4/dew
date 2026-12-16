@@ -13,7 +13,17 @@ import jax.numpy as jnp
 
 from . import generation
 from .grouped_launch import INTERPRETED, _gradient_sides, walked_rows
-from .grouped_mosaic import _Mosaic, _multiprocessors, _PaddedArgument, _ranged_dims, _rows_bytes, _side_dims
+from .grouped_mosaic import (
+    Extents,
+    _beside_widths,
+    _Mosaic,
+    _multiprocessors,
+    _PaddedArgument,
+    _ranged_dims,
+    _rows_bytes,
+    _side_dims,
+    _width,
+)
 from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks
 
@@ -108,21 +118,31 @@ class MosaicTgmm(_Mosaic):
             return math.lcm(row_tiles.TMA_ROWS, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES))
         return family.role_rows
 
-    def _padded_extents(self, ba) -> dict[str, int]:
+    def _padded_extents(self, ba) -> Extents:
         if self.K_MAJOR and not self.BLOCK_SCALED:  # a step-scaled call's lie as its scales do: not padded
             return {}
         depth, _, width = self._generated_extents(ba)
-        # Cotangents side by side are each whole column tiles (`_takes_beside`): their rows alone run padded.
-        return {'depth': depth} if ba.arguments.get('beside') else {'depth': depth, 'width': width}
+        if ba.arguments.get('beside'):
+            # Cotangents side by side each its own width (`_beside_widths`), their rows the call's.
+            return {'depth': depth, **{('width', at): each for at, each in enumerate(self._widths(ba))}}
+        return {'depth': depth, 'width': width}
+
+    @staticmethod
+    def _widths(ba) -> tuple[int, ...]:
+        """The widths of the call's cotangent and of each cotangent side by side with it (`tgmm_call`'s
+        `beside`)."""
+        return tuple(each.shape[1] for each in (ba.arguments['cotangent'], *ba.arguments['beside']))
 
     def _padded_dims(self, ba) -> list[_PaddedArgument]:
         hooks, beside = ba.arguments['hooks'], ba.arguments.get('beside') or ()
+        widths = tuple({1: ('width', at)} for at in range(1, 1 + len(beside)))
         return _ranged_dims([('tokens', ba.arguments['tokens'], {1: 'depth'}),
-                             ('cotangent', ba.arguments['cotangent'], {} if beside else {1: 'width'}),
+                             ('cotangent', ba.arguments['cotangent'],
+                              {1: ('width', 0) if beside else 'width'}),
                              ('prologue_operands', ba.arguments['prologue_operands'],
                               _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes,
                                          {'depth': 'depth'})),
-                             *([('beside', beside, ({},) * len(beside))] if beside else [])], hooks.ranges)
+                             *([('beside', beside, widths)] if beside else [])], hooks.ranges)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
         # The derived tile, split where its output tiles underfill a wave (`_split_tile`). An exact sum splits
@@ -368,9 +388,8 @@ class MosaicTgmm(_Mosaic):
         del config
         depth, _, width = self._generated_extents(ba)
         if (layouts := self._families(ba, target)) and not self.K_MAJOR:
-            # Cotangents side by side run their widths as given, whole column tiles (`_padded_extents`).
             whole = self._whole_extents(ba, layouts[0])[1]
-            depth, width = whole['depth'], whole.get('width', width)
+            depth, width = whole['depth'], _width(whole, width)
         return ba.arguments['sizes'].shape[0] * depth * width * 4
 
     def candidate(self, ba, config: tiling.Tiles, target) -> bool:
@@ -392,7 +411,8 @@ class MosaicTgmm(_Mosaic):
         from .templates.gemm import beside, pricing
 
         arguments = ba.arguments
-        widths = tuple(each.shape[1] for each in (arguments['cotangent'], *arguments['beside']))
+        # Each width as the launch pads it (`_aligned_extents`).
+        widths = _beside_widths(self._widths(ba), config, self._operand_dtype(ba), target)
         parts = (arguments['hooks'].prologue, arguments.get('gather'), self.K_MAJOR or None)
         family = pricing.family_of(config, self._operand_dtype(ba), target)
         return beside.refusal(config, family, widths, parts=parts) is None
@@ -434,5 +454,7 @@ class MosaicTgmm(_Mosaic):
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,
             epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
         if isinstance(out, tuple):
-            return tuple(each[:, :depth] for each in out), None
+            # Each cotangent's gradient its own columns, padded to whole tiles as the launch ran it.
+            widths = (width, *(each.shape[1] for each in beside))
+            return tuple(each[:, :depth, :own] for each, own in zip(out, widths, strict=True)), None
         return out[:, :depth, :width], None

@@ -1638,6 +1638,7 @@ class _LaunchScope(NamedTuple):
     scope: resources.Scope
     shared: int
     streamed: int
+    tmem: int = 0  # its walk's tensor memory where it places its products on a role (`launch_products`)
 
 
 _FORWARD_HAS_CONFIG: collections.OrderedDict[Hashable, Held[bool]] = collections.OrderedDict()
@@ -1864,7 +1865,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             return BackwardTiles(**tiles, dkv_family=dkv.name, dkv_consumers=dkv.consumers,
                                  dkv_blocks=(step, dkv.rows))
 
-        launches = (keys, found.get(placed.PAIRED_KEYS.name))
+        launches = (keys, found.get(placed.PAIRED_KEYS.name), found.get(placed.PAIRED_KEYS_64.name))
         if base is not None:
             climbed = functools.partial(dkv_launch.dq_reader_climbed, self, ba, target=target)
             fused = (next((config for step in steps for config in (climbed(keys_first(
@@ -1884,7 +1885,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                   consumers=queries.consumers, family=queries.name, columns=dq_cols,
                                   dkv_columns=None if dkv_cols == dq_cols else dkv_cols, outputs=apart)
                        for dq_cols, dkv_cols in column_pairs
-                       for apart in ((False, True) if dkv_cols == 1 else (False,))
+                       for apart in ((False, True) if dkv_cols == 1 and placed.passes(dkv) else (False,))
                        for walked in extents for step in steps)
             return next((config for config in configs if self.takes(ba, config, target)), None)
 
@@ -2080,12 +2081,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         its tiles, the registers a consumer holds (`_launch_registers`), and its register model at them and
         its own shared memory (`resources.register_model`, each term `target`'s whatever GPU is in effect)."""
         dq_regs, dkv_regs = self._launch_registers(ba, config, target=target)
-        tmem = self.tmem_columns(ba, config, target)
         joined, floor = self.planned_roles(ba, config, target)
         return tuple(
             (entry.tiles, dq_regs if entry.dq else dkv_regs, resources.register_model(
                 entry.layout, entry.tiles.consumers, dq_regs if entry.dq else dkv_regs, target=target,
-                shared=entry.shared if target.shared_limit else None, tmem=0 if entry.dq else tmem,
+                shared=entry.shared if target.shared_limit else None,
+                tmem=entry.tmem or (0 if entry.dq else self.tmem_columns(ba, config, target)),
                 **({} if entry.dq else {"joined": joined, "producer": floor})))
             for entry in self._scopes_with_bytes(ba, config, target))
 
@@ -2289,14 +2290,16 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                        ((tiles.block_k, share_v), jnp.float32))
                         outputs = ((((tiles.block_q, width), jnp.float32),) if config.fused else ()) + live
                     values = (blocks, outputs)
+                walked = dkv_launch.launch_products(layout, tiles, (width, value_width), dtype,
+                                                    fused=config.fused and not is_dq)
                 scope = launch_scope(
                     layout, allocations, reducing(layout, tiles.consumers, self.score_reduces, scaled=scaled),
-                    reduces=reduces, values=values, held_values=held_values, products=products)
+                    reduces=reduces, values=values, held_values=held_values, products=walked or products)
                 if siblings:
                     scope = dataclasses.replace(scope, program=(),
                                                 walks=((scope.program, *scope.walks), *siblings))
-                entries.append(_LaunchScope(is_dq, layout, tiles, scope,
-                                            resources.shared_bytes(layout, scope), streamed))
+                shared, tmem = resources.shared_bytes(layout, scope), layout.product_columns(walked)
+                entries.append(_LaunchScope(is_dq, layout, tiles, scope, shared, streamed, tmem))
             return tuple(entries)
 
         if not gpu and self.score_mod is not None:
