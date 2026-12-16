@@ -40,7 +40,7 @@ from dew import _cgroups as cgroups, _pool, _position
 from dew._records import boolean, integer, json_value, listed, record, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
-from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, steps_through
+from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
 from dew.data.tokens import column_dtype, concatenate_columns
 from dew.data.workers import WORKER_PROCESS_BYTES, worker_start
 from dew.mesh import LayoutRefused, batch_axes
@@ -91,6 +91,11 @@ class DataPartition:
     as keep up with it (`Loading.kept_up`): `math.inf` where the run has not timed its step yet, which starts
     one; None where no step reads it, sized as automatic loading measured the read alone. Like `window`, no
     part of what a share reads."""
+    ramp: tuple[Stage, ...] = ()
+    """The batches a batch ramp steps the read's order by (`dew.data.ramp.ramped`), each from the record of
+    the order it begins at (`stages_from`; a run of phases', the run's records, each phase stepping by its
+    own, `PhasedStream`); none where every step is its batch. A balance deals each step the run takes
+    (`dew.data.balance.Dealing`), so the rows of every step are one set over any shares or row shards."""
 
     def __post_init__(self):
         if self.window < 1:
@@ -1565,12 +1570,16 @@ class PhasedStream(Cursored):
     (`steps`) as the ramp cuts them, at the records those steps read
     (`records_through`), which need not end a batch of its order: its last read
     is cut there, the rest of that batch none of the run's. The ramp reads on
-    across the phase change at its own progress (`RampedStream`).
+    across the phase change at its own progress (`RampedStream`). Each phase's
+    order is opened stepping by the ramp's stages from where the run opens it
+    (`DataPartition.ramp`, `stages_from`: the phase's start, past a restart's
+    shift), so a balance deals each step the run takes of it.
     """
 
     ends: Ends = "never"
 
-    def __init__(self, phases: Sequence[tuple[Callable[[tuple[int, ...]], GlobalReader], int | None]],
+    def __init__(self, phases: Sequence[tuple[Callable[[tuple[int, ...], tuple[Stage, ...]], GlobalReader],
+                                              int | None]],
                  stop_seconds: float, *, batches: Sequence[int], staging: PhaseStaging | None = None,
                  tokens: Sequence[int | None] | None = None, steps: Sequence[int | None] | None = None,
                  order_records: Callable[[tuple[int, ...]], int | None] | None = None):
@@ -1600,6 +1609,8 @@ class PhasedStream(Cursored):
         # its own records (`ramp`); whether one has, its phases' last reads cut where they end.
         self._steps = None if steps is None else tuple(steps)
         self._ramped = False
+        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_dealt`).
+        self._ramp: tuple[Stage, ...] = ()
         # The records the last phase's order holds, opened past the ends of the phases before it, where it
         # ends (`order_end`): read once a ramp fixes those ends (`ramp`); None where it runs on.
         self._order_records = order_records
@@ -1620,13 +1631,13 @@ class PhasedStream(Cursored):
             raise TypeError(f"a batch ramp grows the run's batch to {final} rows, and these phases read "
                             f"{list(self.batches)}; phases of other batches stage the run themselves, so "
                             "ramp phases of the ramp's one batch")
-        # The first phase opens where the run starts, wherever the phases end; the others again at the
-        # ends the ramp's steps place, the last order's length read once there (`order_end`).
-        for index in range(1, len(self._open)):
+        # Every phase opened again stepping by the ramp's stages from its start (`_dealt`), the others past
+        # the ends the ramp's steps place, the last order's length read once there (`order_end`).
+        for index in range(len(self._open)):
             if (stream := self._streams.pop(index, None)) is not None:
                 stream.close()
         self._ends = [None if until is None else records_through(stages, until) for until in self._steps[:-1]]
-        self._ramped = True
+        self._ramped, self._ramp = True, tuple(stages)
         for index in range(len(self._open)):
             self._stream(index)
         last = len(self._open) - 1
@@ -1661,8 +1672,14 @@ class PhasedStream(Cursored):
             if any(end is None for end in before):
                 raise ValueError(f"phase {phase} opens where the phases before it end, which the run has "
                                  "not reached")
-            self._streams[phase] = self._open[phase](tuple(end for end in before if end is not None))
+            self._streams[phase] = self._open[phase](tuple(end for end in before if end is not None),
+                                                     self._dealt(phase))
         return self._streams[phase]
+
+    def _dealt(self, phase: int) -> tuple[Stage, ...]:
+        """The ramp's stages as phase `phase`'s order steps by them (`DataPartition.ramp`): from the run's
+        record its order's first stands at, its start past a restart's shift (`_shift`)."""
+        return stages_from(self._ramp, self._start(phase) + self._shift(phase)) if self._ramp else ()
 
     def _start(self, phase: int) -> int:
         start = self._ends[phase - 1] if phase else 0
@@ -1775,6 +1792,16 @@ class PhasedStream(Cursored):
         # step whose commit opened it) opens as this run writes it: its order's saved start binds nothing a
         # resume holds the run to, the phases before it everything.
         unread = bool(saved.completed) and saved.records == saved.completed[-1][1] and not saved.origin
+        origin = (len(saved.completed), saved.origin) if saved.origin else None
+        if origin != self._origin and self._ramp:
+            # A phase whose order a restart shifted steps by the ramp from elsewhere (`_dealt`): opened again
+            # by the shift it is restored to, before its plan, which names the steps it deals, is compared.
+            for index in {held[0] for held in (origin, self._origin) if held is not None}:
+                if (stream := self._streams.pop(index, None)) is not None:
+                    stream.close()
+                if self._current == index:
+                    self._current = None
+        self._origin = origin
         if saved.plan is not None:
             plans = saved.plan.get("phases") if "phases" in saved.plan else [saved.plan]
             if not isinstance(plans, list) or len(plans) != len(saved.completed) + 1:
@@ -1819,7 +1846,6 @@ class PhasedStream(Cursored):
             )
         self.close()
         self._records = saved.records
-        self._origin = (phase, saved.origin) if saved.origin else None
         if self._staging is not None:
             # Staged by the rule it was saved under: an earlier Dew's where a run of phases (phases it
             # completed, or its plan's) names none (`_position.STAGES`), a single order's resumed into phases

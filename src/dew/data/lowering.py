@@ -68,6 +68,7 @@ from dew.data.completion import (
     Completed,
     Held,
     Numbered,
+    evenly,
     held,
     released,
     released_in_place,
@@ -1992,7 +1993,7 @@ class _Build:
             # A window's places draw its own units (`PassWindows`), so an endless order holds one's table.
             if isinstance(rows, pygrain.MapDataset) and (stage.window or len(rows) != sys.maxsize):
                 held_rows = released_in_place(rows, functools.partial(_reordered, stage), hold, units,
-                                              block=stage.window)
+                                              blocks=None if stage.window is None else evenly(stage.window))
                 return self.skipping(held_rows, pipeline, at)
             numbered = Numbered(_as_iter(rows, self.loading), reach=hold.reach, units=units)
             if self.read == "memory" and not self.lowering.endless:

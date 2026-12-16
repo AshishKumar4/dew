@@ -4,12 +4,11 @@
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 import numpy as np
 
 from dew import _position
-from dew._records import record
 from dew.batch import VALID_ROWS, Batch
 from dew.data.dataset import (
     Closeable,
@@ -31,6 +30,7 @@ from dew.data.dataset import (
     rows_of,
     take_batch,
 )
+from dew.data.staging import stages_from
 
 
 class RampedStream(Forwarding, Cursored):
@@ -65,13 +65,23 @@ class RampedStream(Forwarding, Cursored):
     steps as this ramp cuts them, its last read cut where it ends (`PhasedStream.ramp`),
     so the buffer is empty where a phase ends and no step reads two phases' records;
     the ramp's stage is the run's progress, the records handed over, across the change.
+
+    Its read steps by the ramp's stages (`DataPartition.ramp`), from the run's record
+    its order's first stands at (`opened`, again where a restore or restart shifts it:
+    `origin`), so a balance deals each step it takes (`dew.data.balance.Dealing`): a
+    step's rows are one set over any shares or row shards, and a position it saves at
+    any step resumes over any (rows 17112, 17113).
     """
 
     # MaxText reference: common/data_loader.py:122-176.
 
     def __init__(self, source: Resumable | PhasedStream, stages: Sequence[Stage], partition: DataPartition, *,
-                 tail: Tail = "dropped", order_records: int | None = None, elastic: bool = False):
+                 tail: Tail = "dropped", order_records: int | None = None, elastic: bool = False,
+                 opened: Callable[[int], Resumable] | None = None):
         self._source, self._elastic = source, elastic
+        # The read opened stepping by the ramp from the run's record its order's first stands at (none over
+        # phases, which open each phase so themselves), and that record for the read open now.
+        self._opened, self._dealt = opened, 0
         # Phases on the step clock, which end where the ramp's steps do (`PhasedStream.ramp`): their position
         # holds the phase and each restart's shift (`origin`) as their own, the ramp's count its records.
         self._phases = source if isinstance(source, PhasedStream) else None
@@ -159,6 +169,15 @@ class RampedStream(Forwarding, Cursored):
         self._records += stage.batch
         return step
 
+    def _dealing(self, origin: int, *, again: bool = False) -> None:
+        """Its read opened again stepping by the ramp from the run's record `origin`, where its order's first
+        stands there (a restored or restarted position's), so a balance deals the run's steps
+        (`DataPartition.ramp`): where it deals from elsewhere, or `again`, at its start."""
+        if self._opened is None or (origin == self._dealt and not again):
+            return
+        self._source.close()
+        self._source, self._dealt = self._opened(origin), origin
+
     def _elastic_state(self) -> bytes:
         """The elastic read's own position, the bytes its envelope is (`ramped` takes no other)."""
         state = self._source.get_state()
@@ -172,8 +191,8 @@ class RampedStream(Forwarding, Cursored):
         if self._elastic:
             if self._mark is None or not self._held or not rows_of(self._held):
                 # Every record read is handed over: the read resumes where it stands.
-                return _position.Ramped(self._elastic_state(), self._skip, self._records)
-            return _position.Ramped(self._mark, self._records - self._marked, self._records)
+                return _position.Ramped(self._elastic_state(), self._skip, self._records, self._origin)
+            return _position.Ramped(self._mark, self._records - self._marked, self._records, self._origin)
         source = self._source
         if isinstance(source, PhasedStream):
             # The phases' place at the ramp's count: its phase, the phases before it and their plans, not
@@ -192,10 +211,9 @@ class RampedStream(Forwarding, Cursored):
             if place.skip % self._partition.count:
                 raise ValueError(f"the saved ramp's next read skips {place.skip} records, which "
                                  f"{self._partition.count} readers cannot share evenly")
-            if place.skip and (held := _position.per_share_read(place.source)[1]().get(_position.PLAN)):
-                self._dealt_alike(record(held, "saved data plan"))
+            self._dealing(place.origin)
             self._source.set_state(place.source)
-            self._records, self._skip = place.records, place.skip
+            self._records, self._skip, self._origin = place.records, place.skip, place.origin
         elif self._phases is not None:
             # The phases read their orders in whole batches from each phase's start, and a ramp's step can
             # end inside one: checked at the ramp's count, the phases resume at that batch's start, the
@@ -204,13 +222,10 @@ class RampedStream(Forwarding, Cursored):
             if skip % self._partition.count:
                 raise ValueError(f"the saved ramp's position is {skip} records into a batch of its phase, "
                                  f"which {self._partition.count} readers cannot share evenly")
-            if skip:
-                self._dealt_alike(_position.read(state).plan)
             self._records, self._skip = _position.read(state).records, skip
         else:
             place = _position.read(state)
-            if (place.records - place.origin) % self._stages[-1].batch:
-                self._dealt_alike(place.plan)
+            self._dealing(place.origin)
             self._source.set_state(_position.encode(dataclasses.replace(
                 place, records=place.records - place.origin, origin=0)))
             self._records, self._origin = place.records, place.origin
@@ -223,32 +238,19 @@ class RampedStream(Forwarding, Cursored):
                 f"was written by a run that ramped differently"
             )
 
-    def _dealt_alike(self, plan: Mapping[str, object] | None) -> None:
-        """Refuse a position inside one of its read's batches (`plan`, the plan it was saved under) where a
-        balance dealt that batch's rows over other shares or row shards than this reader's (`balance`, its
-        plan's topology; `dew.data.balance`): the rows the batch gives past the position are others here, so
-        a resume would train some twice and skip others. A batch's rows are one set over any of them, so a
-        position at a batch's end resumes on any."""
-        topology = {} if plan is None else record(plan.get("topology", {}), "saved data plan topology")
-        dealt, here = topology.get("balance"), [self._partition.count, self._partition.row_multiple]
-        if dealt is not None and dealt != here:
-            raise _position.PlanChanged(
-                ("topology.balance",),
-                f"the saved data position stands inside a batch whose balance dealt its rows over {dealt} "
-                f"(shares, row shards each), and this run reads over {here}, which deals the rest of that "
-                "batch's rows otherwise: resume on the topology that saved it, or relaxed "
-                "(`data_resume='relaxed'`) to start the ramp's stage again")
-
     def restarted(self, steps: int) -> bytes:
         """This ramp's position where a resume starts its data again at step `steps`, the run's: the records
         its own stages hand over in that many steps, which place its stage, its source opened at its start
         (`_position.Global.origin`; an elastic read's own position beside the ramp's count; phases', the phase
-        those records stand in, `PhasedStream.placed`)."""
+        those records stand in, `PhasedStream.placed`). Its read is opened again at its start stepping by the
+        ramp from there, its first record the run's `records`th, and the position names the plan it deals
+        by."""
         records = records_through(self._stages, steps)
         if self._phases is not None:
             return self._phases.placed(records)
+        self._dealing(records, again=True)
         if self._elastic:
-            return _position.encode_ramped(_position.Ramped(self._elastic_state(), 0, records))
+            return _position.encode_ramped(_position.Ramped(self._elastic_state(), 0, records, records))
         place = _position.read(_global_position(self._source.get_state()))
         return _position.encode(dataclasses.replace(place, records=records, origin=records - place.records))
 
@@ -276,9 +278,14 @@ def ramped(dataset: Loader, ramp: Ramp) -> Loader:
     ramp.stages(dataset.batch)
 
     def train(partition: DataPartition) -> Iterator[Batch]:
-        stream = dataset.train(partition)
+        stages = ramp.stages(dataset.batch, partition.window)
+
+        def opened(origin: int) -> Iterator[Batch]:
+            # Its read stepping by the ramp from the run's record `origin` (`DataPartition.ramp`).
+            return dataset.train(dataclasses.replace(partition, ramp=stages_from(stages, origin)))
+
+        stream = opened(0)
         if isinstance(stream, PhasedStream):
-            stages = ramp.stages(dataset.batch, partition.window)
             try:
                 stream.ramp(stages)
             except TypeError:
@@ -290,8 +297,8 @@ def ramped(dataset: Loader, ramp: Ramp) -> Loader:
             # A global record count, or an elastic read's own position, which the ramp saves beside its own.
             elastic = isinstance(state, bytes) and _position.replicated(state) is not None
             if isinstance(state, bytes) and (_position.decode(state) is not None or elastic):
-                return RampedStream(stream, ramp.stages(dataset.batch, partition.window), partition,
-                                    tail=dataset.tail, order_records=dataset.order_records, elastic=elastic)
+                return RampedStream(stream, stages, partition, tail=dataset.tail,
+                                    order_records=dataset.order_records, elastic=elastic, opened=opened)
         if isinstance(stream, Closeable):
             stream.close()
         raise TypeError(

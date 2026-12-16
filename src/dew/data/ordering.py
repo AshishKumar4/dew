@@ -128,6 +128,11 @@ class WindowOrder(abc.ABC):
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         """`records`, the `window`th window's, in the order they are given."""
 
+    def sized(self, window: int) -> int:
+        """The records the `window`th window holds: `size`, but in an order whose windows vary (a balance's
+        under a batch ramp, `dew.data.balance.Dealing`)."""
+        return self.size
+
     def place(self, given: int, held: int, window: int) -> int:
         """The place among the `window`th window's `held` records, served by index, of the one given
         `given`th: an order that `serves` states it."""
@@ -176,7 +181,7 @@ def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
 
 
 class Windowed(grain.DatasetIterator[Batch]):
-    """A read's records given a window of `order.size` at a time in the window's order (`WindowOrder`: Grain's
+    """A read's records given a window at a time (`order.sized`) in the window's order (`WindowOrder`: Grain's
     window shuffle's, `Shuffled`, or a balance's, `dew.data.balance.Balanced`), over Grain's public iterator,
     with the state Grain's window shuffle saves (`grain.experimental.WindowShuffleIterDataset`: the parent's
     state at its window's start, the window's index and the position in it, so a checkpoint of either
@@ -215,7 +220,7 @@ class Windowed(grain.DatasetIterator[Batch]):
         stands at its start, no record of it read ahead; None where it serves none so."""
         if not self._order.serves or self._next is not None or self._ahead:
             return None
-        return served(self._rows, self._order.size)
+        return served(self._rows, self._order.sized(self._window_index))
 
     def _read_ahead(self, count: int) -> None:
         """Up to `count` of the parent's next records held, the parent marked ended where it ends first."""
@@ -229,7 +234,7 @@ class Windowed(grain.DatasetIterator[Batch]):
     def _fill(self) -> None:
         """The window from its start: served by index (none held), or read whole, those read ahead first, and
         put in its order."""
-        size = self._order.size
+        size = self._order.sized(self._window_index)
         self._served = self._indexed()
         if self._served is not None:
             self._parent_exhausted = self._served.held < size

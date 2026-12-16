@@ -189,11 +189,14 @@ count reads it back."""
 @dataclasses.dataclass(frozen=True)
 class Ramped:
     """A batch ramp's place over an elastic read (`RAMPED`): its read restored at `source`, and its next
-    read's first `skip` records skipped, it has handed over `records`."""
+    read's first `skip` records skipped, it has handed over `records`; the read's first record the run's
+    `origin`th, where a restart opened it at its start partway through the run (its steps the ramp's from
+    there, `dew.data.ramp.RampedStream`), 0 for one read from the run's start."""
 
     source: bytes
     skip: int
     records: int
+    origin: int = 0
 
 
 type Cursor = Global | Ramped
@@ -226,7 +229,8 @@ def global_of(place: bytes | Cursor) -> Global:
 def encode_ramped(place: Ramped) -> bytes:
     """`place` as the bytes a checkpoint stores for it."""
     return json.dumps({RAMPED: {"source": json.loads(place.source), "skip": place.skip,
-                                "records": place.records}}).encode()
+                                "records": place.records,
+                                **({"origin": place.origin} if place.origin else {})}}).encode()
 
 
 def ramped(position: bytes) -> Ramped | None:
@@ -235,7 +239,8 @@ def ramped(position: bytes) -> Ramped | None:
     if held is None:
         return None
     return Ramped(json.dumps(record(held["source"], "ramped read's position")).encode(),
-                  integer(held["skip"], "records skipped"), integer(held["records"], "records handed over"))
+                  integer(held["skip"], "records skipped"), integer(held["records"], "records handed over"),
+                  integer(held.get("origin", 0), "the run's record the read's first is"))
 
 
 STEP_PHASES = "dew_step_phases"

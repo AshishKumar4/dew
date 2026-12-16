@@ -16,7 +16,9 @@ rows given of it, so a resume reads the window again and gives on from where it 
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
+import functools
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
@@ -29,6 +31,7 @@ from dew.data.completion import Completed, Numbered, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, WorkBalance
+from dew.data.staging import Stage
 
 if TYPE_CHECKING:
     from dew.data.lowering import _Build
@@ -99,14 +102,62 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
 
 
 @dataclasses.dataclass(frozen=True)
+class Dealing:
+    """Where a balance's windows fall in the order it deals (`balanced_order`): from each stage's first record
+    (`ramp`, a batch ramp's stages in the order's records, `dew.data.dataset.DataPartition.ramp`; the read's
+    own `batch` from its first where none), windows of `steps` steps of the stage's batch, a stage's last
+    holding the steps left of it. Each step a ramped run takes is then a step the balance dealt, its rows one
+    set over any shares or row shards, so a position the run saves at any step resumes over any (rows 17112,
+    17113: the balance dealt the run's batch, which a ramp's smaller steps cut part way)."""
+
+    steps: int
+    batch: int
+    ramp: tuple[Stage, ...] = ()
+
+    @functools.cached_property
+    def _stages(self) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+        """Each stage's first record, its batch and its first window's number."""
+        stages = self.ramp or (Stage(self.batch, 0),)
+        starts, batches, numbers, number = [], [], [], 0
+        for stage, after in zip(stages, (*stages[1:], None), strict=True):
+            starts.append(stage.records)
+            batches.append(stage.batch)
+            numbers.append(number)
+            if after is not None:
+                number += -(-(after.records - stage.records) // (self.steps * stage.batch))
+        return tuple(starts), tuple(batches), tuple(numbers)
+
+    def window(self, number: int) -> tuple[int, int, int]:
+        """The `number`th window's first record, the records it holds and the batch each of its steps
+        takes."""
+        starts, batches, numbers = self._stages
+        at = bisect.bisect_right(numbers, number) - 1
+        start = starts[at] + (number - numbers[at]) * self.steps * batches[at]
+        size = self.steps * batches[at]
+        return start, size if at + 1 == len(starts) else min(size, starts[at + 1] - start), batches[at]
+
+    def holding(self, index: int) -> int:
+        """The number of the window holding the order's record `index`."""
+        starts, batches, numbers = self._stages
+        at = bisect.bisect_right(starts, index) - 1
+        return numbers[at] + (index - starts[at]) // (self.steps * batches[at])
+
+    def block(self, index: int) -> tuple[int, int]:
+        """The first record and the records of the window holding record `index`
+        (`dew.data.completion.Blocks`)."""
+        start, size, _ = self.window(self.holding(index))
+        return start, size
+
+
+@dataclasses.dataclass(frozen=True)
 class Balanced(WindowOrder):
-    """A balance's window order (`dew.data.ordering.WindowOrder`): each window of `balance.steps` steps of
-    `batch` rows given in its balanced order (`balanced_order`), each row's work read along `field`, over
-    `shares` shares of `shards` row shards each; it reads its windows whole, as it orders them by what their
-    rows hold."""
+    """A balance's window order (`dew.data.ordering.WindowOrder`): each window of `balance.steps` steps where
+    `dealing` places it given in its balanced order (`balanced_order`), each row's work read along `field`,
+    over `shares` shares of `shards` row shards each; it reads its windows whole, as it orders them by what
+    their rows hold."""
 
     balance: WorkBalance
-    batch: int
+    dealing: Dealing
     field: str
     shares: int = 1
     shards: int = 1
@@ -114,60 +165,64 @@ class Balanced(WindowOrder):
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "size", self.balance.steps * self.batch)
+        object.__setattr__(self, "size", self.balance.steps * self.dealing.batch)
+
+    def sized(self, window: int) -> int:
+        return self.dealing.window(window)[1]
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         works = [row_work(row, self.field) for row in records]
-        return [records[place] for place in balanced_order(works, self.batch, self.balance, window,
+        batch = self.dealing.window(window)[2]
+        return [records[place] for place in balanced_order(works, batch, self.balance, window,
                                                             shares=self.shares, shards=self.shards)]
 
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
-    """A stream of a share's rows, each window of `balance.steps` steps of `batch` rows given in its balanced
-    order (`Balanced`) over the share's `shards` row shards, each row's work read along `field`; over
-    `shares` shares where the stream is the whole read's (an elastic read's, each share keeping every
+    """A stream of a share's rows, each window of `balance.steps` steps where `dealing` places it given in its
+    balanced order (`Balanced`) over the share's `shards` row shards, each row's work read along `field`;
+    over `shares` shares where the stream is the whole read's (an elastic read's, each share keeping every
     `shares`-th row). Its windows are read and its position saved as a window shuffle's
     (`dew.data.ordering.Windowed`)."""
 
-    def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, batch: int, field: str, *,
-                 shares: int = 1, shards: int = 1):
+    def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, dealing: Dealing, field: str,
+                 *, shares: int = 1, shards: int = 1):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, batch, field, shares, shards)
+        self._rows, self._order = parent, Balanced(balance, dealing, field, shares, shards)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
 
 
 class WorkBalancedRows[Item](IndexedRows[Item]):
-    """A global order's `given` items, each block of `balance.steps` steps of `batch` rows (over `shares`
-    shares, each cutting every `shares`-th, of `shards` row shards each) given in the balanced order of the
-    `rows` at their places (`balanced_order`), each row's work read along `field`: the order's rows
+    """A global order's `given` items, each window of `balance.steps` steps where `dealing` places it (over
+    `shares` shares, each cutting every `shares`-th, of `shards` row shards each) given in the balanced order
+    of the `rows` at their places (`balanced_order`), each row's work read along `field`: the order's rows
     themselves, or a twin of their draws a phase continuing a corpus reads (`dew.data.compile._drawn_order`).
-    A block's order is made as an item of it is first asked and kept while its items are asked, so no read
-    holds more than one block's. Each step's rows are one set at any count of shares or shards, so a run
+    A window's order is made as an item of it is first asked and kept while its items are asked, so no read
+    holds more than one window's. Each step's rows are one set at any count of shares or shards, so a run
     resumed at another count trains them."""
 
-    def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, batch: int,
-                 field: str, *, shares: int = 1, shards: int = 1):
+    def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance,
+                 dealing: Dealing, field: str, *, shares: int = 1, shards: int = 1):
         super().__init__(given)
-        self._given, self._rows, self._balance, self._batch = given, rows, balance, batch
+        self._given, self._rows, self._balance, self._dealing = given, rows, balance, dealing
         self._field, self._shares, self._shards = field, shares, shards
-        self._size = balance.steps * batch
-        self._block: tuple[int, list[int]] | None = None
+        self._window: tuple[int, int, list[int]] | None = None
 
     def __len__(self) -> int:
         return len(self._given)
 
     def record(self, index: int) -> Item | None:
-        block, place = divmod(index, self._size)
-        if self._block is None or self._block[0] != block:
-            start = block * self._size
-            held = range(start, min(start + self._size, len(self._rows)))
+        number = self._dealing.holding(index)
+        if self._window is None or self._window[0] != number:
+            start, size, batch = self._dealing.window(number)
+            held = range(start, min(start + size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
-                                                shards=self._shards)
-        return self._given[block * self._size + self._block[1][place]]
+            self._window = number, start, balanced_order(works, batch, self._balance, number,
+                                                         shares=self._shares, shards=self._shards)
+        _, start, order = self._window
+        return self._given[start + order[index - start]]
 
 
 def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, partition: DataPartition,
@@ -182,10 +237,13 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     assert balance is not None, "a balanced read's batch states its balance"
     batch, field = partition.rows(batching.size), work_field(balance, pipeline)
     shares, shards = (1, partition.row_multiple) if over is None else (over.count, over.row_multiple)
+    # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`); no ramp reads a
+    # share's own stream.
+    dealing = Dealing(balance.steps, batch, () if over is None else over.ramp)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
-        return WorkBalanced(rows, balance, batch, field, shares=shares, shards=shards)
+        return WorkBalanced(rows, balance, dealing, field, shares=shares, shards=shards)
     units = Numbered(rows, reach=hold.reach)
-    return Completed(WorkBalanced(units, balance, batch, field, shares=shares, shards=shards))
+    return Completed(WorkBalanced(units, balance, dealing, field, shares=shares, shards=shards))
 
 
 def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition
@@ -198,12 +256,14 @@ def ordered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partiti
     balance = stage.balance
     assert balance is not None, "a balanced order's batch states its balance"
     field = work_field(balance, pipeline)
+    # Each window where the steps a ramp takes of the order place it (`DataPartition.ramp`).
+    dealing = Dealing(balance.steps, stage.size, partition.ramp)
 
     def order(given: pygrain.MapDataset) -> pygrain.MapDataset:
-        return WorkBalancedRows(given, rows, balance, stage.size, field, shares=partition.count,
+        return WorkBalancedRows(given, rows, balance, dealing, field, shares=partition.count,
                                 shards=partition.row_multiple)
 
     hold = build.held(pipeline, pipeline.batch_at)
     if hold is None:
         return order(rows)
-    return released_in_place(rows, order, hold, block=balance.steps * stage.size)
+    return released_in_place(rows, order, hold, blocks=dealing.block)
