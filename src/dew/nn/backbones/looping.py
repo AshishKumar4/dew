@@ -812,8 +812,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
     individual rows. The walk publishes intermediate exits when requested. A refinement time known in
     advance asks the last pass to publish its field estimate too. Queries that depend on the scored exits
     read the same matrices later. Each part runs as `_part`; after a counted first exit (`_first_exit`) the
-    coda, the last gate and `exiting`, the caller's final norm and head where given, read its taps (row
-    17134)."""
+    coda and `exiting`, the caller's final norm and head where given, read its taps (row 17134)."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -870,10 +869,9 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         left = left if held is None else dict(held)
         if loop.reinject and driven is None:
             x = model.norm(x)
-    gated = taps_read(lambda module, x: _final_gate(module, module.exit_states(x), valid), taps)
     if loop.exit_gate and loop.exit_at == "block":
         # The last pass's gate reads its block output as every earlier pass's does (`gate_logit`).
-        gated(model, x)
+        _final_gate(model, model.exit_states(x), valid)
     # A collecting call runs every pass, whatever its threshold.
     threshold = None if model.is_mutable_collection(EXITS) else loop.exit_threshold
 
@@ -895,7 +893,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
                                  kv_store=None if left is None else dict(left), **inputs)
         x = taps_read(coda, taps)(model, x)
     if loop.exit_gate and loop.exit_at == "coda":
-        gated(model, x)
+        _final_gate(model, model.exit_states(x), valid)
     x = handed_on(x) if handing and not at_block else x
     return x if exiting is None else taps_read(exiting, taps)(model, x)
 
