@@ -14,6 +14,8 @@ import sys
 import tarfile
 from pathlib import Path
 
+from dew import _xla_flags as xla_flags
+
 
 def bundle(files: dict[str, str]) -> bytes:
     """A gzipped tarball of `files` under nvgpu-lean/, as the pinned release lays its bundle out."""
@@ -66,7 +68,7 @@ def checkout(tmp_path: Path, version: str = "9.27.0.42",
     for tool in ("nvgpu_lean_run.sh", "nvgpu_lean_cudnn.py"):
         shutil.copy(Path(__file__).parents[1] / "tools" / tool, tools)
     (tmp_path / "src/dew").mkdir(parents=True, exist_ok=True)
-    shutil.copy(Path(__file__).parents[1] / "src/dew/_xla_flags.py", tmp_path / "src/dew")
+    shutil.copy(xla_flags.__file__, tmp_path / "src/dew")
     neighbours = "absl-py==2.5.1 \\\n    --hash=sha256:00\n", "numpy==2.3.0 \\\n    --hash=sha256:11\n"
     for major in (12, 13):
         (locks / f"cuda{major}.txt").write_text(
@@ -323,10 +325,6 @@ def test_an_emulated_program_compiles_untuned_unless_its_own_flags_say_how(tmp_p
     """The emulator cannot yet run what XLA's autotuner launches: a program runs with the autotuner off, its
     own flags kept as XLA reads them, and one whose flags (a file of them, as XLA_FLAGS may name) state a
     level keeps its own."""
-    lexer = Path(__file__).parents[1] / "src/dew/_xla_flags.py"
-    spec = importlib.util.spec_from_file_location("xla_flags", lexer)
-    xla_flags = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(xla_flags)
     home = tmp_path / "bundle"
     home.mkdir()
     (home / "accel.sh").write_text("")

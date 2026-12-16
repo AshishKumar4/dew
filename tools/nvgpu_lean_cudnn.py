@@ -26,19 +26,16 @@ unchanged install)."""
 
 
 def distribution(name: str) -> importlib.metadata.Distribution | None:
-    try:
-        return importlib.metadata.distribution(name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
+    """Distribution `name` as the environment holds it, or None where it holds none."""
+    return next(iter(importlib.metadata.distributions(name=name)), None)
 
 
 def preloaded() -> Path | None:
-    """Where the plugin's `_load("cudnn", ...)` loads libcudnn.so.9 from: nvidia.cudnn's first path's lib/."""
-    try:
-        spec = importlib.util.find_spec("nvidia.cudnn")
-    except ModuleNotFoundError:
-        return None
-    return None if spec is None else Path(list(spec.submodule_search_locations)[0]) / "lib"
+    """Where the plugin's `_load("cudnn", ...)` loads libcudnn.so.9 from: nvidia.cudnn's first path's lib/;
+    none where no `nvidia` package holds one."""
+    spec = importlib.util.find_spec("nvidia.cudnn") if importlib.util.find_spec("nvidia") else None
+    locations = spec.submodule_search_locations if spec is not None else None
+    return Path(next(iter(locations))) / "lib" if locations else None
 
 
 def sha256(path: Path) -> str:
@@ -47,14 +44,14 @@ def sha256(path: Path) -> str:
         return urlsafe_b64encode(hashlib.file_digest(read, "sha256").digest()).rstrip(b"=").decode()
 
 
-def identity(held: list[tuple[importlib.metadata.PackagePath, Path]]) -> str:
-    """The files `held` (RECORD entry, installed path) as they stand: each one's path, recorded hash, and the
-    size, modification and change times, device and inode of what it reads (through a link). A write to a file
-    changes its change time, which nothing sets back."""
+def identity(held: list[tuple[Path, str]]) -> str:
+    """The files `held` (installed path, recorded sha256) as they stand: each one's path, recorded hash, and
+    the size, modification and change times, device and inode of what it reads (through a link). A write to a
+    file changes its change time, which nothing sets back."""
     stood = []
-    for file, path in held:
+    for path, recorded in held:
         status = path.stat()
-        stood.append((str(path), file.hash.value, status.st_size, status.st_mtime_ns, status.st_ctime_ns,
+        stood.append((str(path), recorded, status.st_size, status.st_mtime_ns, status.st_ctime_ns,
                       status.st_dev, status.st_ino))
     return hashlib.sha256(json.dumps(sorted(stood)).encode()).hexdigest()
 
@@ -64,15 +61,16 @@ def owns(dist: importlib.metadata.Distribution, lib: Path) -> bool:
     wheels installed into one place share their paths, and the one installed last wins each file): hashed once
     for the files as they stand, which a stamp then holds (`STAMPS`), and stamped only where they stood the
     same from before the hashing to after it."""
-    files = [(file, Path(dist.locate_file(file))) for file in dist.files or ()]
-    held = [(file, path) for file, path in files if path.parent.resolve() == lib.resolve()]
-    if not any(file.name == CORE for file, _ in held) or not all(
-            file.hash and file.hash.mode == "sha256" and path.is_file() for file, path in held):
+    files = [(file, Path(str(dist.locate_file(file)))) for file in dist.files or ()]
+    mine = [(file, path) for file, path in files if path.parent.resolve() == lib.resolve()]
+    held = [(path, record.value) for file, path in mine
+            if (record := file.hash) is not None and record.mode == "sha256" and path.is_file()]
+    if not any(path.name == CORE for path, _ in held) or len(held) != len(mine):
         return False
     before = identity(held)
     if (STAMPS / before).is_file():
         return True
-    if not all(sha256(path) == file.hash.value for file, path in held) or identity(held) != before:
+    if not all(sha256(path) == recorded for path, recorded in held) or identity(held) != before:
         return False
     STAMPS.mkdir(parents=True, exist_ok=True)
     (STAMPS / before).touch()
@@ -85,15 +83,16 @@ def carried() -> str:
     emulated rows run in, installs none."""
     major = 13 if distribution("jax-cuda13-plugin") else 12
     own, lib = distribution(f"nvidia-cudnn-cu{major}"), preloaded()
-    whole = own is not None and lib is not None and lib.is_dir() and owns(own, lib)
-    return f"{major} {lib.resolve() if whole else '-'}"
+    if own is None or lib is None or not lib.is_dir() or not owns(own, lib):
+        return f"{major} -"
+    return f"{major} {lib.resolve()}"
 
 
 def library(target: str, name: str) -> Path:
     """The directory of distribution `name`'s core installed into `target` (`uv pip install --target`)."""
     dist, = (each for each in importlib.metadata.distributions(path=[target])
              if each.metadata["Name"].lower().replace("_", "-") == name)
-    return next(Path(dist.locate_file(file)).parent for file in dist.files if file.name == CORE)
+    return next(Path(str(dist.locate_file(file))).parent for file in dist.files or () if file.name == CORE)
 
 
 if __name__ == "__main__":
