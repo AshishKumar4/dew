@@ -26,16 +26,17 @@ def bounded_validation(args) -> dict:
 
 
 def survived_validation(args) -> dict:
-    """The step this rank's fit ends at, its first two evaluations each failing on rank 1 alone in work the
-    rank does on its own: its rows' token count (`evaluation._counted_tokens`), then the weights it brings to
-    its devices (`Evaluator.averaged`): every rank agrees each failure and trains past it
-    (`Evaluator.midway`), none waiting on a peer that left."""
+    """The step this rank's fit ends at, its first four evaluations each failing on rank 1 alone in work the
+    rank does on its own: its rows' token count (`evaluation._counted_tokens`), the weights it brings to its
+    devices (`Evaluator.averaged`), before the evaluation's first collective, its peer inside it, and past its
+    last, as a score the rank finishes on its host: every rank agrees each outcome and trains past it
+    (`Evaluator.survived`, `dew._coordination.agreed_outcome`), none waiting on a peer that left."""
     import jax
 
-    from dew.data.dataset import Loading
     from dew.training import evaluation
 
     counted, averaged, failed = evaluation._counted_tokens, evaluation.Evaluator.averaged, []
+    scored = evaluation.Evaluator.evaluation
 
     def failing(objective, held, tokens):
         if jax.process_index() == 1 and not failed:
@@ -49,10 +50,20 @@ def survived_validation(args) -> dict:
             raise RuntimeError("an average this rank cannot bring to its devices")
         return averaged(self, state, shardings)
 
+    def evaluated(self, *args, **options):
+        failing_here = jax.process_index() == 1
+        if failing_here and failed == ["counted", "averaged"]:
+            failed.append("begun")
+            raise RuntimeError("an evaluation this rank cannot begin")
+        made = scored(self, *args, **options)
+        if failing_here and failed == ["counted", "averaged", "begun"]:
+            failed.append("finished")
+            raise RuntimeError("a score this rank cannot finish on its host")
+        return made
+
     evaluation._counted_tokens, evaluation.Evaluator.averaged = failing, unplaced
-    trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
-    data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
-    return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
+    evaluation.Evaluator.evaluation = evaluated
+    return {"step": scored_fit(args, steps=4)}
 
 
 def evicted_validation(args) -> dict:
@@ -124,28 +135,13 @@ def finishing(failure: BaseException, *, before: bool = False) -> None:
     evaluation.Evaluator.evaluation = finished
 
 
-def scored_fit(args) -> int:
-    """The step a fit scoring every step ends at."""
+def scored_fit(args, steps: int = 3) -> int:
+    """The step a fit of `steps` steps scoring every step ends at."""
     from dew.data.dataset import Loading
 
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
-    return int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)
-
-
-def finished_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone past its last
-    collective (`finishing`): every rank agrees the evaluation's outcome before any goes on
-    (`Evaluator.survived`) and trains past it, none training while its peer says the failure."""
-    finishing(RuntimeError("a score this rank cannot finish on its host"))
-    return {"step": scored_fit(args)}
-
-
-def begun_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone before its first
-    collective (`finishing`), its peer inside it: every rank agrees the outcome and trains past it."""
-    finishing(RuntimeError("an evaluation this rank cannot begin"), before=True)
-    return {"step": scored_fit(args)}
+    return int(trainer.fit(data, steps=steps, eval_every=1, log_every=1).step)
 
 
 def stopped(fit: Callable[[], int]) -> dict:
@@ -194,8 +190,7 @@ def unrestored_validation(args) -> dict:
 
 
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
-         "evicted_validation": evicted_validation, "finished_validation": finished_validation,
-         "begun_validation": begun_validation, "interrupted_validation": interrupted_validation,
+         "evicted_validation": evicted_validation, "interrupted_validation": interrupted_validation,
          "interrupted_early_validation": interrupted_early_validation,
          "unrestored_validation": unrestored_validation}
 
