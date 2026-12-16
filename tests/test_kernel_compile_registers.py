@@ -298,6 +298,17 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     kc._assembly.cache_clear()
     assert assemblies() == unoptimized
     assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
+    # Another build's judge (`_Rebuilt`) holds the assemblies it read (`made`), by their flags too: warm with
+    # the default flags' assembly, it answers -O0 with -O0's, another binary, and the default flags with the
+    # default's again.
+    judge = kc._Rebuilt(native, "sm90")
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    judged = judge.assemble(modules.values())
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    rejudged = judge.assemble(modules.values())
+    assert rejudged == kc._assemblies(modules.values(), "sm90", native) != judged
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    assert judge.assemble(modules.values()) == judged
     # Its arguments as the fork forwards them: split at spaces alone.
     monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", " -O0  --fmad=false\t-v ")
     assert kc.assembly_flags() == ("-O0", "--fmad=false\t-v")
