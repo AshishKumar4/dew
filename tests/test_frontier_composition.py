@@ -11,6 +11,7 @@ attention arm traced inside a gathered loop's Explicit region (`test_each_...`).
 
 import contextlib
 import dataclasses
+import math
 
 import jax
 import jax.numpy as jnp
@@ -250,19 +251,13 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
     assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
 
 
-def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
-    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
-    `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled (`_stepping`)."""
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
+                 jit=jax.jit) -> jax.stages.Lowered:
+    """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, traced by
+    `jit` and lowered for `devices` GPUs of `target` split as `mesh` splits them, as their programs are
+    compiled (`_stepping`)."""
     with _stepping(model, target, devices, mesh, length) as (step, operands):
-        return jax.jit(step).trace(*operands).lower()
-
-
-def traced_step(model, target: str, devices: int, mesh, length: int = SEQ, *,
-                jit=jax.jit) -> jax.stages.Traced:
-    """`model`'s training step (`_stepping`) traced by `jit` (`dew.jit`: through its compile point, the
-    algebra pass's)."""
-    with _stepping(model, target, devices, mesh, length) as (step, operands):
-        return jit(step).trace(*operands)
+        return jit(step).trace(*operands).lower()
 
 
 @contextlib.contextmanager
@@ -350,46 +345,58 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
 
 
+def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[int]:
+    """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
+    row's `streams` weights), as its typed operands state it: how many arrays of its streams' layout (the
+    rows' streams laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual
+    streams' cotangent its hook adds to its own, another: one the call left to an add outside it reads none
+    beside them."""
+    from jax.extend.mlir import ir
+
+    from dew.nn.kernels.lowered import kernel_call, typed
+
+    module = lowered.compiler_ir(dialect="stablehlo")
+    assert module is not None
+    found = []
+    with module.context:
+        def walk(operation) -> None:
+            for region in operation.regions:
+                for block in region.blocks:
+                    for inner in block.operations:
+                        inner = inner.operation
+                        if inner.name == "stablehlo.custom_call":
+                            target = ir.StringAttr(inner.attributes["call_target_name"]).value
+                            call = kernel_call(target, inner)
+                            operands, results = typed(inner.operands), typed(inner.results)
+                            laid = max((shape for shape, _ in results), key=math.prod, default=())
+                            if (call is not None and call.name.startswith("rms_norm_backward") and laid
+                                    and (laid[0], streams) in {shape for shape, _ in operands}):
+                                found.append(sum(shape == laid for shape, _ in operands))
+                        walk(inner)
+
+        for op in module.body.operations:
+            walk(op.operation)
+    return found
+
+
 def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in_their_launch():
     """The frontier decoder in bf16, its training step through its compile point (`dew.jit`, the algebra
     pass's `hooked.written`) for four compile-only B200s under fully sharded weights: each
     hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`) reverses with the residual streams'
-    cotangent added to its own in its launch's hook, a stream's tile each, so no add of the
-    `[t, streams, width]` cotangent its reverse would store is left to read it back (sm103's largest
-    boundary row: an add and convert after each read norm's reverse); as `jax.jit` traces the step, each
-    is."""
-    from jax.extend.core import jaxprs_in_params
-
+    cotangent added to its own in its launch's hook, a stream's tile each, so in its lowered program every
+    collapsed norm reverse's call reads that cotangent beside its streams (`norm_reverses_streams_read`),
+    none leaving the `[t, streams, width]` add after it (sm103's largest boundary row: an add and convert
+    after each read norm's reverse), one norm's as another's; as `jax.jit` traces the step, each reads its
+    streams alone, the add XLA's after it."""
     import dew
-    from dew.nn.kernels import norm_swiglu, tuning
     from dew.training import MeshSpec
 
-    def hooking(equation) -> bool:
-        # A pullback stating its call with a hook (`KernelGlue.hooked`), at any depth of the equation.
-        return getattr(equation.params.get("kind"), "hooked", None) is not None or any(
-            hooking(inner) for body in jaxprs_in_params(equation.params)
-            for inner in getattr(body, "jaxpr", body).eqns)
-
-    def added(jaxpr) -> int:
-        # Each add of a call's result holding a hooked pullback, the result its streams' shape.
-        found, calls = 0, ("shard_map", "marked_call", "custom_jvp_call")
-        for equation in jaxpr.eqns:
-            if equation.primitive.name in calls and hooking(equation):
-                streams = {var for var in equation.outvars if len(var.aval.shape) == 4}
-                found += sum(reader.primitive.name == "add_any" and bool(streams & set(reader.invars))
-                             for reader in jaxpr.eqns)
-            found += sum(added(getattr(body, "jaxpr", body)) for body in jaxprs_in_params(equation.params))
-        return found
-
     model, mesh = frontier(1, 1, 1, dtype="bfloat16"), MeshSpec(fsdp=4)
-    with tuning.seen() as seen:
-        rewritten = traced_step(model, "sm100", 4, mesh, jit=dew.jit).jaxpr
-    hooked = [each.arguments.arguments for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)
-              and each.arguments.arguments.get("collapse") is not None
-              and each.arguments.arguments.get("cotangent") is not None]
-    assert hooked and all(arguments["stored_as"] for arguments in hooked), hooked
-    assert added(traced_step(model, "sm100", 4, mesh).jaxpr.jaxpr) > 0
-    assert added(rewritten.jaxpr) == 0
+    streams = model.hyper_connections.hc_mult
+    written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
+    rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
+    assert written and set(written) == {1}, written
+    assert rewritten and min(rewritten) >= 2, (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
