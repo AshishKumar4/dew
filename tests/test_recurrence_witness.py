@@ -23,7 +23,7 @@ def test_a_grouped_backwards_records_lie_in_their_key_heads_enclosures(target, d
     """Two value heads on a key head: the fast backward's queries' and keys' gradients, and the scores'
     without the delta rule, are the key head's (each value head's summed in fp32 where it leaves,
     `mainloop_backward._query_key`), and so under it the keys launch's finished keys' gradient, its value
-    heads' summed and the queries and keys launch's added (`mainloop_backward._keys_back`); each record
+    heads' summed and the queries and keys launch's added (`wy_backward._keys_back`); each record
     inside the sum of its value heads' enclosures, every other a value head's own (`rw.back_witnessed`)."""
     with generation.assumed(target, interpreted=True):
         back = rw.recorded_backward(rw.draw(0, "mild", heads=2), delta=delta)
