@@ -16,7 +16,7 @@ import pytest
 from affine_run import BATCH, Counting, Regression
 from process_support import run_pool
 from recording import RecordingTracker
-from room_support import Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
+from room_support import Landing, Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
 
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, need
@@ -112,6 +112,64 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
         run(raising, 8)
     assert raised.value.errno == errno.ENOSPC and raising.refused == [7]
     assert raising.committed() == [4, 6]
+
+
+def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path):
+    """A run whose saves store half their state's bytes (`Quota(encoded=0.5)`, a compressed write), three
+    steps kept, then a disk with room for half a stored step more: its fourth save fails with no space,
+    deletes its oldest step alone and lands as it is tried again after it, the second step kept (row 17179:
+    steps were deleted until the room held the state's raw bytes, both older ones where one was enough)."""
+    directory = str(tmp_path / "run")
+    quota = Quota(1 << 60, encoded=0.5)
+
+    def run(checkpoints: Quoted, steps: int) -> None:
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=steps, checkpoint_every=1)
+
+    def checkpointer() -> Quoted:
+        return Quoted(directory, lambda step, size: quota.refuses(directory, size), nospace, room=quota,
+                      keep=10)
+
+    first = checkpointer()
+    run(first, 3)
+    assert first.committed() == [1, 2, 3] and first.refused == []
+    quota.limit = MARGIN + 3 * quota.stored + quota.stored // 2
+    making = checkpointer()
+    run(making, 4)
+    assert making.refused == [4] and making.skipped == []
+    assert making.committed() == [2, 3, 4]
+
+
+@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried"])
+def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits_for_it(tmp_path, after):
+    """A save whose asynchronous write lands short of room (`Landing`), its checkpointer's `faults`
+    "continue": whichever wait meets it, the run's, a close's, the next save's or that of a score published
+    for its step (`_room.landed`), skips it and goes on: the close closes, the next save lands, and the score
+    names no step; the step saved again once there is room lands, and a score of it is published, as its
+    last outcome says (row 17194: a close, a projection and a next save met it in Orbax's own wait and
+    raised; row 17178: a score named the absent step)."""
+    checkpoints = Landing(str(tmp_path / "run"), {2}, keep=10)
+    tree = {"x": np.arange(4.0, dtype=np.float32)}
+    checkpoints.save(1, tree)
+    checkpoints.wait()
+    checkpoints.save(2, tree)
+    if after == "wait":
+        checkpoints.wait()
+    elif after == "close":
+        checkpoints.close()
+    elif after == "save":
+        checkpoints.save(3, tree)
+        checkpoints.wait()
+    elif after == "scored":
+        checkpoints.scored(2, {"loss": 1.0})
+    else:
+        checkpoints.wait()
+        checkpoints.save(2, tree)
+        checkpoints.wait()
+        checkpoints.scored(2, {"loss": 1.0})
+        assert {kept.step: dict(kept.metrics) for kept in checkpoints.kept()}[2]["loss"] == 1.0
+    assert checkpoints.skipped == [2]
+    assert checkpoints.committed() == ([1, 3] if after == "save" else [1, 2] if after == "retried" else [1])
 
 
 class Based(Regression):
@@ -210,19 +268,21 @@ def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tm
 def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
     """Two processes whose saves fail alike for room, rank 0's as a store's wrapped error with its directory
     short of room and rank 1's with no space: every process makes room through Orbax's barriered deletes as
-    process 0 decides them, lands the retried save, skips the save no room is made for, and reports alike."""
+    process 0 decides them, the save tried after each, lands the retried save, skips the save no room is made
+    for (step 5's, tried once and once more after each of the two older steps it deletes), and reports
+    alike."""
     reports = run_pool("full_disk", tmp_path, 2, script=ROOM_WORKER, devices=1)
     for report in reports:
         assert (report["refused"], report["skipped"], report["committed"], report["steps"]) == (
-            [3, 5, 5], [5], [4, 6], 6), reports
+            [3, 5, 5, 5], [5], [4, 6], 6), reports
     assert [report["reported"] for report in reports] == [[5], []]
 
 
 @pytest.mark.distributed
 def test_a_pools_last_save_stops_waiting_on_every_process_as_process_0_times_it(tmp_path):
-    """Two processes whose last save is refused past a 2 s wait (its first try, its retry once older steps
-    are deleted, and one after the wait): process 0 keeps the pool's clock, so both try it as often and both
-    raise their own failure there, neither left in a collective the other quit."""
+    """Two processes whose last save is refused past a 2 s wait (its first try, one after each of the four
+    older steps it deletes, and one after the wait): process 0 keeps the pool's clock, so both try it as
+    often and both raise their own failure there, neither left in a collective the other quit."""
     reports = run_pool("full_disk_timeout", tmp_path, 2, script=ROOM_WORKER, devices=1)
     assert [report["raised"] for report in reports] == ["ValueError", "OSError"], reports
-    assert all(report["refused"] == [6, 6, 6] for report in reports), reports
+    assert all(report["refused"] == [6] * 6 for report in reports), reports
