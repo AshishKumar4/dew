@@ -1480,16 +1480,20 @@ class Checkpoints:
         self._lacking.discard(step)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         if _in_place(state_tree):
-            # Pinned-host state is written before returning (`_in_place` says why): an owner's attempt meets
-            # the write's failure, as a storage write's, and recovers from it (`_room.attempted`); a direct
-            # save settles it as every wait on the writer does (`_room.landed`), short of room skipped where
-            # `faults` says so, never a failure Orbax consumed left for a later wait to read as landed.
-            with region("checkpoint.write_in_place"):
-                if self._attempting == step:
-                    with self._storage():
-                        persistent.wait_until_finished()
-                else:
-                    landed(self)
+            self._landed_in_place(step, persistent)
+
+    def _landed_in_place(self, step: int, persistent: ocp.CheckpointManager) -> None:
+        """Step `step`'s save of pinned-host state written before `save` returns (`_in_place` says why): an
+        owner's attempt meets the write's failure, as a storage write's, and recovers from it
+        (`_room.attempted`); a direct save settles it as every wait on the writer does (`_room.landed`), short
+        of room skipped where `faults` says so, never a failure Orbax consumed left for a later wait to read as
+        landed."""
+        with region("checkpoint.write_in_place"):
+            if self._attempting == step:
+                with self._storage():
+                    persistent.wait_until_finished()
+            else:
+                landed(self)
 
     def _submit(self, persistent: ocp.CheckpointManager, step: int, payloads: Mapping[str, object],
                 scores: Mapping[str, float], custom: Mapping[str, object], held_apart: bool) -> None:

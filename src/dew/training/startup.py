@@ -184,13 +184,15 @@ class Warmup:
     ended: float | None = None
 
     def start(self, prepare: Callable[[], None]) -> None:
-        """`prepare` beside training, on a thread of its own, which `finish` waits for."""
+        """`prepare` beside training, on a thread of its own, which `finish` waits for, under this thread's
+        trace-affecting states (`carried`)."""
+        enter = carried()
 
         def measured() -> None:
             began = time.perf_counter()
             if self.began is None:
                 self.began = began
-            with carried(), owning() as owner, recording(Recorded()) as algebra:
+            with enter(), owning() as owner, recording(Recorded()) as algebra:
                 costs = Costs(owner)
                 with costs:
                     prepare()
