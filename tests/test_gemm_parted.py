@@ -73,7 +73,7 @@ def _draw(parts: int, weighted: bool, matrix: tuple | None = None):
     return draw
 
 
-def _held_with_gradients(parts: int, weighted: bool, sizes, kernel: str | None):
+def _held_with_gradients(parts: int, sizes, kernel: str | None, *, weighted: bool = False):
     """`gemm.gemm` of rows of `parts` ranges summed, its value and gradients, on `kernel`'s launches
     (interpreted; None: whichever the selector takes), held to check 1 against the streams split, summed and
     multiplied; the ranged launches it took, each launch's kind and ranges."""
@@ -122,7 +122,7 @@ def test_a_parted_products_value_and_gradients_hold_check_1(kernel, grouped, par
     one launch of `parts` ranges (`Hooks.ranges`; one range the prologue's plain launch), and any launch
     of its prologue (its kernel gradient's, where it forms its rows) reads them so too."""
     sizes = jnp.asarray(SIZES, jnp.int32) if grouped else None
-    ranged = _held_with_gradients(parts, weighted, sizes, kernel)
+    ranged = _held_with_gradients(parts, sizes, kernel, weighted=weighted)
     if kernel == "mosaic":
         assert (grouped_matmul.MosaicGmm, parts) in ranged and {each for _, each in ranged} == {parts}, ranged
     else:
@@ -134,7 +134,7 @@ def test_sixteen_streams_summed_into_a_product_hold_check_1():
     """No cap on the ranges: sixteen streams summed into a dense product, on whichever route an sm90's
     selector takes (a launch's tile whose registers or shared memory hold sixteen ranges' tiles, else XLA's
     program), its value and gradients on par with the streams split and summed (check 1)."""
-    _held_with_gradients(16, False, None, None)
+    _held_with_gradients(16, None, None)
 
 
 @INTERPRETS
