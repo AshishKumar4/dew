@@ -650,17 +650,11 @@ pub fn supports_warp_redux(
     dtype_name: &str,
     capability: Option<(u8, u8)>,
 ) -> bool {
-    let itemsize = match dtype_itemsize(dtype_name) {
-        Some(sz) => sz,
-        None => 0,
-    };
+    let itemsize = dtype_itemsize(dtype_name).unwrap_or_default();
     if itemsize == 4 && is_integer_dtype(dtype_name) {
         return matches!(prim_name, "reduce_sum" | "reduce_max" | "reduce_min");
     }
-    let blackwell = match capability {
-        Some((major, _)) => major == 10,
-        None => false,
-    };
+    let blackwell = matches!(capability, Some((10, _)));
     blackwell
         && matches!(dtype_name, "float32")
         && matches!(prim_name, "reduce_max" | "reduce_min")
