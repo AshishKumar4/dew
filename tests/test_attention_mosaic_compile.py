@@ -692,26 +692,28 @@ def _prologue_and_ultra_rows() -> list[Row]:
                      _sd(128, dtype=jnp.float32))
 
     def rows_prologued():
-        # Qwen3's heads, normed and turned, on tcgen05's rows at width 128: its consumer forms them in place
-        # before its issuer reads the query (`_prologued`), no turned head XLA's to write before the launch.
-        def call(q, k, v, qw, kw, c, s):
-            return attention_mosaic.forward(q, k, v, sp4k, qwen3_hooks(qw, kw, c, s, 4096, 128),
-                                            residuals=template.Kept.NONE)
+        # Qwen3's query heads, normed and turned, on tcgen05's rows at width 128: its consumer forms them in
+        # place before its issuer reads the query (`_prologued`), no turned head XLA's to write before it.
+        def hooks(qw, c, s):
+            return template.Hooks(query=qwen3_hooks(qw, qw, c, s, 4096, 128).query)
+
+        def call(q, k, v, qw, c, s):
+            return attention_mosaic.forward(q, k, v, sp4k, hooks(qw, c, s), residuals=template.Kept.NONE)
 
         seen = []
 
-        def bound(q, k, qw, kw, c, s):
-            op, ba = attention_mosaic.bind_forward(
-                q, k, k, sp4k, qwen3_hooks(qw, kw, c, s, 4096, 128), scale=None,
-                natural=attention_mosaic.NATURAL, residuals=template.Kept.NONE, in_key=False)
+        def bound(q, k, qw, c, s):
+            op, ba = attention_mosaic.bind_forward(q, k, k, sp4k, hooks(qw, c, s), scale=None,
+                                                   natural=attention_mosaic.NATURAL,
+                                                   residuals=template.Kept.NONE, in_key=False)
             seen.append((op.query_mod, op.derived(ba, generation.gpu_target())))
             return q
 
-        jax.eval_shape(bound, q_p, k_p, v_p, v_p, a_p, a_p)
+        jax.eval_shape(bound, q_p, k_p, v_p, a_p, a_p)
         ((held, cfg),) = seen
         assert held is not None and cfg is not None and cfg.family == "tcgen05.rows", (held, cfg)
-        return KernelCase("sm103-rows-qwen3-d128", lambda: (call, (q_p, k_p, k_p, v_p, v_p, a_p, a_p))), \
-            _spill_free_binaries
+        return KernelCase("sm103-rows-qwen3-d128", lambda: (call, (q_p, k_p, k_p, v_p, a_p, a_p))), \
+            functools.partial(_spill_free_binaries, primary="attention_forward")
 
     found.append(Row("sm103", "rows-qwen3-d128", rows_prologued))
     for name, kept in (("rotated", template.Kept.SPLIT), ("rotated", template.Kept.NONE),

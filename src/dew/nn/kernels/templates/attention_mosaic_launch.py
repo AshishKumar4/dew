@@ -168,8 +168,6 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
                      walk_rows=None if walks is None else walks.granule, parts=parts,
                      registers=None if registered is None else registered.at(
                          family, tiles, peaks=peaks, columns=column_width, masked=keeping is not None),
-                     walk_registers=None if registered is None else registered.walk_at(
-                         family, tiles, peaks=peaks, columns=column_width, masked=keeping is not None),
                      value_columns=value_columns, decides=decides, tmem_columns=tmem_columns,
                      products=products, total_value_width=total_value_width, query_trig=query_trig)
 
@@ -419,20 +417,17 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
 
 @tuning.lowered_once(("hooks", "spec", "tiles", "family", "training", "interpret", "peaks", "out_dtype",
                       "counted", "finishes", "name", "splits", "page", "column_width", "shared_by",
-                      "certified", "flags", "walk_rows", "parts", "registers", "walk_registers",
-                      "value_columns", "decides", "tmem_columns", "products", "total_value_width",
-                      "query_trig"), at="tiles")
+                      "certified", "flags", "walk_rows", "parts", "registers", "value_columns", "decides",
+                      "tmem_columns", "products", "total_value_width", "query_trig"), at="tiles")
 def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra.Forward, tiles: Tiles,
               family: mosaic.Family, training: bool, interpret: bool,
               peaks: bool, out_dtype, counted: bool, finishes: bool, name: str, splits: int = 1,
               page: int | None = None, column_width: int | None = None, shared_by: int = 1,
               certified: bool = False, flags: bool = False, walk_rows: int | None = None, parts: int = 1,
-              registers: int | None = None, walk_registers: int | None = None,
-              value_columns: int | None = None, decides: bool = False,
+              registers: int | None = None, value_columns: int | None = None, decides: bool = False,
               tmem_columns: int | None = None, products: tuple | None = None,
               total_value_width: int | None = None, query_trig: bool = False):
-    """Forward launch lowered once per static facts (`tuning.lowered_once`): `registers` its consumer's
-    model, `walk_registers` its walk's alone (`ForwardRegisters.walk_at`)."""
+    """Forward launch lowered once per static facts (`tuning.lowered_once`)."""
     leaves, treedef = jax.tree.flatten(read)
     batch, queries, heads, width, value_width, keys_count, kv_heads = _extents(
         query, key, value, read, page=page, column_width=column_width, parts=parts,
@@ -492,10 +487,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     tmem = family.product_columns(products) if scopes_products(family) else 0
     tmem_limit = (tmem_columns if tmem_columns is not None else generation.gpu_target().tmem_columns) or 0
     joined = corrections.joined(family, consumers, tmem, tmem_limit)
-    # Segment causal forwards where the walk's loop bounds fit its registers beside its own state, a query
-    # prologue's before it apart (skip multi-consumer collective walks_scoped).
+    # Segment causal forwards when loop bounds fit registers (skip multi-consumer collective walks_scoped).
     segmented = (not (consumers > 1 and family.walks_scoped)
-                 and (not family.budgets_registers or (walk_registers is not None and walk_registers
+                 and (not family.budgets_registers or (registers is not None and registers
                       + 2 * family.row_registers(block_q, jnp.int32) <= family.registers(consumers))))
     turns = (family.takes_pingpong and not program.deferred
              and (not program.ahead if tiles.turns is None else tiles.turns))
