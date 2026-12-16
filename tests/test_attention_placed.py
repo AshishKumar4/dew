@@ -884,6 +884,35 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
 
 
 @COMPILES_ON_CPU
+def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_derived_tiles():
+    """A B300's width-128 training backward over run-time documents (16 query heads over 4, 8192 tokens): its
+    pair's walk, priced faster but past its register cap, ranks after the one-CTA walk held within its own
+    (`MosaicBackward.price_config`), so no compile refuses a launch its derivation offers (the pair was
+    refused at each of its five rungs) and every kernel it launches is unspilled."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import compiling, report
+
+    tokens = 8192
+    q, k = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
+
+    def trained(query, key, dout, segments):
+        spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=segments)
+        _, *saved = attention_mosaic.forward(query, key, key, spans, None, residuals=template.Kept.SPLIT)
+        grads = attention_mosaic.backward(query, key, key, spans, None, dout, residuals=tuple(saved),
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm103"), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
+            q, k, q, jax.ShapeDtypeStruct((1, tokens), jnp.int32)), "sm103"), None)
+        refused = report.refused_launches()
+    assert refused == (), refused
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
+
+
+@COMPILES_ON_CPU
 def test_a_gated_sunk_or_anchored_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200():
     """`tcgen05.rows` forwards under an output gate, its sides read in the layout its sums leave tensor memory
     in, from sinks' valueless state, and its anchored training walk, its peaks on its relaunch family's walk,
