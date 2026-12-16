@@ -223,9 +223,6 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
-    if isinstance(prologue, Parted) and (options['gather'] or (None,))[0] is not None:
-        # Gathered rows in ranges: their operand formed apart, as `_gemm_t` forms it (`_parted_gathered`).
-        return False
     # A parted prologue's rows' further ranges its first sides (`launch_parts`), as `_gemm_t` launches it.
     fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     sides, axes, broadcast = hook_sides.launchable(ops, along)

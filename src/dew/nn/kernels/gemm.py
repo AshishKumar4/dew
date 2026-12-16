@@ -649,12 +649,7 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     if gather is not None and group_sizes is None:
         raise ValueError("gathered rows are a grouped call's")
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
-    fn = prologue.fn
-    if isinstance(fn, Parted) and gather is not None and gather[0] is not None:
-        # Gathered rows in ranges (row 17035): their operand formed apart (`_formed_rows`), its table spent.
-        lhs = _formed_rows(fn, lhs, gather[0], prologue_arrays, prologue_axes, group_sizes)
-        fn, prologue_arrays, prologue_axes, gather = None, (), (), (None, gather[1])
-    return _gemm_t(lhs, rhs, group_sizes, fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
+    return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
                    precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=epilogue)
 
 
@@ -701,11 +696,11 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
-    dense = group_sizes is None
-    compute = jnp.promote_types(lhs.dtype, rhs.dtype)
+    dense, compute = group_sizes is None, jnp.promote_types(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
-    tables = (None, None) if gather is None else tuple(gather)
-    held = _held(group_sizes)
+    tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
+    again = functools.partial(_gemm_t, prologue=prologue, prologue_axes=prologue_axes, precision=precision,
+                              interpret_on_cpu=interpret_on_cpu)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, *, interpret):
         group_sizes = held(group_sizes)
@@ -745,17 +740,19 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                     return out + prior[0] if prior else out
                 summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
                 return _stored_through(epilogue, summed, out_dtype)
-        launch = grouped_matmul.launched(*own, product=product, whole=whole)
-        # A kernel gradient is one product: no launch takes it apart.
+        launch = grouped_matmul.launched(*own, product=product, whole=whole)  # one product, never apart
         direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
         if launch is not None:  # a launch weighed unbuilt, or the whole call's (`XLA`), its tables kept
             return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
         if tabled:
-            # No launch reads the rows where they lie (an fp32 call's, which only Mosaic GPU's gathering
-            # producer would): the rows gathered first, the grouped launches taking the product, never XLA's
-            # ragged dot over every group's matrix (row 5213's, as `_gemm`'s).
+            # No launch reads the rows where they lie (an fp32 call's, mma.sync's): gathered first (ranges
+            # formed, `_formed_rows`), the grouped launches taking the product, never XLA's ragged dot (5213).
+            if isinstance(prologue, Parted) and tables[0] is not None:
+                formed = _formed_rows(prologue, lhs, tables[0], prologue_arrays, prologue_axes, group_sizes)
+                return again(formed, rhs, group_sizes, prologue=None, prologue_arrays=(), prologue_axes=(),
+                             out_dtype=out_dtype, gather=(None, tables[1]), epilogue=epilogue)
             rows, columns = _gathered((lhs, rhs), tables)
             return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), interpret=interpret)
         return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
@@ -1752,14 +1749,6 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched
 
-    if isinstance(prologue, Parted) and gather is not None:
-        # Gathered rows in ranges (row 17035): their operand formed apart (`_formed_rows`), its table spent.
-        formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
-        return _gemm(formed, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
-                     several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
-                     precision=precision, dense=dense, paired=paired, first=first, scatter=scatter,
-                     summed_as=summed_as, joined=joined, beside=beside, chained=chained, selected=selected,
-                     visible_epilogue=visible_epilogue)
     held = _held(group_sizes)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -1811,6 +1800,15 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
                                      epilogue_axes, dtypes, several=several, summed_as=summed_as or dtypes,
                                      transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
                                      precision=precision, dense=dense, first=first), scatter)
+        if launch is None and isinstance(prologue, Parted) and gather is not None:
+            # Gathered rows in ranges no launch reads where they lie (row 17035): their operand formed apart
+            # (`_formed_rows`), its table spent.
+            formed = _formed_rows(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
+            return _gemm(formed, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes,
+                         dtypes, several=several, transpose_rhs=transpose_rhs, precision=precision,
+                         interpret_on_cpu=interpret_on_cpu, dense=dense, paired=paired, first=first,
+                         scatter=scatter, summed_as=summed_as, joined=joined, beside=beside, chained=chained,
+                         selected=selected, visible_epilogue=visible_epilogue)
         if launch is None and (gather is not None or scatter is not None):
             # No launch reads the rows where they lie or writes them at their slots (mma.sync's bundle
             # gathers none, row 5213): the rows gathered first and the outputs put at their slots after, the
