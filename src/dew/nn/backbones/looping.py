@@ -94,6 +94,7 @@ from ..pass_rules import (
     refuse_refined,
     scan_left,
     state_times,
+    relay,
     taps_read,
     taps_relayed,
     taps_stopped,
@@ -806,13 +807,13 @@ def _part(model, x, *, decode: bool, **stack):
 
 
 def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven | None = None,
-             refining=None, piece: LoopPiece | None = None, relay=None, **inputs):
+             refining=None, piece: LoopPiece | None = None, **inputs):
     """Run the prelude, the loop's scheduled blocks and the coda. A dynamic pass count selects iterations of
     one program, shared by all devices. Inference may instead run one piece at a time so the caller can stop
     individual rows. The walk publishes intermediate exits when requested. A refinement time known in
     advance asks the last pass to publish its field estimate too. Queries that depend on the scored exits
     read the same matrices later. Each part runs as `_part`; a counted first exit's taps (`_first_exit`)
-    appended to `relay` where given, which the caller's final norm and head read (row 17134)."""
+    relayed to the caller that opened `relaying` over `model`."""
     loop = model.loop
     if loop is None and passes is not None:
         raise ValueError("a count of passes is given a model that loops none of its layers")
@@ -895,8 +896,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
                   kv_store=None if left is None else dict(left), **inputs)
     if loop.exit_gate and loop.exit_at == "coda":
         _final_gate(model, model.exit_states(x), valid)
-    if relay is not None and taps is not None:
-        relay.append(taps)
+    relay(model, taps)
     return handed_on(x) if handing and not at_block else x
 
 

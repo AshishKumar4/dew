@@ -16,13 +16,15 @@ at times on [0, 1] (`TimeReads`), which a sampler then walks (`evaluation_plan`)
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Literal, NamedTuple, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -974,6 +976,34 @@ def taps_stopped(function: Callable, taps: dict | None) -> Callable:
 def taps_relayed(taps: dict | None) -> dict | None:
     """The taps (`gradient_taps`) a pass that runs hands on (`_relayed`)."""
     return None if taps is None else jax.tree.map(_relayed, taps)
+
+
+_RELAYED: contextvars.ContextVar[tuple[Any, list] | None] = contextvars.ContextVar("relayed_taps",
+                                                                                 default=None)
+"""The scope of the decoder whose call opened `relaying`, and the taps its loop's counted first exit
+relays."""
+
+
+@contextlib.contextmanager
+def relaying(model) -> Iterator[list]:
+    """Within the block, the taps a counted first exit run apart relays (`_first_exit`), appended where
+    `model`'s own loop runs them (`run_loop`), which its final norm and head read after the stack
+    (`taps_read`), so the exit's skipped branch writes no zero of them (row 17134). Keyed by `model`'s scope:
+    a loop run under another, a lifted transform's of an override, traced apart from the caller, relays none,
+    and its values never leave their trace."""
+    held: list = []
+    token = _RELAYED.set((model.scope, held))
+    try:
+        yield held
+    finally:
+        _RELAYED.reset(token)
+
+
+def relay(model, taps: dict | None) -> None:
+    """`taps` handed to the caller that opened `relaying` over `model`, where it did (`run_loop`)."""
+    relayed = _RELAYED.get()
+    if taps is not None and relayed is not None and relayed[0] is model.scope:
+        relayed[1].append(taps)
 
 
 def taps_read(function: Callable, taps: dict | None) -> Callable:

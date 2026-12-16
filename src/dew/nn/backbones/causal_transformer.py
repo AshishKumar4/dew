@@ -81,7 +81,7 @@ from ..kv_cache import CacheSpec, KVCache, put_opened
 from ..mixers import AttentionMixer, MixerBase, MixerContext
 from ..ngpt import NGPT
 from ..norms import NormSite
-from ..pass_rules import PassRule, read_modules, taps_read
+from ..pass_rules import PassRule, read_modules, relaying, taps_read
 from ..precision import at_least_fp32, float32_dot_general, l2norm
 from ..progress import Progress
 from ..protocols import (
@@ -1499,25 +1499,23 @@ class CausalTransformer(LinearProducts):
             attention_key_runs=attention_key_runs, attention_key_valid=attention_key_valid,
             routed_experts=routed_experts, routed=routed, media_mask=media_mask, admitted=admitted,
             coordinates=coordinates, conditioning=conditioning, whole_blocks=whole_blocks, progress=progress)
-        relay: list = []
-        residual = self.looped(
-            self._expand(x),
-            train=train,
-            decode=decode,
-            per_layer_input=ple,
-            attention_metadata=attention_metadata,
-            passes=loop_passes,
-            # A `looped` override that drives its own passes takes a query or a piece only where a call gives
-            # one; a count's run hands on the taps a first exit run apart relays (`run_loop`'s `relay`).
-            **({} if loop_refining is None else {"refining": loop_refining}),
-            **({} if loop_piece is None else {"piece": loop_piece}),
-            **({} if loop_passes is None else {"relay": relay}),
-        )
+        with relaying(self) as relayed:
+            residual = self.looped(
+                self._expand(x),
+                train=train,
+                decode=decode,
+                per_layer_input=ple,
+                attention_metadata=attention_metadata,
+                passes=loop_passes,
+                # A `looped` override that drives its own passes takes a query or a piece only where a call
+                # gives one.
+                **({} if loop_refining is None else {"refining": loop_refining}),
+                **({} if loop_piece is None else {"piece": loop_piece}),
+            )
         if loop_piece is not None and loop_piece.kind != "closed":
             return residual, None
-        # The final norm and head read the relayed taps, so the exit's skipped branch writes no zero of them
-        # (row 17134).
-        return taps_read(type(self)._exited, relay[0] if relay else None)(self, residual)
+        # The final norm and head read the taps a counted first exit relays (`relaying`).
+        return taps_read(type(self)._exited, relayed[0] if relayed else None)(self, residual)
 
     def _prepared(self, tokens, train: bool, decode: bool, *, input_embeddings=None, image_groups=None,
                   block_groups=None, rotary_positions=None, attention_pairwise_mask=None,
