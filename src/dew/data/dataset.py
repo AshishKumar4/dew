@@ -1966,9 +1966,9 @@ class PhasedStream(Cursored):
 
     def placed(self, records: int) -> bytes:
         """This run's position on the step clock where its progress has read `records` records, the phase
-        that reads the next opened at its own start, its order's reader shifted by the records the run had read
-        of it (`restarted`; a ramp's, `RampedStream.restarted`): at a phase's end, the next phase at its start,
-        so the phases after one the run read whole continue past all it read (`dew.data.compile`)."""
+        that reads the next opened at its own start, its order's reader shifted by the records the run had
+        read of it (`restarted`; a ramp's, `RampedStream.restarted`): at a phase's end, the next phase at its
+        start, so the phases after one the run read whole continue past all it read (`dew.data.compile`)."""
         phase = phase_at(self._ends, records)
         completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
         return _position.encode(_position.Global(
