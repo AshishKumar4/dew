@@ -1094,8 +1094,9 @@ def _cast_from(jaxpr) -> int | None:
     if len(jaxpr.outvars) != 1 or not isinstance(var := jaxpr.outvars[0], jax_core.Var):
         return None
     while (eqn := made.get(var)) is not None:
-        if eqn.primitive is not jax.lax.convert_element_type_p or not dtype_lossless_in(
-                programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
+        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
+        if (eqn.primitive is not jax.lax.convert_element_type_p or source is None or cast is None
+                or not dtype_lossless_in(source, cast)):
             return None
         var = eqn.invars[0]
     base = programs.dtype_of(var) if var in jaxpr.invars else None
