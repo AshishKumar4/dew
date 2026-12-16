@@ -1724,12 +1724,12 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """Check legality and TMEM fit for a role-placed (`placed.Tcgen05Walked`) backward launch."""
         query = ba.arguments["query"]
         # Its operands bf16's one part, a fused walk's dQ products a 64- or 128-row tile (tcgen05's M), its
-        # hook's parameters a head's, a query's or a key's, read a part at a time, key sums in one launch.
+        # hook's parameters a head's, a query's or a key's, read a part at a time, unfused (as `fuses`).
         if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.per_span > 1
                 or (self.score_kinds and (config.outputs or any(kind in TILED for kind in self.score_kinds)))
-                or ba.arguments["drop"] is not None or config.staged_logits
-                or config.shared_keys or tiles.consumers != family.consumers
-                or (config.fused and (not family.holds_keys or tiles.block_q not in (64, 128)))):
+                or ba.arguments["drop"] is not None or config.staged_logits or config.shared_keys
+                or tiles.consumers != family.consumers or (config.fused and (
+                    self.score_kinds or not family.holds_keys or tiles.block_q not in (64, 128)))):
             return False
         held, walked = held_walked(family, tiles)
         if held != family.rows:
