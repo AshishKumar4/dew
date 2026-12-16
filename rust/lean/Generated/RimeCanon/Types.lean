@@ -25,7 +25,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_canon::cert::EdgeSortKey]
-    Source: 'crates/rime-canon/src/cert.rs', lines 69:0-82:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 71:0-88:1 -/
 structure cert.EdgeSortKey where
   p0 : Std.U64
   p1 : Std.U64
@@ -35,13 +35,17 @@ structure cert.EdgeSortKey where
   s1 : Std.U64
   s2 : Std.U64
   s3 : Std.U64
+  o0 : Std.U64
+  o1 : Std.U64
+  o2 : Std.U64
+  o3 : Std.U64
   sort_rank : Std.U32
   extra_deg : Std.U32
   orig_pos : Std.U32
   child : Std.U32
 
 /-- Trait declaration: [rime_canon::cert::SortKey]
-    Source: 'crates/rime-canon/src/cert.rs', lines 194:0-196:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 214:0-216:1 -/
 structure cert.SortKey (Self : Type _) where
   less : Self → Self → Std.Usize → Result (Bool × Std.Usize)
 
@@ -53,7 +57,7 @@ structure framing.DigestWriter where
   bytes_written : Std.U64
 
 /-- [rime_canon::cert::GraphView]
-    Source: 'crates/rime-canon/src/cert.rs', lines 644:0-652:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 674:0-682:1
     Visibility: public -/
 structure cert.GraphView where
   kinds : Slice Std.U8
@@ -65,7 +69,7 @@ structure cert.GraphView where
   edges : Slice Std.U32
 
 /-- [rime_canon::cert::TarjanResult]
-    Source: 'crates/rime-canon/src/cert.rs', lines 678:0-687:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 708:0-717:1
     Visibility: public -/
 structure cert.TarjanResult where
   scc_offsets : alloc.vec.Vec Std.Usize
@@ -87,7 +91,7 @@ structure graph.CanonStats where
   unordered_cyclic_tie : Bool
 
 /-- [rime_canon::cert::BatchCanonResult]
-    Source: 'crates/rime-canon/src/cert.rs', lines 706:0-709:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 736:0-739:1
     Visibility: public -/
 structure cert.BatchCanonResult where
   digests : alloc.vec.Vec (Array Std.U8 32#usize)
@@ -104,7 +108,7 @@ inductive graph.CanonError where
 | TooLarge : Str → graph.CanonError
 
 /-- [rime_canon::cert::GraphSize]
-    Source: 'crates/rime-canon/src/cert.rs', lines 796:0-799:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 826:0-829:1 -/
 structure cert.GraphSize where
   edge_positions : Std.Usize
   payload_bytes : Std.U64

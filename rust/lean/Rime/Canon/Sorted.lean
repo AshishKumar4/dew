@@ -15,7 +15,8 @@ open Aeneas Aeneas.Std Result rime_canon
 namespace Rime.Canon
 
 instance : Inhabited cert.EdgeSortKey :=
-  ⟨⟨0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u32, 0#u32, 0#u32, 0#u32⟩⟩
+  ⟨⟨0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64,
+    0#u32, 0#u32, 0#u32, 0#u32⟩⟩
 
 /-- The memo returned beside a key's digest or a key. -/
 def Memo.ofKey {α : Type} (r : Slice Bool × Slice (Std.Array Std.U8 32#usize) × Slice Bool ×
@@ -77,8 +78,8 @@ theorem degree_u32_spec (g : cert.GraphView) (hg : ValidCsr g) (x : Std.Usize)
 /-- A sort key keeps its child. -/
 @[step]
 theorem from_digests_spec (rank : Std.U32) (primary secondary : Std.Array Std.U8 32#usize)
-    (extra pos child : Std.U32) :
-    cert.EdgeSortKey.from_digests rank primary secondary extra pos child ⦃ k =>
+    (extra : Std.U32) (own : Std.Array Std.U8 32#usize) (pos child : Std.U32) :
+    cert.EdgeSortKey.from_digests rank primary secondary extra own pos child ⦃ k =>
       k.child = child ⦄ := by
   unfold cert.EdgeSortKey.from_digests
   step*
@@ -87,7 +88,59 @@ theorem from_digests_spec (rank : Std.U32) (primary secondary : Std.Array Std.U8
 theorem edge_key_same_structure_spec (a b : cert.EdgeSortKey) :
     cert.edge_key_same_structure a b ⦃ _ => True ⦄ := by
   unfold cert.edge_key_same_structure
-  split_ifs <;> simp
+  by_cases h1 : a.sort_rank = b.sort_rank
+  swap
+  · rw [if_neg' h1]; simp only [WP.spec_ok]
+  rw [if_pos' h1]
+  by_cases h2 : a.p0 = b.p0
+  swap
+  · rw [if_neg' h2]; simp only [WP.spec_ok]
+  rw [if_pos' h2]
+  by_cases h3 : a.p1 = b.p1
+  swap
+  · rw [if_neg' h3]; simp only [WP.spec_ok]
+  rw [if_pos' h3]
+  by_cases h4 : a.p2 = b.p2
+  swap
+  · rw [if_neg' h4]; simp only [WP.spec_ok]
+  rw [if_pos' h4]
+  by_cases h5 : a.p3 = b.p3
+  swap
+  · rw [if_neg' h5]; simp only [WP.spec_ok]
+  rw [if_pos' h5]
+  by_cases h6 : a.s0 = b.s0
+  swap
+  · rw [if_neg' h6]; simp only [WP.spec_ok]
+  rw [if_pos' h6]
+  by_cases h7 : a.s1 = b.s1
+  swap
+  · rw [if_neg' h7]; simp only [WP.spec_ok]
+  rw [if_pos' h7]
+  by_cases h8 : a.s2 = b.s2
+  swap
+  · rw [if_neg' h8]; simp only [WP.spec_ok]
+  rw [if_pos' h8]
+  by_cases h9 : a.s3 = b.s3
+  swap
+  · rw [if_neg' h9]; simp only [WP.spec_ok]
+  rw [if_pos' h9]
+  by_cases h10 : a.extra_deg = b.extra_deg
+  swap
+  · rw [if_neg' h10]; simp only [WP.spec_ok]
+  rw [if_pos' h10]
+  by_cases h11 : a.o0 = b.o0
+  swap
+  · rw [if_neg' h11]; simp only [WP.spec_ok]
+  rw [if_pos' h11]
+  by_cases h12 : a.o1 = b.o1
+  swap
+  · rw [if_neg' h12]; simp only [WP.spec_ok]
+  rw [if_pos' h12]
+  by_cases h13 : a.o2 = b.o2
+  swap
+  · rw [if_neg' h13]; simp only [WP.spec_ok]
+  rw [if_pos' h13]
+  simp only [WP.spec_ok]
 
 /-- The key loop: the keys of the children at `[es, es + ci)` built, the memo grown from `m0`. -/
 def KeysBuilt (g : cert.GraphView) (m0 : Memo) (es deg : ℕ) :
@@ -235,6 +288,13 @@ theorem sorted_unordered_children_spec (g : cert.GraphView) (hg : ValidCsr g) (u
                   · simp only [WP.spec_ok]
               intro extra _
               step
+              apply WP.spec_bind (Pₘ := fun (_ : Std.Array Std.U8 32#usize) => True)
+              · split
+                all_goals first
+                  | simp only [WP.spec_ok]
+                  | exact WP.spec_mono (Slice.index_usize_spec _ _ (by rw [hdag]; exact hcn))
+                      (fun _ _ => trivial)
+              intro own _
               step with from_digests_spec as ⟨key, hkey⟩
               exact ⟨hsp2.trans hsp3, hkey⟩
             · -- an entry not of two children: its own digest
@@ -252,6 +312,13 @@ theorem sorted_unordered_children_spec (g : cert.GraphView) (hg : ValidCsr g) (u
                 · exact WP.spec_bind (Usize.sub_spec hi32) (fun _ _ => by simp only [WP.spec_ok])
                 · simp only [WP.spec_ok]
               intro i8 _
+              apply WP.spec_bind (Pₘ := fun (_ : Std.Array Std.U8 32#usize) => True)
+              · split
+                all_goals first
+                  | simp only [WP.spec_ok]
+                  | exact WP.spec_mono (Slice.index_usize_spec _ _ (by rw [hdag]; exact hcn))
+                      (fun _ _ => trivial)
+              intro own _
               step with from_digests_spec as ⟨key, hkey⟩
               exact ⟨hsp2, hkey⟩
           · -- a child of an unordered map not an entry: its own digest
@@ -269,6 +336,13 @@ theorem sorted_unordered_children_spec (g : cert.GraphView) (hg : ValidCsr g) (u
               · exact degree_u32_spec g hg _ hcn
               · simp only [WP.spec_ok]
             intro i8 _
+            apply WP.spec_bind (Pₘ := fun (_ : Std.Array Std.U8 32#usize) => True)
+            · split
+              all_goals first
+                | simp only [WP.spec_ok]
+                | exact WP.spec_mono (Slice.index_usize_spec _ _ (by rw [hdag]; exact hcn))
+                    (fun _ _ => trivial)
+            intro own _
             step with from_digests_spec as ⟨key, hkey⟩
             exact ⟨hsp2, hkey⟩
         · -- a set's child: its own digest
@@ -286,6 +360,13 @@ theorem sorted_unordered_children_spec (g : cert.GraphView) (hg : ValidCsr g) (u
             · exact degree_u32_spec g hg _ hcn
             · simp only [WP.spec_ok]
           intro i8 _
+          apply WP.spec_bind (Pₘ := fun (_ : Std.Array Std.U8 32#usize) => True)
+          · split
+            all_goals first
+              | simp only [WP.spec_ok]
+              | exact WP.spec_mono (Slice.index_usize_spec _ _ (by rw [hdag]; exact hcn))
+                  (fun _ _ => trivial)
+          intro own _
           step with from_digests_spec as ⟨key, hkey⟩
           exact ⟨hsp2, hkey⟩
       rintro ⟨sc2, cache2, dc2, dcache2, we2, enc2, cmp2, key⟩ ⟨hsp2, hkey⟩

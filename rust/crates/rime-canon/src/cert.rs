@@ -61,9 +61,11 @@ const KIND_UNORDERED_MAP: u8 = 49;
 /// cyclic nodes) — zero mini-encoders, zero per-occurrence quadratic re-traversal.
 ///
 /// `sort_rank` bit layout: `(u32::from(key_cyclic) << 1) | u32::from(val_cyclic)` (`0` iff every
-/// endpoint is pure acyclic; nonzero whenever key, value, or member reaches a cycle).
-/// Pre-unpacks the two 32-byte digests ONCE into big-endian `u64` scalar words so sorting pays
-/// `O(d)` byte-swaps instead of `O(d log d)` and avoids nested `[u8; 32]` fields inside the struct.
+/// endpoint is pure acyclic; nonzero whenever key, value, or member reaches a cycle). An acyclic
+/// child's own bottom-up digest (`own`, the bytes its parent writes for it; zero for a cyclic one)
+/// breaks a tie of the rest, so only children whose written digests are equal keep their edge order.
+/// Pre-unpacks the 32-byte digests ONCE into big-endian `u64` scalar words so sorting pays `O(d)`
+/// byte-swaps instead of `O(d log d)` and avoids nested `[u8; 32]` fields inside the struct.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EdgeSortKey {
@@ -75,6 +77,10 @@ struct EdgeSortKey {
     s1: u64,
     s2: u64,
     s3: u64,
+    o0: u64,
+    o1: u64,
+    o2: u64,
+    o3: u64,
     sort_rank: u32,
     extra_deg: u32,
     orig_pos: u32,
@@ -98,11 +104,13 @@ impl EdgeSortKey {
         primary: &[u8; 32],
         secondary: &[u8; 32],
         extra_deg: u32,
+        own: &[u8; 32],
         orig_pos: u32,
         child: u32,
     ) -> Self {
         let (p0, p1, p2, p3) = bytes32_to_be_words(primary);
         let (s0, s1, s2, s3) = bytes32_to_be_words(secondary);
+        let (o0, o1, o2, o3) = bytes32_to_be_words(own);
         Self {
             p0,
             p1,
@@ -112,6 +120,10 @@ impl EdgeSortKey {
             s1,
             s2,
             s3,
+            o0,
+            o1,
+            o2,
+            o3,
             sort_rank,
             extra_deg,
             orig_pos,
@@ -168,6 +180,10 @@ fn edge_key_same_structure(a: &EdgeSortKey, b: &EdgeSortKey) -> bool {
         && a.s2 == b.s2
         && a.s3 == b.s3
         && a.extra_deg == b.extra_deg
+        && a.o0 == b.o0
+        && a.o1 == b.o1
+        && a.o2 == b.o2
+        && a.o3 == b.o3
 }
 
 #[inline]
@@ -186,6 +202,10 @@ fn edge_key_less(a: &EdgeSortKey, b: &EdgeSortKey, sort_comparisons: &mut usize)
     }
     if a.extra_deg != b.extra_deg {
         return a.extra_deg < b.extra_deg;
+    }
+    let c3 = words4_cmp(a.o0, a.o1, a.o2, a.o3, b.o0, b.o1, b.o2, b.o3);
+    if c3 != 0 {
+        return c3 < 0;
     }
     a.orig_pos < b.orig_pos
 }
@@ -584,7 +604,16 @@ fn sorted_unordered_children(
                 0
             };
             let sort_rank = (u32::from(k_cyc) << 1) | u32::from(v_cyc);
-            EdgeSortKey::from_digests(sort_rank, &primary, &secondary, extra_deg, ci as u32, child)
+            let own = if sort_rank == 0 { dag_hashes[c] } else { [0u8; 32] };
+            EdgeSortKey::from_digests(
+                sort_rank,
+                &primary,
+                &secondary,
+                extra_deg,
+                &own,
+                ci as u32,
+                child,
+            )
         } else {
             let c_cyc = scc_reaches_cycle[node_scc[c] as usize];
             let primary = if c_cyc {
@@ -615,6 +644,7 @@ fn sorted_unordered_children(
                 } else {
                     0
                 },
+                if c_cyc { &zero } else { &dag_hashes[c] },
                 ci as u32,
                 child,
             )
@@ -1617,6 +1647,39 @@ pub fn canonicalize_graph(g: &GraphView<'_>, root: usize) -> Result<CanonDigest,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::{CanonArena, NodeKind};
+
+    /// An unordered map of two entries, `(key, value, entry payload)` each, in that order.
+    fn two_entry_map(first: (&[u8], &[u8], &[u8]), second: (&[u8], &[u8], &[u8])) -> CanonDigest {
+        let mut arena = CanonArena::new();
+        let mut entry = |(key, value, payload): (&[u8], &[u8], &[u8])| {
+            let k = arena.alloc_node(NodeKind::Str, key).unwrap();
+            let v = arena.alloc_node(NodeKind::Int, value).unwrap();
+            let e = arena.alloc_node(NodeKind::MapEntry, payload).unwrap();
+            arena.set_children(e, &[k, v]).unwrap();
+            e
+        };
+        let (a, b) = (entry(first), entry(second));
+        let map = arena.alloc_node(NodeKind::UnorderedMap, b"dict").unwrap();
+        arena.set_children(map, &[a, b]).unwrap();
+        arena.finalize(map).unwrap()
+    }
+
+    #[test]
+    fn tied_map_entries_order_by_their_own_digest_and_empty_payload_maps_keep_v4() {
+        // Empty entry payloads (every builtin capture): the v4 digests, as before the tie key.
+        let a = (&b"a"[..], &b"1"[..], &b""[..]);
+        let b = (&b"b"[..], &b"2"[..], &b""[..]);
+        let digests = [two_entry_map(a, b), two_entry_map(b, a), two_entry_map(a, a)]
+            .map(|d| d.to_versioned_string());
+        let distinct = "canon:v4:f6da6dd808c66ced30197d986831cacb1abdc82349627a7186e6952c5d9a7918";
+        let tied = "canon:v4:69a795b454ff28cc003c01235b33de3e534d1805c312606f4c9b0a1b9b2011b6";
+        assert_eq!(digests, [distinct, distinct, tied]);
+        // Equal keys and values, distinct entry payloads: the entries' own digests order them.
+        let one = (&b"k"[..], &b"1"[..], &b"first"[..]);
+        let other = (&b"k"[..], &b"1"[..], &b"second"[..]);
+        assert_eq!(two_entry_map(one, other).digest, two_entry_map(other, one).digest);
+    }
 
     #[test]
     fn encoded_bytes_a_u64_cannot_count_are_refused_before_canonicalizing() {
@@ -1847,10 +1910,11 @@ mod kani_proofs {
         let s1 = sym_bytes32(0, kani::any());
         let p2 = sym_bytes32(kani::any(), kani::any());
         let s2 = sym_bytes32(0, kani::any());
+        let o = sym_bytes32(kani::any(), kani::any());
         let mut arr = [
-            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p0, &s0, 0, 0, 10),
-            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p1, &s1, 0, 1, 11),
-            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p2, &s2, 0, 2, 12),
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p0, &s0, 0, &o, 0, 10),
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p1, &s1, 0, &s0, 1, 11),
+            EdgeSortKey::from_digests(u32::from(kani::any::<u8>() & 3), &p2, &s2, 0, &p0, 2, 12),
         ];
         let mut cmp_count = 0usize;
         heapsort(&mut arr, &mut cmp_count);

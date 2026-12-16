@@ -95,7 +95,7 @@ def cert.DOMAIN_CHILD_TAG_V4 : Slice Std.U8 :=
 @[global_simps, irreducible] def cert.KIND_UNORDERED_MAP : Std.U8 := 49#u8
 
 /-- [rime_canon::cert::bytes32_to_be_words]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 85:0-92:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 91:0-98:1 -/
 def cert.bytes32_to_be_words
   (a : Array Std.U8 32#usize) :
   Result (Std.U64 × Std.U64 × Std.U64 × Std.U64)
@@ -147,19 +147,38 @@ def cert.bytes32_to_be_words
   ok (i8, i17, i26, i35)
 
 /-- [rime_canon::cert::{rime_canon::cert::EdgeSortKey}::from_digests]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 96:4-120:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 102:4-132:5 -/
 def cert.EdgeSortKey.from_digests
   (sort_rank : Std.U32) (primary : Array Std.U8 32#usize)
   (secondary : Array Std.U8 32#usize) (extra_deg : Std.U32)
-  (orig_pos : Std.U32) (child : Std.U32) :
+  (own : Array Std.U8 32#usize) (orig_pos : Std.U32) (child : Std.U32) :
   Result cert.EdgeSortKey
   := do
   let (p0, p1, p2, p3) ← cert.bytes32_to_be_words primary
   let (s0, s1, s2, s3) ← cert.bytes32_to_be_words secondary
-  ok { p0, p1, p2, p3, s0, s1, s2, s3, sort_rank, extra_deg, orig_pos, child }
+  let (o0, o1, o2, o3) ← cert.bytes32_to_be_words own
+  ok
+    {
+      p0,
+      p1,
+      p2,
+      p3,
+      s0,
+      s1,
+      s2,
+      s3,
+      o0,
+      o1,
+      o2,
+      o3,
+      sort_rank,
+      extra_deg,
+      orig_pos,
+      child
+    }
 
 /-- [rime_canon::cert::words4_cmp]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 134:0-157:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 146:0-169:1 -/
 def cert.words4_cmp
   (a0 : Std.U64) (a1 : Std.U64) (a2 : Std.U64) (a3 : Std.U64) (b0 : Std.U64)
   (b1 : Std.U64) (b2 : Std.U64) (b3 : Std.U64) :
@@ -187,7 +206,7 @@ def cert.words4_cmp
         else ok 0#i8
 
 /-- [rime_canon::cert::bytes32_cmp]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 126:0-130:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 138:0-142:1 -/
 def cert.bytes32_cmp
   (a : Array Std.U8 32#usize) (b : Array Std.U8 32#usize) : Result Std.I8 := do
   let (wa0, wa1, wa2, wa3) ← cert.bytes32_to_be_words a
@@ -195,7 +214,7 @@ def cert.bytes32_cmp
   cert.words4_cmp wa0 wa1 wa2 wa3 wb0 wb1 wb2 wb3
 
 /-- [rime_canon::cert::edge_key_same_structure]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 160:0-171:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 172:0-187:1 -/
 def cert.edge_key_same_structure
   (a : cert.EdgeSortKey) (b : cert.EdgeSortKey) : Result Bool := do
   if a.sort_rank = b.sort_rank
@@ -215,7 +234,18 @@ def cert.edge_key_same_structure
                 if a.s2 = b.s2
                 then
                   if a.s3 = b.s3
-                  then ok (a.extra_deg = b.extra_deg)
+                  then
+                    if a.extra_deg = b.extra_deg
+                    then
+                      if a.o0 = b.o0
+                      then
+                        if a.o1 = b.o1
+                        then if a.o2 = b.o2
+                             then ok (a.o3 = b.o3)
+                             else ok false
+                        else ok false
+                      else ok false
+                    else ok false
                   else ok false
                 else ok false
               else ok false
@@ -227,7 +257,7 @@ def cert.edge_key_same_structure
   else ok false
 
 /-- [rime_canon::cert::edge_key_less]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 174:0-191:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 190:0-211:1 -/
 def cert.edge_key_less
   (a : cert.EdgeSortKey) (b : cert.EdgeSortKey) (sort_comparisons : Std.Usize)
   :
@@ -247,10 +277,14 @@ def cert.edge_key_less
       else
         if a.extra_deg != b.extra_deg
         then ok (a.extra_deg < b.extra_deg, sort_comparisons1)
-        else ok (a.orig_pos < b.orig_pos, sort_comparisons1)
+        else
+          let c3 ← cert.words4_cmp a.o0 a.o1 a.o2 a.o3 b.o0 b.o1 b.o2 b.o3
+          if c3 != 0#i8
+          then ok (c3 < 0#i8, sort_comparisons1)
+          else ok (a.orig_pos < b.orig_pos, sort_comparisons1)
 
 /-- [rime_canon::cert::{impl rime_canon::cert::SortKey for [u8; 32usize]}::less]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 200:4-203:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 220:4-223:5 -/
 def ArrayU832.Insts.Rime_canonCertSortKey.less
   (self : Array Std.U8 32#usize) (other : Array Std.U8 32#usize)
   (sort_comparisons : Std.Usize) :
@@ -261,7 +295,7 @@ def ArrayU832.Insts.Rime_canonCertSortKey.less
   ok (i < 0#i8, sort_comparisons1)
 
 /-- Trait implementation: [rime_canon::cert::{impl rime_canon::cert::SortKey for [u8; 32usize]}]
-    Source: 'crates/rime-canon/src/cert.rs', lines 199:0-204:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 219:0-224:1 -/
 @[reducible]
 def ArrayU832.Insts.Rime_canonCertSortKey : cert.SortKey (Array Std.U8
   32#usize) := {
@@ -269,7 +303,7 @@ def ArrayU832.Insts.Rime_canonCertSortKey : cert.SortKey (Array Std.U8
 }
 
 /-- [rime_canon::cert::{impl rime_canon::cert::SortKey for rime_canon::cert::EdgeSortKey}::less]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 208:4-210:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 228:4-230:5 -/
 def cert.EdgeSortKey.Insts.Rime_canonCertSortKey.less
   (self : cert.EdgeSortKey) (other : cert.EdgeSortKey)
   (sort_comparisons : Std.Usize) :
@@ -278,7 +312,7 @@ def cert.EdgeSortKey.Insts.Rime_canonCertSortKey.less
   cert.edge_key_less self other sort_comparisons
 
 /-- Trait implementation: [rime_canon::cert::{impl rime_canon::cert::SortKey for rime_canon::cert::EdgeSortKey}]
-    Source: 'crates/rime-canon/src/cert.rs', lines 207:0-211:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 227:0-231:1 -/
 @[reducible]
 def cert.EdgeSortKey.Insts.Rime_canonCertSortKey : cert.SortKey
   cert.EdgeSortKey := {
@@ -286,7 +320,7 @@ def cert.EdgeSortKey.Insts.Rime_canonCertSortKey : cert.SortKey
 }
 
 /-- [rime_canon::cert::sift_down]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 219:4-235:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 239:4-255:5 -/
 @[rust_loop_body]
 def cert.sift_down_loop.body
   {K : Type _} (SortKeyInst : cert.SortKey K) («end» : Std.Usize)
@@ -331,7 +365,7 @@ def cert.sift_down_loop.body
   else ok (done (arr, sort_comparisons))
 
 /-- [rime_canon::cert::sift_down]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 219:4-235:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 239:4-255:5 -/
 @[rust_loop]
 def cert.sift_down_loop
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
@@ -345,7 +379,7 @@ def cert.sift_down_loop
     (arr, sort_comparisons, root, cont1)
 
 /-- [rime_canon::cert::sift_down]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 216:0-236:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 236:0-256:1 -/
 @[reducible]
 def cert.sift_down
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
@@ -355,7 +389,7 @@ def cert.sift_down
   cert.sift_down_loop SortKeyInst arr «end» sort_comparisons start true
 
 /-- [rime_canon::cert::heapsort]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 245:4-248:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 265:4-268:5 -/
 @[rust_loop_body]
 def cert.heapsort_loop0.body
   {K : Type _} (SortKeyInst : cert.SortKey K) (len : Std.Usize) (arr : Slice K)
@@ -372,7 +406,7 @@ def cert.heapsort_loop0.body
   else ok (done (arr, sort_comparisons))
 
 /-- [rime_canon::cert::heapsort]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 245:4-248:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 265:4-268:5 -/
 @[rust_loop]
 def cert.heapsort_loop0
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
@@ -385,7 +419,7 @@ def cert.heapsort_loop0
     (arr, sort_comparisons, start)
 
 /-- [rime_canon::cert::heapsort]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 250:4-254:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 270:4-274:5 -/
 @[rust_loop_body]
 def cert.heapsort_loop1.body
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
@@ -403,7 +437,7 @@ def cert.heapsort_loop1.body
   else ok (done (arr, sort_comparisons))
 
 /-- [rime_canon::cert::heapsort]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 250:4-254:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 270:4-274:5 -/
 @[rust_loop]
 def cert.heapsort_loop1
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
@@ -416,7 +450,7 @@ def cert.heapsort_loop1
     (arr, sort_comparisons, «end»)
 
 /-- [rime_canon::cert::heapsort]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 239:0-255:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 259:0-275:1 -/
 def cert.heapsort
   {K : Type _} (SortKeyInst : cert.SortKey K) (arr : Slice K)
   (sort_comparisons : Std.Usize) :
@@ -522,7 +556,7 @@ def framing.DigestWriter.new
     domain
 
 /-- [rime_canon::cert::shallow_node_tag]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 260:0-288:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 280:0-308:1 -/
 def cert.shallow_node_tag
   (g : cert.GraphView) (ch : Std.Usize) (node_scc : Slice Std.U32)
   (scc_reaches_cycle : Slice Bool) (dag_hashes : Slice (Array Std.U8 32#usize))
@@ -570,14 +604,14 @@ def cert.shallow_node_tag
       ok (h, shallow_computed1, shallow_cache1, encoded_bytes1)
 
 /-- [rime_canon::cert::is_unordered_kind]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 503:0-505:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 523:0-525:1 -/
 def cert.is_unordered_kind (kind : Std.U8) : Result Bool := do
   if kind = cert.KIND_UNORDERED_SET
   then ok true
   else ok (kind = cert.KIND_UNORDERED_MAP)
 
 /-- [rime_canon::cert::write_child_tags]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 485:4-499:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 505:4-519:5 -/
 @[rust_loop_body]
 def cert.write_child_tags_loop.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -617,7 +651,7 @@ def cert.write_child_tags_loop.body
     ok (done (w, shallow_computed, shallow_cache, work_edges, encoded_bytes))
 
 /-- [rime_canon::cert::write_child_tags]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 485:4-499:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 505:4-519:5 -/
 @[rust_loop]
 def cert.write_child_tags_loop
   (w : framing.DigestWriter) (s : Slice Std.U8) (s1 : Slice Std.Usize)
@@ -638,7 +672,7 @@ def cert.write_child_tags_loop
     (w, shallow_computed, shallow_cache, work_edges, encoded_bytes, ei)
 
 /-- [rime_canon::cert::write_child_tags]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 471:0-500:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 491:0-520:1 -/
 @[reducible]
 def cert.write_child_tags
   (w : framing.DigestWriter) (g : cert.GraphView) («from» : Std.Usize)
@@ -656,7 +690,7 @@ def cert.write_child_tags
     encoded_bytes «from»
 
 /-- [rime_canon::cert::write_hashes]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 401:4-404:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 421:4-424:5 -/
 @[rust_loop_body]
 def cert.write_hashes_loop.body
   (hashes : Slice (Array Std.U8 32#usize)) (w : framing.DigestWriter)
@@ -673,7 +707,7 @@ def cert.write_hashes_loop.body
   else ok (done w)
 
 /-- [rime_canon::cert::write_hashes]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 401:4-404:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 421:4-424:5 -/
 @[rust_loop]
 def cert.write_hashes_loop
   (w : framing.DigestWriter) (hashes : Slice (Array Std.U8 32#usize))
@@ -685,7 +719,7 @@ def cert.write_hashes_loop
     (w, i)
 
 /-- [rime_canon::cert::write_hashes]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 399:0-405:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 419:0-425:1 -/
 @[reducible]
 def cert.write_hashes
   (w : framing.DigestWriter) (hashes : Slice (Array Std.U8 32#usize)) :
@@ -694,7 +728,7 @@ def cert.write_hashes
   cert.write_hashes_loop w hashes 0#usize
 
 /-- [rime_canon::cert::unordered_child_tag]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 410:0-467:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 430:0-487:1 -/
 def cert.unordered_child_tag
   (g : cert.GraphView) (kind : Std.U8) (ch : Std.Usize)
   (node_scc : Slice Std.U32) (scc_reaches_cycle : Slice Bool)
@@ -750,7 +784,7 @@ def cert.unordered_child_tag
     ok (ph, shallow_computed1, shallow_cache1, work_edges, encoded_bytes1)
 
 /-- [rime_canon::cert::unordered_child_tags]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 378:4-394:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 398:4-414:5 -/
 @[rust_loop_body]
 def cert.unordered_child_tags_loop.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -793,7 +827,7 @@ def cert.unordered_child_tags_loop.body
       encoded_bytes))
 
 /-- [rime_canon::cert::unordered_child_tags]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 378:4-394:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 398:4-414:5 -/
 @[rust_loop]
 def cert.unordered_child_tags_loop
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -815,7 +849,7 @@ def cert.unordered_child_tags_loop
     (shallow_computed, shallow_cache, work_edges, encoded_bytes, tags, ei)
 
 /-- [rime_canon::cert::unordered_child_tags]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 363:0-396:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 383:0-416:1 -/
 def cert.unordered_child_tags
   (g : cert.GraphView) (kind : Std.U8) («from» : Std.Usize)
   («to» : Std.Usize) (node_scc : Slice Std.U32)
@@ -834,7 +868,7 @@ def cert.unordered_child_tags
     encoded_bytes tags «from»
 
 /-- [rime_canon::cert::get_cyclic_discriminator]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 298:0-358:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 318:0-378:1 -/
 def cert.get_cyclic_discriminator
   (g : cert.GraphView) (u : Std.Usize) (node_scc : Slice Std.U32)
   (scc_reaches_cycle : Slice Bool) (dag_hashes : Slice (Array Std.U8 32#usize))
@@ -896,7 +930,7 @@ def cert.get_cyclic_discriminator
         work_edges1, encoded_bytes2, sort_comparisons)
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 532:4-624:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 552:4-654:5 -/
 @[rust_loop_body]
 def cert.sorted_unordered_children_loop0.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -1025,10 +1059,14 @@ def cert.sorted_unordered_children_loop0.body
             let i13 ← i12 <<< 1#i32
             let i14 ← lift (core.convert.num.FromU32Bool.from v_cyc)
             let sort_rank ← lift (i13 ||| i14)
+            let own ←
+              if sort_rank = 0#u32
+              then Slice.index_usize dag_hashes c
+              else ok (Array.repeat 32#usize 0#u8)
             let i15 ← lift (UScalar.cast .U32 ci)
             let key1 ←
               cert.EdgeSortKey.from_digests sort_rank primary secondary
-                extra_deg i15 child
+                extra_deg own i15 child
             ok (shallow_computed3, shallow_cache3, disc_computed3, disc_cache3,
               work_edges3, encoded_bytes3, sort_comparisons3, key1)
           else
@@ -1074,9 +1112,13 @@ def cert.sorted_unordered_children_loop0.body
                    let i9 ← i2 - i3
                    ok (UScalar.cast .U32 i9)
               else ok 0#u32
+            let zero1 ←
+              if c_cyc
+              then ok zero
+              else Slice.index_usize dag_hashes c
             let i9 ← lift (UScalar.cast .U32 ci)
             let key1 ←
-              cert.EdgeSortKey.from_digests i7 primary zero i8 i9 child
+              cert.EdgeSortKey.from_digests i7 primary zero i8 zero1 i9 child
             ok (shallow_computed2, shallow_cache2, disc_computed2, disc_cache2,
               work_edges2, encoded_bytes2, sort_comparisons2, key1)
         else
@@ -1124,9 +1166,13 @@ def cert.sorted_unordered_children_loop0.body
               let i8 ← i6 - i7
               ok (UScalar.cast .U32 i8)
             else ok 0#u32
+          let zero1 ←
+            if c_cyc
+            then ok zero
+            else Slice.index_usize dag_hashes c
           let i6 ← lift (UScalar.cast .U32 ci)
           let key1 ←
-            cert.EdgeSortKey.from_digests i4 primary zero i5 i6 child
+            cert.EdgeSortKey.from_digests i4 primary zero i5 zero1 i6 child
           ok (shallow_computed2, shallow_cache2, disc_computed2, disc_cache2,
             work_edges2, encoded_bytes2, sort_comparisons2, key1)
       else
@@ -1173,8 +1219,12 @@ def cert.sorted_unordered_children_loop0.body
             let i7 ← i5 - i6
             ok (UScalar.cast .U32 i7)
           else ok 0#u32
+        let zero1 ← if c_cyc
+                      then ok zero
+                      else Slice.index_usize dag_hashes c
         let i5 ← lift (UScalar.cast .U32 ci)
-        let key1 ← cert.EdgeSortKey.from_digests i3 primary zero i4 i5 child
+        let key1 ←
+          cert.EdgeSortKey.from_digests i3 primary zero i4 zero1 i5 child
         ok (shallow_computed2, shallow_cache2, disc_computed2, disc_cache2,
           work_edges2, encoded_bytes2, sort_comparisons2, key1)
     let keys1 ← alloc.vec.Vec.push keys key
@@ -1186,7 +1236,7 @@ def cert.sorted_unordered_children_loop0.body
       work_edges, encoded_bytes, sort_comparisons, keys))
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 532:4-624:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 552:4-654:5 -/
 @[rust_loop]
 def cert.sorted_unordered_children_loop0
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -1214,7 +1264,7 @@ def cert.sorted_unordered_children_loop0
       encoded_bytes, sort_comparisons, keys, ci)
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 628:4-638:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 658:4-668:5 -/
 @[rust_loop_body]
 def cert.sorted_unordered_children_loop1.body
   (keys : alloc.vec.Vec cert.EdgeSortKey) (unordered_cyclic_tie : Bool)
@@ -1259,7 +1309,7 @@ def cert.sorted_unordered_children_loop1.body
   else ok (done (unordered_cyclic_tie, out))
 
 /-- [rime_canon::cert::sorted_unordered_children]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 628:4-638:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 658:4-668:5 -/
 @[rust_loop]
 def cert.sorted_unordered_children_loop1
   (unordered_cyclic_tie : Bool) (keys : alloc.vec.Vec cert.EdgeSortKey)
@@ -1273,7 +1323,7 @@ def cert.sorted_unordered_children_loop1
     (unordered_cyclic_tie, out, i)
 
 /-- [rime_canon::cert::sorted_unordered_children]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 512:0-640:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 532:0-670:1 -/
 def cert.sorted_unordered_children
   (g : cert.GraphView) (u : Std.Usize) (node_scc : Slice Std.U32)
   (scc_reaches_cycle : Slice Bool) (dag_hashes : Slice (Array Std.U8 32#usize))
@@ -1311,13 +1361,13 @@ def cert.sorted_unordered_children
     work_edges1, encoded_bytes1, sort_comparisons2, unordered_cyclic_tie1)
 
 /-- [rime_canon::cert::{rime_canon::cert::GraphView<'a>}::node_count]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 656:4-658:5
+    Source: 'crates/rime-canon/src/cert.rs', lines 686:4-688:5
     Visibility: public -/
 def cert.GraphView.node_count (self : cert.GraphView) : Result Std.Usize := do
   ok (Slice.len self.kinds)
 
 /-- [rime_canon::cert::{rime_canon::cert::TarjanResult}::scc_count]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 692:4-694:5
+    Source: 'crates/rime-canon/src/cert.rs', lines 722:4-724:5
     Visibility: public -/
 def cert.TarjanResult.scc_count
   (self : cert.TarjanResult) : Result Std.Usize := do
@@ -1325,7 +1375,7 @@ def cert.TarjanResult.scc_count
   i - 1#usize
 
 /-- [rime_canon::cert::{rime_canon::cert::TarjanResult}::scc_slice]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 699:4-701:5
+    Source: 'crates/rime-canon/src/cert.rs', lines 729:4-731:5
     Visibility: public -/
 def cert.TarjanResult.scc_slice
   (self : cert.TarjanResult) (scc_id : Std.Usize) :
@@ -1342,7 +1392,7 @@ def cert.TarjanResult.scc_slice
     self.scc_members { start := i, «end» := i2 }
 
 /-- [rime_canon::cert::array_fits]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 803:0-808:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 833:0-838:1 -/
 def cert.array_fits (T : Type _) (count : Std.Usize) : Result Bool := do
   let i ← core.mem.size_of T
   let o ← lift (Usize.checked_mul count i)
@@ -1353,7 +1403,7 @@ def cert.array_fits (T : Type _) (count : Std.Usize) : Result Bool := do
     ok (bytes <= i1)
 
 /-- [rime_canon::cert::buffers_fit]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 814:0-828:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 844:0-858:1 -/
 def cert.buffers_fit (n : Std.Usize) (widest : Std.Usize) : Result Bool := do
   let o ← lift (Usize.checked_add n 1#usize)
   match o with
@@ -1389,7 +1439,7 @@ def cert.buffers_fit (n : Std.Usize) (widest : Std.Usize) : Result Bool := do
     else ok false
 
 /-- [rime_canon::cert::arena_valid]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 744:12-749:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 774:12-779:13 -/
 @[rust_loop_body]
 def cert.arena_valid_loop0_loop0.body
   (s : Slice Std.U32) (n : Std.Usize) (ee : Std.Usize)
@@ -1412,7 +1462,7 @@ def cert.arena_valid_loop0_loop0.body
   else ok (done invalid)
 
 /-- [rime_canon::cert::arena_valid]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 744:12-749:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 774:12-779:13 -/
 @[rust_loop]
 def cert.arena_valid_loop0_loop0
   (s : Slice Std.U32) (n : Std.Usize) (invalid : Option Std.U32)
@@ -1425,7 +1475,7 @@ def cert.arena_valid_loop0_loop0
     (invalid, ei)
 
 /-- [rime_canon::cert::arena_valid]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 735:4-765:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 765:4-795:5 -/
 @[rust_loop_body]
 def cert.arena_valid_loop0.body
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -1507,7 +1557,7 @@ def cert.arena_valid_loop0.body
   else ok (done (invalid, counted, edge_positions, payload_bytes, widest))
 
 /-- [rime_canon::cert::arena_valid]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 735:4-765:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 765:4-795:5 -/
 @[rust_loop]
 def cert.arena_valid_loop0
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -1524,7 +1574,7 @@ def cert.arena_valid_loop0
     (invalid, counted, edge_positions, payload_bytes, widest, u)
 
 /-- [rime_canon::cert::arena_valid]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 713:0-791:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 743:0-821:1 -/
 def cert.arena_valid
   (g : cert.GraphView) :
   Result (core.result.Result cert.GraphSize graph.CanonError)
@@ -1601,7 +1651,7 @@ def cert.arena_valid
               ok (core.result.Result.Err (graph.CanonError.InvalidNode node n))
 
 /-- [rime_canon::cert::encoded_fits]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 834:0-845:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 864:0-875:1 -/
 def cert.encoded_fits
   (n : Std.Usize) (size : cert.GraphSize) (roots : Std.Usize) :
   Result Bool
@@ -1629,7 +1679,7 @@ def cert.encoded_fits
           ok (core.option.Option.is_some o4)
 
 /-- [rime_canon::cert::pop_scc]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 861:4-869:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 891:4-899:5 -/
 @[rust_loop_body]
 def cert.pop_scc_loop.body
   (root : Std.Usize) (scc_id : Std.U32) (tarjan_stack : Slice Std.Usize)
@@ -1654,7 +1704,7 @@ def cert.pop_scc_loop.body
     else ok (done (tarjan_top, on_stack, node_scc, scc_members, members_len))
 
 /-- [rime_canon::cert::pop_scc]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 861:4-869:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 891:4-899:5 -/
 @[rust_loop]
 def cert.pop_scc_loop
   (root : Std.Usize) (scc_id : Std.U32) (tarjan_stack : Slice Std.Usize)
@@ -1670,7 +1720,7 @@ def cert.pop_scc_loop
     (tarjan_top, on_stack, node_scc, scc_members, members_len, done1)
 
 /-- [rime_canon::cert::pop_scc]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 850:0-871:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 880:0-901:1 -/
 def cert.pop_scc
   (root : Std.Usize) (scc_id : Std.U32) (tarjan_stack : Slice Std.Usize)
   (tarjan_top : Std.Usize) (on_stack : Slice Bool) (node_scc : Slice Std.U32)
@@ -1684,7 +1734,7 @@ def cert.pop_scc
   ok ((tarjan_top1, members_len1), on_stack1, node_scc1, scc_members1)
 
 /-- [rime_canon::cert::tarjan_multi_root_core]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 914:12-958:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 944:12-988:13 -/
 @[rust_loop_body]
 def cert.tarjan_multi_root_core_loop0_loop0.body
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -1800,7 +1850,7 @@ def cert.tarjan_multi_root_core_loop0_loop0.body
       next_index, visited_edges, call_top))
 
 /-- [rime_canon::cert::tarjan_multi_root_core]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 914:12-958:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 944:12-988:13 -/
 @[rust_loop]
 def cert.tarjan_multi_root_core_loop0_loop0
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -1828,7 +1878,7 @@ def cert.tarjan_multi_root_core_loop0_loop0
       visited_edges, call_top)
 
 /-- [rime_canon::cert::tarjan_multi_root_core]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 900:4-960:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 930:4-990:5 -/
 @[rust_loop_body]
 def cert.tarjan_multi_root_core_loop0.body
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -1885,7 +1935,7 @@ def cert.tarjan_multi_root_core_loop0.body
       visited_edges))
 
 /-- [rime_canon::cert::tarjan_multi_root_core]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 900:4-960:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 930:4-990:5 -/
 @[rust_loop]
 def cert.tarjan_multi_root_core_loop0
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -1914,7 +1964,7 @@ def cert.tarjan_multi_root_core_loop0
       visited_edges, call_top, ri)
 
 /-- [rime_canon::cert::tarjan_multi_root_core]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 878:0-963:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 908:0-993:1 -/
 def cert.tarjan_multi_root_core
   (g : cert.GraphView) (roots : Slice Std.Usize) (index : Slice Std.U32)
   (lowlink : Slice Std.U32) (on_stack : Slice Bool)
@@ -1939,7 +1989,7 @@ def cert.tarjan_multi_root_core
     node_scc1)
 
 /-- [rime_canon::cert::tarjan_of]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 974:0-1009:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1004:0-1039:1 -/
 def cert.tarjan_of
   (g : cert.GraphView) (roots : Slice Std.Usize) :
   Result cert.TarjanResult
@@ -1984,7 +2034,7 @@ def cert.tarjan_of
     }
 
 /-- [rime_canon::cert::tarjan_reachable]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 967:0-969:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 997:0-999:1
     Visibility: public -/
 def cert.tarjan_reachable
   (g : cert.GraphView) (root : Std.Usize) : Result cert.TarjanResult := do
@@ -1992,7 +2042,7 @@ def cert.tarjan_reachable
   cert.tarjan_of g s
 
 /-- [rime_canon::cert::has_self_loop]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1016:4-1019:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1046:4-1049:5 -/
 @[rust_loop_body]
 def cert.has_self_loop_loop.body
   (s : Slice Std.U32) (u : Std.Usize) («end» : Std.Usize) (found : Bool)
@@ -2011,7 +2061,7 @@ def cert.has_self_loop_loop.body
     else ok (done found)
 
 /-- [rime_canon::cert::has_self_loop]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1016:4-1019:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1046:4-1049:5 -/
 @[rust_loop]
 def cert.has_self_loop_loop
   (s : Slice Std.U32) (u : Std.Usize) («end» : Std.Usize) (found : Bool)
@@ -2023,14 +2073,14 @@ def cert.has_self_loop_loop
     (found, ei)
 
 /-- [rime_canon::cert::has_self_loop]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1012:0-1021:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1042:0-1051:1 -/
 def cert.has_self_loop (g : cert.GraphView) (u : Std.Usize) : Result Bool := do
   let «end» ← Slice.index_usize g.edge_ends u
   let ei ← Slice.index_usize g.edge_starts u
   cert.has_self_loop_loop g.edges u «end» false ei
 
 /-- [rime_canon::cert::reaches_cyclic_child]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1036:8-1039:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1066:8-1069:9 -/
 @[rust_loop_body]
 def cert.reaches_cyclic_child_loop0_loop0.body
   (s : Slice Std.U32) (node_scc : Slice Std.U32)
@@ -2053,7 +2103,7 @@ def cert.reaches_cyclic_child_loop0_loop0.body
     else ok (done found)
 
 /-- [rime_canon::cert::reaches_cyclic_child]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1036:8-1039:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1066:8-1069:9 -/
 @[rust_loop]
 def cert.reaches_cyclic_child_loop0_loop0
   (s : Slice Std.U32) (node_scc : Slice Std.U32)
@@ -2067,7 +2117,7 @@ def cert.reaches_cyclic_child_loop0_loop0
     (found, ei)
 
 /-- [rime_canon::cert::reaches_cyclic_child]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1032:4-1041:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1062:4-1071:5 -/
 @[rust_loop_body]
 def cert.reaches_cyclic_child_loop0.body
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -2092,7 +2142,7 @@ def cert.reaches_cyclic_child_loop0.body
     else ok (done found)
 
 /-- [rime_canon::cert::reaches_cyclic_child]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1032:4-1041:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1062:4-1071:5 -/
 @[rust_loop]
 def cert.reaches_cyclic_child_loop0
   (s : Slice Std.Usize) (s1 : Slice Std.Usize) (s2 : Slice Std.U32)
@@ -2106,7 +2156,7 @@ def cert.reaches_cyclic_child_loop0
     (found, mi)
 
 /-- [rime_canon::cert::reaches_cyclic_child]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1024:0-1043:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1054:0-1073:1 -/
 @[reducible]
 def cert.reaches_cyclic_child
   (g : cert.GraphView) (members : Slice Std.Usize) (node_scc : Slice Std.U32)
@@ -2117,7 +2167,7 @@ def cert.reaches_cyclic_child
     node_scc scc_reaches_cycle false 0#usize
 
 /-- [rime_canon::cert::compute_reaches_cycle_core]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1055:4-1063:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1085:4-1093:5 -/
 @[rust_loop_body]
 def cert.compute_reaches_cycle_core_loop.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2190,7 +2240,7 @@ def cert.compute_reaches_cycle_core_loop.body
   else ok (done scc_reaches_cycle)
 
 /-- [rime_canon::cert::compute_reaches_cycle_core]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1055:4-1063:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1085:4-1093:5 -/
 @[rust_loop]
 def cert.compute_reaches_cycle_core_loop
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2207,7 +2257,7 @@ def cert.compute_reaches_cycle_core_loop
     (scc_reaches_cycle, scc_id)
 
 /-- [rime_canon::cert::compute_reaches_cycle_core]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1046:0-1064:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1076:0-1094:1 -/
 @[reducible]
 def cert.compute_reaches_cycle_core
   (g : cert.GraphView) (scc_count : Std.Usize) (scc_offsets : Slice Std.Usize)
@@ -2220,7 +2270,7 @@ def cert.compute_reaches_cycle_core
     scc_members node_scc scc_reaches_cycle 0#usize
 
 /-- [rime_canon::cert::reaches_cycle_of]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1067:0-1079:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1097:0-1109:1 -/
 def cert.reaches_cycle_of
   (g : cert.GraphView) (tarjan : cert.TarjanResult) :
   Result (alloc.vec.Vec Bool)
@@ -2236,7 +2286,7 @@ def cert.reaches_cycle_of
   ok (deref_mut_back s4)
 
 /-- [rime_canon::cert::visit_cyclic]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1196:0-1239:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1226:0-1269:1 -/
 def cert.visit_cyclic
   (g : cert.GraphView) (u : Std.Usize) (node_scc : Slice Std.U32)
   (scc_reaches_cycle : Slice Bool) (dag_hashes : Slice (Array Std.U8 32#usize))
@@ -2282,7 +2332,7 @@ def cert.visit_cyclic
       sort_comparisons, unordered_cyclic_tie)
 
 /-- [rime_canon::cert::cyclic_preorder]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1140:12-1186:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1170:12-1216:13 -/
 @[rust_loop_body]
 def cert.cyclic_preorder_loop0_loop0.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2406,7 +2456,7 @@ def cert.cyclic_preorder_loop0_loop0.body
       order_len, call_top))
 
 /-- [rime_canon::cert::cyclic_preorder]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1140:12-1186:13 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1170:12-1216:13 -/
 @[rust_loop]
 def cert.cyclic_preorder_loop0_loop0
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2444,7 +2494,7 @@ def cert.cyclic_preorder_loop0_loop0
       call_top)
 
 /-- [rime_canon::cert::cyclic_preorder]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1113:4-1188:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1143:4-1218:5 -/
 @[rust_loop_body]
 def cert.cyclic_preorder_loop0.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2535,7 +2585,7 @@ def cert.cyclic_preorder_loop0.body
       unordered_cyclic_tie))
 
 /-- [rime_canon::cert::cyclic_preorder]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1113:4-1188:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1143:4-1218:5 -/
 @[rust_loop]
 def cert.cyclic_preorder_loop0
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2573,7 +2623,7 @@ def cert.cyclic_preorder_loop0
       call_top, ri)
 
 /-- [rime_canon::cert::cyclic_preorder]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1089:0-1190:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1119:0-1220:1 -/
 @[reducible]
 def cert.cyclic_preorder
   (g : cert.GraphView) (roots : Slice Std.Usize) (node_scc : Slice Std.U32)
@@ -2600,7 +2650,7 @@ def cert.cyclic_preorder
     0#usize 0#usize
 
 /-- [rime_canon::cert::write_child_hashes]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1392:4-1396:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1422:4-1426:5 -/
 @[rust_loop_body]
 def cert.write_child_hashes_loop.body
   (children : Slice Std.U32) («to» : Std.Usize)
@@ -2621,7 +2671,7 @@ def cert.write_child_hashes_loop.body
   else ok (done (w, work_edges))
 
 /-- [rime_canon::cert::write_child_hashes]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1392:4-1396:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1422:4-1426:5 -/
 @[rust_loop]
 def cert.write_child_hashes_loop
   (w : framing.DigestWriter) (children : Slice Std.U32) («to» : Std.Usize)
@@ -2635,7 +2685,7 @@ def cert.write_child_hashes_loop
     (w, work_edges, ci)
 
 /-- [rime_canon::cert::write_child_hashes]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1383:0-1397:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1413:0-1427:1 -/
 @[reducible]
 def cert.write_child_hashes
   (w : framing.DigestWriter) (children : Slice Std.U32) («from» : Std.Usize)
@@ -2646,7 +2696,7 @@ def cert.write_child_hashes
   cert.write_child_hashes_loop w children «to» dag_hashes work_edges «from»
 
 /-- [rime_canon::cert::hash_acyclic]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1244:0-1288:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1274:0-1318:1 -/
 def cert.hash_acyclic
   (g : cert.GraphView) (u : Std.Usize) (node_scc : Slice Std.U32)
   (scc_reaches_cycle : Slice Bool) (dag_hashes : Slice (Array Std.U8 32#usize))
@@ -2714,7 +2764,7 @@ def framing.DigestWriter.write_u32
   ok { hasher := h1, bytes_written := i }
 
 /-- [rime_canon::cert::write_document_children]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1415:4-1426:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1445:4-1456:5 -/
 @[rust_loop_body]
 def cert.write_document_children_loop.body
   (children : Slice Std.U32) («to» : Std.Usize) (node_scc : Slice Std.U32)
@@ -2749,7 +2799,7 @@ def cert.write_document_children_loop.body
   else ok (done (w, work_edges))
 
 /-- [rime_canon::cert::write_document_children]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1415:4-1426:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1445:4-1456:5 -/
 @[rust_loop]
 def cert.write_document_children_loop
   (w : framing.DigestWriter) (children : Slice Std.U32) («to» : Std.Usize)
@@ -2765,7 +2815,7 @@ def cert.write_document_children_loop
     (w, work_edges, ci)
 
 /-- [rime_canon::cert::write_document_children]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1402:0-1427:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1432:0-1457:1 -/
 def cert.write_document_children
   (w : framing.DigestWriter) (children : Slice Std.U32) («from» : Std.Usize)
   («to» : Std.Usize) (node_scc : Slice Std.U32)
@@ -2780,7 +2830,7 @@ def cert.write_document_children
     scc_reaches_cycle local_ord dag_hashes work_edges «from»
 
 /-- [rime_canon::cert::write_document]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1337:4-1370:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1367:4-1400:5 -/
 @[rust_loop_body]
 def cert.write_document_loop.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -2826,7 +2876,7 @@ def cert.write_document_loop.body
   else ok (done (w, work_nodes, work_edges))
 
 /-- [rime_canon::cert::write_document]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1337:4-1370:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1367:4-1400:5 -/
 @[rust_loop]
 def cert.write_document_loop
   (w : framing.DigestWriter) (s : Slice Std.U8) (s1 : Slice Std.Usize)
@@ -2845,7 +2895,7 @@ def cert.write_document_loop
     (w, work_nodes, work_edges, ord)
 
 /-- [rime_canon::cert::write_document]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1324:0-1371:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1354:0-1401:1 -/
 @[reducible]
 def cert.write_document
   (w : framing.DigestWriter) (g : cert.GraphView) (order : Slice Std.Usize)
@@ -2861,7 +2911,7 @@ def cert.write_document
     0#usize
 
 /-- [rime_canon::cert::document_digest]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1293:0-1319:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1323:0-1349:1 -/
 def cert.document_digest
   (g : cert.GraphView) (order : Slice Std.Usize)
   (cached_unordered : Slice (alloc.vec.Vec Std.U32)) (node_scc : Slice Std.U32)
@@ -2881,7 +2931,7 @@ def cert.document_digest
   ok (p, work_nodes1, work_edges1)
 
 /-- [rime_canon::cert::cyclic_root_digest]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1375:0-1380:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1405:0-1410:1 -/
 def cert.cyclic_root_digest
   (cyc_doc_digest : Array Std.U8 32#usize) (ordinal : Std.U32) :
   Result ((Array Std.U8 32#usize) × Std.U64)
@@ -2892,7 +2942,7 @@ def cert.cyclic_root_digest
   framing.DigestWriter.finalize w2
 
 /-- [rime_canon::cert::first_root_past]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1446:4-1451:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1476:4-1481:5 -/
 @[rust_loop_body]
 def cert.first_root_past_loop.body
   (roots : Slice Std.Usize) (n : Std.Usize) (past : Option Std.Usize)
@@ -2915,7 +2965,7 @@ def cert.first_root_past_loop.body
   else ok (done past)
 
 /-- [rime_canon::cert::first_root_past]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1446:4-1451:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1476:4-1481:5 -/
 @[rust_loop]
 def cert.first_root_past_loop
   (roots : Slice Std.Usize) (n : Std.Usize) (past : Option Std.Usize)
@@ -2927,14 +2977,14 @@ def cert.first_root_past_loop
     (past, ri)
 
 /-- [rime_canon::cert::first_root_past]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1443:0-1453:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1473:0-1483:1 -/
 @[reducible]
 def cert.first_root_past
   (roots : Slice Std.Usize) (n : Std.Usize) : Result (Option Std.Usize) := do
   cert.first_root_past_loop roots n none 0#usize
 
 /-- [rime_canon::cert::canonicalize_many]: loop body 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1501:4-1526:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1531:4-1556:5 -/
 @[rust_loop_body]
 def cert.canonicalize_many_loop0.body
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -3036,7 +3086,7 @@ def cert.canonicalize_many_loop0.body
       encoded_bytes, sort_comparisons, unordered_cyclic_tie))
 
 /-- [rime_canon::cert::canonicalize_many]: loop 0:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1501:4-1526:5 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1531:4-1556:5 -/
 @[rust_loop]
 def cert.canonicalize_many_loop0
   (s : Slice Std.U8) (s1 : Slice Std.Usize) (s2 : Slice Std.Usize)
@@ -3073,7 +3123,7 @@ def cert.canonicalize_many_loop0
       sort_comparisons, unordered_cyclic_tie, scc_id)
 
 /-- [rime_canon::cert::canonicalize_many]: loop body 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1531:8-1534:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1561:8-1564:9 -/
 @[rust_loop_body]
 def cert.canonicalize_many_loop1.body
   (roots : Slice Std.Usize)
@@ -3095,7 +3145,7 @@ def cert.canonicalize_many_loop1.body
   else ok (done digests)
 
 /-- [rime_canon::cert::canonicalize_many]: loop 1:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1531:8-1534:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1561:8-1564:9 -/
 @[rust_loop]
 def cert.canonicalize_many_loop1
   (roots : Slice Std.Usize)
@@ -3109,7 +3159,7 @@ def cert.canonicalize_many_loop1
     (digests, r_idx)
 
 /-- [rime_canon::cert::canonicalize_many]: loop body 2:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1579:8-1590:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1609:8-1620:9 -/
 @[rust_loop_body]
 def cert.canonicalize_many_loop2.body
   (roots : Slice Std.Usize) (v : alloc.vec.Vec Std.U32)
@@ -3155,7 +3205,7 @@ def cert.canonicalize_many_loop2.body
   else ok (done (encoded_bytes, digests))
 
 /-- [rime_canon::cert::canonicalize_many]: loop 2:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1579:8-1590:9 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1609:8-1620:9 -/
 @[rust_loop]
 def cert.canonicalize_many_loop2
   (roots : Slice Std.Usize) (v : alloc.vec.Vec Std.U32)
@@ -3173,7 +3223,7 @@ def cert.canonicalize_many_loop2
     (encoded_bytes, digests, r_idx)
 
 /-- [rime_canon::cert::canonicalize_many]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1456:0-1605:1 -/
+    Source: 'crates/rime-canon/src/cert.rs', lines 1486:0-1635:1 -/
 def cert.canonicalize_many
   (g : cert.GraphView) (roots : Slice Std.Usize) :
   Result (core.result.Result cert.BatchCanonResult graph.CanonError)
@@ -3337,7 +3387,7 @@ def cert.canonicalize_many
       ok (core.result.Result.Err (graph.CanonError.InvalidNode i n))
 
 /-- [rime_canon::cert::canonicalize_graph_many]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1435:0-1440:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 1465:0-1470:1
     Visibility: public -/
 def cert.canonicalize_graph_many
   (g : cert.GraphView) (roots : Slice Std.Usize) :
@@ -3351,7 +3401,7 @@ def cert.canonicalize_graph_many
 @[global_simps, irreducible] def graph.CANON_VERSION : Std.U32 := 4#u32
 
 /-- [rime_canon::cert::canonicalize_graph]:
-    Source: 'crates/rime-canon/src/cert.rs', lines 1608:0-1615:1
+    Source: 'crates/rime-canon/src/cert.rs', lines 1638:0-1645:1
     Visibility: public -/
 def cert.canonicalize_graph
   (g : cert.GraphView) (root : Std.Usize) :
