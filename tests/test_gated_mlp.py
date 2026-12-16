@@ -597,9 +597,9 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dty
     """A mixture scaling its rows by their routes' weights (`moe.ExpertMLP(scale_inputs=True)`) on an H100:
     its selector prices the pair by the walks of the operands its paired launch reads (`moe._streamed`),
     bf16 tokens through the gather table and the prologue scaling the rows it gathers, f32 ones gathered and
-    scaled ahead and read whole: each paired launch its trace runs is at the seconds the price walked for its
-    form (`paired_walks`: the fused pair's through its epilogue, the plain pair's), where it walked the
-    layer's tokens with their gather and no prologue either way (rows 16773, 16906)."""
+    scaled ahead and read whole: each paired launch its trace runs is at the seconds the price walked for it
+    (`paired_walks`' first, the fused pair's through its epilogue; its second the projections apart), where
+    it walked the layer's tokens with their gather and no prologue either way (rows 16773, 16906)."""
     from dew.nn import gated_mlp, moe
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -623,21 +623,19 @@ def test_a_scaled_mixtures_price_walks_the_paired_launch_its_rows_run(tokens_dty
         walks = gated_mlp.paired_walks(gated_mlp.grouped_case(rows, kernels, None, ("swiglu", None),
                                                               gather=gather, prologue=prologue))
         target = generation.gpu_target()
-    assert walks is not None
-    walked = dict(zip(("fused", "plain"), walks, strict=True))
+    assert walks is not None and walks[1] is not None
     pairs = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
              and each.arguments.arguments.get("paired") is not None]
     assert pairs and {(each.arguments.arguments.get("gather") is None,
                        _hookless(each.arguments.arguments["hooks"].prologue)) for each in pairs} == {
         (gather is None, prologue is None)}, pairs
-    # Each launch's seconds the walk of its own form: an epilogue forming the gated product, or none.
+    # Each paired launch's seconds the walk of the form its call executes (the fused pair's).
     ran = set()
     for each in pairs:
         op = each.op
         assert isinstance(op, grouped_matmul.MosaicGmm)
-        form = "plain" if _hookless(each.arguments.arguments["hooks"].epilogue) else "fused"
-        ran.add((form, op.derived_seconds(each.arguments, target)))
-    assert ran and all(walked[form] == seconds for form, seconds in ran), (ran, walked)
+        ran.add(op.derived_seconds(each.arguments, target))
+    assert ran == {walks[0]}, (ran, walks)
 
 
 @lowers("sm90")
