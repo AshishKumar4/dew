@@ -307,6 +307,44 @@ def test_a_trace_kept_past_its_steps_release_holds_none_of_its_executables():
     assert (held(), np.array_equal(np.asarray(kept.lower().compile()(x)), stepped)) == (0, True)
 
 
+def test_a_fit_lets_go_its_objective_and_the_executables_its_programs_compiled():
+    """A fit's objective goes with its trainer, and with it every executable its own programs compiled
+    (`Objective.program`, a cache of the objective's own): its draw (`Objective.initializer`) reaches its
+    start's program inside a JIT's argument tree, whose structure keys caches outliving the fit (JAX's own;
+    a kept start's programs, `dew.training.distributed.StartBuild.programs`), so the draw holds the
+    objective weakly, where its bound method kept a released objective's evaluation and loss reduction
+    executables alive."""
+    import collections
+    import gc
+    import weakref
+
+    import optax
+    from jax.extend.backend import get_backend
+
+    from dew.data.dataset import Loader
+    from dew.training import Trainer
+
+    def live() -> collections.Counter:
+        gc.collect()
+        return collections.Counter(executable.hlo_modules()[0].name
+                                   for executable in get_backend().live_executables())
+
+    rows = {"text": np.random.default_rng(0).integers(0, 8, size=(8, 17)).astype(np.int32)}
+    data = Loader(train=lambda partition: iter([rows] * 4), val=lambda partition: iter([rows]), records=None,
+                  batch=8)
+    before = live()
+    objective = LMObjective(tiny(max_seq_len=16), 16)
+    Trainer(objective, optax.sgd(1e-2), key=jax.random.key(0)).fit(data, steps=2, log_every=1, eval_every=1)
+    # The executables of the objective's own programs, by their modules' names.
+    names = {f"jit_{program.function.__name__}" for _, program in objective._program_cache[1].values()}
+    compiled = live()
+    assert names and all(compiled[name] > before[name] for name in names), (names, compiled)
+    gone = weakref.ref(objective)
+    del objective
+    after = live()
+    assert (gone(), {name: after[name] - before[name] for name in names}) == (None, dict.fromkeys(names, 0))
+
+
 @pytest.mark.parametrize("branch", ["none", "taken", "another_platforms"])
 def test_a_program_calls_the_host_wherever_a_branch_of_it_does(branch):
     """A program calls the host (`dew.nn.programs.calls_the_host`, which keeps a step's trace from being
