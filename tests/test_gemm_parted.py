@@ -13,9 +13,10 @@ from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
-from dew.nn.kernels.templates.gemm.hooks import Hooks, Parted
+from dew.nn.kernels.templates.gemm.hooks import Hooks, Parted, held_tiles
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.kernels.templates.product import declared
+from dew.nn.programs import held_bytes
 
 pytestmark = pytest.mark.kernel
 
@@ -205,6 +206,22 @@ def test_a_parted_kernel_gradient_stored_through_an_epilogue_of_its_extent_holds
         assert _ranged(launched) == expected, (_ranged(launched), expected)
         assert_as_exact(dew, jax.jit(plain), draw, f"a divided kernel gradient on {kernel}", seeds=SEEDS,
                         truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
+def test_eight_ranges_summed_each_read_at_its_first_use_hold_three_tiles():
+    """`hooks.held_tiles`, `programs.held_bytes` of a prologue's tiles with its side tiles read at their first
+    use (`delayed`): eight ranges summed hold three tiles at once (the sum so far, the next range and its
+    widened value), where read from the start all eight are held beside the first one widened; a prologue
+    returning a side tile as it is (one range of two) holds that one, loaded as its output is read."""
+    tiles = (jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),) * 8
+    jaxpr = jax.make_jaxpr(stream_sum)(*tiles).jaxpr
+
+    def tiled(var):
+        return int(var.aval.shape == tiles[0].shape)
+
+    late = held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:], weight=tiled)
+    assert (held_tiles(stream_sum, tiles), late, held_bytes(jaxpr, jaxpr.eqns, weight=tiled)) == (3, 3, 9)
+    assert held_tiles(lambda first, side: side, tiles[:2]) == 1
 
 
 GATHERED = {"one bank": (8, (8,), True), "ragged banks": (200, SIZES, False)}
