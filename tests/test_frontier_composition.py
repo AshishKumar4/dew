@@ -331,7 +331,14 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     forward = [call for call in launches if "forward" in call.name]
     backward = [call for call in launches if "forward" not in call.name]
     bits = ((4, keys // 32 + 1, keys), "i32")
-    padded = read_operations(lowered, lambda op: typed(op.results)[0] if op.name == "stablehlo.pad" else None)
+
+    def grown(operation):
+        # What a pad grows its operand to, where it grows it.
+        if operation.name != "stablehlo.pad" or typed(operation.operands)[0] == typed(operation.results)[0]:
+            return None
+        return typed(operation.results)[0]
+
+    padded = read_operations(lowered, grown)
     unread = [call.name for call in launches if bits not in call.signature[0]]
     bounded = [(call.name, shape) for call in launches for shape, kind in call.signature[0]
                if kind == "i32" and RUNS in shape]
