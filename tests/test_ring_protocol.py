@@ -557,8 +557,8 @@ def scaled_walk(stages: int, span: int, tiles: tuple, ragged: bool = False, colu
     with generation.assumed("sm100"):
         kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                                grid_names=("programs",), consumers=1, interpret=False, name="scaled_model")
-        # A ragged span's box read past the last step (`mosaic_sm100.spanned_scales`).
-        split = (steps + (span - 1 if ragged else 0),)
+        # Spanned, each step its own axis (`mosaic_sm100.spanned_scales`), a ragged span's read past the last.
+        split = (steps,) if span == 1 else (steps + (span - 1 if ragged else 0), 1)
         codes = (jax.ShapeDtypeStruct((rows, steps * 128), jnp.float8_e4m3fn) for rows in (128, columns))
         scales = (jax.ShapeDtypeStruct((each, *split, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
                   for each in (1, wide))

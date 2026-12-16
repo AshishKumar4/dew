@@ -987,7 +987,7 @@ class ScaleSpans(NamedTuple):
     """The steps a slot of each of a block-scaled tile's scale rings holds, by its ring's name: its rows'
     (`a_scales`) and its matrix's (`b_scales`). One statement its family carries (`Family.spanned`) from its
     tile to its rings' allocation and opening (`Family.streams`, `opened`), its scales' split and their
-    views (`mosaic_sm100.block_scale_views`). `ragged`: each walk's slots from its own
+    views (`mosaic_sm100.spanned_scales`, `block_scale_views`). `ragged`: each walk's slots from its own
     first step, its last one's span cut at its last step, their turns carried across the walks
     (`persistent.tiled`'s `spans`, `turns`): a kernel gradient's, whose groups' rows set where its walks
     start and how far as they run; else every walk is whole spans from its counter's (a product's)."""

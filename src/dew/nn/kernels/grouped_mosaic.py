@@ -1292,9 +1292,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         pin's or a pick's as a derived tile's."""
         from .templates.gemm import mosaic_gpu
 
-        step = mosaic_gpu.scale_step(config, self._operand_dtype(ba)) if self.BLOCK_SCALED else None
         return config.scale_span > 1 and mosaic_gpu.span_refusal(
-            config, self._spanned_steps(ba, config, target), step=step, ragged=self.RAGGED_SPANS) is not None
+            config, self._spanned_steps(ba, config, target), scaled=self.BLOCK_SCALED,
+            ragged=self.RAGGED_SPANS) is not None
 
     def _claimed_refuses(self, ba, config: tiling.Tiles, family: mosaic.Family) -> bool:
         """Whether a claimed tile (`Tiles.claimed`) is one the launch does not run: one of a launch claiming

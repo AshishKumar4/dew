@@ -499,10 +499,10 @@ class ScaleRing(CommittedRing):
         return self.tmem.shape[1] // columns if rows == SCALE_ROWS else self.tmem.shape[0] // rows
 
     def _step_tiles(self) -> tuple:
-        """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps, side by side along
-        its scales (`[tiles, span * step, 32, 16]`)."""
-        tiles, scales, *tile = self.smem.shape[1:]
-        return (tiles, scales // self.span, *tile)
+        """A step's tiles (`scale_tiles`' shape): spanned, one of a slot's `span` steps (`spanned_scales`'
+        `[tiles, span, step, 32, 16]`)."""
+        tiles, _, step, *tile = self.smem.shape[1:]
+        return (tiles, step, *tile)
 
     def load(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
         """`rings.Ring.load`; spanned, the ring's load of a slot's turn (`_placed`) at its first step: the
@@ -527,12 +527,12 @@ class ScaleRing(CommittedRing):
         return self._step(rings.opaque(held.slot), within)
 
     def _step(self, slot, within):
-        """A step's tiles of a spanned slot (`[tiles, span * step, 32, 16]`, each tile of rows' steps side by
-        side), each tile of rows' its own contiguous `[1, step, 32, 16]`: the one ref of a slot of one tile
-        of rows, else a tuple of them, each copied to its rows of the step's tensor memory apart
+        """A step's tiles of a spanned slot (`[tiles, span, step, 32, 16]`), each tile of rows' its own
+        contiguous `[1, step, 32, 16]` (tcgen05.cp reads a contiguous source alone): the one ref of a slot of
+        one tile of rows, else a tuple of them, each copied to its rows of the step's tensor memory apart
         (`Tcgen05Issuer.scaled_products`)."""
-        tiles, step = self.smem.shape[1], self._step_tiles()[1]
-        each = tuple(self.smem.at[slot, pl.ds(at, 1), pl.ds(within * step, step)] for at in range(tiles))
+        tiles = self.smem.shape[1]
+        each = tuple(self.smem.at[slot, at, pl.ds(within, 1)] for at in range(tiles))
         return each[0] if tiles == 1 else each
 
     def release(self, turn: rings.Turn) -> None:
@@ -573,39 +573,37 @@ class ScaleRing(CommittedRing):
         return self.tmem.at[pl.ds(pl.multiple_of(slot * (rows // slots), SCALE_ROWS), rows // slots), :]
 
 
-def spanned_scales(scales: tuple, spans: mosaic.ScaleSpans, step: int) -> tuple:
+def spanned_scales(scales: tuple, spans: mosaic.ScaleSpans, step: int, *, past: bool = False) -> tuple:
     """Block scales in `scales_tiled`'s layout (`[..., rows / 128, tiles, 32, 16]`), the rows' and the
-    matrix's, as a ragged span's box reads them where no tensor copy's bounds read zeros past them (an
-    interpreted slice clamps): each stream of several steps a slot (`spans`) padded past its last scales by
-    its span's steps of `step` tiles less one, with its last tile (a box's at the last step reads none of
-    them); a span's box is otherwise the stream's scales as they lie (`block_scale_views`)."""
-    def padded(each, span: int):
+    matrix's, each stream of several steps a slot (`spans`, its family's `scale_spans`) with its tiles split
+    into steps of `step` tiles (`[rows / 128, steps, step, 32, 16]`), so a slot's span is one copy's box and
+    each tile of rows' step a contiguous view (`ScaleRing._step`, `block_scale_views`): a free reshape, the
+    depth whole steps (`mosaic_gpu.spanned_refused`), a matrix's groups and column tiles one axis, so a copy
+    strides five dimensions at most (an NVFP4 matrix's six refused). `past`: a ragged span's box read past
+    the last step padded with it, where no tensor copy's bounds read zeros there (an interpreted slice
+    clamps)."""
+    def split(each, span: int):
         if span == 1:
             return each
-        padding = [(0, 0)] * (each.ndim - 3) + [(0, (span - 1) * step)] + [(0, 0)] * 2
-        return jnp.pad(each, padding, mode='edge')
+        stepped = each.reshape(-1, each.shape[-3] // step, step, *SCALE_TILE)
+        if not past:
+            return stepped
+        return jnp.pad(stepped, [(0, 0), (0, span - 1)] + [(0, 0)] * 3, mode='edge')
 
     streams = (spans.a_scales, spans.b_scales)
-    return tuple(padded(each, span) for each, span in zip(scales, streams, strict=True))
+    return tuple(split(each, span) for each, span in zip(scales, streams, strict=True))
 
 
 def scale_spans(steps: int, *, whole: bool = True) -> tuple[int, ...]:
     """The scale spans a walk of `steps` steps a tile takes (`Tiles.scale_span`), widest first, its span axis
-    at most a tensor map box's (`copies.BOX_ELEMENTS`: a slot's box `[1, span * step, 32, 16]`,
-    `span_boxed`), the launch's resources bounding it further (`grouped_mosaic._Mosaic._spanned`): each a
+    at most a tensor map box's (`copies.BOX_ELEMENTS`: a slot's box `[1, span, step, 32, 16]`,
+    `spanned_scales`), the launch's resources bounding it further (`grouped_mosaic._Mosaic._spanned`): each a
     whole divisor of its steps, so no slot holds two walks' steps (`whole`); or, its walks' slots ragged
     (`mosaic.ScaleSpans.ragged`), none needing to divide them, the powers of two up to the widest."""
     widest = min(steps, copies.BOX_ELEMENTS)
     if not whole:
         return tuple(1 << power for power in range(widest.bit_length() - 1, -1, -1))
     return tuple(span for span in range(widest, 0, -1) if steps % span == 0)
-
-
-def span_boxed(span: int, step: int) -> bool:
-    """Whether a slot of `span` steps of `step` scale tiles each, side by side along its scales, is one
-    tensor map box (`copies.BOX_ELEMENTS` along an axis): the rule its allocation and its launch's
-    refusal (`mosaic_gpu.span_refusal`) read."""
-    return span * step <= copies.BOX_ELEMENTS
 
 
 def spanned_slots(stages: int, span: int) -> int:
@@ -633,21 +631,21 @@ class PairedScaleRing(ScaleRing, PairedRing):
 
 
 def block_scale_views(row_scales: Ref, matrix_scales: Ref, step: Callable[[jax.Array], jax.Array], *,
-                      spans: mosaic.ScaleSpans, tiles: int = 1, paired: bool = False) -> dict[str, tuple]:
+                      spans: mosaic.ScaleSpans, paired: bool = False) -> dict[str, tuple]:
     """A block-scaled product's scale rings' views (`ScaleRing`'s, `PairedScaleRing`'s, by their names): its
     rows' and its matrix's scale tiles at the tile's (`row_scales`, `matrix_scales`, `scales_tiled`'s), a
-    step j's whole `tiles` of scales at `step(j)`, or, a stream of several steps a slot (`spans`, its
-    family's `scale_spans`), the slot's of the span holding it, side by side as they lie (its ring copying
-    them at the span's first step, `ScaleRing.load`; a ragged span's from its walk's own first step); a
-    pair's rows' split as its rows are (`rings.Paired`), each CTA its own 128-row tile's, its matrix's loaded
-    whole by each CTA."""
+    step j's whole tiles at `step(j)`, or, a stream of several steps a slot (`spans`, its family's
+    `scale_spans`, its scales split so: `spanned_scales`), the slot's of the span holding it (its ring
+    copying them at the span's first step, `ScaleRing.load`; a ragged span's from its walk's own first
+    step); a pair's rows' split as its rows are (`rings.Paired`), each CTA its own 128-row tile's, its
+    matrix's loaded whole by each CTA."""
     def at(span: int):
         if span == 1:
             return lambda j: (0, step(j), 0, 0)
         if spans.ragged:
             # The slot's span from its walk's own first step: the steps from step `j`'s slot's first.
-            return lambda j: (0, pl.ds(step(j - j % span) * tiles, span * tiles), 0, 0)
-        return lambda j: (0, step(j) // span, 0, 0)
+            return lambda j: (0, pl.ds(step(j - j % span), span), 0, 0, 0)
+        return lambda j: (0, step(j) // span, 0, 0, 0)
 
     rows = at(spans.a_scales)
     return {'a_scales': (row_scales, (lambda j: rings.Paired(rows(j), 0)) if paired else rows),
@@ -1091,16 +1089,13 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
                    for name, (shape, dtype) in blocks.items()}
         # A block-scale stream's steps each pair with the tensor memory their products read them from
         # (`scale_memory`), a pair's allocated over both CTAs, as its product reads it; its `scale_spans`
-        # steps a shared-memory slot side by side (`ScaleRing.span`), its slots `spanned_slots`.
+        # steps a shared-memory slot (`ScaleRing.span`), its slots `spanned_slots`.
         for name, (shape, dtype) in blocks.items():
             if tuple(shape[-2:]) == SCALE_TILE:
                 if (span := self.scale_spans.at(name)) > 1:
                     tiles, step, *tile = shape
-                    if not span_boxed(span, step):
-                        raise ValueError(f"a span of {span} steps of {step} scale tiles is past a tensor map "
-                                         "box along its scales (`span_boxed`)")
-                    streams[name] = rings.ring((tiles, span * step, *tile), dtype,
-                                               spanned_slots(stages, span), released_by_products=True)
+                    streams[name] = rings.ring((tiles, span, step, *tile), dtype, spanned_slots(stages, span),
+                                               released_by_products=True)
                 streams[name]['tmem'] = plgpu.TMEM(scale_memory(shape, stages), dtype,
                                                    layout=plgpu.TMEMLayout.SCALES_LAYOUT,
                                                    collective=self.topology.paired)

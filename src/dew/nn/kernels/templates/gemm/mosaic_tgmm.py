@@ -76,7 +76,6 @@ from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     ranged_refs,
     ranged_refused,
     rewrites,
-    scale_step,
     spanned_mx_scales,
     spanned_refused,
     tgmm_prefetches,
@@ -245,7 +244,7 @@ def _layout_refused(tiles: Tiles, family: mosaic.Family, *, k_major: bool, prolo
     _mx_refused(mx_scales, tiles, family, transpose_rhs=k_major, plain=not exact_sums and not beside
                 and all(part is None for part in (prologue, step_scales, gather)))
     # Its walks' slots each its own (`mosaic.ScaleSpans.ragged`): a group's whole steps from its first.
-    spanned_refused(tiles, None, mx_scales, ranged[0].dtype, ragged=True)
+    spanned_refused(tiles, None, mx_scales, ragged=True)
 
 
 def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis: int, multiple: int,
@@ -897,8 +896,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
         views |= block_scale_views(
             mx_gmems[0].at[pl.ds(depth.start // SCALE_ROWS, tiles.block_m // SCALE_ROWS)],
             mx_gmems[1].at[pl.ds(columns.start // SCALE_ROWS, width // SCALE_ROWS)],
-            lambda j: first // tiles.block_k + j, spans=family.scale_spans,
-            tiles=scale_step(tiles, lhs_gmem.dtype))
+            lambda j: first // tiles.block_k + j, spans=family.scale_spans)
     # A gathered range of the rows read at their table's entries as the rows are (`GatheredRange`).
     views = {**views,
              **{f'ring_{2 + position}': (side_gmems[i].ref, gathered_rows(
