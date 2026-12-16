@@ -335,9 +335,9 @@ def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_t
     their tokens after an initial addend (`Combined`: a mixture's routes onto its shared experts' output).
     Fused, its down projection takes no combine in its packed call: its rows are summed after it as an
     unfused down projection's are (`moe._combined_with`), on the routed sums' launch where its selector takes
-    it (`routed.ROUTED`), never as the portable gather of the routed rows; apart, the same. Each arm's
-    output and its gradients of the rows, gate, up and initial hold check 1 beside the other, from float64
-    truth over the bank's values: the initial its sum's first term in both."""
+    it (`routed.ROUTED`, its launch named here), never as the portable gather of the routed rows; apart, the
+    same. Each arm's output and its gradients of the rows, gate, up and initial hold check 1 beside the
+    other, from float64 truth over the bank's values: the initial its sum's first term in both."""
     from dew.nn import moe
     from dew.nn.kernels.combined import Combined
 
@@ -363,11 +363,12 @@ def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_t
     def arm(kernel):
         def run(*operands):
             grouped = "mosaic" if kernel == "fused" else "xla"
-            with generation.chosen(gated_mlp=kernel, grouped_matmul=grouped), generation.routes() as routes:
+            with (generation.chosen(gated_mlp=kernel, grouped_matmul=grouped, routed_sum="pallas"),
+                  generation.routes() as routes):
                 out = with_gradients(gated)(*operands)
-            taken = {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP}
-            assert taken == {kernel}, taken
-            assert any(route.choice == generation.Choice.ROUTED_SUM for route in routes), routes
+            choices = (generation.Choice.GATED_MLP, generation.Choice.ROUTED_SUM)
+            taken = {(route.choice, route.kernel) for route in routes if route.choice in choices}
+            assert taken == set(zip(choices, (kernel, "pallas"), strict=True)), taken
             return out
         return run
 
@@ -384,6 +385,32 @@ def test_a_gated_experts_combine_over_an_nvfp4_down_bank_sums_its_routes_after_t
             assert_as_exact(as_given(arm(first)), dew_path(arm(second)), draw,
                             f"gated experts' combine over an NVFP4 down bank, {first}", seeds=8,
                             truth_fn=with_gradients(truth))
+
+
+def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_under_a_recipe_its_bank_never_takes():
+    """Row 16680: a grouped gated expert MLP over a frozen NVFP4 down bank under a run's blockwise FP8 recipe
+    for its experts (128-wide blocks), its gate and up 192 deep, so whole blocks of none: the pair runs plain
+    and the down bank its own NVFP4 product, which no recipe takes (`moe._recipe_takes_experts`, as
+    `expert_projection` multiplies a packed bank), so the fused route takes the step, its down projection the
+    packed product of the pair's formed rows. Its 256 x 128 bank holds whole blocks, which the recipe's
+    shape test alone had read as the recipe's, refusing the fused route."""
+    from dew.nn import moe
+
+    groups, depth, hidden, width, rows = 4, 192, 256, 128, 512
+    bank, _ = nvfp4_bank(16680, groups, hidden, width)
+    sizes = jnp.full((groups,), rows // groups, jnp.int32)
+
+    def gated(x, gate, up):
+        return moe.gated_experts(x, gate, up, bank, sizes, jnp.bfloat16, "auto", None, "swiglu", None)
+
+    stack = jax.ShapeDtypeStruct((groups, depth, hidden), jnp.bfloat16)
+    recipe = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                      low_precision=LowPrecision(recipe="blockwise_fp8", roles=("experts",)))
+    with (generation.assumed("sm100"), generation.run_precision(recipe), generation.routes() as routes,
+          generation.chosen(gated_mlp="fused", grouped_matmul="mosaic")):
+        jax.eval_shape(gated, jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16), stack, stack)
+    taken = {route.kernel for route in routes if route.choice == generation.Choice.GATED_MLP}
+    assert taken == {"fused"}, routes
 
 
 def test_a_gated_experts_step_over_an_nvfp4_down_bank_runs_fused_as_exact_as_apart():
