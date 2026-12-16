@@ -370,7 +370,22 @@ def test_a_biased_wide_mlp_adds_its_interleaved_biases_in_its_epilogue_and_holds
           generation.routes() as routes):
         _biased_held_to_check_1(biased, stored, f"biased {form} wide swiglu mosaic on {generation_name}",
                                 up=up)
-    assert "mosaic" in {route.kernel for route in routes if route.choice == "grouped_matmul"}
+    # Every product the call names the template for runs it, the packed pullback's down product among them
+    # (row 16968: an A100's ran on XLA).
+    assert {route.kernel for route in routes if route.choice == "grouped_matmul"} == {"mosaic"}, routes
+
+
+def test_the_fused_mlps_own_template_naming_keeps_a_kernels_price_portable():
+    """The fused MLP names the template for its own launches where the call names none
+    (`gated_mlp._template_backend`), marking the naming its own so a caller's named kernel stays the caller's
+    (row 16968); the mark keys the trace alone, so a kernel priced within keeps its portable context
+    (`options.price_context`), its identity and lowering shared with the same kernel's outside."""
+    from dew.nn import gated_mlp
+    from dew.nn.kernels import options
+
+    with gated_mlp._template_backend():
+        assert gated_mlp._callers_products() is None
+        assert options.price_context() is not None
 
 
 def test_a_wide_mlp_takes_a_gate_and_up_whose_biases_round_differently():

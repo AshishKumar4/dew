@@ -15,6 +15,7 @@ The fused MLP runs where its selector (`GATED_MLP`) takes it: named (`generation
 """
 
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import math
@@ -29,6 +30,7 @@ from flax.linen.dtypes import canonicalize_dtype, promote_dtype
 from flax.typing import PrecisionLike
 from jax.ad_checkpoint import checkpoint_name
 
+from dew import _cache
 from dew.nn import activations, precision_values
 from dew.nn.copies import read_narrow
 from dew.nn.dense import _rounds_once
@@ -156,16 +158,19 @@ class GatedCase:
                 case = grouped_matmul.grouped_case(*call, product=product, whole=self.whole)
                 if (refused := _untaken(_route(case), "the wide gated product")) is not None:
                     return refused
-                # A packed SwiGLU's pullback is XLA's (`_packed_pull`): no launch of its down or gradients.
-                if not _packed_pull(self.unclamped_swiglu):
+                # A packed SwiGLU's pullback is XLA's (`_packed_pull`), and its down product XLA's but where
+                # the call names its products' kernel: then its down and the down's gradient that kernel's.
+                packed = _packed_pull(self.unclamped_swiglu)
+                if not packed or _callers_products() is not None:
                     if not (projections.launches(hidden, down, self.dtype, self.precision, whole=self.whole)
                             and (down_bias is None or gemm.epilogue_capable(
                                 hidden, down, out_dtype=self.dtype, precision=self.precision,
                                 epilogue=down_bias))):
                         return Refusal('wide_launched', "no launch of the template takes the down product, "
                                        "with its bias where it takes one")
-                    if (refused := _gradients_refusal(self.rows, hidden, 2 * gate.shape[-1], down.shape[-1],
-                                                      self.dtype, self.precision, whole=self.whole)):
+                    widths = (None if packed else 2 * gate.shape[-1], down.shape[-1])
+                    if (refused := _gradients_refusal(self.rows, hidden, *widths, self.dtype, self.precision,
+                                                      whole=self.whole)):
                         return refused
             except KernelRefused as error:
                 return error.first
@@ -175,13 +180,35 @@ class GatedCase:
         return None
 
 
+_BACKEND_NAMED: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("gated_mlp_backend_named", default=False))
+"""Whether the grouped products' kernel named here is `_template_backend`'s own, no caller's: a trace reads
+it (`_callers_products`), a kernel's price does not."""
+
+
+@contextlib.contextmanager
 def _template_backend():
     """A fused MLP composes Mosaic launches, its children's derivatives among them (`gemm.gemm`'s execution
     bound to the grouped selector, which a deferred pullback runs under): a bare product's measured fallback
     does not price the whole MLP (a GH200's dense down dW, an XLA cell, under the retained GH200 paired cell,
-    row 15167); an explicit product choice still controls both admission and execution."""
-    return (chosen(grouped_matmul="mosaic") if forced(Choice.GROUPED_MATMUL) is None
-            else contextlib.nullcontext())
+    row 15167); an explicit product choice still controls both admission and execution, and stays the
+    caller's within (`_callers_products`)."""
+    if forced(Choice.GROUPED_MATMUL) is not None:
+        yield
+        return
+    token = _BACKEND_NAMED.set(True)
+    try:
+        with chosen(grouped_matmul="mosaic"):
+            yield
+    finally:
+        _BACKEND_NAMED.reset(token)
+
+
+def _callers_products() -> str | None:
+    """The kernel the call names for its grouped products (`generation.chosen`), None where it names none:
+    the template `_template_backend` names for the fused MLP's own launches is no caller's (row 16968: an
+    A100's packed SwiGLU ran its down product on XLA under a call naming the template)."""
+    return None if _BACKEND_NAMED.get() else forced(Choice.GROUPED_MATMUL)
 
 
 def _packed_pull(unclamped_swiglu: bool) -> bool:
@@ -374,20 +401,21 @@ def _untaken(route: Route, what: str) -> Refusal | None:
     return Refusal('launched', f"the GEMM selector prefers {route.kernel} for {what} here")
 
 
-def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int,
+def _gradients_refusal(rows: jax.ShapeDtypeStruct, hidden: jax.ShapeDtypeStruct, gate_width: int | None,
                        down_width: int, dtype: jnp.dtype, precision: PrecisionLike, *,
                        whole: bool) -> Refusal | None:
     """Why a dense fused MLP's kernel gradients do not run on the template its backend names
     (`_template_backend`, under which its backward runs too), None where they do: the gate and up
-    projections' (`rows` times their cotangent, `gate_width` wide) and the down projection's (`hidden` times
-    the output's), as the backward forms them (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on
-    mma.sync and no kernel gradient there, so it is not fused. A refusal raises, as the forwards' does."""
+    projections' (`rows` times their cotangent, `gate_width` wide; none where None, a packed pullback's,
+    XLA's) and the down projection's (`hidden` times the output's), as the backward forms them
+    (`gemm._gemm_t`). An H100's fp32 MLP takes its TF32 forwards on mma.sync and no kernel gradient there, so
+    it is not fused. A refusal raises, as the forwards' does."""
     from dew.nn.kernels import grouped_matmul
 
     product = declared(dtype, precision, outputs=(dtype,), operands=(dtype, dtype))
     sizes = jax.ShapeDtypeStruct((1,), jnp.int32)
-    for lhs, width, what in ((rows, gate_width, "the gate and up kernels' gradient"),
-                             (hidden, down_width, "the down kernel's gradient")):
+    gradients = (((rows, gate_width, "the gate and up kernels' gradient"),) if gate_width is not None else ())
+    for lhs, width, what in (*gradients, (hidden, down_width, "the down kernel's gradient")):
         call = grouped_matmul.tgmm_call(lhs, jax.ShapeDtypeStruct((lhs.shape[0], width), dtype), sizes,
                                         out_dtype=dtype, interpret=False, promoted=product.promoted,
                                         dense=True)
@@ -995,7 +1023,8 @@ def wide_products(rows: jax.Array, kernels: tuple[jax.Array, jax.Array, jax.Arra
                          interpret_on_cpu, forced(Choice.GROUPED_MATMUL))
         if packed_pull:
             hidden = _wide_packed_rule(spec, rows, combined, bias)
-            with chosen(grouped_matmul="xla"):
+            # Its down product XLA's beside the packed pullback, but where the call names the kernel.
+            with chosen(grouped_matmul=_callers_products() or "xla"):
                 out = gemm.gemm(named_gated_product(hidden), kernels[2], epilogue=down_bias, out_dtype=dtype,
                                 precision=precision, interpret_on_cpu=interpret_on_cpu)
         else:
