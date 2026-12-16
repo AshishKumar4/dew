@@ -81,17 +81,27 @@ def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_bo
             assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
 
 
-def earlier(state):
-    """`state`, a read's saved position, its balance's window position (`dew.data.ordering.Windowed`'s,
+def earlier(state: bytes) -> bytes:
+    """`state`, a read's saved position (JSON), its balance's window position (`dew.data.ordering.Windowed`'s,
     Grain's window shuffle's keys) as the balance's own iterator saved it before that cursor: where its
     parent stood at its window's start, its count and the rows given of it (a position inside a window, as
-    that iterator saved a window's end as the next one's start)."""
-    if isinstance(state, dict):
-        if set(state) == {"parent_window_start_state", "window_index", "pos_in_window"}:
-            return {"parent": state["parent_window_start_state"], "window": state["window_index"],
-                    "given": state["pos_in_window"]}
-        return {name: earlier(value) for name, value in state.items()}
-    return state
+    that iterator saved a window's end as the next one's start). Refused where it holds no such position."""
+    found = []
+
+    def converted(value):
+        if isinstance(value, dict):
+            if set(value) == {"parent_window_start_state", "window_index", "pos_in_window"}:
+                found.append(value)
+                return {"parent": value["parent_window_start_state"], "window": value["window_index"],
+                        "given": value["pos_in_window"]}
+            return {name: converted(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [converted(held) for held in value]
+        return value
+
+    made = json.dumps(converted(json.loads(state))).encode()
+    assert len(found) == 1, found
+    return made
 
 
 def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its_window_cursor():
