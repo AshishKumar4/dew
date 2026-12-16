@@ -147,13 +147,18 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     readers = [reader for var in (*outputs, *rest) for reader in index.readers.get(var, ())
                if reader not in places]
     sided = tuple(sides.values())
-    inputs = (*pullback.operands, *(side.value for side in sided))
+    # The equation's operands its span no longer reads (a rule's call around a pruned span hands it them):
+    # read by the region's equation, handed to its call, which reads none of them.
+    handed = set(pullback.operands)
+    unread = tuple(dict.fromkeys(var for var in jaxpr.eqns[place].invars
+                                 if isinstance(var, jcore.Var) and var not in handed))
+    inputs = (*pullback.operands, *unread, *(side.value for side in sided))
     # Written where its every input is made and before any reader of what it makes outside it.
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
     call = functools.partial(_call, pullback.kind, tuple(jaxpr.eqns[at] for at in chain), first, sided,
-                             outputs, tuple(place for _, place in pullback.rest), pullback.given)
+                             outputs, tuple(place for _, place in pullback.rest), pullback.given, len(unread))
     key = ("hooked", pullback.kind.hooked, index.structure(inputs, places, (*outputs, *rest)))
     return Written(places, inputs, (*outputs, *rest), at, call, key)
 
@@ -202,12 +207,13 @@ def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
 
 
 def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
-          outputs: Sequence[jcore.Var], kept: Sequence[int], given: Sequence[int], *values):
+          outputs: Sequence[jcore.Var], kept: Sequence[int], given: Sequence[int], unread: int, *values):
     """The span's pullback with its hook (`KernelGlue.hooked`): the hook the chain's equations bound over a
     tile of the result rounded to its own dtype as the program stores it, and of each side spread over it
     (`fusion.stages_bound`), its outputs `outputs` in their dtypes; then the span's other kept results. Over
     the arrays its span was bound over, each it no longer reads (`given`, `KernelGlue.read`) a zero of its
-    type: its body never read it, its hooked call takes its type alone (a reverse typed as its operand)."""
+    type: its body never read it, its hooked call takes its type alone (a reverse typed as its operand); the
+    `unread` operands its equation handed it after them, none read."""
     from jax._src import ad_util
 
     from dew.nn.kernels.templates.hooks import Hook, Side
@@ -223,7 +229,7 @@ def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, s
     arrays = [read[place] if place in read else ad_util.zeros_like_aval(aval)
               for place, aval in enumerate(kind.operands)]
     laid = Hook(hook, tuple(Side(value, side.dims)
-                            for value, side in zip(values[len(given):], sides, strict=True)))
+                            for value, side in zip(values[len(given) + unread:], sides, strict=True)))
     hooked, layout = kind.hooked, kind.layout
     if hooked is None or layout is None:
         raise ValueError("a hooked region's span states its call with a hook and its layout (`_pullback`)")
