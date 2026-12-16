@@ -360,7 +360,9 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
         mixed = Mesh(np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2), ("data", "tensor"),
                      axis_types=(AxisType.Auto, AxisType.Explicit))
         whole = NamedSharding(mixed, PartitionSpec())
-        with compiling_for("sm103", mixed):
+        # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
+        # alone, which names no device to lower for.
+        with compiling_for("sm103", mixed), jax.set_mesh(mixed):
             lowered = jax.jit(packed).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
                                               for arg in args)).lower()
     # Each launch's selection operand (its first) a replica's one batch row of the two.
