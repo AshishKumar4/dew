@@ -226,7 +226,7 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
         return self._given[start + order[index - start]]
 
 
-class Filled[Item](IndexedRows[Item]):
+class Filled(IndexedRows[Batch]):
     """`rows` in batches of `size`, the short last one filled out with repeats of its own rows as the read
     fills a short batch (`dew.data.dataset.FilledBatch`, `dew.batch.padded_rows`), so each batch the stages
     after the batch deliver holds `size` rows wherever they deliver it (`Delivered`). Where `marked`, the
@@ -241,7 +241,7 @@ class Filled[Item](IndexedRows[Item]):
     def __len__(self) -> int:
         return (self._whole + bool(self._tail)) * self._size
 
-    def record(self, index: int) -> Item | None:
+    def record(self, index: int) -> Batch | None:
         # A raw index past the rows' length reads the epoch it stands in, as its parent wraps them.
         epoch, local = divmod(index, len(self))
         batch, place = divmod(local, self._size)

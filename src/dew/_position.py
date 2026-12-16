@@ -161,15 +161,6 @@ def decode(position: bytes) -> Global | None:
                   shifts=tuple(int(shift) for shift in envelope.get("shifts", ())))
 
 
-def readable(position: bytes | None) -> Global | None:
-    """`position`, a run's under another data plan, where this Dew reads it (`read`): a relaxed restart
-    (`dew.training._fit.restarted`) carries what it states, and starts afresh from one it cannot."""
-    try:
-        return None if position is None else read(position)
-    except ValueError:
-        return None
-
-
 def read(position: bytes) -> Global:
     """The global position `position` holds, for a stream that resumes from
     one; a shard offset is refused, since there is no conversion."""

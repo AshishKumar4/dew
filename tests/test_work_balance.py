@@ -605,7 +605,7 @@ def test_an_elastic_ramped_balanced_read_drops_its_short_batch_before_its_batche
     records = [{"index": np.asarray(index), "length": np.asarray(length)}
                for index, length in enumerate(lengths)]
     for seed in range(6):
-        chain = (Pipeline(Memory(records)).filter(kept).map(texted)
+        chain = (Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
                  .batch(8, drop_remainder=True, balance=WorkBalance(steps=1)).shuffle(seed, window=3))
         train = ramped(compile(chain.elastic(), loading=READ), Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:

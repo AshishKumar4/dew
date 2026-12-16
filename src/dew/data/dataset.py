@@ -1825,8 +1825,7 @@ class PhasedStream(Cursored):
 
     def set_state(self, state: bytes) -> None:
         saved = _position.read(state)
-        # Staged whole and taken at once: the ends, the restarts' shifts and each phase's reader, opened
-        # afresh at its saved place, so a position refused leaves the run reading as it stood.
+        # Ends, shifts and readers staged and taken at once: a position refused leaves the run as it stood.
         ends, shifts = self._restored_ends(saved), saved.shifted
         staged: dict[int, GlobalReader] = {}
 
@@ -1845,8 +1844,7 @@ class PhasedStream(Cursored):
             reader.close()
         self._current = None
         self._ends, self._shifts, self._streams, self._records = ends, shifts, staged, saved.records
-        if self._tokens is None:
-            # Every phase of the step clock open, as the run opened them (`identity`).
+        if self._tokens is None:  # Every phase of the step clock open, as the run opened them.
             for index in range(len(self._open)):
                 self._stream(index)
         if self._staging is not None:
@@ -1857,9 +1855,8 @@ class PhasedStream(Cursored):
             self._staging.restored(earlier=saved.stages is None and phased)
 
     def _restored_ends(self, saved: _position.Global) -> list[int | None]:
-        """The ends a restore of `saved` reads its phases by: this run's on the step clock; on the committed-
-        token clock, those the saved run's commits reached and none past them, which this run reaches as it
-        reads, refused where its phases ended at other tokens."""
+        """The ends a restore of `saved` reads by: this run's on the step clock; on the token clock, those its
+        commits reached and none past them, refused where its phases ended at other tokens."""
         ends = list(self._ends)
         if self._tokens is None:
             return ends
@@ -1883,10 +1880,9 @@ class PhasedStream(Cursored):
 
     def _compared(self, saved: _position.Global, ends: Sequence[int | None], shifts: Mapping[int, int],
                   stream: Callable[[int], GlobalReader]) -> None:
-        """Refuse `saved` where this run's phases, ending at `ends` and opened past `shifts`, read otherwise
-        than the run that saved it: each phase's saved order and plan given to its own reader (`stream`),
-        which compares them as the version the plan records described its stages (`GlobalStream.set_state`,
-        `Plan.order_under`); a position with no plan by its orders as this Dew describes them."""
+        """Refuse `saved` where this run's phases, ending at `ends` and opened past `shifts`, read otherwise:
+        each phase's saved order and plan given to its own reader (`stream`, `GlobalStream.set_state`), a
+        position with no plan compared by its orders as this Dew describes them."""
         from dew.data.plan import same_order
 
         # A phase the run ended the one before at and read nothing of yet (a token schedule's, saved at the
@@ -1952,23 +1948,23 @@ class PhasedStream(Cursored):
                 if not steps:
                     break
             return self.placed(records, saved)
-        place = _position.readable(saved)
+        place = None if saved is None else _position.decode(saved)
         if place is None:
             return self.get_state()
         phase, records = min(len(place.completed), len(self._ends)), place.records
         for index in range(len(self._ends)):
             self._resolve(index, place.completed[index][1] if index < phase else None)
-        completed = tuple((self._stream(index).order, place.completed[index][1]) for index in range(phase))
         tokens = tuple(int(end) for end in self._tokens[:phase] if end is not None)
         shifts = tuple(place.shifted.get(index, 0) for index in range(phase))
+        opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
+        completed = tuple((self._order(index, opened), place.completed[index][1]) for index in range(phase))
         return _position.encode(_position.Global(
-            records=records, order=self._stream(phase).order, completed=completed, tokens=tokens,
-            origin=records - self._start(phase), shifts=shifts if any(shifts) else ()))
+            records=records, order=self._order(phase, opened), completed=completed, tokens=tokens,
+            origin=opened[phase], shifts=shifts if any(shifts) else ()))
 
     def skipped(self, state: bytes) -> int:
-        """The records before `state`, a batch ramp's count (`RampedStream.set_state`), of the batch its
-        phase's order reads it inside (`ramp`), which the ramp skips once its phase reopens at that batch's
-        start (`resumed`); none for a position of a phase this run has not, which `set_state` refuses."""
+        """The records before `state`, a batch ramp's count, of the batch its phase's order reads it inside
+        (`ramp`), skipped once its phase reopens there (`resumed`); none for a phase `set_state` refuses."""
         place = _position.read(state)
         phase = len(place.completed)
         if phase >= len(self.batches):
@@ -1993,19 +1989,28 @@ class PhasedStream(Cursored):
     def placed(self, records: int, saved: bytes | None = None) -> bytes:
         """This run's position on the step clock where its progress has read `records` records, the phase
         that reads the next opened at its own start, its order's reader shifted by the records the run had
-        read of it (`restarted`; a ramp's, `RampedStream.restarted`): at a phase's end, the next phase at its
-        start, so the phases after one the run read whole continue past all it read (`dew.data.compile`).
-        Each phase before it keeps the shift an earlier restart opened it past, as the run's position `saved`
-        states it where it is readable, else as this run holds it, so a phase after it continues what it
-        trained however often the run restarts."""
+        read of it (`restarted`; a ramp's, `RampedStream.restarted`), at a phase's end the next phase at its
+        start; each phase before it past the shift an earlier restart opened it past, as the run's position
+        `saved` states it, else as this run holds it, so each later phase continues what it trained."""
         phase = phase_at(self._ends, records)
-        place = _position.readable(saved)
+        place = None if saved is None else _position.decode(saved)
         held = self._shifts if place is None else place.shifted
         shifts = tuple(held.get(index, 0) for index in range(phase))
-        completed = tuple((self._stream(index).order, self._start(index + 1)) for index in range(phase))
+        opened = {**dict(enumerate(shifts)), phase: records - self._start(phase)}
+        completed = tuple((self._order(index, opened), self._start(index + 1)) for index in range(phase))
         return _position.encode(_position.Global(
-            records=records, order=self._stream(phase).order, completed=completed,
-            origin=records - self._start(phase), shifts=shifts if any(shifts) else ()))
+            records=records, order=self._order(phase, opened), completed=completed,
+            origin=opened[phase], shifts=shifts if any(shifts) else ()))
+
+    def _order(self, phase: int, shifts: Mapping[int, int]) -> str:
+        """Phase `phase`'s order where a restart opened the phases past `shifts` (`_opened`)."""
+        if all(shifts.get(index, 0) == self._shift(index) for index in range(phase + 1)):
+            return self._stream(phase).order
+        reader = self._opened(phase, self._ends, shifts)
+        try:
+            return reader.order
+        finally:
+            reader.close()
 
     def ending(self, state: bytes) -> bytes:
         """`state`, a position of this run on the committed-token clock, with the phase it stands in
