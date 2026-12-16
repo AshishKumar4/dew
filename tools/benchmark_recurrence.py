@@ -64,7 +64,8 @@ class Shape:
     """A model's recurrent layer at one row of `length` tokens: `kind` 'gdn' (a decay a head),
     'kda' (a decay a key dimension), 'ssd' (Mamba2's, `key_heads` its groups, `key_width` its state,
     `value_width` its head width), 'loglinear' (log-linear attention on Mamba2's backbone, its fields the
-    SSD's), 'lightning' (MiniMax's lightning attention: a decay a head, no delta rule, no write gate) or
+    SSD's), 'lightning' (MiniMax's lightning attention: a decay a head, no delta rule, no write gate),
+    'mamba3' (Mamba-3's SISO recurrence, its fields the SSD's: its state's key pairs turned a token) or
     'conv' (the short conv over the gated delta net's projection)."""
     kind: str
     key_heads: int
@@ -95,6 +96,9 @@ SHAPES = {
     # fla's LogLinearMamba2Config (Mamba2Config's defaults): hidden 2048, expand 2, heads of 64, state 128,
     # one group: 64 heads (row 1446).
     'log-linear-mamba2': Shape('loglinear', 1, 64, 128, 64),
+    # mamba_ssm's Mamba3 module defaults (modules/mamba3.py: d_state 128, expand 2, headdim 64, ngroups 1,
+    # rope_fraction 0.5, chunk_size 64, SISO) at Mamba2Config's hidden 2048: 64 heads (row 7940).
+    'mamba3-siso': Shape('mamba3', 1, 64, 128, 64),
     # tests/fixtures/hf/minimax-text-01/config.json: its lightning layers' 64 heads of 128 (M1's alike).
     'minimax-text-01-lightning': Shape('lightning', 64, 64, 128, 128),
     # Mamba-1 2.8B (mamba_ssm's mamba-2.8b: d_model 2560, expand 2, d_state 16): its selective scan over
@@ -107,6 +111,7 @@ ARMS = {'gdn': ('template', 'mosaic', 'hand', 'xla', 'fla', 'flashqla'),
         'kda': ('template', 'mosaic', 'hand', 'xla', 'fla'),
         'ssd': ('template', 'mosaic', 'hand', 'xla', 'mamba_ssm'), 'conv': ('hand', 'xla', 'native', 'fla'),
         'loglinear': ('template', 'mosaic', 'xla', 'fla'), 'lightning': ('template', 'mosaic', 'xla', 'fla'),
+        'mamba3': ('template', 'mosaic', 'xla'),
         'selective': ('template', 'mosaic', 'xla', 'mamba_ssm')}
 
 JAX_ARMS = ('template', 'mosaic', 'hand', 'xla', 'native')
@@ -123,7 +128,7 @@ def flops(shape: Shape) -> float:
     if shape.kind == 'conv':
         channels = 2 * shape.key_heads * shape.key_width + shape.value_heads * shape.value_width
         return model.conv_flops(lengths, channels, channels, shape.taps, groups=channels)
-    if shape.kind in ('ssd', 'lightning'):
+    if shape.kind in ('ssd', 'lightning', 'mamba3'):
         return model.ssd_flops(lengths, shape.value_heads, shape.key_width, shape.value_width)
     if shape.kind == 'selective':
         # Each channel a head of one value column: its state's write and read, `4 D N` a token.
@@ -156,6 +161,18 @@ def operands(shape: Shape, seed: int = 0) -> dict[str, np.ndarray]:
                 'A': -np.exp(rng.uniform(0.0, np.log(16.0), (channels, state))).astype(np.float32),
                 'B': normal(batch, length, state), 'C': normal(batch, length, state), 'D': normal(channels),
                 'dy': normal(batch, length, channels)}
+    if shape.kind == 'mamba3':
+        # A rank a token (SISO): `x` `[B, S, 1, H, P]`, `B` and `C` `[B, S, 1, G, N]`, the trapezoid's
+        # `lambda` in (0, 1) and the angles' rates in (-pi, pi) over half the state's pairs (`theta`).
+        heads, groups, state = shape.value_heads, shape.key_heads, shape.key_width
+        return {'x': normal(batch, length, 1, heads, shape.value_width),
+                'dt': np.log1p(np.exp(normal(batch, length, heads) - 2.0)),
+                'A': -np.exp(rng.uniform(0.0, np.log(16.0), heads)).astype(np.float32),
+                'B': normal(batch, length, 1, groups, state), 'C': normal(batch, length, 1, groups, state),
+                'lam': 1 / (1 + np.exp(-normal(batch, length, heads))),
+                'theta': np.pi * np.tanh(normal(batch, length, groups, state // 4)),
+                'dy': normal(batch, length, 1, heads, shape.value_width),
+                'dfinal': normal(batch, heads, shape.value_width, state)}
     if shape.kind == 'ssd':
         heads, groups = shape.value_heads, shape.key_heads
         return {'x': normal(batch, length, heads, shape.value_width),
@@ -235,7 +252,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
         inputs, cotangents = (x, taps), given['dy'].astype(bf16)
     else:
         builder = {'ssd': _ssd_parts, 'loglinear': _loglinear_parts, 'lightning': _lightning_parts,
-                   'selective': _selective_parts}.get(shape.kind, _gated_parts)
+                   'mamba3': _mamba3_parts, 'selective': _selective_parts}.get(shape.kind, _gated_parts)
         inputs, template, hands, refusals, cotangents = builder(shape, given)
 
         def xla(*args):
@@ -323,6 +340,27 @@ def _loglinear_parts(shape: Shape, given: dict) -> tuple:
         return (log_linear.log_linear_attention(q, k, v, g, scales, scale=1.0),)
 
     return inputs, template, {}, {}, (given['do'].astype(jnp.bfloat16),)
+
+
+def _mamba3_parts(shape: Shape, given: dict) -> tuple:
+    """A Mamba-3 shape's (`_ssd_parts`'s): its recurrence as its layer calls it (`mamba3.chunk_mamba3`, its
+    state's key pairs turned a token, `Hooks.turns`), `x`, `B` and `C` in bf16 and the rest fp32, its output
+    (fp32, as the call returns it) and final state differentiated. No kernel of its own beside the
+    template's, which the delta rule's selector routes it to on a GPU (`recurrence_chunk.GATED_DELTA`), and
+    on a TPU the TPU's Pallas scan (`recurrence_chunk.TPU_PORT`), its automatic route there (row 7940)."""
+    import jax.numpy as jnp
+
+    from dew.nn.mixers.mamba3 import chunk_mamba3
+
+    bf16 = jnp.bfloat16
+    inputs = (given['x'].astype(bf16), given['dt'], given['A'], given['B'].astype(bf16),
+              given['C'].astype(bf16), given['lam'], given['theta'])
+
+    def template(x, dt, A, B, C, lam, theta):
+        out, carried = chunk_mamba3(x, dt, A, B, C, lam, theta, chunk_size=shape.chunk)
+        return out, carried.state
+
+    return inputs, template, {}, {}, (given['dy'], given['dfinal'])
 
 
 def _lightning_parts(shape: Shape, given: dict) -> tuple:
