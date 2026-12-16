@@ -186,18 +186,17 @@ def collapsed_rms_normalized(streams, pre, scale, epsilon: float, dtype, scale_o
     dtype) and the read's `rms_normalized`. The fused kernel (`norm_swiglu.collapsed_rms_norm`) reads each
     stream once and writes the read beside its norm, its reverse forming the streams' and `pre`'s cotangents,
     the read's own joining the norm's, in its pass; XLA's collapse and norm are the portable path and the
-    oracle. `axes` are the read's logical axes; a mesh splitting the streams' own axis or their features
-    takes XLA's (`norm_swiglu.rms_kernel` reads the streams as a grouped norm's rows, their groups and
-    features whole). `activation` and `weight_first` as `stream_rms_normalized`'s."""
+    oracle. `axes` are the read's logical axes; the kernel runs wherever its map runs whole rows, a mesh
+    splitting the streams or their features among them (`norm_swiglu.collapsed_rms_kernel`). `activation`
+    and `weight_first` as `stream_rms_normalized`'s."""
     from .hyper_connections import collapse_by  # the streams' module reads this one's norms
     from .kernels import norm_swiglu
 
     if weight_first and scale_after_cast and scale is not None:
         raise ValueError("a weight folded into the inverse (weight_first) multiplies before any cast; "
                          "scale_after_cast multiplies after one")
-    streamed = None if axes is None else (*axes[:-1], None, axes[-1])
-    chosen = norm_swiglu.rms_kernel(implementation, streams, scale, dtype, fp32_statistics, axes=streamed,
-                                    epilogue=activation, inject=pre)
+    chosen = norm_swiglu.collapsed_rms_kernel(implementation, streams, pre, scale, dtype, fp32_statistics,
+                                              axes=axes, epilogue=activation)
 
     def portable(streams, pre, scale):
         read = collapse_by(pre, streams)
