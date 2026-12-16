@@ -812,7 +812,7 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
         def price():
             op, ba = _bound_backward(query, key, spans)
             gpu = generation.gpu_target()
-            priced.update(launches=[(entry.layout.kept_sums, registers)
+            priced.update(launches=[(placed.walked(entry.layout).kept_sums, registers)
                                     for entry, registers in op._launch_registers(ba, tiles, gpu)],
                           most=op.registers(ba, tiles, target=gpu))
             return jnp.zeros(())
