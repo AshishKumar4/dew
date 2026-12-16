@@ -120,6 +120,31 @@ def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
         tf32_flops=2 * 16 * 8 * 8 * (128 // 32))
 
 
+def test_a_tf32_products_operands_each_round_by_a_finite_test_and_an_integer_add():
+    """An fp32 product by mma.sync, as the recurrence solve's (`inline_forms.TF32_PRODUCT`, Mosaic GPU's
+    `mma`): its operands each rounded to TF32 first (`cvt.rna.tf32.f32` a register), which ptxas issues on the
+    fp32 and integer lanes, a finite test and the add it predicates (an sm90 GDN solve's SASS: 384 FSETP.GEU
+    and 384 IMAD.IADD a thread for its 384 operand registers), no conversion: a [64, 8] left operand held
+    by each warp of its rows and an [8, 8] right one by all four, 768 roundings, beside the four warps'
+    m16n8k8 each. Counted as conversions, an sm90 solve's 49,152 roundings a tile were priced at the
+    conversion unit's rate."""
+    from jax.experimental.mosaic.gpu import mma as mgpu_mma
+
+    def body(ctx, ref):
+        del ctx, ref
+        layouts = MMALayouts(jnp.dtype(jnp.float32), m_warps=4)
+        one = arith.constant(ir.F32Type.get(), 1.0)
+
+        def splat(shape, layout):
+            return fragmented_array.FragmentedArray.splat(one, shape, layout)
+
+        mgpu_mma.mma(splat((64, 8), layouts.acc), splat((64, 8), layouts.lhs), splat((8, 8), layouts.rhs))
+
+    work = _counted(body)
+    assert (work.conversions, work.operations, work.integer_operations, work.tf32_flops) == (
+        0, 768, 768, 2 * 64 * 8 * 8), work
+
+
 def test_a_store_its_operand_guards_counts_the_lanes_that_take_it():
     """A store guarded by an operand (`inline_ptx`'s predicate: the first lane's) moves that lane's word
     alone; one guarded by a predicate the block sets itself of a constant moves what that predicate's lanes
