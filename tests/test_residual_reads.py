@@ -184,22 +184,24 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
 
     with jax.enable_x64(new_val=True):
         initial, middle, four, end = (counted(moved, tokens, jnp.int32(k)) for k in (1, 3, 4, 5))
-    np.testing.assert_array_equal(initial["first"][0], initial["last"][0])
+    jax.tree.map(np.testing.assert_array_equal, initial["first"][0], initial["last"][0])
     # The midpoint's time is where the walk stands with it (row 16703): of a spread walk's times 0, 1/3, 2/3
     # and 1, at four passes the time the pass after it reads it at, never the first's 0; and a three-pass
     # Heun walk's midpoint, after its first stage, which moves no state, the state's own 0, never the 1
     # its trial point is read at.
     assert (four["mid_time"][0], end["mid_time"][0]) == (np.float32(1 / 3), np.float32(2 / 3))
-    assert not {"estimates", "lanes_history"} & end.keys()
+    assert "estimates" not in end
     three = looped.with_passes(3)
     heun = three.clone(loop=dataclasses.replace(three.loop, sampler="heun", horizon=None))
     stepped = heun.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
     assert (stepped["mid_step"][0], stepped["mid_time"][0]) == (1, np.float32(0))
     fixed = many.apply(moved, tokens, mutable=[REFINEMENT])[1][REFINEMENT]
-    np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
-    np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
-    np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
-    start = MemoryBank(end["mid"][0], end["lanes_mid"][0], end["pending_mid"][0])
+    # Each point whole: its offsets, its memory's lanes and the total they move toward.
+    jax.tree.map(lambda mid, history: np.testing.assert_array_equal(mid, history[1]), fixed["mid"][0],
+                 fixed["estimates"][0])
+    jax.tree.map(np.testing.assert_array_equal, end["mid"][0], middle["last"][0])
+    start = end["mid"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(step):
         updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
@@ -237,7 +239,8 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
     assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
-    start = MemoryBank(walk["last"][0], walk["lanes_last"][0], walk["pending_last"][0])
+    start = walk["last"][0]
+    assert isinstance(start, MemoryBank)
 
     def query(tau) -> MemoryBank:
         updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
@@ -592,12 +595,11 @@ def test_a_walks_sown_ends_are_what_its_refined_query_reads(moved):
     variables = looped.init(jax.random.key(0), tokens)
     variables = moved_reads(variables, 2) if moved else variables
     _, state = looped.apply(variables, tokens, mutable=[REFINEMENT])
-    anchor, first, last, before, estimates = (jnp.asarray(state[REFINEMENT][name][0])
-                                              for name in ("anchor", "first", "last", "before", "estimates"))
+    anchor, first, last, estimates = (jnp.asarray(state[REFINEMENT][name][0])
+                                      for name in ("anchor", "first", "last", "estimates"))
     assert first.shape == last.shape == (2, *anchor.shape) and first.dtype == jnp.float32
     # The passes it ran, which an objective's continuation reads beside its ends however the walk ran.
     assert int(state[REFINEMENT]["total_passes"][0]) == 2
-    np.testing.assert_array_equal(before, first)
     np.testing.assert_array_equal(estimates, last[None])
     np.testing.assert_array_equal(looped.apply(variables, anchor, first, 0.0, tokens, method="refined"), last)
     if not moved:
