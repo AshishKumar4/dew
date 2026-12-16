@@ -1225,7 +1225,7 @@ import json, sys
 import jax, jax.numpy as jnp
 from dew.nn import programs
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning, verdict_store
 from dew.nn.kernels.templates import attention_mosaic, emission
 from dew.nn.kernels.templates.hooks import Hook
 from dew.nn.numerics import Numerics
@@ -1242,7 +1242,7 @@ def forward(q, k, v, hook=None):
         return scaled_dot_product_attention(q, k, v, implementation="template", output_hook=hook)
 
 operand = jax.ShapeDtypeStruct((1, 1536, 4, 64), jnp.bfloat16)
-with (tuning.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
+with (verdict_store.verdicts_kept_in(sys.argv[1]), generation.assumed("sm90"),
       generation.run_precision(Numerics(forms="accurate"))):
     def variants(q, k, v):
         return forward(q, k, v), forward(q, k, v, Hook(lambda tile: tile * 0.25))
@@ -1264,7 +1264,8 @@ def only(launch):
     (found,) = [equation for equation in programs.equations(jax.make_jaxpr(launch)(row).jaxpr)
                 if equation.primitive in programs.NATIVE_KERNELS]
     return emission._counted_once(found, Stated(steps=0, bytes_accessed=0))
-with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart), generation.assumed("sm90"):
+with (tempfile.TemporaryDirectory() as apart, verdict_store.verdicts_kept_in(apart),
+      generation.assumed("sm90")):
     warps = [only(pl.pallas_call(doubled, out_shape=row, grid=(1,), name="warped",
                                  compiler_params=plgpu_triton.CompilerParams(num_warps=warps))).warps
              for warps in (1, 8)]

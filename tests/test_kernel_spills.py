@@ -36,7 +36,7 @@ from process_support import fresh, keeping_picks
 
 from dew.inputs import Field, InputSpec
 from dew.nn.attention import scaled_dot_product_attention
-from dew.nn.kernels import generation, grouped_matmul, tuning
+from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
 from dew.nn.kernels.templates import assembled, report, sass
@@ -815,7 +815,8 @@ def _on_an_h100(devices, *, certifying: bool = True, store: bool = False):
     where `certifying`, over a verdict store of its own where `store` (row 12915: a host's store answers)."""
     with contextlib.ExitStack() as stack:
         if store:
-            stack.enter_context(tuning.verdicts_kept_in(stack.enter_context(tempfile.TemporaryDirectory())))
+            apart = stack.enter_context(tempfile.TemporaryDirectory())
+            stack.enter_context(verdict_store.verdicts_kept_in(apart))
         stack.enter_context(report.refusals())
         stack.enter_context(generation.assumed("sm90"))
         if certifying:
@@ -1005,7 +1006,7 @@ def stepped_projection(tmp_path_factory):
         store = str(tmp_path_factory.mktemp("stepped"))
         op = UncountedStepped()
         devices, step, operands = _paired(op)
-        with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+        with verdict_store.verdicts_kept_in(store), _on_an_h100(devices):
             owned_program(step).compiled(*operands)
             [(_, tile, _)] = report.refusal_snapshot()
         pinned = functools.partial(paired_projection, op.replace(config=tile))
@@ -1035,7 +1036,7 @@ def test_a_trace_stepping_past_its_own_launchs_refusal_is_traced_once_unless_it_
             jnp.zeros((16, 128), jnp.float32))
         return launched + step(x, gate, up), unlaunched
 
-    with tuning.verdicts_kept_in(store), _on_an_h100(devices):
+    with verdict_store.verdicts_kept_in(store), _on_an_h100(devices):
         with pytest.raises(tuning.Unpinnable) if given else contextlib.nullcontext():
             owned_program(counted).trace(*operands)
         refused = report.refusal_snapshot()

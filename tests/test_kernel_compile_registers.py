@@ -291,7 +291,7 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
 
 @lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     name = "probe__l0123456789"
@@ -307,7 +307,7 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     def blocked(*_):
         raise jax.errors.JaxRuntimeError("Shared memory size limit exceeded: requested 262144")
 
-    with tuning.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
+    with verdict_store.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
         refused, _, _ = report._assembled_launch(lowered, device)
     other = kc._Rebuilt("cuda13", "sm90")
     judged = [entry for _, entry in other(refused).values()]

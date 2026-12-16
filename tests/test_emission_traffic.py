@@ -16,7 +16,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew._rime.facts import Stated
 from dew.nn import programs
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, verdict_store
 from dew.nn.kernels.templates import emission, mosaic
 
 
@@ -83,7 +83,7 @@ def test_a_walks_end_trip_its_guard_reads_no_parity_of_is_counted_once():
         _stored(staged, out)
 
     kernel, profile = _row_kernel(body), cProfile.Profile()
-    with tempfile.TemporaryDirectory() as apart, tuning.verdicts_kept_in(apart):
+    with tempfile.TemporaryDirectory() as apart, verdict_store.verdicts_kept_in(apart):
         emission._COUNTED.clear()
         work = profile.runcall(emission.launch_work, kernel, Stated(steps=8))
     trips = sum(entry.callcount for entry in profile.getstats() if isinstance(entry.code, types.CodeType)

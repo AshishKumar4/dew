@@ -19,7 +19,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import gemm, generation, tuning
+from dew.nn.kernels import gemm, generation, verdict_store
 from dew.nn.kernels.templates import lowering_workers, report
 
 
@@ -43,8 +43,8 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
     its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept, in a
-    directory of its own (`tuning.verdicts_kept_in`): read from the host's store, an earlier run's verdicts
-    left the block nothing to certify, so it shipped nothing."""
+    directory of its own (`verdict_store.verdicts_kept_in`): read from the host's store, an earlier run's
+    verdicts left the block nothing to certify, so it shipped nothing."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
@@ -56,7 +56,7 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
 
     jax.monitoring.register_event_listener(heard)
     try:
-        with (tempfile.TemporaryDirectory() as verdicts, tuning.verdicts_kept_in(verdicts),
+        with (tempfile.TemporaryDirectory() as verdicts, verdict_store.verdicts_kept_in(verdicts),
               kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
               generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
               else contextlib.nullcontext(),
@@ -161,7 +161,7 @@ def _attention_taken(monkeypatch, tmp_path, tokens: int):
         return attended.astype(jnp.float32).sum()
 
     kept = _Kept()
-    with monkeypatch.context() as shipping, tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
+    with monkeypatch.context() as shipping, verdict_store.verdicts_kept_in(str(tmp_path / "verdicts")):
         shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
         _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
             ((1, tokens, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
