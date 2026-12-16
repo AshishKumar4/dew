@@ -397,16 +397,16 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
 def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted():
     """`indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
     layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), interpreted over
-    blocks it fills in part (100 queries against 200 keys, 3 heads of 32): on par with `sum_h relu(q_h . k)
-    * scale` written out (Check 1)."""
+    blocks it fills in part (100 queries against 200 keys, 3 heads of 48, a contraction short of its tile of
+    64): on par with `sum_h relu(q_h . k) * scale` written out (Check 1)."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    scale = 32 ** -0.5
+    scale = 48 ** -0.5
 
     def draw(seed):
         streams = jax.random.split(jax.random.key(seed), 2)
-        return (jax.random.normal(streams[0], (2, 100, 3, 32), jnp.bfloat16),
-                jax.random.normal(streams[1], (2, 200, 32), jnp.bfloat16))
+        return (jax.random.normal(streams[0], (2, 100, 3, 48), jnp.bfloat16),
+                jax.random.normal(streams[1], (2, 200, 48), jnp.bfloat16))
 
     def written(query, keys):
         wide = jnp.promote_types(query.dtype, jnp.float32)
@@ -418,13 +418,13 @@ def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_inte
 
 
 @COMPILES_ON_CPU
-def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_selection_is_sown():
-    """QSA's selection (`qsa_bits`) of 4096 bf16 queries over 1024 windows, 8 indexer heads of 64, on a B300:
-    its scores summed in an `indexer_scores` launch and no `[B, S, H, G]` agreements in its program, under a
-    gradient as without one (its mask integers: its scores' operands' tangents stop before the launch);
-    where its caller opens the selections (`SELECTIONS`), the agreements XLA's, sown whole, and no launch;
-    on a T4, XLA's. Its launch alone (`summed_agreements`), one a device on meshes as `packed_bits`' is, on a
-    device's own rows."""
+def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_for_an_observer():
+    """QSA's selection (`qsa_bits`) of 4096 bf16 queries over 1024 windows, 8 indexer heads of 96 (a
+    contraction its tile pads), on a B300: its scores summed in an `indexer_scores` launch and no `[B, S, H,
+    G]` agreements in its program, under a gradient as without one (its mask integers: its scores' operands'
+    tangents stop before the launch); where its caller opens the selections (`SELECTIONS`), the same launch's
+    scores ranking and the agreements formed beside for the observer; on a T4, XLA's. Its launch alone
+    (`summed_agreements`), one a device on meshes as `packed_bits`' is, on a device's own rows."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import TRITON_TARGET, read_operations, triton_kernels, typed
@@ -432,7 +432,7 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
     from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
     from dew.nn.sparse_selection import summed_agreements
 
-    spec, length = QSA(8, 64, 2048, 4), 4096
+    spec, length = QSA(8, 96, 2048, 4), 4096
     indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
 
     def choose(module, x, docs):
@@ -471,13 +471,14 @@ def test_a_b300s_qsa_scores_its_windows_in_a_launch_of_its_own_unless_its_select
         lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
         assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
         assert not formed(lowered)
+    # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
     lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
-    assert "indexer_scores" not in triton_kernels(lowered) and formed(lowered)
+    assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
     on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
     assert "indexer_scores" not in triton_kernels(on_t4)
     def heads(rows):
-        return (jax.ShapeDtypeStruct((rows, length, 8, 64), jnp.bfloat16),
-                jax.ShapeDtypeStruct((rows, length // 4, 64), jnp.bfloat16))
+        return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, length // 4, 96), jnp.bfloat16))
 
     assert _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
                                TRITON_TARGET) == ([1, 1], [1, 1])

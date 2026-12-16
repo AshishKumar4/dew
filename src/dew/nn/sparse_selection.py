@@ -62,9 +62,7 @@ def summed_agreements(query, keys, scale: float) -> jax.Array | None:
     tangents stop before the launch, which has no rule for them."""
     from dew.nn.kernels.indexer_scores import indexer_scores
 
-    width = query.shape[-1]
-    if not (generation.triton_runs() and width >= 16 and width & (width - 1) == 0
-            and all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))):
+    if not (generation.triton_runs() and all(jnp.dtype(each.dtype).itemsize == 2 for each in (query, keys))):
         return None
     operands = (jax.lax.stop_gradient(query), jax.lax.stop_gradient(keys))
 
