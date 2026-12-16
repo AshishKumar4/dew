@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING
 
 import jax
 import numpy as np
+from jax.core import ShapedArray
 
 from dew import _cache, _isolated, _pool, _records
 from dew.nn.kernels import generation
@@ -123,11 +124,25 @@ class Placement:
 
 @dataclasses.dataclass(frozen=True)
 class _Array:
-    """An array operand of a launch as its recipe carries it, by its shape and its dtype's name: a lowering
-    reads no operand's values (`tuning.KernelOp.lowering`)."""
+    """An array operand of a launch as its recipe carries it, by its shape, its dtype's name and the manual
+    axes it varies over in its call's checked map: a lowering reads no operand's values
+    (`tuning.KernelOp.lowering`), but a kernel's name reads its types (`report.lowered_launch`)."""
 
     shape: tuple[int, ...]
     dtype: str
+    varying: tuple[str, ...]
+
+    @classmethod
+    def of(cls, leaf) -> "_Array":
+        from dew.nn.sharding import varying
+
+        return cls(tuple(leaf.shape), str(leaf.dtype), tuple(sorted(varying(leaf))))
+
+    def spec(self) -> jax.ShapeDtypeStruct:
+        """Its type as the worker's launch takes it, varying as its parent's did."""
+        dtype = jax.numpy.dtype(self.dtype)
+        typed = ShapedArray(self.shape, dtype).mat.update(varying=frozenset(self.varying))
+        return jax.ShapeDtypeStruct(self.shape, dtype, manual_axis_type=typed)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -504,9 +519,8 @@ def _recipe(taken: _Taken) -> Recipe:
     inputs = None if taken.inputs is None else {
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
-    arguments = jax.tree.map(lambda leaf: _Array(tuple(leaf.shape), str(leaf.dtype))
-                             if hasattr(leaf, "shape") and hasattr(leaf, "dtype") else leaf,
-                             dict(taken.arguments.arguments))
+    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if hasattr(leaf, "shape") and hasattr(leaf, "dtype")
+                             else leaf, dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
@@ -595,8 +609,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
 
     mesh = recipe.placement.mesh()
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
-        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, jax.numpy.dtype(leaf.dtype))
-        if isinstance(leaf, _Array) else leaf, recipe.arguments))
+        lambda leaf: leaf.spec() if isinstance(leaf, _Array) else leaf, recipe.arguments))
     provider = _Making(recipe.directory, report.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}

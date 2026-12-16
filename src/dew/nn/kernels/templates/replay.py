@@ -57,6 +57,24 @@ def _varying(aval) -> tuple[str, ...]:
     return tuple(sorted(aval.manual_axis_type.varying))
 
 
+def as_mapped(run, varies: list[tuple[str, ...]], checked: bool):
+    """`run` as its program's map ran it where that map checked variance (`checked`): each operand cast to the
+    axes it varied over there (`varies`, sorted), each output summed over the axes it varies over, so the
+    certification's own map (`jax.shard_map`'s, whose outputs it states whole) types its operands as the
+    program did and its kernels are named and keyed as the program's (`report._named`); `run` itself, traced
+    as it is, where the map checked none. The one construction both certifications of a launch in a map lower
+    (`report.lowered_launch`, `replayed`)."""
+    if not checked:
+        return run
+
+    def mapped(*values):
+        outputs = run(*(jax.lax.pcast(value, axes, to="varying") if axes else value
+                        for value, axes in zip(values, varies, strict=True)))
+        return jax.tree.map(lambda each: jax.lax.psum(each, axes) if (axes := _varying(jax.typeof(each)))
+                            else each, outputs)
+    return mapped
+
+
 def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.stages.Lowered:
     """A captured launch (`capture`) lowered alone on `mesh` as its program traced it, inside a shard_map of
     its manual axes if traced in one (each operand cast to the axes it varied over, each output summed over
@@ -68,6 +86,7 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
 
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
+    from dew.nn.sharding import varying_like
 
     # Its constants (a hook's closed-over operand) its arguments, a closed program of none (`type(closed)`).
     launch = jax_core.jaxpr_as_fun(type(closed)(pe.convert_constvars_jaxpr(closed.jaxpr), ()))
@@ -76,28 +95,18 @@ def replayed(closed, mesh: jax.sharding.Mesh, reverse: bool, name: str) -> jax.s
                        for axis in aval.sharding.mesh.manual_axes)
     checked = any(_varying(aval) for aval in _avals(closed))
 
-    def varied(value, aval):
-        # A value cast to the axes `aval` varies over, as its program's checked shard_map typed it.
-        axes = _varying(aval) if checked else ()
-        return jax.lax.pcast(value, axes, to="varying") if axes else value
-
     def replayed(*values):
-        values = [varied(value, aval) for value, aval in zip(values, operands, strict=True)]
         if not reverse:
-            outputs = launch(*values)
-        else:
-            outputs, pullback = jax.vjp(launch, *values)
-            ones = [each if isinstance(each, np.ndarray) else varied(each, jax.typeof(output))
-                    for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
-            outputs = [*outputs, *(cotangent for cotangent in pullback(ones)
-                                   if cotangent.dtype != jax.dtypes.float0)]
-        # Each output summed over the axes it varies over: a shard_map's outputs stated whole.
-        return [jax.lax.psum(each, axes) if (axes := _varying(jax.typeof(each)) if checked else ()) else each
-                for each in outputs]
+            return list(launch(*values))
+        outputs, pullback = jax.vjp(launch, *values)
+        # A unit cotangent varying as its output does, as the program's checked map typed it.
+        ones = [each if isinstance(each, np.ndarray) else varying_like(each, output)
+                for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
+        return [*outputs, *(each for each in pullback(ones) if each.dtype != jax.dtypes.float0)]
 
-    certified = replayed
+    certified = as_mapped(replayed, [_varying(aval) for aval in operands], checked)
     if manual:
-        certified = jax.shard_map(replayed, mesh=mesh, in_specs=tuple(PartitionSpec() for _ in operands),
+        certified = jax.shard_map(certified, mesh=mesh, in_specs=tuple(PartitionSpec() for _ in operands),
                                   out_specs=PartitionSpec(), axis_names=manual, check_vma=checked)
     certified.__name__ = certified.__qualname__ = name
     specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(

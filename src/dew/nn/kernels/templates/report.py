@@ -1738,19 +1738,22 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
     reads)."""
     from dew.nn.kernels.options import owned_program
+    from dew.nn.kernels.templates.replay import as_mapped
     from dew.nn.programs import meshless, within_map
+    from dew.nn.sharding import varying
 
     mesh, manual = placement
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     # A program of its own (`meshless`): none of the enclosing trace's mesh nor its axes, its operands' too,
     # but the mesh its program runs on where that holds `device` (`_certifying_placement`), its operands
     # whole on each device, within a map holding the axes manual its program's call holds manual
-    # (`sharding.manual_map`'s).
+    # (`sharding.manual_map`'s), each operand varying as it did there (`replay.as_mapped`).
     with meshless(mesh):
         launch, shapes = op.lowering(arguments, config)
         if manual:
-            launch = jax.shard_map(launch, mesh=mesh, in_specs=jax.sharding.PartitionSpec(),
-                                   out_specs=jax.sharding.PartitionSpec(), axis_names=manual, check_vma=False)
+            varies = [tuple(sorted(varying(shape))) for shape in shapes]
+            launch = jax.shard_map(as_mapped(launch, varies, any(varies)), mesh=mesh, in_specs=placed.spec,
+                                   out_specs=placed.spec, axis_names=manual, check_vma=any(varies))
         specs = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=placed) for shape in shapes]
 
         def certified(*operands):

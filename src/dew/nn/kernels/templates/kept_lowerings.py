@@ -134,7 +134,7 @@ def watched() -> Iterator[Ledger]:
             _LEDGERS.remove(ledger)
 
 
-def _noted(note: Callable[[Ledger], object]) -> None:
+def _noted(note: Callable[[Ledger], None]) -> None:
     """`note` of each ledger a block watches with (`watched`)."""
     with _WATCHING:
         for ledger in _LEDGERS:
