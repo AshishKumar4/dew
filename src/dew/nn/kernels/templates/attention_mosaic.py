@@ -2052,8 +2052,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 residency[dq] if held is None else max(1, min(residency[dq], held))))
                 for dq, work, programs, held, warps in found)
             if not self.query_only:
-                total += dkv_launch.summed_heads_seconds(config.dkv, self.score_kinds, ba.arguments, target,
-                                                         fused=config.fused)
+                total += dkv_launch.summed_heads_seconds(config, self.score_kinds, ba.arguments, target)
         return 2 if _over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):

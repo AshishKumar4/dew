@@ -940,7 +940,8 @@ def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them():
     launch, its key heads' 128 programs short of the 148 multiprocessors, takes its query heads apart and
     writes a copy of dK and dV each, which XLA sums past it, so its price holds that pass, its copies read
     and its key heads' sums written at the device's rate; the one-CTA walk, whose key heads' 256 programs
-    each walk their group and sum it in their walk, holds none."""
+    each walk their group and sum it in their walk, holds none, nor a fused launch walking its queries
+    first, which runs no dK/dV launch of its own."""
     from dew.nn.kernels.templates import attention_mosaic_dkv as dkv_launch
 
     q, k = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
@@ -948,8 +949,10 @@ def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them():
         target = generation.gpu_target()
         op, ba = _bound_backward(q, k, template.spans(4096, 4096, 1), _abstract_residuals(q.shape))
         walks = {config.dkv_family: config for config in op.walked(ba, target)}
-        summed = [dkv_launch.summed_heads_seconds(walks[name].dkv, op.score_kinds, ba.arguments, target,
-                                                  fused=walks[name].fused)
-                  for name in ("tcgen05.keys.pair", "tcgen05.keys")]
+        pair, keys = walks["tcgen05.keys.pair"], walks["tcgen05.keys"]
+        folded = dataclasses.replace(pair, fused=True, dkv_family=None, dkv_consumers=None, dkv_blocks=None)
+        assert folded.queries_first, folded
+        summed = [dkv_launch.summed_heads_seconds(config, op.score_kinds, ba.arguments, target)
+                  for config in (pair, keys, folded)]
     moved = sum(4 * 4096 * heads * 2 * 128 for heads in (32, 8))
-    assert summed == [moved / target.memory_rate + target.fixed_seconds, 0.0], summed
+    assert summed == [moved / target.memory_rate + target.fixed_seconds, 0.0, 0.0], summed

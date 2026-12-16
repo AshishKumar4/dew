@@ -35,6 +35,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     BackwardTiles,
     TileWalk,
     _coords,
+    _padded,
     _Spans,
     _streamed,
     _views_of,
@@ -1447,25 +1448,28 @@ def key_head_walks(family: mosaic.Family, kinds: tuple, group: int, programs: in
     return group_dkv, walked, group_dkv or walked > 1
 
 
-def summed_heads_seconds(tiles: BackwardTiles, kinds: tuple, arguments: Mapping, target: targets.GpuTarget, *,
-                         fused: bool) -> float:
-    """The seconds of XLA's pass past a dK/dV launch of the call's `arguments` writing one fp32 copy of dK
-    and dV a query head (`key_head_walks`' `by_key` False) summing each key head's group of them: its copies
-    read and its sums written at the device's rate (`GpuTarget.memory_rate`) beside a launch's fixed
-    seconds; none where it writes one a key head or its target states no rate. A B200's pair walk of a full
-    width-128 call (32 query heads over 8, 4096 tokens) took its query heads apart, its key heads' 128
-    programs short of 148 multiprocessors, priced 29% under the one-CTA walk that sums them in its walk, and
-    ran 3.9% slower."""
+def summed_heads_seconds(config: BackwardTiles, kinds: tuple, arguments: Mapping, target: targets.GpuTarget
+                         ) -> float:
+    """The seconds of XLA's pass past the dK/dV launch of `config` and the call's `arguments` writing one
+    fp32 copy of dK and dV a query head (`key_head_walks`' `by_key` False) summing each key head's group of
+    them: its copies read and its sums written at the device's rate (`GpuTarget.memory_rate`) beside a
+    launch's fixed seconds, its keys padded as its launch's are (`_padded`, whose programs `key_head_walks`
+    counts); none where it writes one a key head, where its one launch walks its queries first
+    (`BackwardTiles.queries_first`: no dK/dV launch of its own) or its target states no rate. A B200's pair
+    walk of a full width-128 call (32 query heads over 8, 4096 tokens) took its query heads apart, its key
+    heads' 128 programs short of 148 multiprocessors, priced 29% under the one-CTA walk that sums them in its
+    walk, and ran 3.9% slower."""
     query, key, value = (arguments[name] for name in ("query", "key", "value"))
     batch, _, heads, width = query.shape
+    tiles, (_, keys) = config.dkv, _padded(query.shape[1], key.shape[1], config)
     kv_heads, family = key.shape[2], bundle_of(tiles, query.dtype, target=target)
     pair = holders(family, tiles.consumers) * tiles.block_k
-    *_, by_key = key_head_walks(family, kinds, heads // kv_heads, batch * kv_heads * (key.shape[1] // pair),
-                                fused=fused)
-    if by_key or heads == kv_heads or not target.memory_rate:
+    *_, by_key = key_head_walks(family, kinds, heads // kv_heads, batch * kv_heads * (keys // pair),
+                                fused=config.fused)
+    if config.queries_first or by_key or heads == kv_heads or not target.memory_rate:
         return 0.0
     columns = width + value.shape[-1]
-    read, written = (4 * batch * key.shape[1] * count * columns for count in (heads, kv_heads))
+    read, written = (4 * batch * keys * count * columns for count in (heads, kv_heads))
     return (read + written) / target.memory_rate + (target.fixed_seconds or 0.0)
 
 
