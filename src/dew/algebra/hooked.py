@@ -181,12 +181,13 @@ def _passed(equation: jcore.JaxprEqn, body: jcore.Jaxpr, first: jcore.Var
     from jax._src.lax import parallel
 
     mesh = equation.params["mesh"] if equation.primitive is shard_map.shard_map_p else None
+    sums = (jax.lax.psum_p, parallel.psum_invariant_p)
     path, current = [], first
     while (readers := [each for each in body.eqns if current in each.invars]):
-        (reader,) = readers if len(readers) == 1 else (None,)
-        sums = (jax.lax.psum_p, parallel.psum_invariant_p)
-        if (mesh is None or reader is None or reader.primitive not in sums or len(reader.invars) != 1
-                or not all(isinstance(axis, str) and mesh.shape[axis] == 1 for axis in reader.params["axes"])):
+        reader = readers[0]
+        if mesh is None or len(readers) != 1 or reader.primitive not in sums or len(reader.invars) != 1:
+            return None
+        if not all(isinstance(axis, str) and mesh.shape[axis] == 1 for axis in reader.params["axes"]):
             return None
         path.append(reader)
         current = reader.outvars[0]
