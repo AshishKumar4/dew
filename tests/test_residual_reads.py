@@ -570,7 +570,7 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
 
 
-def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path, monkeypatch):
+def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
     """A saved run (`SavedRun`) whose step an earlier Dew wrote, its loop memory's tables under their earlier
     names (`_earlier`), reads its model's variables, placed and on the host alike, under the names its model
     gives them, as its resume restores them, so the decoder it rebuilds applies to them (row 17204: both reads
@@ -578,7 +578,8 @@ def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models
     import optax
 
     from dew.checkpoints import Checkpoints
-    from dew.data import Loading, Memory, compile
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
     from dew.inference.tasks import SavedRun
     from dew.objectives.lm import LMObjective
     from dew.training import MeshSpec, Trainer
@@ -590,15 +591,15 @@ def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models
             for index in range(8)]
     data = compile(Memory(rows).repeat().batch(4), read="memory",
                    loading=Loading(workers=0, threads=1, read_buffer=1))
-    # Its one step written as the earlier Dew wrote it.
-    save = Checkpoints.save
-    monkeypatch.setattr(Checkpoints, "save", lambda self, step, state, *args, **kwargs: save(
-        self, step, _earlier(state), *args, **kwargs))
+    class Earlier(Checkpoints):
+        # Its steps written as the earlier Dew wrote them.
+        def save(self, step, state, *args, **kwargs):
+            return super().save(step, _earlier(state), *args, **kwargs)
+
     directory = str(tmp_path / "run")
     state = Trainer(LMObjective(looped, seq_len=tokens.shape[1]), optax.sgd(0.1), key=0,
-                    checkpoints=Checkpoints(directory, keep=1), mesh=MeshSpec()).fit(
+                    checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
         data, steps=1, checkpoint_every=1, log_every=100)
-    monkeypatch.undo()
     saved = SavedRun.pinned(directory)
     want = dict(jax.tree_util.tree_leaves_with_path(state.variables["params"]))
     for on_host in (False, True):
