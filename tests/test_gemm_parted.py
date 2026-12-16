@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from generation_support import INTERPRETS, lowers
-from kernel_compile import compile_mosaic_kernels, mosaic_failures
+from kernel_compile import compile_mosaic_kernels, lowered_for, mosaic_failures
 from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
@@ -391,19 +391,16 @@ def test_gathered_rows_ranges_launches_lower_reading_each_range_where_its_table_
     gathering the rows and their three further ranges, `allocations.gathered_streams`), each reading every
     range where its table says (`mosaic_gpu.GatheredRange`), no operand formed apart, nor the tokens copied
     to the routed rows' extent (eight times theirs) for their further ranges' reads."""
-    from dew.nn.programs import equations
-
     cases = [_gathered_case(4096, 8, 1024, 1024, 8), _gathered_case(4096, 8, 1024, 128, 8, gradient=True)]
     with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as compiled:
         records = compile_mosaic_kernels(cases, name)
-        projected, operands = cases[0].call()
-        program = jax.make_jaxpr(projected)(*operands).jaxpr
+        # The program the GPU runs: its launch's operands, never the portable branch's gathered rows.
+        module = lowered_for(*cases[0].call(), name).as_text()
     assert not (failed := mosaic_failures(records)), "\n".join(failed)
     ranged = _ranged(compiled, gathered=True)
     assert ranged == {(grouped_matmul.MosaicGmm, 4), (grouped_matmul.MosaicTgmm, 4)}, ranged
-    copies = {shape for equation in equations(program) for var in equation.outvars
-              if (shape := tuple(getattr(var.aval, "shape", ())))[-1:] == (4 * 1024,) and shape[0] > 4096}
-    assert not copies, copies
+    routed = f"tensor<{4096 * 8}x{4 * 1024}x"
+    assert routed not in module, [line.strip()[:160] for line in module.splitlines() if routed in line][:4]
 
 
 @pytest.mark.parametrize(("name", "cases", "expected"), [
