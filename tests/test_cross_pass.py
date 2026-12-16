@@ -694,12 +694,12 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
     """A loop passing messages on a clock of five knots, its weights and an optimizer's moments of them saved
     as an earlier Dew held its tables, a row a knot (`_every_knot`), restore through the run's template, each
     table the rows some count reaches (`CrossPass.clock_rows`) and nothing of the knot none reaches, and a
-    saved model's read names them so (`checkpoints._legacy.named_as`, row 17204's), through the one
-    migration a resume and a load share (row 17181)."""
+    saved model's read names them so (`SavedRun`'s, row 17204's), through the one migration a resume and a
+    load share (`checkpoints._legacy.migration`, row 17181)."""
     import optax
 
     from dew.checkpoints import Checkpoints
-    from dew.checkpoints._legacy import holds_legacy, named_as
+    from dew.checkpoints._legacy import holds_legacy, migrated, migration
 
     spec = dataclasses.replace(CLOCKED, read_at=TimeReads(5))
     model = decoder("attention", steps=5, messages=spec)
@@ -714,7 +714,7 @@ def test_a_message_clocks_tables_of_a_row_a_knot_resume_and_load_as_their_reache
         checkpoints.save(1, earlier)
         checkpoints.wait()
         restored, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
-    for read in (restored, named_as(earlier, state)):
+    for read in (restored, migrated(earlier, migration(state, earlier))):
         assert jax.tree.structure(read) == jax.tree.structure(state)
         for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(read),
                                      strict=True):

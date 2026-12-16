@@ -98,7 +98,8 @@ def migrated(tree, held: Migration):
             return jax.ShapeDtypeStruct((len(rows), *leaf.shape[1:]), leaf.dtype, sharding=leaf.sharding)
         if isinstance(leaf, jax.Array):
             return jax.device_put(jnp.take(leaf, rows, axis=0), leaf.sharding)
-        return np.take(leaf, rows, axis=0)
+        # A host array's rows taken; a placement's leaf places any count of rows alike.
+        return np.take(leaf, rows, axis=0) if isinstance(leaf, np.ndarray) else leaf
 
     return jax.tree_util.tree_map_with_path(kept, named)
 
@@ -112,12 +113,6 @@ def migrated_fields(fields: dict, held: Migration) -> dict:
     """`fields` (a restore's tree, by state field), read as the step holds each, as the template holds it
     (`migrated`)."""
     return {name: migrated(tree, _below(held, name)) for name, tree in fields.items()}
-
-
-def named_as(tree, template):
-    """`tree`, read as a step holds it, as `template` (the run's model's tree, its shapes) holds its leaves
-    (`migration`, `migrated`): a saved model's read named as a resume names it (row 17204)."""
-    return migrated(tree, migration(template, tree))
 
 
 def holds_legacy(tree) -> bool:

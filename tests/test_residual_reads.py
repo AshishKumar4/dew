@@ -573,13 +573,16 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
 def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
     """A saved run (`SavedRun`) whose step an earlier Dew wrote, its loop memory's tables under their earlier
     names (`_earlier`), reads its model's variables, placed and on the host alike, under the names its model
-    gives them, as its resume restores them, so the decoder it rebuilds applies to them (row 17204: both reads
-    handed it the earlier names, `update_rate_0` missing)."""
+    gives them, as its resume restores them, so the decoder it rebuilds applies to them, and a task served
+    narrower than the run stored it, over a mesh, places its host weights by the step's placement named so
+    too (row 17204: both reads handed it the earlier names, `update_rate_0` missing, and the placement the
+    task places them by kept them)."""
     import optax
 
     from dew.checkpoints import Checkpoints
     from dew.data import Loading, Memory
     from dew.data.compile import compile
+    from dew.inference import TextGeneration
     from dew.inference.tasks import SavedRun
     from dew.objectives.lm import LMObjective
     from dew.training import MeshSpec, Trainer
@@ -611,6 +614,27 @@ def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models
             np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
                                           err_msg=jax.tree_util.keystr(path))
         assert np.isfinite(np.asarray(looped.apply(read, tokens))).all()
+    task = TextGeneration.from_saved(saved, ema=False, mesh=MeshSpec(), dtype=jnp.bfloat16)
+    placed = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(task.placed)]
+    assert any("update_rate_0" in path for path in placed), placed
+    assert not any("beta_bias" in path for path in placed), placed
+
+
+def test_a_leaf_an_earlier_memorys_name_names_elsewhere_is_kept_where_no_memory_migrates():
+    """A step holding a loop memory's tables under an earlier Dew's names (`pass_rules.legacy_tables`) beside
+    another module's own parameter that happens to bear such a name, read as the template holds it
+    (`checkpoints._legacy.migration`): the memory's tables renamed and its jump rows, which no table reads,
+    left out, the other module's parameter kept, its mapping migrating nothing (row 17204's review: every
+    leaf of an earlier name was left out, wherever it lay)."""
+    from dew.checkpoints._legacy import migrated, migration
+
+    template = {"loop_memory": {"update_rate_0": jnp.zeros(2)}, "custom": {"beta_bias_0": jnp.zeros(3)}}
+    stored = {"loop_memory": {"beta_bias_0": jnp.full(2, 1.0), "beta_bias_1": jnp.full(2, 4.0)},
+              "custom": {"beta_bias_0": jnp.arange(3.0)}}
+    read = migrated(stored, migration(template, stored))
+    assert jax.tree.structure(read) == jax.tree.structure(template)
+    np.testing.assert_array_equal(np.asarray(read["loop_memory"]["update_rate_0"]), np.full(2, 1.0))
+    np.testing.assert_array_equal(np.asarray(read["custom"]["beta_bias_0"]), np.arange(3.0))
 
 
 def test_a_one_lane_memory_is_a_gated_running_mean():

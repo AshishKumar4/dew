@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from jax.tree_util import KeyPath
 
     from dew.checkpoints import Checkpoints
+    from dew.checkpoints._legacy import Migration
 
     # A run processor's tokenizer is read through its methods alone, so image generation, which builds none,
     # reads no tokenizer library (tests/test_imports.py's optional backends).
@@ -541,7 +542,8 @@ class SavedRun:
 
         with Checkpoints(self.directory) as checkpoints:
             resolved = checkpoints.placement(self.step, mesh=mesh, layout=layout, unread=self.unread)
-        return resolved.projected(self.objective.model_tree)
+        # Each leaf at the path the model holds it by, as `variables` hands it (`_as_built`).
+        return resolved.projected(lambda tree: self._as_built(self.objective.model_tree(tree)))
 
     def variables(self, *, ema: bool | None, mesh: MeshSpec | Mesh | None = None,
                   layout: Layout | None = None, param_dtype: DTypeLike | Storage | None = None,
@@ -563,18 +565,30 @@ class SavedRun:
         return self._as_built(objective.model_tree(variables))
 
     def _as_built(self, tree: Variables) -> Variables:
-        """`tree`, the model's variables as the step holds them, as the run's model holds them
-        (`checkpoints._legacy.named_as`): a step an earlier Dew wrote holds a loop memory's tables under
-        their earlier names and a message clock's with a row a knot, which its placed read and its host read
-        alike hand back as the model holds them, as its resume restores them (rows 17204, 17181); the model
-        its record names drawn, its shapes alone (`interop.drawn.initialized`), only for such a step."""
-        from dew.checkpoints._legacy import holds_legacy, named_as
+        """`tree`, the model's part of the step as the step holds it (its variables, their shapes or their
+        placement, `variables`, `stored`, `placement`), as the run's model holds it (`_migration`): a step an
+        earlier Dew wrote holds a loop memory's tables under their earlier names and a message clock's with a
+        row a knot, which every read of it hands back as the model holds them, as its resume restores them
+        (rows 17204, 17181)."""
+        from dew.checkpoints._legacy import migrated
+
+        return migrated(tree, self._migration)
+
+    @functools.cached_property
+    def _migration(self) -> Migration:
+        """How the step holds the leaves of the model its record names that an earlier Dew wrote otherwise
+        (`checkpoints._legacy.migration`), read off the step's metadata once, the model drawn as shapes
+        (`interop.drawn.initialized`) only for a step holding such a leaf (`holds_legacy`); none else."""
+        from dew.checkpoints import Checkpoints
+        from dew.checkpoints._legacy import Migration, holds_legacy, migration
         from dew.interop.drawn import initialized
 
-        if not holds_legacy(tree):
-            return tree
+        with Checkpoints(self.directory) as checkpoints:
+            held = self.objective.model_tree(checkpoints.stored(self.step)["variables"])
+        if not holds_legacy(held):
+            return Migration({}, {}, {})
         model = saved_model(self.record, None).build()
-        return named_as(tree, jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0)))
+        return migration(jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0)), held)
 
     @property
     def unread(self) -> tuple[tuple[str, ...], ...]:
