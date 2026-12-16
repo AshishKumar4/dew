@@ -19,7 +19,7 @@ from jax.ad_checkpoint import checkpoint_name
 from dew.mesh import SEQUENCE_AXIS, TENSOR_AXIS
 from dew.nn.dense import Dense, _promoted
 from dew.nn.dropout import Dropout
-from dew.nn.residuals import RETAINED, Residual
+from dew.nn.residuals import Residual, chain_names
 
 from .activations import (
     UNGATED,
@@ -252,7 +252,7 @@ class GatedMLP(nn.Module):
         # A packed MLP holds no gate_proj apart (`_fusable`): its projections are read past that.
         if isinstance(activation, str) and self._fusable():
             projections = self.gate_proj, self.up_proj, self.down_proj
-            if self.swiglu_limit is None and Residual.GATED_PRODUCT not in RETAINED.value:
+            if self.swiglu_limit is None:
                 chained = self._chained(x, projections, gated_product(activation), train)
                 if chained is not None:
                     return scaled(chained, self.down_multiplier)
@@ -360,8 +360,10 @@ class GatedMLP(nn.Module):
                 or not jnp.issubdtype(rows.dtype, jnp.floating) or rows.dtype.itemsize > 4):
             return None
         gate = promoted[0][1] if len(promoted) == 2 else None
+        # A gated chain keeps its hidden activation where the rung retains it; an ungated one has none.
+        names = chain_names() if gate is not None else (Residual.GATE_PROJ, Residual.UP_PROJ)
         out = recipe_chain(rows.reshape(-1, rows.shape[-1]), promoted[-1][1], down, activation,
-                           out_dtype=rows.dtype, gate=gate, names=(Residual.GATE_PROJ, Residual.UP_PROJ))
+                           out_dtype=rows.dtype, gate=gate, names=names)
         if out is None:
             return None
         return checkpoint_name(out.reshape(*x.shape[:-1], out.shape[-1]), Residual.DOWN_PROJ)

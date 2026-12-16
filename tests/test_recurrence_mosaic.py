@@ -1986,9 +1986,10 @@ def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
     launch, on the bundle its tiles take for it (`mainloop.issuing`), walks each key head's value heads (and
     their value splits where its products read shared memory, `_walks_splits`), its fp32 queries' and keys'
     sums stored at its first step and each later step's added, a walked split's scores' products added at a
-    value head's first split and its weights' gradient's later splits added, and its count of the launch's
-    TMA reductions is those adds' bytes (`mainloop_backward._step_held`). Charged at every step, warpgroup
-    MMA's 1.2 GB of adds counted 2, mma.sync's 0.2 counted 0.4."""
+    value head's first split, its weights' gradient summed over a value head's splits in shared memory and
+    stored once (`_weights_summed`), and its count of the launch's TMA reductions is those adds' bytes
+    (`mainloop_backward._step_held`). Charged at every step, warpgroup MMA's 1.2 GB of adds counted 2,
+    mma.sync's 0.2 counted 0.4."""
     dtype, f32 = jnp.bfloat16, jnp.float32
     length, keyed, heads, width = 12288, 16, 32, 128
     operands = [*(jax.ShapeDtypeStruct((1, length, count, width), dtype) for count in (keyed, keyed, heads)),
@@ -2010,8 +2011,8 @@ def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
     (work,) = [emission.work_of(kernel) for kernel in programs.equations(traced.jaxpr)
                if kernel.primitive in programs.NATIVE_KERNELS
                and assembled.kernel_of(kernel.params.get("name") or "")[0] == "recurrence_query_key"]
-    sums, weights = 2 * length * keyed * width * 4, length * heads * width * 4
-    adds = (steps - 1) * sums + walked * (call.group * sums + (splits - 1) * weights)
+    sums = 2 * length * keyed * width * 4
+    adds = (steps - 1) * sums + walked * call.group * sums
     assert work is not None and work.bulk_reductions == adds, (call.family.name, vq, steps, work, adds)
 
 

@@ -479,6 +479,22 @@ def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpret
 
 
 @INTERPRETS
+@pytest.mark.parametrize("width", [128, 256])
+def test_a_blackwell_softcapped_training_backward_walks_tcgen05_and_holds_check_1_interpreted(width):
+    """A B200's softcapped training backward (Gemma 2's, Inkling's) derives tcgen05's role-placed walks, its
+    dQ queries first and its dK and dV keys first, not mma.sync's, and its forward and backward hold Check 1
+    interpreted over a causal call of two query heads a key head."""
+    from test_attention_mosaic_compile import _gated_backward
+
+    *_, derived = _gated_backward("sm100", width, accurate=False, hooks="softcap")
+    assert (derived is not None and derived.family == "tcgen05.queries"
+            and derived.dkv.family.startswith("tcgen05.keys")), derived
+    spans = template.spans(256, 256, 1, **CALLS["causal"])
+    _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, include_forward=True,
+                 width=width, score=("softcap",), pins=(None, None), target=generation.gpu_target("sm100"))
+
+
+@INTERPRETS
 def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(without_deterministic_ops):
     """Fused shared-keys `tcgen05.chunks` backward at width 256 with sigmoid gate `output_mod`, GQA shared
     KV rows, and packed document resets crossing tile and consumer boundaries holds Check 1."""
@@ -879,6 +895,70 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
     with generation.assumed("sm103"), report.refusals():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, jax.ShapeDtypeStruct((2, 12288), jnp.int32)), "sm103"), None)
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_derived_tiles():
+    """A B300's width-128 training backward over run-time documents (16 query heads over 4, 8192 tokens): its
+    pair's walk, priced faster but past its register cap, ranks after the one-CTA walk held within its own
+    (`MosaicBackward.price_config`), so no compile refuses a launch its derivation offers (the pair was
+    refused at each of its five rungs) and every kernel it launches is unspilled."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.templates import compiling, report
+
+    tokens = 8192
+    q, k = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
+
+    def trained(query, key, dout, segments):
+        spans = template.spans(tokens, tokens, 1, causal=True, segment_ids=segments)
+        _, *saved = attention_mosaic.forward(query, key, key, spans, None, residuals=template.Kept.SPLIT)
+        grads = attention_mosaic.backward(query, key, key, spans, None, dout, residuals=tuple(saved),
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed("sm103"), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
+            q, k, q, jax.ShapeDtypeStruct((1, tokens), jnp.int32)), "sm103"), None)
+        refused = report.refused_launches()
+    assert refused == (), refused
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
+
+
+@COMPILES_ON_CPU
+@pytest.mark.parametrize("hooks", ["sinks", "softcap"])
+@pytest.mark.parametrize("width", [64, 128])
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
+    """A training step under attention sinks (gpt-oss's, its heads 64 wide) or a softcap (Gemma 2's) (4 query
+    heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a softcap applied a
+    part at a time, lower and compile with no launch refused and every kernel unspilled. Its pair at 64 key
+    rows a CTA takes a power-of-two step of queries alone, which its collective layout tiles (a width-64
+    walk's 192-query step did not lower), its register model reading its turn whole (a width-128 walk's
+    128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused)."""
+    from kernel_compile import lowered_for
+    from test_attention_mosaic_compile import _gated_hooks
+
+    from dew.nn.kernels.templates import compiling, report
+
+    tokens = 4096
+    q, k = (jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16) for heads in (4, 2))
+    hooked = _gated_hooks(hooks, tokens, width)
+
+    def trained(query, key, dout):
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        _, *saved = attention_mosaic.forward(query, key, key, spans, hooked, residuals=template.Kept.SPLIT)
+        grads = attention_mosaic.backward(query, key, key, spans, hooked, dout, residuals=tuple(saved),
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed(target), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (q, k, q), target), None)
+        refused = report.refused_launches()
+    assert refused == (), refused
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
 

@@ -612,3 +612,24 @@ def test_a_gathered_calls_tangent_is_its_typed_programs():
     assert (float(moved[0][0, 0]), moved[1].dtype, bool(out[1][0, 0])) == (1.0, jax.dtypes.float0, True)
 
 
+
+
+@lowers("sm90")
+def test_an_fp32_expert_mlps_gate_and_up_apart_read_their_rows_where_they_lie():
+    """An fp32 expert MLP's gate and up (128 experts of 2048 to 768, top-8 of a decode step's one token, bf16
+    parameters, fp32 compute) on an H100: their exact fp32 products form their bf16 parts in the launch,
+    which forms no pair's, so the pair runs apart (`grouped_matmul.APART`); each product reads the routed
+    rows where they lie through its table, no rows gathered for both first (row 14177)."""
+    from dew.nn import moe
+
+    module = moe.ExpertMLP(num_experts=128, hidden_features=768, out_features=2048, dtype=jnp.float32)
+    shapes = (jax.ShapeDtypeStruct((1, 2048), jnp.float32), jax.ShapeDtypeStruct((1, 8), jnp.float32),
+              jax.ShapeDtypeStruct((1, 8), jnp.int32))
+    params = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, jnp.bfloat16),
+                          jax.eval_shape(module.init, jax.random.key(0), *shapes))
+    with generation.assumed("sm90"), tuning.seen() as seen:
+        jax.eval_shape(module.apply, params, *shapes)
+    projections = [each.arguments.arguments for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+                   and each.arguments.arguments['kernel'].shape[-1] == 768]
+    assert len(projections) == 2 and all(call.get('paired') is None for call in projections), projections
+    assert all(jax.tree.leaves(call.get('gather')) for call in projections), projections

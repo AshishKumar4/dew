@@ -87,8 +87,9 @@ def step(call: Call, rows: Sequence[Callable[[], jax.Array]], key: jax.Array, li
     fails, `exact(bands)`, the pairs each its own decay. Every term of a pair it keeps is its pair's own
     (its factors' product its decay), so only an operand's own scaling can lose one: its guard holds each
     scaled element in band (`algebra.own_out_of_band`)."""
-    whole = algebra.separated(*limbs)
+    # The anchors' reads first, so their latency runs under the prefix's separation.
     anchors = algebra.own_anchors(at_token, key.shape)
+    whole = algebra.separated(*limbs)
     flags = algebra.own_rows_failed(algebra.own_reach_exceeded(whole, anchors))
     down, up = algebra.own_anchored(whole, anchors)
     keys_staged, flags = _staged(call, key, key * up, staged[0], flags)

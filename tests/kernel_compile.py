@@ -42,7 +42,7 @@ from sharded import collective_axes
 
 from dew import _cache
 from dew._builds import generation_builds
-from dew._devices import cuda_builds, nvidia_gpus
+from dew._devices import cuda_builds, nvdisasm, nvidia_gpus
 from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
@@ -1275,7 +1275,7 @@ def _assembly(ptx: str, generation: str, build: str, decoded: bool) -> Assembly:
     cubin's binary (`assembled.binary_of`, decoded when `decoded`, its notes of a loss ptxas's), None where
     ptxas took none."""
     ptxas = ptxas_of(build)
-    disassembler = sass.disassembler() if decoded else None
+    disassembler = nvdisasm() if decoded else None
 
     def made() -> compile_evidence.Evidence:
         text, cubin = _ptxas_cubin(ptx, generation, ptxas)

@@ -734,6 +734,42 @@ def test_a_dense_gated_mlp_read_out_half_a_chunk_at_a_time_is_as_exact_as_its_pl
                         "a gated MLP read out 32 columns at a time", seeds=SEEDS, truth_fn=plain(truth=True))
 
 
+@COMPILES_ON_CPU
+@pytest.mark.parametrize('weighted', [False, True], ids=['two accumulators', 'with column weights'])
+def test_two_paired_programs_read_out_narrow_share_a_b200s_registers(weighted):
+    """Two resident programs of a gated pair, beside their producers, each reading its accumulators (and a
+    column weight's slice) out of tensor memory 32 columns at a time at 128 x 64: the register model holds
+    each accumulator at the 32 columns its consumer loads, not the issuer's 64-column chunk, so it admits the
+    tile its assembly fits spill-free under the producer's cap (row 14311)."""
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+    from test_gemm_paired import swiglu
+
+    from dew.nn.kernels.templates import resources
+
+    producer = 64 if weighted else 80
+    tile = dataclasses.replace(TILE, block_n=64, stages=2, staging=(32, 2), programs=2,
+                               producers=resources.Producers().held({'dew_gmm': producer}))
+
+    def inputs():
+        product, shapes = _gated_product(tile, ColumnLocal(swiglu))
+        if not weighted:
+            return product, shapes
+
+        def product_weighted(x, gate, up, weight):
+            def finish(g, u, w):
+                return swiglu(g, u) * w
+            with generation.chosen(grouped_matmul='mosaic'), tuning.pinned({grouped_matmul.MosaicGmm: tile}):
+                return gemm.gemm(x, gate, None, paired=up, out_dtype=jnp.bfloat16,
+                                 epilogue=Hook(ColumnLocal(finish), (Side(weight, ('columns',)),)))
+        return product_weighted, (*shapes, jax.ShapeDtypeStruct((shapes[1].shape[1],), jnp.float32))
+
+    record, = compile_mosaic_kernels([support.KernelCase('two resident narrow read-outs', inputs)], 'sm100')
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    kernel, = record['kernels']
+    named = kernel['kernel'].split('__')[0]
+    assert (named, kernel['decreased'], kernel['raised']) == ('dew_gmm', producer, 256 - producer), kernel
+
+
 def test_a_tile_is_balanced_at_the_widest_width_the_calls_tile_takes():
     """`derivation._best_width`: an exactly summed tcgen05 call's 256 columns offer no tile (its turns and
     running sums three times its columns of tensor memory, past a CTA's); a balance read against those

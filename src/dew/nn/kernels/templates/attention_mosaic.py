@@ -1477,7 +1477,6 @@ class MosaicForward(_Mainloop[Tiles]):
         return None
 
 
-
 def streams(query, target: targets.GpuTarget) -> bool:
     """Whether `query`'s arithmetic intensity is below `target`'s tensor-to-memory ridge point."""
     rated = cost.rates(target, device=True)
@@ -1824,7 +1823,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                          and (dq_summed(family, config.consumers)
                               or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
-        if (min(config.block_q, config.block_k) < family.role_rows
+        if (not family.places_on_role and min(config.block_q, config.block_k) < family.role_rows
                 and not _fewer_hooked(self.score_mod, family)):
             return False
         if not (_columns_legal(ba, config, family, dtype)
@@ -1944,9 +1943,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def derived_category[K: Hashable](self, ba: tokamax.BoundArguments, target: targets.GpuTarget,
                                       category: Callable[[BackwardTiles], K]) -> K | None:
         """The category of the legal schedule `price_config` prices least (a priced whole candidate before
-        any unpriced or spilling one, then the faster, order breaking ties; the first where one alone is
-        legal or `target` holds no rates; `None` when none is legal), without pricing candidates that cannot
-        change the winning category (`cheapest_category`)."""
+        any unpriced one, and that before any past its register cap, then the faster, order breaking ties;
+        the first where one alone is legal or `target` holds no rates; `None` when none is legal), without
+        pricing candidates that cannot change the winning category (`cheapest_category`)."""
         candidates = self._offered(ba, target)
         if not candidates or not ranks(candidates, target):
             return category(candidates[0]) if candidates else None
@@ -2028,8 +2027,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return None
 
     def price_config(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget
-                     ) -> tuple[bool, float] | None:
-        """Price `config`'s backward launches on `target` as `(unpriced, seconds)`, or None if uncountable."""
+                     ) -> tuple[int, float] | None:
+        """Price `config`'s backward launches on `target` as `(rank, seconds)`, or None if uncountable: rank 0
+        priced, 1 holding work `target` prices none of, 2 a launch past its register cap (`_over_cap`)."""
         if ba.arguments["score_params"]:
             return None
         operands = tuning.shapes(ba.args)
@@ -2039,7 +2039,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
-            unpriced = _over_cap(launches)
+            unpriced = False
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2054,7 +2054,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                              warps=warps, serial=serial[dq])
                 unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
                             or bool(cost.spanned(work, latency)[1]))
-        return unpriced, total
+        return 2 if _over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
         return dkv_launch.dq_reader_planned(config, ba.arguments["query"], target)

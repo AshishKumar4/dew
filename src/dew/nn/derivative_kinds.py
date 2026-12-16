@@ -11,9 +11,10 @@ and not the declarations' (`dew._code`)."""
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
+from jax._src import core as jax_core
 from jax._src.interpreters import partial_eval
 from jax.extend.core import create_call_primitive
 
@@ -106,16 +107,30 @@ class KernelGlue:
     forward's saved values and operands and the outputs' cotangent. A span whose call returns fewer results
     than its function holds the places of those it returns among the function's (`kept`: a span returns a
     value once and a saving rule's no operand it saves, `marked`; dead-code elimination drops a result no one
-    reads, `_dropped`), None where it returns them all."""
+    reads, `_dropped`), None where it returns them all; one whose call reads fewer arrays than it was bound
+    over, the places among `operands` of those it reads (`read`: dead-code elimination drops an operand its
+    body never reads, a norm's pullback its input, whose type alone its reverse takes), None where it reads
+    them all."""
 
     declared: Statement | None = dataclasses.field(default=None, compare=False)
     statics: tuple[tuple[int, object], ...] = dataclasses.field(default=(), compare=False)
     layout: Callable | None = dataclasses.field(default=None, compare=False)
     operands: tuple = dataclasses.field(default=(), compare=False)
     kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
+    read: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
     hooked: Callable | None = dataclasses.field(default=None, compare=False)
     """A launch's pullback span's call with a hook on its first result before its store
     (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
+
+    def given(self, types: Sequence) -> tuple[int, ...] | None:
+        """The places among the arrays its span was bound over (`operands`) of a call's arrays of `types`:
+        those it still reads (`read`); None where they are other types (a transformed span's: a batch's, a
+        linearization's), whose call states nothing of its statement."""
+        places = tuple(range(len(self.operands))) if self.read is None else self.read
+        if len(places) != len(types) or not all(jax_core.typematch(own, self.operands[place])
+                                                for own, place in zip(types, places, strict=True)):
+            return None
+        return places
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
@@ -237,17 +252,26 @@ _calls_dropped = partial_eval.dce_rules[marked_call_p]
 
 def _dropped(used_outputs: list[bool], live_inputs: list[bool], equation):
     """JAX's dead-code elimination of a marked call (its call primitive's), a declared launch's span told
-    the places among its function's results of those it still returns (`KernelGlue.kept`). A declared kind
-    on a call of other results than it counts is a transformation's of its span (a JVP's, a partial
-    evaluation's pieces, which JAX binds under the same kind), whose call states no statement: undeclared."""
+    the places among its function's results of those it still returns (`KernelGlue.kept`) and among the
+    arrays it was bound over of those it still reads (`KernelGlue.read`). A declared kind on a call of other
+    results than it counts is a transformation's of its span (a JVP's, a partial evaluation's pieces, which
+    JAX binds under the same kind), whose call states no statement: undeclared; one on a call of other
+    operands than it counts keeps its places as they were, which no longer name its operands' (a reader
+    takes its span only where they do)."""
     used_inputs, cleaned = _calls_dropped(used_outputs, live_inputs, equation)
     kind = equation.params["kind"]
     if (cleaned is None or not isinstance(kind, KernelGlue) or kind.declared is None
-            or len(cleaned.outvars) == len(equation.outvars)):
+            or (all(used_outputs) and all(used_inputs))):
         return used_inputs, cleaned
     places = range(len(used_outputs)) if kind.kept is None else kind.kept
-    told = (undeclared(kind) if len(places) != len(used_outputs) else dataclasses.replace(kind, kept=tuple(
-        place for place, used in zip(places, used_outputs, strict=True) if used)))
+    if len(places) != len(used_outputs):
+        return used_inputs, cleaned.replace(params={**cleaned.params, "kind": undeclared(kind)})
+    given = range(len(used_inputs)) if kind.read is None else kind.read
+    told = dataclasses.replace(
+        kind, kept=kind.kept if all(used_outputs) else tuple(
+            place for place, used in zip(places, used_outputs, strict=True) if used),
+        read=kind.read if all(used_inputs) or len(given) != len(used_inputs) else tuple(
+            place for place, used in zip(given, used_inputs, strict=True) if used))
     return used_inputs, cleaned.replace(params={**cleaned.params, "kind": told})
 
 

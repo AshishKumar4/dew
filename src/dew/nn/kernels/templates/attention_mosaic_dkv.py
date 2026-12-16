@@ -489,6 +489,10 @@ def walked_held(family: mosaic.Family, tiles: BackwardTiles, walked: int, dtype,
         return False
     if fused and _stores_whole(family):
         return False  # A walk staging its lefts adds no dQ a step (its turns no dQ's).
+    if placed.walked(family).staged_lefts and walked & (walked - 1):
+        # Its turn laid in its collective layout, whose tiles take a power-of-two step of queries: a width-64
+        # walk's 192-query step did not lower (its tiling's `(3, 64)` rows).
+        return False
     walks = ((placed.by_output(family, keys=True), placed.by_output(family, keys=False)) if apart
              else (family,))
     return all(each.product_columns(placed_scratch(each, walked, dtype, halves, widths if each.holds_keys
@@ -736,9 +740,10 @@ class _PlacedDq:
             return last
 
         last = lax.fori_loop(0, self._steps(lo, hi, role), step, jnp.int32(-1))
+        # The last adds' reads of the ring waited for; no load in the launch reads dQ back, and the adds are
+        # reductions, so no wait for their writes follows (a full one an L1 invalidate on a B200).
         plgpu.wait_smem_to_gmem(0, wait_read_only=True)
         freed(last)
-        plgpu.wait_smem_to_gmem(0)
 
     def read(self, lo, hi) -> None:
         """The launch's dQ reader warpgroup (`handoffs.DQ_READER`) over the walk's steps `lo` to `hi`: each

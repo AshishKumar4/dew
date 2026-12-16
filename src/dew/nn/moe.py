@@ -56,7 +56,7 @@ from dew.nn.derivatives import Realization, Statement, bind, with_tangents_forme
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
-from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, recomputing
+from dew.nn.residuals import RECOMPUTED, RETAINED, Residual, chain_names, recomputing
 
 from .activations import (
     GatedActivation,
@@ -1411,17 +1411,17 @@ def _recipe_chain(x: jax.Array | Gathered, kernels: tuple, hook: Callable, group
     recipe (`projections.recipe_chain`: the gate and up one product of the rows laid in each group's
     blocks, the hidden activation `hook`'s, quantized in one launch reading both, then the down product),
     the masters' values the compute dtype's where its quantizations read them (`rounded_to`), the gate's
-    and up's products kept under the names a remat policy reads, where the recipe takes the chain; None
-    elsewhere (no recipe, one taking no chain, a packed bank, a rung retaining the gated product, which
-    the chain never forms), each projection then its own (`_recipe_joined`, `expert_projection`)."""
-    if (recipe_role() is None or Residual.GATED_PRODUCT in RETAINED.value
-            or (matrices := _recipe_matrices(kernels)) is None):
+    and up's products kept under the names a remat policy reads, and its hidden activation where the rung
+    retains the gated product (`chain_names`), where the recipe takes the chain; None elsewhere (no recipe,
+    one taking no chain or none keeping the hidden activation, a packed bank), each projection then its own
+    (`_recipe_joined`, `expert_projection`)."""
+    if recipe_role() is None or (matrices := _recipe_matrices(kernels)) is None:
         return None
     gate, up, down = matrices
     with projection_role("experts"):
         chained = projections.recipe_chain(jnp.asarray(gathered(x), compute), up, down, hook,
                                            out_dtype=compute, gate=gate, group_sizes=group_sizes,
-                                           names=(Residual.GATE_PROJ, Residual.UP_PROJ), rounded_to=compute)
+                                           names=chain_names(), rounded_to=compute)
     return None if chained is None else _computed(chained, compute)
 
 
