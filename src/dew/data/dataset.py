@@ -267,7 +267,7 @@ class Closeable(Protocol):
     def close(self) -> None: ...
 
 
-def closed(stream: object) -> None:
+def closed(stream: Iterator[Batch] | None) -> None:
     """`stream` closed where it holds resources a stopped run must release (`Closeable`); nothing else."""
     if isinstance(stream, Closeable):
         stream.close()

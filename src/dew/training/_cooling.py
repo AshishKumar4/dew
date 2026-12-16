@@ -28,8 +28,9 @@ if TYPE_CHECKING:
     from dew.training.trainer import Trainer
 
 
-def branch_resumed(trainer: Trainer, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-                   shardings: Placement[TrainState], position: Position) -> tuple[bool, TrainState, Position]:
+def branch_resumed[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: Interval,
+                         state: TrainState, shardings: Placement[TrainState], position
+                         ) -> tuple[bool, TrainState, Position]:
     """The cooldown branch a preemption cut short (`FitRun.cooling`), run again where the run stands on
     its step: at its start, or where a resume's replay (`FitRun.replaying`) reached the step a save
     inside an update holds, from the state and data position it rebuilt (row 16688); at the run's last
@@ -44,9 +45,9 @@ def branch_resumed(trainer: Trainer, plan: FitPlan, run: FitRun, interval: Inter
     return cut, state, position
 
 
-def cooled(trainer: Trainer, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
-           shardings: Placement[TrainState], position: _position.Place, pending: Pending
-           ) -> tuple[TrainState, bool]:
+def cooled[L, E](trainer: Trainer[L, E], plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
+                 shardings: Placement[TrainState], position: _position.Place, pending: Pending
+                 ) -> tuple[TrainState, bool]:
     """Train the cooldown branch `pending` from `state`, on the run's batches from its data `position`,
     by the run's own compiled steps at the rates its state holds times the branch's decay
     (`scaled_rates`); score every suite on it as `cooldown/<split>` at the run's step, and discard
