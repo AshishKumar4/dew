@@ -39,8 +39,10 @@ from jax import lax
 from dew._distributions import wellformed
 from dew._records import finite
 from dew.batch import token_ids, valid_order
+from dew.mesh import explicit_placement
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED
+from dew.nn.sharding import on_shards
 from dew.sampling.vocabulary import (
     Referencing,
     Tokenizing,
@@ -309,37 +311,38 @@ class TopP(_Numerical):
 
 
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
-    """`scores` `[..., vocab]` filtered as `TopK` of `k` and then `TopP` leaving out the ascending tail of
-    mass at most `excluded_mass` of what `TopK` kept filter them, in float32, a row at a time (`jax.vmap`: no
-    collective across the rows a mesh splits): the `k` highest read by `lax.top_k`, the entries tied at the
-    `k`th counted over the whole row, and the nucleus found over them alone, where `TopP.apply` sorted every
-    entry of the row, the `k` kept and every filtered one (248K a row a decode step). As the two filter: an
-    entry tied at the `k`th kept by `TopK`, the tail's ties left out from the lowest index, the best never;
-    every entry kept as it is, every other `FILTER`."""
+    """`scores` `[rows, vocab]` filtered as `TopK` of `k` and then `TopP` leaving out the ascending tail of
+    mass at most `excluded_mass` of what `TopK` kept filter them, bit for bit, in float32, a row at a time:
+    the `k` highest read by `lax.top_k` and sorted alone, and the row as `TopP.apply`'s sort of every entry
+    orders it laid out from them (the filtered entries, those tied at the `k`th by index, those above by
+    value and index), where `TopP.apply` sorted the whole row (248K entries a row a decode step), its tail
+    found by the same arithmetic on it. Rows an Explicit axis splits filter where they lie (`on_shards`), no
+    collective across them."""
     def row(values: jax.Array) -> jax.Array:
-        top, order = lax.top_k(values, min(k, values.shape[-1]))
-        cutoff, best = top[-1], top[0]
+        width = values.shape[-1]
+        top, order = lax.top_k(values, min(k, width))
+        cutoff, count = top[-1], top.shape[0]
         tied = values == cutoff
         ties, held = jnp.sum(tied), jnp.sum(top == cutoff)
-        # The kept entries' probabilities, each by its share of what `TopK` keeps: the `k` highest and every
-        # entry tied at the `k`th beyond them.
-        share = jnp.exp(cutoff - best)
-        total = jnp.sum(jnp.exp(top - best)) + (ties - held).astype(jnp.float32) * share
-        # In ascending order: the tied entries first, by index, each `share / total`; then the entries above
-        # the `k`th, by value and index.
+        filtered = width - ties - count + held
         ascending, at = lax.sort((top, order), num_keys=2)
-        above = jnp.where(ascending > cutoff, jnp.exp(ascending - best) / total, 0.0)
-        tail = ties.astype(jnp.float32) * share / total + jnp.cumsum(above) <= excluded_mass
-        tail = tail & (ascending > cutoff) & (jnp.arange(at.shape[0]) < at.shape[0] - 1)
-        rank = jnp.cumsum(tied) - 1
-        tied_out = tied & ((rank + 1).astype(jnp.float32) * share / total <= excluded_mass)
-        # Where every kept entry ties at the `k`th, the best, the last of them by index, is never left out.
-        tied_out = tied_out & ~((held == top.shape[0]) & (rank == ties - 1))
-        out = tied_out.at[at].max(tail) | (values < cutoff)
-        return jnp.where(out, FILTER, values)
+        place = jnp.arange(width)
+        above = ascending[jnp.clip(place - filtered - ties + held, 0, count - 1)]
+        laid = jnp.where(place < filtered, FILTER, jnp.where(place < filtered + ties, cutoff, above))
+        tail = (jnp.cumsum(jax.nn.softmax(laid)) <= excluded_mass).at[-1].set(False)
+        # Back to the entries: a tied one by its rank among the tied, one above the `k`th by its place.
+        out = tied & tail[jnp.clip(filtered + jnp.cumsum(tied) - 1, 0, width - 1)]
+        lifted = (ascending > cutoff) & tail[jnp.clip(filtered + ties - held + jnp.arange(count), 0,
+                                                       width - 1)]
+        return jnp.where(out.at[at].max(lifted) | (values < cutoff), FILTER, values)
 
-    wide = scores.astype(jnp.float32)
-    return jax.vmap(row)(wide.reshape(-1, wide.shape[-1])).reshape(wide.shape)
+    def filtered(rows: jax.Array) -> jax.Array:
+        return jax.vmap(row)(rows.astype(jnp.float32))
+
+    placed = explicit_placement(jax.typeof(scores))
+    split = None if placed is None or not placed.spec else placed.spec[0]
+    return filtered(scores) if split is None else on_shards(filtered, jax.sharding.PartitionSpec(split),
+                                                            (scores,))
 
 
 def _nucleus(transform) -> float | jax.Array | None:
