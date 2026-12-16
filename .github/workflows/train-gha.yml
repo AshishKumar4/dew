@@ -12,6 +12,7 @@ on:
       - rust/**
       - rust-toolchain.toml
       - tools/build_rust.sh
+      - tools/sync_tree.py
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -136,7 +137,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
       - name: Build rust/'s extension
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         shell: bash
@@ -145,7 +146,7 @@ jobs:
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
 
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
@@ -645,7 +646,7 @@ jobs:
         if: hashFiles('rust/**') != ''
         with:
           path: ~/.cache/dew/rust-artifacts
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh') }}
+          key: rust-${{ runner.os }}-${{ hashFiles('rust/**', 'rust-toolchain.toml', 'tools/build_rust.sh', 'tools/sync_tree.py') }}
       - id: pythons
         name: Choose the shard's Pythons
         env:
