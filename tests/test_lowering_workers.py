@@ -16,6 +16,7 @@ import kernel_compile as kc
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
@@ -353,8 +354,8 @@ def test_an_operands_type_keys_a_lowering_alike_on_any_mesh_around_its_launch():
     lowered again on the tracing thread)."""
     def typed(axes: tuple[str, ...], chip: str):
         held = generation.gpu_mesh(jax.sharding.AbstractMesh((1,) * len(axes), axes), chip)
-        aval = jax.core.ShapedArray((64, 128), jnp.bfloat16,
-                                    sharding=jax.sharding.NamedSharding(held, jax.sharding.PartitionSpec()))
+        aval = ShapedArray((64, 128), jnp.bfloat16,
+                           sharding=jax.sharding.NamedSharding(held, jax.sharding.PartitionSpec()))
         return kept_lowerings._typed(aval)
 
     run = typed(("fsdp", "tensor"), "sm90")
