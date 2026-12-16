@@ -1454,6 +1454,16 @@ def _drawn_order(build: _Build, pipeline: Pipeline) -> Callable[[int], tuple[tup
     if build.lowering.rooted:
         places = _repeated(places, None, _name(pipeline), build.loading)
     stage = pipeline.fixed_batch
+    if stage.balance is not None:
+        # Each block of the order as its batch balances it, by the work of the rows the read holds there
+        # (`WorkBalancedRows`): a step's set of rows is one at any count of readers.
+        from dew.data.balance import WorkBalancedRows, work_field
+
+        rows = build.records(pipeline, DataPartition())
+        if build.lowering.rooted:
+            rows = _repeated(rows, None, _name(pipeline), build.loading)
+        field = work_field(stage.balance, pipeline)
+        places = WorkBalancedRows(places, rows, stage.balance, stage.size, field)
     batches = build.placed(places.batch(stage.size, batch_fn=list), pipeline, DataPartition(),
                            pipeline.after_batch)
 

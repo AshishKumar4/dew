@@ -172,26 +172,31 @@ class _WorkBalancedIterator(pygrain.DatasetIterator[Batch]):
         self._rows.close()
 
 
-class WorkBalancedRows(IndexedRows[Batch]):
-    """A share's indexed rows, each block of `balance.steps` steps of `batch` rows given in its balanced
-    order (`balanced_order`), each row's work read along `field`: a block's order made as a row of it is
-    first asked and kept while its rows are asked, so no read holds more than one block's order."""
+class WorkBalancedRows[Item](IndexedRows[Item]):
+    """A global order's `given` items, each block of `balance.steps` steps of `batch` rows (over `shares`
+    shares, each cutting every `shares`-th) given in the balanced order of the `rows` at their places
+    (`balanced_order`), each row's work read along `field`: the order's rows themselves, or a twin of their
+    draws a phase continuing a corpus reads (`dew.data.compile._drawn_order`). A block's order is made as an
+    item of it is first asked and kept while its items are asked, so no read holds more than one block's.
+    Each step's rows are one set at any count of shares, so a run resumed at another count trains them."""
 
-    def __init__(self, rows: pygrain.MapDataset, balance: WorkBalance, batch: int, field: str):
-        super().__init__(rows)
-        self._rows, self._balance, self._batch, self._field = rows, balance, batch, field
+    def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, batch: int,
+                 field: str, *, shares: int = 1):
+        super().__init__(given)
+        self._given, self._rows, self._balance, self._batch = given, rows, balance, batch
+        self._field, self._shares = field, shares
         self._size = balance.steps * batch
         self._block: tuple[int, list[int]] | None = None
 
     def __len__(self) -> int:
-        return len(self._rows)
+        return len(self._given)
 
-    def record(self, index: int) -> Batch | None:
+    def record(self, index: int) -> Item | None:
         block, place = divmod(index, self._size)
         if self._block is None or self._block[0] != block:
             start = block * self._size
             held = range(start, min(start + self._size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._block = block, balanced_order(works, self._batch, self._balance, block)
-        return self._rows[block * self._size + self._block[1][place]]
+            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares)
+        return self._given[block * self._size + self._block[1][place]]

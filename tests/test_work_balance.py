@@ -95,3 +95,57 @@ def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_g
             whole = sum(delivered[index + 1] == length for index, length in enumerate(lengths))
             assert consumed <= whole, (delivered, consumed, whole)
     assert consumed == len(lengths), consumed
+
+
+def test_a_balanced_global_order_holds_each_steps_rows_at_any_count_of_readers():
+    """A global order batched with a balance is balanced whole before its readers cut it
+    (`WorkBalancedRows`): each step holds one set of rows whether one reader reads it or two, so a run
+    saved on two readers resumes on one training the steps it would have."""
+    data = compile(Memory(rows(32)).batch(4, balance=WorkBalance(split=2, steps=2)), read="indexed",
+                   loading=READ)
+
+    def steps(partition: DataPartition) -> list[list[int]]:
+        with contextlib.closing(data.train(partition)) as stream:
+            return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 8)]
+
+    whole = [sorted(step) for step in steps(DataPartition())]
+    first, second = steps(DataPartition(0, 2)), steps(DataPartition(1, 2))
+    assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole
+
+
+def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
+    """Two phases of one corpus read in one global order and batched with a balance, the first ending inside
+    a balance window: the second continues the corpus past the rows the first trained as the balance dealt
+    them (`compile._drawn_order`), so no row trains twice."""
+    from dew.data.pipeline import Phases
+
+    phased = [Pipeline(Memory(rows(64)), name="docs").repeat() for _ in range(2)]
+    data = compile(Pipeline(Phases(tuple(phased), (3, None))).batch(4, balance=WorkBalance(split=2, steps=2)),
+                   read="memory", seed=0, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        trained = [index for batch in itertools.islice(stream, 8)
+                   for index in np.asarray(batch["index"]).tolist()]
+    assert len(trained) == len(set(trained)) == 32, trained
+
+
+def texted(row: dict) -> dict:
+    """A record of `length` tokens laid as one document of a row of 8 (`rows`), made by a map of it alone."""
+    length = int(row["length"])
+    return {"index": row["index"], "text": np.ones(8, np.int32),
+            "text_segment_ids": np.asarray([1] * length + [0] * (8 - length), np.int32)}
+
+
+def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it():
+    """An elastic read whose last steps are maps of each record alone that make the field its balance reads:
+    the maps run before the rows' work is read, and two readers' rows of a step are the step one reader
+    reads."""
+    records = [{"index": np.asarray(index), "length": np.asarray(index % 8 + 1)} for index in range(32)]
+    chain = Pipeline(Memory(records)).repeat().map(texted).batch(4, balance=WorkBalance(split=2, steps=2))
+
+    def steps(partition: DataPartition) -> list[list[int]]:
+        with contextlib.closing(compile(chain.elastic(), loading=READ).train(partition)) as stream:
+            return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
+
+    whole = [sorted(step) for step in steps(DataPartition())]
+    first, second = steps(DataPartition(0, 2)), steps(DataPartition(1, 2))
+    assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole

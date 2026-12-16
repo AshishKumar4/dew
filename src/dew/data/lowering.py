@@ -2244,6 +2244,15 @@ class _Build:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         elif self.training and not (self.lowering.records_unending or self.lowering.rooted) and drop:
             rows = rows[: len(rows) // batch_stage.size * batch_stage.size]
+        if self.training and (balance := batch_stage.balance) is not None:
+            # The whole order balanced by block before it is cut into shares, each share's rows dealt among
+            # its microbatches as it cuts them (`WorkBalancedRows`): each step one set of rows at any count of
+            # readers, and a resume seeks into its batches as the run read them.
+            from dew.data.balance import WorkBalancedRows, dealt, work_field
+
+            dealt(size, balance)
+            rows = WorkBalancedRows(rows, rows, balance, batch_stage.size, work_field(balance, pipeline),
+                                    shares=partition.count)
         whole = rows
         # The records after a resume's count go to the shares in turn from the first of them on
         # (`GlobalStream`), so a count that ends inside a batch hands this share the rows the share
@@ -2251,12 +2260,6 @@ class _Build:
         share = partition.first(offset)
         held, real = (partition.cut(offset), True) if self.training else partition.held(len(whole), offset)
         rows = whole[held]
-        if self.training and (balance := batch_stage.balance) is not None:
-            # Each block of the share's rows in its balanced order, by index (`WorkBalancedRows`): a resume
-            # seeks into its batches as the run read them.
-            from dew.data.balance import WorkBalancedRows, dealt, work_field
-
-            rows = WorkBalancedRows(rows, balance, dealt(size, balance), work_field(balance, pipeline))
         batches = rows.batch(size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn))
         if not drop and fill:
             # A pool's shares of a global order that ends step together, a share past the order's last
@@ -2284,7 +2287,8 @@ class _Build:
         share of each batch's rows, every count-th (`DataPartition.cut`), as a validation pass keeps
         them; the maps written after that step run on those rows alone (`_ElasticBatches`)."""
         batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
-        cut = _elastic_cut(pipeline.stages[:batched_at])
+        # A balanced read's maps run before its rows' work is read, which they may make (a text field).
+        cut = batched_at if batch_stage.balance is not None else _elastic_cut(pipeline.stages[:batched_at])
         # Its batch kept, so the whole order is balanced as it is read, each share's rows as it cuts them.
         rows = self.records(dataclasses.replace(pipeline, stages=(*pipeline.stages[:cut], batch_stage)),
                             DataPartition(), shares=partition.count)
