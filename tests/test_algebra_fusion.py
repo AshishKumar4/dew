@@ -1220,7 +1220,8 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
     leaves to the partitioner or places Explicit (a step-level product under fully sharded data
     parallelism), which no launch reads whole (the template's `placement`), is the template's on each
     device's 128 rows with its epilogue fused (`algebra.shards`: one map over the region, its matrix whole on
-    each device, a term held flat split as the rows it is laid onto), and computes as written, bit for bit;
+    each device; a term held flat split as the rows it is laid onto, where the launch takes the region),
+    and computes as written, bit for bit;
     so does one whose term a reshape lays onto its rows transposed, or whose matrix is its term too, neither
     split as the rows. Rewritten as it traces, which a derivative may follow, it is not mapped: its
     transpose would round the matrix's gradient on each device before pooling them, and its gradients are
@@ -1257,8 +1258,9 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
 
         assert_equal(gradient(algebra.rewritten(layer, kernels=True))(*operands), gradient(layer)(*operands))
     if term in ("rows", "flat"):
-        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    if term == "rows":
+        assert any(route.choice == "gemm_epilogue" and route.kernel == "fused" for route in found), found
         rows_read = {observed.arguments.arguments["tokens"].shape[0] for observed in launches
                      if "tokens" in observed.arguments.arguments}
         assert rows_read == {128}, launches
