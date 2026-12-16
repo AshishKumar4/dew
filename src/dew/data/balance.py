@@ -32,7 +32,7 @@ from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
+from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
 from dew.data.staging import Stage
 
 if TYPE_CHECKING:
@@ -252,9 +252,12 @@ class Filled(IndexedRows[Batch]):
 
 def marked(row: Batch, *, real: bool) -> Batch:
     """`row` saying whether it is real (`VALID_ROWS`), as a filled batch's rows say (`FilledBatch`): a repeat
-    filling a short batch out consumes nothing, and a row already marked a repeat stays one."""
+    filling a short batch out consumes, refuses and draws nothing, its private counts none
+    (`dew.data.completion.ROWS`) and its batch column's none, and a row already marked a repeat stays one."""
     real = real and bool(np.all(row.get(VALID_ROWS, True)))
     held = {**row, VALID_ROWS: np.asarray(real)}
+    if not real and CONSUMED in row:
+        held = ROWS.on(held, 0, 0, {}, (), counted=False, drawing=False)
     if not real and EXAMPLES_CONSUMED in row:
         held[EXAMPLES_CONSUMED] = np.zeros_like(np.asarray(row[EXAMPLES_CONSUMED]))
     return held
@@ -289,6 +292,12 @@ class Delivered[Item](Placed[Item]):
     def placed(self, index: int) -> int:
         slot, place = divmod(index, self._size)
         return int(np.asarray(self._order[slot])) * self._size + place
+
+
+DELIVERED = "batches-delivered"
+"""How a ramped balance whose batches a stage after them moves deals its rows (`derived.balance_order`): in
+the order its batches are delivered, whole batches each, a short one filled (`delivered`), its positions
+those of that order and of the reads that make it."""
 
 
 def delivers(pipeline: Pipeline) -> bool:
@@ -390,7 +399,7 @@ def streamed(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, parti
     # An elastic read deals its whole order, which a batch ramp steps (`DataPartition.ramp`), in the order its
     # batches are delivered (`delivered`); no ramp reads a share's own stream.
     dealing = Dealing(balance.steps, batch, () if over is None else over.ramp)
-    if over is not None and over.ramp:
+    if over is not None and over.ramp and delivers(pipeline):
         rows = _delivered_stream(build, rows, pipeline, over, batching.size)
     if (hold := build.held(pipeline, pipeline.batch_at)) is None:
         return WorkBalanced(rows, balance, dealing, field, shares=shares, shards=shards)

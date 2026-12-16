@@ -630,6 +630,71 @@ def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
         assert int((~valid).sum()) == (4 if real[0] == 16 else 0), (seed, valid)
 
 
+@pytest.mark.parametrize("moved", [True, False], ids=["moved", "in place"])
+def test_an_elastic_ramped_balanced_read_counts_each_example_once_and_names_its_delivery_order(moved):
+    """An elastic balanced read of 20 records bounded to them (`examples=20`), its short batch kept, ramped:
+    where a shuffle after its batch moves the batches, each example is counted once whatever the shuffle
+    draws first, none by the repeats filling the short batch out (`dew.data.balance.marked`, the row's
+    private counts cleared), and its positions name the order its balance deals (`derived.balance_order`),
+    so one an earlier dealing saved is refused; with no stage moving them, its read and positions are as
+    they were, naming none (the review of 17112/17113: a repeat credited its row's example, and an elastic
+    ramp's rows passed through the delivery's batches with no stage to move them)."""
+    from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(3).integers(1, 9, 20)
+    records = [{"index": np.asarray(index), "length": np.asarray(length)}
+               for index, length in enumerate(lengths)]
+    for seed in range(4 if moved else 1):
+        chain = (Pipeline(Memory(records)).repeat(1).filter(kept).map(texted)
+                 .batch(8, drop_remainder=False, balance=WorkBalance(steps=1)))
+        chain = chain.shuffle(seed, window=3) if moved else chain
+        data = compile(chain.elastic(), loading=READ, examples=20)
+        train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+        with contextlib.closing(train(DataPartition())) as stream:
+            steps = list(itertools.islice(stream, 2))
+            state = stream.get_state()
+            steps += list(itertools.islice(stream, 4))
+        named = any(held.get("balance_order") for held in plan_derived(state))
+        assert named == moved, (seed, state)
+        if not moved:
+            continue
+        consumed = np.concatenate([np.asarray(step[EXAMPLES_CONSUMED]) for step in steps])
+        valid = np.concatenate([np.asarray(step[VALID_ROWS], bool) for step in steps])
+        assert int(consumed.sum()) == 20 and not consumed[~valid].any(), (seed, consumed, valid)
+
+        def earlier(value):
+            if isinstance(value, dict):
+                return {name: earlier(held) for name, held in value.items() if name != "balance_order"}
+            if isinstance(value, list):
+                return [earlier(held) for held in value]
+            return value
+
+        with contextlib.closing(train(DataPartition())) as refused, pytest.raises(PlanChanged) as why:
+            refused.set_state(json.dumps(earlier(json.loads(state))).encode())
+        assert any("balance_order" in name for name in why.value.differs), why.value.differs
+
+
+def plan_derived(state: bytes) -> list[dict]:
+    """The derived facts every plan a saved position holds names (`dew.data.plan.Plan.derived`)."""
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            if isinstance(value.get("derived"), dict):
+                found.append(value["derived"])
+            for held in value.values():
+                walk(held)
+        elif isinstance(value, list):
+            for held in value:
+                walk(held)
+
+    walk(json.loads(state))
+    return found
+
+
 def restarted_twice_phases(*, finite: bool = False):
     """Two phases of one corpus, balanced and ramped from 4 records a step (the witnesses below): of 24 rows
     read pass after pass, or of 28 read once (`finite`), the second phase ending with the corpus."""

@@ -1887,10 +1887,15 @@ def _training_plan(
                          "with Loading(workers=0)")
     _one_shape(host, partition)
     if "balance" in plan.rules and partition.ramp:
+        from dew.data.balance import DELIVERED, delivers
+
         # The steps a ramp takes, which its balance deals (`DataPartition.ramp`): each its batch from a
-        # record.
+        # record; and where a stage after its batch moves the batches, the order it deals them in, whose
+        # positions a read dealing them otherwise holds no place in (`dew.data.balance.delivered`).
         dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
-        plan = dataclasses.replace(plan, derived={**plan.derived, "balance_steps": dealt})
+        derived = {**plan.derived, "balance_steps": dealt}
+        plan = dataclasses.replace(plan, derived=derived | ({"balance_order": DELIVERED} if delivers(pipeline)
+                                                            else {}))
     if build.global_order:
         return plan
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
