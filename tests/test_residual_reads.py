@@ -349,6 +349,45 @@ def test_a_streamed_memory_loops_fused_sinkhorns_and_blend_are_as_exact_as_xlas(
                     truth_fn=jax.jit(_stepped(looped.clone(dtype=jnp.float64))))
 
 
+@pytest.mark.parametrize("block, layers", [(1, None), (4, None), (4, (4, 8))],
+                         ids=["a read a layer", "sub-blocks one scan", "a sub-block's reads one bank"])
+def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, layers):
+    """A bf16 residual-read loop's training step, its stream in bf16: each read's launch adds its departure to
+    the stream inside it and hands the stream on in bf16 (`attention_residuals.AppliedShift`), wherever the
+    read runs: a read a layer (`DepthAttention.shifted`), a pass's sub-blocks one scan (`PeriodReads`), a
+    sub-block's later layers one bank (`ReadBank`). A launch handing out the float32 departure wrote a wide
+    copy of the stream for the add to read back, each later pass's every layer, and the shift held across
+    the layer another, which the add then wrote: twice the stream's bytes, twice over."""
+    from jax.core import ShapedArray
+
+    from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+    from dew.nn.programs import equations
+
+    rule = ResidualReads(block, TimeReads(3), adapter_rank=4)
+    looped = decoder(Loop(3, layers=layers, step_norm=False, rule=rule)).clone(
+        num_layers=8, emb_features=96, dtype=jnp.bfloat16, residual_in_fp32=False)
+    tokens = ids(length=12)
+    tree = jax.eval_shape(looped.init, jax.random.key(0), tokens)
+
+    def loss(params):
+        return jnp.sum(looped.apply({**tree, "params": params}, tokens, train=True).astype(jnp.float32))
+
+    def launched(equation) -> bool:
+        kind = equation.params.get("kind")
+        return (equation.primitive is marked_call_p and isinstance(kind, KernelGlue)
+                and kind.declared is not None
+                and kind.declared.contract == "test_a_bound_launch_holds_every_order")
+
+    launches = [equation for equation in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr)
+                if launched(equation)]
+    assert launches
+    stream = (*tokens.shape, looped.emb_features)
+    wide = [equation.params["kind"].declared.meaning for equation in launches
+            if any(isinstance(out.aval, ShapedArray) and out.aval.shape == stream
+                   and out.aval.dtype == jnp.float32 for out in equation.outvars)]
+    assert not wide, wide
+
+
 def test_a_one_lane_memory_is_a_gated_running_mean():
     """A loop memory of one lane (`ResidualReads.memory_lanes`, `pass_rules.CrossPassMemory`) reads its lane
     whole and moves it toward a pass's total at its learned rate, with no other lane to mix: a lane already at
