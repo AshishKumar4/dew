@@ -215,8 +215,7 @@ def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
     priced_calls: list = []
-    widened: list = []
-    token, widening = _PRICED.set(priced_calls), _WIDENED.set(widened)
+    token = _PRICED.set(priced_calls)
     try:
         # Discovery already observed the actual unbuilt direct calls. Only a region with a declared
         # fusible product needs the fuser's own stage, launch and price decisions.
@@ -229,13 +228,13 @@ def analysis(region, *inputs) -> Analysis:
         return Analysis(None, None, None, refused=str(refusal))
     finally:
         _PRICED.reset(token)
-        _WIDENED.reset(widening)
 
     def last(choice):
         return next((route for route in reversed(found) if route.choice == choice), None)
     seconds = priced(priced_calls[-1], generation.gpu_target()) if priced_calls else (None, None, False)
     return Analysis(last(EPILOGUE.choice), last(PROLOGUE.choice), last('grouped_matmul'), *seconds,
-                    resident=priced_calls[-1].resident if priced_calls else True, widened=bool(widened))
+                    resident=priced_calls[-1].resident if priced_calls else True,
+                    widened=bool(priced_calls) and priced_calls[-1].widened)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -261,6 +260,9 @@ class Region:
     formed: "Formed | None" = None
     """Its left operand's producer as the kernel's prologue takes it (`Formed`); None where XLA forms the
     operand before the launch either way."""
+    widened: bool = False
+    """Whether its launch reads its rows as their base widened (`Widened`, `_prologue`'s): no stage of
+    theirs, the product computing in the wider dtype; a bare product's region records it too."""
     forms: Mapping | None = None
     """The special functions' forms its launch compiles its hooks' in (`special_forms`), its
     consumers' and its prologue's as `priced` counts them fused."""
@@ -301,11 +303,6 @@ class Formed:
 _PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
     contextvars.ContextVar('fused_gemm_priced', default=None))
 """The regions `_product` traces while `analysis` collects them."""
-
-_WIDENED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
-    contextvars.ContextVar('fused_gemm_widened', default=None))
-"""The widened dtypes of the rows `_prologue` takes as their base widened while `analysis` collects them
-(`Analysis.widened`)."""
 
 
 def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, float | None, bool]:
@@ -493,14 +490,15 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         return found
 
     def plain():
-        # The product with no consumer the launch takes: its prologue alone priced, where it takes one.
-        if collected is None or formed is None:
+        # The product with no consumer the launch takes: its prologue alone priced, where it takes one, or
+        # its rows read as their base widened (no stage of theirs).
+        if collected is None or (formed is None and compute is None):
             return bare(**prologue)
         value, resident, forms = weighed(functools.partial(bare, **prologue))
         collected.append(Region(rows_count, lhs.shape[-1], width, operands,
                                 jnp.dtype(out_dtype), precision, operand_bytes, None, 0.0,
                                 float(math.prod(acc.shape) * acc.dtype.itemsize), formed, forms=forms,
-                                resident=resident))
+                                resident=resident, widened=compute is not None))
         return value
 
     if out_fusion is None:
@@ -549,7 +547,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
             rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
-            resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
+            resident=resident, widened=compute is not None,
+            permuted_bytes=0.0 if scatter is None else float(sum(
                 2 * side.value.size * side.value.dtype.itemsize + scatter.size * scatter.dtype.itemsize
                 for side in sides if 'rows' in side.axes)),
             finished_bytes=float(math.prod(acc.shape) * quantized.stored_bytes((jnp.float32,), (SUMMED,)))
@@ -907,8 +906,6 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
         # launch's own stage, its selector's to take and report as a staged one's is, so a pass weighing the
         # region reads its prologue as the kernel's (`Analysis.prologue`); in XLA where the run names it.
         if _stage(PROLOGUE, split) is not None:
-            if (taken := _WIDENED.get()) is not None:
-                taken.append(split.dtype)
             return split.base, {}, None, split.dtype
         return fusion(), {}, None, None
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
