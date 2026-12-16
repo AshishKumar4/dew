@@ -4628,7 +4628,7 @@ mod tests {
                 };
                 let mut g = ExtractGraph::new(1, 2);
                 let n_fast = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_fast, 0.0, false));
-                let n_slow = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_slow, 0.0, false));
+                let _n_slow = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_slow, 0.0, false));
                 let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
                 let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
                 assert!(ceval.can_prune());
