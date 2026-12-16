@@ -87,6 +87,13 @@ class Global:
     """The rule the run staged its phases by, this Dew's (`STAGES`); None in a position an earlier Dew wrote
     (`decode`)."""
 
+    @property
+    def shifted(self) -> dict[int, int]:
+        """The records a restart opened each phase's order's reader past, by phase: the completed phases'
+        (`shifts`) and its own (`origin`), none for a phase read from its start."""
+        held = [*enumerate(self.shifts), (len(self.completed), self.origin)]
+        return {index: shift for index, shift in held if shift}
+
 
 def encode(place: Global) -> bytes:
     """`place` as the bytes a checkpoint stores for it."""
@@ -152,6 +159,15 @@ def decode(position: bytes) -> Global | None:
                   tokens=tuple(int(end) for end in envelope["tokens"]),
                   origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages),
                   shifts=tuple(int(shift) for shift in envelope.get("shifts", ())))
+
+
+def readable(position: bytes | None) -> Global | None:
+    """`position`, a run's under another data plan, where this Dew reads it (`read`): a relaxed restart
+    (`dew.training._fit.restarted`) carries what it states, and starts afresh from one it cannot."""
+    try:
+        return None if position is None else read(position)
+    except ValueError:
+        return None
 
 
 def read(position: bytes) -> Global:

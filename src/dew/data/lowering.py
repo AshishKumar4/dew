@@ -1115,9 +1115,10 @@ def _reordered(stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygr
     return rows[: min(stage.count, len(rows))]
 
 
-_UNPLACED = (Prefetch, Workers, MapBatch)
-"""The stages after a batch that hold no place in a global order: they buffer, move or host its
-batches, so a resume cuts the batches before them (`_Build.batched`)."""
+_MOVES, _UNPLACED = (Shuffle, Slice, Limit, Repeat), (Prefetch, Workers, MapBatch)
+"""The stages after a batch that move its batches in a global order (the others that hold a place make each
+batch's payload), and those that hold no place in it: they buffer, move or host its batches, so a resume cuts
+the batches before them (`_Build.batched`)."""
 
 
 def _member_key(key: str) -> int:
@@ -2320,11 +2321,10 @@ class _Build:
         batch_stage, batched_at = pipeline.fixed_batch, pipeline.batch_at
         # A balanced read's maps run before its rows' work is read, which they may make (a text field).
         cut = batched_at if batch_stage.balance is not None else _elastic_cut(pipeline.stages[:batched_at])
-        # Its batch kept, the whole order balanced as it is read, past the stages placing its batches under a
-        # ramp, in their delivery order (`dew.data.balance.delivered`), each share's rows as it cuts them.
-        ramped, drop = partition.ramp and batch_stage.balance is not None, batch_stage.drop_remainder
+        # Its batch and, under a ramp, the stages moving its batches kept: balanced in their delivery order.
+        moves, drop = partition.ramp and batch_stage.balance is not None, batch_stage.drop_remainder
         placing = tuple(at for at in pipeline.after_batch
-                        if ramped and not isinstance(pipeline.stages[at], _UNPLACED))
+                        if moves and isinstance(pipeline.stages[at], _MOVES))
         kept = (*pipeline.stages[:cut], batch_stage, *(pipeline.stages[at] for at in placing))
         rows = self.records(dataclasses.replace(pipeline, stages=kept), DataPartition(), over=partition)
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
@@ -2338,10 +2338,10 @@ class _Build:
         """A global order's `batches` through the stages after its batch at `after` that hold a
         place in it (all but `_UNPLACED`), by index: a repeat replaying its first pass, a slice, a
         limit, a window shuffle. A run's batches and their sizes (`_order_records`) go through it, the
-        sizes, or any order of what the batches are (`counted` False), holding no count (`stage`)."""
+        sizes, or any order of what the batches are (`counted` False), holding no count (`stage`), no map."""
         for at in after:
             stage = pipeline.stages[at]
-            if isinstance(stage, _UNPLACED):
+            if isinstance(stage, _UNPLACED) or not (counted or isinstance(stage, _MOVES)):
                 continue
             ordered = (_repeated(batches, stage.epochs, _name(pipeline), self.loading, reseed=False)
                        if isinstance(stage, Repeat)

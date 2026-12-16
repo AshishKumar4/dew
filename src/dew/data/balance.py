@@ -27,10 +27,10 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew.batch import Batch, token_fields, token_layout
+from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch, token_fields, token_layout
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
-from dew.data.dataset import DataPartition, IndexedRows, Ranges
+from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Windowed, WindowOrder
 from dew.data.pipeline import TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
 from dew.data.staging import Stage
@@ -226,39 +226,53 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
         return self._given[start + order[index - start]]
 
 
+class Filled[Item](IndexedRows[Item]):
+    """`rows` in batches of `size`, the short last one filled out with repeats of its own rows as the read
+    fills a short batch (`dew.data.dataset.FilledBatch`, `dew.batch.padded_rows`), so each batch the stages
+    after the batch deliver holds `size` rows wherever they deliver it (`Delivered`). Where `marked`, the
+    read's own rows, each says whether it is real (`VALID_ROWS`), a repeat consuming nothing; a twin's items,
+    places or numbers, are repeated as they are."""
+
+    def __init__(self, rows: pygrain.MapDataset, size: int, *, marked: bool):
+        super().__init__(rows)
+        self._rows, self._size, self._marked = rows, size, marked
+        self._whole, self._tail = divmod(len(rows), size)
+
+    def __len__(self) -> int:
+        return (self._whole + bool(self._tail)) * self._size
+
+    def record(self, index: int) -> Item | None:
+        # A raw index past the rows' length reads the epoch it stands in, as its parent wraps them.
+        epoch, local = divmod(index, len(self))
+        batch, place = divmod(local, self._size)
+        held = self._size if batch < self._whole else self._tail
+        row = self._rows[epoch * len(self._rows) + batch * self._size + place % held]
+        if not self._marked or row is None:
+            return row
+        real = place < held and bool(np.all(row.get(VALID_ROWS, True)))
+        marked = {**row, VALID_ROWS: np.asarray(real)}
+        if not real and EXAMPLES_CONSUMED in row:
+            marked[EXAMPLES_CONSUMED] = np.zeros_like(np.asarray(row[EXAMPLES_CONSUMED]))
+        return marked
+
+
 class Delivered[Item](IndexedRows[Item]):
-    """`rows` in the order the stages after their batch deliver its batches of `size`, row by row: `order`,
-    each delivered batch's place among the batches `rows` make (a shuffle's, a slice's, a repeat's draws of
-    them), a short last batch as short wherever it is delivered. A balance a ramp's steps deal reads its rows
-    so (`delivered`)."""
+    """`rows`, whole batches of `size` (`Filled`), in the order the stages after their batch deliver them,
+    row by row: `order`, each delivered batch's place among the batches `rows` make (a shuffle's, a slice's,
+    a take's, a repeat's draws of them), as many rows as its batches hold, without end where it has none. A
+    balance a ramp's steps deal reads its rows so (`delivered`)."""
 
     def __init__(self, rows: pygrain.MapDataset, order: pygrain.MapDataset, size: int):
         super().__init__([rows, order])
         self._rows, self._order, self._size = rows, order, size
 
-    @functools.cached_property
-    def _slots(self) -> Ranges | None:
-        """Each delivered batch's rows where a short last batch can be delivered anywhere, read as the order
-        is first asked; None where every batch is whole (whole batches alone, or an order that never ends)."""
-        length = len(self._rows)
-        if length == sys.maxsize or not length % self._size:
-            return None
-        return Ranges(tuple(min(self._size, length - self._batch(slot) * self._size)
-                            for slot in range(len(self._order))))
-
-    def _batch(self, slot: int) -> int:
-        """The place among the rows' batches of the batch delivered `slot`th."""
-        return int(np.asarray(self._order[slot]))
-
     def __len__(self) -> int:
-        if self._slots is not None:
-            return len(self._slots)
-        return sys.maxsize if len(self._rows) == sys.maxsize else len(self._order) * self._size
+        batches = len(self._order)
+        return sys.maxsize if batches == sys.maxsize else batches * self._size
 
     def record(self, index: int) -> Item | None:
-        slots = self._slots
-        slot, place = divmod(index, self._size) if slots is None else slots.locate(index)
-        return self._rows[self._batch(slot) * self._size + place]
+        slot, place = divmod(index, self._size)
+        return self._rows[int(np.asarray(self._order[slot])) * self._size + place]
 
 
 def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: int) -> pygrain.MapDataset:
@@ -268,21 +282,28 @@ def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: 
 def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition,
               size: int, *, counted: bool = True) -> tuple[pygrain.MapDataset, tuple[int, ...]]:
     """A global order's `rows` in the order the stages after its batch of `size` deliver them (`Delivered`),
-    where a batch ramp's steps, which a balance deals, cut them (`DataPartition.ramp`): the stages' places of
-    its batches drawn over their numbers, each rows' counts held where the stage holds a batch's
-    (`dew.data.completion`, a row at a time, over the batches a window draws; none where not `counted`); and
-    the stages after the batch left to run, those that hold no place in it. With no ramp, or no stage that
-    places the batches, `rows` as they are: a balance deals each batch whole wherever it goes."""
-    from dew.data.lowering import _UNPLACED
+    where a batch ramp's steps, which a balance deals, cut them (`DataPartition.ramp`): the places the stages
+    that move its batches (`_MOVES`) draw over their numbers, a short last batch filled as the read fills one
+    (`Filled`, its rows marked where `counted`, the read's own), each rows' counts held where the stage holds
+    a batch's (`dew.data.completion`, a row at a time, over the batches a window draws; none where not
+    `counted`); and the stages after the batch left to run, in their order: those that hold no place in it,
+    and those that make each batch's payload (a map), which run on the batches the balance deals. With no
+    ramp, or no stage that moves the batches, `rows` as they are: a balance deals each batch whole wherever
+    it goes."""
+    from dew.data.lowering import _MOVES
 
     after = pipeline.after_batch
-    placing = [at for at in after if not isinstance(pipeline.stages[at], _UNPLACED)]
+    placing = [at for at in after if isinstance(pipeline.stages[at], _MOVES)]
     if not partition.ramp or not placing:
         return rows, after
+    if len(rows) != sys.maxsize and len(rows) % size:
+        # A short last batch dropped where the batch drops it, else filled as the read fills one.
+        drop = pipeline.fixed_batch.drop_remainder
+        rows = rows[: len(rows) // size * size] if drop else Filled(rows, size, marked=counted)
     for at in placing:
         # The batches' numbers: as many as the rows make, or, where they never end, an order of them that
         # never does either.
-        batches = pygrain.MapDataset.range(sys.maxsize if len(rows) == sys.maxsize else -(-len(rows) // size))
+        batches = pygrain.MapDataset.range(sys.maxsize if len(rows) == sys.maxsize else len(rows) // size)
         order = build.placed(batches, pipeline, partition, (at,), counted=False)
         stage = pipeline.stages[at]
         window = stage.window if isinstance(stage, Shuffle) else None
@@ -308,16 +329,19 @@ class _Rows(gx.FlatMapTransform):
 
 def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeline, over: DataPartition,
                       size: int) -> pygrain.IterDataset:
-    """An elastic read's whole order of `rows` as `delivered`'s, a stream: chunks of `size` rows, which the
-    stages after the batch that place its batches deliver as they would its batches, each chunk's rows again,
-    each rows' counts held a row at a time where the stage holds a batch's (`Completed`)."""
-    from dew.data.lowering import _UNPLACED, _as_iter
+    """An elastic read's whole order of `rows` as `delivered`'s, a stream: chunks of `size` rows, a short last
+    one dropped before they move where the batch drops it, which the stages after the batch that move its
+    batches (`_MOVES`) deliver as they would its batches, each chunk's rows again, each rows' counts held a
+    row at a time where the stage holds a batch's (`Completed`)."""
+    from dew.data.lowering import _MOVES, _as_iter
 
-    for at in (at for at in pipeline.after_batch if not isinstance(pipeline.stages[at], _UNPLACED)):
+    drop = pipeline.fixed_batch.drop_remainder
+    for at in (at for at in pipeline.after_batch if isinstance(pipeline.stages[at], _MOVES)):
         stage = pipeline.stages[at]
         hold = build.held(pipeline, at) if isinstance(stage, Shuffle) else None
         units = rows if hold is None else Numbered(rows, reach=hold.reach)
-        placed = build.stage(units.batch(size, batch_fn=list), stage, pipeline, over, at, counted=False)
+        chunks = units.batch(size, drop_remainder=drop, batch_fn=list)
+        placed = build.stage(chunks, stage, pipeline, over, at, counted=False)
         rows = gx.FlatMapIterDataset(_as_iter(placed, build.loading), _Rows(size))
         rows = rows if hold is None else Completed(rows, ROWS)
     return rows
