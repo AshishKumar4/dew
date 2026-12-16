@@ -291,8 +291,8 @@ def test_a_complex_products_real_output_pulls_back_through_its_complex_matrix():
         with jax.enable_x64(new_val=out_dtype == jnp.float64):
             cotangent = jnp.asarray(draw.integers(-3, 4, (8, 8)), out_dtype)
             found = [jax.vjp(product, x, w)[1](cotangent) for product in (
-                lambda x, w: gemm.gemm(x, w, out_dtype=out_dtype),
-                lambda x, w: jnp.real(x @ w).astype(out_dtype))]
+                lambda x, w, out_dtype=out_dtype: gemm.gemm(x, w, out_dtype=out_dtype),
+                lambda x, w, out_dtype=out_dtype: jnp.real(x @ w).astype(out_dtype))]
         for ours, program in zip(*found, strict=True):
             np.testing.assert_array_equal(np.asarray(ours), np.asarray(program), err_msg=str(out_dtype))
 
