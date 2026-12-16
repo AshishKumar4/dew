@@ -209,7 +209,8 @@ def a_blackwells_gathered_product_is_its_gathered_rows_product(interpret_on_cpu:
 @pytest.mark.parametrize("format_", ["mxfp8", "nvfp4"])
 def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_table(format_):
     """`mxfp8_product`'s and `nvfp4_block_product`'s `gather` (row 4851): codes read where they lie by
-    tcgen05's gather."""
+    tcgen05's gather; rows whose quantization wrote their scales in the products' tiles (`tiled`) gathered
+    alike, their scales read in rows, on the template and on XLA's route."""
 
     choice, form, product = {"mxfp8": ("mxfp8", formats.MxFp8, gemm.mxfp8_product),
                              "nvfp4": ("nvfp4_block", formats.NvFp4Block, gemm.nvfp4_block_product)}[format_]
@@ -227,6 +228,16 @@ def test_a_blackwells_gathered_block_scaled_product_gathers_its_scales_by_its_ta
                                            interpret_on_cpu=True))()
     assert {route.kernel for route in routes if route.choice == choice} == {"mosaic"}, routes
     np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    held = form.quantized(jnp.asarray(rng.normal(size=(384, 256)), jnp.float32), tiled=True)
+    picks = jnp.asarray(rng.integers(0, 384, 512), jnp.int32)
+    in_rows = formats.scales_in_rows(held.scales, formats.scale_extents(held))
+    picked = dataclasses.replace(held, codes=held.codes[picks], scales=in_rows[picks], tiled=False)
+    for kernel in ("mosaic", "xla"):
+        with generation.assumed("sm100"), generation.chosen(**{choice: kernel}):
+            got, expected = (jax.jit(lambda lhs, table: product(lhs, matrices, blocks, out_dtype=jnp.float32,
+                                                                interpret_on_cpu=True, gather=table))(*each)
+                             for each in ((held, picks), (picked, None)))
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
 
 
 def test_a_gathered_products_table_covers_every_tile_its_schedule_walks():

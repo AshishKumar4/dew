@@ -436,15 +436,16 @@ def quantize_stage(equation, shape: tuple[int, ...]) -> QuantizeStage | None:
     """The quantizing epilogue stage a stated block-scaled quantize (`derivative_kinds.Quantized`:
     `formats.MxFp8.quantized`, `formats.NvFp4Block.quantized`) is to a product of `shape` (`[rows, columns]`):
     its values the product's shape, its blocks along the product's columns, no live-row bound (a codec reads
-    every row), and NVFP4's tensor scale supplied (`QuantizedRows` reads it as a side; a scale of the values'
-    own reduces the whole tensor first). None for any other equation: a region's grammar asks it of the
-    equation after a product's epilogue (`dew.algebra.fusion`), the region ending there, its outputs the
-    stage's."""
+    every row), its values unrounded and its scales in rows (a stage stores them so, not in the tiles a
+    `tiled` quantize writes), and NVFP4's tensor scale supplied (`QuantizedRows` reads it as a side; a scale
+    of the values' own reduces the whole tensor first). None for any other equation: a region's grammar asks
+    it of the equation after a product's epilogue (`dew.algebra.fusion`), the region ending there, its outputs
+    the stage's."""
     from dew.nn import derivative_kinds
 
     kind = equation.params.get("kind") if equation.primitive is derivative_kinds.marked_call_p else None
     if (not isinstance(kind, derivative_kinds.Quantized) or kind.transposed or kind.masked
-            or (kind.format == "nvfp4") != kind.scaled):
+            or kind.rounded is not None or kind.tiled or (kind.format == "nvfp4") != kind.scaled):
         return None
     values, *scales = (getattr(var.aval, "shape", None) for var in equation.invars)
     if (values != tuple(shape) or len(shape) != 2 or kind.block != _ROWS_CODECS[kind.format][1]

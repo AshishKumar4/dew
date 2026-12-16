@@ -11,6 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from low_precision_support import split_and_alone
 from model_support import float64_twin
 from reference_error import (
     as_given,
@@ -608,19 +609,7 @@ def test_a_recipes_experts_of_rows_an_explicit_axis_splits_are_each_devices_shar
             value, pull = jax.vjp(projected, rows, matrices)
             return (value, *pull(cotangent))
 
-    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
-    alone = []
-    for device in range(8):
-        lo, hi = device * 128, (device + 1) * 128
-        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
-        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
-            rows[lo:hi], matrices, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:8])
-    with jax.set_mesh(mesh):
-        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
-        value, d_rows, d_matrices = jax.jit(pulled)(jax.device_put(rows, split), matrices,
-                                                    jax.device_put(cotangent, split),
-                                                    jnp.asarray(sizes, jnp.int32))
+    (value, d_rows, d_matrices), alone = split_and_alone(pulled, rows, matrices, cotangent, sizes)
     np.testing.assert_array_equal(np.asarray(value), np.concatenate([leaves[0] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_rows), np.concatenate([leaves[1] for leaves in alone]))
     np.testing.assert_array_equal(np.asarray(d_matrices), np.sum([leaves[2] for leaves in alone], axis=0))

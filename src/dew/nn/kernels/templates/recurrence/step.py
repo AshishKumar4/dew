@@ -23,9 +23,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache
+from dew._rime import facts as cost
 from dew.nn import norms, sharding
 from dew.nn.kernels import generation, recurrence, recurrence_algebra, short_conv, targets, tuning
-from dew.nn.kernels.templates import cost, mosaic, resources, scan
+from dew.nn.kernels.templates import mosaic, resources, scan
 from dew.nn.kernels.templates.recurrence.conv import read_taps
 from dew.nn.precision import (
     L2NORM_EPS,
@@ -269,9 +270,11 @@ class _Token:
         return plgpu.load(at, layout=self.block.layout, optimized=False).astype(jnp.float32)
 
     def stored(self, ref, value, *index):
-        """`value` `[heads, columns]` stored at `ref`'s block, as `tile` reads it."""
-        plgpu.store(ref.at[(self.row, pl.ds(self.first, self.block.heads), *index, self.columns)],
-                    value.astype(ref.dtype), optimized=False)
+        """`value` `[heads, columns]` stored at `ref`'s block, as `tile` reads it: each thread's positions
+        its own (`scan.owned_store`), the state's read before by the thread that writes it where the state
+        steps in place. A store a key, the step's state walk waited on two warpgroup barriers a key."""
+        scan.owned_store(ref.at[(self.row, pl.ds(self.first, self.block.heads), *index, self.columns)],
+                         value.astype(ref.dtype))
 
     def per_head(self, scalars):
         """`scalars`, one a head of the block, laid over each head's columns `[heads, columns]` (a block
@@ -420,9 +423,10 @@ class _Conv:
         """Each stream's moved history: the block's values', and each head's queries' and keys' where the
         head is its key head's first."""
         def store(piece, history):
+            # Each thread's channels its own, as `_load` read them (`scan.owned_store`).
             for j, row in enumerate(history):
-                plgpu.store(self.moved.at[self.token.row, j, pl.ds(*piece)], row.astype(self.moved.dtype),
-                            optimized=False)
+                scan.owned_store(self.moved.at[self.token.row, j, pl.ds(*piece)],
+                                 row.astype(self.moved.dtype))
 
         pieces = self.pieces
         store(pieces[0], rows[0])

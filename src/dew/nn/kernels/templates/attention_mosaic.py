@@ -16,12 +16,13 @@ import tokamax
 from dew import _cache
 from dew._devices import deterministic_ops_requested
 from dew._facts import Held
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
 from dew.nn.kernels.templates import (
     attention_algebra as algebra,
+    attention_mosaic_dkv as dkv_launch,
     corrections,
-    cost,
     mosaic,
     mosaic_sm90,
     mosaic_sm100,
@@ -82,13 +83,6 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
     ranks,
     shared_candidates,
 )
-from dew.nn.kernels.templates.attention_mosaic_dkv import (
-    _dkv_summed_allocations,
-    dkv_allocations,
-    dq_reader_planned,
-    dq_reader_rungs,
-    dq_widths,
-)
 from dew.nn.kernels.templates.attention_mosaic_dq import DQ_KERNEL, _dq_allocations, lane_partials
 from dew.nn.kernels.templates.attention_mosaic_forward import (
     NATURAL_NAME,
@@ -119,6 +113,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     Tiles,
     _padded,
     _width,
+    assembled_registers,
     backward_bundle,
     backward_family,
     backward_layouts,
@@ -139,7 +134,6 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
     mixed_operands,
     named_layouts,
     peaks_tiles,
-    placed_scratch,
     reducing,
     refused,
     rescues,
@@ -1139,17 +1133,21 @@ class MosaicForward(_Mainloop[Tiles]):
 
     def held(self, ba: tokamax.BoundArguments, config: Tiles, *, decides: bool | None = None,
              masked: bool = False) -> bool:
-        if not self.within(self.registers(ba, config, decides=decides, masked=masked), config):
+        # A tcgen05 family's assembler decides its registers (`assembled_registers`), a Hopper's estimate
+        # proposing (its d256 walk past it spills).
+        dtype = ba.arguments["query"].dtype
+        if not (assembled_registers(bundle_of(config, dtype))
+                or self.within(self.registers(ba, config, decides=decides, masked=masked), config)):
             return False
         if ba.arguments.get("residuals") is not Kept.SPLIT:
             return True
         # Its peaks launch's at that launch's tiles (`peaks_tiles`), once a role-placed walk names the
         # relaunch they run on (`_relaunched`; `legal` holds them there).
-        dtype = ba.arguments["query"].dtype
         peaks = peaks_tiles(bundle_of(config, dtype), config)
         if peaks is not config and bundle_of(peaks, dtype).places_on_role:
             return True
-        return self.within(self.registers(ba, peaks, peaks=True, decides=decides), peaks)
+        return (assembled_registers(bundle_of(peaks, dtype))
+                or self.within(self.registers(ba, peaks, peaks=True, decides=decides), peaks))
 
     def _rewalk_admitted(self, ba: tokamax.BoundArguments, launched: Tiles,
                          target: targets.GpuTarget) -> bool:
@@ -1749,10 +1747,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for columns in (walked, width, value_width))
                 or (config.fused and width != placed.PAIRED_DQ_WIDTH)):
             return False
-        halves = dq_widths(family, width * tiles.columns, walked) if config.fused else ()
-        products = placed_scratch(family, walked, query.dtype, halves,
-                                  (width, value_width) if family.holds_keys else (width,))["products"]
-        return family.product_columns(products) <= (target.tmem_columns or 0)
+        halves = dkv_launch.dq_widths(family, width * tiles.columns, walked) if config.fused else ()
+        return dkv_launch.walked_held(family, tiles, walked, query.dtype, halves, (width, value_width),
+                                      target, fused=config.fused)
 
     def legal(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget) -> bool:
         if (config.stages < 1 or config.columns < 1
@@ -1787,7 +1784,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                                                   (dkv.stages, dkv_family))):
             return False
         walked_dkv = placed.walked_launch(dkv_family) == "dkv" if dkv_family.places_on_role else None
-        if walked_dkv is False or (
+        if walked_dkv is False or (config.outputs and not walked_dkv) or (
                 walked_dkv and not self._walked_legal(ba, config, dkv_family, dkv, target)):
             return False
         if dq_family.places_on_role and (config.fused or placed.walked_launch(dq_family) != "dq"):
@@ -1852,8 +1849,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
         `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
         which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
-        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares. Empty
-        where the device has none or none fits."""
+        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares, a dK/dV
+        launch apart by output before columns (`outputs`). Empty where the device has none or none fits."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1869,8 +1866,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
         launches = (keys, found.get(placed.PAIRED_KEYS.name))
         if base is not None:
-            fused = (next((config for step in steps for config in (keys_first(
-                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name),)
+            climbed = functools.partial(dkv_launch.dq_reader_climbed, self, ba, target=target)
+            fused = (next((config for step in steps for config in (climbed(keys_first(
+                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name)),)
                 if self.takes(ba, config, target)), None) for dkv in launches if dkv is not None)
             if taken := tuple(config for config in fused if config is not None):
                 return taken
@@ -1881,10 +1879,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                               key=lambda pair: (sum(pair), pair))
 
         def two(dkv: mosaic.Family) -> BackwardTiles | None:
+            # Apart by output (`outputs`) before columns: dV's walk of its scores alone, dK's of both.
             configs = (keys_first(step, dkv, block_q=queries.rows, block_k=walked, stages=2,
                                   consumers=queries.consumers, family=queries.name, columns=dq_cols,
-                                  dkv_columns=None if dkv_cols == dq_cols else dkv_cols)
-                       for dq_cols, dkv_cols in column_pairs for walked in extents for step in steps)
+                                  dkv_columns=None if dkv_cols == dq_cols else dkv_cols, outputs=apart)
+                       for dq_cols, dkv_cols in column_pairs
+                       for apart in ((False, True) if dkv_cols == 1 else (False,))
+                       for walked in extents for step in steps)
             return next((config for config in configs if self.takes(ba, config, target)), None)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
@@ -2055,13 +2056,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return unpriced, total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
-        return dq_reader_planned(config, ba.arguments["query"], target)
+        return dkv_launch.dq_reader_planned(config, ba.arguments["query"], target)
 
     def rungs(self, ba: tokamax.BoundArguments, config: Hashable) -> Iterator[Hashable]:
         """A fused placed walk's refused config's dQ reader budgets, then none (`dq_reader_rungs`)."""
         if not isinstance(config, BackwardTiles):
             return iter(())
-        return dq_reader_rungs(config, ba.arguments["query"], self.launch_target())
+        return dkv_launch.dq_reader_rungs(config, ba.arguments["query"], self.launch_target())
 
     def tmem_columns(self, ba: tokamax.BoundArguments, config: BackwardTiles,
                      target: targets.GpuTarget) -> int:
@@ -2250,13 +2251,11 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
             elif self.query_only:
                 launches = []
             else:
-                summed = _dkv_summed_allocations(
-                    dkv_family, dkv, width, value_width, columns=dkv.columns,
-                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds))
-                launches = [(False, dkv_family, dkv, dkv_allocations(
+                launches = dkv_launch.dkv_launches(
                     dkv_family, dkv, width, value_width, dtype, stages=dkv_stages, params=self.score_types,
-                    limit=targets.shared_budget(target), logits=logits, reduces=self.score_reduces,
-                    tiled=any(kind in TILED for kind in self.score_kinds)), summed)]
+                    key_grads=sum(kind == Kind.KEY for kind in self.score_kinds), logits=logits,
+                    limit=targets.shared_budget(target), reduces=self.score_reduces,
+                    tiled=any(kind in TILED for kind in self.score_kinds))
             if not config.fused:
                 dq = _dq_allocations(family, config, width, value_width, dtype, dq_stages,
                                      params=self.score_types)

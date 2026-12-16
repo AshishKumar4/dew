@@ -911,7 +911,11 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     then the identity and the run's adds its gradients to the carry in place, where a switch reading the
     parameters wrote a zero cotangent of each that a skipped pass does not read, every one a copy (an sm103
     looped step's hundreds). The entries of the layers `views` run (a pass's block and, exiting, its coda)
-    and of no layer, floating throughout; None while the parameters are made."""
+    and of no layer, floating throughout and typed on the trace's mesh: inside an explicit region
+    (`sharding.explicit_over`) an entry typed on the mesh outside it is one the region reads where it lies
+    (`looping._placed_passes`: the embedding and the head, which no pass reads, a table a layer looks rows up
+    in), which the passes read as it is, no tap of it carried across them; None while the parameters are
+    made."""
     from .backbones.decoder_stack import PassView
     from .backbones.layer_names import group_layers
 
@@ -920,9 +924,15 @@ def gradient_taps(model: nn.Module, views: Sequence) -> dict | None:
     parts = [part for view in views
              for part in ((view,) if isinstance(view, PassView) else (view.block, view.coda))]
     read = {layer for part in parts for layer in range(part.first, part.first + part.count)}
+    mesh = jax.sharding.get_abstract_mesh()
+
+    def tapped(leaf) -> bool:
+        return jnp.issubdtype(leaf.dtype, jnp.inexact) and (
+            not mesh.explicit_axes or jax.typeof(leaf).sharding.mesh == mesh)
+
     return {name: jax.tree.map(_tap, tree) for name, tree in model.variables.get('params', {}).items()
             if ((run := group_layers(name)) is None or not read.isdisjoint(run))
-            and all(jnp.issubdtype(leaf.dtype, jnp.inexact) for leaf in jax.tree.leaves(tree))}
+            and all(tapped(leaf) for leaf in jax.tree.leaves(tree))}
 
 
 def taps_stopped(function: Callable, taps: dict | None) -> Callable:

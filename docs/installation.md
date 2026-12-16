@@ -58,7 +58,7 @@ source .venv/bin/activate
 uv pip install dewml --extra-index-url https://pypi.dewml.dev/simple
 ```
 
-To install the current revision of the repository instead of the release, name it: `uv pip install "dewml @ git+https://github.com/AshishKumar4/dew" --extra-index-url https://pypi.dewml.dev/simple`, and pin a commit, `"dewml @ git+https://github.com/AshishKumar4/dew@<commit>"`, to reproduce a run later. An install that names dewml resolves its dependencies afresh, unpinned and unhashed; one whose every file is verified installs a lock from a checkout instead, `sh tools/install_environment.sh cpu` (or `cuda12`, `cuda13`), which requires every hash and installs the checkout itself last, the one part no hash holds. Dew installs its JAX build and the Flax release pyproject.toml's dependencies allow.
+To install the current revision of the repository instead of the release, name it: `uv pip install "dewml @ git+https://github.com/AshishKumar4/dew" --extra-index-url https://pypi.dewml.dev/simple`, and pin a commit, `"dewml @ git+https://github.com/AshishKumar4/dew@<commit>"`, to reproduce a run later. A source or git install builds Rime's Rust core (`_rime`), which requires rustup's `cargo` on `PATH` on macOS and Windows; Linux installs the pinned toolchain automatically. An install that names dewml resolves its dependencies afresh, unpinned and unhashed; one whose every file is verified installs a lock from a checkout instead, `sh tools/install_environment.sh cpu` (or `cuda12`, `cuda13`), which requires every hash and installs the checkout itself last, the one part no hash holds. Dew installs its JAX build and the Flax release pyproject.toml's dependencies allow.
 
 The CPU install is enough for the [Quickstart](getting-started.md).
 
@@ -101,18 +101,18 @@ A run applies it too: on a machine with an NVIDIA GPU, `prepare_process`, or the
 ### Dew's JAX build
 
 <!-- BEGIN JAX requirement (site/scripts/gen_install.py) -->
-Dew requires `jax>=0.12.2.post25,<0.12.3`.
+Dew requires `jax>=0.12.2.post27,<0.12.3`.
 <!-- END JAX requirement -->
 
 It is upstream JAX's 0.12.2, which no JAX release has yet, with fixes no release has either, built from [AshishKumar4/jax](https://github.com/AshishKumar4/jax) and served by Dew's package index, the one every install above names, which serves Dew's JAX build, dewml's releases and the forks Dew carries, Qwix's build among them (the `quantization` extra). The CUDA plugins the `cuda12` and `cuda13` extras install (`jax-cuda12-plugin`, `jax-cuda13-plugin`) and their PJRT plugins (`jax-cuda12-pjrt`, `jax-cuda13-pjrt`, where Mosaic GPU compiles a kernel's PTX) are Dew's builds of its native code, carrying the Mosaic GPU fixes below that live in them, and the index serves them too.
 
 <!-- BEGIN Dew's JAX builds (site/scripts/gen_install.py) -->
-Dew's CUDA and PJRT plugins are post25's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post25's. jaxlib is Dew's build too, `jaxlib==0.12.2.post25` on every machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
+Dew's CUDA and PJRT plugins are post27's on x86_64 and aarch64 (a GH200's Grace) alike, and the `kernel-compile` extra's (x86_64 only) are post27's. jaxlib is Dew's build too, `jaxlib==0.12.2.post27` on every machine. These pins cover Linux x86_64 and aarch64, macOS arm64 and Windows x86_64. No JAX release has that version: the plugin client reads its native metadata, and libtpu 0.0.53 loads into it as into the stock one.
 <!-- END Dew's JAX builds -->
 
 Each GPU lock (`locks/cuda12.txt`, `locks/cuda13.txt`) carries each machine's pins under its markers, so a GH200 installs the same file. Every other package comes from PyPI.
 
-The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2) on upstream XLA 4816cb7877, the revision upstream jax main pins on 2026-12-13, and 85 commits over it (0.12.2.post25), oldest first:
+The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2) on upstream XLA 4816cb7877, the revision upstream jax main pins on 2026-12-13, and 100 commits over it (0.12.2.post27), oldest first:
 
 - Pallas Triton, which upstream deleted, carried while Dew's kernels use it.
 - XLA: optimizer, precision and numerical correctness (an operation labeled `xla_no_contract` rounds on its own; a strength-reduced dot multiplies in its accumulator's type).
@@ -132,8 +132,10 @@ The build is upstream jax main of 2026-12-09 (11e69865ff, version 0.12.2) on ups
 - 0.12.2.post23's own, native and Python: its XLA is upstream's 4816cb7877, which holds the five fixes post22 carried, with the fork's patches replayed onto it and upstream jax's two adapters to it; a large ragged all-to-all spreads its copy over four blocks a multiprocessor of its GPU; a convolution compiled without its GPU runs no TF32 engine its precision forbids (a HIGHEST-precision convolution prepared on a compile-only GPU ran TF32 on an H100); Mosaic GPU plans a tiled transfer, and strips a kernel for its cache key, once a process; a misaligned bulk copy traps on its warp's vote, so ptxas no longer serializes a persistent kernel's wgmmas around it; a staged custom_jvp or custom_vjp keeps no trace that staged it alive. Linux x86_64 takes its natives; every other machine keeps post22's under post23's Python until its build is verified.
 - 0.12.2.post24's own, Python alone over post23's native release: a Mosaic TPU kernel is serialized at a version the installed libtpu reads, on a TPU VM or not (version 20 below libtpu 0.0.55, upstream jax's gate), where post23's Python wrote its XLA's version 22 for a compile-only TPU, which libtpu 0.0.53 refuses.
 - 0.12.2.post25's own, native and Python: CopyFusion fuses a fill's copies into it in every computation, not the entry alone, so the copies of a zero a conditional's branches share are written by the fill's kernel, not read back by a device-to-device copy each; an all-reduce moves out of a loop through a negation, a zero padding and a multiply by a replicated factor, to each of its stores, and with the compatible all-reduces a store sums with it (a scanned layer's all-reduces leave its scan); Mosaic GPU slices TMEM block scales wider than a tile of columns along rows in whole tiles, through the dialect too; mpmd_map, `pl.kernel` and `plgpu.kernel` take `input_output_aliases`, checked and batched as `pallas_call`'s. A program's cache digests read a canonical module whose alike private functions are one, named by their place in its call graph, so every process of a program states it alike however often each traced its nested jits, and their persistent-cache reads agree; a read vote that times out names its program and the votes held.
+- 0.12.2.post26's own, native and Python: a refusal for want of device memory or of a kernel's resources states what was refused as a status payload of its own key (an allocation, an autotuner's every config's outcome, a kernel's shared or tensor memory, a launch the driver refused), read as `JaxRuntimeError.payloads`; a compiled module is read one instruction at a time through the HLO bindings, past the 2 GiB a protobuf holds, and an all-reduce a loop's store hoists is bounded alone; a program's private functions are named for its cache digests by a native pass; Mosaic GPU drops repeated collective barriers in a native pass and reads a lowering's shared memory bound from its held inputs; an interpreted Pallas kernel's threads run under a checked `shard_map`.
+- 0.12.2.post27's own, native and Python: a dynamic slice fusion takes a slice only where every offset it starts at is aligned, clamped as the slice clamps it, so a token shift's unaligned targets no longer reach a Mosaic GPU kernel as an unaligned buffer; jaxlib states the schema of a runtime error's payloads, and the HLO bindings whether a schedule holds a computation's sequence; a pickled literal array unpickles with its type. Every machine takes its natives.
 
-Each commit on the fork's release branch (`release/0.12.2.post25`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
+Each commit on the fork's release branch (`release/0.12.2.post27`) states its fixes and why Dew needs them. A fix goes from the build once a JAX release has it, and Dew then returns to that release.
 
 ## Optional extras
 

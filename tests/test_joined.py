@@ -383,6 +383,59 @@ def test_a_gated_mlps_training_step_takes_its_gate_and_up_side_by_side_its_kerne
     assert step(("gate_up", "apart")) == ({"apart"}, False, set())
 
 
+class _ConcatenatedPair(nn.Module):
+    """Two bf16 projections of one input as a hyper-connection's down and inject are
+    (`dew.nn.hyper_connections`: `float32_dot_general`, no bias), concatenated where `joined` and the
+    join holds (`joined.concatenated_dense`), else each its own call."""
+
+    joined: bool = True
+    dtype: jnp.dtype = jnp.bfloat16
+
+    @nn.compact
+    def __call__(self, x):
+        from dew.nn.joined import concatenated_dense, concatenates
+        from dew.nn.precision import float32_dot_general
+
+        down, inject = (Dense(128, use_bias=False, dtype=self.dtype, dot_general=float32_dot_general,
+                              name=name) for name in ("down", "inject"))
+        if self.joined and concatenates((down, inject), x):
+            return concatenated_dense(x, (down, inject))
+        return down(x), inject(x)
+
+
+def test_projections_a_concatenation_joins_run_side_by_side_each_its_own_output():
+    """Projections `joined.concatenated_dense` joins (a hyper-connection's down and inject) of widths a launch
+    takes side by side, interpreted on an assumed H100 with the template named, are one launch over both
+    kernels' columns, each its own output (`joined.beside_dense`: no matrix of them concatenated, padded and
+    its output sliced again at every step), computing their outputs and the gradients of their input and
+    kernels within tests/reference_error.py's rule of their own calls, on par from float64 (check 1)."""
+    from dew.nn.kernels import tuning
+
+    shape = (2, 64, 256)
+    params = jax.tree.map(lambda leaf: leaf + 0.1 * jax.random.normal(jax.random.key(8), leaf.shape),
+                          _ConcatenatedPair().init(jax.random.key(7), jnp.zeros(shape, jnp.bfloat16)))
+    wide = with_gradients(_ConcatenatedPair(joined=False, dtype=jnp.float64).apply)
+
+    def truth(*operands):
+        # The float64 truth through XLA's products, which a float64 product runs on.
+        with generation.chosen(grouped_matmul="xla"), generation.routes(alone=True):
+            return wide(*operands)
+
+    with (generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul="mosaic"),
+          tuning.seen() as launches):
+        def draw(seed):
+            # Its input, and a cotangent of each projection's output.
+            keys = jax.random.split(jax.random.key(seed), 3)
+            x, *cotangents = (jax.random.normal(key, (*shape[:-1], width)).astype(jnp.bfloat16)
+                              for key, width in zip(keys, (shape[-1], 128, 128), strict=True))
+            return params, x, tuple(cotangents)
+
+        assert_as_exact(with_gradients(_ConcatenatedPair().apply),
+                        with_gradients(_ConcatenatedPair(joined=False).apply), draw,
+                        "a concatenated pair side by side", seeds=8, truth_fn=truth)
+    assert any(observed.arguments.arguments.get("beside") for observed in launches), launches
+
+
 def test_a_gated_mlps_gate_and_up_side_by_side_are_as_exact_as_apart_from_float64():
     """A bf16 gated MLP whose gate and up run side by side (`gate_up` joined, the GEMM template named and
     interpreted on an assumed H100: one launch over both kernels' columns, `joined.beside_dense`, its input

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import jax
 import jax.numpy as jnp
@@ -18,7 +19,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import gemm, generation, tuning
+from dew.nn.kernels import gemm, generation, verdict_store
 from dew.nn.kernels.templates import lowering_workers, report
 
 
@@ -42,8 +43,8 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
     its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept, in a
-    directory of its own (`tuning.verdicts_kept_in`): read from the host's store, an earlier run's verdicts
-    left the block nothing to certify, so it shipped nothing."""
+    directory of its own (`verdict_store.verdicts_kept_in`): read from the host's store, an earlier run's
+    verdicts left the block nothing to certify, so it shipped nothing."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
@@ -55,7 +56,7 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
 
     jax.monitoring.register_event_listener(heard)
     try:
-        with (tempfile.TemporaryDirectory() as verdicts, tuning.verdicts_kept_in(verdicts),
+        with (tempfile.TemporaryDirectory() as verdicts, verdict_store.verdicts_kept_in(verdicts),
               kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
               generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
               else contextlib.nullcontext(),
@@ -160,7 +161,7 @@ def _attention_taken(monkeypatch, tmp_path, tokens: int):
         return attended.astype(jnp.float32).sum()
 
     kept = _Kept()
-    with monkeypatch.context() as shipping, tuning.verdicts_kept_in(str(tmp_path / "verdicts")):
+    with monkeypatch.context() as shipping, verdict_store.verdicts_kept_in(str(tmp_path / "verdicts")):
         shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
         _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
             ((1, tokens, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
@@ -223,6 +224,33 @@ def test_lowering_workers_kernels_are_read_by_a_parent_tracing_on_its_own_gpu():
     assert told["workers/lowered"] + told["workers/read"] and not told["lowerings/unshared"], told
 
 
+class _Attached:
+    """A GPU of a running backend as a parent's step holds it: `device`'s platform, kind and id, on another
+    host's process, its client no compile-only runtime's (`_devices.deviceless`)."""
+
+    def __init__(self, device) -> None:
+        self.platform, self.device_kind, self.id = device.platform, device.device_kind, device.id
+        self.process_index = device.process_index + 1
+        self.client = types.SimpleNamespace(runtime_type="stream_executor")
+
+
+def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_ones_its_workers_rebuild():
+    """A parent's mesh of attached GPUs, on its hosts' processes, and the mesh its lowering workers rebuild
+    of it, compile-only GPUs of their kind and ids in the worker's own process (`Placement.mesh`): one mesh
+    as a kernel's context states it (`options.price_context`'s `provenance`, `kernel_context`'s), two as a
+    program's price does, whose XLA compile tunes on an attached GPU alone. A kernel's context stated where
+    each device ran, so a parent on its own GPUs named every kernel its workers lowered apart from theirs,
+    and lowered each again."""
+    from dew.nn.kernels import options
+
+    parent = kc._device("sm90")
+    rebuilt = lowering_workers.Placement.of((parent, frozenset())).mesh()
+    attached = types.SimpleNamespace(empty=False, shape=parent.shape, axis_types=parent.axis_types,
+                                     devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
+    assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
+    assert options._price_mesh(attached) != options._price_mesh(rebuilt)
+
+
 _PRICED_AFTER = """
 import json, sys
 if sys.argv[1] == "pallas first":
@@ -241,6 +269,38 @@ def test_a_kernels_price_context_is_one_whichever_of_pallas_and_dew_a_process_im
     imported Pallas first was named apart from its parent's and lowered again (a cold MLA step's 42)."""
     first, after = (fresh(_PRICED_AFTER, order) for order in ("pallas first", "dew first"))
     assert first == after != "None"
+
+
+@COMPILES_ON_CPU
+def test_a_lowering_workers_provider_is_asked_for_its_launchs_triton_lowerings():
+    """A Pallas Triton launch (a row norm's, `norm_swiglu.rms_norm`) lowered within a lowering worker's hold
+    (`kept_lowerings.holding`) asks the worker's provider for its lowerings, as a Mosaic GPU launch does, so
+    the worker sends them back: held for Mosaic GPU's alone, they asked its process's own provider, which sent
+    none, and its parent lowered each again (a cold MLA step's row norms, forward and backward)."""
+    from dew.nn.kernels import norm_swiglu
+    from dew.nn.kernels.templates import kept_lowerings
+
+    asked: list[str] = []
+
+    def plain(rows, scale):
+        wide = rows.astype(jnp.float32)
+        normed = wide * jax.lax.rsqrt(jnp.mean(wide * wide, -1, keepdims=True) + 1e-6)
+        return (normed * scale).astype(rows.dtype)
+
+    class Asked(kept_lowerings.PallasLowerings):
+        def lookup(self, request):
+            asked.append(type(request).__module__)
+
+    mesh = jax.sharding.Mesh(generation.compile_only_gpus("sm90")[:1], ("data",))
+    placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    rows = jax.ShapeDtypeStruct((88, 1000), jnp.bfloat16, sharding=placed)
+    scale = jax.ShapeDtypeStruct((1000,), jnp.float32, sharding=placed)
+    with (generation.assumed("sm90"), jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm90")),
+          kept_lowerings.holding(Asked(None, report.kernel_identity))):
+        jax.jit(lambda rows, scale: norm_swiglu.rms_norm(rows, scale, 1e-6, jnp.bfloat16, offset=False,
+                                                         after_cast=False, portable=plain)
+                ).trace(rows, scale).lower()
+    assert kept_lowerings._PROVIDERS["triton lowering"] in asked, asked
 
 
 def test_a_launch_offered_where_no_lowering_worker_can_start_is_lowered_here():

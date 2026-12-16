@@ -30,6 +30,7 @@ from dew.nn.kernels.targets import (
     architecture,
     capability,
     shared_budget,
+    sku_target,
     tpu,
 )
 
@@ -335,6 +336,8 @@ def gpu_target(identifier: str | None = None) -> GpuTarget:
         return _resolved(device, device_generation(), real)
     if identifier in TARGETS:
         return TARGETS[identifier]
+    if (sku := sku_target(identifier)) is not None:
+        return sku
     for target in TARGETS.values():
         if identifier.lower() in target.aliases:
             return target
@@ -696,7 +699,7 @@ def gpu_facts(part: str | None = None) -> GpuFacts:
         thread_registers=resources and resources.thread_registers,
         resident_threads=resources and resources.resident_threads,
         resident_blocks=resources and resources.resident_blocks,
-        dense_peaks=MappingProxyType(dict(target._part(target.dense_peaks) or {})),
+        dense_peaks=MappingProxyType(dict(target.peaks)),
         instruction_families=target.architecture.issuers,
         bundles=tuple(bundle.name for bundle in bundles.layouts(target.generation, 'bfloat16')))
 

@@ -15,7 +15,7 @@ import tokamax
 
 from dew import _cache, _code, _facts
 from dew._facts import Held
-from dew.nn.kernels import generation, targets, tuning
+from dew.nn.kernels import generation, targets, tuning, verdict_store
 from dew.nn.kernels.templates import report, resources
 from dew.nn.precision import wide_cpu_arithmetic
 
@@ -64,13 +64,13 @@ def _derived_once(derive: Callable) -> Callable:
 def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: targets.GpuTarget,
                      inputs: tuple, contexts: tuple) -> Hashable | None:
     """`derive`'s config for `ba` on `target`: an earlier start's derivation where the tuning store holds it
-    under what decides it (`_derivation_key`, `tuning.stored_choice`), else derived and kept there, since
-    pricing a template's candidates traces each one's launches. Derived each start where no key states what
-    decides it."""
+    under what decides it (`_derivation_key`, `verdict_store.stored_choice`), else derived and kept there,
+    since pricing a template's candidates traces each one's launches. Derived each start where no key states
+    what decides it."""
     key = _derivation_key(derive, op, ba, inputs, contexts)
     if key is None:
         return derive(op, ba, target)
-    if isinstance(stored := tuning.stored_choice(target.generation, key), tuple):
+    if isinstance(stored := verdict_store.stored_choice(target.generation, key), tuple):
         config, *kept = stored
         # Each read again as its derivation read it, for a holding around this one: none refused since, it
         # holds.
@@ -97,7 +97,7 @@ def _kept_derivation(derive: Callable, op, ba: tokamax.BoundArguments, target: t
                 besides.append(identity)
             case _:
                 return config
-    tuning.store_choice(target.generation, key, (config, tuple(sorted(besides))))
+    verdict_store.store_choice(target.generation, key, (config, tuple(sorted(besides))))
     return config
 
 

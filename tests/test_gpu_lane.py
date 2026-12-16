@@ -481,6 +481,30 @@ def test_controller_measured_pool_reaches_the_worker_and_child_hold_serializes_f
     assert len(lane_runs(tmp_path, Path(names[0]).stem)) == 1
 
 
+def test_a_lane_that_sees_two_gpus_gives_its_files_shares_of_the_one_with_less_memory(
+        ci, tmp_path, monkeypatch, cache_worker):
+    """A lane seeing two GPUs (two emulated H100s, a node's pair) is answered a line for each by nvidia-smi,
+    and XLA takes a process's fraction of each: the file's share is of the GPU holding less, 40 GiB here, its
+    10-GiB arena a quarter of it."""
+    url, stored, _ = cache_worker
+    [name] = gpu_lane_at(tmp_path, monkeypatch, url, 1)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    (tmp_path / "bin/nvidia-smi").write_text(
+        "#!/bin/sh\ncase \"$*\" in *memory.total,memory.reserved*) printf '82488, 568\\n41528, 568\\n';; "
+        "*memory.total*) printf '82488\\n41528\\n';; *) printf '81920\\n81920\\n';; esac\n")
+    interpreter(tmp_path, "3.12")
+    fetcher(tmp_path)
+    gib = 2 ** 30
+    key = ci.record_key("3.12", ci.row("3.12", name, ""), ci.run_keys.device_class())
+    stored["/" + key] = json.dumps({"key": None, "depends": [name], "peak": gib, "shares": 0, "pools": 0,
+                                    "arena": 10 * gib}).encode()
+    monkeypatch.setenv("DEW_GPU_UNIT_NEEDS", json.dumps({name: [8 * gib, 15 * gib]}))
+    out = tmp_path / "verdict.json"
+    assert ci.gpu_lane("3.12", [name], out, cache="off", processes=2, deadline=600.0) == 0
+    [(share, *_)] = lane_runs(tmp_path, Path(name).stem)
+    assert float(share) == 0.25
+
+
 def test_a_gpu_lane_runs_each_file_in_a_process_of_its_own_within_its_memory_share(
         ci, tmp_path, monkeypatch, cache_worker):
     """The GPU lane runs each file once, in a process of its own. A file no

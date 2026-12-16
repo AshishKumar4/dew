@@ -19,6 +19,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.experimental.xla_metadata import set_xla_metadata
 
+from dew import _cache
 from dew.nn import programs
 from dew.nn.kernels.templates import kernel_names, outputs
 from dew.nn.sharding import checked, computed_from, per_shard
@@ -30,9 +31,9 @@ def triton_rules() -> dict:
     """Triton's rules, including Dew's, before either hook admission or the first launch."""
     from jax._src.pallas.triton import lowering
 
+    from dew._rime.op_work import reduced_precision
     from dew.algebra import scaled
     from dew.nn import derivatives, division
-    from dew.nn.kernels.templates.operation_work import reduced_precision
 
     with _REGISTERING:
         derivatives.triton_lowerings()
@@ -68,9 +69,9 @@ def mosaic_gpu_rules() -> dict:
     """One complete registry for hook admission and launch, even on concurrent traces (row 13752)."""
     from jax._src.pallas.mosaic_gpu import core, lowering
 
+    from dew._rime.op_work import reduced_precision
     from dew.algebra import scaled
     from dew.nn import division
-    from dew.nn.kernels.templates.operation_work import reduced_precision
 
     with _REGISTERING:
         _register_mosaic_gpu(jax.lax.reduce_precision_p, reduced_precision)
@@ -256,8 +257,8 @@ class InPlace[Outputs]:
         return self.launch(program, (*self.outputs, *held), aliases, count)
 
 
-_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = contextvars.ContextVar(
-    "grid", default=((), ()))
+_GRID: contextvars.ContextVar[tuple[tuple[str, ...], tuple[int, ...]]] = _cache.outside_pricing(
+    contextvars.ContextVar("grid", default=((), ())))
 """The grid's axes by name and its cluster's extents while a Mosaic GPU launch's body traces (`kernel`)."""
 
 
@@ -318,7 +319,8 @@ def _aval(struct: jax.ShapeDtypeStruct) -> jax_core.ShapedArray:
                                 manual_axis_type=struct.manual_axis_type)
 
 
-_INTERPRETING: contextvars.ContextVar[bool | None] = contextvars.ContextVar("interpreting", default=None)
+_INTERPRETING: contextvars.ContextVar[bool | None] = _cache.outside_pricing(
+    contextvars.ContextVar("interpreting", default=None))
 """Whether the launch whose body is tracing runs in Pallas's interpreter (`_traced`, every launch's body);
 None outside any launch's body."""
 

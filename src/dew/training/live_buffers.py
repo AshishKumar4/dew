@@ -168,15 +168,15 @@ def _stated(executable: jax.stages.Compiled) -> tuple[bytes | None, Callable[[in
 
 def assignment_of(executable: jax.stages.Compiled) -> Assignment | None:
     """`executable`'s buffer assignment read beside its compiled module, each decoded once; None where the
-    backend states no assignment (a plugin serving no executable metadata) or no module it reads
-    (`hlo.compiled_modules`: a program beyond the 2 GiB XLA serializes), or one of no buffer: a compile
-    XLA stopped before optimizing, its entry arguments alone over its memory limit (`memory.LIMIT_EXIT`),
-    whose allocations are its arguments' sizes and nothing it assigned."""
+    backend states no assignment (a plugin serving no executable metadata) or the compile holds no module
+    (`hlo.compiled_modules`: no executable), or one of no buffer: a compile XLA stopped before optimizing, its
+    entry arguments alone over its memory limit (`memory.LIMIT_EXIT`), whose allocations are its arguments'
+    sizes and nothing it assigned."""
     assignment, argument = _stated(executable)
     if assignment is None or not (modules := hlo.compiled_modules(executable)):
         return None
     (module,) = modules
-    read = Assignment(assignment, module.as_serialized_hlo_module_proto(), argument)
+    read = Assignment(assignment, module, argument)
     return read if read.buffers else None
 
 
@@ -196,19 +196,20 @@ def live_intervals(executable: jax.stages.Compiled) -> tuple[LiveInterval, ...] 
 
 
 class Assignment:
-    """Decode the buffer assignment and HLO module once. The optional parameter map restores call
-    positions after pruning, constant hoisting and token insertion."""
+    """Decode the buffer assignment and read the HLO module (`hlo.walk`) once. The optional parameter map
+    restores call positions after pruning, constant hoisting and token insertion."""
 
-    def __init__(self, assignment: bytes, module: bytes, argument: Callable[[int], int | None] | None = None):
+    def __init__(self, assignment: bytes, module: hlo.NativeModule | hlo.Module | bytes,
+                 argument: Callable[[int], int | None] | None = None):
         self.proto: Any = hlo.message_class("xla.BufferAssignmentProto").FromString(assignment)
-        compiled: Any = hlo.message_class("xla.HloModuleProto").FromString(module)
+        compiled = hlo.walk(module)
         self.instructions = {instruction.id: instruction for computation in compiled.computations
                              for instruction in computation.instructions}
         self.computations = {computation.id: computation for computation in compiled.computations}
         self.computation_of = {instruction.id: computation.name for computation in compiled.computations
                                for instruction in computation.instructions}
         # Each computation's instructions in the order the module's schedule runs them, where it states one.
-        self.sequences = [list(sequence.instruction_ids) for sequence in compiled.schedule.sequences.values()]
+        self.sequences = [list(order) for order in compiled.schedule.values()]
         # Where each instruction runs in a trace (`scheduled`), built for the trace last read and kept.
         self.placing: tuple[Mapping[tuple[str, str], int], dict[int, int]] | None = None
         self.descended = provenance(compiled, argument)
@@ -1152,8 +1153,8 @@ _DESCENDED_FROM_NONE = frozenset((
 """Ops whose outputs' sizes descend from no parameter's axis."""
 
 
-def provenance(module, argument: Callable[[int], int | None] | None = None):
-    """Each instruction's provenance in `HloModuleProto` `module`, by its id: an array's `Dims`, a tuple's a
+def provenance(module: hlo.Module, argument: Callable[[int], int | None] | None = None):
+    """Each instruction's provenance in `module` (`hlo.walk`'s), by its id: an array's `Dims`, a tuple's a
     list of its elements'. Read through the dimension maps each op states (a dot's and a cuBLAS call's
     dimension numbers, a reduce's, broadcast's and transpose's dimensions, a reshape's and bitcast's merges, a
     gather's and a convolution's dimension numbers), into fusion, call and conditional bodies from their

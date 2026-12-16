@@ -1577,14 +1577,12 @@ def boxed(table: Mapping[Suffix, LogicalAxes]) -> Iterator[None]:
     (`dew.nn.kernels.generation.chosen`'s, alike). The table it is bound under is read whole, here
     (`_bound_under`)."""
     _bound_under()
-    with _facts.recording(alone=True) as reads:
+    with _facts.answering(boxed_at, _bound_under):
         token = _BOXED.set(dict(table))
         try:
             yield
         finally:
             _BOXED.reset(token)
-    set_here = {*_facts.of(boxed_at, reads), *_facts.of(_bound_under, reads)}
-    _facts.replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
 ADAPTER_RANK = "adapter_rank"

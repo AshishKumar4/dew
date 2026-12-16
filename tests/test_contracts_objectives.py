@@ -132,6 +132,8 @@ def test_the_supported_likelihoods_hold_every_order():
                  marks=pytest.mark.check1_shards(seeds=512, per_task=128)),
     pytest.param("normal", "fused", id="normal-fused",
                  marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
+    pytest.param("normal", "fused apart", id="normal-fused-apart",
+                 marks=pytest.mark.check1_shards(seeds=512, per_task=256)),
     pytest.param("near the largest", "whole", id="near the largest-whole"),
     pytest.param("near the largest", "tiled", id="near the largest-tiled"),
     pytest.param("near the largest", "fused", id="near the largest-fused"),
@@ -142,20 +144,28 @@ def test_the_supported_likelihoods_hold_every_order():
 def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
     """The LM head's three hand-written backwards (`chunked._whole_head`, `_bounded_head`, `_fused`): the
     head's per-token cross entropy and log partition of `hidden @ table.T`, whole, in tiles, or summed with
-    its gradient taken in the forward. Every order, their own forward derivatives among them (a tangent that
-    transposes to the hand-written backward, row 2690), finite wherever float64 is a normal float32 and
-    the plain formula, the whole logits' log-softmax, is. Each head's orders on training's mesh are drawn by
-    CI's map tasks at their largest sized count, 512 (its second orders' sizing), 256 a task, the tiled
-    head's 128: sized in one process the whole head's took 132 s alone and 300 s packed (row 8429), the
-    tiled's 176 s and the fused's 106 s alone (row 10523), the tiled's 134 s a task of 256."""
+    its gradient taken in the forward, the last beside a z-loss weighed apart from its cross entropy
+    (`fused_head_loss`'s `z_weights`, a looped decoder's last pass at its pass weight). Every order, their
+    own forward derivatives among them (a tangent that transposes to the hand-written backward, row 2690),
+    finite wherever float64 is a normal float32 and the plain formula, the whole logits' log-softmax, is.
+    Each head's orders on training's mesh are drawn by CI's map tasks at their largest sized count, 512 (its
+    second orders' sizing), 256 a task, the tiled head's 128: sized in one process the whole head's took
+    132 s alone and 300 s packed (row 8429), the tiled's 176 s and the fused's 106 s alone (row 10523), the
+    tiled's 134 s a task of 256."""
     targets = jnp.asarray([[0, 3, 10, 2], [7, 1, 4, 9]], jnp.int32)
     weights = jnp.ones(targets.shape, jnp.float32)
+    # The cross entropy at a pass's weight, none at some targets, the z-loss at every target's whole weight.
+    apart = head == "fused apart"
+    shared = (jnp.asarray([[0.25, 0.0, 0.25, 0.25], [0.0, 0.25, 0.25, 0.25]], jnp.float32) if apart
+              else weights)
+    z_loss = 0.5 if apart else 0.0
 
     def heads(hidden, table):
         head_table = OutputTable(table, vocab_major=True, precision=jax.lax.Precision.HIGHEST)
-        if head == "fused":
-            total, (_, _, log_z) = chunked.fused_head_loss(hidden, head_table, targets, weights, tile=(4, 4),
-                                                           predict=False)
+        if head.startswith("fused"):
+            total, (_, _, log_z) = chunked.fused_head_loss(
+                hidden, head_table, targets, shared, z_loss=z_loss, z_weights=weights if apart else None,
+                tile=(4, 4), predict=False)
             return jnp.concatenate([total[None], log_z.ravel()])
         losses, _, log_z = chunked.chunked_cross_entropy(hidden, head_table, targets, 2, predict=False,
                                                          tile=None if head == "whole" else (4, 4))
@@ -166,8 +176,9 @@ def test_the_lm_heads_hold_every_order_of_their_gradient(head, edge, request):
         scored = jax.nn.log_softmax(logits, axis=-1)
         losses = -jnp.take_along_axis(scored, targets[..., None], axis=-1)[..., 0]
         log_z = jax.nn.logsumexp(logits, axis=-1)
-        if head == "fused":
-            return jnp.concatenate([jnp.sum(losses * weights)[None], log_z.ravel()])
+        if head.startswith("fused"):
+            total = jnp.sum(losses * shared) + z_loss * jnp.sum(jnp.square(log_z) * weights)
+            return jnp.concatenate([total[None], log_z.ravel()])
         return jnp.stack([losses, log_z])
 
     shape = jax.eval_shape(plain, jnp.zeros((2, 4, 8)), jnp.zeros((11, 8))).shape

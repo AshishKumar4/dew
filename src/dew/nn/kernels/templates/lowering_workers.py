@@ -615,7 +615,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                    peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss << 10)
 
 
-_NOTED = ("dew.nn.kernels.options", "dew.nn.kernels.templates.kernel_names",
+_NOTED = ("dew.kernels", "dew.nn.kernels.options", "dew.nn.kernels.templates.kernel_names",
           "dew.nn.kernels.templates.kept_lowerings", "dew.nn.kernels.templates.report")
 """The loggers whose debug records tell why a worker keyed a lowering none (a selector state no price states,
 a kernel named twice, a value of no exact form), which a worker sends its parent where it keyed one none."""
@@ -653,12 +653,15 @@ _NOTES = 40
 def _facts(inputs: dict | None, mesh: jax.sharding.Mesh) -> Iterator[None]:
     """Within the block, a lowering reads its parent's facts (`Recipe.inputs`) of its process: past its trace,
     which reads none of them and keys its kernels as its parent's does. Its shared memory's bound as the
-    request's key reads it too (`lowering.lowering_inputs` reads Mosaic GPU's bound, not `using`'s)."""
+    request's key reads it too (`lowering.lowering_inputs` reads Mosaic GPU's bound, not `using`'s). Its
+    inputs no price states (`_cache.outside_pricing`): a request's key reads them as their own parts, and a
+    kernel named within them was keyed none."""
     from jax.experimental.mosaic.gpu import core as mgpu_core, lowering_inputs
 
     if inputs is None:
         yield
         return
+    _cache.outside_pricing(lowering_inputs._current)
     with (lowering_inputs.using(lowering_inputs.LoweringInputs(**inputs, mesh=mesh)),
           mgpu_core.artificial_shared_memory_limit(inputs["smem_size_bound"])):
         yield

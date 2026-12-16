@@ -291,7 +291,7 @@ def test_standalone_calls_keep_the_module_order_across_a_nested_jit():
 
 @lowers("sm90")
 def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
-    from dew.nn.kernels import tuning
+    from dew.nn.kernels import verdict_store
 
     shape = jax.ShapeDtypeStruct((128, 128), jnp.float32)
     name = "probe__l0123456789"
@@ -307,7 +307,7 @@ def test_a_shared_kernel_name_preserves_both_compilers_binaries(tmp_path):
     def blocked(*_):
         raise jax.errors.JaxRuntimeError("Shared memory size limit exceeded: requested 262144")
 
-    with tuning.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
+    with verdict_store.verdicts_kept_in(str(tmp_path)), report.compiling_alone(blocked):
         refused, _, _ = report._assembled_launch(lowered, device)
     other = kc._Rebuilt("cuda13", "sm90")
     judged = [entry for _, entry in other(refused).values()]
@@ -457,6 +457,55 @@ def test_a_kernel_body_storing_through_an_inlined_lane_level_copy_keeps_a_progra
     _, portable = kept_lowerings.hooked_program(body_jaxpr)
     assert portable
     kc.lowered_for(kernel, (table,), gpu)
+
+
+@COMPILES_ON_CPU
+def test_a_deviceless_compile_meeting_a_product_no_run_tuned_is_untuned_by_xlas_payload():
+    """A program holding a product no device run has tuned (an odd-shaped bf16 GEMM), compiled without its
+    GPU for that GPU to run (`compiling.for_devices`: every tuned choice required from the autotune cache) is
+    refused as untuned (`compiling.Untuned`) by the payload XLA's NotFound carries
+    (`compiling.AUTOTUNE_CACHE_REQUIRED`), whatever its message says: matched by what XLA's messages said,
+    one dropped or reworded raised the compile's failure as any other."""
+    from dew.nn.kernels.templates import compiling
+
+    lhs = jax.ShapeDtypeStruct((1000, 1016), jnp.bfloat16)
+    rhs = jax.ShapeDtypeStruct((1016, 1032), jnp.bfloat16)
+    lowered = kc.lowered_for(lambda a, b: a @ b, (lhs, rhs), "sm90")
+    with compiling.for_devices(), pytest.raises(compiling.Untuned):
+        compiling.xla_compiled(lowered, None)
+
+
+def test_a_kernel_body_traced_within_a_manual_map_and_under_no_mesh_keeps_one_program():
+    """One kernel's body traced within a map whose axes are manual (a step's `shard_map`, its literal typed
+    under that mesh) and under no mesh (a lowering worker reading a carried literal) keeps one program
+    (`kept_lowerings.hooked_program`, by its values' types but their placements, `terms.unplaced`): a body
+    runs on each device whatever mesh its values' types name. Keyed by them, a worker named a fused
+    epilogue's kernel apart from its parent's, which lowered it again."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.algebra import terms
+    from dew.nn import programs
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = x_ref[...] + 1.0
+
+    operand = jax.ShapeDtypeStruct((64, 128), jnp.float32)
+    kernel = plgpu.kernel(body, out_type=operand)
+    spec = jax.sharding.PartitionSpec()
+    mapped = jax.shard_map(kernel, mesh=kc._device("sm90"), in_specs=spec, out_specs=spec, check_vma=False)
+
+    def traced(function):
+        closed = jax.make_jaxpr(function)(operand)
+        native = programs.NATIVE_KERNELS
+        (launch,) = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in native]
+        return launch.params["jaxprs"][0] if "jaxprs" in launch.params else launch.params["jaxpr"]
+
+    alone, within = traced(kernel), traced(mapped)
+    # Keyed apart where their values' placements are stated, as every other structural key states them.
+    assert terms.parameter_key(alone) != terms.parameter_key(within)
+    (first, portable), (second, also) = map(kept_lowerings.hooked_program, (alone, within))
+    assert portable and also and first == second, (first, second)
 
 
 def test_a_kernel_body_splitting_its_tiles_runs_keeps_a_program_every_process_states_by_its_runs():

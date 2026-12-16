@@ -20,6 +20,7 @@ from jax.experimental import mesh_utils
 from jax.sharding import AbstractMesh, AxisType, Mesh, NamedSharding, PartitionSpec as P
 from jax.tree_util import KeyPath
 
+from dew._coordination import from_every_process
 from dew._devices import device_memory
 from dew.batch import FROZEN, Variables, unboxed
 from dew.mesh import (
@@ -896,25 +897,44 @@ def _implied_collectives(mesh: Mesh, rows: tuple[str, ...], split: set[str]) -> 
     return implied
 
 
+class Overfull(LayoutRefused):
+    """A state some device would hold more of than it has (`Layout.validate`): the bytes the device furthest
+    over holds past its room (`short`) and its bytes of each field of the state (`fields`), which a layout
+    keeping some of them in the host's memory frees (`dew.training.streaming`)."""
+
+    def __init__(self, message: str, short: int, fields: Mapping[str, int]):
+        super().__init__(message)
+        self.short, self.fields = short, dict(fields)
+
+
 def _refuse_overfull(held: list[tuple[str, frozenset[int], int]], device_bytes: Mapping[int, int],
                      limits: Mapping[int, int]) -> None:
-    """Refuse a state some device would hold more of than its `limits`, naming the device
-    furthest over and its bytes by field, from `held` (`Layout.validate`); both by device id."""
-    over = [device for device, limit in limits.items() if device_bytes[device] > limit]
-    if not over:
+    """Refuse a state some device of the pool would hold more of than its `limits`, on every process alike
+    (`Layout.validate`): each process reads its own devices' limits, from `held`, both by device id, and the
+    refusal names the device furthest over of any process and its bytes by field, so every process chooses
+    the run's next layout off one reading (`dew.training.streaming.spill_need`; a process whose own devices
+    held the state, its peer's refused, left the pool's agreement unrefused)."""
+    found = None
+    if over := [device for device, limit in limits.items() if device_bytes[device] > limit]:
+        fullest = max(over, key=lambda device: device_bytes[device] - limits[device])
+        fields = collections.Counter()
+        for field, ids, size in held:
+            if fullest in ids:
+                fields[field] += size
+        found = [device_bytes[fullest] - limits[fullest], dict(fields), fullest, device_bytes[fullest],
+                 limits[fullest]]
+    every = [each for each in from_every_process(found) if each is not None]
+    if not every:
         return
-    fullest = max(over, key=lambda device: device_bytes[device] - limits[device])
-    fields = collections.Counter()
-    for field, ids, size in held:
-        if fullest in ids:
-            fields[field] += size
-    parts = ", ".join(f"{field} {size / 2 ** 30:.2f}" for field, size in fields.most_common())
-    raise LayoutRefused(
-        f"device {fullest} would hold {device_bytes[fullest] / 2 ** 30:.2f} GiB of the state between steps "
-        f"({parts} GiB), over the {limits[fullest] / 2 ** 30:.2f} GiB it has. Split the state over more "
+    short, fields, fullest, size, limit = max(every, key=lambda each: each[0])
+    parts = ", ".join(f"{field} {taken / 2 ** 30:.2f}"
+                      for field, taken in sorted(fields.items(), key=lambda each: -each[1]))
+    raise Overfull(
+        f"device {fullest} would hold {size / 2 ** 30:.2f} GiB of the state between steps "
+        f"({parts} GiB), over the {limit / 2 ** 30:.2f} GiB it has. Split the state over more "
         f"devices (a larger fsdp axis), keep the optimizer state and the EMA in pinned host memory "
         f"(Layout(host=('opt_state', 'ema'))), or keep Adam's moments in bfloat16 "
-        f"(AdamW(state_dtype='bfloat16'))")
+        f"(AdamW(state_dtype='bfloat16'))", short, fields)
 
 
 def placeable(field) -> bool:

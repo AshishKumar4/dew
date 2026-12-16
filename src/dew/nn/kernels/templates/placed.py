@@ -594,13 +594,14 @@ class HandOffs:
 
 def walked_products(products: Sequence[mosaic.Product], kept: tuple[str, ...]) -> WalkedProducts:
     """`products` as a walk tcgen05 places (`WalkedProducts`) whose sums are `kept`; raises for any other set:
-    two fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS`, a product
-    onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
+    fresh products issued ahead from tiles of the program's into `SCORES` and `COTANGENTS` (`SCORES` alone
+    where no kept product reads their cotangents: a dK/dV launch's dV pass, `by_output`), a
+    product onto each of `kept`'s sums from an ahead product's narrowed turn, at most one fused `DQ`."""
     ahead = tuple(product for product in products if product.ahead)
     summed = tuple(product for product in products if product.accumulate)
     fused = [product for product in products if not product.ahead and not product.accumulate]
     intos = tuple(product.into for product in ahead)
-    if not (intos == (SCORES, COTANGENTS)
+    if not (intos in ((SCORES, COTANGENTS), (SCORES,))
             and all(not product.accumulate and product.left is not None for product in ahead)
             and sorted(product.into for product in summed) == sorted(kept)
             and all(product.left in intos for product in summed)
@@ -946,6 +947,7 @@ class Tcgen05KeysFirst(Tcgen05Walked):
     kept_sums = (DK, DV)
 
 
+
 class Tcgen05PairedKeys(Tcgen05KeysFirst):
     """tcgen05's keys first over a pair of CTAs (`mosaic_sm100.PAIRED`, FlashAttention 4's 2-CTA backward on
     CUTLASS's 2-SM UMMA): each CTA a key block of its own as `Tcgen05KeysFirst` holds it, the pair's products
@@ -1044,6 +1046,54 @@ KEYS = Tcgen05KeysFirst()
 
 PAIRED_KEYS = Tcgen05PairedKeys()
 """tcgen05's keys first over a pair of CTAs: the dK/dV walk's products spanning the pair (row 16564)."""
+
+
+class Tcgen05KeysPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dK alone in a dK/dV launch apart by output (`BackwardTiles.outputs`): its
+    scores and their cotangents issued ahead, dK kept, its whole width in tensor memory beside its turns."""
+
+    name = f"{Tcgen05KeysFirst.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05ValuesPass(Tcgen05KeysFirst):
+    """`Tcgen05KeysFirst`'s pass of dV alone (`Tcgen05KeysPass`'s other): its scores alone issued ahead (no
+    `dPᵀ`, no score cotangents formed), dV kept."""
+
+    name = f"{Tcgen05KeysFirst.name}.values"
+    kept_sums = (DV,)
+
+
+class Tcgen05PairedKeysPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dK alone (`Tcgen05KeysPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.keys"
+    kept_sums = (DK,)
+
+
+class Tcgen05PairedValuesPass(Tcgen05PairedKeys):
+    """`Tcgen05PairedKeys`'s pass of dV alone (`Tcgen05ValuesPass` over a pair of CTAs)."""
+
+    name = f"{Tcgen05PairedKeys.name}.values"
+    kept_sums = (DV,)
+
+
+_BY_OUTPUT = {Tcgen05KeysFirst: (Tcgen05KeysPass(), Tcgen05ValuesPass()),
+              Tcgen05PairedKeys: (Tcgen05PairedKeysPass(), Tcgen05PairedValuesPass())}
+"""Each keys-first walk's passes by output, dK's then dV's: one walk a pass, as the family is one."""
+
+
+def by_output(family: mosaic.Family, *, keys: bool) -> Tcgen05KeysFirst:
+    """`family`'s keys-first walk (`Tcgen05KeysFirst`, one CTA's or a pair's) as one pass of a dK/dV launch
+    apart by output (`BackwardTiles.outputs`): dK's (`keys`) or dV's, its own class (its name and sums its
+    class's, so it states, compares and turns as one), at `family`'s turns. Raises for any other family."""
+    passes = _BY_OUTPUT.get(type(family))
+    if passes is None:
+        raise TypeError(f"{family.name} walks no keys first")
+    turned = passes[0 if keys else 1].turned(family.turns)
+    if not isinstance(turned, Tcgen05KeysFirst):
+        raise ValueError(f"{family.name} takes {family.turns} turns, which no pass takes")
+    return turned
 
 PAIRED_DQ_WIDTH = 128
 """The head width a fused pair's dQᵀ takes as its rows (`Tcgen05PairedKeys.dq_issued`): tcgen05's 2-CTA

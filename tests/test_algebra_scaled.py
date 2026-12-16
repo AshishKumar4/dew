@@ -70,3 +70,24 @@ def test_the_derivatives_of_the_merges_gradient_are_the_laws(case, way):
         outputs, totals, along_outputs, along_masses))
     assert along_o.tolist() == mixed.tolist()
     assert forward.tolist() == hessian.tolist() and reverse.tolist() == hessian.tolist()
+
+
+def test_a_float64_operations_lowering_holds_its_callers_x64_answer():
+    """A scaled operation lowered over float64 operands where its caller's x64 is off widens them within a
+    block of its own (`scaled._alike`), whose x64 answers are its own: a value made reading x64
+    (`_facts.x64`) around and within it holds on its caller's answer alone, taken again where x64 is off and
+    never where it is on (the block's answer, recorded last, stood for its caller's)."""
+    from dew import _facts
+    from dew.algebra import scaled
+
+    def computed(x):
+        read.append(_facts.x64())
+        return x
+
+    with _facts.recording() as reads:
+        read = [_facts.x64()]
+        scaled._alike(computed)(np.zeros(3, np.float64))
+    held_off = _facts.still(reads)
+    with jax.enable_x64():
+        held_on = _facts.still(reads)
+    assert (read, held_off, held_on) == ([False, True], True, False)

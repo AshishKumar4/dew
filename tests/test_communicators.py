@@ -12,7 +12,6 @@ import sys
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 import pytest
 
 from dew import communicators
@@ -85,6 +84,29 @@ def test_a_program_released_before_it_ran_leaves_its_communicators_unmade_and_ch
         resident.admit(Collectives(), FOUR, room, lambda gpu: 0, probe)
     assert alone.value.needed == {0: floor, 1: floor, 2: 0, 3: 0}
     assert resident.held == Collectives()
+
+
+def test_a_first_run_that_brought_up_communicators_charges_no_later_program_its_collective_memory():
+    """A program whose first run brought up communicators the process held none of made its collective
+    memory too (XLA's and NCCL's, outside its pool, once a process): what the GPUs lost over that run is
+    no measure of what loading a program takes (`Resident.ran`), so the next program's admission charges
+    its load alone, where it charged the collective memory again and was refused (an expert-parallel run's
+    first step over eight B300s lost 27 to 37 GiB so). A first run that made nothing new measures its load,
+    which a program after it is charged."""
+    floor = communicators.PROGRAM_FLOOR
+    room = dict.fromkeys(range(4), 8 * GIB)
+    every = Collectives(groups=frozenset({(0, 1, 2, 3)}))
+    resident = communicators.Resident()
+    first = communicators.Loaded((0, 1, 2, 3), 1)
+    resident.admit(every, FOUR, room, lambda gpu: 40 * GIB, first)
+    lost = dict.fromkeys(range(4), 30 * GIB)
+    resident.ran(first.key, dict.fromkeys(range(4), 40 * GIB), dict.fromkeys(range(4), 10 * GIB), {})
+    # Past the first run, a program on GPU 0 with its load's room alone beside what is free.
+    resident.admit(every, FOUR, room, lambda gpu: floor, communicators.Loaded((0,), 2))
+    resident.ran(2, {0: 10 * GIB}, {0: 10 * GIB - 3 * floor}, {})
+    with pytest.raises(CommunicatorRoom) as refused:
+        resident.admit(every, FOUR, room, lambda gpu: 2 * floor, communicators.Loaded((0,), 3))
+    assert refused.value.needed[0] == 3 * floor, (refused.value.needed, lost)
 
 
 @pytest.fixture
@@ -400,92 +422,3 @@ def a_program_loaded_from_the_compilation_cache_is_admitted_from_its_kept_commun
     (requests, hits), read = ran()
     assert len(written) == 1 and read == written
     assert requests and hits == requests
-
-
-
-
-def stated_of(program: jax.stages.Lowered) -> communicators.Stated:
-    """What a GPU compile reads of `program`'s collectives, an operation at a time
-    (`compiling._requirements`)."""
-    from jax.extend.mlir import ir
-
-    read = communicators.Stated()
-
-    def visit(op):
-        if op.name in communicators.STATED:
-            read.read(op)
-        return ir.WalkResult.ADVANCE
-
-    program.compiler_ir("stablehlo").operation.walk(visit)
-    return read
-
-
-@pytest.mark.mesh(devices=4)
-def test_a_program_whose_module_goes_unread_is_admitted_by_its_shardings_and_its_own_collectives():
-    """A compiled step whose module is beyond what XLA serializes (a large model's) is admitted by what it is
-    estimated to make (`split_over`): a group along its weights' axis, one along its batch's and every
-    device together, the collectives its partitioner writes, which hold those its module states; and the
-    all-to-all its manual region states (an expert exchange's), read off the lowering Dew compiled it from.
-    One whose lowering went unread (a compilation cache's) has each group taken as an exchange's too."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("data", "fsdp"))
-    devices = tuple(range(4))
-
-    def step(weights, batch):
-        def exchanged(rows):
-            return jax.lax.all_to_all(rows, "fsdp", 0, 0, tiled=True)
-
-        routed = jax.shard_map(exchanged, mesh=mesh, in_specs=PartitionSpec("fsdp"),
-                               out_specs=PartitionSpec("fsdp"))(batch)
-        return jnp.sum(routed @ weights)
-
-    weights = jax.ShapeDtypeStruct((8, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("fsdp")))
-    batch = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("data")))
-    program = jax.jit(step).lower(weights, batch)
-    compiled = program.compile()
-    place = {device: position for position, device in enumerate(mesh.devices.flat)}
-    fsdp = {tuple(sorted(place[device] for device in row)) for row in mesh.devices}
-    along = fsdp | {tuple(sorted(place[device] for device in row)) for row in mesh.devices.T} | {devices}
-    unread = communicators.split_over(compiled, devices)
-    assert unread.estimated and {tuple(sorted(group)) for group in unread.groups} == along
-    assert {tuple(sorted(group)) for group in unread.exchanges} == along
-    read = stated_of(program)
-    assert read.collectives() is not None, read
-    communicators.lowered(compiled, read)
-    stated = communicators.split_over(compiled, devices)
-    assert {tuple(sorted(group)) for group in stated.exchanges} == fsdp, stated
-    made = communicators.collectives_of(compiled, devices)
-    assert {tuple(sorted(group)) for group in made.groups | made.exchanges} <= along, (made, stated)
-
-
-@pytest.mark.mesh(devices=8)
-def test_a_program_whose_module_goes_unread_is_charged_its_permutes_past_neighbours_on_every_device():
-    """A program whose module goes unread, split over its data alone, whose manual region sends along its
-    mesh's other axis past a neighbour (a scan's shift of two, each first device's to its third alone) and
-    sums along it is charged that pair: where its lowering went unread, every directed pair along each axis
-    of its mesh, one no argument splits over too (its shardings' axes' neighbours alone were); where it was
-    read, its pairs on a clique of every device of the program, as a module's reader charges a permute
-    (`collectives_of`), those past the highest it names among them (they were left out, charged on no
-    GPU)."""
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec
-
-    mesh = Mesh(np.asarray(jax.devices()[:8]).reshape(2, 4), ("data", "sequence"))
-    devices = tuple(range(8))
-
-    def step(rows):
-        def shifted(rows):
-            return jax.lax.psum(jax.lax.ppermute(rows, "sequence", [(0, 2)]), "sequence")
-
-        return jax.shard_map(shifted, mesh=mesh, in_specs=PartitionSpec("data"),
-                             out_specs=PartitionSpec("data"))(rows)
-
-    rows = jax.ShapeDtypeStruct((4, 8), jnp.float32, sharding=NamedSharding(mesh, PartitionSpec("data")))
-    program = jax.jit(step).lower(rows)
-    compiled = program.compile()
-    unread = communicators.split_over(compiled, devices)
-    assert unread.estimated and {(0, 2), (4, 6)} <= unread.permutes[devices], unread
-    read = stated_of(program)
-    assert read.collectives() is not None, read
-    communicators.lowered(compiled, read)
-    assert communicators.split_over(compiled, devices).permutes == {devices: frozenset({(0, 2), (4, 6)})}

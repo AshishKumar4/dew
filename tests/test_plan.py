@@ -63,9 +63,32 @@ def test_every_process_keeps_or_drops_the_narrow_copies_together():
     from dew.training.planning import FitSearch
 
     for without, peer_kept, drop in ((40, True, False), (40, False, True), (60, False, False)):
-        misses = {("with", 1): MemoryMiss(1, 50, 50, 1), ("without", 1): MemoryMiss(1, 50, without, 1)}
+        misses = {("with", 1): MemoryMiss(1, 50, 50), ("without", 1): MemoryMiss(1, 50, without)}
         search = SimpleNamespace(misses=misses, gather=lambda held, peer=peer_kept: [held, peer])
         assert FitSearch.freed(search, "with", "without") is drop
+
+
+def test_a_miss_its_copies_casts_cannot_clear_keeps_its_copies_whatever_their_bank():
+    """Dropping a step's narrow copies frees the casts its update makes them by (`COPIES_SCOPE`) alone: the
+    step reads each master through a cast held whole in the bank's place (`NARROW_READ`), so a miss short of
+    more than those casts is one the release cannot clear (`FitSearch.copies_short`), however large the bank
+    beside them; one the casts cover the release may clear."""
+    from types import SimpleNamespace
+
+    from dew.nn.protocols import COPIES_SCOPE
+    from dew.training.memory import LiveSet
+    from dew.training.planning import FitSearch
+
+    def short(miss: int) -> bool:
+        probe = SimpleNamespace(rung_key="start", split=1, headroom=-miss, fits=False)
+        live = LiveSet(0, 0, made=((30, f"jit(step)/{COPIES_SCOPE}/convert_element_type", ()),
+                                   (500, "jit(step)/transpose(jvp(dot_general))", ())))
+        bank = SimpleNamespace(prepared=SimpleNamespace(compute={"w": jnp.zeros((200,), jnp.float32)}))
+        search = SimpleNamespace(probes=[probe], live={("start", 1): live}, lowered={(1, "start"): bank})
+        return FitSearch.copies_short(search, "start")
+
+    assert short(100), "an 800-byte bank beside 30 bytes of casts clears no 100-byte miss"
+    assert not short(20)
 
 
 def test_a_jump_past_a_missed_release_of_the_copies_prices_its_next_place_with_them():
@@ -116,7 +139,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
 
     def walked(*, measured=True, accept_kept=True, stated=None):
         asked, compiled = [], []
-        fake = SimpleNamespace(misses={}, lowered={}, factor=1, current=place, remat_set=stated is not None)
+        fake = SimpleNamespace(misses={}, lowered={}, current=place, remat_set=stated is not None)
         fake.at = lambda rung: setattr(fake, "current", rung)
         fake.rung = lambda: str(id(fake.current))
 
@@ -124,7 +147,7 @@ def test_a_walk_past_a_miss_keeps_in_the_compile_it_makes_what_that_miss_reads_r
             policy = fake.current.modules[0].remat
             compiled.append((split, policy))
             if split == 1 and measured:
-                fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30, factor=1)
+                fake.misses[(fake.rung(), 1)] = MemoryMiss(1, scaled=100, shortfall=30)
             return split > 1 and (accept_kept or policy == model.remat)
 
         def kept(base, candidate, room, ratio):
@@ -198,7 +221,7 @@ def test_a_search_admits_the_plan_its_walk_fitted_past_a_coarser_probe_that_miss
             keeping_it = kept in (keeping.saved(self.rung_now().modules) or ())
             self.compiled.append((split, keeping_it))
             if split == 1:
-                self.misses[(self.rung(), 1)] = MemoryMiss(1, 100, 60 * self.factor, self.factor)
+                self.misses[(self.rung(), 1)] = MemoryMiss(1, 100, 60)
             if split == 4 and keeping_it:
                 self.fits_at[self.rung()] = (split, (self.rung(), None, None), None, None)
                 return True
@@ -249,18 +272,18 @@ def test_a_rung_keeping_a_fused_named_value_is_priced_holding_it():
     start, keeping = at(None), at(REMAT_POLICIES["minimal_with_conv"])
     # The start's peak, both at once: 2500; the conv-saving rung's, the backward beside the conv kept, made at
     # the projection's last forward read (position 1) and held to its end: 1900.
-    assert priced(keeping, start, profile(scaled=True), 0, None) == 600
+    assert priced(keeping, start, profile(scaled=True), None) == 600
     # A rung saving no conv holds the backward alone: 1500.
-    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), 0, None) == 1000
+    assert priced(at(REMAT_POLICIES["minimal"]), start, profile(scaled=True), None) == 1000
     # At twice the microbatches, against the start's 2500: the conv kept at its share, 200, where the rows
     # scale it, whole where they do not.
-    assert priced(keeping, start, profile(scaled=True), 0, None, ratio=2) == 2500 - 1700
-    assert priced(keeping, start, profile(scaled=False), 0, None, ratio=2) == 2500 - 1900
+    assert priced(keeping, start, profile(scaled=True), None, ratio=2) == 2500 - 1700
+    assert priced(keeping, start, profile(scaled=False), None, ratio=2) == 2500 - 1900
     # A later fixed peak limits the relief the forecast can claim, even at a finer split.
     projection, backward = profile(scaled=True).held
     later = dataclasses.replace(backward, bytes=2100, start=10, end=12)
     measured = LiveProfile((projection, backward, later))
-    miss = MemoryMiss(1, 1000, 450, 1, measured)
+    miss = MemoryMiss(1, 1000, 450, measured)
     assert miss.room_at(2) == miss.room_at(4) == -50
 
 
@@ -1544,7 +1567,7 @@ def test_a_tight_start_settles_the_split_beside_one_that_missed_and_compiles_onc
     forecast = probes[0]["work"]["forecast"]
     assert forecast["split"] == asked[1]
     predicted = forecast["scaled"] - forecast["scaled"] // asked[1]
-    assert forecast["headroom"] == probes[0]["headroom"] + predicted * forecast["factor"]
+    assert forecast["headroom"] == probes[0]["headroom"] + predicted
     assert forecast["fits"] == (forecast["headroom"] >= 0)
     for role, observer in (("step", compiles), ("commit", commits)):
         rows = [probe["work"]["backend"].get(role, {}) for probe in probes]
