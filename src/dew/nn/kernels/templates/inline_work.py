@@ -702,6 +702,11 @@ def _instruction(words: list[str], issued: float, moving: float) -> Work:
         return Work(operations=elements * issued)
     if mnemonic.startswith(_PTX_SPECIAL):
         return Work(exponentials=elements * issued)
+    if mnemonic.startswith("cvt.rna.tf32.f32"):
+        # A TF32 rounding (Mosaic GPU's mma of fp32 operands rounds each register first) is no conversion
+        # unit's: a finite test and the integer add of half the dropped bits it predicates (an sm90 GDN
+        # solve's SASS: 384 FSETP.GEU and 384 IMAD.IADD a thread for its 384 TF32 operand registers).
+        return Work(operations=issued, integer_operations=issued)
     if mnemonic.startswith("cvt."):
         # One conversion an instruction, a packed pair's too: `cvt.rn.satfinite.bf16x2.f32` is one F2FP.
         return Work(conversions=issued)

@@ -7,7 +7,6 @@ import contextlib
 import dataclasses
 import subprocess
 import sys
-import tempfile
 import time
 import types
 
@@ -19,7 +18,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU
 from process_support import fresh
 
-from dew.nn.kernels import gemm, generation, verdict_store
+from dew.nn.kernels import gemm, generation
 from dew.nn.kernels.templates import lowering_workers, report
 
 
@@ -42,28 +41,16 @@ def _told(gradient, shapes: tuple, *, portable: bool = False, assumed: bool = Tr
     on a compile-only sm90, over operands of `shapes` (each a shape and dtype) placed whole on it; `portable`,
     for any GPU of its generation, as a compile ahead lowers (`dew.training.ahead.lowering_for`); not
     `assumed`, with no GPU assumed, its target read off the device its call is placed on, as a process on
-    its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept, in a
-    directory of its own (`verdict_store.verdicts_kept_in`): read from the host's store, an earlier run's
-    verdicts left the block nothing to certify, so it shipped nothing."""
+    its own GPU traces (`generation.gpu_target`). Certified past the verdicts any earlier run kept
+    (`kernel_compile.certifying_aside_afresh`)."""
     mesh = kc._device("sm90")
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     operands = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=placed) for shape, dtype in shapes)
-    told: collections.Counter = collections.Counter()
-
-    def heard(event, *args, **kwargs):
-        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
-            told[event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]] += 1
-
-    jax.monitoring.register_event_listener(heard)
-    try:
-        with (tempfile.TemporaryDirectory() as verdicts, verdict_store.verdicts_kept_in(verdicts),
-              kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
-              generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
-              else contextlib.nullcontext(),
-              report.certifying(mesh.devices.flat[0]), report.certifying_aside()):
-            jax.jit(gradient).trace(*operands)
-    finally:
-        jax.monitoring.unregister_event_listener(heard)
+    with (kc.compiling_for("sm90", mesh) if assumed else _placed_alone(mesh),
+          generation.assumed(generation.gpu_target("sm90"), portable=True) if portable
+          else contextlib.nullcontext(),
+          kc.certifying_aside_afresh(mesh.devices.flat[0]) as told):
+        jax.jit(gradient).trace(*operands)
     return told
 
 
@@ -150,7 +137,7 @@ class _Kept:
         future.set_exception(lowering_workers.NotLowered("kept by the test"))
 
 
-def _attention_taken(monkeypatch, tmp_path, tokens: int):
+def _attention_taken(monkeypatch, tokens: int):
     """An attention gradient's first launch over rows of `tokens` as a block certifying it beside its trace
     ships it (`lowering_workers._Taken`), certified afresh past the verdicts an earlier run of this tree kept,
     which it would read alone (its tokens a test's own: a launch this process certified ships none)."""
@@ -161,7 +148,7 @@ def _attention_taken(monkeypatch, tmp_path, tokens: int):
         return attended.astype(jnp.float32).sum()
 
     kept = _Kept()
-    with monkeypatch.context() as shipping, verdict_store.verdicts_kept_in(str(tmp_path / "verdicts")):
+    with monkeypatch.context() as shipping:
         shipping.setattr(lowering_workers, "_workers", lambda asked: kept)
         _told(jax.grad(loss, argnums=(0, 1, 2)), tuple(
             ((1, tokens, heads, 64), jnp.bfloat16) for heads in (4, 2, 2)))
@@ -177,7 +164,7 @@ def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trac
     `dew._cache.keep_lowerings`), which took Mosaic GPU's lowerings from the worker's provider for its first
     launch: none sent back, the launch lowered by its parent again (a cold recurrent step's one worker
     lowered its backward's ten kernels for nothing)."""
-    taken = _attention_taken(monkeypatch, tmp_path, 512)
+    taken = _attention_taken(monkeypatch, 512)
     monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path))
     with lowering_workers._started() as worker:
         lowered = lowering_workers._sent(worker, taken)
@@ -185,8 +172,7 @@ def test_a_lowering_worker_sends_back_the_kernels_of_its_first_launch_whose_trac
 
 
 @COMPILES_ON_CPU
-def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_parent_names(tmp_path,
-                                                                                          monkeypatch):
+def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_parent_names(monkeypatch):
     """An attention gradient's launch sent to a worker just started from a parent whose JAX states name the
     CUDA backend (`jax_platforms`, which a CUDA host's parent leaves to its plugins): the worker lowers it on
     its own CPU backend (`_ON_THE_CPU`), its target assumed, never read off its devices. Taken from its
@@ -194,7 +180,7 @@ def test_a_lowering_worker_lowers_on_its_own_cpu_backend_whatever_backend_its_pa
     devices": a B300 host's workers each failed, every launch lowered by their parent)."""
     from jax._src import config as jax_config
 
-    taken = _attention_taken(monkeypatch, tmp_path, 384)
+    taken = _attention_taken(monkeypatch, 384)
     taken = dataclasses.replace(taken, states=(*taken.states, (jax_config.jax_platforms, "cuda")))
     with lowering_workers._started() as worker:
         lowered = lowering_workers._sent(worker, taken)

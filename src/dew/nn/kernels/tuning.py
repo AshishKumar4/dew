@@ -1435,14 +1435,15 @@ def rows_bucketed(value):
     return jax.tree.map(lambda leaf: bucketed(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype)), value)
 
 
-def _resource_exhausted(error: Exception) -> bool:
+def _resource_exhausted(payloads: Mapping[str, bytes]) -> bool:
     """Whether a config's compile failed for a block's shared memory past the GPU's own, as a config of a
-    launch's space may on a GPU it was not declared for (XLA's refusal, `report.shared_asked`). Its
+    launch's space may on a GPU it was not declared for (XLA's refusal, its error's `payloads`:
+    `report.shared_asked`). Its
     registers and threads past a block's are judged before it launches (`past_block`). Any other failure,
     device memory's included, is the kernel's or the tuner's, and propagates."""
     from dew.nn.kernels.templates.report import shared_asked
 
-    return shared_asked(error) is not None
+    return shared_asked(payloads) is not None
 
 
 def past_block(binaries: Sequence[assembled.Binary], multiprocessor) -> list[str]:
@@ -1581,7 +1582,7 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                             continue
                     runs = [device.behind(executable, flush, arrays) for _ in range(REPEATS)]
                 except jax.errors.JaxRuntimeError as error:
-                    if not _resource_exhausted(error):
+                    if not _resource_exhausted(error.payloads):
                         raise
                     timings[config] = error
                     continue

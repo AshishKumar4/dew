@@ -422,24 +422,31 @@ def _whole_rows(first, axes, whole: int) -> tuple:
     return first, entries, placed
 
 
-def _per_shard(local, axes, operands, replicated, whole: int = 0):
+def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | None = None):
     """`local(*operands)` as it runs: whole where no mesh axis splits, else on
     each shard (`on_shards`) of whole rows, the first operand's last `whole`
     dimensions whole on every device (`_whole_rows`), the others placed as its
     rows and those marked `replicated` (a norm's weight) whole on every shard,
     widened (`_widened`), so the weight's gradient sums over the shards before
     it is rounded to its own dtype. Every output takes the first operand's
-    place, an Explicit one's as it was given."""
+    place, an Explicit one's as it was given; with `kept`, each keeps only the
+    last `kept` of the first's whole dimensions (a collapsed read's features of
+    its streams')."""
     if not automatic_axes():
         return local(*operands)
     first, entries, placed = _whole_rows(operands[0], axes, whole)
-    spec = jax.sharding.PartitionSpec(*entries, *(None,) * whole)
-    kept = {index for index, replicated in enumerate(replicated) if replicated}
-    outputs = on_shards(local, spec, tuple(_widened(operand) if index in kept else operand
-                                           for index, operand in enumerate((first, *operands[1:]))), kept)
+    kept = whole if kept is None else kept
+    weights = {index for index, replicated in enumerate(replicated) if replicated}
+    outputs = on_shards(local, jax.sharding.PartitionSpec(*entries, *(None,) * whole),
+                        tuple(_widened(operand) if index in weights else operand
+                              for index, operand in enumerate((first, *operands[1:]))), weights,
+                        out_specs=jax.sharding.PartitionSpec(*entries, *(None,) * kept))
     if placed is None:
         return outputs
-    return jax.tree.map(lambda each: jax.sharding.reshard(each, placed), outputs)
+    given = (*placed.spec, *(None,) * first.ndim)[:first.ndim]
+    back = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(
+        *given[:first.ndim - whole], *given[first.ndim - kept:]))
+    return jax.tree.map(lambda each: jax.sharding.reshard(each, back), outputs)
 
 
 def _norm_whole(x, scale, inject) -> int:
@@ -585,13 +592,11 @@ def collapsed_rms_kernel(implementation: str, streams, pre, scale, dtype, fp32_s
                          epilogue=None) -> str:
     """Resolve a hyper-connection's read and its norm (`collapsed_rms_norm`) through the norm's selector
     (`NORM`): its case an injected grouped stream's (`norm_case`'s `inject`, the streams `[..., parts,
-    features]` and `pre` a value a part), placed wherever its map runs whole rows (`_on_whole_rows`: a split
-    of the streams or their features moved onto the tokens), `axes` the read's logical axes."""
-    named = _parted_axes(axes)
-    case = norm_case(streams, scale, dtype, named, epilogue=epilogue, fp32_statistics=fp32_statistics,
-                     inject=pre)
-    placed = _placed((streams, pre, scale), _shard_spec(named, streams))
-    return _selected(NORM, dataclasses.replace(case, placed=placed), implementation)
+    features]` and `pre` a value a part: `rms_kernel`'s), placed wherever its map runs whole rows
+    (`_per_shard`: a split of the streams or their features moved onto the tokens), `axes` the read's
+    logical axes, the streams' (`_parted_axes`)."""
+    return rms_kernel(implementation, streams, scale, dtype, fp32_statistics, axes=_parted_axes(axes),
+                      epilogue=epilogue, inject=pre)
 
 
 def gated_rms_kernel(implementation: str, x, gate, scale, dtype, activation: str, *, axes=None) -> str:
@@ -843,18 +848,8 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     if collapse is not None and branch is not None:
         raise ValueError("a norm's reverse reads its rows collapsed from streams or injected with a branch, "
                          "not both")
-    # The hook as its op holds it (`tuning.KernelOp.prepared`), its dtypes its source's (`_Cotangent`).
-    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
-    if stated is not None and not isinstance(stated, _Cotangent):
-        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
-    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
     collapsed = collapse is not None
-    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
-            stated is not None and len(sides) != len(side_dtypes)) or (
-            len(side_parts) != (len(sides) if collapsed else 0)):
-        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
-                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
-                         f"hook {cotangent}")
+    side_dtypes, dx_dtype = _hook_dtypes(cotangent, sides, stored_as, side_parts, collapsed=collapsed)
     parts, x_dtype = 1 if collapse is None else collapse.shape[1], x.dtype
     width, narrow = x.shape[1] // parts, dy.dtype
     reverse = functools.partial(_reverse_terms, narrow=narrow, after_cast=after_cast or rounded,
@@ -943,6 +938,24 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
+def _hook_dtypes(cotangent, sides: tuple, stored_as: tuple[str, ...], side_parts: tuple[str | None, ...], *,
+                 collapsed: bool) -> tuple[tuple[str, ...], str | None]:
+    """A norm reverse's cotangent hook's side dtypes and the dtype its consumers read the cotangent in
+    (`_Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`), `((), None)` for none. Refused
+    (ValueError) where its `sides`, their roles on collapsed rows (`side_parts`) or its outputs
+    (`stored_as`) are not its own."""
+    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
+    if stated is not None and not isinstance(stated, _Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
+    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
+            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0):
+        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
+                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
+                         f"hook {cotangent}")
+    return side_dtypes, dx_dtype
+
+
 def _typed(backward, parameters: int = 0):
     """`backward(saved, operands, cotangents)` with each operand's cotangent of the operand's varying type and
     dtype: summed over each manual axis it varies over and its operand does not (a weight replicated in a
@@ -959,7 +972,9 @@ def _typed(backward, parameters: int = 0):
         gradients, fused = (made[0], made[1]) if hooked else (made, None)
         # The first cotangent as its consumers read it: its own, or theirs where the launch stores only
         # theirs (a collapsed norm's).
-        first = gradients[0] if not hooked or gradients[0] is not None else fused[0]
+        first = gradients[0]
+        if first is None and fused:
+            first = fused[0]
         if hooked and excess_axes(first, operands[0]):
             # The first cotangent a sum over manual axes still to take, which consumers of each device's
             # partial would read unsummed: they run as written, after the sum.
@@ -1332,8 +1347,9 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         dpre = jnp.sum(streams.astype(jnp.float32) * read[..., None, :], axis=-1)
         return dstreams, dpre, None if scale is None else jnp.zeros_like(scale), ()
     sides, roles = ((), ()) if hook is None else _laid_sides(hook, streams.shape, parts=True)
-    cotangent = None if hook is None else _Cotangent(hook.fn, jnp.dtype(streams.dtype).name, tuple(
-        jnp.dtype(side.value.dtype).name for side in hook.sides))
+    cotangent = None if hook is None or hook.fn is None else _Cotangent(
+        hook.fn, jnp.dtype(streams.dtype).name,
+        tuple(jnp.dtype(side.value.dtype).name for side in hook.sides))
     dstreams, _, dpre, partial, *fused = _RMS_BACKWARD(
         streams.reshape(rows, parts * width), scale, None, mean_square, dy.reshape(rows, width),
         None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts), sides,
@@ -1505,7 +1521,7 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
     the read's own; the reverse takes the read's own cotangent into the norm's pass and forms the streams'
     (each its weight times the read's) and `pre`'s (each stream times the read's, summed over the features)
     in that launch. `axes` the read's logical axes; a mesh splitting the streams or their features runs each
-    shard on whole rows (`_on_whole_rows`). Differentiated as `stream_rms_norm` is."""
+    shard on whole rows (`_per_shard`). Differentiated as `stream_rms_norm` is."""
     norm = _norm(epsilon, dtype, offset, after_cast, scale)._replace(weight_first=weight_first,
                                                                      epilogue=epilogue)
 
@@ -1524,9 +1540,7 @@ def collapsed_rms_norm(streams, pre, scale, epsilon: float, dtype, offset: bool,
     local = bind(Statement("test_the_fused_norms_and_products_hold_every_order",
                            meaning=_Stored(portable, norm, 2, collapsed=True)),
                  _realized(forward, _typed(backward, parameters=1), hooking=True))
-    if not automatic_axes():
-        return local(streams, pre, scale)
-    return _on_whole_rows(local, streams, pre, scale, axes)
+    return _per_shard(local, _parted_axes(axes), (streams, pre, scale), (False, False, True), 2, kept=1)
 
 
 def _parted_axes(axes):
@@ -1534,21 +1548,6 @@ def _parted_axes(axes):
     hyper-connection's streams) from those of its features' result (`axes`, None for none): its parts' axis
     named by none."""
     return None if not axes else (*axes[:-1], None, axes[-1])
-
-
-def _on_whole_rows(local, streams, pre, scale, axes):
-    """`local(streams, pre, scale)` on each shard of whole rows (`collapsed_rms_norm`'s): each token's streams
-    and their features whole on one device (`_whole_rows`), the weights placed as the rows, and each output
-    placed back as XLA's read places it, the streams' tokens and features as they were."""
-    lead = streams.ndim - 2
-    streams, entries, placed = _whole_rows(streams, _parted_axes(axes), 2)
-    rows, out = jax.sharding.PartitionSpec(*entries, None, None), jax.sharding.PartitionSpec(*entries, None)
-    outputs = on_shards(local, rows, (streams, pre, _widened(scale)), {2}, out_specs=(out, out))
-    if placed is None:
-        return outputs
-    given = (*placed.spec, *(None,) * (lead + 2))[:lead + 2]
-    back = jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*given[:lead], given[-1]))
-    return tuple(jax.sharding.reshard(each, back) for each in outputs)
 
 
 def rms_norm(x, scale, epsilon: float, dtype, offset: bool, after_cast: bool, portable, *, axes=None,
