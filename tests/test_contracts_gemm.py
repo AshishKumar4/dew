@@ -21,14 +21,7 @@ from contract_support import (
     normal_draw,
 )
 from generation_support import interprets
-from reference_error import (
-    Followed,
-    Rounded,
-    as_given,
-    assert_as_exact,
-    assert_fp32_reduction_bound,
-    widened,
-)
+from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
@@ -1300,6 +1293,8 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
     operands where the input gradient's fp32 rows are rounded: an fp32 association, no row saved, row 17150's
     ruling), holds the fp32 bound of its products' sum against float64 (`assert_fp32_reduction_bound`), its
     slot sums as Dew's products sum (`precision.widened_reduction`)."""
+    from reference_error import assert_fp32_reduction_bound
+
     from dew.nn.kernels.combined import Combined
 
     inverse = jnp.argsort(ROUTES).astype(jnp.int32)
