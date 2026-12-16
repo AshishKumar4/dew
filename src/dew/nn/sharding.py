@@ -1299,6 +1299,41 @@ def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     return jax.sharding.NamedSharding(placed.mesh, rows)
 
 
+def rows_on_mesh(array) -> jax.sharding.PartitionSpec:
+    """The axes an array of a call's rows lays its leading dimensions on, all but its last and at most two (a
+    selection's or scores' `[B, Q, T]` batch and queries, an indexer's query heads' `[B, Q, H, D]`, a `[R,
+    T]` row's batch): each dimension's Explicit axes its type places it on and the Auto axes the residual
+    stream's logical layout does (`RESIDUAL`, which a QSA layer's scores keep and its attention reads its
+    words by) where they divide what the Explicit ones leave of it (two rows on an Explicit fsdp of 2 leave
+    an Auto data axis none to split), in the layout's order where the Explicit placement keeps it, else the
+    placement's axes first. An active axis neither names (a tensor axis splitting heads) holds a launch over
+    the rows whole on each of its shards, as the template takes its words (`on_attention_shards`:
+    replicated past their batch). A projection's rows (`projections.rows_split`) and a selection's
+    (`sparse_selection`) split alike."""
+    lead = min(array.ndim - 1, 2)
+    mesh = jax.sharding.get_abstract_mesh()
+    placed = explicit_placement(jax.typeof(array))
+    stated = (*(() if placed is None else placed.spec), *(None,) * lead)[:lead]
+    laid = (*logical_spec(RESIDUAL[:lead], array.shape[:lead]), *(None,) * lead)[:lead]
+
+    def joined(explicit, logical, size: int):
+        explicit, logical = mesh_axes(explicit), mesh_axes(logical)
+        room, fits = size // math.prod(mesh.shape[axis] for axis in explicit), []
+        for axis in logical:
+            if axis in mesh.auto_axes and axis not in explicit and room % mesh.shape[axis] == 0:
+                fits.append(axis)
+                room //= mesh.shape[axis]
+        if [axis for axis in logical if axis in explicit] == list(explicit):
+            axes = tuple(axis for axis in logical if axis in explicit or axis in fits)
+        else:
+            axes = explicit + tuple(fits)
+        return None if not axes else axes[0] if len(axes) == 1 else axes
+
+    return jax.sharding.PartitionSpec(*(joined(each, logical, size)
+                                        for each, logical, size in zip(stated, laid, array.shape[:lead],
+                                                                       strict=True)))
+
+
 def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     """A whole placement for an array of `ndim` dimensions on `like`'s mesh,
     where an Explicit axis splits `like`: where a contraction over its split
