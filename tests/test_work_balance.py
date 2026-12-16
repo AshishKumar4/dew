@@ -480,10 +480,11 @@ def test_a_concatenated_read_split_past_its_pack_credits_each_document_once_its_
     step then splits into rows, the count on the second, balanced or shuffled: its windows reach the
     reorder out of the pack's order, so each count waits for every row before its own
     (`dew.data.completion.held`, row 17109): no document is credited before its every token is given, and
-    each once."""
+    each once. A batch of one row credits a row at a time, so a count given ahead of any row of its document
+    shows."""
     chain = Pipeline(Memory(documents(CUT))).pack(4, fields=("id",), policy="concat").flat_map(Split())
-    chain = (chain.batch(4, balance=WorkBalance(steps=2)) if reorder == "balance"
-             else chain.shuffle(3, window=8).batch(4))
+    chain = (chain.batch(1, balance=WorkBalance(steps=8)) if reorder == "balance"
+             else chain.shuffle(3, window=8).batch(1))
     data = compile(chain, read="streamed", loading=READ, examples=len(CUT))
     with contextlib.closing(data.train(DataPartition())) as stream:
         assert credited(([batch] for batch in stream), CUT) == len(CUT)
