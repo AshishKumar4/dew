@@ -81,6 +81,37 @@ def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_bo
             assert [np.asarray(batch["index"]).tolist() for batch in rest] == whole[at:], at
 
 
+def earlier(state):
+    """`state`, a read's saved position, its balance's window position (`dew.data.ordering.Windowed`'s,
+    Grain's window shuffle's keys) as the balance's own iterator saved it before that cursor: where its
+    parent stood at its window's start, its count and the rows given of it (a position inside a window, as
+    that iterator saved a window's end as the next one's start)."""
+    if isinstance(state, dict):
+        if set(state) == {"parent_window_start_state", "window_index", "pos_in_window"}:
+            return {"parent": state["parent_window_start_state"], "window": state["window_index"],
+                    "given": state["pos_in_window"]}
+        return {name: earlier(value) for name, value in state.items()}
+    return state
+
+
+def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its_window_cursor():
+    """A streamed balanced read saved inside a window as its balance's own iterator saved it (`parent`,
+    `window`, `given`, row 17071) resumes into the batches the uninterrupted read gives after it."""
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3)), read="streamed",
+                   loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)]
+    for at in (1, 2, 4, 5, 7, 8):
+        with contextlib.closing(data.train(DataPartition())) as saving:
+            given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(saving, at)]
+            assert given == whole[:at], at
+            state = earlier(saving.get_state())
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 9 - at)] == (
+                whole[at:]), at
+
+
 def laid(row: dict) -> dict:
     """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
     (`text_coordinates`, a row of them), its flat segment ids gone."""
