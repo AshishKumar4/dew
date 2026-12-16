@@ -1306,7 +1306,8 @@ def test_a_read_norms_reverse_on_each_devices_rows_takes_its_streams_cotangents_
 
     def step(streams, pre, scale, residual, weights):
         def read(streams):
-            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, True, False, True,
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, scale_offset=True,
+                                                  scale_after_cast=False, fp32_statistics=True,
                                                   implementation="pallas", axes=RESIDUAL)
 
         outputs, pull = jax.vjp(read, streams)

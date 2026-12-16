@@ -27,8 +27,17 @@ from dew.algebra.forms import aval, meshed, softmax_stopped, typed
 from dew.nn import programs
 from dew.nn.derivative_kinds import marked_call_p, stated_operation
 from dew.nn.precision_values import dtype_lossless_in
-from dew.nn.programs import (SCALAR_FOLDED, bound, called, entrywise, host_evaluated, live, on_host,
-                             ordered_reshape, own_preset)
+from dew.nn.programs import (
+    SCALAR_FOLDED,
+    bound,
+    called,
+    entrywise,
+    host_evaluated,
+    live,
+    on_host,
+    ordered_reshape,
+    own_preset,
+)
 
 
 def canonical(closed: jcore.Jaxpr) -> jcore.Jaxpr:
