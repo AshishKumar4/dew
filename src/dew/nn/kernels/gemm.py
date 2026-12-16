@@ -699,8 +699,6 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     dense, compute = group_sizes is None, jnp.promote_types(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
-    again = functools.partial(_gemm_t, prologue=prologue, prologue_axes=prologue_axes, precision=precision,
-                              interpret_on_cpu=interpret_on_cpu)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, *, interpret):
         group_sizes = held(group_sizes)
@@ -751,8 +749,9 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
             # formed, `_formed_rows`), the grouped launches taking the product, never XLA's ragged dot (5213).
             if isinstance(prologue, Parted) and tables[0] is not None:
                 formed = _formed_rows(prologue, lhs, tables[0], prologue_arrays, prologue_axes, group_sizes)
-                return again(formed, rhs, group_sizes, prologue=None, prologue_arrays=(), prologue_axes=(),
-                             out_dtype=out_dtype, gather=(None, tables[1]), epilogue=epilogue)
+                return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype,
+                               precision=precision, interpret_on_cpu=interpret_on_cpu, gather=(None, tables[1]),
+                               epilogue=epilogue)
             rows, columns = _gathered((lhs, rhs), tables)
             return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), interpret=interpret)
         return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)

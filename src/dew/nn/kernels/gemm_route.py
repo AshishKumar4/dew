@@ -17,7 +17,7 @@ from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, Parted, launch_parts
+from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision

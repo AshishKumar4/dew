@@ -58,6 +58,7 @@ from dew.nn.kernels.templates.gemm.boundaries import (
 from dew.nn.kernels.templates.gemm.mosaic_gpu import (
     APPROX_MATH,
     MOVES,
+    GatheredRange,
     _cleared,
     _dense_tail,
     _dtypes_of,
@@ -456,8 +457,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     allocations, parts = _tgmm_allocated(
         family, tiles, operands, (prologue_operands, prologue_axes), out_dtype=out_dtype, m=m, formed=formed,
         interpret=bool(interpret), unstaged=unstaged, k_major=k_major, scaled=step_scales is not None,
-        blocked=blocked, plain=not exact_sums and not scaled and tail is None and beside is None,
-        ranges=ranges)
+        blocked=blocked, plain=not (exact_sums or scaled or tail or beside), ranges=ranges)
     prefetching = tgmm_prefetches(family, tiles, rows, lhs.dtype, generation.gpu_target(),
                                   dense=bool(stated) and g == 1, prologue=prologue,  # a split's runs none
                                   scaled=scaled, exact_sums=exact_sums, interpret=bool(interpret))
@@ -897,7 +897,7 @@ def _tgmm_scheduled(index, *, groups: tuple, operands: tuple, tail: tail_of.Tail
     # A gathered range of the rows read at their table's entries as the rows are (`GatheredRange`).
     views = {**views,
              **{f'ring_{2 + position}': (side_gmems[i].ref, gathered_rows(
-                 table_gmems[0], depth.start // tiles.block_m, table_slots[0]))
+                 table_gmems[0], (depth.start + side_gmems[i].offset) // tiles.block_m, table_slots[0]))
                 if isinstance(side_gmems[i], GatheredRange) else (
                  side_gmems[i].at[axes.placed(prologue_axes[i], {'rows': axes.WHOLE}, depth)],
                  lambda j, side_axes=prologue_axes[i]: axes.placed(side_axes, {'rows': at(j)}, 0))

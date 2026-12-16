@@ -1109,10 +1109,20 @@ def _widening(source, closed, leaves) -> Widened | None:
     return Widened(leaves[index], jnp.dtype(programs.dtype_of(closed.jaxpr.outvars[0])))
 
 
-def _traced(producer, values) -> tuple:
-    """`producer(values)`'s program as the algebra pass rewrites it, before the fuser stages it
-    (docs/design/algebra.md §2: its calls unopened), the same opened (`_inlined`: a fused norm's launch it
-    reads opened to its meaning where its rows are the operand's, `_opened`), and the values' leaves."""
+class _Traced(NamedTuple):
+    """A producer's program as the algebra pass rewrites it, before the fuser stages it (docs/design/
+    algebra.md §2: its calls unopened, `source`), the same opened (`closed`, `_inlined`: a fused norm's launch
+    it reads opened to its meaning where its rows are the operand's, `_opened`), its values' `leaves`, and the
+    producer of them (`flat`)."""
+
+    source: Any
+    closed: Any
+    leaves: list
+    flat: Callable
+
+
+def _traced(producer, values) -> _Traced:
+    """`producer(values)` traced (`_Traced`)."""
     leaves, treedef = jax.tree.flatten(values)
 
     def flat(*leaves):
@@ -1120,14 +1130,15 @@ def _traced(producer, values) -> tuple:
 
     source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
     operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
-    return source, jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves), leaves
+    closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
+    return _Traced(source, closed, leaves, flat)
 
 
 def _matrix(fusion):
     """A product's matrix from its fusion: its producer's base read at its own dtype where the producer only
     widens it (`_widening`: a bf16 matrix cast to fp32, its parts then its own one), else as made."""
     producer, values, prefetch = fuser.get_fusion_values(fusion)
-    widened = None if prefetch else _widening(*_traced(producer, values))
+    widened = None if prefetch else _widening(*_traced(producer, values)[:3])
     return fusion() if widened is None else widened.base
 
 
@@ -1144,7 +1155,7 @@ def _split(producer, values):
     where only whole arrays meet it; where a launch's derivative takes the prologue's on its tiles too (a
     producer of custom derivatives), each order's derivative the meaning's on its tiles (`ProducerTiles`,
     `prologue_tiling`); none where JAX's derivative of the stage is the producer's."""
-    source, closed, leaves = _traced(producer, values)
+    source, closed, leaves, flat = _traced(producer, values)
     if (widened := _widening(source, closed, leaves)) is not None:
         return widened
     jaxpr = closed.jaxpr

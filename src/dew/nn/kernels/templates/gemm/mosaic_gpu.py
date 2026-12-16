@@ -667,11 +667,13 @@ def ranged_refused(lhs, unit: int, ranges: int, *parts) -> None:
 
 
 class GatheredRange(NamedTuple):
-    """Dew: a further column range of rows a table gathers (`ranged_refs`' `gathered`): its ref, read at the
-    table's entries as the rows are (`rings.Rows`), its ring its producer's gather
-    (`allocations.gathered_streams`, `gathered_rings`)."""
+    """Dew: a further column range of rows a table gathers (`ranged_refs`' `gathered`): the rows' whole ref,
+    read at the table's entries as the rows are (`rings.Rows`) from the range's first column `offset`, its
+    ring its producer's gather (`allocations.gathered_streams`, `gathered_rings`): a TMA gather's source is
+    the kernel argument whole, its columns its block index, no strided view of them."""
 
     ref: Any
+    offset: int
 
 
 def ranged_refs(prologue_gmems, ranges: int, depth: int, gathered: bool = False) -> list:
@@ -679,8 +681,8 @@ def ranged_refs(prologue_gmems, ranges: int, depth: int, gathered: bool = False)
     `ranges`, its first sides) each at its own `depth` columns of the rows, read where a table gathers the
     rows (`gathered`) as they are (`GatheredRange`)."""
     def ranged(at: int, gmem):
-        columns = gmem.at[:, pl.ds((at + 1) * depth, depth)]
-        return GatheredRange(columns) if gathered else columns
+        offset = (at + 1) * depth
+        return GatheredRange(gmem, offset) if gathered else gmem.at[:, pl.ds(offset, depth)]
 
     return [ranged(at, gmem) if at < ranges - 1 else gmem for at, gmem in enumerate(prologue_gmems)]
 
@@ -1724,7 +1726,9 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
     # A side operand by group at the tile's group (`axes.at_group`), its groups' axis indexed away; a
     # gathered range's rows the rows' (`GatheredRange`).
     return {**rows_views, **matrices,
-            **{f'side_{i}': (prologue_gmems[i].ref, gathered) if isinstance(prologue_gmems[i], GatheredRange)
+            **{f'side_{i}': (prologue_gmems[i].ref,
+                             lambda j, blocks=prologue_gmems[i].offset // tiles.block_k: gathered(j + blocks))
+               if isinstance(prologue_gmems[i], GatheredRange)
                else (prologue_gmems[i].at[axes.placed(side_axes, {'rows': rows} | axes.at_group(
                          side_axes, prologue_gmems[i].shape, _side_group(group, groups)))],
                      lambda j, side_axes=side_axes: axes.placed(axes.held(side_axes), {'rows': 0}, first + j))
