@@ -1229,8 +1229,7 @@ class _Build:
         return _consumes(pipeline) or bool(self.stamped)
 
     def reordered(self, stage: Shuffle | Slice | Limit, rows: pygrain.MapDataset) -> pygrain.MapDataset:
-        """`rows` through an order stage (`_reordered`), noted where a window shuffle draws other windows than
-        Grain's (`PassWindows`): of an order that ends, its length one the window does not divide."""
+        """`rows` through an order stage (`_reordered`), noted where its windows are not Grain's."""
         length = len(rows)
         if isinstance(stage, Shuffle) and stage.window and length != sys.maxsize and length % stage.window:
             self.noted["windows"] = PassWindows.WINDOWS
