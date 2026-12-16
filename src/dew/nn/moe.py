@@ -81,7 +81,7 @@ from .expert_routes import (
 from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection_flops
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
-from .kernels.combined import Combined, weighted, weighted_slots
+from .kernels.combined import Combined, weighted_slots
 from .kernels.routed import routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
