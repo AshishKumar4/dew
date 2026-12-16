@@ -932,6 +932,15 @@ def plain_memory(family: mosaic.Family, shape: tuple, dtype):
     return family.staged_memory(shape, dtype, swizzling.UNSWIZZLED)
 
 
+def summed_memory(family: mosaic.Family, shape: tuple[int, int]):
+    """An fp32 tile a walk sums into across its steps in shared memory, which its threads write and read
+    whole in the accumulator's layout (`mainloop_backward._summed_into`): staged at the swizzle its
+    fragments pass the banks fewest times at (`Issuer.fragment_swizzle`). Plain, a 64-column tile's
+    fragment rows share their banks, four passes an access (B200 recurrence_keys_back: 30% of its shared
+    wavefronts)."""
+    return family.staged_memory(shape, jnp.float32, family.fragment_swizzle(shape, jnp.float32))
+
+
 def staging_tiles(family: mosaic.Family, operand: Operand, *shapes) -> tuple:
     """A product site's staging tiles, a part of `operand`'s form each, for each of `shapes`, in the memory
     `family`'s programs stage tiles in (`Transport.staged_memory`)."""
