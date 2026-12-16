@@ -100,7 +100,7 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
         return
     checkpoints._open()
     landed(checkpoints)
-    if checkpoints._settled.get(step) is False:
+    if step in checkpoints._lacking:
         # A save last skipped for room holds no step to score, nor to hold whole for its scores.
         checkpoints._provisional = None if checkpoints._provisional == step else checkpoints._provisional
         return

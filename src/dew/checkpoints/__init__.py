@@ -954,10 +954,10 @@ class Checkpoints:
         self.skipped: list[int] = []
         self.needed: dict[int, int] = {}
         self._said = 0
-        # Each step's save as it last settled, landed (True) or skipped for room (False): the one outcome
-        # every wait, recovery and published score reads (`_room.landed`, `lost`), where `skipped` is the
-        # history a run reports.
-        self._settled: dict[int, bool] = {}
+        # The steps whose saves last settled skipped for room: the one outcome every wait, recovery and
+        # published score reads (`_room.landed`, `lost`), a step leaving it as a save of it is made again,
+        # where `skipped` is the history a run reports.
+        self._lacking: set[int] = set()
         # The persistent save in flight, its step and bytes, until a wait settles it (`_room.settled`), and
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
@@ -1476,7 +1476,7 @@ class Checkpoints:
             raise
         self._committed.pop(step, None)
         self._pending, self._unlanded = step, (step, self._writing)
-        self._settled.pop(step, None)
+        self._lacking.discard(step)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
         # Pinned-host state is written before returning (`_landed_in_place` says why).
         with self._storage():
@@ -2457,9 +2457,9 @@ class Checkpoints:
         return unsaid
 
     def lost(self, step: int) -> bool:
-        """Whether step `step`'s save, as it last settled, was skipped for room (`_settled`), a save of it in
+        """Whether step `step`'s save, as it last settled, was skipped for room (`_lacking`), a save of it in
         flight landed first, every process alike: a run's last step, saved before the run knew it was its
         last, saved again."""
         if self._unlanded is not None and self._unlanded[0] == step:
             self.wait()
-        return self._settled.get(step) is False
+        return step in self._lacking

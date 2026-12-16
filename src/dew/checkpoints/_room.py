@@ -149,7 +149,6 @@ def settled(checkpoints: Checkpoints, failed: BaseException | None,
     step, size = unlanded
     lacking = agreed_short(checkpoints, failed, size)
     if lacking is None:
-        checkpoints._settled[step] = True
         return
     checkpoints._staged.pop(step, None)
     cleared(checkpoints.directory)
@@ -164,7 +163,7 @@ def skip(checkpoints: Checkpoints, step: int, size: int, failed: BaseException,
         raise failed
     checkpoints.skipped.append(step)
     checkpoints.needed[step] = size
-    checkpoints._settled[step] = False
+    checkpoints._lacking.add(step)
     say(f"The checkpoint of step {step} finds {checkpoints.directory} full ({_free(checkpoints)} bytes free "
         f"of the {size} it needs): skipped, the last known-good step as it was, and the run trains on")
 
@@ -224,7 +223,6 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     elif landed:
         # Waited for and agreed by the pool: its one outcome, which no later wait settles again (`landed`).
         checkpoints._unlanded = None
-        checkpoints._settled[step] = True
     return lacking
 
 
