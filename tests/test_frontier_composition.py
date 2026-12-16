@@ -158,7 +158,13 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
     mesh = MeshSpec(fsdp=8).build()
     whole = NamedSharding(mesh, P())
-    variables, batch = jax.device_put((nn.unbox(drawn), batch), whole)
+    # Every weight moved off its initialization, where a branch initialized to zero (a read's adapter, its
+    # gates) leaves the leaves behind it no gradient: a step at a generic point, as a run's after its first.
+    held, tree = jax.tree.flatten(nn.unbox(drawn))
+    noise = jax.random.split(jax.random.key(17044), len(held))
+    moved = [leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+             if jnp.issubdtype(leaf.dtype, jnp.floating) else leaf for leaf, key in zip(held, noise, strict=True)]
+    variables, batch = jax.device_put((jax.tree.unflatten(tree, moved), batch), whole)
     rest = {name: tree for name, tree in variables.items() if name != "params"}
     step = Step(step=jnp.int32(0), key=jax.random.key(1), ema=None)
 
