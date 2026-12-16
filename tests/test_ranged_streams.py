@@ -242,6 +242,25 @@ def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     assert {"rms_norm_forward", "rms_norm_backward"} <= collapsing, sorted(call.name for call in calls)
 
 
+@pytest.mark.parametrize("groups", [1, 2])
+def test_a_collapsed_norm_reads_streams_of_any_leading_rank(groups):
+    """`RMSNorm.collapsed` of streams `[rows, H, D]`, rows flattened, reads what it reads of the same streams
+    `[B, S, H, D]`: each row's streams summed at its weights over the streams' own axis, the second to last
+    (`hyper_connections.collapse_by`), and the read's norm, a grouped norm's too, the same rows exactly. The
+    collapse summed the third axis whatever the rank, a flattened row's features."""
+    from dew.nn.norms import RMSNorm
+
+    norm = RMSNorm(implementation="xla", groups=groups)
+    rng = np.random.default_rng(16916)
+    streams = jnp.asarray(rng.normal(size=(2, 3, 4, 8)), jnp.float32)
+    pre = jnp.asarray(rng.normal(size=(2, 3, 4)), jnp.float32)
+    variables = norm.init(jax.random.key(0), streams[..., 0, :])
+    whole = norm.apply(variables, streams, pre, method=RMSNorm.collapsed)
+    flat = norm.apply(variables, streams.reshape(6, 4, 8), pre.reshape(6, 4), method=RMSNorm.collapsed)
+    for held, flattened in zip(whole, flat, strict=True):
+        np.testing.assert_array_equal(np.asarray(held).reshape(6, 8), np.asarray(flattened))
+
+
 def test_an_unweighted_norm_differentiates_forward_through_the_chosen_kernel():
     """Rows' unweighted RMS norm (`norms.unweighted_rmsnorm`, as a DeepSeek V4 query's reads it) in fp32,
     differentiated forward and lowered for an H100 with the fused norm chosen: the launch's portable path is
