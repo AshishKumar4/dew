@@ -913,11 +913,9 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         single = (call.arguments.get('paired') is None and not call.arguments.get('beside')
                   and not call.arguments.get('chained'))
         turned = (lambda tile: self._walk_seconds(call, formed(tile), target)) if single else None
-        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
-        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken.
-        for tried in (tried for layouts in self._groups(ba, target)
-                      for tried in derivation.paired_first(layouts, rows)):
-            tile = derivation.derived(tried, rows=rows, depth=depth, width=width,
+
+        def derive(tried: tuple) -> tiling.Tiles | None:
+            return derivation.derived(tried, rows=rows, depth=depth, width=width,
                                       dtype=self._operand_dtype(ba),
                                       multiprocessors=_multiprocessors(target), target=target,
                                       candidate=lambda tile: (admitted(formed(tile))
@@ -935,8 +933,23 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       operands=self._priced_operands(ba) if operands is None else operands,
                                       walk=quoted, narrower=self._stages_narrower(ba, tried[0]),
                                       turns_walk=turned, fits=fits, placed=placed)
-            if tile is not None:
-                return formed(tile)
+
+        # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
+        # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
+        # call's pair's and one CTA's tiles each, the one its walk prices less (a pair's CTA gathers its rows
+        # once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512 at one
+        # turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128, 317 on
+        # one CTA's 128 x 512), the pair's of a tie.
+        ranked = turned if single and self._gathered(ba) is not None else None
+        for layouts in self._groups(ba, target):
+            tiles = []
+            for tried in derivation.paired_first(layouts, rows):
+                if (tile := derive(tried)) is not None:
+                    tiles.append(tile)
+                    if ranked is None:
+                        break
+            if tiles:
+                return formed(tiles[0] if ranked is None else min(tiles, key=ranked))
         return None
 
     def _vector_units(self, ba, family: mosaic.Family) -> tuple[int, int, int]:
