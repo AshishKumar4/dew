@@ -47,9 +47,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import lift, meta
+from flax.core import meta
 from flax.core.scope import DenyList
-from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache, _records
@@ -64,7 +63,6 @@ from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..moe import pass_weighed, passed_with
-from ..nested import nested
 from ..pass_rules import (
     MemoryBank,
     ResidualReads,
@@ -135,6 +133,7 @@ from .loop_stopping import (
     gate_stop,
     sown_switch,
     stopped_on,
+    traced_once,
 )
 from .loop_window import counted_branch, cut_window, window_taken
 from .spanned import recomputed_pass
@@ -1826,12 +1825,24 @@ class _Passes:
             scanned = range(1, 1)
         if len(scanned) == len(plan):
             return self.integrated(module, x, latest, len(plan))
+        # A decode's evaluations each a call of one program over its own collections (`form`'s `once`).
+        once, programs = not self.train and self.form(range(1, len(plan) + 1)) == "once", {}
 
         def evaluate(index, evaluation, point):
             nonlocal x
-            weights = reads.row_weights(index=index, tau=evaluation.tau)
-            x, offsets = self.unrolled(x, point, index + 1, self.own_view(index + 1), exit_stop=False,
-                                       enter_stop=False, theta=weights)
+            weights, step = reads.row_weights(index=index, tau=evaluation.tau), index + 1
+            if once and step <= len(plan) - self.last_apart:
+                exits = self.exits_before(step)
+                program = programs.get(exits) or programs.setdefault(exits, traced_once(
+                    self.stepped, exit_stop=False, enter_stop=False, exits=exits))
+                (x, offsets), (leaving, output, gated) = self.once_pass(program, (x, point), step, weights)
+                if output is not None or gated is not None:
+                    self.sown(self.model, output, gated, leaving)
+                if self.loop.walk.latest:
+                    self.remember(offsets, step)
+                return offsets
+            x, offsets = self.unrolled(x, point, step, self.own_view(step), exit_stop=False, enter_stop=False,
+                                       theta=weights)
             return offsets
         # The walk finished before its state is read: each evaluation moves it (`evaluate`).
         latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows,
@@ -1950,8 +1961,10 @@ class _Passes:
             # rounding; a decode's exits write their codas' caches pass by pass; a capture of any method
             # keeps what no scan stacks (a method's non-array return).
             return "unrolled"
-        if self.decode and self.shared is None:
-            return "once"  # each pass's cache read and written where it lies, no scan stacking it (row 17288)
+        if self.decode and self.shared is None and not (dropped or self.draws or model.is_initializing()):
+            # Each pass's cache where it lies, no scan stacking it (row 17288); a call drawing a stream or
+            # its parameters keeps the scan, one program's call drawing from none (`once`, as below).
+            return "once"
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
@@ -2213,16 +2226,12 @@ class _Passes:
         appends its own router and diagnostic output in pass order."""
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
-        program = _traced_once(self, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits)
+        program = traced_once(self.stepped, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits)
         passed = []
         for index, step in enumerate(steps):
-            view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
             theta = (_theta(model, loop, steps) if rows is None
                      else jax.tree.map(lambda row, index=index: row[index], rows))
-            run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
-                                   trans_out_fn=view.outside, mutable=True)
-            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected),
-                                    jnp.asarray(step, jnp.int32))
+            (x, bank), exited = self.once_pass(program, (x, bank), step, theta)
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2232,6 +2241,14 @@ class _Passes:
             if output is not None or gated is not None:  # an exit a head, gate or threshold reads
                 self.sown(model, output, gated, leaving)
         return x, bank
+
+    def once_pass(self, program, carry, step: int, theta):
+        """Later pass `step` from `carry`: `program` (`traced_once`'s) over its own collections alone."""
+        view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
+        run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
+                               trans_out_fn=view.outside, mutable=True)
+        return run(self.model, carry, theta, (self.inputs, self.prelude, self.injected),
+                   jnp.asarray(step, jnp.int32))
 
     def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None, walk=None,
                 exits: bool = True):
@@ -2361,45 +2378,6 @@ def _draws(module: nn.Module) -> int:
         return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
                    for stream, held in counters.items())
     return 0 if module.scope is None else counted(module.scope.rng_counters)
-
-
-def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
-    """A later pass of `passes` (its scan's body, `_Passes.stepped`) as a Flax module function
-    `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
-    jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
-    module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
-    per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
-    `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
-    pass's call reuses the first's trace. A pass draws no randomness here (`_Passes.fixed`: a step whose
-    block draws from any stream keeps the scan, one rounding its quantized gradients stochastically traces
-    its passes apart), so the program takes no PRNG."""
-    held: dict[str, Callable] = {}
-
-    def program(variable_groups, carry, theta, operands, step):
-        scope = held["scope"](variable_groups, ())
-        return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
-
-    # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
-    # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
-    # boundary compiled slower than the passes traced apart.
-    traced = nested(program, inline=True)
-
-    def one_pass(module, carry, theta, operands, step):
-        return passes.stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
-                              operands=operands, exits=exits)[:2]
-
-    def transform(each_pass, scope, carry, theta, operands, step):
-        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
-            # The call's own scope functions, which the program reads where it is traced: the first call.
-            held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
-            return traced(variable_groups, carry, theta, operands, step)
-
-        return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
-
-    def run(module, carry, theta, operands, step):
-        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands, step)
-
-    return run
 
 
 def _handed_on(model, exited, last, threshold: float) -> jax.Array:

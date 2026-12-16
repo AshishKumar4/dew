@@ -302,54 +302,99 @@ class TopP(_Numerical):
     @staticmethod
     def apply(excluded_mass: float, state: StepState, logits: jax.Array) -> jax.Array:
         order = jnp.argsort(logits, axis=-1, stable=True)
-        ascending = jnp.take_along_axis(logits, order, axis=-1)
-        tail = jnp.cumsum(jax.nn.softmax(ascending), axis=-1) <= excluded_mass
-        tail = tail.at[:, -1].set(False)
+        tail = nucleus_tail(jnp.take_along_axis(logits, order, axis=-1), excluded_mass)[0]
         rows = jnp.arange(logits.shape[0])[:, None]
         removed = jnp.zeros_like(tail).at[rows, order].set(tail)
         return jnp.where(removed, FILTER, logits)
 
 
+def nucleus_tail(ascending: jax.Array, excluded_mass, tied: tuple[jax.Array, jax.Array] | None = None
+                 ) -> tuple[jax.Array, jax.Array]:
+    """Which of `ascending`'s scores (sorted ascending over the last axis) the nucleus leaves out: the tail of
+    cumulative mass at most `excluded_mass`, the best score always kept, as `TopPLogitsWarper` finds it; and,
+    below them, how many of `tied`'s scores it leaves out, `(count, score)` each row's `[...]` scores equal
+    to one another held as their count alone (their mass that count times one's), their last kept where
+    `ascending` holds none above them (every entry -inf): the one arithmetic `TopP` and the fused filter
+    (`top_k_top_p_kept`) read, `TopP`'s a softmax and cumulative sum of its row as the reference's."""
+    count, score = ((jnp.zeros((), jnp.int32), jnp.full((), -jnp.inf, ascending.dtype)) if tied is None
+                    else (tied[0][..., None], tied[1][..., None]))
+    top = jnp.maximum(jnp.max(ascending, axis=-1, keepdims=True), score)
+    weights = jnp.exp(ascending - top)
+    group = count * jnp.exp(score - top)
+    total = group + jnp.sum(weights, axis=-1, keepdims=True)
+    mass = group / total + jnp.cumsum(weights / total, axis=-1)
+    tail = (mass <= excluded_mass).at[..., -1].set(False)
+    # The tied scores' tail: those whose cumulative mass, each one's share of the total, is at most the bound.
+    alone = jnp.max(ascending, axis=-1, keepdims=True) == -jnp.inf
+    shed = jnp.clip(jnp.floor(excluded_mass / (jnp.exp(score - top) / total)), 0, count - alone)
+    return tail, shed[..., 0].astype(jnp.int32)
+
+
 def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     """`scores` `[rows, vocab]` filtered as `TopK` of `k` and then `TopP` leaving out the ascending tail of
-    mass at most `excluded_mass` of what `TopK` kept filter them, bit for bit, in float32, a row at a time:
-    the `k` highest read by `lax.top_k` and sorted alone, and the row as `TopP.apply`'s sort of every entry
-    orders it laid out from them (the filtered entries, those tied at the `k`th by index, those above by
-    value and index), where `TopP.apply` sorted the whole row (248K entries a row a decode step), its tail
-    found by the same arithmetic on it. Rows an Explicit axis splits filter where they lie (`on_shards`), no
-    collective across them."""
-    def row(values: jax.Array) -> jax.Array:
-        width = values.shape[-1]
-        top, order = lax.top_k(values, min(k, width))
-        cutoff, count = top[-1], top.shape[0]
-        tied = values == cutoff
-        ties, held = jnp.sum(tied), jnp.sum(top == cutoff)
-        filtered = width - ties - count + held
-        ascending, at = lax.sort((top, order), num_keys=2)
-        place = jnp.arange(width)
-        above = ascending[jnp.clip(place - filtered - ties + held, 0, count - 1)]
-        laid = jnp.where(place < filtered, FILTER, jnp.where(place < filtered + ties, cutoff, above))
-        tail = (jnp.cumsum(jax.nn.softmax(laid)) <= excluded_mass).at[-1].set(False)
-        # Back to the entries: a tied one by its rank among the tied, one above the `k`th by its place.
-        out = tied & tail[jnp.clip(filtered + jnp.cumsum(tied) - 1, 0, width - 1)]
-        lifted = (ascending > cutoff) & tail[jnp.clip(filtered + ties - held + jnp.arange(count), 0,
-                                                       width - 1)]
-        return jnp.where(out.at[at].max(lifted) | (values < cutoff), FILTER, values)
-
-    def filtered(rows: jax.Array) -> jax.Array:
-        return jax.vmap(row)(rows.astype(jnp.float32))
-
+    mass at most `excluded_mass` of what `TopK` kept filter them, in float32, each kept entry its own score:
+    the two's filter but where an entry's cumulative mass lies within a rounding of the bound, which the
+    nucleus here sums over the kept entries alone, in their order (BIBLE 6:109). No row is sorted, as
+    `TopP` sorted every entry (248K a row a decode step): the `k` highest read by `lax.top_k`, each
+    vocabulary shard's own then the `k` of theirs where an Explicit axis splits the vocabulary, the scores
+    tied at the cutoff counted (`psum`) and weighed as their count (`nucleus_tail`), and each entry
+    filtered where it lies (`on_shards`): the shards' `k` candidates and their counts the one collective, no
+    temporary a row's vocabulary wide but the entries' own."""
     placed = explicit_placement(jax.typeof(scores))
-    split = None if placed is None or not placed.spec else placed.spec[0]
-    return filtered(scores) if split is None else on_shards(filtered, jax.sharding.PartitionSpec(split),
-                                                            (scores,))
+    spec = tuple(placed.spec) + (None, None) if placed is not None else (None, None)
+    rows, vocab = spec[0], spec[1]
+    width = scores.shape[-1]
+
+    def filtered(values: jax.Array) -> jax.Array:
+        return _kept_rows(values, k, excluded_mass, vocab, width)
+
+    if rows is None and vocab is None:
+        return filtered(scores)
+    return on_shards(filtered, jax.sharding.PartitionSpec(rows, vocab), (scores,))
+
+
+def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> jax.Array:
+    """`top_k_top_p_kept` of the rows `values` `[rows, w]`, the vocabulary's entries a shard holds over the
+    axes `vocab` names (None: the whole vocabulary, `width` entries)."""
+    shard = 0 if vocab is None else lax.axis_index(vocab)
+    offset = shard * values.shape[-1]
+    top, at = lax.top_k(values, min(k, values.shape[-1]))
+    at = at + offset
+    if vocab is not None:
+        # Each shard's candidates in the shards' order, a tied score's lowest place first (`lax.top_k`'s).
+        top, at = (lax.all_gather(each, vocab, axis=1, tiled=True) for each in (top, at))
+    top, chosen = lax.top_k(top, min(k, width))
+    at = jnp.take_along_axis(at, chosen, axis=1)
+    # Kept as `TopK` keeps them, at the scores' own dtype; weighed as `TopP` weighs them in float32, where a
+    # score above the cutoff may round to it and lie among the tied by its place.
+    kept = values >= top[:, -1:]
+    wide, cutoff = values.astype(jnp.float32), top[:, -1:].astype(jnp.float32)
+    tied = kept & (wide == cutoff)
+    here = jnp.sum(tied, axis=1, dtype=jnp.int32)
+    if vocab is None:
+        ties, before = here, jnp.zeros_like(here)
+    else:
+        counts = lax.all_gather(here, vocab, axis=1)
+        ties = jnp.sum(counts, axis=1)
+        before = jnp.sum(jnp.where(jnp.arange(counts.shape[1]) < shard, counts, 0), axis=1)
+    lifted = top.astype(jnp.float32)
+    ascending, order = lax.sort((jnp.where(lifted > cutoff, lifted, -jnp.inf), at), dimension=1, num_keys=2)
+    tail, shed = nucleus_tail(ascending, excluded_mass, (ties, cutoff[:, 0]))
+    # Back to the entries: a tied one by its rank among the tied (by place), one above by its own place.
+    dropped = tied & (before[:, None] + jnp.cumsum(tied, axis=1) - 1 < shed[:, None])
+    local = order - offset
+    inside = (local >= 0) & (local < values.shape[-1]) & (ascending > -jnp.inf)
+    rows = jnp.arange(values.shape[0])[:, None]
+    above = jnp.zeros(values.shape, bool).at[rows, jnp.where(inside, local, values.shape[-1])].set(
+        tail & inside, mode="drop")
+    return jnp.where(~kept | dropped | above, FILTER, wide)
 
 
 def _nucleus(transform) -> float | jax.Array | None:
-    """The mass the tail `transform` leaves out holds at most, where it is a `TopP` (as `as_pytree` binds one
-    or as it is), else None."""
-    if isinstance(transform, TopP):
-        return 1.0 - transform.p
+    """The mass the tail `transform` leaves out holds at most, where it is the built-in `TopP` (as `as_pytree`
+    binds one, `TopP.numerical`, or as it is), else None: a subclass filters as its own call does."""
+    if type(transform) is TopP:
+        transform = transform.numerical()
     if isinstance(transform, jax.tree_util.Partial) and transform.func is TopP.apply:
         return transform.args[0]
     return None
@@ -1086,7 +1131,7 @@ class LogitsChain:
             transform = transforms[at]
             # A top-k followed by a top-p filters as one (`top_k_top_p_kept`), no sort of the vocabulary.
             following = transforms[at + 1] if at + 1 < len(transforms) else None
-            excluded = _nucleus(following) if isinstance(transform, TopK) else None
+            excluded = _nucleus(following) if type(transform) is TopK else None
             if excluded is not None:
                 logits, at = top_k_top_p_kept(logits, transform.k, excluded), at + 2
                 continue
