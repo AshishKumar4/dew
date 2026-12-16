@@ -2176,7 +2176,7 @@ class Checkpoints:
             state_tree = _state_tree(template, stored)
             # Each leaf an earlier Dew wrote under another name, asked under that one (row 17119).
             renames = legacy_renames(state_tree, metadata)
-            state_tree = rekeyed(state_tree, renames)
+            state_tree = dict(rekeyed(state_tree, renames))
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})

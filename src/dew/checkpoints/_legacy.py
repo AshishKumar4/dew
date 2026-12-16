@@ -10,6 +10,7 @@ from collections.abc import Mapping
 
 import jax
 import orbax.checkpoint as ocp
+from flax.core import FrozenDict
 
 from dew.checkpoints._packed import _names
 
@@ -41,8 +42,9 @@ def rekeyed(tree, renames: Renames, path: tuple[str, ...] = ()):
         return tree
     if isinstance(tree, Mapping):
         names = renames.get(path, {})
-        return type(tree)({names.get(key, key): rekeyed(value, renames, (*path, str(key)))
-                           for key, value in tree.items()})
+        held = {names.get(key, key): rekeyed(value, renames, (*path, str(key)))
+                for key, value in tree.items()}
+        return FrozenDict(held) if isinstance(tree, FrozenDict) else held
     children, structure = jax.tree_util.tree_flatten_with_path(tree, is_leaf=lambda node: node is not tree)
     if jax.tree_util.treedef_is_leaf(structure):
         return tree
