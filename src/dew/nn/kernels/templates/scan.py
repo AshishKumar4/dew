@@ -42,6 +42,15 @@ def blocked(positions: int) -> plgpu_core.SomeLayout:
     return plgpu.Layout.WG_STRIDED((positions,), vec_size=positions // THREADS)
 
 
+def owned_store(ref, value) -> None:
+    """`value` stored at `ref`, each thread's positions its own (its layout's): positions no other thread of
+    the launch reads, a launch's output or the scratch a thread alone reads back, so the store waits on no
+    warpgroup barrier (`unsafe_no_auto_barrier`). With Pallas's barriers before and after each store, a
+    walk's every token synchronised its warps twice, and the short conv's forward moved 1.15 TB/s of a
+    B300's 8."""
+    plgpu.store(ref, value, optimized=False, unsafe_no_auto_barrier=True)
+
+
 def release_states(a, b, entering, exchanged, *, interpret):
     """mamba_ssm's float2 block scan (SSMScanOp under cub's BlockScan): each position's state from its decay
     `a`, write `b` and the state `entering` the block, every thread's running pairs held in its registers

@@ -201,21 +201,12 @@ def _owner(documents_ref, row, token, length: int):
     return jnp.where(inside, documents_ref[row, jnp.clip(token, 0, length - 1)], -1)
 
 
-def owned_store(ref, value) -> None:
-    """`value` stored at `ref`, each thread's positions its own (`scan.blocked`'s): positions no other thread
-    of the launch reads, a launch's output or its own scratch the thread alone reads back, so the store waits
-    on no warpgroup barrier (`unsafe_no_auto_barrier`). With Pallas's barriers before and after each store,
-    a walk's every token synchronised its warps twice, and the short conv's forward moved 1.15 TB/s of a
-    B300's 8."""
-    plgpu.store(ref, value, optimized=False, unsafe_no_auto_barrier=True)
-
-
 def stored_where(ref, at: tuple, value, when) -> None:
     """`value` stored at `ref[at]` in its dtype where `when` holds (a token inside the row, or its own), `ref`
-    a launch's output (`owned_store`)."""
+    a launch's output (`scan.owned_store`)."""
     @pl.when(when)
     def _():
-        owned_store(ref.at[at], value.astype(ref.dtype))
+        scan.owned_store(ref.at[at], value.astype(ref.dtype))
 
 
 def _activated(pre, activation: bool, approx_math: bool):
@@ -574,7 +565,7 @@ def _summed_into(totals_ref, partial: list | None, lanes_: int) -> None:
     shared memory a stage to the next (`_scratch`: tap `j`'s two halves its rows `2 j` and `2 j + 1`, the
     bias's the odd row past them), not in the walk's registers, which the walk's carry and the residency it
     plans for need; its sums zero where `partial` is None. Each thread reads and writes its own channels
-    alone (`owned_store`)."""
+    alone (`scan.owned_store`)."""
     layout = scan.blocked(lanes_)
     zero = plgpu.layout_cast(jnp.zeros((lanes_,), jnp.float32), layout)
     taps, biased = divmod(totals_ref.shape[0], 2)
@@ -586,10 +577,10 @@ def _summed_into(totals_ref, partial: list | None, lanes_: int) -> None:
             total = tuple(plgpu.load(at, layout=layout, optimized=False) for at in rows)
             halves = compensated_add(total, (partial[tap], zero))
         for at, half in zip(rows, halves, strict=True):
-            owned_store(at, half)
+            scan.owned_store(at, half)
     if biased:
         at = totals_ref.at[2 * taps]
-        owned_store(at, zero if partial is None else plgpu.load(at, layout=layout, optimized=False)
+        scan.owned_store(at, zero if partial is None else plgpu.load(at, layout=layout, optimized=False)
                     + partial[taps])
 
 
@@ -635,7 +626,7 @@ def _norm_sums(piece: _Piece, sums_ref, exchanged, *, head: int, first, row: Cal
                      else scan.grouped_summed(unit * dy, group, interpret=interpret))
         # Each thread's column its own, which its backward walk alone reads (`_spread`).
         for index, value in enumerate((scale, projected)):
-            owned_store(sums_ref.at[index, row(t), :], _per_thread(value, interpret=interpret))
+            scan.owned_store(sums_ref.at[index, row(t), :], _per_thread(value, interpret=interpret))
 
     _walked(piece, tokens=staged, activation=activation, emit=emit, first=first, unrolled=2, read=read,
             fetch=fetch)
@@ -967,5 +958,5 @@ def _backward_walk(piece: _Piece, dy_ref, outs, stage_refs, *, activation: bool,
     # Each tap's compensated sum's two halves added once, as it is stored; a conv without a bias sums none.
     sums = _summed(totals_ref, piece.lanes)
     for tap, total in enumerate(sums[:count]):
-        owned_store(dw_ref.at[piece.row, program, tap], total)
-    owned_store(db_ref.at[piece.row, program], sum(sums[count:], zero))
+        scan.owned_store(dw_ref.at[piece.row, program, tap], total)
+    scan.owned_store(db_ref.at[piece.row, program], sum(sums[count:], zero))
