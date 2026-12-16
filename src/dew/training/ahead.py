@@ -255,14 +255,19 @@ class Executable:
     executable: bytes
     trees: tuple
     memory: CompiledMemory | None = None
+    kernel_bundle: bytes | None = None
 
     @staticmethod
     def of(compiled: jax.stages.Compiled) -> Executable:
-        """`compiled` serialized with its trees and its memory, as a file holds them (`filed`); refused
+        """`compiled` serialized with its trees, its memory, and any deduplicated Rust kernel bundle
+        (`kernel_bundle`, multiplicity 1 per digest), as a file holds them (`filed`); refused
         (ValueError) where a tree holds what no file holds, so a file that would hold it is never written
         short."""
+        from dew import _rime
+
         executable, in_tree, out_tree = serialize_executable.serialize(compiled)
-        held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled))
+        bundle = _rime.bundle_for_compiled(compiled)
+        held = Executable(executable, (in_tree, out_tree), compiled_memory(compiled), bundle)
         try:
             filed(held)
         except (TypeError, pickle.PicklingError) as refusal:
@@ -272,9 +277,15 @@ class Executable:
     def loaded(self, devices: Sequence) -> jax.stages.Compiled:
         """The executable, loaded onto `devices` (the ones it was compiled for, which its loader checks:
         `BuildTarget.held`) and admitted as a compiled one is (`dew.communicators.admit`), the installed
-        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`)."""
+        Dew kernel wheels' FFI targets registered first (`_wheel_targets_registered`) and any carried
+        deduplicated Rust kernel bundle verified and installed once before deserialization."""
         with measured("deserialized"):
             _wheel_targets_registered()
+            if self.kernel_bundle is not None:
+                from dew import _rime
+
+                _rime.registered()
+                _rime.install_kernel_bundle(self.kernel_bundle)
             in_tree, out_tree = self.trees
             loaded = serialize_executable.deserialize_and_load(
                 self.executable, in_tree, out_tree, backend=devices[0].client, execution_devices=devices)
@@ -285,8 +296,12 @@ class Executable:
 @functools.cache
 def _wheel_targets_registered() -> None:
     """Registers every installed Dew kernel wheel's FFI targets with jax, through the callable each names in
-    the `dew.kernel_wheels` entry-point group (dew-cutlass's grouped GEMM, dew-flash-attn's attention). A
-    process that loads a program compiled ahead traces no call that would register them."""
+    the `dew.kernel_wheels` entry-point group (dew-cutlass's grouped GEMM, dew-flash-attn's attention,
+    dew-rime's native Rust kernels). A process that loads a program compiled ahead traces no call that
+    would register them."""
+    from dew import _rime
+
+    _rime.registered()
     for wheel in importlib.metadata.entry_points(group="dew.kernel_wheels"):
         wheel.load()()
 

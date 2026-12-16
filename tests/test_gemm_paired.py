@@ -378,8 +378,8 @@ def test_a_chained_launchs_bounded_walk_states_its_common_walk():
     data-flagged tiles are no count: the replay's work `instrumentation.UNSIZED`, not an exact zero."""
     from jax.core import ShapedArray
 
+    from dew._rime.facts import stored
     from dew.nn import programs
-    from dew.nn.kernels.templates.cost import stored
     from dew.telemetry.instrumentation import hlo_flops
 
     products = [(jax.ShapeDtypeStruct((1024, width), jnp.bfloat16),

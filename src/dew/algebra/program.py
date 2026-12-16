@@ -161,12 +161,22 @@ def rewritten_program(closed: jcore.Jaxpr, *,
         fusion.LOWERED_AS_REWRITTEN.reset(token)
 
 
+class _Kernels(NamedTuple):
+    """What a body's kernel choices read beside its derivation (`_scope_of`): the derivation's part of the
+    choice context (`fusion.choice_context`'s first), the device assumed (`generation.assumption`) and the
+    choices, pins and modes the process's kernels are chosen under."""
+
+    context: Hashable
+    assumed: generation.Assumption | None
+    choices: tuple
+
+
 @dataclasses.dataclass(frozen=True)
 class _Scope:
     """Pass-scoped keys computed once outside `shard_map` contexts (`_passed`, `_within`)."""
 
     deriving: Hashable
-    kernels_key: tuple | None
+    kernels_key: _Kernels | None
     fusion_base: tuple[Hashable, Hashable] | None
 
     @functools.cached_property
@@ -185,8 +195,11 @@ class _Scope:
             chosen = stated_context(self.fusion_base)
             if chosen is None:
                 return None
-        # The kernel key's leading entry is already in the stated choice context.
-        rest = None if self.kernels_key is None else self.kernels_key[1:]
+        # The kernel key's choice context and its assumption are the stated choice context's already (the
+        # assumption as `price_context`'s generation and modes and the target priced for, its facts among
+        # it), which no plain key holds whole (its target's tables): a compile-only GPU's run (a start
+        # compiled ahead) kept no body.
+        rest = None if self.kernels_key is None else self.kernels_key.choices
         stated = terms.plain_key((self.deriving, rest, chosen))
         if stated is None:
             return None
@@ -290,15 +303,17 @@ def _scope_of(accurate: bool, saturation: engine.Saturation, kernels: bool) -> _
     deriving = _deriving(accurate, saturation)
     if not kernels:
         return _Scope(deriving, None, None)
-    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS
+    from dew._cache import FORWARD_MODE_ATTENTION, KERNEL_CHOICES, KERNEL_PINS, NAMED_DECISIONS
     from dew._devices import deterministic_ops_requested
 
     base = fusion.choice_context()
     # Whether a reverse-only kernel may take a recognized call (`recognize._traced_taken`) is a kernel choice:
-    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's.
-    kernels_key = (base[0], generation.backend(), generation.assumption(), KERNEL_CHOICES.value,
-                   KERNEL_PINS.value, generation.draws(), deterministic_ops_requested(),
-                   fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value)
+    # a body rewritten at the compile point or under forward-mode attention is no as-traced body's; one whose
+    # regions left as written are named by their decisions (`region_names`) no unnamed one's.
+    kernels_key = _Kernels(base[0], generation.assumption(), (
+        generation.backend(), KERNEL_CHOICES.value, KERNEL_PINS.value, generation.draws(),
+        deterministic_ops_requested(), fusion.LOWERED_AS_REWRITTEN.get(), FORWARD_MODE_ATTENTION.value,
+        NAMED_DECISIONS.value))
     return _Scope(deriving, kernels_key, base)
 
 
@@ -313,7 +328,7 @@ def _passed(closed: jcore.Jaxpr, accurate: bool, saturation: engine.Saturation, 
         # `trace_context()` so a fresh process's first rewrite holds a complete snapshot.
         storing = None
         if kernels:
-            from dew.nn.kernels.tuning import storing_choices
+            from dew.nn.kernels.verdict_store import storing_choices
 
             storing = storing_choices
         scope = _scope_for(accurate, saturation, kernels)

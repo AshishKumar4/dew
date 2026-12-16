@@ -23,7 +23,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.typing import DTypeLike
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn import derivative_kinds, derivatives
 from dew.nn.kernels.templates import axes, swizzling
 
@@ -34,7 +34,8 @@ CLUSTER = "cluster"
 """The axis a launch's cluster of programs runs along (`Family.kernel`'s `cluster`)."""
 
 
-_UNREAD: contextvars.ContextVar[bool] = contextvars.ContextVar("unread", default=False)
+_UNREAD: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("unread", default=False))
 """Whether the ring loads being built fill slots no thread still reads (`unread`): their copies take no
 warpgroup barrier before each (`Ring.copy`)."""
 

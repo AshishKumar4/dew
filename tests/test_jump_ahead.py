@@ -265,8 +265,6 @@ def test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_ho
 
 def _tight_looped_start():
     """`test_a_tight_looped_start_compiles_its_jump_gathered_only_where_the_place_holds_the_copy`'s plans."""
-    from dew.training.memory import temporaries_factor
-
     minimal = planned(*looped_decoder(ROOMY, REMAT_POLICIES["minimal"], heavy=True))
     room = ROOMY - minimal["probes"][0]["headroom"]
     trainer, batch = looped_decoder(room, heavy=True)
@@ -278,7 +276,7 @@ def _tight_looped_start():
     assert jump["rung"].get("loop_gathered", False) == placed[1]
     assert placed[0] == ("missed_by" not in jump), jump
     if not placed[0]:
-        assert jump["missed_by"] == -plan["probes"][1]["headroom"] // temporaries_factor(trainer.device_mesh)
+        assert jump["missed_by"] == -plan["probes"][1]["headroom"]
     fields = jump["rung"].keys() | {"split", "gathered", "loop_gathered"}
     assert any(probe["fits"] and all(probe.get(k) == plan.get(k) for k in fields)
                for probe in plan["probes"])

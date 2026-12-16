@@ -23,7 +23,9 @@ from .templates.gemm.hooks import NO_HOOKS, Hooks
 from .templates.product import NVFP4, SCALE_DEPTH
 
 if TYPE_CHECKING:
-    from .templates import cost as unit_cost, mosaic
+    from dew._rime import facts as unit_cost
+
+    from .templates import mosaic
     from .templates.gemm import allocations
 
 

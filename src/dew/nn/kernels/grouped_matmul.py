@@ -30,6 +30,7 @@ import jax
 import jax.numpy as jnp
 
 from dew import _cache
+from dew._rime.op_work import eight
 
 from . import generation, selection, targets, tuning
 from .generation import INHERENT
@@ -53,7 +54,6 @@ from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
-from .templates.product_modes import eight
 
 
 @dataclasses.dataclass(frozen=True)

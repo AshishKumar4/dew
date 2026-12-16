@@ -15,16 +15,9 @@ from typing import NamedTuple
 
 import jax.numpy as jnp
 
+from dew._rime import facts as unit_cost
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import (
-    bundles,
-    cost as unit_cost,
-    fed,
-    mosaic,
-    mosaic_sm90,
-    product as product_of,
-    tail as tail_of,
-)
+from dew.nn.kernels.templates import bundles, fed, mosaic, mosaic_sm90, product as product_of, tail as tail_of
 from dew.nn.kernels.templates.gemm.boundaries import zeroed_atoms
 from dew.nn.kernels.templates.gemm.tiling import Tiles, TilesTemplate as TilesTemplate
 

@@ -1021,10 +1021,13 @@ def test_a_fused_gemm_epilogue_holds_every_order():
 
     shape = jax.ShapeDtypeStruct((6, 16), jnp.float32)
     treedef = jax.tree.structure((shape,))
-    written, inlined, _ = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
-    epilogue = fused_gemm._declared(
-        lambda acc, *tiles: inlined(jax.tree.unflatten(treedef, list(tiles)), acc), written, treedef,
-        jax.tree.structure(shape), shape, (shape,), ((0, 1),))
+    rewritten = fused_gemm._rewritten_consumer(consumer, (shape,), shape)
+
+    def tiled(acc, *tiles):
+        return rewritten.inlined(jax.tree.unflatten(treedef, list(tiles)), acc)
+
+    epilogue = fused_gemm._declared(tiled, rewritten.written, treedef, jax.tree.structure(shape), shape,
+                                    (shape,), ((0, 1),))
 
     def plain(gate, up):
         return jax.nn.silu(gate) * up
@@ -1207,9 +1210,10 @@ def test_an_expert_routes_combine_holds_every_order(kernel):
                         taking=BOUND_ORDERS)
 
 
-COMBINED_FORMS = ("rows", "gathered", "named")
+COMBINED_FORMS = ("rows", "gathered", "named", "initial")
 """A combined grouped gemm's calls: its rows its own, or gathered from its tokens (`gather`, a token's row per
-route, as an expert dispatch's), its output named (`named`, kept for its reverse)."""
+route, as an expert dispatch's), its output named (`named`, kept for its reverse), its tokens' sums starting
+from an addend (`initial`, a mixture's shared experts' output)."""
 
 
 @pytest.mark.parametrize("form", COMBINED_FORMS)
@@ -1227,24 +1231,46 @@ def test_a_combined_grouped_gemm_holds_every_order(kernel, form):
     sizes = jnp.asarray([2, 3, 1], jnp.int32)
     gather = jnp.asarray(ROUTES // 2) if form == "gathered" else None
     shape = (6, 4) if gather is None else (3, 4)
-    operands = normal_draw(16711, shape, (3, 4, 5), (3, 2))
-    directions = normal_draw(16712, shape, (3, 4, 5), (3, 2))
+    shapes = (shape, (3, 4, 5), (3, 2), *([(3, 5)] if form == "initial" else []))
+    operands, directions = normal_draw(16711, *shapes), normal_draw(16712, *shapes)
     (cotangent,) = normal_draw(16713, (3, 5))
 
-    def combined(rows, matrices, weights):
+    def combined(rows, matrices, weights, *initial):
         scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
         return gemm.gemm(rows, matrices, sizes, out_dtype=rows.dtype, gather=gather,
                          named=("output",) if form == "named" else (),
-                         scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales))
+                         scatter=Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales,
+                                          *initial))
 
-    def plain(rows, matrices, weights):
+    def plain(rows, matrices, weights, *initial):
         groups = jnp.repeat(jnp.arange(3), np.asarray(sizes), total_repeat_length=6)
         products = jnp.einsum("rd,rdw->rw", rows if gather is None else rows[gather], matrices[groups])
-        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 5), weights)
+        summed = jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 5), weights)
+        return summed + initial[0] if initial else summed
 
     with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
         assert_contract(combined, operands, directions, cotangent, f"a combined grouped gemm, {form}",
                         plain_fn=plain, taking=BOUND_ORDERS)
+
+
+def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
+    """A packed bank's grouped gemm (`NvFp4`, `gemm._packed_gemm`, through `templates.gemm.scattered`) given a
+    `combined.Combined` holding an `initial` addend: each token's sum starts from it, as the combine of the
+    product's own rows does (`combined.weighted`), none of it dropped on the packed route."""
+    from dew.nn.kernels import combined
+    from dew.nn.kernels.formats import NvFp4
+
+    inverse = jnp.argsort(ROUTES).astype(jnp.int32)
+    sizes = jnp.asarray([2, 3, 1], jnp.int32)
+    rows, initial, matrices = normal_draw(17006, (6, 32), (3, 32), (3, 32, 32))
+    (weights,) = normal_draw(17007, (3, 2))
+    bank = NvFp4.quantized(matrices)
+    scales = weights.ravel()[ROUTES]
+    joined = combined.Combined(jnp.asarray(ROUTES), inverse.reshape(3, 2), weights, scales, initial)
+    got = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32, scatter=joined)
+    own = gemm.gemm(rows, bank, sizes, out_dtype=jnp.float32)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(combined.weighted(
+        own, inverse.reshape(3, 2), weights, initial)))
 
 
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)

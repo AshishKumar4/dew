@@ -43,7 +43,7 @@ from sharded import collective_axes
 from dew import _cache
 from dew._builds import generation_builds
 from dew._devices import cuda_builds, nvidia_gpus
-from dew.nn.kernels import grouped_matmul, tuning
+from dew.nn.kernels import grouped_matmul, verdict_store
 from dew.nn.kernels.generation import assumed, compile_only_gpus, gpu_target
 from dew.nn.kernels.lowered import kernel_callers, kernel_calls, mosaic_launch, triton_kernels
 from dew.nn.kernels.targets import TARGETS, capability
@@ -1059,7 +1059,7 @@ def _header(case, generation: str) -> dict:
 def _compiling_case(build: str, generation: str, judge: report.Judge) -> Iterator[str]:
     """A real compile. JAX's persistent cache would load an executable without printing its PTX."""
     with (tempfile.TemporaryDirectory(prefix="dew-mosaic-") as directory, _cache.uncached(),
-          tuning.verdicts_kept_in(directory), report.refusals(), report.judging(build, judge),
+          verdict_store.verdicts_kept_in(directory), report.refusals(), report.judging(build, judge),
           _certifications_kept(generation)):
         yield directory
 

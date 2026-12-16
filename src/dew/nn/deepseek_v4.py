@@ -80,7 +80,7 @@ from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mla import IndexerFront, sow_selection
 from dew.nn.norms import RMSNorm, unweighted_rmsnorm
 from dew.nn.precision import at_least_fp32, float32_dot_general
-from dew.nn.residuals import ATTENTION_CONTEXT_RESIDUALS, Residual
+from dew.nn.residuals import ATTENTION_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, Scaling, rotary_freqs, rotate
 from dew.nn.scatter import gather_positions
 from dew.nn.sharding import HEADS, RESIDUAL, constrain, down_projection
@@ -1096,7 +1096,8 @@ class DeepseekV4Mixer(MixerBase):
     role.
     """
 
-    residuals = ATTENTION_CONTEXT_RESIDUALS
+    # Its attention the reference's (`reference_attention`), which keeps nothing of a kernel route's.
+    residuals = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
 
     def fork_refusal(self) -> str | None:
         """Why the layer reads no forks (`MixerBase.fork_refusal`): its compressed kinds pool a document's

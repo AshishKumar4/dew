@@ -366,7 +366,6 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
     conditional that commits, none in the program a microbatch that commits nothing runs (row 15785:
     every microstep fetched and stored the whole optimizer state)."""
     import collections
-    from typing import Any
 
     from test_compile_ahead import gpus
 
@@ -386,7 +385,7 @@ def test_an_accumulating_steps_host_optimizer_state_moves_only_in_its_commits_br
                       advanced=TrainerAdvanced(layout=HOST, dynamic_scale=mode == "scaled"))
     compile_ahead(trainer, {"text": (np.arange(rows * (seq + 1)).reshape(rows, seq + 1) * 7 % vocab
                                      ).astype(np.int32)})
-    module: Any = hlo.module_proto(trainer.executable.runtime_executable().hlo_modules()[0])
+    module = hlo.walk(trainer.executable.runtime_executable().hlo_modules()[0])
     # A predicated conditional calls its true branch first.
     committing = {instruction.called_computation_ids[0] for computation in module.computations
                   for instruction in computation.instructions if instruction.opcode == "conditional"}

@@ -149,8 +149,9 @@ def _counted_alike(traced, config: tiling.Tiles, walk=None):
     launch as its costing counted it (`emission.launched_of`: its work, the warps its issue spreads over, its
     live registers) over the walk, its buffers and grid, where classes not alike keep the busiest
     warpgroup's work and move the warps (rows 16062, 16238)."""
+    from dew._rime import facts as cost
     from dew.nn import programs
-    from dew.nn.kernels.templates import cost, emission
+    from dew.nn.kernels.templates import emission
 
     alike = pricing.alike(config, pricing.family_of(config, jnp.bfloat16), rewriting=0, tail=False,
                           gradient=None if walk is None else jnp.bfloat16)
@@ -195,6 +196,39 @@ def test_a_grouped_derivation_weighs_each_tile_once_a_call():
                                          for _ in range(2)])()
     assert alone is not None and twice == [alone, alone], (alone, twice)
     assert weighed and max(weighed.values()) == 1, weighed.most_common(2)
+
+
+def test_a_launchs_identity_is_described_once_a_call_under_every_weighing():
+    """A launch's identity read within a call under weighings of its own (each call a fused region's
+    analysis weighs, `grouped_matmul.weighed`, which no identity reads) describes its arguments once, its
+    hooks by what they compute among them: each read described and printed them again, a cold MLA step's
+    derivations 1.1M arguments (23 s of its 194 s)."""
+    import collections
+
+    from dew.nn.kernels.templates import report
+
+    described: collections.Counter[str] = collections.Counter()
+
+    class Described(grouped_matmul.MosaicGmm):
+        def identified(self, name, value):
+            described[name] += 1
+            return super().identified(name, value)
+
+    launch = Described()
+    operands = (jax.ShapeDtypeStruct((2048, 1024), jnp.bfloat16),
+                jax.ShapeDtypeStruct((1, 1024, 2560), jnp.bfloat16), jax.ShapeDtypeStruct((1,), jnp.int32))
+    bound = launch.bind(*operands, out_dtype="bfloat16", trans_rhs=False, interpret=False, dense=True)
+
+    def read(target) -> set[str]:
+        identities = set()
+        for _ in range(3):
+            with grouped_matmul.weighed():
+                identities.add(report._identity(launch, bound, target))
+        return identities
+
+    with generation.assumed("sm90"):
+        identities = tuning.one_call(read)(generation.gpu_target())
+    assert len(identities) == 1 and dict(described) == {"hooks": 1}, (identities, described)
 
 
 @pytest.mark.parametrize("arch", ["sm90", "sm100"])

@@ -19,11 +19,10 @@ from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew._rime.facts import Multiprocessor, itemsize_bits, stored_bytes
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.multiprocessor import Multiprocessor
 from dew.nn.kernels.templates import copies
 from dew.nn.kernels.templates.axes import whole
-from dew.nn.kernels.templates.cost import itemsize_bits, stored_bytes
 
 if TYPE_CHECKING:
     from dew.nn.kernels.targets import GpuTarget

@@ -22,6 +22,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.xla_metadata import set_xla_metadata
 
 from dew import _cache
+from dew._rime import facts as cost, op_work as operation_work
+from dew._rime.facts import SegmentSteps, Stated
 from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning
 from dew.nn.kernels.selection import Refusal
@@ -31,12 +33,10 @@ from dew.nn.kernels.templates import (
     axes,
     band,
     bundles,
-    cost,
     handoffs,
     layout,
     mosaic,
     operands,
-    operation_work,
     outputs,
     placed,
     resources,
@@ -56,6 +56,7 @@ from dew.nn.kernels.templates.attention import (
     band_origins_of,
     bits_block_map,
     bits_walk,
+    bits_words,
     block_map,
     differentiable,
     drops_in_place,
@@ -71,7 +72,6 @@ from dew.nn.kernels.templates.attention import (
     shared_place,
     worded,
 )
-from dew.nn.kernels.templates.cost import SegmentSteps, Stated
 from dew.nn.kernels.templates.hooks import Side
 from dew.nn.programs import branches, called, equations, is_inlined_call, live, on_tile
 from dew.telemetry.instrumentation import UNSIZED
@@ -184,9 +184,14 @@ def dq_joined(reads: bool, weight: float | None = None, registers: int | None = 
 
 def placed_scratch(family: mosaic.Family, walked: int, dtype, fused: tuple[int, ...], kept: tuple[int, ...]
                    ) -> dict:
-    """Product scratch dict for role-placed backward launches, or empty dict elsewhere."""
+    """Product scratch dict for role-placed backward launches, or empty dict elsewhere: `kept` each sum's
+    columns its walk could keep (dK's and dV's keys first, dQ's queries first), those it keeps taken (a pass
+    of a launch apart by output its one, `placed.by_output`)."""
     if not family.places_on_role:
         return {}
+    names = (placed.DK, placed.DV) if placed.walked(family).holds_keys else (placed.DQ,)
+    kept = tuple(columns for name, columns in zip(names, kept, strict=True)
+                 if name in placed.walked(family).kept_sums)
     return {"products": (family.consumers, fused, ((walked, dtype),), (walked, walked), kept)}
 
 
@@ -261,6 +266,16 @@ def bundle_of(tiles: "Tiles | BackwardTiles", dtype, *,
         return (_specialized_family(family, tiles.block_q, tiles.block_k)
                 if tiles.block_q < family.role_rows else family)
     return backward_family(family, tiles)
+
+
+def assembled_registers(family: mosaic.Family) -> bool:
+    """Whether `family`'s forward registers are its assembler's to decide, no estimate proposing them
+    (`MosaicForward.held`; its certification refusing a spill, `legal`), as the backward's are: a tcgen05
+    family's, its products issued apart from its consumers, which raise their registers. Its estimate past
+    its budget refused a B200's gated d256 forward its chunks of two consumers (242 past 240), which compiled
+    spill-free and ran 3.39 ms against the 7.0 of the 32-column rows walk it took instead; a Hopper's holds
+    (its d256 walk past its estimate spills)."""
+    return family.budgets_registers and not family.issues_in_consumers
 
 
 def backward_family(family: mosaic.Family, tiles: "BackwardTiles") -> mosaic.Family:
@@ -397,7 +412,7 @@ def _dkv_tiles(tiles: "BackwardTiles") -> "BackwardTiles":
         tiles.fused, family=tiles.dkv_family or tiles.family,
         columns=tiles.columns if tiles.dkv_columns is None else tiles.dkv_columns,
         staged_logits=tiles.staged_logits, shared_keys=tiles.shared_keys, narrow=tiles.narrow,
-        reader=tiles.reader, lowered=tiles.lowered)
+        reader=tiles.reader, lowered=tiles.lowered, outputs=tiles.outputs)
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -425,12 +440,16 @@ class BackwardTiles:
     lowered: int | None = None
     """That launch's lowered warpgroup's registers a thread (its issuer's, loaders' and reducers' warps)
     where certification climbed to them; its derivation's own where None."""
+    outputs: bool = False
+    """Its dK/dV launch apart by output (`placed.by_output`): a pass of dK, its scores and
+    their cotangents issued ahead, then one of dV, its scores alone, each its sum's whole width in tensor
+    memory (a width-256 head's dK and dV together past it), in place of column launches each walking both."""
 
     @property
     def dq(self) -> "BackwardTiles":
         """A dQ kernel's static schedule is independent of dKV's layout overrides."""
         return dataclasses.replace(self, dkv_family=None, dkv_consumers=None, dkv_blocks=None,
-                                   dkv_stages=None, dkv_columns=None)
+                                   dkv_stages=None, dkv_columns=None, outputs=False)
 
     @property
     def dkv(self) -> "BackwardTiles":
@@ -1484,7 +1503,7 @@ def _spans_of(spec: algebra.Forward, call: PaddedCall, block_q: int, block_k: in
     # The bits cover every key tile's words, the last tile's past the call's keys (none set) too; a call
     # reading them passes its walks no bounds.
     batch, queries, runs = call.start.shape if call.start.ndim == 3 else (*call.start.shape, 1)
-    words = -(-call.key_rows // block_k) * block_k // 32 + 1
+    words = bits_words(-(-call.key_rows // block_k) * block_k)
     if call.bits is not None:
         bits = worded(call.bits, words)
     else:

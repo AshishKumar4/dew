@@ -1065,6 +1065,12 @@ class StepCompiler[L, E](Ladder[L, E]):
         where its devices held none or none was made."""
         return None if self._unplaced is None else self._unplaced.planned
 
+    @property
+    def refused_unplaced(self) -> PlanRefused | None:
+        """The refusal of a fresh run's first step before its state was placed (`planned_unplaced`), its
+        candidates' misses read where a layout is chosen (`dew.training.streaming`); None where none was."""
+        return None if self._refused is None else self._refused[1]
+
     def unplaced_validation(self, signature: Hashable) -> Validation | None:
         """The state the held plan of a fresh run's first step (`unplaced`) holds between steps as the layout
         validates it, where that plan was made over `signature` (`planned_over`); None else."""

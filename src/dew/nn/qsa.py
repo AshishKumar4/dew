@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from collections.abc import Callable
 
 import jax
 import jax.numpy as jnp
@@ -41,8 +42,10 @@ from dew.nn.dense import Dense
 from .attention_masks import KeyBits
 from .documents import document_windows
 from .flops import real_lengths
+from .joined import members_apart
 from .norms import RMSNorm
 from .precision import float32_dot_general
+from .protocols import ProjectionGroup
 from .residuals import SELECTION
 from .sharding import HEADS, RESIDUAL, row_shards
 from .sparse_selection import index_agreements, selected_bits, top_k_keys
@@ -104,12 +107,15 @@ class QSAIndexer(nn.Module):
         self.q_layernorm = norm()
         self.k_layernorm = norm()
 
-    def __call__(self, x):
-        """The normed query heads `[B, S, heads, width]` and the raw key `[B, S, width]` of `x`."""
+    def __call__(self, x, keys=None):
+        """The normed query heads `[B, S, heads, width]` of `x` and the raw key `[B, S, width]` of `keys`: the
+        input of its layer's keys' site where the layer reads them at one of their own (`InputSites`, a
+        looped pass's cross-pass merge), `x` where None; each its projection's own columns of its input
+        (`members_apart`: one product where both read one)."""
         heads, width = self.spec.indexer_n_heads, self.spec.indexer_head_dim
-        projected = self.index_qk_proj(x)
-        query = projected[..., :heads * width].reshape(*x.shape[:2], heads, width)
-        return self.q_layernorm(query, axes=HEADS), projected[..., heads * width:]
+        group = ProjectionGroup((), 'index_qk_proj', ('query', 'key'), (heads * width, width))
+        query, key = members_apart(self.index_qk_proj, group, (x, x if keys is None else keys))
+        return self.q_layernorm(query.reshape(*x.shape[:2], heads, width), axes=HEADS), key
 
     def pooled(self, keys):
         """A block's key from its raw keys' mean, normed: `[B, G, width]`."""
@@ -129,10 +135,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     or not); each key read off its own window's choice (`document_windows`' sources, exact however the
     documents lie), no run list between them (`selected_bits`). Its bits hold the call's documents and key
     validity (`KeyBits.documented`), the prefix's keys of other documents and invalid ones cleared, so the
-    attention's walks read no ids beside them. Named for every rung to keep (`dew.nn.residuals.SELECTION`)
-    while they hold at most `kept` bytes (its caller's layer input, which every rung saves): integers no
-    derivative reads, so a backward replays none of the indexer; past them (a long context's words grow as
-    its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms them again."""
+    attention's walks read no ids beside them; and its causality, each window complete before the query and
+    its prefix ending at it, so they read the words as written (`KeyBits.bounded`). Named for every rung to
+    keep (`dew.nn.residuals.SELECTION`) while they hold at most `kept` bytes (its caller's layer input, which
+    every rung saves): integers no derivative reads, so a backward replays none of the indexer; past them (a
+    long context's words grow as its length squared, 2 GiB a row at 131K keys) a rung keeps none and forms
+    them again."""
     from .block_sparse import window_runs
 
     batch, length = query.shape[:2]
@@ -143,17 +151,49 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
     windows = document_windows(docs, real, spec.indexer_compress_ratio)
     mean = windows.gathered(keys.astype(jnp.promote_types(keys.dtype, jnp.float32))).mean(axis=2)
     scores = _scores(spec, query, mean.astype(keys.dtype), windows.sources[..., 0], turn, indexer)
-    stop = window_runs(windows)[:, None, :, 1]
+    ends = window_runs(windows)[..., 1]
     slots = jnp.arange(length, dtype=jnp.int32)[None, :, None]
-    complete = windows.live[:, None] & (stop <= slots + 1) & (windows.document[:, None] == docs[..., None])
+    complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
+                & (windows.document[:, None] == docs[..., None]))
     chosen = top_k_keys(scores, complete, spec.blocks)
     # The tail starts after the last complete window, even when that window was discarded.
-    start = jnp.max(jnp.where(complete, stop, 0), axis=-1)
+    start = _tail_starts(windows, ends, docs)
     own = jnp.stack((start, jnp.broadcast_to(slots[..., 0] + 1, start.shape)), axis=-1)
     groups = row_shards(functools.partial(_window_keys, length=length), windows.sources, windows.live)
     words = selected_bits(chosen, groups, own, (docs, jnp.where(real, docs, 0))).words
     return KeyBits(checkpoint_name(words, SELECTION) if words.size * words.dtype.itemsize <= kept else words,
-                   documented=True)
+                   documented=True, bounded=True)
+
+
+def _tail_starts(windows, ends, docs) -> jax.Array:
+    """Each query's last complete window's end `[B, S]` (`qsa_bits`' `complete`: its document's live windows
+    closed at or before it; 0 where none): by binary search over the windows, which `document_windows` lays
+    out by document and within one by their ends (`ends` `[B, T]`, `window_runs`'), its count of live
+    windows ordered before (its document, its place + 1) less its count before its document, the last of
+    them its own. O(S log T), where the reduction over each query's every window read `[B, S, T]` (row
+    16992: 155.6 ms a step at 32768 tokens on 8x B300), whatever the documents' layout."""
+    batch, length = docs.shape
+    entries = ends.shape[1]
+    if not entries:
+        return jnp.zeros((batch, length), jnp.int32)
+    live = jnp.sum(windows.live, axis=1, dtype=jnp.int32)[:, None]
+    places = jnp.arange(1, length + 1, dtype=jnp.int32)[None]
+
+    def counted(before: Callable[[jax.Array, jax.Array], jax.Array]) -> jax.Array:
+        # The live windows a prefix of, those `before` holds of: binary search, each step a gather a query.
+        lo, hi = jnp.zeros((batch, length), jnp.int32), jnp.broadcast_to(live, (batch, length))
+        for _ in range(entries.bit_length()):
+            mid = (lo + hi) // 2
+            at = jnp.minimum(mid, entries - 1)
+            taken = before(jnp.take_along_axis(windows.document, at, axis=1),
+                           jnp.take_along_axis(ends, at, axis=1))
+            active = lo < hi
+            lo, hi = jnp.where(active & taken, mid + 1, lo), jnp.where(active & ~taken, mid, hi)
+        return lo
+
+    lower = counted(lambda document, end: document < docs)
+    upper = counted(lambda document, end: (document < docs) | ((document == docs) & (end <= places)))
+    return jnp.where(upper > lower, jnp.take_along_axis(ends, jnp.maximum(upper - 1, 0), axis=1), 0)
 
 
 def _window_keys(sources, live, *, length: int):

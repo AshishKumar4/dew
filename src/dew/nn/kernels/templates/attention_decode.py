@@ -11,18 +11,13 @@ from typing import Literal, NamedTuple, overload
 import jax
 import jax.numpy as jnp
 
+from dew._rime import facts as cost
+from dew._rime.facts import Work
 from dew.algebra import means
 from dew.nn import programs
 from dew.nn.decode_geometry import grouped_rows, ungrouped_rows
 from dew.nn.kernels import generation, targets, tuning
-from dew.nn.kernels.templates import (
-    attention_algebra as algebra,
-    attention_mosaic,
-    axes,
-    cost,
-    emission,
-    merged,
-)
+from dew.nn.kernels.templates import attention_algebra as algebra, attention_mosaic, axes, emission, merged
 from dew.nn.kernels.templates.attention import (
     Hooks,
     Initial,
@@ -33,7 +28,6 @@ from dew.nn.kernels.templates.attention import (
     spans as key_spans,
 )
 from dew.nn.kernels.templates.attention_mosaic_forward import NATURAL_NAME, folded_form
-from dew.nn.kernels.templates.cost import Work
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 
 
@@ -542,9 +536,9 @@ def priced_step(target: targets.GpuTarget, *, rows: int, queries: int, keys: int
     if not walks:
         return None
     all_launches = walks + merges
-    work = dataclasses.replace(sum(all_launches, Work()), span=sum(each.span for each in all_launches))
-    return dataclasses.replace(work, chains=(cost.Chain(seconds=sum(cost.path(each, target)
-                                                                    for each in all_launches)),))
+    work = sum(all_launches, Work()).replace(span=sum(each.span for each in all_launches))
+    return work.replace(chains=(cost.Chain(seconds=sum(cost.path(each, target)
+                                                       for each in all_launches)),))
 
 @overload
 def attend(query: jax.Array, key: jax.Array, value: jax.Array, spans: KeySpans, hooks: Hooks | None = None, *,

@@ -128,10 +128,14 @@ class KeyBits:
     window over places or block and image groups, whose narrowings read runs. Every route but the template
     writes out its mask (`template.dense`). `documented` bits already hold the call's documents, each set
     for a key of the query's own document alone (`selected_bits` given them), so the template's walks read
-    no ids beside them (`template.spans`, which narrows any bits by the call's key validity itself)."""
+    no ids beside them (`template.spans`, which narrows any bits by the call's key validity itself).
+    `bounded` bits already lie within the call's causality, documents and key validity besides (a selection
+    formed within them, `dew.nn.qsa.qsa_bits`): `template.spans` narrows them by the lengths and starts a
+    call gives alone, so its walks read the words as they were written, no pass over them between."""
 
     words: jax.Array
     documented: bool = dataclasses.field(default=False, metadata={"static": True})
+    bounded: bool = dataclasses.field(default=False, metadata={"static": True})
 
 
 def key_spans(query_length: int, key_length: int, causal: bool, sliding_window: int | None,

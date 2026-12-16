@@ -16,7 +16,6 @@ registers a program takes are its warpgroups' entry share alone (`registers`), t
 
 import collections
 import contextvars
-import copy
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
@@ -30,7 +29,7 @@ from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
-from dew import _records
+from dew import _cache, _records
 from dew.nn.kernels import generation, launches, targets
 from dew.nn.kernels.templates import (
     bodies,
@@ -745,6 +744,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         raise NotImplementedError(f"{self._HOME}; its operands are read from shared or tensor memory")
 
 
+@dataclasses.dataclass(frozen=True)
 class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     """tcgen05's bundle: its issuer and tensor-memory home (`Tcgen05Issuer`) on TMA rings a producer warpgroup
     fills (`ring_family.RingFamily`), whose slots its products release by their commit (`CommittedRing`). A
@@ -762,7 +762,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     reads_settled = False  # its load warps' own `persist`
     fixes_up_in_tensor_memory = True  # its partials a chunk of tensor memory at a time (`moved_partials`)
 
-    turns = 2
+    turns: int = 2
     """The accumulator turns a launch's tensor memory holds: an epilogue reads one while the products fill
     the other."""
 
@@ -1235,9 +1235,7 @@ class Tcgen05PairRings(Tcgen05Rings):
 @functools.cache
 def _turned(family: Tcgen05Rings, turns: int) -> Tcgen05Rings:
     """`family` taking `turns` accumulator turns (`Tcgen05Rings.turned`): one copy a family and count."""
-    held = copy.copy(family)
-    held.turns, held.untuned = turns, family
-    return held
+    return dataclasses.replace(family, turns=turns, untuned=family)
 
 
 RINGS = Tcgen05Rings()
@@ -1774,11 +1772,13 @@ class Tcgen05ChunksRescaled(Tcgen05Chunks):
 CHUNKS_RESCALED = Tcgen05ChunksRescaled()
 """tcgen05's chunks for a walk rescaling the sums it keeps (`Tcgen05ChunksRescaled`)."""
 
-_TOGETHER: contextvars.ContextVar[bool] = contextvars.ContextVar("summed_together", default=False)
+_TOGETHER: contextvars.ContextVar[bool] = _cache.outside_pricing(
+    contextvars.ContextVar("summed_together", default=False))
 """Whether groups summed together are being issued (`Tcgen05ChunksIssuer.summed_together`): a product that
 awaits its own (`register_products`, `summed`) is refused there."""
 
-_PRODUCTS: contextvars.ContextVar[dict | None] = contextvars.ContextVar("products", default=None)
+_PRODUCTS: contextvars.ContextVar[dict | None] = _cache.outside_pricing(
+    contextvars.ContextVar("products", default=None))
 """The program's product scratch while it is traced (`Tcgen05ChunksIssuer.products_in`)."""
 
 

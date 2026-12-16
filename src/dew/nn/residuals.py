@@ -119,8 +119,9 @@ def with_gathered(names) -> tuple[str, ...]:
     return (*names, SELECTION, GATHERED_WEIGHTS) if keeps_gathered() else (*names, SELECTION)
 
 
-ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT)
-"""An attention mixer's names, its projections and its context."""
+ATTENTION_CONTEXT_RESIDUALS = (*ATTENTION_RESIDUALS, Residual.CONTEXT, Residual.ATTENTION_KEPT)
+"""An attention mixer's names: its projections, its context and what its attention's kernel route kept for
+its backward (`Residual.ATTENTION_KEPT`), which a rung keeping the context keeps beside it."""
 DELTA_RULE_RESIDUALS = (Residual.CONTEXT, Residual.SCAN, Residual.CONV, *DELTA_RESIDUALS)
 """A delta-rule mixer's names: its scan's output as its context and as a scan, its convolution's output,
 the delta rule's three."""

@@ -34,14 +34,7 @@ from dew._records import JSON
 from dew.algebra.records import Recorded, recording
 from dew.batch import FROZEN, Batch, at_path
 from dew.data.dataset import rows_of
-from dew.distributed.placement import (
-    Layout,
-    MeshSpec,
-    device_bytes,
-    explicit_axes,
-    parameter_axes,
-    placed_bytes,
-)
+from dew.distributed.placement import Layout, MeshSpec, device_bytes, explicit_axes, parameter_axes
 from dew.mesh import FSDP_AXIS, LayoutRefused, kept_axes
 from dew.nn.backbones import decoder_stages
 from dew.nn.kernels.options import compiler_options, program_key
@@ -89,7 +82,6 @@ from dew.training.memory import (
     rung_record,
     step_fits,
     step_fits_admitted,
-    temporaries_factor,
     tiled_start,
     unlimited,
 )
@@ -548,20 +540,21 @@ logits a device held and their bytes each (`dew.objectives.lm.head.HeadedObjecti
 it does not price that move."""
 
 
-def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tiled | None,
-           ratio: int = 1) -> int | None:
+def priced(rung: Rung, start: Rung, profile: LiveProfile, tiled: Tiled | None, ratio: int = 1) -> int | None:
     """What the step at `rung` frees of the peak it held at `start`, priced over `start`'s whole schedule
     (`profile`), at `ratio` times the microbatches the profile's compile read (a microbatch's rows' buffers at
     their share, `LiveProfile.peak`): its peak less the peak of the buffers `rung` keeps (`kept_at`) with the
     logits each head call `rung` tiles holds at once in their place (`tiled`, from the shape of that call's
     whole logits, `WHOLE_LOGITS`, over the positions they held: a step's main head and its next-token heads
-    apart), plus the narrow copies' `bank` (their bytes among the step's arguments on a device, in the units
-    the shortfall reads) where `rung` drops them. A buffer `rung` recomputes whose readers made a value its
-    remat saves by name inside their fusions (`Held.fused`: a short convolution fused into its projection's
-    readers at the start, which a rung saving 'conv' makes a buffer of its own) holds that value in its place,
-    made at the buffer's forward's last read and held to the buffer's end, at its share of a finer split where
-    the rows scale it by its own provenance, whole otherwise (row 15547). None where `kept_at` reads none,
-    or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or `tiled` does not price."""
+    apart); dropping the narrow copies releases no more than its schedule's buffers say, their bank's bytes
+    held again by the casts the step reads its masters through in their place (`FitSearch.copies_short`). A
+    buffer `rung` recomputes whose
+    readers made a value its remat saves by name inside their fusions (`Held.fused`: a short convolution fused
+    into its projection's readers at the start, which a rung saving 'conv' makes a buffer of its own) holds
+    that value in its place, made at the buffer's forward's last read and held to the buffer's end, at its
+    share of a finer split where the rows scale it by its own provenance, whole otherwise (row 15547). None
+    where `kept_at` reads none, or `rung` tiles a head its schedule names no whole logits of (`HEAD_SCOPE`) or
+    `tiled` does not price."""
     kept = kept_at(rung, start)
     if kept is None:
         return None
@@ -591,8 +584,7 @@ def priced(rung: Rung, start: Rung, profile: LiveProfile, bank: int, tiled: Tile
                 return None
             added.append(Held(held, call.op_name, (), scaled=False, residual=False, trace=call.trace,
                               start=call.start, end=call.end, buffer=-1, storage=-1 - len(added)))
-    released = bank if start.narrow and not rung.narrow else 0
-    return profile.most - profile.peak(keeps, ratio, added, recomputed) + released
+    return profile.most - profile.peak(keeps, ratio, added, recomputed)
 
 
 def predicted_short(rung: Rung, measured: Sequence[tuple[Rung, int]], start: Rung) -> int | None:
@@ -1021,7 +1013,6 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     program's whole pass in seconds (`report.passes`), none the registry held before it searched."""
 
     def __post_init__(self):
-        self.factor = temporaries_factor(self.mesh)
         if self.remat == "full":
             # Every module at the top of its ladder, its whole recomputation, before the search starts there.
             remat_topmost(self.objective)
@@ -1179,7 +1170,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             split = candidates[chosen]
             if chosen != computed and miss is not None:
                 room = miss.room_at(split)
-            probe.work["forecast"] = {"split": split, "fits": predicted, "factor": self.factor,
+            probe.work["forecast"] = {"split": split, "fits": predicted,
                                        "scaled": None if miss is None else miss.scaled, "headroom": room}
         return chosen, predicted
 
@@ -1399,7 +1390,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             # Its temporaries a microbatch's rows scale, as its live set states them, those it states no
             # provenance of among them (the most a split can free of them); every one where it states none.
             scaled = probe.temp if live is None else live.scaled + live.unknown
-            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom, self.factor,
+            self.misses[(key[1], split)] = MemoryMiss(split, scaled, -headroom,
                                                       None if live is None else live.profile)
             if live is not None:
                 self.live[(key[1], split)] = live
@@ -1407,6 +1398,16 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
                                            "outside_assignment": probe.temp - live.allocation["allocated"]}
                 work["schedule"] = "complete" if live.profile is not None else (
                     "missing" if not self.asked or self.rung_now() == self.jumping else "not_requested")
+                # A miss says what its peak holds: its heaviest buffers by the op and names that made them.
+                heaviest = live.heaviest(12)
+                work["peak_buffers"] = [{"bytes": size, "buffers": buffers, "op": op, "names": list(names)}
+                                        for size, buffers, op, names in heaviest]
+                held = live.allocation["allocated"]
+                said = (f"{gib(size)} ({buffers}x {', '.join(names) or 'unnamed'} @ {op[-64:]})"
+                        for size, buffers, op, names in heaviest)
+                _log.warning("%s at %d microbatches: %s of temporaries assigned, %s outside; its heaviest "
+                             "buffers at the peak: %s", key[1], split, gib(held), gib(probe.temp - held),
+                             "; ".join(said))
             else:
                 work["schedule"] = "no_assignment"
         if fit:
@@ -1735,7 +1736,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         taken, None where none is read, priced so or fits."""
         fit = self.rung_now()
         miss, live = self.misses.get((self.rung(), coarse)), self.live.get((self.rung(), coarse))
-        missed = None if miss is None or live is None else (miss.shortfall // self.factor, live)
+        missed = None if miss is None or live is None else (miss.shortfall, live)
         rungs = [dataclasses.replace(fit, modules=place.modules) for place in heavier]
         _, read = self.by_shortfall(rungs, missed)
         if read is None:
@@ -1926,7 +1927,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             last, kept = next(((at, name) for at, name in reversed(missed) if at < split), None), []
             if last is not None and keeps:  # each process gathers (`kept`); one with no miss read offers none
                 miss = self.misses.get(last[::-1])
-                room = 0 if miss is None else miss.room_at(split) // self.factor
+                room = 0 if miss is None else miss.room_at(split)
                 kept = [name for name, _ in self.kept(base, self.lowered.get(last), room, last[0] / split)]
             asked = (place if last is None else base if not kept else
                      dataclasses.replace(base, modules=keeping.saving(base.modules, kept)))
@@ -2024,16 +2025,15 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         # Its copy quoted only where a compile at the rung measured its room (a probe that fitted there).
         full = None if headroom is None else self.gathered_copy(candidate)
         copy = full
-        if copy is not None and headroom is not None and 0 <= headroom < copy * self.factor:
+        if copy is not None and headroom is not None and 0 <= headroom < copy:
             # Past its whole charge, priced where it lives in the schedule its headroom was measured on.
             judged = executable if sampled is None else sampled.executable
             live = LiveSet.of(judged, batch_rows(candidate), profiled=True)
             copy = copy if live is None else self.gathered_copy(candidate, live.profile)
-        # Each process's headroom against its copy, temporaries its allocator holds `factor` times.
-        holds = copy is not None and headroom is not None and headroom >= copy * self.factor
+        # Each process's headroom against its copy.
+        holds = copy is not None and headroom is not None and headroom >= copy
         if full is not None:
-            self.kernels["loop_gather"] = {"full": full, "peak_rise": copy, "headroom": headroom,
-                                           "factor": self.factor}
+            self.kernels["loop_gather"] = {"full": full, "peak_rise": copy, "headroom": headroom}
         if not all(self.gather(holds)):
             return split
         self.at(gathered)
@@ -2077,10 +2077,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         copy = (None if miss is None or candidate is None or start.loop_gathered or self.resumed is not None
                 or asked else self.gathered_copy(candidate))
         room = None if copy is None or miss is None else miss.room_at(split)
-        if all(self.gather(room is not None and copy is not None and room >= copy * self.factor)):
+        if all(self.gather(room is not None and copy is not None and room >= copy)):
             self.folded[split] = None
-            self.kernels["loop_gather_folded"] = {"split": split, "full": copy, "room": room,
-                                                  "factor": self.factor}
+            self.kernels["loop_gather_folded"] = {"split": split, "full": copy, "room": room}
 
     def fits_folded(self, split: int) -> bool:
         """`fits_here` at `split`, its looped block read gathered first where the walk folded that read into
@@ -2112,7 +2111,9 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
 
     def copies_short(self, rung: str) -> bool:
         """Would every measured split of this rung still miss after releasing its narrow copies?
-        The allocator counts their resident bank once and strands temporary casts like other scratch."""
+        Dropped, they free the casts its update makes them by (`COPIES_SCOPE`) alone: their resident bank
+        goes, and the step reads each master through a cast of its own in their place (`NARROW_READ`), which
+        XLA hoists out of the layers' loop and holds whole, the bank's bytes again among the temporaries."""
         seen = False
         for probe in self.probes:
             if probe.rung_key != rung:
@@ -2120,9 +2121,7 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
             live = self.live.get((rung, probe.split))
             if live is None or probe.headroom is None or probe.fits:
                 return False
-            bank = self.lowered[probe.split, rung].prepared.compute
-            casts = sum(size for size, op, _ in live.made if COPIES_SCOPE in op)
-            if placed_bytes(bank) + casts * self.factor >= -probe.headroom:
+            if sum(size for size, op, _ in live.made if COPIES_SCOPE in op) >= -probe.headroom:
                 return False
             seen = True
         return seen
@@ -2273,18 +2272,18 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
     def shortfall_at(self, rung: str, split: int) -> int | None:
         """What the search fell short by at `rung` at `split`, None where it measured no miss there."""
         miss = self.misses.get((rung, split))
-        return None if miss is None else miss.shortfall // self.factor
+        return None if miss is None else miss.shortfall
 
     def least_short(self, rung: str) -> int | None:
         """The least the search fell short by at `rung` (`MemoryMiss.shortfall`, in bytes) at any split, None
         where it measured no miss there."""
-        missed = [miss.shortfall // self.factor for (at, _), miss in self.misses.items() if at == rung]
+        missed = [miss.shortfall for (at, _), miss in self.misses.items() if at == rung]
         return min(missed, default=None)
 
     def short(self, rung: str) -> tuple[int, LiveSet] | None:
         """The least the search fell short by at `rung` (`MemoryMiss.shortfall`, in bytes) among its misses
         whose live set its backend stated, with that live set; None where none stated one."""
-        found = [(miss.shortfall // self.factor, self.live[key]) for key, miss in self.misses.items()
+        found = [(miss.shortfall, self.live[key]) for key, miss in self.misses.items()
                  if key[0] == rung and key in self.live]
         return min(found, key=lambda pair: pair[0]) if found else None
 
@@ -2310,17 +2309,13 @@ class FitSearch[LossT, EffectsT](Ladder[LossT, EffectsT]):
         tiled_at = {finer: self.tiled(self.lowered.get((finer, begun))) for finer in candidates}
         for split, profile in profiles.items():
             short = self.shortfall_at(begun, split)
-            candidate = self.lowered.get((split, begun))
-            # The copies' bank is no temporary, which the shortfall's units scale (`MemoryMiss.shortfall`).
-            bank = (0 if candidate is None or candidate.prepared.compute is None
-                    else placed_bytes(candidate.prepared.compute) // self.factor)
             # Each split as fine as the profile's or finer, by the whole times as many microbatches. None its
             # arguments alone rule out (`ruled_out`).
             finer = [(index, finer // split) for index, finer in enumerate(candidates)
                      if finer >= split and finer % split == 0 and not self.ruled_out(finer)]
             for at, place in enumerate(places):
                 for index, ratio in finer:
-                    frees = priced(place, start, profile, bank, tiled_at[candidates[index]], ratio)
+                    frees = priced(place, start, profile, tiled_at[candidates[index]], ratio)
                     if frees is not None and short is not None:
                         seen.add((at, index))
                     held = quotes.get((at, index))

@@ -32,6 +32,7 @@ import inspect
 import json
 import logging
 import math
+import weakref
 from collections.abc import Callable, Collection, Hashable, Sequence
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
@@ -40,6 +41,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import util as jax_util
 from jax._src.ad_checkpoint import name_p
+from jax._src.api import VJP
+from jax._src.core import InternalMutableArrayEffect, NamedAxisEffect
 from jax.ad_checkpoint import checkpoint_name
 from jax.core import Tracer, eval_context, eval_jaxpr
 from jax.custom_derivatives import CustomVJPPrimal, SymbolicZero, zero_from_primal
@@ -47,6 +50,7 @@ from jax.extend import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew.algebra import records
 from dew.nn import programs, widening
 from dew.nn.derivative_kinds import (
     Algebra,
@@ -341,7 +345,8 @@ def _launched[Value](meaning: Callable[..., Value], realization: Realization, ki
     # The pullback states its meaning's reverse mode (`backward`), whatever pullback its launch runs: a
     # launch's own (gemm's) runs its products through its kernels' dispatch, which states none of them.
     pulled = (undeclared(kind) if kind.declared is None
-              else dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward)))
+              else dataclasses.replace(kind, declared=Statement(kind.declared.contract, meaning=backward),
+                                       hooked=realization.hooked))
     return contracted("test_a_bound_launch_holds_every_order")(linear_tangent(
         forward, reverse, meaning, kind=KernelGlue(), live_cotangents=True,
         zero_cotangents=realization.zero_cotangents, primal=primal, nested=realization.nested,
@@ -458,6 +463,7 @@ class Statement:
                 return json.dumps(stated(self, "a protected span's declaration"), sort_keys=True)
             except Unestablished as unstated:
                 _log.debug("a protected span keys by its identity alone: %s", unstated)
+                records.record_span("identified")
                 return object()
         return self
 
@@ -472,7 +478,11 @@ class Realization:
     sums and roundings its own, the binder's wide pullback in its place) with the `forward` it reads saved
     values from (`forward(*operands)` its value and them; its value saving nothing otherwise) and
     `zero_cotangents` (its own pullback's alone: the wide pullback's outputs no cotangent reaches are zeros
-    at every order, `linear_tangent`'s nested derivative taking no structural selection of them), and its
+    at every order, `linear_tangent`'s nested derivative taking no structural selection of them), `hooked`
+    that pullback with a hook on its first result before its store (`hooked(saved, operands, cotangent,
+    live, *, hook, stored_as) -> (fused, rest)`: the hook's results in `stored_as`' dtypes, and the
+    pullback's other results as it returns them, its first dropped; `KernelGlue.hooked`, which the algebra
+    pass fills with that result's consumers where it writes the program as it lowers), and its
     `unread` operands (positions no derivative reads), `nested` levels, `primal` value, `live_forward`
     (its forward told the live leaves, `forward(*operands, live=live)`: a leaf no derivative reaches runs its
     kernel statically) and `traced` orders (past the first, its forward and pullback differentiated as
@@ -481,9 +491,10 @@ class Realization:
     backward forms constrained to its own (`dew.nn.sharding.constrained`), so the partitioner reduce-scatters
     it to the parameter's placement rather than summing it whole (row 15877), a launch stating its own
     pullback placing its own; without `launch`, a meaning's own first-order reverse beside its value,
-    `pulled` and `forward` as a launch's (a stated reverse: an inverse's transpose, a spread's compensated
-    sum), its forward mode and every order above the first the meaning's, its span its realization's kind
-    (`Protected` where None), no launch's barriers;
+    `pulled`, `forward` and `nested` as a launch's (a stated reverse: an inverse's transpose, a spread's
+    compensated sum; unnested, a value its forward names, `checkpoint_name`, a residual an enclosing remat
+    policy keeps, never replayed), its forward mode and every order above the first the meaning's, its span
+    its realization's kind (`Protected` where None), no launch's barriers;
     `layout` its operands' layout (`dew.algebra.tangents.tangent`), a rows layout reducing `axes(*static)`
     (every axis where None); `schedule(*tangents)` the operands' tangents as the derivative takes them,
     values unchanged, its reverse mode the dual's (a formation barrier, `with_tangents_formed`);
@@ -515,6 +526,7 @@ class Realization:
     pulled: Callable | None = None
     forward: Callable | None = None
     zero_cotangents: bool = False
+    hooked: Callable | None = None
     differentiated_meaning: bool = False
     tile: Tiling | None = None
     """How it runs on tiles of its operands (a kernel's stage, an epilogue on a tile of a row's columns, a
@@ -523,17 +535,21 @@ class Realization:
     logical one's, and every order of it the meaning's derivative evaluated alike (`_tiled`)."""
 
     def __post_init__(self):
-        policy = (self.unread, not self.nested, self.primal, self.live_forward, self.traced, self.placed)
+        policy = (self.unread, self.primal, self.live_forward, self.traced, self.placed)
         if not self.launch and any(policy):
-            raise ValueError("a launch's policy (unread, nested, primal, live_forward, traced, placed) is a "
-                             "launch's")
+            raise ValueError("a launch's policy (unread, primal, live_forward, traced, placed) is a launch's")
+        if not self.nested and not self.launch and self.pulled is None:
+            raise ValueError("a forward run unnested (nested=False) is a launch's or a stated reverse's "
+                             "(pulled): a meaning's derivative runs no forward of its own")
         if self.live_forward and (self.nested or self.forward is None):
             raise ValueError("a forward told its live leaves is its own (forward), never nested: a nested "
                              "level's forward, or the value saving nothing, is called without them")
         if self.placed and self.pulled is not None:
             raise ValueError("a launch stating its own pullback (pulled) places its own gradients")
-        if self.pulled is None and (self.forward is not None or self.zero_cotangents):
-            raise ValueError("a reverse's saved values and dropped outputs are its own pullback's (pulled)")
+        if self.pulled is None and (self.forward is not None or self.zero_cotangents
+                                    or self.hooked is not None):
+            raise ValueError("a reverse's saved values, dropped outputs and hook are its own pullback's "
+                             "(pulled)")
         if self.differentiated_meaning and (self.launch or self.pulled is not None):
             raise ValueError("a differentiated meaning's value is the binder's, no launch's or stated "
                              "reverse's")
@@ -617,6 +633,7 @@ def _called(kind: Protected, statics: tuple[tuple[int, object], ...], plain: boo
         held = copy.deepcopy(statics)
     except (Unestablished, TypeError, copy.Error) as unheld:
         _log.debug("a protected span's statics no statement holds: its statement left out: %s", unheld)
+        records.record_span("undeclared")
         return undeclared
     return dataclasses.replace(kind, statics=held)
 
@@ -826,9 +843,9 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     """`realization`'s value with its own first-order reverse (`pulled`, `Realization.pulled`, reading what
     its `forward` saves, `pulled(saved, operands, cotangent, live)` the cotangents of the `live` leaves), its
     forward mode and every order above the first `meaning`'s, its spans `kind`, through
-    `linear_tangent` without a launch's barriers (`bind`'s, a stated reverse). Where no
-    derivative is taken its value is the realization's own (`primal`), its forward's saving only a
-    derivative's."""
+    `linear_tangent` without a launch's barriers (`bind`'s, a stated reverse), its forward nested or not as
+    the realization's (`Realization.nested`). Where no derivative is taken its value is the realization's
+    own (`primal`), its forward's saving only a derivative's."""
     def saving_nothing(*operands):
         return realization.value(*operands), ()
 
@@ -836,7 +853,7 @@ def _stated[Value](meaning: Callable[..., Value], realization: Realization, pull
     return contracted("test_a_stated_reverse_holds_every_order")(linear_tangent(
         forward, pulled, meaning, kind=kind, live_cotangents=True,
         zero_cotangents=realization.zero_cotangents,
-        primal=None if realization.forward is None else realization.value))
+        primal=None if realization.forward is None else realization.value, nested=realization.nested))
 
 
 def _placed(static: Sequence, operands: Sequence, fixed: Sequence[int]) -> list:
@@ -1091,11 +1108,21 @@ SPAN_CONSTANTS_HELD = 1 << 20
 array (a model's weights) is traced at each call rather than pinning its buffers."""
 
 
+HELD_EFFECTS = (NamedAxisEffect, InternalMutableArrayEffect)
+"""The effects a held span's program may have (`_holdable`), each its trace's alike wherever its key is:
+a named axis's (a collective's or an axis index's over a manual or mapped axis, which JAX's axis environment
+and abstract mesh in the key's trace context hold, `options.trace_context`) and an array made and consumed
+within it (a kernel's scratch). Traced at each call, an expert layer's spans in a manual region were
+retraced 328 times a 12-layer frontier step."""
+
+
 def _holdable(closed) -> bool:
     """Whether a marked span's traced program may be held for its next call (`_SPANS`): none that closes over
-    the enclosing trace's values (that trace's alone), none with effects (a callback's function is the one
-    its first trace made), and none whose constants pass `SPAN_CONSTANTS_HELD` bytes."""
-    if closed.effects or any(isinstance(const, Tracer) for const in closed.consts):
+    the enclosing trace's values (that trace's alone), none with an effect but those its key holds alike
+    (`HELD_EFFECTS`; a callback's function is the one its first trace made), and none whose constants pass
+    `SPAN_CONSTANTS_HELD` bytes."""
+    if (any(not isinstance(effect, HELD_EFFECTS) for effect in closed.effects)
+            or any(isinstance(const, Tracer) for const in closed.consts)):
         return False
     return sum(math.prod(var.aval.shape) * var.aval.dtype.itemsize
                for var in closed.jaxpr.constvars) <= SPAN_CONSTANTS_HELD
@@ -1123,7 +1150,12 @@ def _traced_span(key: Hashable | None, trace: Callable, returned: dict) -> tuple
         closed, record = recorded(trace)
         fresh["traced"] = _HeldSpan(closed, returned["structure"], returned["zeros"], record)
         # A program that may not be held is kept as none (`_holdable`), so no later call takes it.
-        return fresh["traced"] if _holdable(closed) else None
+        if _holdable(closed):
+            # The pullbacks its outputs hold, which every call taking it holds alike (`_HELD_PULLBACKS`).
+            _HELD_PULLBACKS.update(_pullbacks(returned["structure"]))
+            return fresh["traced"]
+        records.record_span("unheld")
+        return None
 
     entry = _cache.holding(_SPANS.held, key, made, SPANS_HELD)
     # A trace made here is this call's, held or not; a held one taken is its first trace's. One held as none
@@ -1144,8 +1176,9 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
     trace reads (`options.trace_context`: JAX's configuration, meshes, logical axes and environment,
     excluding facts such as the certifying device and launch refusals that `_cache.holding` rechecks
     individually) and NumPy's error policy,
-    which a host split reads. None for a function no statement holds (a value of the enclosing trace among its
-    reads) or within a launch's trace, whose span is traced at every call."""
+    which a host split reads; each pullback of JAX's the call holds by its program's identity
+    (`_pullbacks`). None for a function no statement holds (a value of the enclosing trace among its reads)
+    or within a launch's trace, whose span is traced at every call."""
     from dew._stated import Unestablished, stated
     from dew.nn.kernels import options
     from dew.nn.kernels.templates import report
@@ -1156,13 +1189,58 @@ def _span_key(kind: Kind, function: Callable, structure, flat: Sequence) -> Hash
         # frames (row 11002's review, F4). Asked without the launch's digest, whose identity traces the
         # launch's body, this span within it among its steps (a norm's activation glue recursed without end).
         return None
+    # A held span's pullbacks by their identity; any other stated by its content, as any value is: by its
+    # identity, a pullback of its own trace alone would key the span afresh at each call, traced in a
+    # recording of its own, its launches lowered again (two Mamba layers' scans).
+    pullbacks = tuple(program for program in _pullbacks(function, structure) if program in _HELD_PULLBACKS)
+    known = {id(program): ["a pullback's program", index] for index, program in enumerate(pullbacks)}
     try:
-        statement = json.dumps(stated(function, f"a marked span of {kind!r}"), sort_keys=True)
+        statement = json.dumps(stated(function, f"a marked span of {kind!r}", known), sort_keys=True)
     except Unestablished as unstated:
         _log.debug("a marked span no statement holds is traced at each call: %s", unstated)
+        records.record_span("unkeyed")
         return None
     return (kind, structure, statement, tuple(jax.typeof(leaf) for leaf in flat),
-            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())))
+            options.trace_context(facts_apart=True), tuple(sorted(np.geterr().items())), pullbacks)
+
+
+def _pullbacks(*held) -> tuple[Callable, ...]:
+    """The linearized program (`VJP.fun`, its node data's first) of each pullback of JAX's the trees among
+    `held` hold (`jax.vjp`'s: a launch's forward saving one for its stated pullback, `Realization.pulled`),
+    each a tree's structure or a bound span's (`bound_span`'s layout, a partial over its call's tree), in the
+    order met: what a span's key states of each by its place among them and holds by its identity
+    (`_span_key`), so an equal key reads the very same programs. No statement states a program linearized
+    through a custom rule (its `bwd`, a callable whose digest is its identity); a held forward's calls hold
+    its first trace's structure (`_HeldSpan.structure`, `_HELD_PULLBACKS`), so a pullback of it is held
+    across them."""
+    found: list[Callable] = []
+
+    def walk(value) -> None:
+        if isinstance(value, jax.tree_util.PyTreeDef):
+            node = value.node_data()
+            if node is None:
+                return
+            kind, pullback = node
+            if kind is VJP and not any(program is pullback[0] for program in found):
+                found.append(pullback[0])
+            for child in value.children():
+                walk(child)
+        elif isinstance(value, functools.partial):
+            for part in (value.func, *value.args, *value.keywords.values()):
+                walk(part)
+        elif isinstance(value, tuple):
+            for part in value:
+                walk(part)
+
+    for value in held:
+        walk(value)
+    return tuple(found)
+
+
+_HELD_PULLBACKS: weakref.WeakSet[Callable] = weakref.WeakSet()
+"""The linearized programs of JAX's pullbacks a held span's outputs hold (`_HeldSpan.structure`, its first
+trace's): the ones a later call taking that span holds alike, so a span over one is keyed by it
+(`_span_key`). One no held span holds is its own trace's, which no later call's key holds."""
 
 
 _UNHELD_WHILE: list[contextvars.ContextVar] = []
