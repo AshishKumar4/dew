@@ -597,12 +597,12 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
 
 
 def drawn_per_batch(batch, rng):
-    """`batch` with one draw of its own on every row (`draw`): what a random step written after the batch draws
-    for it."""
+    """`batch` with one draw of its own on every row (`draw`): what a random step written after the batch
+    draws for it."""
     return {**batch, "draw": np.full(len(batch["index"]), int(rng.integers(1 << 30)))}
 
 
-def test_a_ramped_balanced_reads_random_step_before_its_shuffle_draws_at_each_batchs_written_place():
+def test_a_ramped_balanced_reads_random_step_before_its_shuffle_draws_at_its_batchs_written_place():
     """A balanced read whose random step, written between its batch and a shuffle of its batches, draws once
     a batch (`drawn_per_batch`): ramped from 4 records a step, its batches delivered in the shuffle's order
     (`delivered`), each row's draw is the one the read unramped gives it, its batch drawn at the place it
