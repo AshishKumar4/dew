@@ -1594,22 +1594,23 @@ def _compile_phases(
     reading.counted(built[0][0])
 
     @functools.cache
-    def opened(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...]) -> Loader:
-        """Phase `index` as it reads where the phases before it ended at `ends`, in records, the run's steps a
-        batch `ramp`'s (`resolved`)."""
-        phase = resolved(index, ends, ramp)
+    def opened(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...], shifts: tuple[int, ...]
+               ) -> Loader:
+        """Phase `index` as it reads where the phases before it end and opened (`resolved`)."""
+        phase = resolved(index, ends, ramp, shifts)
         return reading.counted(built[index][0] if phase is staged[index][0] else loader_of(index, phase))
 
     @functools.cache
-    def resolved(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...]) -> _Staged:
+    def resolved(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...], shifts: tuple[int, ...]
+                 ) -> _Staged:
         """Phase `index` staged where the phases before it ended at `ends`, in records, the run stepping by
         `ramp`'s stages (none where it steps its batch): as staged where they end as staged and no ramp steps
         them or, on the token clock, staged from its corpora's starts, where none was drawn; else past what
         those phases each trained."""
-        if not index or (not tokens and not ramp
+        if not index or (not tokens and not ramp and not any(shifts)
                          and ends == tuple(end for _, end in staged[:index] if end is not None)):
             return staged[index][0]
-        consumed = trained_before(index, ends, ramp)
+        consumed = trained_before(index, ends, ramp, shifts)
         empty = _Trained()
         if tokens and all(consumed.get(ordered(chain), empty) == empty
                           for chain in _corpora(source.pipelines[index])):
@@ -1617,15 +1618,15 @@ def _compile_phases(
         return staged_at(index, consumed)
 
     @functools.lru_cache(maxsize=2)
-    def trained_before(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...]
-                       ) -> Mapping[str, _Trained]:
-        """What the phases before `index`, ending at `ends`, trained, each stepping by `ramp`'s stages from
-        its start (`stages_from`): the last folded onto the rest's once."""
+    def trained_before(index: int, ends: tuple[int, ...], ramp: tuple[RampStage, ...],
+                       shifts: tuple[int, ...]) -> Mapping[str, _Trained]:
+        """What the phases before `index`, ending at `ends`, trained: each its order's records from where a
+        restart opened it (`shifts`), stepping by `ramp`'s stages there; the last onto the rest's once."""
         last, before = index - 1, ends[:index - 1]
-        begun = before[-1] if before else 0
+        begun = (before[-1] if before else 0) + (shifts[last] if last < len(shifts) else 0)
         return {} if not index else _consumed_by(
-            resolved(last, before, ramp), source.pipelines[last], ends[last] - begun, ordered,
-            trained_before(last, before, ramp), ramp=stages_from(ramp, begun))
+            resolved(last, before, ramp, shifts[:last]), source.pipelines[last], ends[last] - begun, ordered,
+            trained_before(last, before, ramp, shifts[:last]), ramp=stages_from(ramp, begun))
 
     batches = tuple(phase.build.batch for phase, _ in staged)
     stages = () if tokens or per_share else phase_stages(
@@ -1652,22 +1653,24 @@ def _compile_phases(
                           token_ends=source.ends if tokens else None)
 
 
-def _phased(partition: DataPartition, opened: Callable[[int, tuple[int, ...], tuple[RampStage, ...]], Loader],
+def _phased(partition: DataPartition,
+            opened: Callable[[int, tuple[int, ...], tuple[RampStage, ...], tuple[int, ...]], Loader],
             built: Sequence[int | None], *, batches: tuple[int, ...], staging: PhaseStaging | None,
             ends: Sequence[int | None], tokens: bool, stop_seconds: float) -> PhasedStream:
     """Phases read in one global order (`PhasedStream`), each phase `opened` where the phases before it end
     (its end in records each of `built`'s, `ends` the steps or committed tokens each ends at): its order
     stepping by a batch ramp's stages from where the run opens it (`PhasedStream._dealt`), the phases before
     it each by the run's from its own start (`partition.ramp`, the run's)."""
-    def global_reader(index: int, before: tuple[int, ...], ramp: tuple[RampStage, ...]) -> GlobalReader:
+    def global_reader(index: int, before: tuple[int, ...], ramp: tuple[RampStage, ...],
+                      shifts: tuple[int, ...]) -> GlobalReader:
         dealt = dataclasses.replace(partition, ramp=ramp)
-        return _global_reader(opened(index, before, partition.ramp), dealt)
+        return _global_reader(opened(index, before, partition.ramp, shifts), dealt)
 
     phases = [(functools.partial(global_reader, index), end) for index, end in enumerate(built)]
     return PhasedStream(phases, stop_seconds, batches=batches, staging=staging,
                         tokens=ends if tokens else None, steps=None if tokens else ends,
-                        order_records=lambda before: opened(len(phases) - 1, before,
-                                                            partition.ramp).order_records)
+                        order_records=lambda before: opened(len(phases) - 1, before, partition.ramp,
+                                                            ()).order_records)
 
 
 class _Reads(dict[int, _Statistics]):

@@ -80,6 +80,9 @@ class Global:
     count less its phase's start, less the order's own records, so a stream opened at its own start
     partway through a phase (a resume that starts its data again) keeps the run's count; 0 for one opened
     where its phase starts, as every stream opens but a restart's."""
+    shifts: tuple[int, ...] = ()
+    """The `origin` each phase of `completed` was opened past, a restart's, so a resume opens each where the
+    run read it; empty where every one opened where its phase starts."""
     stages: str | None = STAGES
     """The rule the run staged its phases by, this Dew's (`STAGES`); None in a position an earlier Dew wrote
     (`decode`)."""
@@ -147,7 +150,8 @@ def decode(position: bytes) -> Global | None:
     return Global(records=int(envelope["records"]), order=str(envelope["order"]),
                   completed=completed, plan=None if plan is None else record(plan, "data plan"),
                   tokens=tuple(int(end) for end in envelope["tokens"]),
-                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages))
+                  origin=int(envelope.get("origin", 0)), stages=None if stages is None else str(stages),
+                  shifts=tuple(int(shift) for shift in envelope.get("shifts", ())))
 
 
 def read(position: bytes) -> Global:

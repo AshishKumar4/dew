@@ -115,12 +115,11 @@ class PassWindows(IndexedRows[Batch]):
 
 
 class WindowOrder(abc.ABC):
-    """How a windowed read (`Windowed`) gives each window of `size` records, named `name` to Grain's
-    statistics: in the order `given` puts the window's records read whole, or, for an order that `serves`
-    where the parent serves its next records by index (`dew.data.shards.Window`), each record read by index
-    as it is given, from its `place`."""
+    """How a windowed read (`Windowed`) gives each window of the records it holds (`sized`), named `name` to
+    Grain's statistics: in the order `given` puts the window's records read whole, or, for an order that
+    `serves` where the parent serves its next records by index (`dew.data.shards.Window`), each record read
+    by index as it is given, from its `place`."""
 
-    size: int
     name: ClassVar[str]
     serves: ClassVar[bool] = False
 
@@ -128,10 +127,9 @@ class WindowOrder(abc.ABC):
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         """`records`, the `window`th window's, in the order they are given."""
 
+    @abc.abstractmethod
     def sized(self, window: int) -> int:
-        """The records the `window`th window holds: `size`, but in an order whose windows vary (a balance's
-        under a batch ramp, `dew.data.balance.Dealing`)."""
-        return self.size
+        """The records the `window`th window holds."""
 
     def place(self, given: int, held: int, window: int) -> int:
         """The place among the `window`th window's `held` records, served by index, of the one given
@@ -152,6 +150,9 @@ class Shuffled(WindowOrder):
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         return _reshuffled(records, self.seed + window)[::-1]
+
+    def sized(self, window: int) -> int:
+        return self.size
 
     def place(self, given: int, held: int, window: int) -> int:
         return shuffled(held - 1 - given, held - 1, self.seed + window)

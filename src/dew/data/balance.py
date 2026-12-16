@@ -161,11 +161,7 @@ class Balanced(WindowOrder):
     field: str
     shares: int = 1
     shards: int = 1
-    size: int = dataclasses.field(init=False)
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "size", self.balance.steps * self.dealing.batch)
 
     def sized(self, window: int) -> int:
         return self.dealing.window(window)[1]
