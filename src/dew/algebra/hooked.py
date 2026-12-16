@@ -48,7 +48,7 @@ def written(index: Index, held: set[int], base) -> list[Written]:
     if not LOWERED_AS_REWRITTEN.get():
         return []
     found = []
-    for place, equation in enumerate(index.jaxpr.eqns):
+    for place in range(len(index.jaxpr.eqns)):
         if place in held or (region := _hooked(index, place, held)) is None:
             continue
         try:
@@ -88,36 +88,37 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     kind = _span(span)
     if kind is None:
         return None
-    result = span.outvars[0]
-    shape = shape_of(result)
-    made, chain, sides = {result}, [], {}
+    first = span.outvars[0]
+    shape = shape_of(first)
+    made, chain, sides = {first}, [], {}
     for at in range(place + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[at]
         if at in held or not any(isinstance(var, jcore.Var) and var in made for var in equation.invars):
             continue
         read = [_side(index, var, shape) for var in equation.invars
                 if isinstance(var, jcore.Var) and var not in made]
-        if (not entrywise(equation.primitive) or equation.effects or None in read
+        laid = [side for side in read if side is not None]
+        if (not entrywise(equation.primitive) or equation.effects or len(laid) != len(read)
                 or any(shape_of(var) != shape for var in equation.outvars)):
             continue
-        sides.update((side.read, side) for side in read)
+        sides.update((side.read, side) for side in laid)
         chain.append(at)
         made.update(equation.outvars)
     if not chain:
         return None
     places = (place, *chain)
-    outputs = tuple(var for var in (result, *(out for at in chain for out in jaxpr.eqns[at].outvars))
+    outputs = tuple(var for var in (first, *(out for at in chain for out in jaxpr.eqns[at].outvars))
                     if var in index.escaping or not index.readers.get(var, set()) <= set(places))
     rest = tuple(span.outvars[1:])
     readers = [reader for var in (*outputs, *rest) for reader in index.readers.get(var, ())
                if reader not in places]
     sided = tuple(sides.values())
-    inputs = (*span.invars, *(side.value for side in sided))
+    inputs = (*(var for var in span.invars if isinstance(var, jcore.Var)), *(side.value for side in sided))
     # Written where its every input is made and before any reader of what it makes outside it.
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
-    call = functools.partial(_call, kind, tuple(jaxpr.eqns[at] for at in chain), result, sided, outputs,
+    call = functools.partial(_call, kind, tuple(jaxpr.eqns[at] for at in chain), first, sided, outputs,
                              tuple(range(len(span.outvars)) if kind.kept is None else kind.kept)[1:],
                              len(span.invars))
     key = ("hooked", kind.hooked, index.structure(inputs, places, (*outputs, *rest)))
@@ -161,7 +162,7 @@ def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
     return equation if equation is not None and equation.primitive is primitive else None
 
 
-def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], result: jcore.Var, sides: Sequence[_Side],
+def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
           outputs: Sequence[jcore.Var], kept: Sequence[int], count: int, *values):
     """The span's pullback with its hook (`KernelGlue.hooked`): the hook the chain's equations bound over a
     tile of the result rounded to its own dtype as the program stores it, and of each side spread over it
@@ -169,7 +170,7 @@ def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], result: jcore.Var, 
     from dew.nn.kernels.templates.hooks import Hook, Side
 
     def hook(tile, *tiles):
-        bound = stages_bound(chain, {result: tile.astype(forms.aval(result).dtype),
+        bound = stages_bound(chain, {first: tile.astype(forms.aval(first).dtype),
                                      **{side.read: each for side, each in zip(sides, tiles, strict=True)}},
                              tile.shape)
         return tuple(bound[var] for var in outputs)
@@ -177,5 +178,8 @@ def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], result: jcore.Var, 
     stored = tuple(str(forms.aval(var).dtype) for var in outputs)
     arrays, given = values[:count], values[count:]
     laid = Hook(hook, tuple(Side(value, side.dims) for value, side in zip(given, sides, strict=True)))
-    fused, rest = kind.layout(functools.partial(kind.hooked, hook=laid, stored_as=stored), *arrays)
+    hooked, layout = kind.hooked, kind.layout
+    if hooked is None or layout is None:
+        raise ValueError("a hooked region's span states its call with a hook and its layout (`_span`)")
+    fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored), *arrays)
     return (*fused, *(rest[place - 1] for place in kept))
