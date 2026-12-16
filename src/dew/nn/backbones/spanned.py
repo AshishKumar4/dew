@@ -95,11 +95,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
-    routers' pass weights) enters beside the reads' row weights, an operand. `kept`, the residuals a run
-    that recomputes nothing keeps (`decoder_stack._kept_without_a_rung`), None under a rung that
-    recomputes: there, outside a pass the loop
+    routers' pass weights) enters beside the reads' row weights, an operand. Outside a pass the loop
     recomputes (`recomputed_pass`), each sub-block's forward keeps its derivative's residuals as the run's
-    checkpoint of a layer keeps them, its pullback the reverse's, and no sub-block runs again (row 16972)."""
+    rung keeps a layer's, its pullback the reverse's, and no sub-block runs again (rows 16972, 17070): under
+    a rung keeping named residuals, its layers' own checkpoints keep them, on device or offloaded; under none,
+    or one recomputing named residuals itself, a checkpoint of the sub-block keeps `kept`, the residuals a
+    run that recomputes nothing keeps (`decoder_stack._kept_without_a_rung`), None under any other rung."""
     held = run.variables
     weights = with_unstacked_axes(held["params"], 1)
     others = with_unstacked_axes({name: tree for name, tree in held.items() if name != "params"}, 1)
@@ -116,10 +117,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     arrays, metadata_of = holes(attention_metadata, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
     # The metadata a sub-block reads that a derivative moves (a cross-attention's context).
     moving = tuple(place for place, leaf in enumerate(arrays) if _differentiable(leaf))
-    # A sub-block keeping its derivative's residuals as the run's checkpoint of a layer keeps them, where it
-    # keeps them (`kept`) outside a pass the loop recomputes.
-    policy = (jax.checkpoint_policies.save_only_these_names(*kept)
-              if kept is not None and not _RECOMPUTED.get() else None)
+    # Outside a pass the loop recomputes, each sub-block's forward keeps its pullback for the reverse, its
+    # residuals the run's rung's: its layers' own checkpoints' under a rung keeping named residuals, on device
+    # or offloaded (`DecoderBlock._rematted`), or a checkpoint of its own keeping `kept` where the run names
+    # none or recomputes named residuals itself. A pass the loop recomputes keeps its endpoints alone.
+    pulled = not _RECOMPUTED.get()
+    policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
 
     def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, weighing, metadata):
         # The reads' row weights and what the model's own context holds for its layers (`_cache.ambient`),
@@ -177,7 +180,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         # The endpoints, the reverse's residual, and the sows, named for a checkpoint over the pass; beside
         # them, where the run keeps its sub-blocks' residuals, each one's pullback.
         endpoints, sown, pulls = scanned(weights, others, keys, rows, stream, initial, fixed, row_weights,
-                                         metadata, pulled=policy is not None)
+                                         metadata, pulled=pulled)
         endpoints, sown = checkpoint_name((endpoints, sown), SPANNED_ENDPOINTS)
         return (endpoints, sown), (endpoints, pulls)
 

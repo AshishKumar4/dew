@@ -148,9 +148,10 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
     under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
     its dropout keys drawn as its sub-blocks draw them (`dropout.drawn_keys`). Its routers' rows of change by
-    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which a reverse recomputing its
-    sub-blocks outside the pass's router weights left at zero (its refinement term's query, which evaluates
-    the block apart, trained them all the same).
+    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which that reverse, recomputing
+    its sub-blocks outside the pass's router weights, left at zero (its refinement term's query, which
+    evaluates the block apart, trained them all the same; a span keeping its sub-blocks' pullbacks from its
+    forward differentiated them under the weights).
     The objective is the one such a loop trains under: its prediction and its refinement term, whose query
     at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
     them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
