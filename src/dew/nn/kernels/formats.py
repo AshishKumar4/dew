@@ -9,7 +9,7 @@ import functools
 import hashlib
 import math
 from collections.abc import Sequence
-from typing import ClassVar, NamedTuple, overload
+from typing import ClassVar, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -525,27 +525,41 @@ class MxFp8:
                                           rounded=None if rounded is None else rounded.name, tiled=tiled)
         return marked(kind, quantize)(jnp.asarray(x), live)
 
+    @overload
     @classmethod
-    def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False) -> "MxFp8":
+    def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
+              kept: Literal[False] = False) -> "MxFp8": ...
+    @overload
+    @classmethod
+    def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
+              kept: Literal[True]) -> "tuple[MxFp8, jax.Array]": ...
+    @classmethod
+    def gated(cls, joined: jax.Array, activation, *, out_dtype, tiled: bool = False,
+              kept: bool = False) -> "MxFp8 | tuple[MxFp8, jax.Array]":
         """`quantized(activation(gate, up).astype(out_dtype), tiled=tiled)` of a joined product
         `[..., rows, 2 * width]`, its gate's columns then its up's (a gated MLP's first projections side by
         side), each half taken in `out_dtype` and the activation computed there whichever route runs: one
-        launch where the quantization's selector takes it (`mx_quantize.gated`), the activation never stored;
-        else the activation in XLA and its quantization. Its derivative is zero, a rounding's: a caller's own
-        differentiates the activation (`projections`' chain)."""
+        launch where the quantization's selector takes it (`mx_quantize.gated`), the activation stored only
+        where `kept`; else the activation in XLA and its quantization. Its derivative is zero, a rounding's:
+        a caller's own differentiates the activation (`projections`' chain). Where `kept`, with the activation
+        itself in `out_dtype`, the one launch's or XLA's (`mx_quantize.gated_launch`'s `kept`)."""
         from dew.nn.kernels import mx_quantize
 
         joined = jnp.asarray(joined)
         hidden = jax.ShapeDtypeStruct((*joined.shape[:-1], joined.shape[-1] // 2), joined.dtype)
         whole = tiled and _in_whole_tiles(hidden, formats_of.MXFP8.depth, transpose=False)
-        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole)
+        launched = mx_quantize.gated(joined, activation, out_dtype=out_dtype, tiled=tiled and whole,
+                                     kept=kept)
         if launched is not None:
-            codes, scales = launched
-            return cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+            codes, scales, *values = launched
+            coded = cls(codes, _laid(scales, tiled, whole), tiled=tiled)
+            return (coded, *values) if kept else coded
         # Both halves in `out_dtype`, as the launch takes them: one arithmetic whichever route runs.
         width = joined.shape[-1] // 2
         hidden = activation(*(each.astype(out_dtype) for each in (joined[..., :width], joined[..., width:])))
-        return cls.quantized(jax.lax.stop_gradient(hidden.astype(out_dtype)), tiled=tiled)
+        hidden = jax.lax.stop_gradient(hidden.astype(out_dtype))
+        coded = cls.quantized(hidden, tiled=tiled)
+        return (coded, hidden) if kept else coded
 
     @classmethod
     def _arithmetic(cls, x: jax.Array, *, transpose: bool, live: jax.Array | None = None,

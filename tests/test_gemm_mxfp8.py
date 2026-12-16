@@ -340,7 +340,9 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
     `mx_quantize.gated_launch`: a gated MLP's hidden activation of the joined product's halves, in the
     compute dtype, quantized in that one launch (codes and scales, or tiles, bitwise the quantize launch's of
     the activation XLA forms); `MxFp8.gated`'s XLA route forms it alike, its halves taken in the compute
-    dtype first (an fp32 activation of bf16 halves)."""
+    dtype first (an fp32 activation of bf16 halves). `kept` (row 17029): the values a map codes stored too, in
+    the source's layout, either orientation, zero past the live bound, its codes and scales unmoved; the
+    gated launch's and the XLA route's activation itself."""
     from dew.nn.kernels import mx_quantize
     from dew.nn.kernels.templates import mosaic_sm100, rows
 
@@ -355,6 +357,13 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
         for got_each, want_each in zip(got, mapped(gate * up, mx_quantize._coded), strict=True):
             np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                           np.asarray(want_each).view(np.uint8))
+        *coded, kept = mapped(joined, lambda gate, up: (*mx_quantize._coded(gate * up), gate * up), parts=2,
+                              kept=jnp.float32)
+        for got_each, want_each in zip(coded, got, strict=True):
+            np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                          np.asarray(want_each).view(np.uint8))
+        live = (jnp.arange(256) < 200)[:, None]
+        np.testing.assert_array_equal(np.asarray(kept), np.asarray(jnp.where(live, gate * up, 0)))
     with pytest.raises(ValueError):
         rows.map_blocks(joined, lambda gate, up: gate * up, block=32, name="parts", transpose=False,
                         interpret=True, code_dtype=jnp.float32, decoded=True, parts=2)
@@ -373,13 +382,17 @@ def test_a_joined_products_gated_activation_quantizes_in_one_launch():
                                           np.asarray(want_each).view(np.uint8))
     np.testing.assert_array_equal(np.asarray(launched[True][1]).view(np.uint8),
                                   np.asarray(mosaic_sm100.scales_tiled(launched[False][1])).view(np.uint8))
+    kept = mx_quantize.gated_launch(joined, activation, out_dtype=jnp.bfloat16, interpret=True, kept=True)
+    for got_each, want_each in zip(kept, (*launched[False], hidden), strict=True):
+        np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
+                                      np.asarray(want_each).view(np.uint8))
     # An fp32 activation of bf16 halves: each route multiplies the halves in fp32.
     exact = 1.015625 + rng.integers(0, 4, joined.shape) / 64
     joined = jnp.asarray(exact, jnp.bfloat16)
-    want = mx_quantize.gated_launch(joined, jnp.multiply, out_dtype=jnp.float32, interpret=True)
+    want = mx_quantize.gated_launch(joined, jnp.multiply, out_dtype=jnp.float32, interpret=True, kept=True)
     with generation.chosen(mx_quantize="xla"):
-        got = formats.MxFp8.gated(joined, jnp.multiply, out_dtype=jnp.float32)
-    for got_each, want_each in zip((got.codes, got.scales), want, strict=True):
+        got, hidden = formats.MxFp8.gated(joined, jnp.multiply, out_dtype=jnp.float32, kept=True)
+    for got_each, want_each in zip((got.codes, got.scales, hidden), want, strict=True):
         np.testing.assert_array_equal(np.asarray(got_each).view(np.uint8),
                                       np.asarray(want_each).view(np.uint8))
 
@@ -456,6 +469,44 @@ def test_a_gated_expert_mlps_mx_chain_is_its_projections_apart(sizes):
         ran = [jax.jit(with_gradients(form))(rows, *masters, cotangent) for form in (read, copied)]
     for mine, theirs in zip(*ran, strict=True):
         np.testing.assert_array_equal(np.asarray(mine), np.asarray(theirs))
+
+
+@pytest.mark.parametrize("sizes", [(100, 0, 200, 37), (300,)], ids=["banks", "dense"])
+def test_a_gated_mx_chains_named_hidden_activation_is_the_residual_its_policy_saves(sizes):
+    """`recipe_chain`'s third name (row 17029): a gated MXFP8 chain's hidden activation, which the launch
+    quantizing it stores beside its codes, a residual of that name the backward reads as the down
+    projection's rows. A policy saving that name alone saves it, one `[rows, hidden]` value, and the chain's
+    value and gradients under it are bitwise the grouped chain's that names none: an expert chain's, and a
+    dense one's (one bank's rows, all its group's) alike. An ungated chain names no hidden activation: None,
+    its caller's projections apart."""
+    from jax._src.ad_checkpoint import saved_residuals
+    from jax.core import ShapedArray
+
+    sizes = jnp.asarray(sizes, jnp.int32)
+    (rows, gate, up, down, cotangent), activation = _gated_experts(sizes)
+    dense = len(sizes) == 1
+    if dense:
+        rows, cotangent = rows[:int(sizes[0])], cotangent[:int(sizes[0])]
+    names = ("gate_proj", "up_proj", "gated_product")
+
+    def chained(rows, gate, up, down, *, named=names[:2], grouped=True):
+        return projections.recipe_chain(rows, up, down, activation, out_dtype=jnp.bfloat16, gate=gate,
+                                        group_sizes=sizes if grouped else None, names=named)
+
+    def kept(rows, gate, up, down):
+        banks = (gate[0], up[0], down[0]) if dense else (gate, up, down)
+        return chained(rows, *banks, named=names, grouped=not dense)
+
+    pinned = jax.checkpoint(kept, policy=jax.checkpoint_policies.save_only_these_names(names[2]))
+    with generation.run_precision(MXFP8), projection_role("mlp"):
+        held = saved_residuals(pinned, rows, gate, up, down)
+        ran = [jax.jit(with_gradients(form))(rows, gate, up, down, cotangent) for form in (pinned, chained)]
+        assert projections.recipe_chain(rows, up[0], down[0], activation, out_dtype=jnp.bfloat16,
+                                        names=names) is None
+    named = [aval.shape for aval, source in held if isinstance(aval, ShapedArray) and names[2] in source]
+    assert len(named) == 1 and named[0][1] == up.shape[-1], held
+    for mine, theirs in zip(*ran, strict=True):
+        np.testing.assert_array_equal(np.asarray(mine, np.float32), np.asarray(theirs, np.float32))
 
 
 def test_a_gated_expert_mx_chain_of_rows_an_explicit_axis_splits_is_each_devices_own():
