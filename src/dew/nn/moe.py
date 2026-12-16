@@ -82,7 +82,6 @@ from .flops import MissingFlopsCount, counted_flops, parameter_flops, projection
 from .gated_mlp import fuses_grouped, kept_gated_product, named_gated_product
 from .kernels import formats, gemm, generation, projections
 from .kernels.combined import Combined, weighted_slots
-from .kernels.routed import routes_summed
 from .kernels.router import ROUTER, RouterCase, routed
 from .kernels.selection import select
 from .numerics import projection_role, recipe_role
