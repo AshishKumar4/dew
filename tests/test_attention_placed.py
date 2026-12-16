@@ -638,6 +638,30 @@ both CTAs' compute warpgroups, issuers and reducers, the exchange's stores on bo
 HELD_PAIR = {"reader": 56, "lowered": 152}
 
 
+def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung():
+    """A B200's width-128 training backward over 4096 causal tokens derives its fused keys-first walk on one
+    CTA, its dQ read on a warpgroup of its own; that config refused (its reader's split dropping its lowered
+    warpgroup to 120, which spilled 40 bytes on a B200), its derivation offers the same walk at its next
+    reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
+    refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
+    1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
+    from dew.nn.kernels.templates import report
+
+    spans = template.spans(4096, 4096, 1, causal=True)
+    query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
+    with generation.assumed("sm100"), report.refusals():
+        target = generation.gpu_target()
+        op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
+        derived = op.derived(ba, target)
+        rungs = list(op.rungs(ba, derived))
+        assert derived.fused and derived.dkv_family == "tcgen05.keys" and rungs, (derived, rungs)
+        offered = []
+        for refused in (derived, *rungs[:-1]):
+            report.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
+            offered.append(op.derived(ba, target))
+    assert offered == rungs, (offered, rungs)
+
+
 @pytest.mark.parametrize(("rung", "held"), [({}, (152, 128)), (HELD_PAIR, (152, 152))],
                          ids=["derived", "held"])
 def test_the_fused_pairs_admission_models_the_registers_its_kernel_takes(rung, held):

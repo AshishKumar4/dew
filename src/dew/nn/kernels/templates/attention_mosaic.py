@@ -85,6 +85,7 @@ from dew.nn.kernels.templates.attention_mosaic_derivation import (
 from dew.nn.kernels.templates.attention_mosaic_dkv import (
     _dkv_summed_allocations,
     dkv_allocations,
+    dq_reader_climbed,
     dq_reader_planned,
     dq_reader_rungs,
     dq_widths,
@@ -1869,9 +1870,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
 
         launches = (keys, found.get(placed.PAIRED_KEYS.name))
         if base is not None:
-            fused = (next((config for step in steps for config in (keys_first(
-                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name),)
-                if self.takes(ba, config, target)), None) for dkv in launches if dkv is not None)
+            fused = (next((config for step in steps for config in (dq_reader_climbed(self, ba, keys_first(
+                step, dkv, block_q=step, block_k=step, stages=2, consumers=1, fused=True, family=base.name),
+                target),) if self.takes(ba, config, target)), None) for dkv in launches if dkv is not None)
             if taken := tuple(config for config in fused if config is not None):
                 return taken
         if queries is None:
