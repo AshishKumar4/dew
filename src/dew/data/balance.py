@@ -276,8 +276,9 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
     if not partition.ramp or not placing:
         return rows, after
     for at in placing:
-        batches = pygrain.MapDataset.range(sys.maxsize // size if len(rows) == sys.maxsize
-                                           else -(-len(rows) // size))
+        # The batches' numbers: as many as the rows make, or, where they never end, an order of them that
+        # never does either.
+        batches = pygrain.MapDataset.range(sys.maxsize if len(rows) == sys.maxsize else -(-len(rows) // size))
         order = build.placed(batches, pipeline, partition, (at,), counted=False)
         stage = pipeline.stages[at]
         window = stage.window if isinstance(stage, Shuffle) else None
