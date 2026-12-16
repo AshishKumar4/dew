@@ -82,6 +82,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -1083,16 +1084,16 @@ class Widened(NamedTuple):
 
 
 def _widens(jaxpr, base, out) -> bool:
-    """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`gemm.widens_exactly`: bf16 or
-    fp16 into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an
-    8-bit float's products scaled launches of their own take)."""
+    """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`dtype_lossless_in`: bf16 or fp16
+    into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an 8-bit
+    float's products scaled launches of their own take)."""
     if (stored := programs.dtype_of(base)) is None or stored.itemsize < 2:
         return False
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
     var = out
     while var is not base:
         eqn = made.get(var)
-        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p or not gemm.widens_exactly(
+        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p or not dtype_lossless_in(
                 programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
             return False
         var = eqn.invars[0]

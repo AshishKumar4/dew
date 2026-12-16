@@ -97,6 +97,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
 from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -2222,16 +2223,6 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
                    dtypes)
 
 
-def widens_exactly(source, cast) -> bool:
-    """Whether a cast of `source` values to `cast` keeps every one: both floats, the cast's exponent and
-    significand fields each at least the source's (bf16 or fp16 into fp32, an 8-bit float into bf16), read off
-    their formats, as JAX's promotion lattice, which promotes no 8-bit float implicitly, cannot be asked."""
-    if not (jnp.issubdtype(source, jnp.floating) and jnp.issubdtype(cast, jnp.floating)):
-        return False
-    narrow, wide = jnp.finfo(source), jnp.finfo(cast)
-    return wide.nexp >= narrow.nexp and wide.nmant >= narrow.nmant
-
-
 def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
     """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
     as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
@@ -2240,7 +2231,7 @@ def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] 
     from dew.nn.kernels.gemm_route import part_counts
 
     counts = part_counts(lhs_dtype, rhs_dtype, precision)
-    if counts is None or arrived is None or not widens_exactly(arrived, lhs_dtype):
+    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
         return counts
     return bf16_part_count(arrived), counts[1]
 
