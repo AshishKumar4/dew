@@ -645,11 +645,20 @@ def _typed(value) -> JSON | Hashable:
 
     if isinstance(value, tuple | list):
         return tuple(_typed(part) for part in value)
-    if isinstance(value, ShapedArray | jax.sharding.Mesh | jax.sharding.AbstractMesh):
-        # Algebra intentionally shares operand types across device kinds. The generated
-        # module also depends on the device in the operand's abstract mesh.
-        given = (value, value.sharding.mesh.abstract_device) if isinstance(value, ShapedArray) else value
-        if (key := terms.plain_key(given, sized=True)) is None:
+    if isinstance(value, ShapedArray):
+        # An operand's type as its kernel's module reads it (`terms.unplaced`, as a held hook body's): its
+        # shape, dtype, weak type, memory space and layout, and the device its abstract mesh holds, never the
+        # mesh around its launch (a worker's own `('launch',)` and its program's `('fsdp', 'tensor')`: every
+        # grouped GEMM and split decode attention keyed apart, lowered again on the tracing thread, row
+        # 17284). A launch reading its mesh states it apart (its request's own meshes).
+        device = terms.plain_key(value.sharding.mesh.abstract_device, sized=True)
+        with terms.unplaced():
+            typed = terms.plain_key(value, sized=True)
+        if device is None or typed is None:
+            raise TypeError("ShapedArray has process-local placement")
+        return typed, device
+    if isinstance(value, jax.sharding.Mesh | jax.sharding.AbstractMesh):
+        if (key := terms.plain_key(value, sized=True)) is None:
             raise TypeError(f"{type(value).__name__} has process-local placement")
         return key
     return tuning.encoded(value)

@@ -574,6 +574,12 @@ def reads_picks() -> bool:
     return _READING.get()
 
 
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The tuner's state a price states by its value (`options.price_settings`): whether launches read stored
+    picks (`reading`), which a priced choice leaves to them."""
+    return (_READING,)
+
+
 @contextlib.contextmanager
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
