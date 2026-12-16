@@ -566,13 +566,15 @@ class SavedRun:
         """`tree`, the model's variables as the step holds them, under the names the run's model gives them
         (`checkpoints._legacy.named_as`): a step an earlier Dew wrote holds a loop memory's tables under
         their earlier names, which its placed read and its host read alike hand back under the model's own,
-        as its resume restores them (row 17204); the model's shapes traced only for such a step."""
+        as its resume restores them (row 17204); the model its record names drawn, its shapes alone
+        (`interop.drawn.initialized`), only for such a step."""
         from dew.checkpoints._legacy import holds_legacy, named_as
+        from dew.interop.drawn import initialized
 
         if not holds_legacy(tree):
             return tree
-        built = self.objective.model_tree(jax.eval_shape(self.objective.init, jax.random.key(0)))
-        return named_as(tree, built)
+        model = saved_model(self.record, None).build()
+        return named_as(tree, jax.eval_shape(lambda key: initialized(model, key), jax.random.key(0)))
 
     @property
     def unread(self) -> tuple[tuple[str, ...], ...]:
