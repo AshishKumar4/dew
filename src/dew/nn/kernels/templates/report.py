@@ -1738,7 +1738,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     (its trace's past) within `lowering` where given (a lowering worker's process facts, which no trace
     reads)."""
     from dew.nn.kernels.options import owned_program
-    from dew.nn.programs import meshless
+    from dew.nn.programs import meshless, within_map
 
     mesh, manual = placement
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
@@ -1756,7 +1756,11 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         def certified(*operands):
             return (reversed_run(launch) if reverse else launch)(*operands)
 
-        identity = _identity(op, arguments, generation.gpu_target())
+        # Its identity as its call reads it, within the map holding its axes manual (`programs.within_map`):
+        # its hooks' sides are typed there (a fused epilogue's scalar a step's map made), whose arithmetic
+        # binds under the map's mesh alone, as the call's own trace took it.
+        with within_map(mesh, manual, check_vma=False) if manual else contextlib.nullcontext():
+            identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
                                                                           reverse)
         # Of no block (`unblocked`): its trace drains none of the block's captures while its caller holds
