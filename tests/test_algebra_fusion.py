@@ -1285,7 +1285,7 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's hook
     (`hooked.written`), the residual cotangent and the gate each a side of it; a gate a reshape lays onto
     the streams transposed (`lax.reshape`'s `dimensions`) is handed as that reshape made it, which the
-    rewritten step still computes, never as the array it transposed."""
+    step reads the array through alone, never as the array it transposed."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from kernel_compile import compiling_for
@@ -1295,7 +1295,6 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     from dew.nn import norms
     from dew.nn.kernels import norm_swiglu, tuning
     from dew.nn.kernels.generation import compile_only_gpus
-    from dew.nn.programs import equations
     from dew.nn.sharding import RESIDUAL
     from dew.training import MeshSpec
 
@@ -1326,9 +1325,11 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
     sides = {each.arguments.arguments["side_parts"] for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
     assert {len(roles) for roles in sides} == {2}, sides
-    reshapes = [each for each in equations(rewritten.jaxpr) if each.primitive is jax.lax.reshape_p]
-    transposed = [equation for equation in reshapes if equation.params.get("dimensions") is not None]
-    assert bool(transposed) == (gate == "permuted"), transposed
+    # The transposed gate reaches the launch through its reshape alone: the step's weights are read by it
+    # and by nothing else, never handed to the launch past it.
+    weights = rewritten.jaxpr.invars[-1]
+    readers = [each.primitive.name for each in rewritten.jaxpr.eqns if weights in each.invars]
+    assert gate == "per stream" or readers == ["reshape"], readers
 
 
 @pytest.mark.mesh(devices=2)
