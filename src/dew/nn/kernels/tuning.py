@@ -1161,7 +1161,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     """A kernel launch jitted with the arguments its signature names among `static` static: JAX keys its
     program on them and its operands' shapes and dtypes, so each configuration is traced and lowered once,
     no operand held. Its trace is held under those and the trace state as the program tracing it reads it
-    (`options.program_context`), taken where
+    (`options.launch_context`), taken where
     each fact it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics
     and operand types meet take one trace, its Mosaic GPU kernels named by its body (`report.held_body`) and
     each call binding it, their calls carrying its own launch (`_Held.bound`), so a spill refuses each launch
@@ -1208,10 +1208,10 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     return calling(given)
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
                                                      if name not in statics})
-                # As the program tracing it reads it (`options.program_context`): one trace held whether or
+                # As the program tracing it reads it (`options.launch_context`): one trace held whether or
                 # not a program encloses the call (certification's lowering of it alone and a plain jit's).
                 with report.replayed():
-                    state = options.program_context()
+                    state = options.launch_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
                 caller, identity = report.launch_declared().get(LAUNCH), report.launch_identity()
                 types = tuple(map(jax.typeof, leaves))
