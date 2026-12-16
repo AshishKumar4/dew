@@ -99,8 +99,9 @@ def program_reads(closed: core.Jaxpr, tree: Variables, within: tuple[str, ...] =
 def read_through(cast: core.JaxprEqn) -> bool:
     """Whether `cast`, a narrowing conversion of a parameter, is a model's narrowing read of it, the one
     place that read takes a compute copy where the forward is handed one (`dew.nn.copies.read_narrow`,
-    under `NARROW_READ`): a cast anywhere else takes none, so no copy is held that no read takes."""
-    return NARROW_READ in str(cast.source_info.name_stack)
+    under `NARROW_READ`, one of the scopes its name stack holds): a cast anywhere else takes none, so no copy
+    is held that no read takes."""
+    return any(scope.name == NARROW_READ for scope in cast.source_info.name_stack.stack)
 
 
 def narrowed(variables: Variables, paths: dict[tuple[str, ...], jnp.dtype]) -> Variables:
