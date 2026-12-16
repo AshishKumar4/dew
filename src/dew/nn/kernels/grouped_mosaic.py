@@ -710,15 +710,18 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         return (steps * tile.block_m * pricing.tile_columns(unswapped, family) * tile.block_k,
                 steps * pricing.step_shared_bytes(unswapped, family, walk.itemsizes))
 
-    def _gathered_operands(self, ba) -> tuple[bool, bool]:
-        """Which of a step's operand blocks the call fills at its tables' rows (`pricing.step_seconds`'
-        `gathered`): a product's rows; a kernel gradient's rows and cotangent each where its table is
-        given."""
+    def _gathered_itemsizes(self, ba) -> tuple[float, float]:
+        """The itemsize of each operand's elements (the left's, the right's) the call's gathered rings fill at
+        its tables' rows (`pricing.step_seconds`' `gathered_itemsizes`), 0 where none: a product's tokens; a
+        kernel gradient's tokens and cotangent, each where its table is given. Their own elements alone: a
+        prologue's side tiles are loaded where they lie (`_gmm_views`), in its rows' bytes (`_rows_bytes`)
+        but no gathered ring's."""
         gather = ba.arguments.get('gather')
-        if self.STAGED_ROWS:
-            rows, cotangent = gather or (None, None)
-            return bool(jax.tree.leaves(rows)), bool(jax.tree.leaves(cotangent))
-        return bool(jax.tree.leaves(gather)), False
+        tables = (gather or (None, None)) if self.STAGED_ROWS else (gather, None)
+        operands = (ba.arguments['tokens'], ba.arguments['cotangent' if self.STAGED_ROWS else 'kernel'])
+        left, right = (float(jnp.dtype(operand.dtype).itemsize) if jax.tree.leaves(table) else 0.0
+                       for table, operand in zip(tables, operands, strict=True))
+        return left, right
 
     def _gathered(self, ba) -> derivation.Gathered | None:
         """What rows the call reads at its tables (`gather`, `derivation.Gathered`): a product's own rows,
@@ -894,6 +897,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
                                       grouped=depth is not None, depths=self._step_sizes(ba),
                                       dense=bool(ba.arguments.get('dense')),
                                       gathered=self._gathered(ba),
+                                      gathered_itemsizes=self._gathered_itemsizes(ba),
                                       ragged=self._ragged(ba, tried[0]),
                                       units=self._vector_units(ba, tried[0]), programs=programs,
                                       outputs=_stored_dtypes(ba),
@@ -1750,7 +1754,7 @@ class MosaicGmm(_Mosaic):
             out_width = width
         step = pricing.step_seconds(unswapped, target, itemsizes, decoded, issued=self._operand_dtype(ba),
                                     terms=mosaic_gpu.formed_terms(self._formed(ba)),
-                                    gathered=self._gathered_operands(ba))
+                                    gathered_itemsizes=self._gathered_itemsizes(ba))
         formed, finishing = self._hook_seconds(ba, unswapped, family, target, step,
                                                outputs=held * out_width)
         summed = pricing.summed_seconds(unswapped, target) if ba.arguments.get('exact_sums') else 0.0

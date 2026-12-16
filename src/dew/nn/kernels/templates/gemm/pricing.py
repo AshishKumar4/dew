@@ -265,7 +265,7 @@ class Decoded(NamedTuple):
 
 def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
                  decoded: tuple = (None, None), *, issued, terms: int = 1,
-                 gathered: tuple[bool, bool] = (False, False)) -> float | None:
+                 gathered_itemsizes: tuple[float, float] = (0.0, 0.0)) -> float | None:
     """One step of `tiles` on one multiprocessor, in seconds, the unit a launch's walk
     (`Walk.priced`) and a balanced tail (`handoff_steps`) price their walks in: the longer of its products'
     FLOPs at the multiprocessor's tensor rate for the dtype its MMA issues (`issued`, its caller's: an FP8
@@ -276,9 +276,10 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
     and the right's) in their `decoded` forms, and those forms' decodes on their busiest unit
     (`decode_seconds`); None where the target states no tensor rate. A pair's step is a CTA's: its rows by
     the pair's columns (`tile_columns`). `terms`, the products a step issues (an fp32 product's parts', each
-    pair `product.terms` gives, `mosaic_gpu.formed_count`). `gathered`, which operands' blocks (the left's,
-    the right's) its gathered rings fill at their tables' rows, a unit of their own (`step_gathered_bytes`)
-    where its family's fill at a share of the shared memory's rate (`mosaic.Transport.gather_fill_share`)."""
+    pair `product.terms` gives, `mosaic_gpu.formed_count`). `gathered_itemsizes`, the itemsize of each
+    operand's elements (the left's, the right's) its gathered rings fill at their tables' rows, 0 where none:
+    their blocks a unit of their own (`step_gathered_bytes`) where its family's rings fill at a share of the
+    shared memory's rate (`mosaic.Transport.gather_fill_share`)."""
     rates = unit_cost.rates(target, device=False)
     tensor = _tensor_rate(rates, issued, tiles.block_k)
     shared = rates.shared
@@ -297,8 +298,8 @@ def step_seconds(tiles: "Tiles", target, itemsizes: tuple[float, float],
         vmem = (moved + 2 * tiles.block_m * columns * 4) / shared if shared is not None else 0.0
         return max(products, dma, vmem) + (target.kernel_step_seconds or 0.0)
     staged = () if shared is None else (moved / shared,)
-    if any(gathered) and shared is not None and family.gather_fill_share is not None:
-        filled = step_gathered_bytes(tiles, itemsizes, gathered) / (shared * family.gather_fill_share)
+    if any(gathered_itemsizes) and shared is not None and family.gather_fill_share is not None:
+        filled = step_gathered_bytes(tiles, gathered_itemsizes) / (shared * family.gather_fill_share)
         staged = (*staged, filled)
     return max(products, decode_seconds(tiles, decoded, rates), *staged)
 
@@ -354,13 +355,12 @@ def step_staged_elements(tiles: "Tiles") -> tuple[int, int]:
     return tiles.block_m * tiles.block_k, tiles.block_n * tiles.block_k
 
 
-def step_gathered_bytes(tiles: "Tiles", itemsizes: tuple[float, float],
-                        gathered: tuple[bool, bool]) -> float:
-    """The bytes of a step's blocks of `tiles` a CTA's gathered rings fill at their tables' rows: those of
-    the operands `gathered` names (the left's, the right's), staged at `itemsizes`
-    (`step_staged_elements`)."""
-    return float(sum(count * itemsize for count, itemsize, filled
-                     in zip(step_staged_elements(tiles), itemsizes, gathered, strict=True) if filled))
+def step_gathered_bytes(tiles: "Tiles", gathered_itemsizes: tuple[float, float]) -> float:
+    """The bytes of a step's blocks of `tiles` (`step_staged_elements`) a CTA's gathered rings fill at their
+    tables' rows, each operand's elements at its `gathered_itemsizes` (the left's, the right's; 0 where
+    ungathered)."""
+    return float(sum(count * itemsize for count, itemsize
+                     in zip(step_staged_elements(tiles), gathered_itemsizes, strict=True)))
 
 
 def step_shared_bytes(tiles: "Tiles", family: mosaic.Family, itemsizes: tuple[float, float],
