@@ -390,16 +390,10 @@ theorem ceil_quotient_spec (x d : Std.U128) (hd : d.val ≠ 0) :
   have hm : U128.max = 2 ^ 128 - 1 := by simp [U128.max_eq]
   unfold work.ceil_quotient
   step*
-  all_goals
-    have hi2 : i2.val = if x.val % d.val ≠ 0 then 1 else 0 := by
-      rw [i2_post]
-      by_cases h : x.val % d.val = 0
-      · have : i1 = 0#u128 := by scalar_tac
-        simp [this, h]
-      · have : i1 ≠ 0#u128 := by scalar_tac
-        simp [this, h]
-  · rw [i_post, hi2]; simp at hx; split <;> omega
-  · rw [r_post, i_post, hi2]; exact hc
+  have hi1 : i1.val = if x.val % d.val ≠ 0 then 1 else 0 := by
+    rw [i1_post]; cases b <;> simp_all
+  rw [r_post, i_post, hi1]
+  exact hc
 
 /-- `cheaper(a, b)`: whether the wide price `a` is below `b`. -/
 @[step]

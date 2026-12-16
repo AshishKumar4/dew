@@ -1149,7 +1149,7 @@ const fn wide_product(a: u128, b: u64) -> (u128, u64) {
 
 /// `⌈x / d⌉`, for a nonzero `d`.
 const fn ceil_quotient(x: u128, d: u128) -> u128 {
-    x / d + (x % d != 0) as u128
+    x / d + !x.is_multiple_of(d) as u128
 }
 
 /// Whether the wide price `a` is below `b`.
