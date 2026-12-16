@@ -522,13 +522,26 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
         functions = _functions(kernel)
         launches: list[tuple[str, gpu.LaunchOp]] = []
         commits = False
+        # Every value a warp's walk reads by its thread (`_Walk`'s: a branch's selector, a loop's bounds, a
+        # barrier's thread count and id, a commit's predicate), its walk decided by those values alone.
+        decided: list[ir.Value] = []
 
         def inspect(name, op):
             nonlocal commits
-            if op.name == "gpu.launch":
+            kind = op.name
+            if kind == "gpu.launch":
                 launches.append((name, op.opview))
-            elif not commits and _commit(op) is not None:
+            elif kind in ("scf.if", "scf.index_switch"):
+                decided.append(op.operands[0])
+            elif kind == "scf.for":
+                decided.extend(op.operands[:2])
+            elif kind == nvvm.BarrierOp.OPERATION_NAME:
+                view = op.opview
+                decided.extend(each for each in (view.numberOfThreads, view.barrierId) if each is not None)
+            elif (commit := _commit(op)) is not None:
                 commits = True
+                if commit[1] is not None:
+                    decided.append(commit[1])
             return ir.WalkResult.ADVANCE
 
         for name, function in functions.items():
@@ -544,15 +557,21 @@ def mosaic_launch(module: bytes) -> tuple[int | None, list[str]]:
             block = tuple(size for size in sizes if size is not None)
             if len(block) != len(sizes):
                 raise ValueError(f"{name}'s block states no constant size")
-            walks = []
+            # One walk for each warp whose thread decides every value its walk reads alike, and whose
+            # warpgroup is the same (`_Walk.syncs` reads it): the warps of a role walk its paths once.
+            walks, walked, deciding = [], {}, list(dict.fromkeys(decided))
             for first in range(0, math.prod(block), mgpu_utils.WARP_SIZE):
-                walks.append(_Walk(functions, _Thread(first, block)))
-                walks[-1].region(launch.regions[0], frozenset())
+                thread = _Thread(first, block)
+                decides = (first // mgpu_utils.WARPGROUP_SIZE, *(_value(value, thread) for value in deciding))
+                if (walk := walked.get(decides)) is None:
+                    walk = walked[decides] = _Walk(functions, thread)
+                    walk.region(launch.regions[0], frozenset())
+                walks.append(walk)
             for warp, walk in enumerate(walks):
                 # A barrier another warp of its warpgroup waits at too, whose wait the commit may pass.
                 lead = warp - warp % mgpu_utils.WARPS_IN_WARPGROUP
-                group = walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP]
-                shared = set().union(*(other.waits for other in group if other is not walk))
+                shared = set().union(*(other.waits for at, other in enumerate(
+                    walks[lead:lead + mgpu_utils.WARPS_IN_WARPGROUP], lead) if at != warp))
                 found += [f"{name}, warp {warp}: a tensor-core commit arrives at barrier {barrier} after "
                           f"its wait there, which another warp of its warpgroup waits at too, with no "
                           f"warpgroup sync between"
@@ -624,6 +643,12 @@ class _Walk:
     def operation(self, operation: ir.Operation, waited: frozenset) -> frozenset:
         """The barriers waited at past `operation` and no sync, from `waited` before it."""
         name = operation.name
+        if name not in _WALKED:
+            # No wait, sync, commit, call, loop or branch: its regions', where it holds any.
+            regions = operation.regions
+            if not len(regions):
+                return waited
+            return frozenset().union(waited, *(self.region(each, waited) for each in regions))
         if _waits_at(operation):
             self.waits.add(barrier := _barrier(operation.operands[0], self.arguments))
             return waited | {barrier}
@@ -681,8 +706,9 @@ class _Walk:
         syncs none of its other warps."""
         if operation.name == "gpu.barrier":
             return True
-        if not isinstance(view := operation.opview, nvvm.BarrierOp):
+        if operation.name != nvvm.BarrierOp.OPERATION_NAME:
             return False
+        view = operation.opview
         if view.numberOfThreads is None:
             return True
         if view.barrierId is None:
@@ -704,6 +730,13 @@ class _Walk:
             return [default, *cases]
         values = list(ir.DenseI64ArrayAttr(branch.attributes["cases"]))
         return [cases[values.index(selector)] if selector in values else default]
+
+
+_WALKED = frozenset({BARRIER_WAIT, "llvm.inline_asm", "llvm.call_intrinsic", "gpu.barrier",
+                     nvvm.BarrierOp.OPERATION_NAME, "func.call", "scf.for", "scf.while", "scf.if",
+                     "scf.index_switch"})
+"""The operations a warp's walk reads beyond their regions (`_Walk.operation`): a wait (`_waits_at`), a sync
+(`_Walk.syncs`), a commit (`_commit`), a call, a loop or a branch."""
 
 
 _INTEGER_OPS: dict[str, Callable[[int, int], int]] = {
