@@ -53,7 +53,7 @@ from dew.scores import Summary, recorded_name
 from dew.telemetry.profile import region
 from dew.training.cadence import Counted
 from dew.training.memory import noted_outside
-from dew.training.staging import fetched_state
+from dew.training.staging import fetched, fetched_state
 from dew.training.tracker import Tracker, write_artifact
 from dew.training.transaction import with_ema
 
@@ -1291,8 +1291,7 @@ class Evaluator[L, E]:
             hosted = jax.block_until_ready(jax.device_put(live, shardings.ema))
             for leaf in jax.tree.leaves(live):
                 leaf.delete()
-            averaged = fetched_state(state, shardings, ("ema",), layout=self.layout).ema
-            return hosted, merge(state.variables, averaged)
+            return hosted, merge(state.variables, fetched(state.ema, shardings.ema))
 
         hosted, scored = agreed("evaluation weights placed apart", moved)
         def restored() -> TrainState:

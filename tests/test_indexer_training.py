@@ -390,8 +390,8 @@ def test_evaluation_and_scoring_read_the_split_tree():
 
     assert_as_exact(lambda merged, text: scored(text), scores(dense), draw, "split tree scores",
                     seeds=SEEDS['split tree'], truth_fn=scores(wide))
-    assert not objective.ema.select((FROZEN, "layers_0"))
-    assert objective.ema.select(("params", "layers_0"))
+    assert not objective.ema.follows((FROZEN, "layers_0"))
+    assert objective.ema.follows(("params", "layers_0"))
 
 
 def token_batches():
