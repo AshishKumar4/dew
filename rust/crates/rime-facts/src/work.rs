@@ -10,6 +10,101 @@ use std::num::{NonZeroU32, NonZeroU64};
 use crate::FactsError;
 use crate::catalog::TargetSpec;
 
+pub use ratio::{Divisor, Rate};
+
+/// Rates and divisors, made only by their checked constructors: every division pricing takes is by
+/// a literal, a rate (positive, `+∞` where unlimited) or a divisor (anything but `±0`).
+mod ratio {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    /// A throughput: positive, `+∞` where unlimited.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Rate(f64);
+
+    impl Rate {
+        /// The unlimited rate.
+        pub const UNLIMITED: Rate = Rate(f64::INFINITY);
+
+        /// `value` as a rate, where it is positive (not zero, negative or NaN).
+        pub fn new(value: f64) -> Option<Rate> {
+            if value > 0.0 { Some(Rate(value)) } else { None }
+        }
+
+        pub fn get(self) -> f64 {
+            self.0
+        }
+
+        /// The seconds `amount` takes at this rate.
+        pub fn per(self, amount: f64) -> f64 {
+            amount / self.0
+        }
+
+        /// This rate `each` times a second (a per-clock rate at a clock), where the product is a
+        /// rate: positive, and infinite only where a factor is (a finite product rounding to zero
+        /// or overflowing is none).
+        pub fn times(self, each: Rate) -> Option<Rate> {
+            let product = self.0 * each.0;
+            if product > 0.0
+                && (product.is_finite() || self.0.is_infinite() || each.0.is_infinite())
+            {
+                Some(Rate(product))
+            } else {
+                None
+            }
+        }
+
+        /// A count of units each running at one a second: at least one.
+        pub fn count(count: NonZeroU32) -> Rate {
+            Rate(f64::from(count.get()))
+        }
+
+        /// This rate shared by `count`, where the share is a rate (no underflow to zero).
+        pub fn shared(self, count: NonZeroU32) -> Option<Rate> {
+            Rate::new(Divisor::count(NonZeroU64::from(count)).quotient(self.0))
+        }
+    }
+
+    /// A divisor: any value but `±0`.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Divisor(f64);
+
+    impl From<Rate> for Divisor {
+        fn from(rate: Rate) -> Divisor {
+            Divisor(rate.0)
+        }
+    }
+
+    impl Divisor {
+        /// `value` as a divisor, where it is not `±0`.
+        pub fn new(value: f64) -> Option<Divisor> {
+            if value != 0.0 {
+                Some(Divisor(value))
+            } else {
+                None
+            }
+        }
+
+        /// A count as a divisor: at least one.
+        pub fn count(count: NonZeroU64) -> Divisor {
+            Divisor(count.get() as f64)
+        }
+
+        /// A ring's stages as a divisor: at least one.
+        pub fn stages(stages: NonZeroU32) -> Divisor {
+            Divisor(f64::from(stages.get()))
+        }
+
+        pub fn get(self) -> f64 {
+            self.0
+        }
+
+        /// `numerator` over this divisor.
+        pub fn quotient(self, numerator: f64) -> f64 {
+            numerator / self.0
+        }
+    }
+}
+
 pub const SUMMED_UNITS: &[&str] = &[
     "flops",
     "operations",
@@ -64,6 +159,32 @@ pub const ISSUED_UNITS: &[&str] = &[
     "control",
 ];
 
+/// `f64::max` and `f64::min` with a `+0`/`-0` tie settled on the receiver. Rust's may return either
+/// zero of a tie, each evaluation; these return the receiver, so every price is a function of its
+/// inputs. Otherwise they are `max` and `min`: a NaN operand gives the other.
+trait Settled {
+    fn larger(self, other: f64) -> f64;
+    fn smaller(self, other: f64) -> f64;
+}
+
+impl Settled for f64 {
+    fn larger(self, other: f64) -> f64 {
+        if self < other || self.is_nan() {
+            other
+        } else {
+            self
+        }
+    }
+
+    fn smaller(self, other: f64) -> f64 {
+        if other < self || self.is_nan() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// One dependent path through a tile walk, counted for latency pricing (`chained`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Chain {
@@ -85,7 +206,7 @@ pub struct Chain {
     pub reduced_store_bytes: f64,
     pub exposed: f64,
     pub seconds: f64,
-    pub stages: i64,
+    pub stages: NonZeroU32,
 }
 
 impl Default for Chain {
@@ -109,16 +230,16 @@ impl Default for Chain {
             reduced_store_bytes: 0.0,
             exposed: 0.0,
             seconds: 0.0,
-            stages: 1,
+            stages: NonZeroU32::MIN,
         }
     }
 }
 
 impl Chain {
     pub fn validate(&self) -> Result<(), FactsError> {
-        if self.copied() && self.stages < 2 {
+        if self.copied() && self.stages.get() < 2 {
             return Err(FactsError::InvalidRingStages {
-                stages: self.stages,
+                stages: i64::from(self.stages.get()),
             });
         }
         Ok(())
@@ -163,7 +284,7 @@ impl Chain {
         Self {
             copies: 0.0,
             copy_bytes: 0.0,
-            stages: 1,
+            stages: NonZeroU32::MIN,
             whole_copies: self.whole_copies + self.copies,
             whole_copy_bytes: self.whole_copy_bytes + self.copy_bytes,
             ..*self
@@ -261,27 +382,43 @@ fn without_outlasted(mut kept: Vec<Chain>, chain: &Chain) -> Vec<Chain> {
     kept
 }
 
-pub fn parallel_chains(left: &[Chain], right: &[Chain]) -> Vec<Chain> {
-    if left.is_empty() {
-        return right.to_vec();
+/// Room for `count` chains (`None`: more than a `usize` counts). One allocation spans at most
+/// `isize::MAX` bytes (`Layout::array`), so a list of chains whose bytes pass that cannot exist,
+/// and asking for one is `UnrepresentableChains` rather than `Vec`'s capacity-overflow panic.
+pub fn chain_room(count: Option<usize>) -> Result<Vec<Chain>, FactsError> {
+    let Some(count) = count else {
+        return Err(FactsError::UnrepresentableChains);
+    };
+    match count.checked_mul(size_of::<Chain>()) {
+        Some(bytes) if bytes <= isize::MAX as usize => Ok(Vec::with_capacity(count)),
+        _ => Err(FactsError::UnrepresentableChains),
     }
-    if right.is_empty() {
-        return left.to_vec();
-    }
-    let mut combined = Vec::with_capacity(left.len() + right.len());
-    combined.extend_from_slice(left);
-    combined.extend_from_slice(right);
-    kept_chains(&combined)
 }
 
-pub fn followed_chains(first: &[Chain], then: &[Chain]) -> Vec<Chain> {
+/// The chains of two works run beside each other: both lists, kept (`kept_chains`).
+pub fn parallel_chains(left: &[Chain], right: &[Chain]) -> Result<Vec<Chain>, FactsError> {
+    if left.is_empty() {
+        return Ok(right.to_vec());
+    }
+    if right.is_empty() {
+        return Ok(left.to_vec());
+    }
+    let mut combined = chain_room(left.len().checked_add(right.len()))?;
+    combined.extend_from_slice(left);
+    combined.extend_from_slice(right);
+    Ok(kept_chains(&combined))
+}
+
+/// The chains of one work followed by another's: every chain of `first` then every one of `then`,
+/// kept (`kept_chains`).
+pub fn followed_chains(first: &[Chain], then: &[Chain]) -> Result<Vec<Chain>, FactsError> {
     if first.is_empty() {
-        return then.to_vec();
+        return Ok(then.to_vec());
     }
     if then.is_empty() {
-        return first.to_vec();
+        return Ok(first.to_vec());
     }
-    let mut product = Vec::with_capacity(first.len() * then.len());
+    let mut product = chain_room(first.len().checked_mul(then.len()))?;
     let mut i = 0;
     while i < first.len() {
         let mut j = 0;
@@ -291,7 +428,7 @@ pub fn followed_chains(first: &[Chain], then: &[Chain]) -> Vec<Chain> {
         }
         i += 1;
     }
-    kept_chains(&product)
+    Ok(kept_chains(&product))
 }
 
 /// Buffer `i`'s read in `reads`, 0 past its end.
@@ -327,19 +464,26 @@ fn read_maxima(works: &[Work]) -> Vec<f64> {
     let mut out = Vec::with_capacity(len);
     let mut i = 0;
     while i < len {
-        let mut best = read_at(&works[0].device_reads, i);
-        let mut w = 1;
-        while w < works.len() {
-            let v = read_at(&works[w].device_reads, i);
-            if v > best {
-                best = v;
-            }
-            w += 1;
-        }
-        out.push(best);
+        out.push(read_maximum(works, i));
         i += 1;
     }
     out
+}
+
+/// Buffer `i`'s largest device read across `works`, the first work's where none reads more.
+fn read_maximum(works: &[Work], i: usize) -> f64 {
+    let mut best = read_at(&works[0].device_reads, i);
+    let mut w = 1;
+    while w < works.len() {
+        best = exceeding(best, read_at(&works[w].device_reads, i));
+        w += 1;
+    }
+    best
+}
+
+/// `read` where it exceeds `best`, else `best`: a NaN never exceeds, so a NaN `best` stays.
+fn exceeding(best: f64, read: f64) -> f64 {
+    if read > best { read } else { best }
 }
 
 fn repeated_reads(reads: &[f64], count: f64) -> Vec<f64> {
@@ -362,8 +506,8 @@ fn repeated_chains(chains: &[Chain], count: f64) -> Vec<Chain> {
     out
 }
 
-/// Allocation-free copyable scalar subset of `Work` used by `units_seconds_scalars` and
-/// `rime-algebra`'s zero-allocation branch-and-bound evaluators.
+/// The scalar amounts of a `Work` its units price: a copy `rime-algebra`'s branch-and-bound prices
+/// without allocating (`units_seconds_scalars`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScalarWork {
     pub flops: f64,
@@ -393,7 +537,7 @@ pub struct ScalarWork {
 }
 
 impl ScalarWork {
-    #[inline]
+    /// The instructions issued: every counted operation, less the excess a schedule hides.
     pub fn issued(&self) -> f64 {
         self.operations
             + self.conversions
@@ -452,7 +596,7 @@ impl Work {
             device_reads: by_buffer_add(&self.device_reads, &other.device_reads),
             shared_bytes: self.shared_bytes + other.shared_bytes,
             tf32_flops: self.tf32_flops + other.tf32_flops,
-            span: self.span.max(other.span),
+            span: self.span.larger(other.span),
             fp8_flops: self.fp8_flops + other.fp8_flops,
             nvfp4_flops: self.nvfp4_flops + other.nvfp4_flops,
             nvfp4_k96_flops: self.nvfp4_k96_flops + other.nvfp4_k96_flops,
@@ -475,12 +619,12 @@ impl Work {
         }
     }
 
-    pub fn add_parallel(&self, other: &Self) -> Self {
-        self.joined(other, parallel_chains(&self.chains, &other.chains))
+    pub fn add_parallel(&self, other: &Self) -> Result<Self, FactsError> {
+        Ok(self.joined(other, parallel_chains(&self.chains, &other.chains)?))
     }
 
-    pub fn then(&self, other: &Self) -> Self {
-        self.joined(other, followed_chains(&self.chains, &other.chains))
+    pub fn then(&self, other: &Self) -> Result<Self, FactsError> {
+        Ok(self.joined(other, followed_chains(&self.chains, &other.chains)?))
     }
 
     pub fn repeated(&self, count: f64) -> Self {
@@ -517,15 +661,38 @@ impl Work {
         }
     }
 
+    /// The scalar amounts its units price.
+    pub fn scalars(&self) -> ScalarWork {
+        ScalarWork {
+            flops: self.flops,
+            operations: self.operations,
+            exponentials: self.exponentials,
+            conversions: self.conversions,
+            device_bytes: self.device_bytes,
+            l2_bytes: self.l2_bytes,
+            shared_bytes: self.shared_bytes,
+            tf32_flops: self.tf32_flops,
+            fp8_flops: self.fp8_flops,
+            nvfp4_flops: self.nvfp4_flops,
+            nvfp4_k96_flops: self.nvfp4_k96_flops,
+            kernels: self.kernels,
+            kept_bytes: self.kept_bytes,
+            integer_operations: self.integer_operations,
+            integer_multiply_adds: self.integer_multiply_adds,
+            fused_multiply_adds: self.fused_multiply_adds,
+            issue_excess: self.issue_excess,
+            shuffles: self.shuffles,
+            global_reductions: self.global_reductions,
+            partial_reductions: self.partial_reductions,
+            whole_reductions: self.whole_reductions,
+            pair_reductions: self.pair_reductions,
+            bulk_reductions: self.bulk_reductions,
+            control: self.control,
+        }
+    }
+
     pub fn issued(&self) -> f64 {
-        self.operations
-            + self.conversions
-            + self.integer_operations
-            + self.integer_multiply_adds
-            + self.exponentials
-            + self.shuffles
-            + self.control
-            - self.issue_excess
+        self.scalars().issued()
     }
 
     pub fn with_scalar_field(&self, field: &str, value: f64) -> Result<Self, FactsError> {
@@ -563,44 +730,81 @@ impl Work {
         Ok(out)
     }
 
-    pub fn scaled_per_program(&self, count: f64) -> Self {
+    /// Each count raised to the other's where the other's is larger, and the other's chains run
+    /// beside these: `most_works`' fold. The device reads and issue excess are the caller's.
+    fn widened(mut self, other: &Self) -> Result<Self, FactsError> {
+        self.flops = self.flops.larger(other.flops);
+        self.operations = self.operations.larger(other.operations);
+        self.exponentials = self.exponentials.larger(other.exponentials);
+        self.conversions = self.conversions.larger(other.conversions);
+        self.device_bytes = self.device_bytes.larger(other.device_bytes);
+        self.l2_bytes = self.l2_bytes.larger(other.l2_bytes);
+        self.shared_bytes = self.shared_bytes.larger(other.shared_bytes);
+        self.tf32_flops = self.tf32_flops.larger(other.tf32_flops);
+        self.span = self.span.larger(other.span);
+        self.fp8_flops = self.fp8_flops.larger(other.fp8_flops);
+        self.nvfp4_flops = self.nvfp4_flops.larger(other.nvfp4_flops);
+        self.nvfp4_k96_flops = self.nvfp4_k96_flops.larger(other.nvfp4_k96_flops);
+        self.kernels = self.kernels.larger(other.kernels);
+        self.kept_bytes = self.kept_bytes.larger(other.kept_bytes);
+        self.integer_operations = self.integer_operations.larger(other.integer_operations);
+        self.integer_multiply_adds = self
+            .integer_multiply_adds
+            .larger(other.integer_multiply_adds);
+        self.unpriced_operations = self.unpriced_operations.larger(other.unpriced_operations);
+        self.fused_multiply_adds = self.fused_multiply_adds.larger(other.fused_multiply_adds);
+        self.shuffles = self.shuffles.larger(other.shuffles);
+        self.global_reductions = self.global_reductions.larger(other.global_reductions);
+        self.partial_reductions = self.partial_reductions.larger(other.partial_reductions);
+        self.whole_reductions = self.whole_reductions.larger(other.whole_reductions);
+        self.pair_reductions = self.pair_reductions.larger(other.pair_reductions);
+        self.quad_reductions = self.quad_reductions.larger(other.quad_reductions);
+        self.bulk_reductions = self.bulk_reductions.larger(other.bulk_reductions);
+        self.control = self.control.larger(other.control);
+        self.chains = parallel_chains(&self.chains, &other.chains)?;
+        Ok(self)
+    }
+
+    /// The work of one of `programs` programs sharing this one.
+    pub fn scaled_per_program(&self, programs: NonZeroU64) -> Self {
+        let count = Divisor::count(programs);
         Self {
-            flops: self.flops / count,
-            operations: self.operations / count,
-            exponentials: self.exponentials / count,
-            conversions: self.conversions / count,
-            device_bytes: self.device_bytes / count,
+            flops: count.quotient(self.flops),
+            operations: count.quotient(self.operations),
+            exponentials: count.quotient(self.exponentials),
+            conversions: count.quotient(self.conversions),
+            device_bytes: count.quotient(self.device_bytes),
             l2_bytes: self.l2_bytes,
             device_reads: self.device_reads.clone(),
-            shared_bytes: self.shared_bytes / count,
-            tf32_flops: self.tf32_flops / count,
+            shared_bytes: count.quotient(self.shared_bytes),
+            tf32_flops: count.quotient(self.tf32_flops),
             span: self.span,
-            fp8_flops: self.fp8_flops / count,
-            nvfp4_flops: self.nvfp4_flops / count,
-            nvfp4_k96_flops: self.nvfp4_k96_flops / count,
+            fp8_flops: count.quotient(self.fp8_flops),
+            nvfp4_flops: count.quotient(self.nvfp4_flops),
+            nvfp4_k96_flops: count.quotient(self.nvfp4_k96_flops),
             kernels: 0.0,
             kept_bytes: self.kept_bytes,
-            integer_operations: self.integer_operations / count,
-            integer_multiply_adds: self.integer_multiply_adds / count,
-            unpriced_operations: self.unpriced_operations / count,
-            fused_multiply_adds: self.fused_multiply_adds / count,
-            issue_excess: self.issue_excess / count,
-            shuffles: self.shuffles / count,
-            global_reductions: self.global_reductions / count,
-            partial_reductions: self.partial_reductions / count,
-            whole_reductions: self.whole_reductions / count,
-            pair_reductions: self.pair_reductions / count,
-            quad_reductions: self.quad_reductions / count,
-            bulk_reductions: self.bulk_reductions / count,
-            control: self.control / count,
+            integer_operations: count.quotient(self.integer_operations),
+            integer_multiply_adds: count.quotient(self.integer_multiply_adds),
+            unpriced_operations: count.quotient(self.unpriced_operations),
+            fused_multiply_adds: count.quotient(self.fused_multiply_adds),
+            issue_excess: count.quotient(self.issue_excess),
+            shuffles: count.quotient(self.shuffles),
+            global_reductions: count.quotient(self.global_reductions),
+            partial_reductions: count.quotient(self.partial_reductions),
+            whole_reductions: count.quotient(self.whole_reductions),
+            pair_reductions: count.quotient(self.pair_reductions),
+            quad_reductions: count.quotient(self.quad_reductions),
+            bulk_reductions: count.quotient(self.bulk_reductions),
+            control: count.quotient(self.control),
             chains: self.chains.clone(),
         }
     }
 }
 
-pub fn most_works(works: &[Work]) -> Work {
+pub fn most_works(works: &[Work]) -> Result<Work, FactsError> {
     if works.is_empty() {
-        return Work::default();
+        return Ok(Work::default());
     }
     let first = &works[0];
     let mut acc = Work {
@@ -614,39 +818,13 @@ pub fn most_works(works: &[Work]) -> Work {
     while next < works.len() {
         let w = &works[next];
         next += 1;
-        acc.flops = acc.flops.max(w.flops);
-        acc.operations = acc.operations.max(w.operations);
-        acc.exponentials = acc.exponentials.max(w.exponentials);
-        acc.conversions = acc.conversions.max(w.conversions);
-        acc.device_bytes = acc.device_bytes.max(w.device_bytes);
-        acc.l2_bytes = acc.l2_bytes.max(w.l2_bytes);
-        acc.shared_bytes = acc.shared_bytes.max(w.shared_bytes);
-        acc.tf32_flops = acc.tf32_flops.max(w.tf32_flops);
-        acc.span = acc.span.max(w.span);
-        acc.fp8_flops = acc.fp8_flops.max(w.fp8_flops);
-        acc.nvfp4_flops = acc.nvfp4_flops.max(w.nvfp4_flops);
-        acc.nvfp4_k96_flops = acc.nvfp4_k96_flops.max(w.nvfp4_k96_flops);
-        acc.kernels = acc.kernels.max(w.kernels);
-        acc.kept_bytes = acc.kept_bytes.max(w.kept_bytes);
-        acc.integer_operations = acc.integer_operations.max(w.integer_operations);
-        acc.integer_multiply_adds = acc.integer_multiply_adds.max(w.integer_multiply_adds);
-        acc.unpriced_operations = acc.unpriced_operations.max(w.unpriced_operations);
-        acc.fused_multiply_adds = acc.fused_multiply_adds.max(w.fused_multiply_adds);
-        acc.shuffles = acc.shuffles.max(w.shuffles);
-        acc.global_reductions = acc.global_reductions.max(w.global_reductions);
-        acc.partial_reductions = acc.partial_reductions.max(w.partial_reductions);
-        acc.whole_reductions = acc.whole_reductions.max(w.whole_reductions);
-        acc.pair_reductions = acc.pair_reductions.max(w.pair_reductions);
-        acc.quad_reductions = acc.quad_reductions.max(w.quad_reductions);
-        acc.bulk_reductions = acc.bulk_reductions.max(w.bulk_reductions);
-        acc.control = acc.control.max(w.control);
-        acc.chains = parallel_chains(&acc.chains, &w.chains);
-        max_issued = max_issued.max(w.issued());
+        acc = acc.widened(w)?;
+        max_issued = max_issued.larger(w.issued());
     }
     acc.device_reads = read_maxima(works);
     let excess = acc.issued() - max_issued;
-    acc.issue_excess = excess.max(0.0);
-    acc
+    acc.issue_excess = excess.larger(0.0);
+    Ok(acc)
 }
 
 pub fn multiplied(field: &str, flops: f64) -> Result<Work, FactsError> {
@@ -660,11 +838,13 @@ pub fn multiplied(field: &str, flops: f64) -> Result<Work, FactsError> {
     Work::default().with_scalar_field(field, flops)
 }
 
+/// An NVFP4 product's FLOPs, `2 · rows_columns · depth`, the 96-deep share apart where `wide`. The
+/// products are i128 (two i64 factors never overflow it) rounded once to f64; doubling is exact.
 pub fn nvfp4_product(rows_columns: i64, depth: i64, wide: bool) -> Work {
     let extended = if wide { (depth / 256) * 192 } else { 0 };
     Work {
-        nvfp4_flops: (2 * rows_columns * (depth - extended)) as f64,
-        nvfp4_k96_flops: (2 * rows_columns * extended) as f64,
+        nvfp4_flops: 2.0 * (rows_columns as i128 * (depth - extended) as i128) as f64,
+        nvfp4_k96_flops: 2.0 * (rows_columns as i128 * extended as i128) as f64,
         ..Work::default()
     }
 }
@@ -672,169 +852,384 @@ pub fn nvfp4_product(rows_columns: i64, depth: i64, wide: bool) -> Work {
 /// Per-second unit throughput rates for a target (either per-SM or whole-device).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rates {
-    pub tensor: Option<f64>,
-    pub tf32: Option<f64>,
-    pub eight: Option<f64>,
-    pub nvfp4: Option<f64>,
-    pub nvfp4_k96: Option<f64>,
-    pub cuda: Option<f64>,
-    pub special: Option<f64>,
-    pub shared: Option<f64>,
-    pub kept: Option<f64>,
-    pub integer: Option<f64>,
-    pub multiply_adds: Option<f64>,
-    pub device: Option<f64>,
-    pub l2: Option<f64>,
-    pub reductions: Option<f64>,
-    pub partial_reductions: f64,
-    pub whole_reductions: f64,
-    pub pair_reductions: Option<f64>,
-    pub bulk_reductions: Option<f64>,
-    pub issue: Option<f64>,
-    pub fused: Option<f64>,
+    pub tensor: Option<Rate>,
+    pub tf32: Option<Rate>,
+    pub eight: Option<Rate>,
+    pub nvfp4: Option<Rate>,
+    pub nvfp4_k96: Option<Rate>,
+    pub cuda: Option<Rate>,
+    pub special: Option<Rate>,
+    pub shared: Option<Rate>,
+    pub kept: Option<Rate>,
+    pub integer: Option<Rate>,
+    pub multiply_adds: Option<Rate>,
+    pub device: Option<Rate>,
+    pub l2: Option<Rate>,
+    pub reductions: Option<Rate>,
+    pub partial_reductions: Rate,
+    pub whole_reductions: Rate,
+    pub pair_reductions: Option<Rate>,
+    pub bulk_reductions: Option<Rate>,
+    pub issue: Option<Rate>,
+    pub fused: Option<Rate>,
 }
 
-fn nonzero_or(opt: Option<f64>, fallback: Option<f64>) -> Option<f64> {
-    match opt {
-        Some(v) if v != 0.0 => Some(v),
-        _ => fallback,
+/// A stated rate or clock: `InvalidRate` where it is not positive.
+fn stated(rate: &'static str, value: Option<f64>) -> Result<Option<Rate>, FactsError> {
+    match value {
+        None => Ok(None),
+        Some(v) => match Rate::new(v) {
+            Some(r) => Ok(Some(r)),
+            None => Err(FactsError::InvalidRate { rate }),
+        },
     }
 }
 
-/// A per-clock rate at `each` clocks a second, where both are stated.
-fn per_second(per_clock: Option<f64>, each: Option<f64>) -> Option<f64> {
-    match (per_clock, each) {
-        (Some(p), Some(e)) => Some(p * e),
-        _ => None,
+/// A stated per-clock rate at `each` clocks a second, where both are stated: `InvalidRate` where the
+/// per-clock rate is not positive, `UnrepresentableRate` where the product is no rate
+/// (`Rate::times`).
+fn per_second(
+    rate: &'static str,
+    per_clock: Option<f64>,
+    each: Option<Rate>,
+) -> Result<Option<Rate>, FactsError> {
+    match (stated(rate, per_clock)?, each) {
+        (Some(p), Some(e)) => match p.times(e) {
+            Some(r) => Ok(Some(r)),
+            None => Err(FactsError::UnrepresentableRate { rate }),
+        },
+        _ => Ok(None),
     }
 }
 
-/// The rate of the reductions a slower request path takes beside the `fast` one, where it is slower.
-fn residual(slower: Option<f64>, fast: f64, each: Option<f64>) -> Option<f64> {
-    match slower {
-        Some(s) if s != 0.0 && s < fast => per_second(Some(1.0 / (1.0 / s - 1.0 / fast)), each),
-        _ => None,
-    }
-}
-
-pub fn rates(target: &TargetSpec, device: bool) -> Rates {
-    let clock = target.loaded_clock_hz();
-    let each = if !device {
-        clock
-    } else {
-        match (clock, target.multiprocessors) {
-            (Some(c), Some(m)) if c != 0.0 => Some(c * f64::from(m.get())),
-            _ => None,
-        }
+/// The per-clock rate of the reductions a slower request path takes beside the `fast` one, where it
+/// is slower: `1 / (1/slower - 1/fast)`, as `slower / ((fast - slower) / fast)` (no product of
+/// the two to overflow), and `slower` itself where the fast path is unlimited.
+fn residual(
+    rate: &'static str,
+    slower: Option<Rate>,
+    fast: Option<Rate>,
+) -> Result<Option<Rate>, FactsError> {
+    let (Some(s), Some(f)) = (slower, fast) else {
+        return Ok(None);
     };
+    if s.get() >= f.get() {
+        return Ok(None);
+    }
+    if f.get().is_infinite() {
+        return Ok(Some(s));
+    }
+    let slack = Divisor::from(f).quotient(f.get() - s.get());
+    match Divisor::new(slack) {
+        Some(slack) => match Rate::new(slack.quotient(s.get())) {
+            Some(r) if r.get().is_finite() => Ok(Some(r)),
+            _ => Err(FactsError::UnrepresentableRate { rate }),
+        },
+        None => Err(FactsError::UnrepresentableRate { rate }),
+    }
+}
 
+/// The clocks a second `target`'s rates are per: its clock on one multiprocessor, times its
+/// multiprocessors on the whole device.
+fn clocks_each(target: &TargetSpec, device: bool) -> Result<Option<Rate>, FactsError> {
+    let clock = stated("clock", target.loaded_clock_hz())?;
+    if !device {
+        return Ok(clock);
+    }
+    match (clock, target.multiprocessors) {
+        (Some(c), Some(m)) => match c.times(Rate::count(m)) {
+            Some(r) => Ok(Some(r)),
+            None => Err(FactsError::UnrepresentableRate { rate: "device clock" }),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// The 16-bit and 8-bit tensor units' rates (`tensor_rates`).
+struct TensorRates {
+    tensor: Option<Rate>,
+    eight: Option<Rate>,
+}
+
+/// The 16-bit and 8-bit tensor rates: on the device, its stated peaks where no per-clock rate is
+/// stated; the 8-bit path the 16-bit one where none is stated.
+fn tensor_rates(
+    target: &TargetSpec,
+    device: bool,
+    each: Option<Rate>,
+) -> Result<TensorRates, FactsError> {
+    let tensor = per_second("tensor", target.tensor_rate("16bit"), each)?;
+    let eight = per_second("eight-bit tensor", target.tensor_rate("8bit"), each)?;
+    if !device {
+        return Ok(TensorRates {
+            tensor,
+            eight: eight.or(tensor),
+        });
+    }
+    let tensor = tensor.or(stated("bf16 peak", target.bf16_peak())?);
+    let eight = eight.or(stated("fp8 peak", target.fp8_peak())?);
+    Ok(TensorRates {
+        tensor,
+        eight: eight.or(tensor),
+    })
+}
+
+/// The other tensor units' rates: TF32, NVFP4 and its 96-deep products (`narrow_tensor_rates`).
+struct NarrowTensorRates {
+    tf32: Option<Rate>,
+    nvfp4: Option<Rate>,
+    nvfp4_k96: Option<Rate>,
+}
+
+fn narrow_tensor_rates(
+    target: &TargetSpec,
+    each: Option<Rate>,
+) -> Result<NarrowTensorRates, FactsError> {
+    Ok(NarrowTensorRates {
+        tf32: per_second("tf32 tensor", target.tensor_rate("tf32"), each)?,
+        nvfp4: per_second("nvfp4 tensor", target.tensor_rate("nvfp4"), each)?,
+        nvfp4_k96: per_second("nvfp4 k96 tensor", target.tensor_rate("nvfp4_k96"), each)?,
+    })
+}
+
+/// The memory rates (`memory_rates`): a TPU's vector memory keeps and stages its work; a GPU's
+/// shared memory stages a multiprocessor's, and its L2 and device memory bound the whole device's.
+struct MemoryRates {
+    kept: Option<Rate>,
+    shared: Option<Rate>,
+    device: Option<Rate>,
+    l2: Option<Rate>,
+}
+
+fn memory_rates(
+    target: &TargetSpec,
+    device: bool,
+    each: Option<Rate>,
+) -> Result<MemoryRates, FactsError> {
+    let is_tpu = target.is_tpu();
+    let vmem = stated("vmem", target.vmem_rate)?;
+    if !device {
+        let shared = if is_tpu {
+            vmem
+        } else {
+            match target.architecture().multiprocessor {
+                Some(h) => per_second("shared", Some(h.shared_bytes_per_clock as f64), each)?,
+                None => None,
+            }
+        };
+        return Ok(MemoryRates {
+            kept: Some(Rate::UNLIMITED),
+            shared,
+            device: Some(Rate::UNLIMITED),
+            l2: Some(Rate::UNLIMITED),
+        });
+    }
+    let memory = stated("memory", target.memory_rate())?;
+    if is_tpu {
+        return Ok(MemoryRates {
+            kept: vmem,
+            shared: Some(Rate::UNLIMITED),
+            device: memory,
+            l2: memory,
+        });
+    }
+    let l2 = stated("l2", target.l2_rate())?;
+    Ok(MemoryRates {
+        kept: Some(Rate::UNLIMITED),
+        shared: Some(Rate::UNLIMITED),
+        device: memory,
+        l2: Some(l2.unwrap_or(Rate::UNLIMITED)),
+    })
+}
+
+/// The reduction rates (`reduction_rates`): requests at the faster of the global and whole paths,
+/// each slower path's residual beside it (`Rate::UNLIMITED` where none).
+struct ReductionRates {
+    reductions: Option<Rate>,
+    partial: Rate,
+    whole: Rate,
+    pair: Option<Rate>,
+    bulk: Option<Rate>,
+}
+
+fn reduction_rates(target: &TargetSpec, each: Option<Rate>) -> Result<ReductionRates, FactsError> {
+    let rates = &target.architecture().rates;
+    let half = stated("global reduction requests", rates.global_reduction_requests_per_clock)?;
+    let whole = stated("whole reduction requests", rates.whole_reduction_requests_per_clock)?;
+    let fast = match (half, whole) {
+        (Some(h), Some(w)) => Some(if h.get() < w.get() { w } else { h }),
+        (h, None) => h,
+        (None, w) => w,
+    };
+    let partial = residual("partial reductions", half, fast)?;
+    let filled = residual("whole reductions", whole, fast)?;
+    Ok(ReductionRates {
+        reductions: per_second_of("reductions", fast, each)?,
+        partial: per_second_of("partial reductions", partial, each)?.unwrap_or(Rate::UNLIMITED),
+        whole: per_second_of("whole reductions", filled, each)?.unwrap_or(Rate::UNLIMITED),
+        pair: per_second(
+            "pair reduction requests",
+            rates.pair_reduction_requests_per_clock,
+            each,
+        )?,
+        bulk: per_second("bulk reductions", rates.l2_reduction_bytes_per_clock, each)?,
+    })
+}
+
+/// The vector and integer units' rates (`vector_rates`): a multiprocessor's vector lanes are its two
+/// pipes' halves, and it issues at its width.
+struct VectorRates {
+    cuda: Option<Rate>,
+    special: Option<Rate>,
+    integer: Option<Rate>,
+    multiply_adds: Option<Rate>,
+    issue: Option<Rate>,
+    fused: Option<Rate>,
+}
+
+fn vector_rates(
+    target: &TargetSpec,
+    device: bool,
+    each: Option<Rate>,
+) -> Result<VectorRates, FactsError> {
     let arch = target.architecture();
     let held = arch.multiprocessor;
-    let is_tpu = target.is_tpu();
-
-    let mut tensor = per_second(target.tensor_rate("16bit"), each);
-    let mut eight = per_second(target.tensor_rate("8bit"), each);
-    if device {
-        tensor = tensor.or(target.bf16_peak());
-        eight = eight.or(target.fp8_peak());
-    }
-    eight = nonzero_or(eight, tensor);
-
-    let kept = if device && is_tpu {
-        target.vmem_rate
-    } else {
-        Some(f64::INFINITY)
-    };
-    let staged = if is_tpu {
-        target.vmem_rate
-    } else {
-        match held {
-            Some(h) => per_second(Some(h.shared_bytes_per_clock as f64), each),
-            None => None,
-        }
-    };
-
     let vector = arch.rates.vector_per_clock;
     let lanes = match (vector, held) {
         (Some(v), Some(_)) => Some(v / 2.0),
         (v, None) => v,
         (None, Some(_)) => None,
     };
-
-    let half = arch.rates.global_reduction_requests_per_clock;
-    let whole = arch.rates.whole_reduction_requests_per_clock;
-    let fast = half.unwrap_or(0.0).max(whole.unwrap_or(0.0));
-    let partial = residual(half, fast, each);
-    let filled = residual(whole, fast, each);
-
     let issue = match held {
-        Some(h) if !device => per_second(Some(h.issue_per_clock as f64), each),
-        _ => Some(f64::INFINITY),
+        Some(h) if !device => per_second("issue", Some(h.issue_per_clock as f64), each)?,
+        _ => Some(Rate::UNLIMITED),
     };
-    let l2 = if device {
-        if is_tpu {
-            target.memory_rate()
-        } else {
-            Some(match target.l2_rate() {
-                Some(v) if v != 0.0 => v,
-                _ => f64::INFINITY,
-            })
-        }
-    } else {
-        Some(f64::INFINITY)
+    let fused = match held {
+        None => per_second("vector", vector, each)?,
+        Some(_) => Some(Rate::UNLIMITED),
     };
-
-    Rates {
-        tensor,
-        tf32: per_second(target.tensor_rate("tf32"), each),
-        eight,
-        nvfp4: per_second(target.tensor_rate("nvfp4"), each),
-        nvfp4_k96: per_second(target.tensor_rate("nvfp4_k96"), each),
-        cuda: per_second(lanes, each),
-        special: per_second(arch.rates.exponentials_per_clock, each),
-        shared: if device { Some(f64::INFINITY) } else { staged },
-        kept,
-        integer: per_second(arch.rates.integer_per_clock, each),
-        multiply_adds: per_second(arch.rates.integer_multiply_adds_per_clock, each),
-        device: if device {
-            target.memory_rate()
-        } else {
-            Some(f64::INFINITY)
-        },
-        l2,
-        reductions: per_second(if fast != 0.0 { Some(fast) } else { None }, each),
-        partial_reductions: match partial {
-            Some(v) if v != 0.0 => v,
-            _ => f64::INFINITY,
-        },
-        whole_reductions: match filled {
-            Some(v) if v != 0.0 => v,
-            _ => f64::INFINITY,
-        },
-        pair_reductions: per_second(arch.rates.pair_reduction_requests_per_clock, each),
-        bulk_reductions: per_second(arch.rates.l2_reduction_bytes_per_clock, each),
+    Ok(VectorRates {
+        cuda: per_second("vector", lanes, each)?,
+        special: per_second("exponentials", arch.rates.exponentials_per_clock, each)?,
+        integer: per_second("integer", arch.rates.integer_per_clock, each)?,
+        multiply_adds: per_second(
+            "integer multiply-adds",
+            arch.rates.integer_multiply_adds_per_clock,
+            each,
+        )?,
         issue,
-        fused: if held.is_none() {
-            per_second(vector, each)
-        } else {
-            Some(f64::INFINITY)
+        fused,
+    })
+}
+
+/// The per-second rates of `target`'s units, on one multiprocessor or the whole device: each stated
+/// fact a positive rate (`InvalidRate`), each derived rate one too (`UnrepresentableRate`), and
+/// `Rate::UNLIMITED` where a unit does not bound the work.
+fn derived_rates(target: &TargetSpec, device: bool) -> Result<Rates, FactsError> {
+    let each = clocks_each(target, device)?;
+    let tensor = tensor_rates(target, device, each)?;
+    let narrow = narrow_tensor_rates(target, each)?;
+    let memory = memory_rates(target, device, each)?;
+    let reduction = reduction_rates(target, each)?;
+    let vector = vector_rates(target, device, each)?;
+    Ok(Rates {
+        tensor: tensor.tensor,
+        tf32: narrow.tf32,
+        eight: tensor.eight,
+        nvfp4: narrow.nvfp4,
+        nvfp4_k96: narrow.nvfp4_k96,
+        cuda: vector.cuda,
+        special: vector.special,
+        shared: memory.shared,
+        kept: memory.kept,
+        integer: vector.integer,
+        multiply_adds: vector.multiply_adds,
+        device: memory.device,
+        l2: memory.l2,
+        reductions: reduction.reductions,
+        partial_reductions: reduction.partial,
+        whole_reductions: reduction.whole,
+        pair_reductions: reduction.pair,
+        bulk_reductions: reduction.bulk,
+        issue: vector.issue,
+        fused: vector.fused,
+    })
+}
+
+/// A per-clock rate already a rate, at `each` clocks a second (`per_second`).
+fn per_second_of(
+    rate: &'static str,
+    per_clock: Option<Rate>,
+    each: Option<Rate>,
+) -> Result<Option<Rate>, FactsError> {
+    match (per_clock, each) {
+        (Some(p), Some(e)) => match p.times(e) {
+            Some(r) => Ok(Some(r)),
+            None => Err(FactsError::UnrepresentableRate { rate }),
         },
+        _ => Ok(None),
     }
 }
 
-pub fn core_rates(target: &TargetSpec) -> Rates {
-    let mut at = rates(target, false);
-    if !target.is_tpu() {
-        return at;
+/// A target prepared for pricing: its facts, and the rates of its units on one multiprocessor
+/// (`rates(false)`), on the whole device (`rates(true)`) and on one of its cores (`core_rates`),
+/// derived once (`PricedTarget::new`), each a rate (`Rate`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PricedTarget {
+    spec: TargetSpec,
+    multiprocessor: Rates,
+    device: Rates,
+    core: Rates,
+}
+
+impl PricedTarget {
+    /// `spec` prepared for pricing: `InvalidRate` where a fact its rates rest on is not a positive
+    /// rate, `UnrepresentableRate` where a rate derived from them is none.
+    pub fn new(spec: TargetSpec) -> Result<Self, FactsError> {
+        let multiprocessor = derived_rates(&spec, false)?;
+        let device = derived_rates(&spec, true)?;
+        let mut core = multiprocessor;
+        if spec.is_tpu()
+            && let Some(whole) = device.device
+        {
+            core.device = match spec.multiprocessors {
+                Some(m) => match whole.shared(m) {
+                    Some(r) => Some(r),
+                    None => {
+                        return Err(FactsError::UnrepresentableRate {
+                            rate: "core memory",
+                        });
+                    }
+                },
+                None => Some(whole),
+            };
+        }
+        Ok(Self {
+            spec,
+            multiprocessor,
+            device,
+            core,
+        })
     }
-    if let Some(whole) = rates(target, true).device {
-        let sms = match target.multiprocessors {
-            Some(m) => f64::from(m.get()),
-            None => 1.0,
-        };
-        at.device = Some(whole / sms);
+
+    pub fn spec(&self) -> &TargetSpec {
+        &self.spec
     }
-    at
+
+    /// The units' rates on one multiprocessor, or on the whole device.
+    pub fn rates(&self, device: bool) -> &Rates {
+        if device {
+            &self.device
+        } else {
+            &self.multiprocessor
+        }
+    }
+
+    /// The units' rates on one of a TPU's cores (its device rate shared by them); a GPU's
+    /// multiprocessor's otherwise.
+    pub fn core_rates(&self) -> &Rates {
+        &self.core
+    }
 }
 
 /// Seconds priced on each unit (`units`).
@@ -882,145 +1277,109 @@ impl UnitSeconds {
     /// The busiest unit's seconds.
     pub fn max_unit(self) -> f64 {
         f64::NEG_INFINITY
-            .max(self.tensor)
-            .max(self.cuda)
-            .max(self.special)
-            .max(self.on_chip)
-            .max(self.device)
-            .max(self.integer)
-            .max(self.reductions)
-            .max(self.issue)
-            .max(self.unpriced)
+            .larger(self.tensor)
+            .larger(self.cuda)
+            .larger(self.special)
+            .larger(self.on_chip)
+            .larger(self.device)
+            .larger(self.integer)
+            .larger(self.reductions)
+            .larger(self.issue)
+            .larger(self.unpriced)
     }
 }
 
-/// Single-source-of-truth allocation-free `UnitSeconds` calculation over `ScalarWork` and `Rates`.
-#[inline]
-pub fn units_seconds_scalars(work: &ScalarWork, at: &Rates) -> UnitSeconds {
-    #[inline]
-    fn acc_one(sum: &mut f64, amount: f64, per_second: Option<f64>) {
-        if let Some(ps) = per_second
+/// Each unit's amounts and their rates, unit by unit (`seconds_of`'s ranges): the one table both a
+/// work's seconds and its unpriced amounts read. `quad_reductions` and `unpriced_operations` price
+/// at no rate.
+fn unit_items(
+    work: &ScalarWork,
+    quad_reductions: f64,
+    unpriced_operations: f64,
+    at: &Rates,
+) -> [(f64, Option<Rate>); 22] {
+    [
+        (work.flops, at.tensor),
+        (work.tf32_flops, at.tf32),
+        (work.fp8_flops, at.eight),
+        (work.nvfp4_flops, at.nvfp4),
+        (work.nvfp4_k96_flops, at.nvfp4_k96),
+        (work.operations + work.conversions, at.cuda),
+        (work.fused_multiply_adds, at.fused),
+        (work.integer_multiply_adds, at.multiply_adds),
+        (work.exponentials, at.special),
+        (work.shared_bytes, at.shared),
+        (work.kept_bytes, at.kept),
+        (work.device_bytes, at.device),
+        (work.l2_bytes, at.l2),
+        (work.integer_operations, at.integer),
+        (work.global_reductions, at.reductions),
+        (work.partial_reductions, Some(at.partial_reductions)),
+        (work.whole_reductions, Some(at.whole_reductions)),
+        (work.pair_reductions, at.pair_reductions),
+        (quad_reductions, None),
+        (work.bulk_reductions, at.bulk_reductions),
+        (work.issued(), at.issue),
+        (unpriced_operations, None),
+    ]
+}
+
+/// The seconds `items[from..to]` take at their rates; an item with no rate takes none.
+fn priced(items: &[(f64, Option<Rate>); 22], from: usize, to: usize) -> f64 {
+    let mut sum = 0.0;
+    let mut i = from;
+    while i < to {
+        let (amount, rate) = items[i];
+        if let Some(ps) = rate
             && amount != 0.0
         {
-            *sum += amount / ps;
+            sum += ps.per(amount);
         }
+        i += 1;
     }
-    let mut tensor = 0.0;
-    acc_one(&mut tensor, work.flops, at.tensor);
-    acc_one(&mut tensor, work.tf32_flops, at.tf32);
-    acc_one(&mut tensor, work.fp8_flops, at.eight);
-    acc_one(&mut tensor, work.nvfp4_flops, at.nvfp4);
-    acc_one(&mut tensor, work.nvfp4_k96_flops, at.nvfp4_k96);
+    sum
+}
 
-    let mut cuda = 0.0;
-    acc_one(&mut cuda, work.operations + work.conversions, at.cuda);
-    acc_one(&mut cuda, work.fused_multiply_adds, at.fused);
-    acc_one(&mut cuda, work.integer_multiply_adds, at.multiply_adds);
-
-    let mut special = 0.0;
-    acc_one(&mut special, work.exponentials, at.special);
-
-    let mut on_chip = 0.0;
-    acc_one(&mut on_chip, work.shared_bytes, at.shared);
-    acc_one(&mut on_chip, work.kept_bytes, at.kept);
-
-    let mut device = 0.0;
-    acc_one(&mut device, work.device_bytes, at.device);
-    acc_one(&mut device, work.l2_bytes, at.l2);
-
-    let mut integer = 0.0;
-    acc_one(&mut integer, work.integer_operations, at.integer);
-
-    let mut reductions = 0.0;
-    acc_one(&mut reductions, work.global_reductions, at.reductions);
-    acc_one(
-        &mut reductions,
-        work.partial_reductions,
-        Some(at.partial_reductions),
-    );
-    acc_one(
-        &mut reductions,
-        work.whole_reductions,
-        Some(at.whole_reductions),
-    );
-    acc_one(&mut reductions, work.pair_reductions, at.pair_reductions);
-    acc_one(&mut reductions, work.bulk_reductions, at.bulk_reductions);
-
-    let mut issue = 0.0;
-    acc_one(&mut issue, work.issued(), at.issue);
-
+/// Each unit's seconds over `unit_items`' table.
+fn seconds_of(items: &[(f64, Option<Rate>); 22]) -> UnitSeconds {
     UnitSeconds {
-        tensor,
-        cuda,
-        special,
-        on_chip,
-        device,
-        integer,
-        reductions,
-        issue,
-        unpriced: 0.0,
+        tensor: priced(items, 0, 5),
+        cuda: priced(items, 5, 8),
+        special: priced(items, 8, 9),
+        on_chip: priced(items, 9, 11),
+        device: priced(items, 11, 13),
+        integer: priced(items, 13, 14),
+        reductions: priced(items, 14, 20),
+        issue: priced(items, 20, 21),
+        unpriced: priced(items, 21, 22),
     }
 }
 
+/// A scalar work's seconds in each unit, without allocating (its unpriced amounts take none).
+pub fn units_seconds_scalars(work: &ScalarWork, at: &Rates) -> UnitSeconds {
+    seconds_of(&unit_items(work, 0.0, 0.0, at))
+}
+
+/// A work's seconds in each unit, and each amount its units leave unpriced (`unit_items`' order;
+/// `0.0` where priced).
 pub fn units(work: &Work, at: &Rates) -> (UnitSeconds, Vec<f64>) {
-    let sw = ScalarWork {
-        flops: work.flops,
-        operations: work.operations,
-        exponentials: work.exponentials,
-        conversions: work.conversions,
-        device_bytes: work.device_bytes,
-        l2_bytes: work.l2_bytes,
-        shared_bytes: work.shared_bytes,
-        tf32_flops: work.tf32_flops,
-        fp8_flops: work.fp8_flops,
-        nvfp4_flops: work.nvfp4_flops,
-        nvfp4_k96_flops: work.nvfp4_k96_flops,
-        kernels: work.kernels,
-        kept_bytes: work.kept_bytes,
-        integer_operations: work.integer_operations,
-        integer_multiply_adds: work.integer_multiply_adds,
-        fused_multiply_adds: work.fused_multiply_adds,
-        issue_excess: work.issue_excess,
-        shuffles: work.shuffles,
-        global_reductions: work.global_reductions,
-        partial_reductions: work.partial_reductions,
-        whole_reductions: work.whole_reductions,
-        pair_reductions: work.pair_reductions,
-        bulk_reductions: work.bulk_reductions,
-        control: work.control,
-    };
-    let on_units = units_seconds_scalars(&sw, at);
-    let mut unpriced = Vec::with_capacity(22);
-    let mut record = |amount: f64, per_second: Option<f64>| {
-        if per_second.is_some() {
-            unpriced.push(0.0);
-        } else {
-            unpriced.push(amount);
-        }
-    };
-    record(work.flops, at.tensor);
-    record(work.tf32_flops, at.tf32);
-    record(work.fp8_flops, at.eight);
-    record(work.nvfp4_flops, at.nvfp4);
-    record(work.nvfp4_k96_flops, at.nvfp4_k96);
-    record(work.operations + work.conversions, at.cuda);
-    record(work.fused_multiply_adds, at.fused);
-    record(work.integer_multiply_adds, at.multiply_adds);
-    record(work.exponentials, at.special);
-    record(work.shared_bytes, at.shared);
-    record(work.kept_bytes, at.kept);
-    record(work.device_bytes, at.device);
-    record(work.l2_bytes, at.l2);
-    record(work.integer_operations, at.integer);
-    record(work.global_reductions, at.reductions);
-    record(work.partial_reductions, Some(at.partial_reductions));
-    record(work.whole_reductions, Some(at.whole_reductions));
-    record(work.pair_reductions, at.pair_reductions);
-    record(work.quad_reductions, None);
-    record(work.bulk_reductions, at.bulk_reductions);
-    record(work.issued(), at.issue);
-    record(work.unpriced_operations, None);
-    (on_units, unpriced)
+    let items = unit_items(
+        &work.scalars(),
+        work.quad_reductions,
+        work.unpriced_operations,
+        at,
+    );
+    let mut unpriced = Vec::with_capacity(items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let (amount, rate) = items[i];
+        unpriced.push(match rate {
+            Some(_) => 0.0,
+            None => amount,
+        });
+        i += 1;
+    }
+    (seconds_of(&items), unpriced)
 }
 
 pub fn latency_bound(work: &Work, at: &Rates, target: &TargetSpec, held: f64) -> f64 {
@@ -1030,17 +1389,20 @@ pub fn latency_bound(work: &Work, at: &Rates, target: &TargetSpec, held: f64) ->
     let Some(interval) = mp.issue_interval else {
         return 0.0;
     };
-    if held <= 0.0 {
-        return 0.0;
-    }
+    // `held` warps hide the issue interval, `interval / (held / schedulers)`, as
+    // `interval * schedulers / held`: no quotient of the two to round to zero. None hold none.
+    let held = match Divisor::new(held) {
+        Some(h) if h.get().is_nan() || h.get() > 0.0 => h,
+        _ => return 0.0,
+    };
     let Some(issue_rate) = at.issue else {
         return 0.0;
     };
-    if issue_rate.is_infinite() {
+    if issue_rate.get().is_infinite() {
         return 0.0;
     }
     let schedulers = (mp.issue_per_clock as f64) / 32.0;
-    work.issued() / issue_rate * (interval / (held / schedulers)).max(1.0)
+    issue_rate.per(work.issued()) * held.quotient(interval * schedulers).larger(1.0)
 }
 
 pub fn spanned(work: &Work, latency: Option<f64>) -> (f64, f64) {
@@ -1120,10 +1482,14 @@ impl Latencies {
             + chain.reduced_store_bytes * self.per_reduced
             + chain.barriers * self.barrier
             + chain.exposed
-            + (chain.whole_copies * self.copied + chain.whole_copy_bytes * self.per_byte).max(0.0);
-        let ring = (chain.copies * self.copied + chain.copy_bytes * self.per_byte + waited)
-            / (chain.stages as f64);
-        waited.max(ring) + chain.seconds
+            + (chain.whole_copies * self.copied + chain.whole_copy_bytes * self.per_byte)
+                .larger(0.0);
+        if !chain.copied() {
+            return waited + chain.seconds;
+        }
+        let ring = Divisor::stages(chain.stages)
+            .quotient(chain.copies * self.copied + chain.copy_bytes * self.per_byte + waited);
+        waited.larger(ring) + chain.seconds
     }
 }
 
@@ -1132,7 +1498,7 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
     let mut longest = 0.0f64;
     let mut i = 0;
     while i < work.chains.len() {
-        longest = longest.max(latencies.waited(&work.chains[i]));
+        longest = longest.larger(latencies.waited(&work.chains[i]));
         i += 1;
     }
     longest
@@ -1141,7 +1507,7 @@ pub fn chained(work: &Work, target: &TargetSpec) -> f64 {
 pub fn path(work: &Work, target: &TargetSpec) -> f64 {
     spanned(work, step_latency(target, false))
         .0
-        .max(chained(work, target))
+        .larger(chained(work, target))
 }
 
 pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
@@ -1150,15 +1516,16 @@ pub fn waited_whole(work: &Work, target: &TargetSpec) -> f64 {
     let mut i = 0;
     while i < work.chains.len() {
         let chain = &work.chains[i];
-        longest = longest
-            .max(chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed);
+        longest = longest.larger(
+            chain.whole_copies * copied + chain.whole_copy_bytes * per_byte + chain.exposed,
+        );
         i += 1;
     }
     longest
 }
 
-/// Single-source-of-truth unit-seconds grouping for `(is_tpu, l2_shares_reductions)`.
-#[inline]
+/// The units' seconds as a target runs them together: a TPU's special unit on its vector unit;
+/// elsewhere, reductions on the device memory where the L2 serves them.
 pub fn grouped_for_flags(
     on_units: UnitSeconds,
     is_tpu: bool,
@@ -1193,37 +1560,41 @@ pub fn overlapped(on_units: UnitSeconds, target: &TargetSpec, waited: f64) -> f6
     if !target.is_tpu() {
         return issued.max_unit();
     }
-    issued.device = (issued.device - waited).max(0.0);
+    issued.device = (issued.device - waited).larger(0.0);
     issued.max_unit() + waited
 }
 
-pub fn core_computed(work: &Work, target: &TargetSpec) -> f64 {
-    let ran = grouped(units(work, &core_rates(target)).0, target);
-    ran.tensor.max(ran.cuda)
+pub fn core_computed(work: &Work, target: &PricedTarget) -> f64 {
+    let ran = grouped(units(work, target.core_rates()).0, target.spec());
+    ran.tensor.larger(ran.cuda)
 }
 
-pub fn copy_exposed(copied: f64, ran: f64, target: &TargetSpec) -> f64 {
-    match core_rates(target).device {
-        Some(rate) if rate != 0.0 => (copied / rate - ran).max(0.0),
-        _ => 0.0,
+pub fn copy_exposed(copied: f64, ran: f64, target: &PricedTarget) -> f64 {
+    match target.core_rates().device {
+        Some(rate) => (rate.per(copied) - ran).larger(0.0),
+        None => 0.0,
     }
 }
 
-pub fn walked(work: &Work, target: &TargetSpec) -> f64 {
-    let at = rates(target, false);
-    overlapped(units(work, &at).0, target, 0.0).max(path(work, target))
+pub fn walked(work: &Work, target: &PricedTarget) -> f64 {
+    let spec = target.spec();
+    overlapped(units(work, target.rates(false)).0, spec, 0.0).larger(path(work, spec))
 }
 
-pub fn seconds(work: &Work, target: &TargetSpec) -> f64 {
-    let launch = target.launch_seconds().unwrap_or(0.0);
-    let at = rates(target, true);
-    let worked = overlapped(units(work, &at).0, target, 0.0).max(path(work, target));
+pub fn seconds(work: &Work, target: &PricedTarget) -> f64 {
+    let spec = target.spec();
+    let launch = spec.launch_seconds().unwrap_or(0.0);
+    let worked = overlapped(units(work, target.rates(true)).0, spec, 0.0).larger(path(work, spec));
     worked + work.kernels * launch
 }
 
 /// `count`, or one where it is below one, as the nonzero count a divisor takes.
 const fn at_least_one(count: i64) -> NonZeroU64 {
-    NonZeroU64::MIN.saturating_add(if count > 1 { count.unsigned_abs() - 1 } else { 0 })
+    NonZeroU64::MIN.saturating_add(if count > 1 {
+        count.unsigned_abs() - 1
+    } else {
+        0
+    })
 }
 
 /// The programs one wave of a launch holds: `resident` programs (at least one) on each of the
@@ -1266,7 +1637,12 @@ const fn cheaper(a: (u128, u64), b: (u128, u64)) -> bool {
 
 /// The waves `count` splits of `programs` take, times each split's blocks, exactly: the price
 /// `waved_spans` minimises, `⌈programs · count / wave_size⌉ · ⌈blocks / count⌉` (`wide_product`).
-fn spans_price(blocks: u64, programs: u64, wave_size: NonZeroU64, count: NonZeroU64) -> (u128, u64) {
+fn spans_price(
+    blocks: u64,
+    programs: u64,
+    wave_size: NonZeroU64,
+    count: NonZeroU64,
+) -> (u128, u64) {
     let split = count.get() as u128;
     let waves = ceil_quotient(programs as u128 * split, wave_size.get() as u128);
     wide_product(waves, ceil_quotient(blocks as u128, split) as u64)
@@ -1310,10 +1686,10 @@ pub fn busiest_programs(programs: i64, wave_size: NonZeroU64, multiprocessors: N
 pub fn streamed(
     per_program_bytes: f64,
     busiest: i64,
-    bandwidth: f64,
+    bandwidth: Rate,
     multiprocessors: NonZeroU32,
 ) -> f64 {
-    (busiest as f64) * per_program_bytes * f64::from(multiprocessors.get()) / bandwidth
+    bandwidth.per((busiest as f64) * per_program_bytes * f64::from(multiprocessors.get()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1336,8 +1712,8 @@ impl Serial {
         if self.consumers < 3 {
             return 0.0;
         }
-        (tensor * self.ahead).min(issue) * ((self.consumers - 2) as f64)
-            / ((self.consumers - 1) as f64)
+        Divisor::count(at_least_one(self.consumers - 1))
+            .quotient((tensor * self.ahead).smaller(issue) * ((self.consumers - 2) as f64))
     }
 }
 
@@ -1366,31 +1742,32 @@ impl ResidentWave<'_> {
             (1.0 + self.share * ((held - 1) as f64)) * self.warps,
         );
         if !self.turns {
-            return ((held as f64) * self.throughput.max(bound)).max(self.lone);
+            return ((held as f64) * self.throughput.larger(bound)).larger(self.lone);
         }
         let alone = self.chain + if held == 1 { self.exposed } else { 0.0 };
-        ((held as f64) * self.taken.max(bound)).max(alone)
+        ((held as f64) * self.taken.larger(bound)).larger(alone)
     }
 }
 
 pub fn launch_seconds(
     work: &Work,
     programs: i64,
-    target: &TargetSpec,
+    priced: &PricedTarget,
     resident: i64,
     warps: f64,
     serial: Option<Serial>,
 ) -> f64 {
+    let target = priced.spec();
     let count = programs.max(1);
-    let per_program = work.scaled_per_program(count as f64);
+    let per_program = work.scaled_per_program(at_least_one(count));
     let sms = match target.multiprocessors {
         Some(m) => NonZeroU64::from(m),
         None => NonZeroU64::MIN,
     };
     let per_sm = spread(count, sms);
     let waves = spread(count, wave(target.multiprocessors, resident));
-    let at = core_rates(target);
-    let on_units = units(&per_program, &at).0;
+    let at = priced.core_rates();
+    let on_units = units(&per_program, at).0;
     let turns = serial.is_some() && target.clocks().copy.is_some();
     let exposed = if turns {
         waited_whole(&per_program, target)
@@ -1407,7 +1784,7 @@ pub fn launch_seconds(
         None => 0.0,
         Some(s) => on_units.tensor + on_units.issue - s.hidden(on_units.tensor, on_units.issue),
     };
-    let throughput = taken.max(chain);
+    let throughput = taken.larger(chain);
     let mp = target.architecture().multiprocessor;
     let share = match mp {
         Some(m) => m.resident_issue_share,
@@ -1416,14 +1793,14 @@ pub fn launch_seconds(
     let walked = path(&per_program, target);
     let lone = match mp {
         Some(m) if warps > 0.0 && warps <= (m.issue_per_clock as f64) / 32.0 => {
-            throughput.max(latency_bound(&per_program, &at, target, warps)) + walked
+            throughput.larger(latency_bound(&per_program, at, target, warps)) + walked
         }
         _ => 0.0,
     };
 
     let one_wave = ResidentWave {
         per_program: &per_program,
-        at: &at,
+        at,
         target,
         share,
         warps,
@@ -1439,11 +1816,15 @@ pub fn launch_seconds(
     let full = per_sm / chunk;
     let left = per_sm % chunk;
     let busiest = (full as f64) * one_wave.seconds(chunk)
-        + if left > 0 { one_wave.seconds(left) } else { 0.0 };
+        + if left > 0 {
+            one_wave.seconds(left)
+        } else {
+            0.0
+        };
     let wave_secs = busiest
-        .max((waves as f64) * walked)
-        .max(streamed_busiest(&per_program, count, resident, target));
-    (wave_secs + target.launch_seconds().unwrap_or(0.0)).max(seconds(work, target))
+        .larger((waves as f64) * walked)
+        .larger(streamed_busiest(&per_program, count, resident, priced));
+    (wave_secs + target.launch_seconds().unwrap_or(0.0)).larger(seconds(work, priced))
 }
 
 /// The seconds a GPU launch's busiest multiprocessor streams its programs' device bytes at its
@@ -1452,12 +1833,18 @@ pub fn launch_seconds(
 /// device's rate (a B200's decode step at 192 programs, two on some of its 148, ran 200 us, at 256
 /// 164, priced alike at the device bound); 0 where the target states no multiprocessors or device
 /// rate, or is a TPU's, whose cores' copies its programs' price holds (`overlapped`).
-fn streamed_busiest(per_program: &Work, programs: i64, resident: i64, target: &TargetSpec) -> f64 {
+fn streamed_busiest(
+    per_program: &Work,
+    programs: i64,
+    resident: i64,
+    priced: &PricedTarget,
+) -> f64 {
+    let target = priced.spec();
     if target.is_tpu() {
         return 0.0;
     }
-    match (target.multiprocessors, rates(target, true).device) {
-        (Some(sms), Some(bandwidth)) if bandwidth > 0.0 => {
+    match (target.multiprocessors, priced.rates(true).device) {
+        (Some(sms), Some(bandwidth)) => {
             let busiest = busiest_programs(programs, wave(Some(sms), resident), sms);
             streamed(per_program.device_bytes, busiest, bandwidth, sms)
         }
@@ -1468,18 +1855,17 @@ fn streamed_busiest(per_program: &Work, programs: i64, resident: i64, target: &T
 /// XLA fusion schedule (`dew.algebra.cost.Fused`).
 #[derive(Debug, Clone)]
 pub struct FusedSchedule {
-    pub facts: TargetSpec,
+    pub facts: PricedTarget,
 }
 
 impl FusedSchedule {
     pub fn pieces(&self, done: &Work) -> Vec<f64> {
-        let at = rates(&self.facts, true);
-        let fixed = self.facts.fixed_seconds().unwrap_or(0.0);
-        vec![units(done, &at).0.sum() + done.kernels * fixed]
+        let fixed = self.facts.spec().fixed_seconds().unwrap_or(0.0);
+        vec![units(done, self.facts.rates(true)).0.sum() + done.kernels * fixed]
     }
 
     pub fn spanned(&self, done: &Work) -> f64 {
-        spanned(done, step_latency(&self.facts, true)).0
+        spanned(done, step_latency(self.facts.spec(), true)).0
     }
 
     pub fn price(&self, done: &Work) -> f64 {
@@ -1487,7 +1873,7 @@ impl FusedSchedule {
         let mut price = self.spanned(done);
         let mut i = 0;
         while i < pieces.len() {
-            price = price.max(pieces[i]);
+            price = price.larger(pieces[i]);
             i += 1;
         }
         price
@@ -1498,10 +1884,9 @@ impl FusedSchedule {
     }
 
     pub fn unpriced(&self, done: &Work) -> Vec<f64> {
-        let at = rates(&self.facts, true);
-        let mut out = units(done, &at).1;
-        out.push(spanned(done, step_latency(&self.facts, true)).1);
-        out.push(if self.facts.fixed_seconds().is_none() {
+        let mut out = units(done, self.facts.rates(true)).1;
+        out.push(spanned(done, step_latency(self.facts.spec(), true)).1);
+        out.push(if self.facts.spec().fixed_seconds().is_none() {
             done.kernels
         } else {
             0.0
@@ -1513,18 +1898,17 @@ impl FusedSchedule {
 /// Template tile-walk schedule (`dew.algebra.cost.Walk`).
 #[derive(Debug, Clone)]
 pub struct WalkSchedule {
-    pub facts: TargetSpec,
+    pub facts: PricedTarget,
 }
 
 impl WalkSchedule {
     pub fn pieces(&self, done: &Work) -> Vec<f64> {
-        let at = rates(&self.facts, false);
-        let on_units = units(done, &at).0;
-        grouped(on_units, &self.facts).as_array().to_vec()
+        let on_units = units(done, self.facts.rates(false)).0;
+        grouped(on_units, self.facts.spec()).as_array().to_vec()
     }
 
     pub fn spanned(&self, done: &Work) -> f64 {
-        path(done, &self.facts)
+        path(done, self.facts.spec())
     }
 
     pub fn price(&self, done: &Work) -> f64 {
@@ -1532,14 +1916,12 @@ impl WalkSchedule {
     }
 
     pub fn tiebreak(&self, done: &Work) -> f64 {
-        let at = rates(&self.facts, false);
-        units(done, &at).0.sum()
+        units(done, self.facts.rates(false)).0.sum()
     }
 
     pub fn unpriced(&self, done: &Work) -> Vec<f64> {
-        let at = rates(&self.facts, false);
-        let mut out = units(done, &at).1;
-        out.push(spanned(done, step_latency(&self.facts, false)).1);
+        let mut out = units(done, self.facts.rates(false)).1;
+        out.push(spanned(done, step_latency(self.facts.spec(), false)).1);
         out
     }
 }
@@ -1595,12 +1977,14 @@ pub fn polynomial_form(prim_name: &str) -> Option<Work> {
             integer_operations: 2.0,
             ..Work::default()
         }),
-        "atan2" => Some(mosaic_division().add_parallel(&Work {
-            exponentials: 1.0,
-            operations: 30.0,
+        // Mosaic's division (`mosaic_division`: 1 exponential, 7 operations) beside the polynomial's
+        // 1 exponential, 30 operations and 3 integer operations; neither has chains.
+        "atan2" => Some(Work {
+            exponentials: 2.0,
+            operations: 37.0,
             integer_operations: 3.0,
             ..Work::default()
-        })),
+        }),
         _ => None,
     }
 }
@@ -1829,7 +2213,6 @@ mod tests {
     fn chain_ring_validation_and_pruning() {
         let bad = Chain {
             copies: 1.0,
-            stages: 1,
             ..Chain::default()
         };
         assert!(bad.validate().is_err());
@@ -1838,18 +2221,105 @@ mod tests {
             products: 2.0,
             columns: 128.0,
             copies: 1.0,
-            stages: 3,
+            stages: NonZeroU32::new(3).unwrap(),
             ..Chain::default()
         };
         let c2 = Chain {
             products: 1.0,
             columns: 64.0,
             copies: 1.0,
-            stages: 3,
+            stages: NonZeroU32::new(3).unwrap(),
             ..Chain::default()
         };
         assert!(c1.outlasts(&c2));
         assert_eq!(kept_chains(&[c1, c2]).len(), 1);
+    }
+
+    #[test]
+    fn every_catalog_target_prepares_for_pricing() {
+        for (generation, spec) in crate::catalog::catalog_targets() {
+            let priced = PricedTarget::new(spec);
+            assert!(priced.is_ok(), "{generation}: {priced:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_whose_clock_is_zero_prices_nothing_for_free() {
+        let mut h100 = target_by_generation("sm90").unwrap();
+        h100.clock_hz = Some(0.0);
+        h100.measured.clear();
+        assert_eq!(
+            PricedTarget::new(h100),
+            Err(FactsError::InvalidRate { rate: "clock" })
+        );
+    }
+
+    #[test]
+    fn rates_are_positive_and_unlimited_is_infinite() {
+        assert_eq!(Rate::new(0.0), None);
+        assert_eq!(Rate::new(-0.0), None);
+        assert_eq!(Rate::new(-1.0), None);
+        assert_eq!(Rate::new(f64::NAN), None);
+        assert_eq!(Rate::new(f64::INFINITY), Some(Rate::UNLIMITED));
+        // Per-clock 2^-600 at 2^-600 clocks rounds to zero: no rate, never a free price.
+        let tiny = Rate::new(2f64.powi(-600)).unwrap();
+        assert_eq!(tiny.times(tiny), None);
+        let huge = Rate::new(2f64.powi(600)).unwrap();
+        assert_eq!(huge.times(huge), None);
+        assert_eq!(huge.times(Rate::UNLIMITED), Some(Rate::UNLIMITED));
+    }
+
+    #[test]
+    fn a_slower_request_path_keeps_its_residual_rate_where_the_product_would_overflow() {
+        let slower = Rate::new(2f64.powi(600));
+        let fast = Rate::new(2f64.powi(601));
+        assert_eq!(residual("x", slower, fast), Ok(Rate::new(2f64.powi(601))));
+        assert_eq!(residual("x", slower, Some(Rate::UNLIMITED)), Ok(slower));
+        assert_eq!(residual("x", fast, slower), Ok(None));
+    }
+
+    #[test]
+    fn a_chain_list_past_one_allocation_is_an_error_not_a_panic() {
+        let most = isize::MAX as usize / size_of::<Chain>();
+        assert_eq!(
+            chain_room(Some(most + 1)),
+            Err(FactsError::UnrepresentableChains)
+        );
+        assert_eq!(chain_room(None), Err(FactsError::UnrepresentableChains));
+        assert_eq!(chain_room(Some(2)).map(|v| v.capacity() >= 2), Ok(true));
+    }
+
+    #[test]
+    fn a_wide_nvfp4_product_counts_its_flops_without_i64_overflow() {
+        let product = nvfp4_product(1 << 32, 1 << 30, false);
+        assert_eq!(product.nvfp4_flops, 2f64.powi(63));
+        assert_eq!(product.nvfp4_k96_flops, 0.0);
+    }
+
+    #[test]
+    fn a_nan_device_read_stays_the_most() {
+        let nan = Work {
+            device_reads: vec![f64::NAN],
+            ..Work::default()
+        };
+        let one = Work {
+            device_reads: vec![1.0],
+            ..Work::default()
+        };
+        assert!(most_works(&[nan, one]).unwrap().device_reads[0].is_nan());
+    }
+
+    #[test]
+    fn a_chain_without_copies_waits_its_steps_without_a_ring() {
+        let h100 = target_by_generation("sm90").unwrap();
+        let exposed = Work {
+            chains: vec![Chain {
+                exposed: 1.0,
+                ..Chain::default()
+            }],
+            ..Work::default()
+        };
+        assert_eq!(chained(&exposed, &h100), 1.0);
     }
 
     #[test]
@@ -1862,15 +2332,14 @@ mod tests {
             kernels: 1.0,
             ..Work::default()
         };
-        let r_sm = rates(&h100, false);
-        let r_dev = rates(&h100, true);
-        assert!(r_sm.tensor.unwrap() > 0.0);
-        assert!(r_dev.device.unwrap() > 0.0);
-        let s = launch_seconds(&w, 132, &h100, 1, 4.0, None);
+        let priced_h100 = PricedTarget::new(h100.clone()).unwrap();
+        let s = launch_seconds(&w, 132, &priced_h100, 1, 4.0, None);
         assert!(s > 0.0);
 
         let v5e = target_by_generation("v5e").unwrap();
-        let ws = WalkSchedule { facts: v5e };
+        let ws = WalkSchedule {
+            facts: PricedTarget::new(v5e).unwrap(),
+        };
         let tpu_w = Work {
             flops: 131072.0 * 10.0,
             operations: 1000.0,
@@ -1929,8 +2398,8 @@ mod tests {
             }],
             ..Work::default()
         };
-        let s_4w = launch_seconds(&lone_w, 132, &h100, 1, 4.0, None);
-        let s_8w = launch_seconds(&lone_w, 132, &h100, 1, 8.0, None);
+        let s_4w = launch_seconds(&lone_w, 132, &priced_h100, 1, 4.0, None);
+        let s_8w = launch_seconds(&lone_w, 132, &priced_h100, 1, 8.0, None);
         assert!(s_4w > s_8w);
     }
 }

@@ -28,14 +28,15 @@ use crate::pricing::{
     RegionPriceSpec, RegionRawWorkEvaluator, build_extract_graph_with,
     build_extract_graph_with_map, build_priced_chunk_graph, build_priced_extract_graph,
     build_priced_extract_graph_with_works, bundle_element_classes, extract_fact_tables,
-    lower_bound_margin_down, lower_div_real, raw_work_milp_level, schedule_certifiability,
-    sum_chosen_work,
+    PricingFailure, lower_bound_margin_down, lower_div_real, raw_work_milp_level,
+    schedule_certifiability, sum_chosen_work,
 };
 use crate::rules::{carry_rulesets, declare_term_language, facts_ruleset, sourced_rulesets};
 use crate::scan_rules::{
     ChunkSpec, chunk_rulesets, chunk_stateful_ruleset, declare_chunk_language,
     declare_token_language, token_affine_ruleset,
 };
+use rime_facts::FactsError;
 use rime_facts::work::{Work, step_latency};
 
 /// Canonical immutable built-in `RulesetSpec` catalogue initialized once per process (zero per-call
@@ -118,6 +119,8 @@ pub enum AlgebraError {
     ExtractionFailed(String),
     #[error("greedy extraction priced {greedy:.6e} above exact optimum {exact:.6e}")]
     GreedyDearerThanExact { greedy: f64, exact: f64 },
+    #[error(transparent)]
+    Facts(#[from] FactsError),
 }
 
 impl Saturation {
@@ -299,22 +302,30 @@ fn run_saturation_on_lease(
                 let (pre_graph, pre_root, _, pre_works) =
                     build_priced_extract_graph_with_works(&pre_ser.egraph, &pre_tables, spec, root_name)
                         .map_err(AlgebraError::ExtractionFailed)?;
-                pre_root.and_then(|r| {
-                    extract_greedy_dag_with(&pre_graph, r, |nodes| {
-                        spec.sum_nodes_to_cost(&pre_works, nodes)
-                    })
-                    .map(|res| {
-                        let (w, seq_w, main_ex, seq_ex) = sum_chosen_work(
-                            &pre_graph,
-                            &pre_works,
-                            &res.chosen_by_class,
-                            r,
-                            spec.schedule == PriceSchedule::Carry,
-                        );
-                        let cost = spec.summed_work_to_cost(&w, &seq_w, main_ex, seq_ex);
-                        (cost, w, main_ex + seq_ex)
-                    })
-                })
+                match pre_root {
+                    Some(r) => {
+                        let failed = PricingFailure::default();
+                        let greedy = extract_greedy_dag_with(&pre_graph, r, |nodes| {
+                            failed.cost(spec.sum_nodes_to_cost(&pre_works, nodes))
+                        });
+                        failed.checked()?;
+                        match greedy {
+                            Some(res) => {
+                                let (w, seq_w, main_ex, seq_ex) = sum_chosen_work(
+                                    &pre_graph,
+                                    &pre_works,
+                                    &res.chosen_by_class,
+                                    r,
+                                    spec.schedule == PriceSchedule::Carry,
+                                )?;
+                                let cost = spec.summed_work_to_cost(&w, &seq_w, main_ex, seq_ex);
+                                Some((cost, w, main_ex + seq_ex))
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -824,7 +835,8 @@ impl MilpSession {
         )
         .monotone_and_certifiable;
         let device = chunk_spec.effective_schedule() != PriceSchedule::Walk;
-        let chunk_step_lat = step_latency(&chunk_spec.target, device).filter(|&v| v > 0.0 && v.is_finite());
+        let chunk_step_lat =
+            step_latency(chunk_spec.target.spec(), device).filter(|&v| v > 0.0 && v.is_finite());
 
         // Compute per-reachable-class max own span to build exact linear critical-path span
         // variables `t_c` (`t_c >= own * y_col` and `t_c - t_ch - M * y_col >= own - M`) so Chunk
@@ -988,7 +1000,10 @@ impl MilpSession {
         } else {
             (&self.greedy_result.chosen_by_class, &self.greedy_cost)
         };
-        self.verify_returned_dag_globally_optimal(returned_choices, returned_cost, &opt_cost)
+        matches!(
+            self.verify_returned_dag_globally_optimal(returned_choices, returned_cost, &opt_cost),
+            Ok(true)
+        )
     }
 
     /// Independently certifies in pure Rust that NO feasible rooted acyclic DAG in
@@ -1002,13 +1017,13 @@ impl MilpSession {
         returned_choices: &BTreeMap<usize, usize>,
         returned_cost: &MultiLevelCost,
         opt_cost: &MultiLevelCost,
-    ) -> bool {
+    ) -> Result<bool, AlgebraError> {
         // 1. Never certify a returned DAG that is strictly dearer than a known feasible DAG!
         if returned_cost.cmp_exact(opt_cost) == std::cmp::Ordering::Greater {
-            return false;
+            return Ok(false);
         }
         if !self.can_certify_lb || !self.solver_within_tol {
-            return false;
+            return Ok(false);
         }
         // 2. Exact `O(1)` nonnegative floor or independent zero-tolerance pure-Rust B&B proof.
         const VERIFY_MAX_NODES: usize = 64;
@@ -1018,12 +1033,12 @@ impl MilpSession {
             .iter()
             .all(|lvl| lvl.valued() == 0.0);
         if let Some(ref spec) = self.region_spec {
-            let mut evaluator = RegionRawWorkEvaluator::new(spec, &self.region_works);
+            let mut evaluator = RegionRawWorkEvaluator::new(spec, &self.region_works)?;
             if evaluator.can_prune() && all_zero {
-                return true;
+                return Ok(true);
             }
             if self.extract_graph.nodes.len() > VERIFY_MAX_NODES {
-                return false;
+                return Ok(false);
             }
             let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
             chosen_nodes.sort_unstable();
@@ -1033,31 +1048,36 @@ impl MilpSession {
                 chosen_nodes,
                 total_cost: returned_cost.clone(),
             };
-            return matches!(
-                extract_exact_dag_monotone_slice(
-                    &self.extract_graph,
-                    self.root_class,
-                    VERIFY_STEP_BUDGET,
-                    evaluator.can_prune(),
-                    seed,
-                    |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
-                    |_chosen, nodes| spec.sum_nodes_to_cost(&self.region_works, nodes),
-                ),
+            let failed = PricingFailure::default();
+            let can_prune = evaluator.can_prune();
+            let solved = extract_exact_dag_monotone_slice(
+                &self.extract_graph,
+                self.root_class,
+                VERIFY_STEP_BUDGET,
+                can_prune,
+                seed,
+                |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
+                |_chosen, nodes| failed.cost(spec.sum_nodes_to_cost(&self.region_works, nodes)),
+            );
+            evaluator.failure()?;
+            failed.checked()?;
+            return Ok(matches!(
+                solved,
                 Some(ExactExtraction::Solved(ref best))
                     if best.total_cost.cmp_exact(returned_cost) != std::cmp::Ordering::Less
-            );
+            ));
         }
         if let Some(ref cspec) = self.chunk_spec {
             let mut evaluator = ChunkCriticalPathEvaluator::new(
                 &self.extract_graph,
                 cspec,
                 &self.chunk_works,
-            );
+            )?;
             if evaluator.can_prune() && all_zero {
-                return true;
+                return Ok(true);
             }
             if self.extract_graph.nodes.len() > VERIFY_MAX_NODES {
-                return false;
+                return Ok(false);
             }
             let mut chosen_nodes: Vec<usize> = returned_choices.values().copied().collect();
             chosen_nodes.sort_unstable();
@@ -1067,17 +1087,19 @@ impl MilpSession {
                 chosen_nodes,
                 total_cost: returned_cost.clone(),
             };
-            return matches!(
-                extract_exact_dag_monotone_slice(
-                    &self.extract_graph,
-                    self.root_class,
-                    VERIFY_STEP_BUDGET,
-                    evaluator.can_prune(),
-                    seed,
-                    |chosen_by_cls, nodes, len, out| {
-                        evaluator.eval_into(chosen_by_cls, &nodes[..len], self.root_class, out)
-                    },
-                    |chosen_by_cls, _nodes| {
+            let failed = PricingFailure::default();
+            let can_prune = evaluator.can_prune();
+            let solved = extract_exact_dag_monotone_slice(
+                &self.extract_graph,
+                self.root_class,
+                VERIFY_STEP_BUDGET,
+                can_prune,
+                seed,
+                |chosen_by_cls, nodes, len, out| {
+                    evaluator.eval_into(chosen_by_cls, &nodes[..len], self.root_class, out)
+                },
+                |chosen_by_cls, _nodes| {
+                    failed.cost(
                         cspec
                             .price_dag_work_and_cost(
                                 &self.extract_graph,
@@ -1085,14 +1107,19 @@ impl MilpSession {
                                 chosen_by_cls,
                                 self.root_class,
                             )
-                            .1
-                    },
-                ),
+                            .map(|(_, cost)| cost),
+                    )
+                },
+            );
+            evaluator.failure()?;
+            failed.checked()?;
+            return Ok(matches!(
+                solved,
                 Some(ExactExtraction::Solved(ref best))
                     if best.total_cost.cmp_exact(returned_cost) != std::cmp::Ordering::Less
-            );
+            ));
         }
-        false
+        Ok(false)
     }
 
     /// Returns per-level directed-downward solver lower bounds (in raw level units).
@@ -1230,7 +1257,7 @@ impl MilpSession {
         chosen_nodes.sort_unstable();
         chosen_nodes.dedup();
         if let Some(ref spec) = self.region_spec {
-            let cost = spec.sum_nodes_to_cost(&self.region_works, &chosen_nodes);
+            let cost = spec.sum_nodes_to_cost(&self.region_works, &chosen_nodes)?;
             return Ok((pruned, cost));
         }
         if let Some(ref cspec) = self.chunk_spec {
@@ -1239,7 +1266,7 @@ impl MilpSession {
                 &self.chunk_works,
                 &pruned,
                 self.root_class,
-            );
+            )?;
             return Ok((pruned, cost));
         }
         Err(AlgebraError::ExtractionFailed(
@@ -1795,10 +1822,10 @@ impl MilpSession {
                     &pruned_opt,
                     self.root_class,
                     self.carry_mode,
-                );
+                )?;
                 let exact_cost = spec.summed_work_to_cost(&w, &sw, me, se);
                 let certified_global =
-                    self.verify_returned_dag_globally_optimal(&pruned_opt, &exact_cost, &opt_cost);
+                    self.verify_returned_dag_globally_optimal(&pruned_opt, &exact_cost, &opt_cost)?;
                 if require_exact_certified && !certified_global {
                     return Err(AlgebraError::ExtractionFailed(
                         "MILP returned DAG is not exact-certified globally optimal".into(),
@@ -1833,7 +1860,7 @@ impl MilpSession {
                 &self.greedy_result.chosen_by_class,
                 &self.greedy_cost,
                 &opt_cost,
-            );
+            )?;
             if require_exact_certified && !certified_global {
                 return Err(AlgebraError::ExtractionFailed(
                     "retained greedy DAG is not exact-certified globally optimal".into(),
@@ -1863,7 +1890,7 @@ impl MilpSession {
             &self.greedy_result.chosen_by_class,
             &self.greedy_cost,
             &opt_cost,
-        );
+        )?;
         if require_exact_certified && !certified_global {
             return Err(AlgebraError::ExtractionFailed(
                 "retained chunk greedy DAG is not exact-certified globally optimal".into(),
@@ -1950,23 +1977,30 @@ pub fn extract_from_serialized(
     let serialized_classes = class_map.len();
     let root_cls = root_opt
         .ok_or_else(|| AlgebraError::ExtractionFailed("missing TermBundle root".into()))?;
+    let failed = PricingFailure::default();
     let chosen = if exact {
         let greedy_seed = extract_greedy_dag_with(&extract_graph, root_cls, |nodes| {
-            price_spec.sum_nodes_to_cost(&node_works, nodes)
-        })
-        .ok_or_else(|| AlgebraError::ExtractionFailed("greedy seed extraction returned None".into()))?;
-        let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works);
+            failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes))
+        });
+        failed.checked()?;
+        let greedy_seed = greedy_seed.ok_or_else(|| {
+            AlgebraError::ExtractionFailed("greedy seed extraction returned None".into())
+        })?;
+        let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works)?;
         let can_prune = eval.can_prune();
-        match extract_exact_dag_monotone_slice(
+        let solved = extract_exact_dag_monotone_slice(
             &extract_graph,
             root_cls,
             exact_step_budget,
             can_prune,
             greedy_seed,
             |_chosen, nodes, len, out| eval.eval_into(&nodes[..len], out),
-            |_chosen, nodes| price_spec.sum_nodes_to_cost(&node_works, nodes),
-        )
-        .ok_or_else(|| AlgebraError::ExtractionFailed("exact extraction returned None".into()))?
+            |_chosen, nodes| failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes)),
+        );
+        eval.failure()?;
+        failed.checked()?;
+        match solved
+            .ok_or_else(|| AlgebraError::ExtractionFailed("exact extraction returned None".into()))?
         {
             ExactExtraction::Solved(res) => res,
             ExactExtraction::NeedsExternalMilp {
@@ -1979,7 +2013,7 @@ pub fn extract_from_serialized(
                     &greedy_fallback.chosen_by_class,
                     root_cls,
                     carry_mode,
-                );
+                )?;
                 let greedy_cost = price_spec.summed_work_to_cost(
                     &greedy_work,
                     &greedy_seq_work,
@@ -2012,27 +2046,32 @@ pub fn extract_from_serialized(
         }
     } else {
         let greedy = extract_greedy_dag_with(&extract_graph, root_cls, |nodes| {
-            price_spec.sum_nodes_to_cost(&node_works, nodes)
-        })
-        .ok_or_else(|| AlgebraError::ExtractionFailed("greedy extraction returned None".into()))?;
+            failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes))
+        });
+        failed.checked()?;
+        let greedy = greedy
+            .ok_or_else(|| AlgebraError::ExtractionFailed("greedy extraction returned None".into()))?;
         if checked {
             // Pass the ACTUAL checked greedy candidate into the zero-allocation monotone B&B
             // evaluator so both B&B and any external MILP compare against and retain THIS candidate.
-            let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works);
+            let mut eval = RegionRawWorkEvaluator::new(price_spec, &node_works)?;
             let can_prune = eval.can_prune();
-            match extract_exact_dag_monotone_slice(
+            let solved = extract_exact_dag_monotone_slice(
                 &extract_graph,
                 root_cls,
                 exact_step_budget,
                 can_prune,
                 greedy.clone(),
                 |_chosen, nodes, len, out| eval.eval_into(&nodes[..len], out),
-                |_chosen, nodes| price_spec.sum_nodes_to_cost(&node_works, nodes),
-            )
-            .ok_or_else(|| AlgebraError::ExtractionFailed("oracle exact check returned None".into()))?
+                |_chosen, nodes| failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes)),
+            );
+            eval.failure()?;
+            failed.checked()?;
+            match solved
+                .ok_or_else(|| AlgebraError::ExtractionFailed("oracle exact check returned None".into()))?
             {
                 ExactExtraction::Solved(opt) => {
-                    let opt_cost = price_spec.sum_nodes_to_cost(&node_works, &opt.chosen_nodes);
+                    let opt_cost = price_spec.sum_nodes_to_cost(&node_works, &opt.chosen_nodes)?;
                     if greedy.total_cost.is_dearer_than(&opt_cost) {
                         return Err(AlgebraError::GreedyDearerThanExact {
                             greedy: greedy.total_cost.levels[0].valued(),
@@ -2051,7 +2090,7 @@ pub fn extract_from_serialized(
                             &greedy_fallback.chosen_by_class,
                             root_cls,
                             carry_mode,
-                        );
+                        )?;
                     let greedy_cost = price_spec.summed_work_to_cost(
                         &greedy_work,
                         &greedy_seq_work,
@@ -2091,7 +2130,7 @@ pub fn extract_from_serialized(
         &chosen.chosen_by_class,
         root_cls,
         carry_mode,
-    );
+    )?;
     let total_cost =
         price_spec.summed_work_to_cost(&total_work, &total_seq_work, main_extra, seq_extra);
     let arena = reconstruct_term_dag(&extract_graph, root_cls, &chosen)
@@ -2103,10 +2142,14 @@ pub fn extract_from_serialized(
         let (st_graph, st_root, _, st_works) =
             build_priced_extract_graph_with_works(ser_eg, tables, &stable_spec, root_name)
                 .map_err(AlgebraError::ExtractionFailed)?;
-        if let Some(st_cls) = st_root
-            && let Some(st_res) = extract_greedy_dag_with(&st_graph, st_cls, |nodes| {
-                stable_spec.sum_nodes_to_cost(&st_works, nodes)
+        let st_res = st_root.and_then(|st_cls| {
+            extract_greedy_dag_with(&st_graph, st_cls, |nodes| {
+                failed.cost(stable_spec.sum_nodes_to_cost(&st_works, nodes))
             })
+        });
+        failed.checked()?;
+        if let Some(st_cls) = st_root
+            && let Some(st_res) = st_res
             && let Some(st_arena) = reconstruct_term_dag(&st_graph, st_cls, &st_res)
         {
             Some((st_arena, st_res.total_cost))
@@ -2119,9 +2162,11 @@ pub fn extract_from_serialized(
 
     let mut variant_arenas = Vec::new();
     if max_variants > 1 {
-        for var_res in extract_multiple_with(&extract_graph, root_cls, max_variants, |nodes| {
-            price_spec.sum_nodes_to_cost(&node_works, nodes)
-        }) {
+        let variants = extract_multiple_with(&extract_graph, root_cls, max_variants, |nodes| {
+            failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes))
+        });
+        failed.checked()?;
+        for var_res in variants {
             if let Some(var_arena) = reconstruct_term_dag(&extract_graph, root_cls, &var_res) {
                 variant_arenas.push((var_arena, var_res.total_cost));
             }
@@ -2133,11 +2178,12 @@ pub fn extract_from_serialized(
         let elem_classes = bundle_element_classes(&extract_graph, root_cls);
         for elem_cls in elem_classes {
             let mut forms = Vec::new();
-            for var_res in
+            let variants =
                 extract_multiple_with(&extract_graph, elem_cls, per_root_variants, |nodes| {
-                    price_spec.sum_nodes_to_cost(&node_works, nodes)
-                })
-            {
+                    failed.cost(price_spec.sum_nodes_to_cost(&node_works, nodes))
+                });
+            failed.checked()?;
+            for var_res in variants {
                 if let Some(var_arena) = reconstruct_term_dag(&extract_graph, elem_cls, &var_res) {
                     forms.push((var_arena, var_res.total_cost));
                 }
@@ -2531,18 +2577,22 @@ pub fn derive_scan_chunk(
 
         // ONE unified dependency-aware chunk price across greedy selection, exact B&B, MILP,
         // and reported `critical_work` (longest dependency-chain span summed along DAG edges).
+        let failed = PricingFailure::default();
         let greedy = extract_greedy_dag_with_choices(&graph, root_cls, |choices, _nodes, cls| {
-            price_spec
-                .price_dag_work_and_cost(&graph, &node_works, choices, cls)
-                .1
-        })
-        .ok_or_else(|| {
+            failed.cost(
+                price_spec
+                    .price_dag_work_and_cost(&graph, &node_works, choices, cls)
+                    .map(|(_, cost)| cost),
+            )
+        });
+        failed.checked()?;
+        let greedy = greedy.ok_or_else(|| {
             AlgebraError::ExtractionFailed("Chunk greedy extraction returned None".into())
         })?;
         if checked {
-            let mut ceval = ChunkCriticalPathEvaluator::new(&graph, price_spec, &node_works);
+            let mut ceval = ChunkCriticalPathEvaluator::new(&graph, price_spec, &node_works)?;
             let can_prune = ceval.can_prune();
-            match extract_exact_dag_monotone_slice(
+            let solved = extract_exact_dag_monotone_slice(
                 &graph,
                 root_cls,
                 exact_step_budget,
@@ -2552,12 +2602,16 @@ pub fn derive_scan_chunk(
                     ceval.eval_into(chosen_by_cls, &nodes[..len], root_cls, out);
                 },
                 |chosen_by_cls, _nodes| {
-                    price_spec
-                        .price_dag_work_and_cost(&graph, &node_works, chosen_by_cls, root_cls)
-                        .1
+                    failed.cost(
+                        price_spec
+                            .price_dag_work_and_cost(&graph, &node_works, chosen_by_cls, root_cls)
+                            .map(|(_, cost)| cost),
+                    )
                 },
-            )
-            .ok_or_else(|| {
+            );
+            ceval.failure()?;
+            failed.checked()?;
+            match solved.ok_or_else(|| {
                 AlgebraError::ExtractionFailed("Chunk exact oracle returned None".into())
             })? {
                 ExactExtraction::Solved(opt) => {
@@ -2566,7 +2620,7 @@ pub fn derive_scan_chunk(
                         &node_works,
                         &opt.chosen_by_class,
                         root_cls,
-                    );
+                    )?;
                     if greedy.total_cost.is_dearer_than(&opt_cost) {
                         return Err(AlgebraError::GreedyDearerThanExact {
                             greedy: greedy.total_cost.levels[0].valued(),
@@ -2583,7 +2637,7 @@ pub fn derive_scan_chunk(
                         &node_works,
                         &greedy_fallback.chosen_by_class,
                         root_cls,
-                    );
+                    )?;
                     let session = MilpSession::new_chunk(
                         graph,
                         node_works,
@@ -2609,7 +2663,7 @@ pub fn derive_scan_chunk(
             &node_works,
             &greedy.chosen_by_class,
             root_cls,
-        );
+        )?;
         Ok(ChunkDeriveOutcome::Complete {
             report,
             arena,
@@ -3089,17 +3143,21 @@ pub fn price_traced_region(
         .map_err(AlgebraError::ExtractionFailed)?;
         let root_cls = pre_root
             .ok_or_else(|| AlgebraError::ExtractionFailed("missing TermBundle root".into()))?;
+        let failed = PricingFailure::default();
         let res = extract_greedy_dag_with(&pre_graph, root_cls, |nodes| {
-            price_spec.sum_nodes_to_cost(&pre_works, nodes)
-        })
-        .ok_or_else(|| AlgebraError::ExtractionFailed("traced region extraction returned None".into()))?;
+            failed.cost(price_spec.sum_nodes_to_cost(&pre_works, nodes))
+        });
+        failed.checked()?;
+        let res = res.ok_or_else(|| {
+            AlgebraError::ExtractionFailed("traced region extraction returned None".into())
+        })?;
         let (w, seq_w, main_ex, seq_ex) = sum_chosen_work(
             &pre_graph,
             &pre_works,
             &res.chosen_by_class,
             root_cls,
             price_spec.schedule == PriceSchedule::Carry,
-        );
+        )?;
         let cost = price_spec.summed_work_to_cost(&w, &seq_w, main_ex, seq_ex);
         Ok((cost, w))
     })();
@@ -3433,6 +3491,7 @@ mod tests {
     fn milp_session_searches_optimal_prefix_with_nogood_cut_and_enforces_contract() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
 
         // Real hardware-Work counterexample on SM90 `Walk`:
         // - Level 0 = max(cuda, special, ...) seconds; Level 1 = sum(cuda + special + ...) seconds.
@@ -3440,7 +3499,7 @@ mod tests {
         // - Candidate B: same span (exact same level-0 peak T) + smaller operations (smaller level-1 tiebreak -> true optimum!).
         // - Candidate C: slightly larger span (`*(1 + 1e-7)`, admitted under FEASIBLE_SLACK=1e-6) + 0 operations (lowest level 1!).
         // Also add Candidate D with `extra = +inf` to exercise `InfProbe` strict reply validation.
-        let target = target_by_generation("sm90").unwrap();
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
         let spec = RegionPriceSpec {
             target: target.clone(),
             schedule: PriceSchedule::Walk,
@@ -3485,9 +3544,9 @@ mod tests {
 
         // Verify the real SM90 Work ordering matches the counterexample structure:
         // level 0: A == B < C (within 1e-6); level 1: C < B < A!
-        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na]);
-        let cost_b = spec.sum_nodes_to_cost(&node_works, &[nb]);
-        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc]);
+        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na]).unwrap();
+        let cost_b = spec.sum_nodes_to_cost(&node_works, &[nb]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc]).unwrap();
         assert_eq!(cost_a.levels[0].valued(), cost_b.levels[0].valued());
         assert!(cost_c.levels[0].valued() > cost_a.levels[0].valued());
         assert!(cost_c.levels[0].valued() < cost_a.levels[0].valued() * (1.0 + FEASIBLE_SLACK));
@@ -3495,7 +3554,7 @@ mod tests {
         assert!(cost_b.levels[1].valued() < cost_a.levels[1].valued());
 
         // Empty Work table MUST be rejected (zero empty-work production alternative).
-        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns)).unwrap();
+        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns).unwrap()).unwrap();
         let base_empty = build_milp_base(&g, 0);
         assert!(
             MilpSession::new_region(
@@ -3675,13 +3734,14 @@ mod tests {
     fn chunk_selection_milp_and_reporting_use_unified_dependency_chain_span() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
 
         // Construct a Chunk e-graph comparing:
         // - Candidate 0 (root -> class 1): `ChunkPlain(ChunkSubstituted)` where EACH has `span = 2*64 = 128`,
         //   so dependency-chain span = `256` (while max individual span was falsely `128`), and low ops.
         // - Candidate 1 (root leaf): single loop with `span = 128` and slightly higher ops (still strictly
         //   latency-bound on H100 Walk schedule so total span 128 beats total span 256!).
-        let target = target_by_generation("sm90").unwrap();
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
         let cspec = ChunkPriceSpec {
             tokens: 64,
             keys: 64,
@@ -3721,13 +3781,13 @@ mod tests {
 
         // 1. Greedy with dependency-chain span MUST pick `n_single` (span 128 < span 256).
         let greedy = extract_greedy_dag_with_choices(&g, 0, |choices, _nodes, cls| {
-            cspec.price_dag_work_and_cost(&g, &cworks, choices, cls).1
+            cspec.price_dag_work_and_cost(&g, &cworks, choices, cls).unwrap().1
         })
         .unwrap();
         assert_eq!(greedy.chosen_by_class.get(&0), Some(&n_single));
 
         // 2. Zero-allocation B&B (`ChunkCriticalPathEvaluator`) MUST agree and pick `n_single`.
-        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
         let ExactExtraction::Solved(exact_res) = extract_exact_dag_monotone_slice(
             &g,
             0,
@@ -3735,14 +3795,14 @@ mod tests {
             ceval.can_prune(),
             greedy.clone(),
             |chosen_by_cls, nodes, len, out| ceval.eval_into(chosen_by_cls, &nodes[..len], 0, out),
-            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).1,
+            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).unwrap().1,
         )
         .unwrap() else {
             panic!("expected solved chunk B&B");
         };
         assert_eq!(exact_res.chosen_by_class.get(&0), Some(&n_single));
         let (rep_work, rep_cost) =
-            cspec.price_dag_work_and_cost(&g, &cworks, &exact_res.chosen_by_class, 0);
+            cspec.price_dag_work_and_cost(&g, &cworks, &exact_res.chosen_by_class, 0).unwrap();
         assert_eq!(rep_work.span, 128.0);
         assert_eq!(rep_cost, exact_res.total_cost);
 
@@ -3812,8 +3872,9 @@ mod tests {
     fn milp_session_separates_numerical_tolerance_from_exact_certification_and_greedy_flag() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
 
-        let target = target_by_generation("sm90").unwrap();
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
         let spec = RegionPriceSpec {
             target: target.clone(),
             schedule: PriceSchedule::Fused,
@@ -3840,8 +3901,8 @@ mod tests {
         let mut g = ExtractGraph::new(1, 2);
         let n_worse = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&work_worse, 0.0, false));
         let n_better = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&work_better, 0.0, false));
-        let cost_worse = spec.sum_nodes_to_cost(&node_works, &[n_worse]);
-        let cost_better = spec.sum_nodes_to_cost(&node_works, &[n_better]);
+        let cost_worse = spec.sum_nodes_to_cost(&node_works, &[n_worse]).unwrap();
+        let cost_better = spec.sum_nodes_to_cost(&node_works, &[n_better]).unwrap();
         assert_eq!(cost_better.cmp_exact(&cost_worse), std::cmp::Ordering::Less);
         assert!(!cost_worse.is_dearer_than(&cost_better));
 
@@ -3991,13 +4052,14 @@ mod tests {
     fn milp_session_carry_inf_probe_rejects_worse_prefix_without_disabling_optimal_inf_branch() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
 
         // `Carry` schedule (4 levels: `[seq0, seq1, main0, main1]`):
         // - Branch A (`na_root -> na_main`): `seq0 = T`, `seq1 = 0`, `main0 = +inf`, `main1 = 0`.
         // - Branch C (`nc_root` leaf):       `seq0 = T*(1 + 1e-7)` (admitted under level-0 slack),
         //                                    `seq1 = 0`, `main0 = 0`, `main1 = 0`.
         // Lexicographically `A < C` because level 0 of A is strictly cheaper than C!
-        let target = target_by_generation("sm90").unwrap();
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
         let spec = RegionPriceSpec {
             target,
             schedule: PriceSchedule::Carry,
@@ -4032,14 +4094,14 @@ mod tests {
             (work_a_main.clone(), false, f64::INFINITY),
         ];
 
-        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na_root, na_main]);
-        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc_root]);
+        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na_root, na_main]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc_root]).unwrap();
         assert!(cost_a.levels[0].valued() < cost_c.levels[0].valued());
         assert!(cost_c.levels[0].valued() < cost_a.levels[0].valued() * (1.0 + FEASIBLE_SLACK));
         assert!(cost_a.levels[2].valued().is_infinite());
         assert_eq!(cost_c.levels[2].valued(), 0.0);
 
-        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns)).unwrap();
+        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns).unwrap()).unwrap();
         let base = build_milp_base(&g, 0);
         let col_of = |nid: usize| base.candidate_node_ids.iter().position(|&id| id == nid).unwrap();
         let col_a_root = col_of(na_root);
@@ -4208,33 +4270,36 @@ mod tests {
     }
 
     #[test]
-    fn milp_and_bnb_verify_canonical_chain_price_for_zero_stage_outlasted_chain() {
+    fn milp_and_bnb_verify_canonical_chain_price_for_outlasted_dearer_chain() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
         use rime_facts::work::Chain;
 
-        // Exact Astra counterexample:
-        // - Leaf A: no-copy chain `(exposed=1.0, stages=0)` -> alone `chained(A) == +inf`.
-        // - Leaf B: no-copy chain `(exposed=2.0, stages=1)` -> alone `chained(B) == 2.0`.
+        // A target whose product latency is negative (`-1.0`), outside the monotone domain:
+        // - Leaf A: chain `(exposed=2.5)` -> alone `chained(A) == 2.5`.
+        // - Leaf B: chain `(exposed=2.5, products=0.5)` -> alone `chained(B) == 2.0`.
         // - In DAG `A + B`, `B.outlasts(A)` prunes `A` in canonical `parallel_chains`, so canonical
-        //   price of `A + B` is `2.0` (NOT `max(+inf, 2.0) = +inf`).
-        // - Competing leaf C: `(exposed=2.0 + 2^-24, stages=1)` -> `2.0 + 2^-24 > 2.0`.
+        //   price of `A + B` is `2.0` (NOT `max(2.5, 2.0) = 2.5`).
+        // - Competing leaf C: `(exposed=2.0 + 2^-24)` -> `2.0 + 2^-24 > 2.0`.
         // Both pure-Rust B&B and `MilpSession::finish_certified` MUST NEVER prune `A + B` or
         // falsely certify `C` (across both Region Walk and Chunk Walk schedules).
-        let target = target_by_generation("sm90").unwrap();
+        let mut facts = target_by_generation("sm90").unwrap();
+        for clocks in facts.clocked.values_mut() {
+            clocks.product = Some((-1.0, 0.0));
+        }
+        let target = PricedTarget::new(facts).unwrap();
         let chain_a = Chain {
-            exposed: 1.0,
-            stages: 0,
+            exposed: 2.5,
             ..Chain::default()
         };
         let chain_b = Chain {
-            exposed: 2.0,
-            stages: 1,
+            exposed: 2.5,
+            products: 0.5,
             ..Chain::default()
         };
         let chain_c = Chain {
             exposed: 2.0 + f64::from_bits(0x3E70_0000_0000_0000), // 2 + 2^-24
-            stages: 1,
             ..Chain::default()
         };
         assert!(chain_a.validate().is_ok());
@@ -4277,13 +4342,13 @@ mod tests {
             (work_b.clone(), false, 0.0),
         ];
 
-        let cost_ab = spec.sum_nodes_to_cost(&node_works, &[n_ab, n_a, n_b]);
-        let cost_c = spec.sum_nodes_to_cost(&node_works, &[n_c]);
+        let cost_ab = spec.sum_nodes_to_cost(&node_works, &[n_ab, n_a, n_b]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[n_c]).unwrap();
         assert_eq!(cost_ab.levels[0].valued(), 2.0);
         assert_eq!(cost_ab.cmp_exact(&cost_c), std::cmp::Ordering::Less);
 
         // RegionRawWorkEvaluator disables subset pruning and evaluates canonical `A + B == 2.0`.
-        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works);
+        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works).unwrap();
         assert!(!reg_eval.can_prune());
         let seed_c = ExtractionResult {
             chosen_by_class: BTreeMap::from([(0, n_c)]),
@@ -4297,7 +4362,7 @@ mod tests {
             reg_eval.can_prune(),
             seed_c.clone(),
             |_chosen, nodes, len, out| reg_eval.eval_into(&nodes[..len], out),
-            |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes),
+            |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes).unwrap(),
         )
         .unwrap();
         match solved_reg {
@@ -4392,7 +4457,7 @@ mod tests {
             (work_a, 0.0),
             (work_b, 0.0),
         ];
-        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
         assert!(!chunk_eval.can_prune());
         let solved_chunk = extract_exact_dag_monotone_slice(
             &g,
@@ -4401,7 +4466,7 @@ mod tests {
             chunk_eval.can_prune(),
             seed_c.clone(),
             |chosen_by_cls, nodes, len, out| chunk_eval.eval_into(chosen_by_cls, &nodes[..len], 0, out),
-            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).1,
+            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).unwrap().1,
         )
         .unwrap();
         match solved_chunk {
@@ -4442,20 +4507,20 @@ mod tests {
     }
 
     #[test]
-    fn fused_and_carry_milp_and_bnb_ignore_unpriced_zero_stage_chains() {
+    fn fused_and_carry_milp_and_bnb_ignore_unpriced_non_monotone_chains() {
         use crate::extract::build_milp_base;
         use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
         use rime_facts::work::Chain;
 
-        let target = target_by_generation("sm90").unwrap();
-        let zero_stage_chain = Chain {
-            exposed: 1.0,
-            stages: 0,
-            copies: 0.0,
-            copy_bytes: 0.0,
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        // A chain outside Walk's monotone domain (a negative exposed latency): Fused and Carry never
+        // price chains, so it must neither disable pruning nor certification.
+        let non_monotone_chain = Chain {
+            exposed: -1.0,
             ..Chain::default()
         };
-        assert!(zero_stage_chain.validate().is_ok());
+        assert!(!crate::pricing::chain_is_monotone_and_certifiable(&non_monotone_chain));
 
         let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
             let mut sol = vec![0.0; step.width];
@@ -4500,7 +4565,7 @@ mod tests {
             };
             let run_case = |with_chain: bool| -> MultiLevelCost {
                 let chains = if with_chain {
-                    vec![zero_stage_chain.clone()]
+                    vec![non_monotone_chain]
                 } else {
                     Vec::new()
                 };
@@ -4525,9 +4590,9 @@ mod tests {
                 ];
 
                 // B&B stays prunable and finds the exact optimum (`n_fast`).
-                let mut eval = RegionRawWorkEvaluator::new(&spec, &node_works);
+                let mut eval = RegionRawWorkEvaluator::new(&spec, &node_works).unwrap();
                 assert!(eval.can_prune());
-                let cost_slow = spec.sum_nodes_to_cost(&node_works, &[n_slow]);
+                let cost_slow = spec.sum_nodes_to_cost(&node_works, &[n_slow]).unwrap();
                 let seed_slow = ExtractionResult {
                     chosen_by_class: BTreeMap::from([(0, n_slow)]),
                     chosen_nodes: vec![n_slow],
@@ -4540,7 +4605,7 @@ mod tests {
                     eval.can_prune(),
                     seed_slow.clone(),
                     |_chosen, nodes, len, out| eval.eval_into(&nodes[..len], out),
-                    |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes),
+                    |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes).unwrap(),
                 )
                 .unwrap();
                 let bnb_cost = match solved {
@@ -4588,7 +4653,7 @@ mod tests {
             let chained_cost = run_case(true);
             assert_eq!(clean_cost, chained_cost);
 
-            // Chunk analogue under `Fused` and `Carry` also ignores unpriced `stages=0` chains.
+            // Chunk analogue under `Fused` and `Carry` also ignores unpriced non-monotone chains.
             let cspec = ChunkPriceSpec {
                 tokens: 64,
                 keys: 64,
@@ -4606,7 +4671,7 @@ mod tests {
             };
             let run_chunk_case = |with_chain: bool| -> MultiLevelCost {
                 let chains = if with_chain {
-                    vec![zero_stage_chain.clone()]
+                    vec![non_monotone_chain]
                 } else {
                     Vec::new()
                 };
@@ -4626,10 +4691,11 @@ mod tests {
                 let n_fast = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_fast, 0.0));
                 let _n_slow = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_slow, 0.0));
                 let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
-                let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+                let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks).unwrap();
                 assert!(ceval.can_prune());
                 let opt_cost = cspec
                     .price_dag_work_and_cost(&g, &cworks, &BTreeMap::from([(0, n_fast)]), 0)
+                    .unwrap()
                     .1;
                 let seed_fast = ExtractionResult {
                     chosen_by_class: BTreeMap::from([(0, n_fast)]),

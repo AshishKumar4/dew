@@ -499,7 +499,7 @@ pub fn operation_work_rules(
             if dt != "float32" {
                 let elems = req.in_elements.get(idx).copied().unwrap_or(0.0);
                 let conv = convert_work(dt, "float32", elems, req.forms_table);
-                acc = acc.add_parallel(&conv);
+                acc = acc.add_parallel(&conv)?;
             }
             idx += 1;
         }
@@ -541,7 +541,7 @@ pub fn operation_work_rules(
         } else {
             operated_work("div", last_dt, total_out)
         };
-        return Ok(squarings.add_parallel(&div_work));
+        return squarings.add_parallel(&div_work);
     }
 
     if matches!(req.prim_name, "erf" | "atan2")
