@@ -68,9 +68,9 @@ if [ ! -f "$kept/$extension" ]; then
         copied "$DEW_RUST_ARTIFACTS/$key/$extension" "$kept/$extension"
         exit 0
       fi
-      # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ (no -t:
-      # an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
-      rsync -rlp --checksum --delete --exclude /target/ rust/ "$home/src/rust/"
+      # The checkout's sources into the kept source directory, a file rewritten only where its bytes differ
+      # (an unchanged file keeps its time there), so cargo's fingerprints see only what changed.
+      python3 "$tools/sync_tree.py" rust "$home/src/rust" --except target
       if [ -f rust-toolchain.toml ]; then
         cp rust-toolchain.toml "$home/src/rust-toolchain.toml"
       fi
