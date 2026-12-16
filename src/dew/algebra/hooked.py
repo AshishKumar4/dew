@@ -5,16 +5,20 @@ pullback span stating its call with a hook takes the entrywise equations of its 
 fusion of its own reading dx back) as that hook, applied before the launch stores its result, each value
 they read beside dx a side of it by the dimensions of dx it spans (a broadcast's operand by its dimensions,
 any other by all of them), each value they make that the program reads stored in its own dtype; the span's
-other results as its pullback returns them. A hook the launch cannot lay keeps the program as written."""
+other results as its pullback returns them. A pullback a manual mesh's map runs on each device's rows (a
+norm's reverse under fully sharded weights, `sharding.on_shards`) takes them so too, its map's own with the
+hook, each side split as the dimensions of dx it spans are. A hook the launch cannot lay keeps the program
+as written."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from typing import NamedTuple
 
 import jax
 from jax.extend import core as jcore
+from jax.sharding import PartitionSpec
 
 from dew.algebra import forms
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, stages_bound
@@ -60,32 +64,43 @@ def written(index: Index, held: set[int], base) -> list[Written]:
 
 
 def anchored(jaxpr: jcore.Jaxpr) -> bool:
-    """Whether `jaxpr`'s body runs a pullback stating its call with a hook (`_pullback`) where the program
+    """Whether `jaxpr`'s body runs a pullback stating its call with a hook (`_reached`) where the program
     lowers as rewritten: a body the pass weighs though it binds no product (`fusion.fused_program`)."""
+    return LOWERED_AS_REWRITTEN.get() and any(_reached(equation) is not None for equation in jaxpr.eqns)
+
+
+class _Reached(NamedTuple):
+    """A pullback stating its call with a hook as an equation of a body runs it (`_reached`): the equation's
+    result that is its first, its other results in their order (`rest`), the values the equation reads
+    (`inputs`), its call with a hook (`call(chain, first, sides, outputs, *inputs, *side values)`: the
+    hook's outputs, then `rest`'s), and what keys that call beside the region's structure (`identity`)."""
+
+    first: jcore.Var
+    rest: tuple[jcore.Var, ...]
+    inputs: tuple[jcore.Var, ...]
+    call: Callable
+    identity: Hashable
+
+
+def _reached(equation: jcore.JaxprEqn) -> _Reached | None:
+    """`equation` as a pullback stating its call with a hook (`_Reached`): its span (`_spanned_pullback`), or
+    a manual mesh's map running one on each device's rows (`_mapped_pullback`: a norm's reverse,
+    `sharding.on_shards`); None otherwise."""
+    from jax._src import shard_map
+
     from dew.algebra import fusion
 
-    return LOWERED_AS_REWRITTEN.get() and any(
-        equation.primitive in fusion._RULED and _pullback(equation) is not None for equation in jaxpr.eqns)
+    if equation.primitive is shard_map.shard_map_p:
+        return _mapped_pullback(equation)
+    return _spanned_pullback(equation) if equation.primitive in fusion._RULED else None
 
 
-class _Pullback(NamedTuple):
-    """A pullback span stating its call with a hook, as an equation of a body runs it (`_pullback`): its kind,
-    the operands the equation hands it and the place of each among the arrays its span was bound over
-    (`given`: dead-code elimination drops one its body never reads, `KernelGlue.read`), the equation's result
-    that is its first (`first`), and the place among its function's results of each other result of the
-    equation (`rest`, in their order)."""
-
-    kind: KernelGlue
-    operands: tuple[jcore.Var, ...]
-    given: tuple[int, ...]
-    first: jcore.Var
-    rest: tuple[tuple[jcore.Var, int], ...]
-
-
-def _pullback(equation: jcore.JaxprEqn) -> _Pullback | None:
-    """`equation` as a pullback span stating its call with a hook (`_Pullback`): the span itself, or reached
-    through its rule's own calls (`fusion._declared_launch`), over the operands it was declared over or those
-    of them it still reads (`KernelGlue.read`), its first result among the equation's; None otherwise."""
+def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
+    """`equation` as a pullback span stating its call with a hook: the span itself, or reached through its
+    rule's own calls (`fusion._declared_launch`), over the operands it was declared over or those of them it
+    still reads (`KernelGlue.read`), its first result among the equation's, and the equation's operands its
+    pruned span no longer reads (a rule's call around it hands it them) after them, which its call reads
+    none of; None otherwise."""
     from dew.algebra import fusion
 
     found = fusion._declared_launch(equation)
@@ -107,22 +122,50 @@ def _pullback(equation: jcore.JaxprEqn) -> _Pullback | None:
     first = [var for var, place in placed if place == 0]
     if len(first) != 1:
         return None
-    return _Pullback(kind, variables, given, first[0],
-                     tuple((var, place) for var, place in placed if place != 0))
+    rest = tuple((var, place) for var, place in placed if place != 0)
+    handed = set(variables)
+    unread = tuple(dict.fromkeys(var for var in equation.invars
+                                 if isinstance(var, jcore.Var) and var not in handed))
+    call = functools.partial(_call, kind, tuple(place for _, place in rest), given, len(unread))
+    return _Reached(first[0], tuple(var for var, _ in rest), (*variables, *unread), call,
+                    ("spanned", kind.hooked, given))
+
+
+def _mapped_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
+    """A manual mesh's map (`jax.shard_map`'s equation) whose body runs one pullback stating its call with a
+    hook (`_spanned_pullback`), its first result one of the map's results and read by nothing else of the
+    body: the map's, its first the map's result of it and its call the map's own with the pullback's hook
+    (`_mapped_call`), each side split as the result's dimensions it spans are; None otherwise."""
+    from dew.algebra import fusion
+
+    body = equation.params["jaxpr"]
+    body = getattr(body, "jaxpr", body)
+    found = [(place, reached) for place, inner in enumerate(body.eqns)
+             if inner.primitive in fusion._RULED and (reached := _spanned_pullback(inner)) is not None]
+    inputs = tuple(var for var in equation.invars if isinstance(var, jcore.Var))
+    if len(found) != 1 or body.constvars or len(inputs) != len(equation.invars):
+        return None
+    ((place, inner),) = found
+    out = [index for index, var in enumerate(body.outvars) if var is inner.first]
+    if len(out) != 1 or any(inner.first in each.invars for each in body.eqns):
+        return None
+    rest = tuple(var for index, var in enumerate(equation.outvars) if index != out[0])
+    call = functools.partial(_mapped_call, equation.params, body, place, inner, out[0])
+    return _Reached(equation.outvars[out[0]], rest, inputs, call, ("mapped", inner.identity, out[0]))
 
 
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
-    """The region of the pullback at `place` (`_pullback`) and its first result's consumers (`written`):
+    """The region of the pullback at `place` (`_reached`) and its first result's consumers (`written`):
     each equation after it, entrywise, of that result's shape, reading it or a value the region made and
     otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`); None where none is."""
     jaxpr = index.jaxpr
-    pullback = _pullback(jaxpr.eqns[place])
+    pullback = _reached(jaxpr.eqns[place])
     if pullback is None:
         return None
     first = pullback.first
     shape = shape_of(first)
-    # The span's other results, which its launch makes only as it stores the hook's: none a side of it.
-    others = {var for var, _ in pullback.rest}
+    # The pullback's other results, which its launch makes only as it stores the hook's: none a side of it.
+    others = set(pullback.rest)
     made, chain, sides = {first}, [], {}
     for at in range(place + 1, len(jaxpr.eqns)):
         equation = jaxpr.eqns[at]
@@ -142,30 +185,21 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     places = (place, *chain)
     outputs = tuple(var for var in (first, *(out for at in chain for out in jaxpr.eqns[at].outvars))
                     if var in index.escaping or not index.readers.get(var, set()) <= set(places))
-    rest = tuple(var for var, _ in pullback.rest)
-    readers = [reader for var in (*outputs, *rest) for reader in index.readers.get(var, ())
+    readers = [reader for var in (*outputs, *pullback.rest) for reader in index.readers.get(var, ())
                if reader not in places]
     sided = tuple(sides.values())
-    # The equation's operands its span no longer reads (a rule's call around a pruned span hands it them):
-    # read by the region's equation, handed to its call, which reads none of them.
-    handed = set(pullback.operands)
-    unread = tuple(dict.fromkeys(var for var in jaxpr.eqns[place].invars
-                                 if isinstance(var, jcore.Var) and var not in handed))
-    inputs = (*pullback.operands, *unread, *(side.value for side in sided))
+    inputs = (*pullback.inputs, *(side.value for side in sided))
     # Written where its every input is made and before any reader of what it makes outside it.
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
-    call = functools.partial(_call, pullback.kind, tuple(jaxpr.eqns[at] for at in chain), first, sided,
-                             outputs, tuple(place for _, place in pullback.rest), pullback.given, len(unread))
+    call = functools.partial(pullback.call, tuple(jaxpr.eqns[at] for at in chain), first, sided, outputs)
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
-    # broadcast's result), each side's array and the dimensions of the result it spans, and the span's own
-    # operands' places among those it was bound over.
-    bounded = (*pullback.operands, *unread, *(side.read for side in sided))
-    key = ("hooked", pullback.kind.hooked, pullback.given,
-           tuple((forms.aval(side.value), side.dims) for side in sided),
-           index.structure(bounded, places, (*outputs, *rest)))
-    return Written(places, inputs, (*outputs, *rest), at, call, key)
+    # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
+    bounded = (*pullback.inputs, *(side.read for side in sided))
+    key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.dims) for side in sided),
+           index.structure(bounded, places, (*outputs, *pullback.rest)))
+    return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
 
 
 def _side(index: Index, var: jcore.Var, shape: tuple[int, ...]) -> _Side | None:
@@ -211,8 +245,9 @@ def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
     return equation if equation is not None and equation.primitive is primitive else None
 
 
-def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
-          outputs: Sequence[jcore.Var], kept: Sequence[int], given: Sequence[int], unread: int, *values):
+def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: int,
+          chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
+          outputs: Sequence[jcore.Var], *values):
     """The span's pullback with its hook (`KernelGlue.hooked`): the hook the chain's equations bound over a
     tile of the result rounded to its own dtype as the program stores it, and of each side spread over it
     (`fusion.stages_bound`), its outputs `outputs` in their dtypes; then the span's other kept results. Over
@@ -237,6 +272,37 @@ def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, s
                             for value, side in zip(values[len(given) + unread:], sides, strict=True)))
     hooked, layout = kind.hooked, kind.layout
     if hooked is None or layout is None:
-        raise ValueError("a hooked region's span states its call with a hook and its layout (`_pullback`)")
+        raise ValueError("a hooked region's span states its call with a hook and its layout "
+                         "(`_spanned_pullback`)")
     fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored), *arrays)
     return (*fused, *(rest[place - 1] for place in kept))
+
+
+def _mapped_call(params: Mapping, body: jcore.Jaxpr, place: int, inner: _Reached, out: int,
+                 chain: Sequence[jcore.JaxprEqn], first: jcore.Var, sides: Sequence[_Side],
+                 outputs: Sequence[jcore.Var], *values):
+    """A manual mesh's map (its equation's `params` and `body`) with the pullback at `place` of its body
+    (`inner`) called with its hook (`_Reached.call`): each device's body as written, the pullback's first
+    result (the map's at `out`) never made, its hook's outputs the map's first, split as that result is, each
+    side split as the result's dimensions it spans are; then the map's other results."""
+    spec = params["out_specs"][out]
+    entries = (*spec, *(None,) * (len(shape_of(first)) - len(spec)))
+    count = len(body.invars)
+
+    def local(*arrays):
+        values = dict(zip(body.invars, arrays[:count], strict=True))
+        stages_bound(body.eqns[:place], values)
+        made = inner.call(chain, first, sides, outputs, *(values[var] for var in inner.inputs),
+                          *arrays[count:])
+        values.update(zip(inner.rest, made[len(outputs):], strict=True))
+        stages_bound(body.eqns[place + 1:], values)
+        kept = (var for index, var in enumerate(body.outvars) if index != out)
+        return (*made[:len(outputs)],
+                *(var.val if isinstance(var, jcore.Literal) else values[var] for var in kept))
+
+    others = tuple(each for index, each in enumerate(params["out_specs"]) if index != out)
+    split = tuple(PartitionSpec(*(entries[dim] for dim in side.dims)) for side in sides)
+    mapped = jax.shard_map(local, mesh=params["mesh"], check_vma=params["check_vma"],
+                           axis_names=set(params["newly_manual_axes"]),
+                           in_specs=(*params["in_specs"], *split), out_specs=(spec,) * len(outputs) + others)
+    return mapped(*values)
