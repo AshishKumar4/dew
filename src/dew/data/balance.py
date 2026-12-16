@@ -235,16 +235,25 @@ class Delivered[Item](IndexedRows[Item]):
     def __init__(self, rows: pygrain.MapDataset, order: pygrain.MapDataset, size: int):
         super().__init__([rows, order])
         self._rows, self._order, self._size = rows, order, size
-        length = len(rows)
-        # An order that never ends holds whole batches alone; one that ends, each delivered batch's rows.
-        self._slots = None if length == sys.maxsize else Ranges(tuple(
-            min(size, length - int(order[slot]) * size) for slot in range(len(order))))
+
+    @functools.cached_property
+    def _slots(self) -> Ranges | None:
+        """Each delivered batch's rows where a short last batch can be delivered anywhere, read as the order
+        is first asked; None where every batch is whole (an order of whole batches, or one that never ends)."""
+        length = len(self._rows)
+        if length == sys.maxsize or not length % self._size:
+            return None
+        return Ranges(tuple(min(self._size, length - int(self._order[slot]) * self._size)
+                            for slot in range(len(self._order))))
 
     def __len__(self) -> int:
-        return len(self._rows) if self._slots is None else len(self._slots)
+        if self._slots is not None:
+            return len(self._slots)
+        return sys.maxsize if len(self._rows) == sys.maxsize else len(self._order) * self._size
 
     def record(self, index: int) -> Item | None:
-        slot, place = divmod(index, self._size) if self._slots is None else self._slots.locate(index)
+        slots = self._slots
+        slot, place = divmod(index, self._size) if slots is None else slots.locate(index)
         return self._rows[int(self._order[slot]) * self._size + place]
 
 
