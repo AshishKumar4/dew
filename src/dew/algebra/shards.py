@@ -44,7 +44,7 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     launch reads them whole already), where its rows are contracted (a kernel gradient's, whose sums a split
     leaves partial) or grouped (group sizes counted over every device's rows), for a narrowed read (its own
     call), and where a value of it is held reduced or neither its rows' (led by them, or laid onto them by a
-    reshape of its own, `_rowed`) nor rowless (a scalar's or a column's)."""
+    reshape of its own, `_rowed`) nor rowless (a scalar's or a column's), its matrix none laid so."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
     from dew.nn.kernels.projections import rows_split
     from dew.nn.sharding import automatic_axes, shard_shapes
@@ -70,6 +70,8 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
         return None
     devices = rows[0] // first.shape[0]
     rowed = _rowed(jaxpr, region, rows)
+    if rowed is None or matrix in rowed:
+        return None
     whole = []
     for place, var in enumerate(region.inputs):
         shape = shape_of(var)
@@ -83,13 +85,17 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     return Shards(spec, tuple(whole), first.shape[0] * math.prod(rows[1:]))
 
 
-def _rowed(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> set[jcore.Var]:
-    """The inputs of `region` a reshape of it lays onto its rows (a term `[R * N]` read as `[*rows, N]`):
-    split along their first axis as the rows are, their row-major order the rows' (`of`)."""
+def _rowed(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> set[jcore.Var] | None:
+    """The inputs of `region` a reshape of it lays onto its rows in their own row-major order (a term
+    `[R * N]` read as `[*rows, N]`): split along their first axis as the rows are (`of`); None where a
+    reshape onto them permutes its operand first (`dimensions`), whose rows no split of its first axis
+    holds."""
     laid = set()
     for place in region.replayed:
         equation = jaxpr.eqns[place]
         if equation.primitive is jax.lax.reshape_p and shape_of(equation.outvars[0])[:len(rows)] == rows:
+            if equation.params.get("dimensions") is not None:
+                return None
             laid.update(var for var in equation.invars if isinstance(var, jcore.Var))
     return laid & set(region.inputs)
 
