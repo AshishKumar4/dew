@@ -131,13 +131,16 @@ class Unselected(ValueError):
 def selected(mode: str, shape: str, arm: str | None) -> list[tuple[str, tuple[str, ...]]]:
     """The shapes `mode` runs for `--shape shape` and `--arm arm`, each beside the arms it runs there: its
     `ARMS` that are the mode's (`MODE_ARMS`), `arm` alone where one is named. Every shape for 'all', each
-    listing none of them left out; a named shape listing none (`jax --shape mamba3-siso --arm hand`), an
-    unknown shape, or torch mode without an arm, which names one, refused (`Unselected`), naming the valid
-    choices, before anything is imported or allocated: such a command ran nothing and exited 0."""
+    listing none of them left out; a command that runs none refused (`Unselected`), naming the valid
+    choices, before anything is imported or allocated: an unknown shape, torch mode without an arm, which
+    names one, an arm of the other mode (`jax --arm fla`, `torch --arm xla`), and a shape listing none of the
+    mode's arms or not the one named (`jax --shape mamba3-siso --arm hand`). Each ran nothing and exited 0."""
     if shape != 'all' and shape not in SHAPES:
         raise Unselected(f"no shape {shape!r}: one of {sorted(SHAPES)} or 'all'")
     if mode == 'torch' and arm is None:
         raise Unselected(f"torch mode names its arm: one of {list(TORCH_ARMS)}")
+    if arm is not None and arm not in MODE_ARMS[mode]:
+        raise Unselected(f"{mode} mode runs no arm {arm!r}: its arms are {list(MODE_ARMS[mode])}")
     runs = []
     for name in sorted(SHAPES) if shape == 'all' else [shape]:
         valid = tuple(each for each in ARMS[SHAPES[name].kind] if each in MODE_ARMS[mode])
@@ -145,6 +148,8 @@ def selected(mode: str, shape: str, arm: str | None) -> list[tuple[str, tuple[st
             runs.append((name, arms))
         elif shape != 'all':
             raise Unselected(f"{mode} mode runs no arm {arm!r} on {name}: its arms there are {list(valid)}")
+    if not runs:
+        raise Unselected(f"{mode} mode runs no arm {arm!r} on any shape")
     return runs
 
 

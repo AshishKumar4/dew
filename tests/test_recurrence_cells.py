@@ -384,9 +384,10 @@ def test_an_interpreted_checked_maps_call_refuses_the_template_named():
 
 def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it_draws(monkeypatch, capsys):
     """tools/benchmark_recurrence.py's commands that name no run (`selected`): JAX mode's `hand` on Mamba-3,
-    which has no kernel of its own beside the template, torch mode's `mamba_ssm` on it, and torch mode naming
-    no arm, each refused naming the valid choices before an operand is drawn (row 17189: each ran nothing and
-    exited 0); 'all' still runs each shape whose arms list the one named, the rest left out."""
+    which has no kernel of its own beside the template, torch mode's `mamba_ssm` on it, torch mode naming
+    no arm, and an arm of the other mode over every shape (`jax --arm fla`, `torch --arm xla`), each refused
+    naming the valid choices before an operand is drawn (rows 17189, 17201: each ran nothing and exited 0);
+    'all' still runs each shape whose arms list the one named, the rest left out."""
     bench = load("benchmark_recurrence")
 
     def drawn(shape):
@@ -395,7 +396,9 @@ def test_a_scoreboard_command_naming_an_arm_its_shape_lacks_is_refused_before_it
     monkeypatch.setattr(bench, "operands", drawn)
     for argv, named in ((["jax", "--shape", "mamba3-siso", "--arm", "hand"], "['template', 'mosaic', 'xla']"),
                         (["torch", "--shape", "mamba3-siso", "--arm", "mamba_ssm"], "its arms there are []"),
-                        (["torch", "--shape", "mamba3-siso"], "['fla', 'flashqla', 'mamba_ssm']")):
+                        (["torch", "--shape", "mamba3-siso"], "['fla', 'flashqla', 'mamba_ssm']"),
+                        (["jax", "--arm", "fla"], "'template', 'mosaic', 'hand', 'xla', 'native'"),
+                        (["torch", "--arm", "xla"], "['fla', 'flashqla', 'mamba_ssm']")):
         with pytest.raises(SystemExit) as ended:
             bench.main(argv)
         assert ended.value.code == 2, argv
