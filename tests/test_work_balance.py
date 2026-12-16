@@ -714,6 +714,28 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
         assert [sorted(step) for step in indices(fresh, 3)] == whole[1:]
 
 
+def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
+    """A ramped balanced read of 20 rows read once, restarted at the run's step 1 (`RampedStream.restarted`):
+    its read reopens at its first row, so the run delivers every one of its 20 rows once past the 4 records
+    it stood at, in whole steps, and ends there (`RampedStream.order_end`, row 17318: the order's 20 were
+    counted from the run's record 0, its last step dropped short and 8 of its rows never delivered)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(5).integers(1, 9, 20)
+    data = compile(Memory(rows(20, lengths)).batch(8, balance=WorkBalance(steps=1)), read="indexed",
+                   loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+    with contextlib.closing(train(DataPartition())) as stream:
+        stream.set_state(stream.restarted(1))
+        batches = list(stream)
+    delivered = [index for batch in batches
+                 for index, real in zip(np.asarray(batch["index"]).tolist(), np.broadcast_to(
+                     np.asarray(batch.get(VALID_ROWS, True)), np.shape(batch["index"])).tolist(), strict=True)
+                 if real]
+    assert sorted(delivered) == list(range(20)), delivered
+
+
 @pytest.mark.parametrize("phased", [False, True], ids=["one order", "phases"])
 def test_a_ramped_balanced_read_refusing_a_position_reads_on_as_it_stood(phased):
     """A ramped balanced read three steps in, asked to restore a position whose plan reads by another rule
