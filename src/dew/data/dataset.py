@@ -1731,12 +1731,12 @@ class PhasedStream(Cursored):
         if len(before) < phase:
             raise ValueError(f"phase {phase} opens where the phases before it end, which the run has not "
                              "reached")
-        start = before[-1] if before else 0
-        dealt = stages_from(self._ramp, start + shifts.get(phase, 0)) if self._ramp else ()
+        dealt = stages_from(self._ramp, self._start(phase, ends) + shifts.get(phase, 0)) if self._ramp else ()
         return self._open[phase](before, dealt, tuple(shifts.get(index, 0) for index in range(phase)))
 
-    def _start(self, phase: int) -> int:
-        start = self._ends[phase - 1] if phase else 0
+    def _start(self, phase: int, ends: Sequence[int | None] | None = None) -> int:
+        """The record phase `phase` starts at, where the phases end at `ends` (this run's)."""
+        start = (self._ends if ends is None else ends)[phase - 1] if phase else 0
         if start is None:
             raise ValueError(f"phase {phase} starts where the run has not reached")
         return start
@@ -1876,8 +1876,7 @@ class PhasedStream(Cursored):
                                         "the run has read cannot change under it")
         for index in range(len(ends)):
             end = saved.completed[index][1] if index < len(saved.completed) else None
-            start = ends[index - 1] if index else 0
-            if end is not None and start is not None and end < start:
+            if end is not None and end < self._start(index, ends):
                 raise ValueError(f"phase {index} cannot end at record {end}, before it starts")
             ends[index] = end
         return ends
@@ -1902,10 +1901,9 @@ class PhasedStream(Cursored):
                 if index >= len(self._open) or (plan is not None and not isinstance(plan, Mapping)):
                     raise _position.PlanChanged(("phases",), "a saved phase is not part of this run")
                 end = saved.completed[index][1] if index < len(saved.completed) else saved.records
-                start = ends[index - 1] if index else 0
                 order = saved.completed[index][0] if index < len(saved.completed) else saved.order
                 stream(index).set_state(_position.encode(_position.Global(
-                    records=end - (start or 0) - shifts.get(index, 0), order=order, plan=plan)))
+                    records=end - self._start(index, ends) - shifts.get(index, 0), order=order, plan=plan)))
         planless = saved.plan is None
         for index, (order, end) in enumerate(saved.completed):
             if (index >= len(ends) or ends[index] != end
