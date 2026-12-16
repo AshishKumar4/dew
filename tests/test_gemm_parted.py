@@ -207,6 +207,51 @@ def test_a_parted_kernel_gradient_stored_through_an_epilogue_of_its_extent_holds
                         truth_fn=functools.partial(plain, wide=jnp.float64))
 
 
+GATHERED = {"one bank": (8, (8,), True), "ragged banks": (200, SIZES, False)}
+"""Each gathered parted product's tokens, its banks' rows (their sum the rows gathered) and whether its
+table is a permutation (else drawn with repeats, some tokens read twice)."""
+
+
+@INTERPRETS
+@pytest.mark.parametrize("kernel", ["mosaic", "xla"])
+@pytest.mark.parametrize("gpu", ["sm90", "sm100"])
+@pytest.mark.parametrize("shape", list(GATHERED))
+def test_a_parted_product_of_gathered_rows_holds_check_1(shape, gpu, kernel):
+    """`gemm.gemm` of a parted prologue over rows a table gathers (row 17035): an expert projection over a
+    token stream's four ranges summed, each gathered row its token's in every range. Value and every
+    gradient (the tokens', the banks') on par with the tokens gathered, their ranges summed and multiplied
+    (check 1) against float64, on an sm90's and an sm100's launches interpreted and on XLA's program: 8 rows
+    of 4 by 128 a permutation gathers into one bank's 8 (`[1, 128, 256]`), and 256 rows of 200 tokens into
+    ragged banks, some tokens read twice."""
+    tokens, banks, permuted = GATHERED[shape]
+    sizes, width = jnp.asarray(banks, jnp.int32), 256 if len(banks) == 1 else WIDTH
+    rows = sum(banks)
+
+    def draw(seed):
+        rng = np.random.default_rng([seed, 17035])
+        table = rng.permutation(rows) if permuted else rng.integers(0, tokens, rows)
+        return (jnp.asarray(rng.normal(size=(tokens, 4 * DEPTH)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(len(banks), DEPTH, width)) / np.sqrt(4 * DEPTH), jnp.bfloat16),
+                jnp.asarray(table, jnp.int32), jnp.asarray(rng.normal(size=(rows, width)), jnp.bfloat16))
+
+    def dew(x, w, table, cotangent):
+        def product(x, w):
+            return gemm.gemm(x, w, sizes, gather=table, prologue=Hook(Parted(stream_sum, 4), ()),
+                             out_dtype=x.dtype, interpret_on_cpu=True)
+
+        with generation.chosen(grouped_matmul=kernel):
+            y, pull = jax.vjp(product, x, w)
+            return (y, *pull(cotangent))
+
+    def plain(x, w, table, cotangent, wide=jnp.float32):
+        y, pull = jax.vjp(lambda x, w: _summed_product(x[table], w, sizes=sizes, parts=4, wide=wide), x, w)
+        return (y, *pull(cotangent))
+
+    with generation.assumed(gpu):
+        assert_as_exact(dew, jax.jit(plain), draw, f"a parted product of gathered rows: {shape} on {kernel}",
+                        seeds=SEEDS, truth_fn=functools.partial(plain, wide=jnp.float64))
+
+
 @pytest.mark.parametrize("gradient", [False, True])
 def test_a_parted_products_case_is_its_formed_rows_products(gradient):
     """The grouped selector reads a product (or kernel gradient) of rows in four column ranges as the one

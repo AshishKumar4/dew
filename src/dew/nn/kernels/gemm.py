@@ -174,7 +174,9 @@ def gemm(lhs: jax.Array, rhs: jax.Array | NvFp4 | TernaryWeights | Bf16Window,
     7131). `beside` puts matrices of the same groups and depth side by side in a launch, each with its own
     output and kernel gradient; the input gradient sums in one accumulator (row 6794). `selected` runs the
     route the caller found (`side_by_side`); `summed_as`, the dtypes its products sum as (a fused stage's).
-    A `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed)."""
+    A `hooks.Parted` prologue reads `lhs`'s column ranges, each where it lies (a model's streams summed);
+    over gathered rows, the same token's in every range, its operand formed by XLA from them and multiplied
+    (`_parted_gathered`, row 17035)."""
     refused = ((transpose_rhs, prologue.fn, prologue.sides, paired, prologue_meaning, out_dtypes, applied,
                 beside, selected, summed_as) if isinstance(rhs, PACKED_FORMATS) else ())
     rhs = _window_served(lhs, rhs, compute, precision, out_dtypes or (out_dtype,), (*refused, gather, layer))
@@ -662,6 +664,17 @@ def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Ar
     return (sums if epilogue is None else epilogue(sums)).astype(dtype)
 
 
+def _parted_gathered(prologue: Parted, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes):
+    """A `Parted` prologue's operand over rows a table gathers (`gemm`'s `gather`, row 17035), formed by XLA:
+    the gathered rows' ranges through the prologue, rounded to `lhs`'s dtype as a launch's stage holds it
+    (one fusion reading each range once and writing one range's width, where gathering the rows whole first
+    writes every range), its sides read at the rows (`sides.rows`). A launch reads rows in ranges where they
+    lie alone (`hooks.launch_parts`): a gathered call's product is its formed operand's."""
+    (rows,) = _gathered((lhs,), (table,))
+    sides = hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, rows.shape[0])
+    return prologue(rows, *sides).astype(lhs.dtype)
+
+
 def _gathered(operands: tuple, tables: tuple) -> tuple:
     """Each of `operands`' rows at its table's entries (`_gemm_t`'s `gather`; None, the operand as it is), by
     XLA."""
@@ -678,6 +691,12 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
+    if isinstance(prologue, Parted) and gather is not None and gather[0] is not None:
+        # The rows gathered (row 17035): its operand formed apart (`_parted_gathered`), the rows' table spent.
+        formed = _parted_gathered(prologue, lhs, gather[0], prologue_arrays, prologue_axes, group_sizes)
+        return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype, precision=precision,
+                       interpret_on_cpu=interpret_on_cpu,
+                       gather=None if gather[1] is None else (None, gather[1]), epilogue=epilogue)
     dense = group_sizes is None
     compute = jnp.promote_types(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
@@ -688,7 +707,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
-        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, tabled or None)
+        fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
         sides, axes, broadcast = hook_sides.launchable(ops, along)
         # The rows widen to the product's dtype after the prologue, which reads and rounds them in their own
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
@@ -1725,6 +1744,14 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts
 
+    if isinstance(prologue, Parted) and gather is not None:
+        # The rows gathered (row 17035): its operand formed apart (`_parted_gathered`), the table spent.
+        formed = _parted_gathered(prologue, lhs, gather, prologue_arrays, prologue_axes, group_sizes)
+        return _gemm(formed, rhs, group_sizes, None, (), (), epilogue, epilogue_arrays, epilogue_axes, dtypes,
+                     several=several, transpose_rhs=transpose_rhs, interpret_on_cpu=interpret_on_cpu,
+                     precision=precision, dense=dense, paired=paired, first=first, scatter=scatter,
+                     summed_as=summed_as, joined=joined, beside=beside, chained=chained, selected=selected,
+                     visible_epilogue=visible_epilogue)
     held = _held(group_sizes)
 
     def kernel(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather, scatter,
@@ -1824,7 +1851,7 @@ def _gemm_call(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, 
     (`product.declared`'s)."""
     from dew.nn.kernels import grouped_matmul
 
-    prologue, *launched, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, gather)
+    prologue, *launched, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     before_sides, before_axes, before_broadcast = hook_sides.launchable(*launched)
     after_sides, after_axes, after_broadcast = hook_sides.launchable(epilogue_arrays, epilogue_axes)
     # Matrices side by side state one dtype, each one's output's (`gmm_call`'s `beside`); an epilogue stating

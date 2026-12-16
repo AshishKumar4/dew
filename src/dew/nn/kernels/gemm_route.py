@@ -17,7 +17,7 @@ from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
+from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, Parted, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision
@@ -223,9 +223,11 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
+    if isinstance(prologue, Parted) and (options['gather'] or (None,))[0] is not None:
+        # Gathered rows in ranges: their operand formed apart, as `_gemm_t` forms it (`_parted_gathered`).
+        return False
     # A parted prologue's rows' further ranges its first sides (`launch_parts`), as `_gemm_t` launches it.
-    tabled = any(table is not None for table in options['gather'] or ())
-    fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, tabled or None)
+    fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes)
     sides, axes, broadcast = hook_sides.launchable(ops, along)
     kernels, cases = [], []
     for hooks, after in ((NO_HOOKS, ()),

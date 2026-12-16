@@ -104,15 +104,14 @@ class Parted:
         return self.fn(*jnp.split(rows, self.parts, axis=-1), *sides)
 
 
-def launch_parts(prologue, rows, sides: tuple, axes_of: tuple, gather=None) -> tuple:
+def launch_parts(prologue, rows, sides: tuple, axes_of: tuple) -> tuple:
     """A launch's prologue, side operands, their axes and its rows' column ranges (`Hooks.ranges`) from a
     call's: a `Parted` prologue's tile function, its rows' further ranges its first side operands (`rows`
     itself, the array the launch reads, at `('rows', 'depth')`, each read at its range by the launch), of
-    rows read where they lie (no `gather` table); any other prologue's as given, one range."""
+    rows read where they lie (gathered ones' operand formed apart, `gemm._gemm`, `gemm._gemm_t`); any other
+    prologue's as given, one range."""
     if not isinstance(prologue, Parted):
         return prologue, tuple(sides), tuple(axes_of), 1
-    if gather is not None:
-        raise ValueError("rows in column ranges are read where they lie: a launch gathers none")
     further = prologue.parts - 1
     return (prologue.fn, ((rows,) * further) + tuple(sides), (('rows', 'depth'),) * further + tuple(axes_of),
             prologue.parts)
