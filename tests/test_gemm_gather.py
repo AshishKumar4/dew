@@ -555,6 +555,31 @@ def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
     _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
 
 
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_scattered_down_projection_takes_one_ctas_tile_its_stores_write():
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`) on a B200: a pair's
+    stores write no scattered rows (`mosaic_gpu._tables_refused`), so its derivation never takes a pair's
+    tile (`pair_refuses`' scattered rows) but one CTA's, which compiles within its resources; a pair's tile
+    raised as its launch built."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, rows = jnp.bfloat16, 8, 512, 2048, 8192
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def down(x, w, slots):
+        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(down, *shapes)
+    launch = next(each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm))
+    tile = launch.config
+    assert isinstance(tile, tiling.Tiles) and tile.family != "tcgen05.pair", tile
+    _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection", tile)])
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read

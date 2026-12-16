@@ -1485,7 +1485,8 @@ def pair_refuses(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, ex
     the pair's (`_gmm_views`: a paired product's second matrix too, its accumulators beside the first's in
     tensor memory; `_tgmm_scheduled`) or a product's gathered rows each CTA's own (`gathered.Committed`'s
     `paired`), so none of `parts` (a prologue, a kernel gradient's gathered steps: each CTA's columns of a
-    step's rows, which no partitioned gather splits), no scales `scaled`
+    step's rows, which no partitioned gather splits; scattered rows, which a pair's stores take none of,
+    `_tables_refused`), no scales `scaled`
     names (a packed matrix's, step scales, a kernel gradient's block scales: a product's block scales the
     pair streams, `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
     family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares nothing,
@@ -1503,7 +1504,7 @@ def _pair_refused(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, e
     if pair_refuses(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums, scaled=scaled,
                     parts=parts, rewritten=rewritten):
         raise ValueError(f"a pair's product is a pair's tile's, of no prologue, transposed rows, gathered "
-                         f"steps, scales, exact sums, split or rewritten stage, not {tiles}")
+                         f"steps, scattered rows, scales, exact sums, split or rewritten stage, not {tiles}")
 
 
 def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dtype, columns: int,
@@ -1526,7 +1527,7 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
                                       gathered=gather is not None, scattered=scatter is not None))
     # A pair takes an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
     _pair_refused(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums,
-                  scaled=scales is not None or step_scales is not None, parts=(prologue,))
+                  scaled=scales is not None or step_scales is not None, parts=(prologue, scatter))
     _tables_refused(gather, scatter, tiles, family, dense=dense, transpose_lhs=transpose_lhs)
 
 

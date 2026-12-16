@@ -116,6 +116,11 @@ class Committed(Ring):
     def issued_by(self, index: int, count: int) -> "Committed":
         return dataclasses.replace(self, share=(index, count))
 
+    def initialized(self) -> None:
+        # A pair's barriers published to the cluster before its other CTA's gathers reach them.
+        initialized = Initialized(self.stages, cluster=self.paired)
+        plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(initialized)(self.full)
+
     def started(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
         """Where it reads a step's entries ahead (`ahead`), a tile's first step's own fill of them issued
         (`Started`): every ring's before the load warp's one drain (`drained`) and any ring's gathers
@@ -202,11 +207,15 @@ class Initialized:
     """`Ring.initialized`'s body (`plgpu.inline_mgpu`'s): a ring's `stages` load mbarriers (shared `uint64`),
     each initialized to `arrivals` arrivals a phase by one thread of the block, the block meeting after so
     none is waited on or arrived at first. One a phase: the producer warpgroup's once its cp.async copies are
-    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). Fields
-    read by the synchronization checker (tests/ring_protocol.py)."""
+    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). A pair's
+    (`cluster`, `Committed.paired`): the other CTA's partitioned gathers complete at the leader's barriers,
+    so their initialization is released to the cluster (`fence.mbarrier_init.release.cluster`) and both CTAs
+    meet at the cluster's barrier before either copies, as Mosaic GPU publishes its own barriers before a
+    kernel's body. Fields read by the synchronization checker (tests/ring_protocol.py)."""
 
     stages: int
     arrivals: int = 1
+    cluster: bool = False
 
     def __call__(self, ctx, barriers) -> None:
         del ctx
@@ -216,7 +225,13 @@ class Initialized:
         for stage in range(self.stages):
             mgpu_nvvm.mbarrier_init(mgpu_utils.getelementptr(base, [stage], i64),
                                     mgpu_utils.c(self.arrivals, i32), predicate=predicate)
-        mgpu_gpu.barrier()
+        if not self.cluster:
+            mgpu_gpu.barrier()
+            return
+        void = mgpu_ir.Type.parse("!llvm.void")
+        for ptx in ("fence.mbarrier_init.release.cluster;", "barrier.cluster.arrive.relaxed.aligned;",
+                    "barrier.cluster.wait.aligned;"):
+            mgpu_llvm.inline_asm(void, [], ptx, "", has_side_effects=True)
 
 
 @dataclasses.dataclass(frozen=True)
