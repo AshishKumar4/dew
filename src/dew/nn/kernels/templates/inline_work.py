@@ -579,8 +579,9 @@ class _Lanes:
 
     def computes_data(self, op) -> bool:
         """Whether `op` computes on runtime data (`data`), alike on its lanes or apart: data's arithmetic is
-        the kernel's own wherever its result goes, a uniform word's (`relative` holds it at a zero offset, as
-        it would an address's uniform term) too. An index's or an address's, which no data decides, is free."""
+        the kernel's own wherever its result goes, a uniform word's (`relative` holds it at a zero offset,
+        as it would an address's uniform term) too. An index's or an address's, which no data decides, is
+        free."""
         return any(operand in self.data for operand in op.operands)
 
 
