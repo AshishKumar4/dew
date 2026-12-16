@@ -212,18 +212,19 @@ def declared(tree: ast.Module, found: dict[str, tuple[str, dict[str, int], int]]
         target.id for target in node.targets if isinstance(target, ast.Name)] == [CHECK1_SHARDS]), None)
     if literal is None:
         return
+    # A literal the evaluator refuses (a call: ValueError; an unhashable key: TypeError) is the source's own.
     try:
         entries = ast.literal_eval(literal.value)
-    except ValueError:
+    except (ValueError, TypeError):
         entries = None
     if not isinstance(entries, dict):
         raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: a literal dict the plan reads from the "
                           "source, {\"test[id]\": {\"seeds\": S, \"per_task\": P}}")
     for site, counts in entries.items():
-        test, _, rest = site.partition("[")
-        if not (isinstance(counts, dict) and set(counts) == {"seeds", "per_task"} and test.startswith("test")
-                and rest.endswith("]") and PARAM_ID.fullmatch(rest[:-1]) and site not in found
-                and all(type(count) is int and count > 0 for count in counts.values())):
+        test, _, rest = str(site).partition("[")
+        if not (isinstance(site, str) and isinstance(counts, dict) and set(counts) == {"seeds", "per_task"}
+                and test.startswith("test") and rest.endswith("]") and PARAM_ID.fullmatch(rest[:-1])
+                and site not in found and all(type(count) is int and count > 0 for count in counts.values())):
             raise Unplannable(f"{CHECK1_SHARDS}, line {literal.lineno}: {site!r} is no `test[id]` of an id "
                               "of letters, digits, _ and - with seeds and per_task alone, each above zero")
         found[site] = ("check1_shards", counts, literal.lineno)
