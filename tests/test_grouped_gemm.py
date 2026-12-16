@@ -942,6 +942,38 @@ def test_a_pullback_run_outside_its_named_scope_keeps_its_named_route():
     assert taken == ["xla"], taken
 
 
+@pytest.mark.mesh(devices=2)
+def test_a_pullbacks_rows_split_across_devices_take_the_rows_launch_each_shard_its_own():
+    """Row 16796: the prologue pullback's rows launch (`pulled.launched`) on two devices whose Explicit mesh
+    splits its operands' rows: each shard pulls back its own rows (`sharding.on_shards`, the grouped row mask
+    split with them), every cotangent bitwise one device's and placed as its operand is; operands placed
+    apart (the cotangent split, the rows whole) leave the pullback to XLA (None)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.templates.gemm import pulled
+
+    draw = np.random.default_rng(16799)
+    d, gate, up = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(3))
+    sizes = jnp.asarray([5, 6, 3], jnp.int32)  # two rows past the routed ones
+
+    def pulled_back(d, gate, up):
+        return pulled.launched(gated_hook("swiglu"), jnp.bfloat16, d, gate, (up,), sizes)
+
+    with generation.assumed("sm90", interpreted=True):
+        alone = jax.jit(pulled_back)(d, gate, up)
+        mesh = Mesh(np.asarray(jax.devices()[:2]), ("tp",), axis_types=(AxisType.Explicit,))
+        rows = NamedSharding(mesh, PartitionSpec("tp", None))
+        with jax.set_mesh(mesh):
+            split = [jax.device_put(each, rows) for each in (d, gate, up)]
+            together = jax.jit(pulled_back)(*split)
+            apart = jax.eval_shape(pulled_back, split[0], gate, up)
+    assert apart is None
+    for got, want in zip(together, alone, strict=True):
+        assert got.sharding.spec == rows.spec, got.sharding
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():
     """A gated experts layer's grouped launches on a B300, forward and gradient, state their hooks as values
     (`activations.gated_hook` and `rounded_gated`, `gemm._prologue_pulled`'s `PulledPrologue`,
