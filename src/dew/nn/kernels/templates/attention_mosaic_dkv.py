@@ -1538,11 +1538,14 @@ def walked_group(family: mosaic.Family, group: int, kinds: tuple, programs: int,
     in its registers) or its products are placed on a role keys first (`placed.Tcgen05KeysFirst`, summed in
     its tensor memory), stored once a key head, where each head's fp32 copy, summed by XLA past the launch,
     read and wrote the group's (an H100's width-128 GQA step at H32/KV8, B2 S8192: 1.07 GB a layer), and
-    its key heads' `programs` alone fill the GPU's multiprocessors."""
+    its key heads' `programs` alone fill the GPU's multiprocessors, a pair's each of its cluster's CTAs (a
+    B200's width-128 call at H32/KV8, B1 S4096: 128 pairs, 256 CTAs on its 148, which its count of pairs
+    alone left apart)."""
     target = generation.gpu_target()
     fed = fused and family.budgets_registers and split_queries(family)
     keyed = isinstance(family, placed.Tcgen05KeysFirst)
-    takes = (fed or keyed) and Kind.KEY not in kinds and programs >= (target.multiprocessors or 0)
+    ctas = programs * (family.cluster if family.pairs_product else 1)
+    takes = (fed or keyed) and Kind.KEY not in kinds and ctas >= (target.multiprocessors or 0)
     return group if group > 1 and takes else 1
 
 

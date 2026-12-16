@@ -6,7 +6,7 @@ forward, peak, prologue, and backward consumer register counts (`forward_registe
 import collections
 import dataclasses
 import functools
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import jax
@@ -562,6 +562,11 @@ def _dq_control(family: mosaic.Family) -> int:
     if family.operands_in_registers or scopes_products(family):
         return 0
     return 2 * resources.CONTROL_REGISTERS
+
+
+def over_cap(launches: Iterable[tuple[BackwardTiles, int, resources.RegisterModel]]) -> bool:
+    """Whether a launch of `launches` (`MosaicBackward._launch_models`) holds more than its model's cap."""
+    return any(registers > model.cap(1) for _, registers, model in launches)
 
 
 def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int, value_width: int, dtype, *,
