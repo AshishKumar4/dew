@@ -26,11 +26,15 @@ if TYPE_CHECKING:
 
 class Shards(NamedTuple):
     """How a region runs on each device's rows (`of`): its flattened rows' split (`spec`), the places among
-    its inputs each device reads whole (`whole`: its matrix, a column's or a scalar side), and its flattened
-    rows' extent on one device (`local`)."""
+    its inputs each device reads whole (`whole`: its matrix, a column's or a scalar side), the axes its
+    product holds its rows in (`rows`), the inputs it reads along them (`along`, `fusion.along_rows`), and
+    its flattened rows' extent on one device (`local`): its replay's plan there (`fusion._Laid`), whether
+    its rows are held in one axis or several."""
 
     spec: jax.sharding.PartitionSpec
     whole: tuple[int, ...]
+    rows: tuple[int, ...]
+    along: frozenset[jcore.Var]
     local: int
 
 
@@ -40,18 +44,18 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
     matrix's gradient on each device before pooling them, where the program as written pools them first)
     and an axis the context does not hold manual splits its product's rows along their first axis alone
     (`projections.rows_split`: the layout's batch axes, or an Explicit placement, on the mesh its values
-    are typed on, `forms.meshed`) while its replay lays them flat (`fusion._Laid`); None where none does (a
-    launch reads them whole already), where its rows are contracted (a kernel gradient's, whose sums a split
-    leaves partial) or grouped (group sizes counted over every device's rows), for a narrowed read (its own
-    call), and where a value of it is held reduced or laid flat though no row axes lead it, its matrix none
-    laid onto its rows."""
-    from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    are typed on, `forms.meshed`), whether they are held in one axis or several (`fusion._Laid`), each input
+    by how the region reads it (`fusion.along_rows`); None where none does (a launch reads them whole
+    already), where its rows are contracted (a kernel gradient's, whose sums a split leaves partial) or
+    grouped (group sizes counted over every device's rows), for a narrowed read (its own call), and where a
+    value of it is held reduced or read along the rows though no row axes lead it, its matrix none laid
+    onto its rows."""
+    from dew.algebra.fusion import LOWERED_AS_REWRITTEN, along_rows
     from dew.nn.kernels.projections import rows_split
     from dew.nn.sharding import automatic_axes, shard_shapes
 
     form = region.form
-    if (not LOWERED_AS_REWRITTEN.get() or form.transpose_lhs or form.grouped or region.narrowed is not None
-            or region.laid is None):
+    if not LOWERED_AS_REWRITTEN.get() or form.transpose_lhs or form.grouped or region.narrowed is not None:
         return None
     with forms.meshed((*region.inputs, *region.outputs)):
         if not automatic_axes():
@@ -70,11 +74,12 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
         return None
     devices = rows[0] // first.shape[0]
     rowed = _rowed(jaxpr, region, rows)
-    if rowed is None or matrix in rowed:
+    along = along_rows(jaxpr, region, rows)
+    if rowed is None or along is None or matrix in rowed:
         return None
-    # Each input by how the replay reads it (`fusion._Laid`): laid flat, led by every row axis, or laid onto
-    # the rows by a reshape of its own (`_rowed`), split as the rows are; any other read as written (the
-    # matrix, a scalar, a column's vector a broadcast spreads over the rows), whole on every device,
+    # Each input by how the region reads it (`fusion.along_rows`): along the rows, led by every row axis,
+    # or laid onto them by a reshape of its own (`_rowed`), split as the rows are; any other read as written
+    # (the matrix, a scalar, a column's vector a broadcast spreads over the rows), whole on every device,
     # whatever its extents (a column bias as wide as a row axis is long).
     whole = []
     for place, var in enumerate(region.inputs):
@@ -82,12 +87,12 @@ def of(jaxpr: jcore.Jaxpr, region: Region) -> Shards | None:
         if var in rowed:
             if shape[0] % devices:
                 return None
-        elif var in region.laid.flat:
+        elif var in along:
             if shape[:len(rows)] != rows:
                 return None
         else:
             whole.append(place)
-    return Shards(spec, tuple(whole), first.shape[0] * math.prod(rows[1:]))
+    return Shards(spec, tuple(whole), rows, along, first.shape[0] * math.prod(rows[1:]))
 
 
 def _rowed(jaxpr: jcore.Jaxpr, region: Region, rows: tuple[int, ...]) -> set[jcore.Var] | None:
