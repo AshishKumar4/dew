@@ -1711,10 +1711,12 @@ def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints
     assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
 
 
+@pytest.mark.parametrize("rung", ["minimal", "full"])
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
+def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads, rung):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
-    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`):
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
+    the full rung's empty one among them (row 17128):
     every pass's run is one span (`spanned.spanned_run`), a first pass's and a plain loop's among them, whose
     reverse recomputes each sub-block and differentiates it at once, so the step computes the products a
     step under no rung computes, one forward of every pass's layers fewer than under the list alone, whose
@@ -1724,7 +1726,7 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.programs import equations
 
-    listed = REMAT_POLICIES["minimal"]
+    listed = REMAT_POLICIES[rung]
 
     def products(rung) -> int:
         params, loss = _spanned_step(rung, reads=reads, remat=True)
@@ -1734,6 +1736,48 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
                           products(None))
     assert local == none < alone, (alone, local, none)
+
+
+@pytest.mark.parametrize("watcher", ["an interceptor", "a watch"])
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loops_spans_meet_what_names_their_layers_by_path(reads, watcher):
+    """A training forward of a loop whose passes are recomputed (`Loop.remat`), each pass's run one span
+    (`spanned.spanned_run`), whose layers a caller's Flax method interceptor takes by their feed-forwards'
+    paths (doubling each's output), or a watch names by path (`inspection.watching`): the forward is the
+    one its passes' scans run where a caller's capture keeps them in the decoder's scope (an `intermediates`
+    collection open), every feed-forward the interceptor's, or every one the watch reports. The spans
+    applied each layer as a model of its own, at paths no interceptor of the caller's named, and the watch's
+    reports went missing (row 17115)."""
+    from dew.nn.inspection import INSPECTED, watching
+
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
+    ids = tokens(jax.random.key(3), length=8)
+    variables = model.init(jax.random.key(0), ids)
+
+    def doubled(call, args, kwargs, context):
+        out = call(*args, **kwargs)
+        path = context.module.path
+        return out * 2 if context.method_name == "__call__" and path[1:] and path[-1] == "mlp" else out
+
+    def forward(*collections):
+        if watcher == "a watch":
+            with watching(("layers_*/mlp",)):
+                return model.apply(variables, ids, train=True, mutable=[INSPECTED, *collections])
+        with nn.intercept_methods(doubled):
+            return model.apply(variables, ids, train=True, mutable=list(collections))
+
+    (spanned, sown), (scanned, held) = forward(), forward("intermediates")
+    if watcher == "a watch":
+        reported = {jax.tree_util.keystr(path)
+                    for path, _ in jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED, {}))}
+        kept = {jax.tree_util.keystr(path)
+                for path, _ in jax.tree_util.tree_leaves_with_path(held.get(INSPECTED, {}))}
+        assert reported == kept and kept, (reported, kept)
+    else:
+        assert not np.allclose(scanned, model.apply(variables, ids, train=True), atol=1e-3)
+    np.testing.assert_allclose(spanned, scanned, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])

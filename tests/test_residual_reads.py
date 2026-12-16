@@ -393,24 +393,53 @@ def test_a_bf16_reads_launch_hands_on_its_stream_in_the_streams_dtype(block, lay
     assert not wide, wide
 
 
-@pytest.mark.parametrize("steps", [2, 3], ids=["one later pass alone", "later passes one scan"])
-def test_a_watched_read_site_reports_its_read(steps):
+WATCHED_READS = {"one later pass alone": (2, False, None), "later passes one scan": (3, False, None),
+                 "a feed-forward's read, one later pass": (2, True, None),
+                 "a feed-forward's read under its layers' checkpoint": (3, True, "full")}
+
+
+@pytest.mark.parametrize("case", list(WATCHED_READS))
+def test_a_watched_read_site_reports_its_read(case):
     """A residual-read loop's read sites watched by name (`inspection.watching`, a trainer's
     `Inspection(modules=("loop_read_*",))`): its later passes, traced alone (`_Passes.form`'s `unrolled`,
     as a loop's one later pass is) or under one scan of them, which carries the watch's reports as it
     carries captured intermediates (`_Passes.pass_stack`; row 17096: Flax refused a sow into the collection
     it broadcast), report each read through the site's own call, which a watch intercepts, though its shift
-    is otherwise one launch with the read (`DepthAttention.shifted`)."""
+    is otherwise one launch with the read (`DepthAttention.shifted`); and where its sublayers read apart
+    (`ResidualReads.sublayers`), each feed-forward's read too, which its layer takes past its mixer
+    (`PassRead.departure`), under its layers' checkpoint (`RematPolicy`) or not (row 17114)."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.inspection import INSPECTED, watching
 
-    looped = decoder(Loop(steps, step_norm=False, rule=ResidualReads(1, TimeReads(3))))
+    steps, sublayers, rung = WATCHED_READS[case]
+    rule = ResidualReads(1, TimeReads(3), sublayers=sublayers)
+    looped = decoder(Loop(steps, step_norm=False, rule=rule))
+    looped = looped if rung is None else looped.clone(remat=REMAT_POLICIES[rung])
     tokens = ids()
     variables = looped.init(jax.random.key(0), tokens)
     with watching(("loop_read_*",)):
         _, sown = looped.apply(variables, tokens, mutable=[INSPECTED])
     watched = jax.tree_util.tree_leaves_with_path(sown.get(INSPECTED))
     reported = [jax.tree_util.keystr(path) for path, _ in watched]
-    assert any("loop_read_0" in path for path in reported), reported
+    sites = ("loop_read_0", "loop_read_mlp_0") if sublayers else ("loop_read_0",)
+    assert all(any(f"'{site}'" in path for path in reported) for site in sites), reported
+
+
+def test_a_pass_read_memorys_every_table_trains():
+    """A memory over pass reads (`ResidualReads.memory_lanes`, `PassReads`): its first later pass moves the
+    lanes the first pass leaves at zero, whose mixing moves nothing, so the memory holds no mixing row of
+    that pass's row, and every table it holds takes a gradient (row 17116)."""
+    looped = decoder(Loop(3, step_norm=False, rule=ResidualReads(1, PassReads(3), memory_lanes=2)))
+    tokens = ids()
+    variables = moved_reads(looped.init(jax.random.key(0), tokens), 1)
+
+    def loss(params):
+        return jnp.sum(jnp.square(looped.apply({**variables, "params": params}, tokens)))
+
+    grads = jax.grad(loss)(variables["params"])["loop_memory"]
+    still = [jax.tree_util.keystr(path) for path, leaf in jax.tree_util.tree_leaves_with_path(grads)
+             if not np.any(np.asarray(leaf))]
+    assert not still, still
 
 
 def test_a_one_lane_memory_is_a_gated_running_mean():
@@ -425,7 +454,7 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
+    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.
