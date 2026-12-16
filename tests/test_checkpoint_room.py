@@ -9,15 +9,16 @@ import threading
 from pathlib import Path
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 import optax
 import pytest
 from affine_run import BATCH, Counting, Regression
 from process_support import run_pool
 from recording import RecordingTracker
-from room_support import Quota, Quoted, nospace, wrapped
+from room_support import Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
 
-from dew.checkpoints._room import MARGIN
+from dew.checkpoints._room import MARGIN, need
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
 from dew.training import Trainer
@@ -112,6 +113,44 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
     assert raising.committed() == [4, 6]
 
 
+class Based(Regression):
+    """The affine regression beside a frozen base of a mebibyte (a collection no step moves, `base`), as a
+    LoRA run holds one: stored once in the frozen store its steps share."""
+
+    def fresh_variables(self, key, held):
+        return {**super().fresh_variables(key, held), "base": {"w": jnp.ones((256, 1024), jnp.float32)}}
+
+
+def test_a_save_short_of_room_is_sized_by_what_it_writes_not_by_a_stored_frozen_base(tmp_path):
+    """A run beside a mebibyte frozen base, which its first save stores once (`FROZEN_STORE`), whose third
+    save fails with no space while its directory states room for that save's own bytes and not for the
+    base: its recovery reads the room as enough for what the save writes, deletes no older step, and skips
+    the save; the base and every step it kept are as they were."""
+    directory = str(tmp_path / "run")
+    room = Stated(1 << 60)
+    checkpoints = Quoted(directory, scheduled({3: 1}), nospace, room=room, keep=10)
+    trainer = Trainer(Based(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    base = need({"w": jnp.ones((256, 1024), jnp.float32)})
+    room.free = MARGIN + base // 2
+    trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+    assert checkpoints.refused == [3] and checkpoints.skipped == [3]
+    assert checkpoints.committed() == [1, 2, 4]
+    assert len(list((Path(directory) / "frozen").iterdir())) == 1
+
+
+def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tmp_path):
+    """A run's last save refused for its quota (EDQUOT) while its filesystem states room to spare, as a
+    quota leaves it: its wait for room is not ended by the stated room, which never grew, so within a
+    3 s wait the save is tried once more, after it, and its failure raised; nothing is deleted."""
+    directory = str(tmp_path / "run")
+    checkpoints = Quoted(directory, scheduled({2: 1 << 30}), quota, room=Stated(1 << 60), keep=10, wait=3.0)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    with pytest.raises(OSError) as raised:
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=1)
+    assert raised.value.errno == errno.EDQUOT
+    assert checkpoints.refused == [2, 2] and checkpoints.committed() == [1]
+
+
 @pytest.mark.distributed
 def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
     """Two processes whose saves fail alike for room, rank 0's as a store's wrapped error with its directory
@@ -122,3 +161,13 @@ def test_a_pool_agrees_on_a_full_disk_across_unlike_failures(tmp_path):
         assert (report["refused"], report["skipped"], report["committed"], report["steps"]) == (
             [3, 5, 5], [5], [4, 6], 6), reports
     assert [report["reported"] for report in reports] == [[5], []]
+
+
+@pytest.mark.distributed
+def test_a_pools_last_save_stops_waiting_on_every_process_as_process_0_times_it(tmp_path):
+    """Two processes whose last save is refused past a 2 s wait (its first try, its retry once older steps
+    are deleted, and one after the wait): process 0 keeps the pool's clock, so both try it as often and both
+    raise their own failure there, neither left in a collective the other quit."""
+    reports = run_pool("full_disk_timeout", tmp_path, 2, script=ROOM_WORKER, devices=1)
+    assert [report["raised"] for report in reports] == ["ValueError", "OSError"], reports
+    assert all(report["refused"] == [6, 6, 6] for report in reports), reports

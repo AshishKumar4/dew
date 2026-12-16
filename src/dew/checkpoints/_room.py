@@ -132,40 +132,42 @@ def skip(checkpoints: Checkpoints, step: int, size: int, failed: BaseException,
         f"of the {size} it needs): skipped, the last known-good step as it was, and the run trains on")
 
 
-def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], size: int, *, final: bool,
+def written(checkpoints: Checkpoints, step: int, write: Callable[[], None], *, final: bool,
             say: Callable[[str], None]) -> bool:
-    """`write`, step `step`'s save of `size` bytes, whether it saved, the save in flight before it settled
-    first (`settled`): where a process's directory had no room, every process alike, the steps strictly older
-    than the last known-good one deleted for room (`pruned`) and the save tried once more; still short, a
-    step mid-run is skipped (`skip`, False) and a run's last (`final`, landed before it returns) waits for
-    room (`waited`), unless the checkpoints' `faults` is "raise" or they allow no wait."""
+    """`write`, step `step`'s save, whether it saved, the save in flight before it settled first
+    (`settled`): where a process's directory had no room for what the save writes (`Checkpoints._writing`),
+    every process alike, the steps strictly older than the last known-good one deleted for room (`pruned`)
+    and the save tried once more; still short, a step mid-run is skipped (`skip`, False) and a run's last
+    (`final`, landed before it returns) waits for room (`waited`), unless the checkpoints' `faults` is
+    "raise" or they allow no wait."""
     landing = None
     try:
         checkpoints._open().wait_until_finished()
     except Exception as failure:
         landing = failure
     settled(checkpoints, landing, say)
-    failed = attempted(checkpoints, step, write, size, landed=final)
+    failed = attempted(checkpoints, step, write, landed=final)
     if failed is None:
         return True
     if checkpoints.faults == "raise":
         raise failed
-    if pruned(checkpoints, size, say):
-        failed = attempted(checkpoints, step, write, size, landed=final)
+    if pruned(checkpoints, checkpoints._writing, say):
+        failed = attempted(checkpoints, step, write, landed=final)
         if failed is None:
             return True
     if not final:
-        skip(checkpoints, step, size, failed, say)
+        skip(checkpoints, step, checkpoints._writing, failed, say)
         return False
     if checkpoints.wait_seconds <= 0:
         raise failed
-    return waited(checkpoints, step, write, size, say)
+    return waited(checkpoints, step, write, say)
 
 
-def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], size: int, *,
+def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
               landed: bool) -> BaseException | None:
-    """`write`, step `step`'s save of `size` bytes, landed where `landed`: None where every process saved, the
-    failure where any process's found its directory full (`agreed_short`), the attempt then forgotten and its
+    """`write`, step `step`'s save, landed where `landed`: None where every process saved, the failure where
+    any process's found its directory full for the bytes the save writes (`agreed_short`,
+    `Checkpoints._writing`, which the save counts as it writes them), the attempt then forgotten and its
     partial write cleared; any other failure raised."""
     failed = None
     try:
@@ -174,7 +176,7 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], si
             checkpoints._open().wait_until_finished()
     except Exception as failure:
         failed = failure
-    lacking = agreed_short(checkpoints, failed, size)
+    lacking = agreed_short(checkpoints, failed, checkpoints._writing)
     if lacking is not None:
         checkpoints._unlanded = None
         checkpoints._staged.pop(step, None)
@@ -206,19 +208,25 @@ def pruned(checkpoints: Checkpoints, size: int, say: Callable[[str], None]) -> b
     return bool(deleted)
 
 
-def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None], size: int,
+def waited(checkpoints: Checkpoints, step: int, write: Callable[[], None],
            say: Callable[[str], None]) -> bool:
-    """A run's last save, `size` bytes, tried again as its directory's room may have grown, its waits
-    doubling to 10 minutes, each ended early on SIGUSR1 or Enter, every process alike, up to the
-    checkpoints' `wait_seconds`; past them its failure is raised."""
+    """A run's last save, tried again as its directory's room may have grown, its waits doubling from 15 s
+    to 10 minutes, up to the checkpoints' `wait_seconds`, past which its failure is raised. Process 0 keeps
+    the pool's clock and its wakeups, each wait ended early as the room it reads grows past what it held at
+    the last failed attempt (a quota's failure leaves a filesystem's room as it was), on SIGUSR1 to process 0
+    or on Enter at its terminal, and every process tries again or stops as it says (`waking`)."""
     ends, delay, failed = time.monotonic() + checkpoints.wait_seconds, 15.0, None
-    with woken(lambda: holds(checkpoints, size)) as waiting:
-        while (left := ends - time.monotonic()) > 0:
-            say(f"The run's last checkpoint, step {step}, finds {checkpoints.directory} full "
-                f"({_free(checkpoints)} bytes free of the {size} it needs): tried again in "
-                f"{min(delay, left):.0f} s, at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter")
-            waiting(min(delay, left))
-            failed = attempted(checkpoints, step, write, size, landed=True)
+    with waking(checkpoints) as waiting:
+        while broadcast_from_process_zero((left := ends - time.monotonic()) > 0):
+            if jax.process_index() == 0:
+                say(f"The run's last checkpoint, step {step}, finds {checkpoints.directory} full "
+                    f"({_free(checkpoints)} bytes free of the {checkpoints._writing} it writes): tried again "
+                    f"in {min(delay, left):.0f} s, at once on SIGUSR1 (kill -USR1 {os.getpid()}) or Enter")
+                waiting(min(delay, left))
+            # Every process meets process 0 here, past its wait, before Orbax's save meets them at barriers
+            # of a shorter patience than a wait's.
+            broadcast_from_process_zero(None)
+            failed = attempted(checkpoints, step, write, landed=True)
             if failed is None:
                 return True
             delay = min(delay * 2, 600.0)
@@ -234,18 +242,21 @@ def holds(checkpoints: Checkpoints, size: int) -> bool:
 
 
 @contextlib.contextmanager
-def woken(ready: Callable[[], bool]) -> Iterator[Callable[[float], None]]:
-    """A wait of a run's last save for room: what it calls with the seconds to wait, which ends early once
-    `ready` (room appeared), on SIGUSR1 (a handler the main thread alone may take, given back), or on Enter
-    where the process's input is a terminal."""
+def waking(checkpoints: Checkpoints) -> Iterator[Callable[[float], None]]:
+    """A wait of a run's last save for room (`waited`): what process 0 calls with the seconds to wait, which
+    ends early once the room its directory states grows past what it held when the wait began, on SIGUSR1,
+    or on Enter where the process's input is a terminal. Every process takes SIGUSR1's handler while it
+    waits, so a signal sent to any process ends no process; the main thread alone may take one, which it
+    gives back."""
     asked = threading.Event()
     main = threading.current_thread() is threading.main_thread()
     previous = signal.signal(signal.SIGUSR1, lambda number, frame: asked.set()) if main else None
     terminal = sys.stdin is not None and sys.stdin.isatty()
 
     def wait(seconds: float) -> None:
+        held = _bytes(checkpoints)
         ends = time.monotonic() + seconds
-        while not asked.is_set() and not ready() and (left := ends - time.monotonic()) > 0:
+        while not asked.is_set() and _bytes(checkpoints) <= held and (left := ends - time.monotonic()) > 0:
             if not terminal:
                 asked.wait(min(left, 1.0))
             elif select.select([sys.stdin], [], [], min(left, 1.0))[0]:
@@ -259,6 +270,13 @@ def woken(ready: Callable[[], bool]) -> Iterator[Callable[[float], None]]:
         if main:
             # A handler no Python code installed reads as None, which the default stands in for.
             signal.signal(signal.SIGUSR1, signal.SIG_DFL if previous is None else previous)
+
+
+def _bytes(checkpoints: Checkpoints) -> int:
+    """The bytes the checkpoints' directory holds free, as its filesystem states them; -1 where none does,
+    which never grows."""
+    held = checkpoints.room.held(checkpoints.directory)
+    return -1 if held is None else held[0]
 
 
 def _free(checkpoints: Checkpoints) -> int | str:

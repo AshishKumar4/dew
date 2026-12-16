@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from dew.checkpoints import Checkpoints
-from dew.checkpoints._room import MARGIN, Room, need
+from dew.checkpoints._room import MARGIN, Room
 
 
 def steps_in(directory: str) -> int:
@@ -34,8 +34,31 @@ class Quota(Room):
         return self.held(directory)[0] < size + MARGIN
 
 
+class Stated(Room):
+    """A filesystem stating `free` bytes free, whatever is written to it: one a quota fills unseen."""
+
+    def __init__(self, free: int):
+        self.free = free
+
+    def held(self, directory: str) -> tuple[int, int, int]:
+        return self.free, 1 << 20, 1 << 20
+
+
+def scheduled(refusals: dict[int, int]) -> Callable[[int, int], bool]:
+    """Refuses each step's saves `refusals[step]` times, then takes them: alike on every process."""
+    def refuses(step: int, size: int) -> bool:
+        left = refusals.get(step, 0)
+        refusals[step] = max(left - 1, 0)
+        return left > 0
+    return refuses
+
+
 def nospace(step: int) -> BaseException:
     return OSError(errno.ENOSPC, f"No space left on device writing step {step}")
+
+
+def quota(step: int) -> BaseException:
+    return OSError(errno.EDQUOT, f"Disk quota exceeded writing step {step}")
 
 
 def wrapped(step: int) -> BaseException:
@@ -44,17 +67,24 @@ def wrapped(step: int) -> BaseException:
 
 
 class Quoted(Checkpoints):
-    """Checkpoints whose saves a full filesystem refuses before they write (`refuses(step, size)`), each
-    refusal `failure(step)` raised and its step kept in `refused`, in order."""
+    """Checkpoints whose saves a full filesystem refuses (`refuses(step, size)`) where it would refuse the
+    step's arrays: past the save's count of the bytes it writes (`Checkpoints._writing`: the frozen
+    collections it stored anew and its payloads), before any of the step is written. Each refusal raises
+    `failure(step)` and keeps its step in `refused`, in order."""
 
     def __init__(self, directory: str, refuses: Callable[[int, int], bool],
                  failure: Callable[[int], BaseException], **options):
         super().__init__(directory, **options)
         self.refuses, self.failure = refuses, failure
         self.refused: list[int] = []
+        self._saving = 0
 
     def save(self, step, state, *args, **kwargs):
-        if self.refuses(step, need(state)):
-            self.refused.append(step)
-            raise self.failure(step)
+        self._saving = step
         super().save(step, state, *args, **kwargs)
+
+    def _ranked(self, rankings, scores):
+        if self.refuses(self._saving, self._writing):
+            self.refused.append(self._saving)
+            raise self.failure(self._saving)
+        return super()._ranked(rankings, scores)

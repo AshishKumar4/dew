@@ -95,8 +95,7 @@ def saved_checkpoint[L, E](
             # room where a step mid-run is skipped, as a save in flight before it that landed short is.
             saved: list[bool] = []
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
-                checkpoints.written(step, write, envelope["state"], final=run.train is None,
-                                    say=trainer._display.note)))
+                checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
             for skipped in checkpoints.unsaid():
                 trainer._report(CheckpointSkipped(checkpoints.directory, skipped), step)
             if saved == [True]:
