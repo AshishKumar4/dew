@@ -892,6 +892,8 @@ def test_a_decision_objectives_rows_each_take_their_term_at_their_questions_mass
     [walk] = walks(captured).values()
     if counted:
         assert walk.estimates is None
+    # A loop of no memory lanes: each point its offsets alone.
+    assert isinstance(walk.first, jax.Array) and isinstance(walk.last, jax.Array)
     def query(offset, tau):
         return refined.model.refined(variables, walk.anchor, offset, tau, inputs, train=True,
                                      rngs=query_rngs(at.key), progress=refined.progress(at))
