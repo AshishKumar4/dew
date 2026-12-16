@@ -449,6 +449,56 @@ def test_a_gated_sites_narrowed_read_is_as_exact_as_its_projections_own_calls(re
                     truth_fn=logits(loaded.model.clone(dtype=jnp.float64), capture=False))
 
 
+def test_a_gated_sites_read_on_a_split_mesh_narrows_each_devices_product():
+    """A bf16 gated site (`hyper_connections.GatedResidual`) traced for H100s under a trainer's layout on an
+    automatic data axis splitting its rows, its program rewritten by the algebra pass: the up projection's
+    product of each device's rows writes the streams' read itself (`wide.Narrowed`, a `run_columns`-th of the
+    product's width), as one device's does, where a map of the product alone hid the gating and the mean past
+    it from the pass, which wrote every column of the product and gated them apart."""
+    from flax import linen as nn
+    from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
+
+    from dew import algebra
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import generation, grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm import wide
+    from dew.nn.sharding import placing
+
+    hc, width, rank, bf16 = 4, 512, 256, jnp.bfloat16
+    spec = hyper_connections.HyperConnections(hc_mult=hc, hc_lowrank=rank, head="gated")
+    site = hyper_connections.GatedResidual(spec, width, dtype=bf16)
+    mesh = AbstractMesh((2,), ("data",), axis_types=(AxisType.Auto,))
+    rows = NamedSharding(mesh, PartitionSpec("data"))
+    streams = jax.ShapeDtypeStruct((2, 128, hc, width), bf16, sharding=rows)
+    variables = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype,
+                                                               sharding=NamedSharding(mesh, PartitionSpec())),
+                             nn.unbox(jax.eval_shape(site.init, jax.random.key(0), streams)))
+
+    def step(variables, streams):
+        def read(variables, streams):
+            return site.apply(variables, streams).read
+
+        out, pull = jax.vjp(read, variables, streams)
+        return pull(out)
+
+    with (jax.sharding.use_abstract_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(Layout(min_shard=1)), generation.assumed("sm90")):
+        closed = jax.make_jaxpr(step)(variables, streams)
+        with tuning.seen() as seen:
+            algebra.rewritten_program(closed)
+    up = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)
+          and each.arguments.arguments["tokens"].shape[-1] == rank
+          and each.arguments.arguments.get("kernel") is not None
+          and each.arguments.arguments["kernel"].shape[-1] == hc * width]
+    stored = [getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or () for each in up]
+    shapes = [each.arguments.arguments["tokens"].shape for each in up]
+    assert up and all(any(getattr(form, "narrowed", 0) == wide.run_columns(hc) for form in forms)
+                      for forms in stored), (shapes, stored)
+    assert all(shape[0] == 128 for shape in shapes), shapes
+
+
 @pytest.mark.parametrize("rematerialized", [False, True], ids=["kept", "rematerialized"])
 def test_a_gated_sites_narrowed_reads_reverse_runs_its_products_in_bf16_on_the_template(rematerialized):
     """A bf16 gated site's training step on an H100 under the algebra pass, no kernel named: its read is one
