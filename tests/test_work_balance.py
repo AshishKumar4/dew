@@ -222,7 +222,7 @@ def test_a_balanced_batch_holds_like_work_in_each_microbatch_on_every_device_at_
             for part in range(split):
                 held = [sorted(stratum[int(index)] for index in np.asarray(shard.data))
                         for shard in cut(placed, part)["index"].addressable_shards]
-                assert len(held) == shards and all(each == held[0] for each in held), (step, split, part, held)
+                assert len(held) == shards and all(each == held[0] for each in held), (step, split, part)
 
 
 def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_given():
