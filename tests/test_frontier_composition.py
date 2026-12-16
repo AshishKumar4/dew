@@ -179,11 +179,12 @@ def test_a_bf16_frontier_steps_through_a_compute_copy_of_each_matrix_it_reads_na
     assert (accumulation > 1) == bool(set(block) & set(handed)), sorted(handed)
 
 
-def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> jax.stages.Lowered:
+def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ, *, jit=jax.jit
+                 ) -> jax.stages.Lowered:
     """`model`'s training step, its loss's value and gradient over four rows of `length` tokens, lowered for
     `devices` GPUs of `target` split as `mesh` splits them, as their programs are compiled, its parameters
     placed as a run's layout places them (`test_each_..._explicit_region`'s contexts), under
-    'tensorfloat32'."""
+    'tensorfloat32', through `jit` (`dew.jit`: its compile point, the algebra pass's)."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from kernel_compile import compiling_for
 
@@ -205,7 +206,7 @@ def lowered_step(model, target: str, devices: int, mesh, length: int = SEQ) -> j
 
     with (compiling_for(target, built), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
           placing(Layout(min_shard=1)), jax.default_matmul_precision("tensorfloat32")):
-        return jax.jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
+        return jit(jax.value_and_grad(loss)).trace(tree["params"], rest, ids).lower()
 
 
 def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
@@ -261,6 +262,26 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
     assert "ui16" in keys and "i16" not in keys, keys
     banks = [(entry[1], entry[2]) for entry in found if entry[0] == "bank gradient"]
     assert banks and {dtype for dtype, _ in banks} == {"bf16"}, banks
+
+
+def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in_their_launch():
+    """The frontier decoder in bf16, its training step through its compile point (`dew.jit`, the algebra
+    pass's `hooked.written`) lowered for four compile-only B200s under fully sharded weights: each
+    hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`) reverses with its streams' cotangent's
+    consumers in its launch's hook, the residual streams' cotangent added to it and cast a stream's tile
+    each, its own `[t, streams, width]` cotangent never stored for XLA's add to read back (sm103's largest
+    boundary row: an add and convert after each read norm's reverse)."""
+    import dew
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.training import MeshSpec
+
+    with tuning.seen() as seen:
+        lowered_step(frontier(1, 1, 1, dtype="bfloat16"), "sm100", 4, MeshSpec(fsdp=4), jit=dew.jit)
+    reverses = [each.arguments.arguments for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)
+                and each.arguments.arguments.get("collapse") is not None]
+    hooked = [arguments for arguments in reverses if arguments.get("cotangent") is not None]
+    assert reverses and len(hooked) == len(reverses), (len(reverses), len(hooked))
+    assert all(arguments["stored_as"] for arguments in hooked), hooked
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():
