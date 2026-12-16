@@ -811,10 +811,8 @@ def first_core_read(module, reads: ResidualReads, x, offsets, state):
 def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weights):
     """A pass's output `state` read once more as it leaves the block (`ResidualReads.core_read`): the
     anchor, the previous pass's sub-blocks `point` (None for a first pass, which has none, masked) and its
-    own `offsets`, the stream's sum of them, its departure by the loop's core read added (`shifted_input`),
-    its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
-    from .attention_residuals import shifted_input
-
+    own `offsets`, the stream's sum of them, its departure by the loop's core read added in the read's launch
+    (`DepthAttention.shifted`), its sources' keys the loop's (`loop_core_keys`) where its reads hold keys."""
     stream = state.dtype
     blocks = offsets.shape[0]
     previous = jnp.zeros_like(offsets) if point is None else point
@@ -823,7 +821,7 @@ def core_read(module, reads: ResidualReads, anchor, point, offsets, state, weigh
     valid = None if point is not None else jnp.asarray([1.0, *(0.0,) * blocks, *(1.0,) * blocks], jnp.float32)
     keys = (constrained(module.loop_core_keys, jax.sharding.PartitionSpec()) if reads.identity_keys
             else None)
-    return shifted_input(state, module.loop_core_read(values, weights, keys, valid=valid))[0]
+    return module.loop_core_read.shifted(state, values, weights, keys, valid=valid).shifted
 
 
 def read_modules(model, num_layers: int, features: int, norm_eps: float, stream) -> None:

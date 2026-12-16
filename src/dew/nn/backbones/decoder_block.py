@@ -32,7 +32,6 @@ from ..attention_residuals import (
     closed,
     shifted_input,
     sources,
-    unshifted_output,
     zero_read_eps,
 )
 from ..cross_attention import NAME as CROSS_ATTENTION, AttendsContext, LayerReads
@@ -829,14 +828,14 @@ def _shifted_by(state, passed: PassRead | None):
     without one."""
     if passed is None or passed.bank is None:
         return state, None
-    shifted, applied = shifted_input(state.x, passed.departure(state.x))
-    return state._replace(x=shifted), applied
+    applied = shifted_input(state.x, passed.departure(state.x))
+    return state._replace(x=applied.shifted), applied
 
 
 def _unshifted_by(state, applied):
     """`state` its feed-forward's read's shift `applied` (`_shifted_by`) taken back off its stream, so the
     stream keeps the feed-forward's own update; as it is where none was applied."""
-    return state if applied is None else state._replace(x=unshifted_output(state.x, applied))
+    return state if applied is None else state._replace(x=applied.unshifted(state.x))
 
 
 class _Streams(NamedTuple):

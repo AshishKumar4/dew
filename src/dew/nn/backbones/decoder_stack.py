@@ -44,8 +44,7 @@ from ..attention_residuals import (
     ReadBank,
     SpanCarry,
     SpanReads,
-    shifted_input,
-    unshifted_output,
+    bank_shifted,
 )
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
@@ -951,7 +950,8 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
                 bank = dataclasses.replace(bank, parameters=row, first=0)
             elif isinstance(bank, ReadBank | PeriodReads):
                 assert row is not None  # a read bank's run reads its rows (`read_rows`)
-                carry, applied = shifted_input(carry, bank.departure(carry, row.read))
+                applied = bank_shifted(bank, carry, row.read)
+                carry = applied.shifted
                 # What the layer reads of its read beside its input (`PassRead`): its feed-forward's read
                 # where its sublayers read apart, the stream before it where its mixer differences against it.
                 bank = (PassRead(applied, None if row.mid is None else bank, row.mid, bank.differential)
@@ -960,7 +960,7 @@ def _scanned_runs(runs, groups: Sequence[tuple[int, int]], specs: Sequence[Layer
             out = layer(carry, train=train, decode=decode, kv_store=written,
                         per_layer_input=per_layer_input, attention_metadata=attention_metadata, **banked)
             if applied is not None:
-                out = unshifted_output(out, applied)
+                out = applied.unshifted(out)
             changes = {} if written is None or store is None else {
                 name: value for name, value in written.items() if value is not store.get(name)}
             return (out if span is None else span.carried(out)), changes
