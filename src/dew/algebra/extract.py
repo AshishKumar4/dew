@@ -221,7 +221,7 @@ def _solved(name: str | None, width: int, cost: np.ndarray, matrix, lower: np.nd
         raise RuntimeError(f"HiGHS proved no optimum of the extraction (status {optimum.status}): "
                            f"{optimum.message}")
     opt_val = float(optimum.fun)
-    raw_db = getattr(optimum, "mip_dual_bound", None)
+    raw_db = optimum.get("mip_dual_bound")
     if isinstance(raw_db, (int, float)) and math.isfinite(float(raw_db)):
         dual_bound: float | None = float(raw_db)
     elif optimum.status == 0 and not np.any(integrality):

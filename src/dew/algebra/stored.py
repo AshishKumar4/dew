@@ -411,7 +411,8 @@ VERDICTS = "verdicts"
 writes and reads it (`verdict_code`)."""
 
 VERDICT_FORMAT = 2
-"""The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual bound."""
+"""The layout of a verdict's record (`keep_verdict`): its optimum, variables' values, and optional dual
+bound."""
 
 
 class Verdict(NamedTuple):
