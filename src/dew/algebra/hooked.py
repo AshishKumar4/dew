@@ -4,8 +4,9 @@ pullback span stating its call with a hook takes the entrywise equations of its 
 (a norm's dx, the streams' cotangent sum and casts after it: the custom-call boundaries' largest row, each a
 fusion of its own reading dx back) as that hook, applied before the launch stores its result, each value
 they read beside dx a side of it by the dimensions of dx it spans (a broadcast's operand by its dimensions,
-any other by all of them), each value they make that the program reads stored in its own dtype; the span's
-other results as its pullback returns them. A pullback a manual mesh's map runs on each device's rows (a
+any other by its own, the unit dimensions either spreads over dx's dropped as the launch reads it), each
+value they make that the program reads stored in its own dtype; the span's other results as its pullback
+returns them. A pullback a manual mesh's map runs on each device's rows (a
 norm's reverse under fully sharded weights, `sharding.on_shards`) takes them so too, its map's own with the
 hook, each side split as the dimensions of dx it spans are. A hook the launch cannot lay keeps the program
 as written."""
@@ -24,7 +25,7 @@ from jax.sharding import PartitionSpec
 from dew.algebra import forms
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, stages_bound
 from dew.nn.derivative_kinds import KernelGlue, marked_call_p
-from dew.nn.programs import entrywise, ordered_reshape, shape_of
+from dew.nn.programs import entrywise, shape_of
 
 LIVE = 3
 """The place among a pullback's arguments of its live leaves (`pulled(saved, operands, cotangent, live)`),
@@ -32,13 +33,24 @@ a static of its span (the binder's `nondiff_argnums`), which its call's layout r
 
 
 class _Side(NamedTuple):
-    """A value a hook reads beside the launch's result: the array handed to the launch (`value`), the
-    dimensions of the result it spans (`dims`), and the value the program's equations read (`read`: the
-    broadcast's result where `value` is its operand, else `value`)."""
+    """A value a hook reads beside the launch's result: the program's value handed to the launch (`value`),
+    the dimension of the result each of its dimensions spans (`spans`: None for a unit dimension spread over
+    one of the result's that is not, which the launch is handed it without, a view), and the value the
+    program's equations read (`read`: the broadcast's result where `value` is its operand, else `value`)."""
 
     value: jcore.Var
-    dims: tuple[int, ...]
+    spans: tuple[int | None, ...]
     read: jcore.Var
+
+    @property
+    def dims(self) -> tuple[int, ...]:
+        """The dimensions of the result the side the launch reads spans, its spread unit ones dropped."""
+        return tuple(dim for dim in self.spans if dim is not None)
+
+    def laid(self, value):
+        """`value` (this side's) as the launch reads it: its spread unit dimensions dropped."""
+        spread = tuple(place for place, dim in enumerate(self.spans) if dim is None)
+        return jax.lax.squeeze(value, spread) if spread else value
 
 
 def written(index: Index, held: set[int], base) -> list[Written]:
@@ -244,47 +256,29 @@ def _region(index: Index, place: int, pullback: _Reached,
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
     bounded = (*pullback.inputs, *(side.read for side in sided))
-    key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.dims) for side in sided),
+    key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.spans) for side in sided),
            index.structure(bounded, places, (*outputs, *pullback.rest)))
     return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
 
 
 def _side(index: Index, var: jcore.Var, shape: tuple[int, ...]) -> _Side | None:
-    """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`): a
-    broadcast's operand by the dimensions it spans (`_spanned`), the broadcast of the result's shape or of
-    unit dimensions the consumer spreads (`g[..., None]` read by a product with the result), a value of the
-    result's shape by all of them; None for any other (a scalar, which no launch lays as a side, or a unit
-    dimension a side would hold along one of the result's that is not)."""
+    """`var`, a value a consumer of a pullback's result reads beside it, as a side of the hook (`_Side`):
+    a broadcast's operand by the dimensions of the result it spans, any other value by its own dimensions,
+    either one's unit dimensions a consumer spreads over the result's dropped as the launch reads it (a
+    gate's `[t, h, 1]`, however laid out, read as `[t, h]`); a broadcast of a scalar, which no launch lays as
+    a side, by its result. None where `var` spreads over the result's shape by no unit dimensions alone."""
     held = shape_of(var)
     if len(held) != len(shape) or any(size not in {1, whole}
                                       for size, whole in zip(held, shape, strict=True)):
         return None
     equation = _made_by(index, var, jax.lax.broadcast_in_dim_p)
     if equation is None or not isinstance(operand := equation.invars[0], jcore.Var) or not shape_of(operand):
-        return _Side(var, tuple(range(len(shape))), var) if held == shape else None
-    value, dims = _spanned(index, operand, tuple(equation.params["broadcast_dimensions"]), shape)
-    if any(size == 1 and shape[dim] != 1 for size, dim in zip(shape_of(value), dims, strict=True)):
-        return None
-    return _Side(value, dims, var)
-
-
-def _spanned(index: Index, operand: jcore.Var, dims: tuple[int, ...], shape: tuple[int, ...]
-             ) -> tuple[jcore.Var, tuple[int, ...]]:
-    """A broadcast's `operand` and the dimensions `dims` of `shape` it spans, its unit dimensions a
-    broadcast spreads dropped where it was made from a value without them (a gate's `[t, h]` taken as
-    `[t, h, 1]`, `g[..., None]`): that value and the dimensions it spans, as a launch lays a side; the
-    operand as it is otherwise."""
-    held = shape_of(operand)
-    kept = tuple(place for place, (size, dim) in enumerate(zip(held, dims, strict=True))
-                 if size != 1 or shape[dim] == 1)
-    made = _made_by(index, operand, jax.lax.broadcast_in_dim_p) or _made_by(index, operand, jax.lax.reshape_p)
-    # A reshape transposing its operand first (`dimensions`) reorders its entries: its operand no side of it.
-    permuted = made is not None and made.primitive is jax.lax.reshape_p and not ordered_reshape(made)
-    source = None if made is None or permuted else made.invars[0]
-    if (len(kept) == len(held) or not isinstance(source, jcore.Var)
-            or shape_of(source) != tuple(held[place] for place in kept)):
-        return operand, dims
-    return source, tuple(dims[place] for place in kept)
+        value, dims = var, tuple(range(len(shape)))
+    else:
+        value, dims = operand, tuple(equation.params["broadcast_dimensions"])
+    spans = tuple(None if size == 1 and shape[dim] != 1 else dim
+                  for size, dim in zip(shape_of(value), dims, strict=True))
+    return _Side(value, spans, var)
 
 
 def _made_by(index: Index, var: jcore.Var, primitive) -> jcore.JaxprEqn | None:
@@ -317,7 +311,7 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
     read = dict(zip(given, values[:len(given)], strict=True))
     arrays = [read[place] if place in read else ad_util.zeros_like_aval(aval)
               for place, aval in enumerate(kind.operands)]
-    laid = Hook(hook, tuple(Side(value, side.dims)
+    laid = Hook(hook, tuple(Side(side.laid(value), side.dims)
                             for value, side in zip(values[len(given) + unread:], sides, strict=True)))
     hooked, layout = kind.hooked, kind.layout
     if hooked is None or layout is None:
@@ -364,7 +358,8 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     spec = params["out_specs"][out]
     entries = (*spec, *(None,) * (len(shape_of(first)) - len(spec)))
     others = tuple(each for index, each in enumerate(params["out_specs"]) if index != out)
-    split = tuple(PartitionSpec(*(entries[dim] for dim in side.dims)) for side in sides)
+    split = tuple(PartitionSpec(*(None if dim is None else entries[dim] for dim in side.spans))
+                  for side in sides)
     mapped = jax.shard_map(local, mesh=params["mesh"], check_vma=params["check_vma"],
                            axis_names=set(params["newly_manual_axes"]),
                            in_specs=(*params["in_specs"], *split), out_specs=(spec,) * len(outputs) + others)
