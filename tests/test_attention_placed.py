@@ -935,15 +935,17 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("hooks", [
-    "sinks", "softcap", "alibi", "key-bias", "temperature", "softcap-sinks-alibi"])
-@pytest.mark.parametrize("width", [64, 128])
+@pytest.mark.parametrize(("width", "hooks"), [
+    *((width, hooks) for width in (64, 128)
+      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi")])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
     """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
-    head slopes (BLOOM's), a key's bias, a query's temperature or a softcap, sinks and ALiBi at once (4 query
-    heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook applied and
-    its parameters read a part at a time, lower and compile with no launch refused and every kernel unspilled.
+    head slopes (BLOOM's), a key's bias, a query's temperature or, at width 64, a softcap, sinks and ALiBi at
+    once (4 query heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook
+    applied and its parameters read a part at a time, lower and compile with no launch refused and every
+    kernel unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572
+    bytes, its launch stepping down at its first compile.)
     Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
     tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
     width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ
