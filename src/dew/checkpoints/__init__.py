@@ -1485,9 +1485,9 @@ class Checkpoints:
     def _landed_in_place(self, step: int, persistent: ocp.CheckpointManager) -> None:
         """Step `step`'s save of pinned-host state written before `save` returns (`_in_place` says why): an
         owner's attempt meets the write's failure, as a storage write's, and recovers from it
-        (`_room.attempted`); a direct save settles it as every wait on the writer does (`_room.landed`), short
-        of room skipped where `faults` says so, never a failure Orbax consumed left for a later wait to read as
-        landed."""
+        (`_room.attempted`); a direct save settles it as every wait on the writer does (`_room.landed`),
+        short of room skipped where `faults` says so, never a failure Orbax consumed left for a later wait to
+        read as landed."""
         with region("checkpoint.write_in_place"):
             if self._attempting == step:
                 with self._storage():
