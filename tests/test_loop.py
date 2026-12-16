@@ -833,14 +833,17 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
                    for eqn in equations(program))
     ran = scans(jax.make_jaxpr(forward)(tree, *rest, jnp.int32(2)).jaxpr)
     assert ran and scans(program) == ran, (ran, scans(program))
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)
     for count in (1, 2, COUNTED_CAP):
         fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=min(2, count),
                                                       exits=loop.exits if count > 1 else loop.exiting))
-        want = _scored(fixed, counted=False)(tree, *rest, jnp.int32(count))
-        got = counted(tree, *rest, jnp.int32(count))
-        for (path, mine), theirs in zip(jax.tree_util.tree_leaves_with_path(got), jax.tree.leaves(want),
-                                        strict=True):
-            np.testing.assert_allclose(mine, theirs, rtol=1e-5, atol=1e-5, err_msg=f"{count}: {path}")
+
+        def draw(seed, count=count):
+            return (*plain(seed), jnp.int32(count))
+
+        assert_as_exact(counted, _scored(fixed, counted=False), draw,
+                        f"a first exit apart at {count} of {COUNTED_CAP} passes, gated {gated}",
+                        seeds=COUNTED_SEEDS, truth_fn=_scored(fixed.clone(dtype=jnp.float64), counted=False))
 
 
 @pytest.mark.mesh(devices=4)
