@@ -143,8 +143,8 @@ def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write
     the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the base and
     the step's arrays, which a retry writes, not the base's alone; its next save stores the base and lands."""
     tracker = RecordingTracker()
-    checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen", room=Stated(1 << 60),
-                         keep=10)
+    checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen",
+                         room=Stated(1 << 60), keep=10)
     trainer = Trainer(Based(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
                       tracker=tracker)
     trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=2, checkpoint_every=1)
