@@ -1680,12 +1680,10 @@ class _Counting:
         """A static equation's work as its compile issues it, each value a thread holds once: its distinct
         indices along the dimensions the value varies along (`provenance.varying`, `thread_extents`), a row
         index's shift in an mma.sync accumulator's `[64, 64]` two a thread, not 32; whole where unknown."""
-        work = self.shared.price(equation)
-        varying = self.shared.numbering.varying.get(number)
-        shape = tuple(equation.outvars[0].aval.shape)
-        extents = None if varying is None else provenance.thread_extents(self.scope.get(equation.outvars[0]),
-                                                                           shape)
-        if extents is None:
+        work, varying = self.shared.price(equation), self.shared.numbering.varying.get(number)
+        out = equation.outvars[0]
+        if varying is None or (extents := provenance.thread_extents(self.scope.get(out),
+                                                                     tuple(out.aval.shape))) is None:
             return work
         held, distinct = math.prod(extents), math.prod(extents[dim] for dim in varying)
         return work if distinct >= held else repeated(work, distinct / held)
