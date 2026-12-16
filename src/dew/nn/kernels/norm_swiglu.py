@@ -570,8 +570,9 @@ requirements hold, else XLA's arithmetic."""
 
 def rms_kernel(implementation: str, x, scale, dtype, fp32_statistics: bool, *,
                branch=None, axes=None, epilogue=None, inject=None) -> str:
-    """Resolve RMSNorm without changing its arithmetic or collecting a split
-    feature axis. Float64 and input-dtype statistics belong to XLA, and so
+    """Resolve RMSNorm without changing its arithmetic, a mesh's split of its
+    features or groups moved onto its rows (`_per_shard`). Float64 and
+    input-dtype statistics belong to XLA, and so
     do a residual `branch` the stream's own add would broadcast or cast and
     an activation after the norm that is not `elementwise`. `axes`, `x`'s
     logical axes, places the kernel on a mesh (`_placed`)."""

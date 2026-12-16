@@ -518,7 +518,8 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     reverse): each output the consumers' arithmetic of the reverse's own cotangent, bitwise, its sides read
     at the cotangent's dimensions they span (a value a stream, a token's row, a row a stream and a value a
     token) in their own dtypes, stored as bf16 and fp32; the collapsed read's each stream's own tile, its
-    streams' own cotangent not stored and its other cotangents its unhooked reverse's; a side spanning a
+    streams' own cotangent not stored and its other cotangents its unhooked reverse's (each weight's a row's
+    sum within its fp32 bound, in the tiles the hook's sides leave room for); a side spanning a
     leading dimension not first, laid on none of the reverse's rows, refused; timed at its key's shapes, each
     side's rows bucketed as the cotangent's."""
     from dew.nn.kernels.selection import KernelRefused
@@ -574,8 +575,15 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
         own, *hooked_others, fused = reverse(hook=hook, stored_as=("bfloat16", "float32"))
     assert own is None
     want = consumers(dstreams, weights[..., None], branch[..., None, :], other, rows[..., None, None])
-    for got, expected in zip((*fused, *hooked_others), (*want, *others), strict=True):
+    (dpre, dscale), (hooked_dpre, hooked_dscale) = others, hooked_others
+    for got, expected in zip((*fused, hooked_dscale), (*want, dscale), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))
+    # Each weight's cotangent a row's sum, its stream times the read's over the features, in the tiles the
+    # launch's live operands leave room for (its sides among them): reassociated within its bound, each
+    # read's cotangent within a bf16 rounding of its stream's over its weight.
+    read = np.max(np.abs(np.asarray(dstreams, np.float64)) / np.asarray(pre, np.float64)[..., None], axis=-2)
+    terms = np.abs(np.asarray(streams, np.float64)) * read[..., None, :] * (1 + 2.0 ** -7)
+    assert_fp32_reduction_bound(hooked_dpre, dpre, np.sum(terms, axis=-1), terms=streams.shape[-1])
     (launch,) = [each for each in seen if isinstance(each.op, norm_swiglu.RmsBackward)]
     arrays, fill = tuning.materialized(launch.op, launch.arguments)
     args, kwargs = fill(arrays)
@@ -718,39 +726,61 @@ def test_a_collapsed_norm_on_a_mesh_splitting_its_streams_or_features_runs_each_
     assert {"stream", "tensor"} <= rows, mapped.params["in_specs"]
 
 
-def test_a_collapsed_norms_selector_takes_every_split_its_map_runs_on_whole_rows():
-    """The norm's selector takes the collapsed norm's kernel (`collapsed_rms_kernel`) wherever its map runs
-    whole rows (`_on_whole_rows`, row 17034): a split of the streams' features, of the streams or of the
-    tokens on an Explicit mesh, and the features' beside an Auto axis the read's logical axes name; an
-    injected seam's selection (`rms_kernel`'s `inject`) left them to XLA, a row's features split."""
+def test_the_row_kernels_selectors_take_every_split_their_maps_run_on_whole_rows():
+    """Each row kernel's selector takes its kernel wherever its map runs whole rows (`_whole_rows`, rows 822
+    and 17034): the collapsed norm's (`collapsed_rms_kernel`) a split of the streams' features, of the
+    streams or of the tokens on an Explicit mesh, and the features' beside an Auto axis the read's logical
+    axes name; a plain norm's and an injected seam's (`rms_kernel`) a split of the features or the groups,
+    Sinkhorn's (`sinkhorn_kernel`) a matrix's, a memory blend's (`blend_kernel`) its features'. Each had left
+    them to XLA."""
     from jax.sharding import AbstractMesh, AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.sharding import RESIDUAL
 
-    def chosen(mesh, spec):
-        def typed(shape, dtype, spec):
-            return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
-
+    def chosen(mesh, select, *operands):
         found = []
 
-        def select(streams, pre, scale):
-            found.append(norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, jnp.bfloat16,
-                                                          fp32_statistics=True, axes=RESIDUAL))
-            return streams
+        def selecting(*operands):
+            found.append(select(*operands))
+            return operands[0]
 
+        typed = [jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, spec))
+                 for shape, dtype, spec in operands]
         with jax.sharding.use_abstract_mesh(mesh), generation.assumed("sm90"):
-            jax.eval_shape(select, typed((8, 16, 4, 256), jnp.bfloat16, spec),
-                           typed((8, 16, 4), jnp.float32, PartitionSpec()),
-                           typed((256,), jnp.float32, PartitionSpec()))
+            jax.eval_shape(selecting, *typed)
         return found[0]
 
+    def collapsed(streams, pre, scale):
+        return norm_swiglu.collapsed_rms_kernel("auto", streams, pre, scale, jnp.bfloat16,
+                                                fp32_statistics=True, axes=RESIDUAL)
+
+    def injected(x, branch, inject, scale):
+        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True, branch=branch,
+                                      inject=inject)
+
+    def plain(x, scale):
+        return norm_swiglu.rms_kernel("auto", x, scale, jnp.bfloat16, fp32_statistics=True)
+
+    bf16, f32, whole = jnp.bfloat16, jnp.float32, PartitionSpec()
     explicit = AbstractMesh((2,), ("tensor",), axis_types=(AxisType.Explicit,))
     mixed = AbstractMesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Auto, AxisType.Explicit))
     for mesh, spec in ((explicit, PartitionSpec(None, None, None, "tensor")),
                        (explicit, PartitionSpec(None, None, "tensor", None)),
                        (explicit, PartitionSpec(None, "tensor", None, None)),
                        (mixed, PartitionSpec(None, None, None, "tensor"))):
-        assert chosen(mesh, spec) == "pallas", (mesh, spec)
+        assert chosen(mesh, collapsed, ((8, 16, 4, 256), bf16, spec), ((8, 16, 4), f32, whole),
+                      ((256,), f32, whole)) == "pallas", (mesh, spec)
+    tensor = PartitionSpec(None, None, "tensor")
+    assert chosen(explicit, plain, ((8, 16, 256), bf16, tensor), ((256,), f32, whole)) == "pallas"
+    for spec in (PartitionSpec(None, None, None, "tensor"), PartitionSpec(None, None, "tensor", None)):
+        assert chosen(explicit, injected, ((8, 16, 4, 256), bf16, spec), ((8, 16, 256), bf16, whole),
+                      ((8, 16, 4), bf16, whole), ((4, 256), f32, whole)) == "pallas", spec
+    assert chosen(explicit, lambda logits: norm_swiglu.sinkhorn_kernel("auto", logits, 10),
+                  ((8, 16, 4, 4), f32, PartitionSpec(None, None, None, "tensor"))) == "pallas"
+    lanes = ((4, 8, 16, 256), bf16, PartitionSpec(None, None, None, "tensor"))
+    assert chosen(explicit, lambda lanes, mixing, rate, total: norm_swiglu.blend_kernel(
+        "auto", lanes, mixing, rate, total), lanes, ((8, 16, 4, 4), f32, whole), ((8, 16, 4), f32, whole),
+        ((8, 16, 256), bf16, tensor)) == "pallas"
 
 
 def _row_kernels() -> dict:
