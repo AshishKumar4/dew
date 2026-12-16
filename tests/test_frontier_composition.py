@@ -194,17 +194,14 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     deltas = {"/".join(path): bool(np.any(leaf))
               for path, leaf in predicted.items() if path[-1] == "pass_delta"}
     assert deltas and all(deltas.values()), deltas
-    # Each leaf by its name below its layer, each row of a memory's update tables its own (`CrossPassMemory`:
-    # a row the pass that applies its update reads, row 17067). A QSA indexer's weights choose its keys alone,
-    # which no derivative reads, and no loss of the objective's trains them (`IndexerTraining` takes an MLA
-    # indexer or MSA's selection): every other leaf takes one.
-    moved: dict[str, bool] = {}
-    for path, leaf in gradients.items():
-        if "indexer" not in path:
-            name = "/".join(path[1:])
-            moved[name] = moved.get(name, False) or bool(np.any(leaf))
-    unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
-    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
+    # Each leaf by its whole path, each row of a memory's update tables its own (`CrossPassMemory`: a row the
+    # pass that applies its update reads, row 17067), so no leaf of one bank stands for another's of its name
+    # (row 17187: a prelude layer's moved leaf stood for a loop's or a coda's). A QSA indexer's weights choose
+    # its keys alone, which no derivative reads, and no loss of the objective's trains them
+    # (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
+    unmoved = sorted("/".join(path) for path, leaf in gradients.items()
+                     if "indexer" not in path and not np.any(leaf))
+    infinite = sorted("/".join(path) for path, leaf in gradients.items() if not np.isfinite(leaf).all())
     assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
