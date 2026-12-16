@@ -1,13 +1,16 @@
 import RimeCanon.Funs
 import Rime.Facts.Walk
 import Rime.Canon.Valid
+import Rime.Canon.Reach
 
 /-!
 # Tarjan's strongly connected components (`rime_canon::cert::tarjan_multi_root`)
 
 `tarjan_multi_root` visits every node reachable from its roots once, depth first, and numbers their
 strongly connected components in the order it closes them: never an index past an end, never a
-counter past its type (the graph valid, `ValidCsr`, and its counts fitting, `CountsFit`).
+counter past its type (the graph valid, `ValidCsr`, and its counts fitting, `CountsFit`; `Walk`).
+Its components are exactly the graph's strongly connected ones among the nodes the roots reach,
+numbered in reverse topological order (`Sound`, `walk_numbering`, against `Reach.lean`).
 -/
 
 open Aeneas Aeneas.Std Result rime_canon
@@ -1058,12 +1061,834 @@ theorem walk_root {g : cert.GraphView} (hg : ValidCsr g)
   · exact w.members_nodup
   · exact w.scc_members
 
+/-! ## The components are the graph's strongly connected ones
+
+Beside `Walk`'s bounds, the walk keeps Tarjan's invariant on the graph itself (`Sound`); at the end
+it makes the components exactly those of `Reach.lean`'s specification (`SccNumbering`). -/
+
+/-- `v` is one of `u`'s children: an edge position of `u`'s holds it. -/
+def Edge (g : cert.GraphView) (u v : ℕ) : Prop :=
+  u < g.kinds.length ∧ ∃ e, at! g.edge_starts u ≤ e ∧ e < at! g.edge_ends u ∧ at! g.edges e = v
+
+/-- `u` reaches `v` along the graph's edges (`v` itself included). -/
+abbrev Reach (g : cert.GraphView) : ℕ → ℕ → Prop := Relation.ReflTransGen (Edge g)
+
+/-- Some root reaches `v`. -/
+def FromRoots (g : cert.GraphView) (roots : Slice Std.Usize) (v : ℕ) : Prop :=
+  ∃ i < roots.length, Reach g (at! roots i) v
+
+section Order
+
+variable {g : cert.GraphView} {index lowlink : Slice Std.U32} {on_stack : Slice Bool}
+  {stack call_node call_edge offsets members : Slice Std.Usize} {node_scc : Slice Std.U32}
+  {top count len next walked frames : ℕ}
+
+/-- The frames' nodes are numbered in the order the frames were opened. -/
+theorem Walk.frame_lt (w : Walk g index lowlink on_stack stack call_node call_edge offsets members
+    node_scc top count len next walked frames) {k k' : ℕ} (hkk : k < k') (hk' : k' < frames) :
+    at! index (at! call_node k) < at! index (at! call_node k') := by
+  obtain ⟨P, hPpos, hPmono, -⟩ := w.frame_pos
+  have h1 := hPpos k (by omega)
+  have h2 := hPpos k' hk'
+  have := w.stack_order _ _ (hPmono k k' hkk hk') h2.1
+  rwa [h1.2, h2.2] at this
+
+theorem Walk.frame_le (w : Walk g index lowlink on_stack stack call_node call_edge offsets members
+    node_scc top count len next walked frames) {k k' : ℕ} (hkk : k ≤ k') (hk' : k' < frames) :
+    at! index (at! call_node k) ≤ at! index (at! call_node k') := by
+  rcases Nat.lt_or_eq_of_le hkk with h | h
+  · exact le_of_lt (w.frame_lt h hk')
+  · exact le_of_eq (by rw [h])
+
+/-- A stack node numbered at most another sits at most as high. -/
+theorem Walk.stack_le (w : Walk g index lowlink on_stack stack call_node call_edge offsets members
+    node_scc top count len next walked frames) {i j : ℕ} (hj : j < top)
+    (h : at! index (at! stack j) ≤ at! index (at! stack i)) : j ≤ i := by
+  by_contra hji
+  have := w.stack_order i j (by omega) hj
+  omega
+
+theorem Walk.frame_on (w : Walk g index lowlink on_stack stack call_node call_edge offsets members
+    node_scc top count len next walked frames) {k : ℕ} (hk : k < frames) :
+    ∃ i < top, at! stack i = at! call_node k := by
+  obtain ⟨P, hPpos, -, -⟩ := w.frame_pos
+  exact ⟨P k, (hPpos k hk).1, (hPpos k hk).2⟩
+
+theorem Walk.frame_inj (w : Walk g index lowlink on_stack stack call_node call_edge offsets members
+    node_scc top count len next walked frames) {k k' : ℕ} (hk : k < frames) (hk' : k' < frames)
+    (h : at! call_node k = at! call_node k') : k = k' := by
+  by_contra hne
+  rcases Nat.lt_or_gt_of_ne hne with hlt | hlt
+  · have := w.frame_lt hlt hk'; rw [h] at this; omega
+  · have := w.frame_lt hlt hk; rw [h] at this; omega
+
+/-- A node in a component has a component number below `u32::MAX`. -/
+theorem Walk.scc_ne (hg : ValidCsr g) (w : Walk g index lowlink on_stack stack call_node call_edge
+    offsets members node_scc top count len next walked frames) {x : ℕ}
+    (h : at! node_scc x < count) : at! node_scc x ≠ U32.max := by
+  have := hg.nodes
+  have := countUpTo_le (Visited index) g.kinds.length
+  rw [← w.numbered] at this
+  have := w.closed
+  have := w.split
+  omega
+
+end Order
+
+/-- Tarjan's invariant, on the graph itself: every numbered node reachable from a root; each
+frame's node a child of the one below and reaching every stack node numbered from it on; each
+stack node's low link the number of a stack node it reaches; a stack node no frame holds numbered
+above its low link, which is at least that of the frame whose part of the stack holds it; each
+child a stack node has walked closed, or on the stack numbered at least its low link; each child
+of a closed node closed in a component no later; and the nodes of a component reaching each
+other. -/
+structure Sound (g : cert.GraphView) (roots : Slice Std.Usize) (index lowlink : Slice Std.U32)
+    (stack call_node call_edge : Slice Std.Usize) (node_scc : Slice Std.U32) (top frames : ℕ) :
+    Prop where
+  reached : ∀ v < g.kinds.length, Visited index v → FromRoots g roots v
+  chain : ∀ k, k + 1 < frames → Edge g (at! call_node k) (at! call_node (k + 1))
+  down : ∀ k < frames, ∀ i < top, at! index (at! call_node k) ≤ at! index (at! stack i) →
+    Reach g (at! call_node k) (at! stack i)
+  low_path : ∀ i < top, ∃ j < top, at! lowlink (at! stack i) = at! index (at! stack j) ∧
+    Reach g (at! stack i) (at! stack j)
+  done_low : ∀ i < top, (∀ k < frames, at! call_node k ≠ at! stack i) →
+    at! lowlink (at! stack i) < at! index (at! stack i)
+  segment : ∀ k < frames, ∀ i < top, at! index (at! call_node k) ≤ at! index (at! stack i) →
+    (∀ k', k < k' → k' < frames → at! index (at! stack i) < at! index (at! call_node k')) →
+    at! lowlink (at! call_node k) ≤ at! lowlink (at! stack i)
+  scanned : ∀ i < top, ∀ e, at! g.edge_starts (at! stack i) ≤ e →
+    e < at! g.edge_ends (at! stack i) →
+    (∀ k < frames, at! call_node k = at! stack i → e < at! call_edge k) →
+    at! node_scc (at! g.edges e) ≠ U32.max ∨
+      (Among stack 0 top (at! g.edges e) ∧ at! lowlink (at! stack i) ≤ at! index (at! g.edges e))
+  closed_edges : ∀ x < g.kinds.length, at! node_scc x ≠ U32.max → ∀ e,
+    at! g.edge_starts x ≤ e → e < at! g.edge_ends x →
+    at! node_scc (at! g.edges e) ≠ U32.max ∧ at! node_scc (at! g.edges e) ≤ at! node_scc x
+  comp : ∀ x < g.kinds.length, ∀ y < g.kinds.length, at! node_scc x ≠ U32.max →
+    at! node_scc x = at! node_scc y → MutReach (Edge g) x y
+
+section Steps
+
+variable {g : cert.GraphView} {roots : Slice Std.Usize} {index lowlink : Slice Std.U32}
+  {on_stack : Slice Bool} {stack call_node call_edge offsets members : Slice Std.Usize}
+  {node_scc : Slice Std.U32}
+
+/-- Before any root: nothing numbered, on the stack or closed. -/
+theorem sound_init (hnone : ∀ v < g.kinds.length, at! index v = U32.max)
+    (hscc_none : ∀ v < g.kinds.length, at! node_scc v = U32.max) :
+    Sound g roots index lowlink stack call_node call_edge node_scc 0 0 where
+  reached v hv h := absurd (hnone v hv) h
+  chain _ hk := absurd hk (Nat.not_lt_zero _)
+  down _ hk := absurd hk (Nat.not_lt_zero _)
+  low_path _ hi := absurd hi (Nat.not_lt_zero _)
+  done_low _ hi := absurd hi (Nat.not_lt_zero _)
+  segment _ hk := absurd hk (Nat.not_lt_zero _)
+  scanned _ hi := absurd hi (Nat.not_lt_zero _)
+  closed_edges x hx h := absurd (hscc_none x hx) h
+  comp x hx _ _ h := absurd (hscc_none x hx) h
+
+/-- Starting the walk from a root not yet numbered. -/
+theorem sound_root {count len walked : ℕ} {top frames : Std.Usize} {next : Std.U32}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top.val
+      count len next.val walked frames.val)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc top.val frames.val)
+    (hf : frames.val = 0) (root : Std.Usize) (hrn : root.val < g.kinds.length)
+    (hroot : ∃ i < roots.length, at! roots i = root.val) (start : Std.Usize)
+    (hstart : start.val = at! g.edge_starts root.val) :
+    Sound g roots (index.set root next) (lowlink.set root next) (stack.set top root)
+      (call_node.set frames root) (call_edge.set frames start) node_scc (top.val + 1)
+      (frames.val + 1) := by
+  have ht : top.val = 0 := w.empty hf
+  have hI : ∀ x, at! (index.set root next) x = if x = root.val then next.val else at! index x :=
+    fun x => at!_set _ _ _ _ (by rw [w.index_length]; exact hrn)
+  have hL : ∀ x, at! (lowlink.set root next) x =
+      if x = root.val then next.val else at! lowlink x :=
+    fun x => at!_set _ _ _ _ (by rw [w.lowlink_length]; exact hrn)
+  have hS0 : at! (stack.set top root) 0 = root.val := by
+    rw [at!_set stack top root 0 (by rw [w.stack_length]; omega), ht, if_pos' rfl]
+  have hCN0 : at! (call_node.set frames root) 0 = root.val := by
+    rw [at!_set call_node frames root 0 (by rw [w.call_node_length]; omega), hf, if_pos' rfl]
+  have hCE0 : at! (call_edge.set frames start) 0 = start.val := by
+    rw [at!_set call_edge frames start 0 (by rw [w.call_edge_length]; omega), hf, if_pos' rfl]
+  rw [ht, hf]
+  constructor
+  · intro x hx hvis
+    simp only [Visited, hI] at hvis
+    split at hvis
+    · rename_i hxr
+      obtain ⟨i, hi, hri⟩ := hroot
+      exact ⟨i, hi, by rw [hri, hxr]⟩
+    · exact s.reached x hx hvis
+  · intro k hk; omega
+  · intro k hk i hi _
+    obtain rfl : k = 0 := by omega
+    obtain rfl : i = 0 := by omega
+    rw [hCN0, hS0]
+  · intro i hi
+    obtain rfl : i = 0 := by omega
+    exact ⟨0, by omega, by rw [hS0, hL, hI, if_pos' rfl, if_pos' rfl], Relation.ReflTransGen.refl⟩
+  · intro i hi hnf
+    obtain rfl : i = 0 := by omega
+    exact absurd (by rw [hCN0, hS0]) (hnf 0 (by omega))
+  · intro k hk i hi _ _
+    obtain rfl : k = 0 := by omega
+    obtain rfl : i = 0 := by omega
+    exact le_of_eq (by rw [hCN0, hS0])
+  · intro i hi e he1 _ hcur
+    obtain rfl : i = 0 := by omega
+    have := hcur 0 (by omega) (by rw [hCN0, hS0])
+    rw [hCE0, hstart] at this
+    rw [hS0] at he1
+    omega
+  · exact s.closed_edges
+  · exact s.comp
+
+/-- Walking a frame's next edge to a node not yet numbered: push it, and open its frame. -/
+theorem sound_push (hg : ValidCsr g) {count len walked : ℕ} {top frames : Std.Usize}
+    {next : Std.U32}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top.val
+      count len next.val walked frames.val)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc top.val frames.val)
+    (hf : 0 < frames.val) (last : Std.Usize) (hlast : last.val = frames.val - 1)
+    (edge : Std.Usize) (hedge : edge.val = at! call_edge (frames.val - 1))
+    (hlt : edge.val < at! g.edge_ends (at! call_node (frames.val - 1)))
+    (v : Std.Usize) (hv : v.val = at! g.edges edge.val) (hnew : ¬ Visited index v.val)
+    (edge1 : Std.Usize) (hedge1 : edge1.val = edge.val + 1)
+    (start : Std.Usize) (hstart : start.val = at! g.edge_starts v.val) :
+    Sound g roots (index.set v next) (lowlink.set v next) (stack.set top v)
+      (call_node.set frames v) ((call_edge.set last edge1).set frames start) node_scc
+      (top.val + 1) (frames.val + 1) := by
+  obtain ⟨P, hPpos, hPmono, -⟩ := w.frame_pos
+  have hft := frames_le_top hPpos hPmono
+  have hu := hPpos (frames.val - 1) (by omega)
+  have hun : at! call_node (frames.val - 1) < g.kinds.length := by
+    rw [← hu.2]; exact (w.stack_node _ hu.1).1
+  have huv : Visited index (at! call_node (frames.val - 1)) := by
+    rw [← hu.2]; exact (w.stack_node _ hu.1).2
+  have hcur := w.cursor (frames.val - 1) (by omega)
+  have hok := hg.node _ hun
+  have hvn : v.val < g.kinds.length := by
+    rw [hv]; exact hok.2.2.2.2 edge.val (by omega) (by omega)
+  have hnext : next.val < g.kinds.length := by
+    rw [w.numbered]; exact countUpTo_lt hvn hnew
+  have htop : top.val < g.kinds.length := by have := w.split; omega
+  have hI : ∀ x, at! (index.set v next) x = if x = v.val then next.val else at! index x :=
+    fun x => at!_set _ _ _ _ (by rw [w.index_length]; exact hvn)
+  have hL : ∀ x, at! (lowlink.set v next) x = if x = v.val then next.val else at! lowlink x :=
+    fun x => at!_set _ _ _ _ (by rw [w.lowlink_length]; exact hvn)
+  have hS : ∀ i, at! (stack.set top v) i = if i = top.val then v.val else at! stack i :=
+    fun i => at!_set _ _ _ _ (by rw [w.stack_length]; exact htop)
+  have hCN : ∀ k, at! (call_node.set frames v) k =
+      if k = frames.val then v.val else at! call_node k :=
+    fun k => at!_set _ _ _ _ (by rw [w.call_node_length]; omega)
+  have hCE : ∀ k, at! ((call_edge.set last edge1).set frames start) k =
+      if k = frames.val then start.val else if k = frames.val - 1 then edge.val + 1
+      else at! call_edge k := by
+    intro k
+    rw [at!_set (call_edge.set last edge1) frames start k
+        (by rw [set_length', w.call_edge_length]; omega),
+      at!_set call_edge last edge1 k (by rw [w.call_edge_length]; omega), hlast, hedge1]
+  have hIv : at! (index.set v next) v.val = next.val := by rw [hI, if_pos' rfl]
+  have hIo : ∀ x, x ≠ v.val → at! (index.set v next) x = at! index x :=
+    fun x hx => by rw [hI, if_neg' hx]
+  have hLv : at! (lowlink.set v next) v.val = next.val := by rw [hL, if_pos' rfl]
+  have hLo : ∀ x, x ≠ v.val → at! (lowlink.set v next) x = at! lowlink x :=
+    fun x hx => by rw [hL, if_neg' hx]
+  have hSt : at! (stack.set top v) top.val = v.val := by rw [hS, if_pos' rfl]
+  have hSi : ∀ i < top.val, at! (stack.set top v) i = at! stack i :=
+    fun i hi => by rw [hS, if_neg' (by omega)]
+  have hCNt : at! (call_node.set frames v) frames.val = v.val := by rw [hCN, if_pos' rfl]
+  have hCNo : ∀ k < frames.val, at! (call_node.set frames v) k = at! call_node k :=
+    fun k hk => by rw [hCN, if_neg' (by omega)]
+  have hCEt : at! ((call_edge.set last edge1).set frames start) frames.val = start.val := by
+    rw [hCE, if_pos' rfl]
+  have hCEl : at! ((call_edge.set last edge1).set frames start) (frames.val - 1) =
+      edge.val + 1 := by
+    rw [hCE, if_neg' (by omega), if_pos' rfl]
+  have hCEo : ∀ k < frames.val, k ≠ frames.val - 1 →
+      at! ((call_edge.set last edge1).set frames start) k = at! call_edge k :=
+    fun k hk hkl => by rw [hCE, if_neg' (by omega), if_neg' hkl]
+  have hstack_ne : ∀ i < top.val, at! stack i ≠ v.val := fun i hi h =>
+    hnew (h ▸ (w.stack_node i hi).2)
+  have hframe_ne : ∀ k < frames.val, at! call_node k ≠ v.val := by
+    intro k hk
+    rw [← (hPpos k hk).2]
+    exact hstack_ne _ (hPpos k hk).1
+  have hidx : ∀ i < top.val, at! index (at! stack i) < next.val := fun i hi =>
+    w.index_lt _ (w.stack_node i hi).1 (w.stack_node i hi).2
+  have hEuv : Edge g (at! call_node (frames.val - 1)) v.val :=
+    ⟨hun, edge.val, by omega, hlt, hv.symm⟩
+  have hgrow : ∀ x, Among stack 0 top.val x →
+      Among (stack.set top v) 0 (top.val + 1) x ∧ x ≠ v.val := by
+    rintro x ⟨j, -, hj, rfl⟩
+    exact ⟨⟨j, Nat.zero_le _, by omega, hSi j hj⟩, hstack_ne j hj⟩
+  constructor
+  · -- reached: the new node is a child of the frame's
+    intro x hx hvis
+    simp only [Visited, hI] at hvis
+    split at hvis
+    · rename_i hxv
+      rw [hxv]
+      obtain ⟨i, hi, hr⟩ := s.reached _ hun huv
+      exact ⟨i, hi, hr.tail hEuv⟩
+    · exact s.reached x hx hvis
+  · -- chain
+    intro k hk
+    rw [hCNo k (by omega)]
+    by_cases hk1 : k + 1 = frames.val
+    · rw [hk1, hCNt, show k = frames.val - 1 by omega]
+      exact hEuv
+    · rw [hCNo (k + 1) (by omega)]
+      exact s.chain k (by omega)
+  · -- down
+    intro k hk i hi hle
+    by_cases hit : i = top.val
+    · subst hit
+      rw [hSt]
+      by_cases hkf : k = frames.val
+      · subst hkf
+        rw [hCNt]
+      · rw [hCNo k (by omega)]
+        have hle' : at! index (at! call_node k) ≤ at! index (at! stack (P (frames.val - 1))) := by
+          rw [hu.2]; exact w.frame_le (show k ≤ frames.val - 1 by omega) (by omega)
+        have := s.down k (by omega) _ hu.1 hle'
+        rw [hu.2] at this
+        exact this.tail hEuv
+    · have hit' : i < top.val := by omega
+      rw [hSi i hit'] at hle ⊢
+      by_cases hkf : k = frames.val
+      · exfalso
+        subst hkf
+        rw [hCNt, hIv, hIo _ (hstack_ne i hit')] at hle
+        have := hidx i hit'
+        omega
+      · rw [hCNo k (by omega)] at hle ⊢
+        rw [hIo _ (hframe_ne k (by omega)), hIo _ (hstack_ne i hit')] at hle
+        exact s.down k (by omega) i hit' hle
+  · -- low_path
+    intro i hi
+    by_cases hit : i = top.val
+    · subst hit
+      exact ⟨top.val, by omega, by rw [hSt, hLv, hIv], Relation.ReflTransGen.refl⟩
+    · have hit' : i < top.val := by omega
+      obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hit'
+      refine ⟨j, by omega, ?_, ?_⟩
+      · rw [hSi i hit', hSi j hj, hLo _ (hstack_ne i hit'), hIo _ (hstack_ne j hj)]
+        exact hlj
+      · rw [hSi i hit', hSi j hj]
+        exact hr
+  · -- done_low
+    intro i hi hnf
+    by_cases hit : i = top.val
+    · subst hit
+      exact absurd (by rw [hCNt, hSt]) (hnf frames.val (by omega))
+    · have hit' : i < top.val := by omega
+      rw [hSi i hit', hLo _ (hstack_ne i hit'), hIo _ (hstack_ne i hit')]
+      refine s.done_low i hit' fun k hk => ?_
+      have := hnf k (by omega)
+      rwa [hCNo k hk, hSi i hit'] at this
+  · -- segment
+    intro k hk i hi hle hseg
+    by_cases hkf : k = frames.val
+    · subst hkf
+      by_cases hit : i = top.val
+      · subst hit
+        exact le_of_eq (by rw [hCNt, hSt])
+      · exfalso
+        have hit' : i < top.val := by omega
+        rw [hCNt, hIv, hSi i hit', hIo _ (hstack_ne i hit')] at hle
+        have := hidx i hit'
+        omega
+    · have hk' : k < frames.val := by omega
+      by_cases hit : i = top.val
+      · exfalso
+        subst hit
+        have := hseg frames.val (by omega) (by omega)
+        rw [hSt, hCNt] at this
+        omega
+      · have hit' : i < top.val := by omega
+        rw [hCNo k hk', hSi i hit', hLo _ (hframe_ne k hk'), hLo _ (hstack_ne i hit')]
+        rw [hCNo k hk', hSi i hit', hIo _ (hframe_ne k hk'), hIo _ (hstack_ne i hit')] at hle
+        refine s.segment k hk' i hit' hle fun k' hkk' hk'f => ?_
+        have := hseg k' hkk' (by omega)
+        rwa [hSi i hit', hCNo k' hk'f, hIo _ (hstack_ne i hit'),
+          hIo _ (hframe_ne k' hk'f)] at this
+  · -- scanned
+    intro i hi e he1 he2 hcur'
+    by_cases hit : i = top.val
+    · exfalso
+      subst hit
+      have := hcur' frames.val (by omega) (by rw [hCNt, hSt])
+      rw [hCEt, hstart] at this
+      rw [hSt] at he1
+      omega
+    · have hit' : i < top.val := by omega
+      rw [hSi i hit'] at he1 he2 ⊢
+      rw [hLo _ (hstack_ne i hit')]
+      by_cases hiu : at! stack i = at! call_node (frames.val - 1)
+      · have hel : e ≤ edge.val := by
+          have := hcur' (frames.val - 1) (by omega) (by rw [hCNo _ (by omega), hSi i hit', hiu])
+          rw [hCEl] at this
+          omega
+        rcases Nat.lt_or_eq_of_le hel with hlt' | heq
+        · rcases s.scanned i hit' e he1 he2 (fun k hk hk' => by
+              have := w.frame_inj hk (show frames.val - 1 < frames.val by omega) (hk'.trans hiu)
+              subst this
+              omega) with h | ⟨ha, hle⟩
+          · exact Or.inl h
+          · exact Or.inr ⟨(hgrow _ ha).1, by rw [hIo _ (hgrow _ ha).2]; exact hle⟩
+        · subst heq
+          right
+          refine ⟨⟨top.val, Nat.zero_le _, by omega, by rw [hSt, hv]⟩, ?_⟩
+          rw [← hv, hIv]
+          have := w.low_le i hit'
+          have := hidx i hit'
+          omega
+      · have hno : ∀ k < frames.val, at! call_node k = at! stack i → e < at! call_edge k := by
+          intro k hk hk'
+          have h := hcur' k (by omega) (by rw [hCNo k hk, hSi i hit', hk'])
+          have hkl : k ≠ frames.val - 1 := fun h' => hiu (by rw [← hk', h'])
+          rwa [hCEo k hk hkl] at h
+        rcases s.scanned i hit' e he1 he2 hno with h | ⟨ha, hle⟩
+        · exact Or.inl h
+        · exact Or.inr ⟨(hgrow _ ha).1, by rw [hIo _ (hgrow _ ha).2]; exact hle⟩
+  · exact s.closed_edges
+  · exact s.comp
+
+/-- Walking a frame's next edge to a node already numbered, the frame's node's low link lowered to
+the node's number where the node is on the stack below it. -/
+theorem sound_seen (hg : ValidCsr g) {top count len next walked : ℕ} {frames : Std.Usize}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top
+      count len next walked frames.val)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc top frames.val)
+    (hf : 0 < frames.val) (last : Std.Usize) (hlast : last.val = frames.val - 1)
+    (edge : Std.Usize) (hedge : edge.val = at! call_edge (frames.val - 1))
+    (hlt : edge.val < at! g.edge_ends (at! call_node (frames.val - 1)))
+    (v : ℕ) (hv : v = at! g.edges edge.val) (hseen : Visited index v) (hvn : v < g.kinds.length)
+    (edge1 : Std.Usize) (hedge1 : edge1.val = edge.val + 1) (low : Slice Std.U32)
+    (hlow : (low = lowlink ∧ (get! on_stack v = true →
+        at! lowlink (at! call_node (frames.val - 1)) ≤ at! index v)) ∨
+      ∃ u : Std.Usize, ∃ iv : Std.U32, u.val = at! call_node (frames.val - 1) ∧
+        iv.val = at! index v ∧ get! on_stack v = true ∧ iv.val < at! lowlink u.val ∧
+        low = lowlink.set u iv) :
+    Sound g roots index low stack call_node (call_edge.set last edge1) node_scc top frames.val := by
+  obtain ⟨P, hPpos, hPmono, -⟩ := w.frame_pos
+  have hft := frames_le_top hPpos hPmono
+  have hu := hPpos (frames.val - 1) (by omega)
+  have hun : at! call_node (frames.val - 1) < g.kinds.length := by
+    rw [← hu.2]; exact (w.stack_node _ hu.1).1
+  have hcur := w.cursor (frames.val - 1) (by omega)
+  have htn : top ≤ g.kinds.length := by
+    have := countUpTo_le (Visited index) g.kinds.length
+    rw [← w.numbered] at this
+    have := w.split
+    omega
+  have hCE : ∀ k, at! (call_edge.set last edge1) k =
+      if k = frames.val - 1 then edge.val + 1 else at! call_edge k := by
+    intro k
+    rw [at!_set call_edge last edge1 k (by rw [w.call_edge_length]; omega), hlast, hedge1]
+  have hEuv : Edge g (at! call_node (frames.val - 1)) v := ⟨hun, edge.val, by omega, hlt, hv.symm⟩
+  -- only the frame's node's low link changes, and only down, to the number of a stack node
+  -- it reaches
+  have hF1 : ∀ x, x ≠ at! call_node (frames.val - 1) → at! low x = at! lowlink x := by
+    intro x hx
+    rcases hlow with ⟨rfl, -⟩ | ⟨u, iv, hu', -, -, -, rfl⟩
+    · rfl
+    · rw [at!_set lowlink u iv x (by rw [w.lowlink_length, hu']; exact hun), if_neg' (by omega)]
+  have hF2 : ∀ x, at! low x ≤ at! lowlink x := by
+    intro x
+    by_cases hx : x = at! call_node (frames.val - 1)
+    · rcases hlow with ⟨rfl, -⟩ | ⟨u, iv, hu', -, -, hivl, rfl⟩
+      · exact le_refl _
+      · rw [at!_set lowlink u iv x (by rw [w.lowlink_length, hu']; exact hun),
+          if_pos' (by omega)]
+        rw [hx, ← hu']
+        omega
+    · exact le_of_eq (hF1 x hx)
+  have hF3 : at! low (at! call_node (frames.val - 1)) =
+        at! lowlink (at! call_node (frames.val - 1)) ∨
+      ∃ j < top, at! low (at! call_node (frames.val - 1)) = at! index (at! stack j) ∧
+        Reach g (at! call_node (frames.val - 1)) (at! stack j) := by
+    rcases hlow with ⟨rfl, -⟩ | ⟨u, iv, hu', hiv, hon, -, rfl⟩
+    · exact Or.inl rfl
+    · obtain ⟨j, -, hj, hjv⟩ := (w.on v hvn).mp hon
+      refine Or.inr ⟨j, hj, ?_, by rw [hjv]; exact Relation.ReflTransGen.single hEuv⟩
+      rw [at!_set lowlink u iv _ (by rw [w.lowlink_length, hu']; exact hun), if_pos' hu'.symm,
+        hjv, hiv]
+  have hF4 : get! on_stack v = true →
+      at! low (at! call_node (frames.val - 1)) ≤ at! index v := by
+    intro hon
+    rcases hlow with ⟨rfl, hkeep⟩ | ⟨u, iv, hu', hiv, -, -, rfl⟩
+    · exact hkeep hon
+    · rw [at!_set lowlink u iv _ (by rw [w.lowlink_length, hu']; exact hun), if_pos' hu'.symm,
+        hiv]
+  clear hlow
+  constructor
+  · exact s.reached
+  · exact s.chain
+  · exact s.down
+  · -- low_path
+    intro i hi
+    by_cases hiu : at! stack i = at! call_node (frames.val - 1)
+    · rcases hF3 with h | ⟨j, hj, hlj, hr⟩
+      · obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hi
+        exact ⟨j, hj, by rw [hiu, h, ← hiu]; exact hlj, hr⟩
+      · exact ⟨j, hj, by rw [hiu]; exact hlj, by rw [hiu]; exact hr⟩
+    · obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hi
+      exact ⟨j, hj, by rw [hF1 _ hiu]; exact hlj, hr⟩
+  · -- done_low
+    intro i hi hnf
+    have hiu : at! stack i ≠ at! call_node (frames.val - 1) :=
+      fun h => hnf (frames.val - 1) (by omega) h.symm
+    rw [hF1 _ hiu]
+    exact s.done_low i hi hnf
+  · -- segment
+    intro k hk i hi hle hseg
+    have h := s.segment k hk i hi hle hseg
+    by_cases hiu : at! stack i = at! call_node (frames.val - 1)
+    · have hk1 : k = frames.val - 1 := by
+        by_contra hne
+        have := hseg (frames.val - 1) (by omega) (by omega)
+        rw [hiu] at this
+        omega
+      subst hk1
+      exact le_of_eq (by rw [hiu])
+    · rw [hF1 _ hiu]
+      exact le_trans (hF2 _) h
+  · -- scanned
+    intro i hi e he1 he2 hcur'
+    by_cases hiu : at! stack i = at! call_node (frames.val - 1)
+    · have hel : e ≤ edge.val := by
+        have := hcur' (frames.val - 1) (by omega) hiu.symm
+        rw [hCE, if_pos' rfl] at this
+        omega
+      rcases Nat.lt_or_eq_of_le hel with hlt' | heq
+      · rcases s.scanned i hi e he1 he2 (fun k hk hk' => by
+            have := w.frame_inj hk (show frames.val - 1 < frames.val by omega) (hk'.trans hiu)
+            subst this
+            omega) with h | ⟨ha, hle⟩
+        · exact Or.inl h
+        · exact Or.inr ⟨ha, le_trans (hF2 _) hle⟩
+      · subst heq
+        rw [← hv, hiu]
+        by_cases hon : get! on_stack v = true
+        · exact Or.inr ⟨(w.on v hvn).mp hon, hF4 hon⟩
+        · left
+          have hnot : ¬ Among stack 0 top v := fun h => hon ((w.on v hvn).mpr h)
+          exact w.scc_ne hg (w.closed_scc v hvn hseen hnot)
+    · have hno : ∀ k < frames.val, at! call_node k = at! stack i → e < at! call_edge k := by
+        intro k hk hk'
+        have h := hcur' k hk hk'
+        have hkl : k ≠ frames.val - 1 := fun h' => hiu (by rw [← hk', h'])
+        rwa [hCE, if_neg' hkl] at h
+      rcases s.scanned i hi e he1 he2 hno with h | ⟨ha, hle⟩
+      · exact Or.inl h
+      · exact Or.inr ⟨ha, le_trans (hF2 _) hle⟩
+  · exact s.closed_edges
+  · exact s.comp
+
+/-- Returning from a frame whose node's low link is its number: the stack down to it closes as
+the next component, every node of which reaches the frame's node and back. -/
+theorem sound_close (hg : ValidCsr g) {top count len next walked frames : ℕ}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top
+      count len next walked frames)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc top frames)
+    (hf : 0 < frames)
+    (hend : at! g.edge_ends (at! call_node (frames - 1)) ≤ at! call_edge (frames - 1))
+    (heq : at! lowlink (at! call_node (frames - 1)) = at! index (at! call_node (frames - 1)))
+    (id : Std.U32) (hid : id.val = count)
+    (t : ℕ) (on' : Slice Bool) (scc' : Slice Std.U32) (mem' : Slice Std.Usize) (len' : ℕ)
+    (hpop : Popped (at! call_node (frames - 1)) id stack top on_stack node_scc members len t on'
+      scc' mem' len')
+    (hlast : at! stack t = at! call_node (frames - 1)) (htop : t < top) :
+    Sound g roots index lowlink stack call_node call_edge scc' t (frames - 1) := by
+  have hscc' := hpop.scc_eq
+  have hidne : id.val ≠ U32.max := by
+    have := hg.nodes
+    have := countUpTo_le (Visited index) g.kinds.length
+    rw [← w.numbered] at this
+    have := w.closed
+    have := w.split
+    omega
+  have hge : ∀ i, t ≤ i → i < top →
+      at! index (at! call_node (frames - 1)) ≤ at! index (at! stack i) := by
+    intro i hti hit
+    rw [← hlast]
+    rcases Nat.lt_or_eq_of_le hti with h | h
+    · exact le_of_lt (w.stack_order t i h hit)
+    · exact le_of_eq (by rw [h])
+  have hnf : ∀ i, t < i → i < top → ∀ k < frames, at! call_node k ≠ at! stack i := by
+    intro i hti hit k hk hk'
+    have h1 := w.frame_le (show k ≤ frames - 1 by omega) (by omega)
+    rw [hk', ← hlast] at h1
+    have := w.stack_order t i hti hit
+    omega
+  have hseg : ∀ i, t ≤ i → i < top →
+      at! lowlink (at! call_node (frames - 1)) ≤ at! lowlink (at! stack i) := fun i hti hit =>
+    s.segment (frames - 1) (by omega) i hit (hge i hti hit) fun _ _ h2 => absurd h2 (by omega)
+  -- each popped node reaches the frame's node, by low links down the stack
+  have hup : ∀ m, ∀ i, t ≤ i → i < top → at! index (at! stack i) ≤ m →
+      Reach g (at! stack i) (at! call_node (frames - 1)) := by
+    intro m
+    induction m using Nat.strong_induction_on with
+    | _ m ih =>
+      intro i hti hit hm
+      by_cases hit' : i = t
+      · subst hit'
+        rw [hlast]
+      · have hlow := s.done_low i hit (hnf i (by omega) hit)
+        obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hit
+        have htj : t ≤ j := by
+          have : at! index (at! stack t) ≤ at! index (at! stack j) := by
+            rw [hlast, ← heq, ← hlj]; exact hseg i hti hit
+          exact w.stack_le htop this
+        exact hr.trans (ih (at! index (at! stack j)) (by omega) j htj hj (le_refl _))
+  have hmut : ∀ x, Among stack t top x → MutReach (Edge g) x (at! call_node (frames - 1)) := by
+    rintro x ⟨i, hti, hit, rfl⟩
+    exact ⟨hup _ i hti hit (le_refl _), s.down (frames - 1) (by omega) i hit (hge i hti hit)⟩
+  have hfree : ∀ x, at! node_scc x ≠ U32.max → ¬ Among stack t top x := by
+    rintro x hx ⟨j, -, hj, rfl⟩
+    exact hx (w.stack_free j hj)
+  constructor
+  · exact s.reached
+  · exact fun k hk => s.chain k (by omega)
+  · exact fun k hk i hi hle => s.down k (by omega) i (by omega) hle
+  · -- low_path: a low link below a stack node's number is a lower stack node's
+    intro i hi
+    obtain ⟨j, hj, hlj, hr⟩ := s.low_path i (by omega)
+    refine ⟨j, ?_, hlj, hr⟩
+    have := w.stack_le (i := i) hj (by rw [← hlj]; exact w.low_le i (by omega))
+    omega
+  · intro i hi hnf'
+    refine s.done_low i (by omega) fun k hk => ?_
+    by_cases hkl : k = frames - 1
+    · rw [hkl, ← hlast]
+      intro h
+      have := w.stack_nodup t htop i (by omega) h
+      omega
+    · exact hnf' k (by omega)
+  · intro k hk i hi hle hseg'
+    refine s.segment k (by omega) i (by omega) hle fun k' hkk' hk' => ?_
+    by_cases hkl : k' = frames - 1
+    · rw [hkl, ← hlast]; exact w.stack_order i t hi htop
+    · exact hseg' k' hkk' (by omega)
+  · -- scanned: a child closed now is in a component
+    intro i hi e he1 he2 hcur'
+    have hne : at! stack i ≠ at! call_node (frames - 1) := by
+      rw [← hlast]; intro h; have := w.stack_nodup i (by omega) t htop h; omega
+    rcases s.scanned i (by omega) e he1 he2 (fun k hk hk' => by
+        by_cases hkl : k = frames - 1
+        · subst hkl; exact absurd hk'.symm hne
+        · exact hcur' k (by omega) hk') with h | ⟨ha, hle⟩
+    · left
+      rw [hscc']
+      split
+      · exact hidne
+      · exact h
+    · by_cases hp : Among stack t top (at! g.edges e)
+      · left
+        rw [hscc', if_pos' hp]
+        exact hidne
+      · exact Or.inr ⟨(among_prefix w.stack_nodup (le_of_lt htop) _).mpr ⟨ha, hp⟩, hle⟩
+  · -- closed_edges: each child of a closed node is closed no later
+    intro x hx hxs e he1 he2
+    rw [hscc' x] at hxs ⊢
+    by_cases hxp : Among stack t top x
+    · rw [if_pos' hxp]
+      obtain ⟨i, hti, hit, rfl⟩ := hxp
+      have hall : ∀ k < frames, at! call_node k = at! stack i → e < at! call_edge k := by
+        intro k hk hk'
+        have hkl : k = frames - 1 := by
+          by_contra hne
+          rcases Nat.lt_or_eq_of_le hti with h | h
+          · exact hnf i h hit k hk hk'
+          · have := w.frame_lt (show k < frames - 1 by omega) (by omega)
+            rw [hk', ← h, hlast] at this
+            omega
+        subst hkl
+        rw [← hk'] at he2
+        omega
+      have hwn : at! g.edges e < g.kinds.length :=
+        (hg.node _ (w.stack_node i hit).1).2.2.2.2 e he1 he2
+      rcases s.scanned i hit e he1 he2 hall with h | ⟨ha, hle⟩
+      · rw [hscc', if_neg' (hfree _ h)]
+        have := (w.scc_visited _ hwn h).2
+        exact ⟨h, by omega⟩
+      · by_cases hp : Among stack t top (at! g.edges e)
+        · rw [hscc', if_pos' hp]
+          exact ⟨hidne, le_refl _⟩
+        · exfalso
+          obtain ⟨j, -, hj, hjw⟩ := ha
+          have hjt : j < t := by
+            by_contra h
+            exact hp ⟨j, by omega, hj, hjw⟩
+          have h1 := w.stack_order j t hjt htop
+          rw [hjw, hlast] at h1
+          have := hseg i hti hit
+          omega
+    · rw [if_neg' hxp] at hxs ⊢
+      obtain ⟨h1, h2⟩ := s.closed_edges x hx hxs e he1 he2
+      rw [hscc', if_neg' (hfree _ h1)]
+      exact ⟨h1, h2⟩
+  · -- comp: the new component's nodes reach one another through the frame's node
+    intro x hx y hy hxs hxy
+    rw [hscc' x] at hxs
+    rw [hscc' x, hscc' y] at hxy
+    by_cases hxp : Among stack t top x <;> by_cases hyp : Among stack t top y
+    · exact (hmut x hxp).trans (hmut y hyp).symm
+    · exfalso
+      rw [if_pos' hxp, if_neg' hyp] at hxy
+      have hy' : at! node_scc y ≠ U32.max := by rw [← hxy]; exact hidne
+      have := (w.scc_visited y hy hy').2
+      omega
+    · exfalso
+      rw [if_neg' hxp, if_pos' hyp] at hxy
+      rw [if_neg' hxp] at hxs
+      have := (w.scc_visited x hx hxs).2
+      omega
+    · rw [if_neg' hxp, if_neg' hyp] at hxy
+      rw [if_neg' hxp] at hxs
+      exact s.comp x hx y hy hxs hxy
+
+/-- Returning from a frame whose node's low link is below its number: it stays on the stack, and
+the parent frame's node's low link falls to it where it is lower. -/
+theorem sound_keep {top count len next walked frames : ℕ}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top
+      count len next walked frames)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc top frames)
+    (h1 : 1 < frames)
+    (hend : at! g.edge_ends (at! call_node (frames - 1)) ≤ at! call_edge (frames - 1))
+    (hne : at! lowlink (at! call_node (frames - 1)) ≠ at! index (at! call_node (frames - 1)))
+    (low : Slice Std.U32)
+    (hlow : (low = lowlink ∧
+        at! lowlink (at! call_node (frames - 2)) ≤ at! lowlink (at! call_node (frames - 1))) ∨
+      ∃ parent : Std.Usize, ∃ x : Std.U32, parent.val = at! call_node (frames - 2) ∧
+        x.val = at! lowlink (at! call_node (frames - 1)) ∧ x.val < at! lowlink parent.val ∧
+        low = lowlink.set parent x) :
+    Sound g roots index low stack call_node call_edge node_scc top (frames - 1) := by
+  obtain ⟨iu, hiu, hiuU⟩ := w.frame_on (show frames - 1 < frames by omega)
+  obtain ⟨ip, hip, hipP⟩ := w.frame_on (show frames - 2 < frames by omega)
+  have hpn : at! call_node (frames - 2) < g.kinds.length := by
+    rw [← hipP]; exact (w.stack_node _ hip).1
+  have hUlow :
+      at! lowlink (at! call_node (frames - 1)) < at! index (at! call_node (frames - 1)) := by
+    have := w.low_le iu hiu
+    rw [hiuU] at this
+    omega
+  have hch : Edge g (at! call_node (frames - 2)) (at! call_node (frames - 1)) := by
+    have := s.chain (frames - 2) (by omega)
+    rwa [show frames - 2 + 1 = frames - 1 by omega] at this
+  have hPU := w.frame_lt (show frames - 2 < frames - 1 by omega) (by omega)
+  -- the low links: only the parent's changes, to the lower of its own and the frame node's
+  have hG1 : ∀ y, y ≠ at! call_node (frames - 2) → at! low y = at! lowlink y := by
+    intro y hy
+    rcases hlow with ⟨rfl, -⟩ | ⟨p, x, hp, -, -, rfl⟩
+    · rfl
+    · rw [at!_set lowlink p x y (by rw [w.lowlink_length, hp]; exact hpn), if_neg' (by omega)]
+  have hG2 : at! low (at! call_node (frames - 2)) ≤ at! lowlink (at! call_node (frames - 2)) ∧
+      at! low (at! call_node (frames - 2)) ≤ at! lowlink (at! call_node (frames - 1)) ∧
+      (at! low (at! call_node (frames - 2)) = at! lowlink (at! call_node (frames - 2)) ∨
+        at! low (at! call_node (frames - 2)) = at! lowlink (at! call_node (frames - 1))) := by
+    rcases hlow with ⟨rfl, hle⟩ | ⟨p, x, hp, hx, hxl, rfl⟩
+    · exact ⟨le_refl _, hle, Or.inl rfl⟩
+    · rw [at!_set lowlink p x _ (by rw [w.lowlink_length, hp]; exact hpn), if_pos' hp.symm]
+      rw [hp] at hxl
+      exact ⟨by omega, by omega, Or.inr hx⟩
+  have hG : ∀ y, at! low y ≤ at! lowlink y := by
+    intro y
+    by_cases hy : y = at! call_node (frames - 2)
+    · rw [hy]; exact hG2.1
+    · exact le_of_eq (hG1 y hy)
+  clear hlow
+  constructor
+  · exact s.reached
+  · exact fun k hk => s.chain k (by omega)
+  · exact fun k hk i hi hle => s.down k (by omega) i hi hle
+  · -- low_path: the parent's new low link is one the frame's node reaches, past their edge
+    intro i hi
+    by_cases hp : at! stack i = at! call_node (frames - 2)
+    · rcases hG2.2.2 with h | h
+      · obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hi
+        exact ⟨j, hj, by rw [hp, h, ← hp]; exact hlj, hr⟩
+      · obtain ⟨j, hj, hlj, hr⟩ := s.low_path iu hiu
+        refine ⟨j, hj, ?_, ?_⟩
+        · rw [hp, h, ← hiuU]; exact hlj
+        · rw [hp]
+          rw [hiuU] at hr
+          exact Relation.ReflTransGen.head hch hr
+    · obtain ⟨j, hj, hlj, hr⟩ := s.low_path i hi
+      exact ⟨j, hj, by rw [hG1 _ hp]; exact hlj, hr⟩
+  · -- done_low: the frame's node is now no frame's, below its number
+    intro i hi hnf
+    have hp : at! stack i ≠ at! call_node (frames - 2) :=
+      fun h => hnf (frames - 2) (by omega) h.symm
+    rw [hG1 _ hp]
+    by_cases hU : at! stack i = at! call_node (frames - 1)
+    · rw [hU]; exact hUlow
+    · refine s.done_low i hi fun k hk => ?_
+      by_cases hk1 : k = frames - 1
+      · rw [hk1]; exact fun h => hU h.symm
+      · exact hnf k (by omega)
+  · -- segment: the frame's part of the stack joins its parent's
+    intro k hk i hi hle hseg
+    by_cases hkp : k = frames - 2
+    · subst hkp
+      by_cases hiU : at! index (at! stack i) < at! index (at! call_node (frames - 1))
+      · have h := s.segment (frames - 2) (by omega) i hi hle fun k' h1 h2 => by
+          rw [show k' = frames - 1 by omega]; exact hiU
+        by_cases hp : at! stack i = at! call_node (frames - 2)
+        · exact le_of_eq (by rw [hp])
+        · rw [hG1 _ hp]; exact le_trans hG2.1 h
+      · have h := s.segment (frames - 1) (by omega) i hi (by omega)
+          fun _ _ h2 => absurd h2 (by omega)
+        have hp : at! stack i ≠ at! call_node (frames - 2) := fun h' => by
+          rw [h'] at hiU; exact hiU hPU
+        rw [hG1 _ hp]; exact le_trans hG2.2.1 h
+    · have hk' : k < frames - 2 := by omega
+      have h := s.segment k (by omega) i hi hle fun k' h1 h2 => by
+        by_cases hk1 : k' = frames - 1
+        · have := hseg (k + 1) (by omega) (by omega)
+          have := w.frame_le (show k + 1 ≤ frames - 1 by omega) (by omega)
+          rw [hk1]; omega
+        · exact hseg k' h1 (by omega)
+      have hkp' : at! call_node k ≠ at! call_node (frames - 2) := fun h' => by
+        have := w.frame_inj (show k < frames by omega) (show frames - 2 < frames by omega) h'
+        omega
+      rw [hG1 _ hkp']
+      by_cases hp : at! stack i = at! call_node (frames - 2)
+      · exfalso
+        have := hseg (frames - 2) (by omega) (by omega)
+        rw [hp] at this
+        omega
+      · rw [hG1 _ hp]; exact h
+  · -- scanned: the frame's node has walked all its edges
+    intro i hi e he1 he2 hcur'
+    have hno : ∀ k < frames, at! call_node k = at! stack i → e < at! call_edge k := by
+      intro k hk hk'
+      by_cases hk1 : k = frames - 1
+      · subst hk1
+        rw [hk'] at hend
+        omega
+      · exact hcur' k (by omega) hk'
+    rcases s.scanned i hi e he1 he2 hno with h | ⟨ha, hle⟩
+    · exact Or.inl h
+    · exact Or.inr ⟨ha, le_trans (hG _) hle⟩
+  · exact s.closed_edges
+  · exact s.comp
+
+end Steps
+
 /-! ## The core's loops -/
 
 /-- The core's loop state: its buffers and counters, as the extraction threads them. -/
 abbrev TState := Slice Std.U32 × Slice Std.U32 × Slice Bool × Slice Std.Usize × Slice Std.Usize ×
   Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Slice Std.U32 × Std.Usize × Std.Usize ×
   Std.Usize × Std.U32 × Std.Usize × Std.Usize
+
+/-- `Sound` over a loop state. -/
+def SoundS (g : cert.GraphView) (roots : Slice Std.Usize) : TState → Prop
+  | (index, lowlink, _, stack, call_node, call_edge, _, _, node_scc, top, _, _, _, _, frames) =>
+    Sound g roots index lowlink stack call_node call_edge node_scc top.val frames.val
 
 /-- `Walk` over a loop state. -/
 def WalkS (g : cert.GraphView) : TState → Prop
@@ -1090,32 +1915,36 @@ theorem cast_u32_val (x : Std.Usize) (h : x.val ≤ U32.max) : (UScalar.cast .U3
   have := UScalar.cast_inBounds_spec .U32 x (by rw [UScalar.max_UScalarTy_U32_eq]; exact h)
   simpa [lift, WP.spec_ok] using this
 
-/-- The walk loop's invariant: a valid walk, every node numbered at its start still numbered. -/
-def WalkFrom (g : cert.GraphView) (index0 : Slice Std.U32) (s : TState) : Prop :=
-  WalkS g s ∧ ∀ v < g.kinds.length, Visited index0 v → Visited (indexOf s) v
+/-- The walk loop's invariant: a valid and sound walk, every node numbered at its start still
+numbered. -/
+def WalkFrom (g : cert.GraphView) (roots : Slice Std.Usize) (index0 : Slice Std.U32) (s : TState) :
+    Prop :=
+  WalkS g s ∧ SoundS g roots s ∧ ∀ v < g.kinds.length, Visited index0 v → Visited (indexOf s) v
 
 set_option maxHeartbeats 4000000 in
 /-- The depth-first walk from one root: from a valid state, it ends (with no frame left, so an
 empty stack) in one, every node numbered before still numbered. -/
 @[step]
 theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
-    (index0 lowlink0 : Slice Std.U32) (on_stack0 : Slice Bool)
+    (roots : Slice Std.Usize) (index0 lowlink0 : Slice Std.U32) (on_stack0 : Slice Bool)
     (stack0 call_node0 call_edge0 offsets0 members0 : Slice Std.Usize) (node_scc0 : Slice Std.U32)
     (top0 count0 len0 : Std.Usize) (next0 : Std.U32) (walked0 frames0 : Std.Usize)
     (hs : Walk g index0 lowlink0 on_stack0 stack0 call_node0 call_edge0 offsets0 members0 node_scc0
-      top0.val count0.val len0.val next0.val walked0.val frames0.val) :
+      top0.val count0.val len0.val next0.val walked0.val frames0.val)
+    (hsd : Sound g roots index0 lowlink0 stack0 call_node0 call_edge0 node_scc0 top0.val
+      frames0.val) :
     cert.tarjan_multi_root_core_loop0_loop0 g.edge_starts g.edge_ends g.edges index0 lowlink0
       on_stack0 stack0 call_node0 call_edge0 offsets0 members0 node_scc0 top0 count0 len0 next0
       walked0 frames0
-      ⦃ r => WalkS g r ∧ framesOf r = 0 ∧
+      ⦃ r => WalkS g r ∧ SoundS g roots r ∧ framesOf r = 0 ∧
         ∀ v < g.kinds.length, Visited index0 v → Visited (indexOf r) v ⦄ := by
   unfold cert.tarjan_multi_root_core_loop0_loop0
-  apply loop.spec_decr_nat (walkLeft g) (WalkFrom g index0)
-    (fun r => WalkS g r ∧ framesOf r = 0 ∧
+  apply loop.spec_decr_nat (walkLeft g) (WalkFrom g roots index0)
+    (fun r => WalkS g r ∧ SoundS g roots r ∧ framesOf r = 0 ∧
       ∀ v < g.kinds.length, Visited index0 v → Visited (indexOf r) v)
   · rintro ⟨index, lowlink, on_stack, stack, call_node, call_edge, offsets, members, node_scc, top,
-      count, len, next, walked, frames⟩ ⟨w, hmono⟩
-    dsimp only [WalkS, indexOf] at w hmono ⊢
+      count, len, next, walked, frames⟩ ⟨w, sd, hmono⟩
+    dsimp only [WalkS, SoundS, indexOf] at w sd hmono ⊢
     have hn := hg.nodes
     obtain ⟨hdeg, -, hn4, hedges, -⟩ := hc
     have hEn : edgesUpTo g g.kinds.length ≤ Usize.max := by
@@ -1208,7 +2037,10 @@ theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
           have w1 := walk_push hg w hf' last hlast edge hedge hlt' v hv hnew edge1 hedge1 start hstart
           rw [← hindex1, ← hlow1, ← hon1, ← hstack1, ← hcn1, ← hce1, ← htop1, ← hnext1,
             ← hframes1, ← hwalked1] at w1
-          refine ⟨⟨w1, ?_⟩, ?_⟩
+          have sd1 := sound_push hg w sd hf' last hlast edge hedge hlt' v hv hnew edge1 hedge1 start
+            hstart
+          rw [← hindex1, ← hlow1, ← hstack1, ← hcn1, ← hce1, ← htop1, ← hframes1] at sd1
+          refine ⟨⟨w1, sd1, ?_⟩, ?_⟩
           · intro x hx h0
             have := hmono x hx h0
             simp only [Visited, indexOf] at this ⊢
@@ -1240,18 +2072,29 @@ theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
               have w1 := walk_seen w hf' last hlast edge hedge hlt' v.val hv hseen' (by omega) edge1
                 hedge1 low (Or.inr ⟨u, iv, hu', hiv, by rwa [← hb],
                   by scalar_tac, hlow⟩)
+              have sd1 := sound_seen hg w sd hf' last hlast edge hedge hlt' v.val hv hseen'
+                (by omega) edge1 hedge1 low (Or.inr ⟨u, iv, hu', hiv, by rwa [← hb],
+                  by scalar_tac, hlow⟩)
               rw [← hwalked1] at w1
-              exact ⟨⟨w1, hmono⟩, by simp only [walkLeft]; omega⟩
-            · simp only [WP.spec_ok]
+              exact ⟨⟨w1, sd1, hmono⟩, by simp only [walkLeft]; omega⟩
+            · rename_i hnl
+              simp only [WP.spec_ok]
               have w1 := walk_seen w hf' last hlast edge hedge hlt' v.val hv hseen' (by omega) edge1
                 hedge1 lowlink (Or.inl rfl)
+              have sd1 := sound_seen hg w sd hf' last hlast edge hedge hlt' v.val hv hseen'
+                (by omega) edge1 hedge1 lowlink
+                (Or.inl ⟨rfl, fun _ => by rw [← hu', ← hlu, ← hiv]; scalar_tac⟩)
               rw [← hwalked1] at w1
-              exact ⟨⟨w1, hmono⟩, by simp only [walkLeft]; omega⟩
-          · simp only [WP.spec_ok]
+              exact ⟨⟨w1, sd1, hmono⟩, by simp only [walkLeft]; omega⟩
+          · rename_i hnb
+            simp only [WP.spec_ok]
             have w1 := walk_seen w hf' last hlast edge hedge hlt' v.val hv hseen' (by omega) edge1
               hedge1 lowlink (Or.inl rfl)
+            have sd1 := sound_seen hg w sd hf' last hlast edge hedge hlt' v.val hv hseen'
+              (by omega) edge1 hedge1 lowlink
+              (Or.inl ⟨rfl, fun hon => absurd (hb.trans hon) hnb⟩)
             rw [← hwalked1] at w1
-            exact ⟨⟨w1, hmono⟩, by simp only [walkLeft]; omega⟩
+            exact ⟨⟨w1, sd1, hmono⟩, by simp only [walkLeft]; omega⟩
       · -- return from the frame
         rename_i hge
         have hend : at! g.edge_ends (at! call_node (frames.val - 1)) ≤ at! call_edge (frames.val - 1) := by
@@ -1305,6 +2148,9 @@ theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
           have w' := walk_close w hf' hend (UScalar.cast .U32 count) hid t2.val on2 scc2 mem2 l2.val
             (by rw [← hu']; exact hpop) (by rw [hlastu, hu']) ht2 c1 hc1 l2 rfl
           rw [← hoffs, ← hc1, ← hlastv] at w'
+          have sd' := sound_close hg w sd hf' hend heq' (UScalar.cast .U32 count) hid t2.val on2 scc2
+            mem2 l2.val (by rw [← hu']; exact hpop) (by rw [hlastu, hu']) ht2
+          rw [← hlastv] at sd'
           split
           · rename_i hlast0
             step as ⟨pk, hpk⟩
@@ -1323,9 +2169,9 @@ theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
               have h1 : lu.val = at! index (at! call_node (frames.val - 1)) := by rw [hlu, heq']
               scalar_tac
             · simp only [WP.spec_ok]
-              exact ⟨⟨w', hmono⟩, by simp only [walkLeft]; omega⟩
+              exact ⟨⟨w', sd', hmono⟩, by simp only [walkLeft]; omega⟩
           · simp only [WP.spec_ok]
-            exact ⟨⟨w', hmono⟩, by simp only [walkLeft]; omega⟩
+            exact ⟨⟨w', sd', hmono⟩, by simp only [walkLeft]; omega⟩
         · -- below its number: it stays on the stack
           rename_i hne
           have hne' : at! lowlink (at! call_node (frames.val - 1)) ≠
@@ -1356,16 +2202,25 @@ theorem walk_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
                 exact ⟨j, hj, by rw [hlu, ← hu.2, hlj]⟩
               have w'' := walk_lower w' (by omega) parent hpv lu (by scalar_tac) hon
               rw [← hlow] at w''
-              exact ⟨⟨w'', hmono⟩, by simp only [walkLeft]; omega⟩
-            · simp only [WP.spec_ok]
-              exact ⟨⟨w', hmono⟩, by simp only [walkLeft]; omega⟩
+              have sd'' := sound_keep w sd h1 hend hne' low (Or.inr ⟨parent, lu,
+                by rw [hpv, hlastv, show frames.val - 1 - 1 = frames.val - 2 by omega], hlu,
+                by rw [← hlp]; scalar_tac, hlow⟩)
+              rw [← hlastv] at sd''
+              exact ⟨⟨w'', sd'', hmono⟩, by simp only [walkLeft]; omega⟩
+            · rename_i hnl
+              simp only [WP.spec_ok]
+              have sd'' := sound_keep w sd h1 hend hne' lowlink (Or.inl ⟨rfl, by
+                rw [show frames.val - 2 = last.val - 1 by omega, ← hpv, ← hlp, ← hlu]
+                scalar_tac⟩)
+              rw [← hlastv] at sd''
+              exact ⟨⟨w', sd'', hmono⟩, by simp only [walkLeft]; omega⟩
           · rename_i hlast0
             exfalso
             scalar_tac
     · rename_i hf
       simp only [WP.spec_ok, framesOf]
-      exact ⟨w, by scalar_tac, hmono⟩
-  · exact ⟨hs, fun v _ h => h⟩
+      exact ⟨w, sd, by scalar_tac, hmono⟩
+  · exact ⟨hs, hsd, fun v _ h => h⟩
 
 /-- The roots' loop state: the walk's and the next root's place. -/
 abbrev RState := Slice Std.U32 × Slice Std.U32 × Slice Bool × Slice Std.Usize × Slice Std.Usize ×
@@ -1377,8 +2232,9 @@ def RootsS (g : cert.GraphView) (roots : Slice Std.Usize) : RState → Prop
   | (index, lowlink, on_stack, stack, call_node, call_edge, offsets, members, node_scc, top, count,
       len, next, walked, frames, ri) =>
     Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc top.val
-      count.val len.val next.val walked.val frames.val ∧ frames.val = 0 ∧ ri.val ≤ roots.length ∧
-    ∀ i < ri.val, Visited index (at! roots i)
+      count.val len.val next.val walked.val frames.val ∧
+    Sound g roots index lowlink stack call_node call_edge node_scc top.val frames.val ∧
+    frames.val = 0 ∧ ri.val ≤ roots.length ∧ ∀ i < ri.val, Visited index (at! roots i)
 
 /-- The roots' loop result: the buffers and counters, the stack and frames empty. -/
 abbrev DState := Slice Std.U32 × Slice Std.U32 × Slice Bool × Slice Std.Usize × Slice Std.Usize ×
@@ -1390,7 +2246,9 @@ def DoneS (g : cert.GraphView) (roots : Slice Std.Usize) : DState → Prop
   | (index, lowlink, on_stack, stack, call_node, call_edge, offsets, members, node_scc, count, len,
       next, walked) =>
     Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc 0 count.val
-      len.val next.val walked.val 0 ∧ ∀ i < roots.length, Visited index (at! roots i)
+      len.val next.val walked.val 0 ∧
+    Sound g roots index lowlink stack call_node call_edge node_scc 0 0 ∧
+    ∀ i < roots.length, Visited index (at! roots i)
 
 /-- The roots' loop: a walk from every root not yet numbered. -/
 @[step]
@@ -1410,7 +2268,7 @@ theorem roots_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g
       | (_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, ri) => roots.length - ri.val)
     (RootsS g roots)
   · rintro ⟨index, lowlink, on_stack, stack, call_node, call_edge, offsets, members, node_scc, top,
-      count, len, next, walked, frames, ri⟩ ⟨w, hf, hri, hvis⟩
+      count, len, next, walked, frames, ri⟩ ⟨w, sd, hf, hri, hvis⟩
     unfold cert.tarjan_multi_root_core_loop0.body
     dsimp only
     split
@@ -1456,16 +2314,18 @@ theorem roots_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g
         have w1 := walk_root hg w hf root hrn hnew start hstart
         rw [← hindex1, ← hlow1, ← hon1, ← hstack1, ← hcn1, ← hce1, ← htop1, ← hnext1,
           ← hframes1] at w1
-        apply WP.spec_bind (walk_loop_spec g hg hc _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ w1)
+        have sd1 := sound_root w sd hf root hrn ⟨ri.val, hlt', hroot.symm⟩ start hstart
+        rw [← hindex1, ← hlow1, ← hstack1, ← hcn1, ← hce1, ← htop1, ← hframes1] at sd1
+        apply WP.spec_bind (walk_loop_spec g hg hc roots _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ w1 sd1)
         rintro ⟨index2, low2, on2, stack2, cn2, ce2, offsets2, members2, scc2, top2, count2, len2,
-          next2, walked2, frames2⟩ ⟨hr, hr0, hrmono⟩
-        dsimp only [WalkS, framesOf, indexOf] at hr hr0 hrmono
+          next2, walked2, frames2⟩ ⟨hr, hsd2, hr0, hrmono⟩
+        dsimp only [WalkS, SoundS, framesOf, indexOf] at hr hsd2 hr0 hrmono
         simp only [Std.uncurry_apply_pair, WP.spec_ok]
         have hroot1 : Visited index1 root.val := by
           simp only [Visited, hindex1]
           rw [at!_set index root next root.val (by rw [w.index_length]; exact hrn), ite_eq_left rfl]
           omega
-        refine ⟨⟨hr, hr0, by scalar_tac, ?_⟩, by scalar_tac⟩
+        refine ⟨⟨hr, hsd2, hr0, by scalar_tac, ?_⟩, by scalar_tac⟩
         intro i hi
         by_cases hir' : i = ri.val
         · subst hir'
@@ -1481,7 +2341,7 @@ theorem roots_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g
           · exact hv
       · rename_i hseen
         simp only [WP.spec_ok, RootsS]
-        refine ⟨⟨w, hf, by scalar_tac, ?_⟩, by scalar_tac⟩
+        refine ⟨⟨w, sd, hf, by scalar_tac, ?_⟩, by scalar_tac⟩
         intro i hi
         by_cases hir' : i = ri.val
         · subst hir'
@@ -1494,8 +2354,8 @@ theorem roots_loop_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g
     · rename_i hge
       simp only [WP.spec_ok, DoneS]
       have ht : top.val = 0 := w.empty hf
-      rw [ht, hf] at w
-      exact ⟨w, fun i hi => hvis i (by scalar_tac)⟩
+      rw [ht, hf] at w sd
+      exact ⟨w, sd, fun i hi => hvis i (by scalar_tac)⟩
   · exact hs
 
 theorem countUpTo_none {p : ℕ → Prop} [DecidablePred p] {n : ℕ} (h : ∀ v < n, ¬ p v) :
@@ -1568,7 +2428,9 @@ def CoreS (g : cert.GraphView) (roots : Slice Std.Usize) : CState → Prop
   | ((count, len, next, walked), index, lowlink, on_stack, stack, call_node, call_edge, offsets,
       members, node_scc) =>
     Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc 0 count.val
-      len.val next.val walked.val 0 ∧ ∀ i < roots.length, Visited index (at! roots i)
+      len.val next.val walked.val 0 ∧
+    Sound g roots index lowlink stack call_node call_edge node_scc 0 0 ∧
+    ∀ i < roots.length, Visited index (at! roots i)
 
 /-- `tarjan_multi_root_core(g, roots, …)` from fresh buffers (nothing numbered, nothing on the
 stack): every root walked, the stack empty. -/
@@ -1595,7 +2457,7 @@ theorem tarjan_core_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit 
   rw [← hoffsets1] at w
   have hs : RootsS g roots (index, lowlink, on_stack, stack, call_node, call_edge, offsets1, members,
       node_scc, 0#usize, 0#usize, 0#usize, 0#u32, 0#usize, 0#usize, 0#usize) :=
-    ⟨w, rfl, by simp, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
+    ⟨w, sound_init hnone hscc_none, rfl, by simp, fun i hi => absurd hi (Nat.not_lt_zero _)⟩
   apply WP.spec_bind (roots_loop_spec g hg hc roots hroots _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hs)
   rintro ⟨index1, low1, on1, stack1, cn1, ce1, off1, mem1, scc1, count1, len1, next1, walked1⟩ hr
   dsimp only [DoneS] at hr
@@ -1606,13 +2468,96 @@ theorem tarjan_core_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit 
 
 /-! ## The result (`tarjan_multi_root`) -/
 
+/-- The roots, as nodes. -/
+def rootList (roots : Slice Std.Usize) : List ℕ := roots.val.map (·.val)
+
+theorem mem_rootList {roots : Slice Std.Usize} {r : ℕ} :
+    r ∈ rootList roots ↔ ∃ i < roots.length, at! roots i = r := by
+  simp only [rootList, List.mem_map]
+  constructor
+  · rintro ⟨x, hx, rfl⟩
+    obtain ⟨i, hi, rfl⟩ := List.getElem_of_mem hx
+    exact ⟨i, hi, by simp only [at!, getElem!_pos roots.val i hi]⟩
+  · rintro ⟨i, hi, rfl⟩
+    exact ⟨roots.val[i]'hi, List.getElem_mem hi, by simp only [at!, getElem!_pos roots.val i hi]⟩
+
+/-- At the walk's end (no frame, the stack empty, every root numbered) its components are the
+graph's strongly connected ones among the nodes the roots reach, numbered in reverse topological
+order (`SccNumbering`), and a node is in one exactly where a root reaches it. -/
+theorem walk_numbering {g : cert.GraphView} (hg : ValidCsr g) {roots : Slice Std.Usize}
+    {index lowlink : Slice Std.U32} {on_stack : Slice Bool}
+    {stack call_node call_edge offsets members : Slice Std.Usize} {node_scc : Slice Std.U32}
+    {count len next walked : ℕ}
+    (w : Walk g index lowlink on_stack stack call_node call_edge offsets members node_scc 0 count
+      len next walked 0)
+    (s : Sound g roots index lowlink stack call_node call_edge node_scc 0 0)
+    (hroots : ∀ i < roots.length, at! roots i < g.kinds.length)
+    (hrv : ∀ i < roots.length, Visited index (at! roots i)) :
+    SccNumbering (Edge g) (rootList roots) (at! node_scc) count ∧
+      ∀ v < g.kinds.length, (at! node_scc v < count ↔ Reachable (Edge g) (rootList roots) v) := by
+  have hA : ∀ v < g.kinds.length, at! node_scc v < count ↔ Visited index v := fun v hv =>
+    ⟨fun h => (w.scc_visited v hv (w.scc_ne hg h)).1,
+      fun h => w.closed_scc v hv h (among_empty stack 0 v)⟩
+  -- an edge from a node in a component leads to one no later
+  have hedge : ∀ x y, at! node_scc x < count → x < g.kinds.length → Edge g x y →
+      y < g.kinds.length ∧ at! node_scc y < count ∧ at! node_scc y ≤ at! node_scc x := by
+    rintro x y hx hxn ⟨-, e, he1, he2, rfl⟩
+    have hyn := (hg.node x hxn).2.2.2.2 e he1 he2
+    obtain ⟨h1, h2⟩ := s.closed_edges x hxn (w.scc_ne hg hx) e he1 he2
+    exact ⟨hyn, (w.scc_visited _ hyn h1).2, h2⟩
+  have hreach : ∀ x y, at! node_scc x < count → x < g.kinds.length → Reach g x y →
+      y < g.kinds.length ∧ at! node_scc y < count ∧ at! node_scc y ≤ at! node_scc x := by
+    intro x y hx hxn hr
+    induction hr with
+    | refl => exact ⟨hxn, hx, le_refl _⟩
+    | tail _ hbc ih =>
+      obtain ⟨h1, h2, h3⟩ := ih
+      obtain ⟨h4, h5, h6⟩ := hedge _ _ h2 h1 hbc
+      exact ⟨h4, h5, le_trans h6 h3⟩
+  have hfrom : ∀ v, Reachable (Edge g) (rootList roots) v →
+      v < g.kinds.length ∧ at! node_scc v < count := by
+    rintro v ⟨r, hr, hrv'⟩
+    obtain ⟨i, hi, rfl⟩ := mem_rootList.mp hr
+    obtain ⟨h1, h2, -⟩ := hreach _ _ ((hA _ (hroots i hi)).mpr (hrv i hi)) (hroots i hi) hrv'
+    exact ⟨h1, h2⟩
+  have hto : ∀ v < g.kinds.length, at! node_scc v < count →
+      Reachable (Edge g) (rootList roots) v := by
+    intro v hv h
+    obtain ⟨i, hi, hr⟩ := s.reached v hv ((hA v hv).mp h)
+    exact ⟨at! roots i, mem_rootList.mpr ⟨i, hi, rfl⟩, hr⟩
+  refine ⟨⟨?_, ?_, ?_, ?_⟩, fun v hv => ⟨hto v hv, fun h => (hfrom v h).2⟩⟩
+  · -- one component exactly where they reach each other
+    intro u v hu hv
+    obtain ⟨hun, hu'⟩ := hfrom u hu
+    obtain ⟨hvn, hv'⟩ := hfrom v hv
+    constructor
+    · exact s.comp u hun v hvn (w.scc_ne hg hu')
+    · rintro ⟨huv, hvu⟩
+      have := (hreach _ _ hu' hun huv).2.2
+      have := (hreach _ _ hv' hvn hvu).2.2
+      omega
+  · intro u v hu huv
+    obtain ⟨hun, hu'⟩ := hfrom u hu
+    exact (hedge u v hu' hun huv).2.2
+  · exact fun v hv => (hfrom v hv).2
+  · -- each component has a member, which a root reaches
+    intro k hk
+    have hlt := w.offsets_lt k hk
+    have hle := offsets_mono w.offsets_lt (show k + 1 ≤ count by omega) (le_refl _)
+    have hoc := w.offsets_count
+    have hm := w.members_node (at! offsets k) (by omega)
+    exact ⟨_, hto _ hm.1 ((hA _ hm.1).mpr hm.2),
+      w.members_scc k hk (at! offsets k) (le_refl _) hlt⟩
+
 /-- The `i`th entry of a vector of integers, as a number. -/
 abbrev atv! {ty : UScalarTy} (v : alloc.vec.Vec (UScalar ty)) (i : ℕ) : ℕ := (v.val[i]!).val
 
 /-- What `tarjan_of(g, roots)` returns: `count` components (`scc_offsets` one longer), their
 offsets rising from `0` to the members' count, at most `n`; each member a node in a counted
-component; every root in one, and every child of a node in one in one too; and at most `n` nodes
-and the graph's edge positions visited. -/
+component; every root in one, and every child of a node in one in one too; at most `n` nodes
+and the graph's edge positions visited; and the components exactly the graph's strongly connected
+ones among the nodes the roots reach, in reverse topological order, a node in one exactly where a
+root reaches it. -/
 structure TarjanOk (g : cert.GraphView) (roots : Slice Std.Usize) (t : cert.TarjanResult) : Prop where
   offsets_length : 1 ≤ t.scc_offsets.length ∧ t.scc_offsets.length ≤ g.kinds.length + 1
   offsets_zero : atv! t.scc_offsets 0 = 0
@@ -1624,7 +2569,7 @@ structure TarjanOk (g : cert.GraphView) (roots : Slice Std.Usize) (t : cert.Tarj
     atv! t.node_scc (atv! t.scc_members j) < t.scc_offsets.length - 1
   reach : ∀ v < g.kinds.length, atv! t.node_scc v < t.scc_offsets.length - 1 →
     ∀ e, at! g.edge_starts v ≤ e → e < at! g.edge_ends v → atv! t.node_scc (at! g.edges e) < t.scc_offsets.length - 1
-  roots : ∀ i < roots.length, atv! t.node_scc (at! roots i) < t.scc_offsets.length - 1
+  roots_in : ∀ i < roots.length, atv! t.node_scc (at! roots i) < t.scc_offsets.length - 1
   visited_nodes : t.visited_nodes.val ≤ g.kinds.length
   visited_edges : t.visited_edges.val ≤ edgesUpTo g g.kinds.length
   members_scc : ∀ i < t.scc_offsets.length - 1, ∀ j, atv! t.scc_offsets i ≤ j →
@@ -1633,6 +2578,9 @@ structure TarjanOk (g : cert.GraphView) (roots : Slice Std.Usize) (t : cert.Tarj
     atv! t.scc_members j = atv! t.scc_members j' → j = j'
   scc_members : ∀ v < g.kinds.length, atv! t.node_scc v < t.scc_offsets.length - 1 →
     ∃ j < t.scc_members.length, atv! t.scc_members j = v
+  numbering : SccNumbering (Edge g) (rootList roots) (atv! t.node_scc) (t.scc_offsets.length - 1)
+  reached : ∀ v < g.kinds.length,
+    (atv! t.node_scc v < t.scc_offsets.length - 1 ↔ Reachable (Edge g) (rootList roots) v)
 
 theorem getElem!_take {α : Type} [Inhabited α] (l : List α) {k i : ℕ} (h : i < k) :
     (l.take k)[i]! = l[i]! := by
@@ -1681,7 +2629,7 @@ theorem tarjan_of_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
     (by rw [hvl, hstl, hnlen]) (by rw [hvl, hstl, hnlen]) (by rw [hvl, hstl, hnlen])
     (by rw [hvl, hoffl, hn1', hnlen]) (by rw [hvl, hstl, hnlen]) (by rw [hvl, hindexl, hnlen])
     hnone hoffv hnone)
-  rintro ⟨⟨count, len, nx, walked⟩, idx', low', on', st', cn', ce', off', mem', scc'⟩ ⟨w, hrv⟩
+  rintro ⟨⟨count, len, nx, walked⟩, idx', low', on', st', cn', ce', off', mem', scc'⟩ ⟨w, sd, hrv⟩
   simp only [Std.uncurry_apply_pair]
   have hcl := w.closed
   have hsplit := w.split
@@ -1708,7 +2656,8 @@ theorem tarjan_of_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
   have hsccvis : ∀ x < g.kinds.length, at! scc' x < count.val → Visited idx' x := by
     intro x hx hlt
     exact (w.scc_visited x hx (by have := hg.nodes; omega)).1
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  have hnum := walk_numbering hg w sd hroots hrv
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp only [alloc.vec.Vec.length, hvl, hslv, List.length_take, hOff', hc1']
     omega
   · simp only [atv!, hvl, hslv]
@@ -1794,5 +2743,11 @@ theorem tarjan_of_spec (g : cert.GraphView) (hg : ValidCsr g) (hc : CountsFit g)
     · simp only [atv!, hvl, hslv]
       rw [getElem!_take _ hj]
       exact hjv
+  · simp only [alloc.vec.Vec.length, hvl, hslv, List.length_take, hOff', hc1']
+    rw [show min (count.val + 1) (g.kinds.length + 1) - 1 = count.val by omega]
+    exact hnum.1
+  · simp only [alloc.vec.Vec.length, hvl, hslv, List.length_take, hOff', hc1']
+    rw [show min (count.val + 1) (g.kinds.length + 1) - 1 = count.val by omega]
+    exact hnum.2
 
 end Rime.Canon

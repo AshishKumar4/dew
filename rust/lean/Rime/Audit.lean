@@ -152,7 +152,8 @@ def guarantees : List Guarantee := [
     trusts := blake3Model ++ canonLayouts },
   { entry := `rime_canon.cert.tarjan_of, proof := `Rime.Canon.tarjan_of_spec
     domain := "every valid graph whose counts fit, roots below its nodes: components laid out by \
-      offsets, each reached node a member of exactly one, children of reached nodes reached"
+      offsets, exactly the strongly connected ones among the nodes the roots reach, in reverse \
+      topological order (SccNumbering), a node in one exactly where a root reaches it"
     trusts := [`alloc.vec.Vec.truncate] },
   { entry := `rime_canon.cert.cyclic_root_digest, proof := `Rime.Canon.cyclic_root_digest_spec
     domain := "every document digest and ordinal: the digest of the cyclic-root schema's bytes"

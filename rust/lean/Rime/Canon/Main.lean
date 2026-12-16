@@ -748,7 +748,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
             have hrootsR : ∀ i < roots.length, at! roots i < g.kinds.length ∧
                 at! (alloc.vec.Vec.deref t.node_scc) (at! roots i) <
                   (alloc.vec.Vec.deref mk).length := fun i hi =>
-              ⟨hroots i hi, by rw [hMKl, at!_deref]; exact ht.roots i hi⟩
+              ⟨hroots i hi, by rw [hMKl, at!_deref]; exact ht.roots_in i hi⟩
             have hroomP : Room g (Memo.ofVecs sc1 cache1 dc1 dcache1 we1 enc1 cmp1)
                 (36 + sumUpTo (fun v => if Cyc (alloc.vec.Vec.deref t.node_scc)
                   (alloc.vec.Vec.deref mk) v then docBytes g v else 0) g.kinds.length +
@@ -831,7 +831,7 @@ theorem canonicalize_many_spec (g : cert.GraphView) (roots : Slice Std.Usize) :
             step with U64.add_spec as ⟨enc3, henc3⟩
             step with roots_cyclic_spec roots t.node_scc mk dag1 { slice := lo2 } doc enc3
               g.kinds.length ht.node_scc_length hdag1 hlo2
-              (fun i hi => ⟨hroots i hi, by rw [hmkl]; exact ht.roots i hi⟩) (by omega)
+              (fun i hi => ⟨hroots i hi, by rw [hmkl]; exact ht.roots_in i hi⟩) (by omega)
               (alloc.vec.Vec.with_capacity (Std.Array Std.U8 32#usize) roots.len) rfl
               as ⟨encF, res, hres⟩
             exact hres
