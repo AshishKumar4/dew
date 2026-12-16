@@ -1799,10 +1799,12 @@ def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints
     assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
 
 
+@pytest.mark.parametrize("rung", ["minimal", "full"])
 @pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
-def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
+def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads, rung):
     """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
-    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`):
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
+    the full rung's empty one among them (row 17128):
     every pass's run is one span (`spanned.spanned_run`), a first pass's and a plain loop's among them, whose
     reverse recomputes each sub-block and differentiates it at once, so the step computes the products a
     step under no rung computes, one forward of every pass's layers fewer than under the list alone, whose
@@ -1812,7 +1814,7 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
     from dew.nn.backbones.decoder_block import REMAT_POLICIES
     from dew.nn.programs import equations
 
-    listed = REMAT_POLICIES["minimal"]
+    listed = REMAT_POLICIES[rung]
 
     def products(rung) -> int:
         params, loss = _spanned_step(rung, reads=reads, remat=True)

@@ -249,6 +249,8 @@ class PassStack:
     appended: frozenset[str] = frozenset()
     stacked: bool = True
     held: dict = dataclasses.field(default_factory=dict)
+    ran: jax.Array | None = None
+    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
 
     def _per_pass(self, collection: str) -> bool:
         """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
@@ -284,7 +286,7 @@ class PassStack:
                 for name in separate:
                     kept[view.stored(name)] = entries.pop(name)
                 if entries:
-                    kept = sows_appended(kept, entries)
+                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
             out[collection] = kept
         return out
 
@@ -586,6 +588,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
     feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
     from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    through its site's own call where a watch, a provider or a quantization takes it (`watched_or_owned`),
     and whether its mixer differences against the stream before it (`differential_attention`); None where
     it reads none of it."""
     if not (reads.sublayers or reads.differential_attention):
@@ -597,7 +600,8 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
     bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled)
-    return PassRead(applied, bank, tables, reads.differential_attention)
+    return PassRead(applied, bank, tables, reads.differential_attention,
+                    site if watched_or_owned(site) else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
@@ -2174,13 +2178,13 @@ class _Passes:
             out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
-    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False
-                   ) -> tuple[PassStack, tuple[str, ...]]:
+    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False,
+                   ran: jax.Array | None = None) -> tuple[PassStack, tuple[str, ...]]:
         """What the passes `steps` write, as `PassStack` maps it, and the collections it maps: stacked for a
         scan of them (`scanned`), or unstacked, one pass's alone, for a call of the passes' program
         (`once`). Each pass's collections are its view's (`PassView`), under its coda's where the pass before
         it exits (`ExitingPass`, `exits_before`), or with `exits_after`, a stop's, the coda's its own exit
-        runs after it."""
+        runs after it; `ran`, whether each ran under a count given per call (`PassStack.ran`)."""
         model, loop = self.model, self.loop
         layers = model.num_layers
         first, end = self.span
@@ -2199,7 +2203,7 @@ class _Passes:
         # residual read's site, row 17096).
         appended = frozenset(collection for collection in (*model.variables, 'intermediates', INSPECTED)
                              if model.is_mutable_collection(collection)) - {*WRITTEN, 'params', 'constants'}
-        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked)
+        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked, ran=ran)
         return stack, (*WRITTEN, *sorted(appended))
 
     def once(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, exits: bool = True):
@@ -2273,6 +2277,7 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        ran = None if passes is None or walk is not None else xs[1] < passes
         carry = (x, bank) if passes is None or walk is not None else (x, bank, exit_buffers(
             model, x, len(steps), *(exits and kept for kept in (self.exit_states, self.exit_outputs,
                                                                  self.gates_block))),
@@ -2288,11 +2293,11 @@ class _Passes:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
                 return (ran, mid), (exited, current if self.estimates is not None else None)
-            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs)
+            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs, ran=ran)
             if self.estimates is not None:
                 self.estimates.append(estimates)
         else:
-            state, exited = self.scan(later, steps, carry, xs)
+            state, exited = self.scan(later, steps, carry, xs, ran=ran)
         return self.left_exits(state, exited, steps, passes, exits)
 
     def left_exits(self, state, exited, steps: range, passes, exits: bool):
@@ -2305,13 +2310,14 @@ class _Passes:
             self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
-    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None):
+    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
         """`later(module, carry, x)` over the later passes `steps` under one scan of their collections
         (`pass_stack`, stacked; the coda each exit runs after it with `exits_after`), each pass's `x` its row
         of `xs`, a shared cache carried from pass to pass: the scan every scanning driver runs (`scanned`,
         `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
-        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`)."""
-        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after)
+        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`,
+        each pass's where it `ran`, under a count given per call)."""
+        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after, ran=ran)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,
