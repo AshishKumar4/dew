@@ -7,16 +7,19 @@ public import Mathlib.Data.Rat.Floor
 /-!
 # IEEE 754 binary floating point, as Rust's `f32` and `f64` compute it
 
-A datum is its bit pattern (`IEEEFloat.bits`). Every operation is defined from its exact result:
-a finite datum denotes a rational (`toRat`), an exact rational result is rounded to the nearest
-datum with ties to even (`round`, overflowing to infinity and underflowing to a signed zero), and
-infinities, signed zeros and NaN follow IEEE 754-2019 §6 and §7, with Rust's `max`/`min`
-returning the operand that is not NaN.
+A datum is its IEEE class (`IEEEFloat.repr`): its bit pattern, except that every NaN is the one quiet
+NaN `qnan`. Every operation is defined from its exact result: a finite datum denotes a rational
+(`toRat`), an exact rational result is rounded to the nearest datum with ties to even (`round`,
+overflowing to infinity and underflowing to a signed zero), and infinities, signed zeros and NaN
+follow IEEE 754-2019 §6 and §7.
 
-Rust leaves two things unspecified, and this model leaves them to opaque functions about which
-nothing is known, so a theorem proved here holds for every choice a compiled program makes:
-the sign and payload of a NaN an operation produces (RFC 3514; `nanChoice`), and which of `+0` and
-`-0` `max` and `min` return when both are zero (`zeroChoice`).
+Rust leaves a NaN result's sign and payload to each evaluation (RFC 3514). No operation modelled
+here reads them (no `to_bits`, `is_sign_positive`, `copysign`), and each is a function of its
+operands' classes, so the classes a program computes are the ones every execution of it computes:
+a theorem about the model's data is a theorem about Rust's values, NaNs taken as one. Operations
+whose result Rust leaves to each evaluation beyond that are not modelled, and the translation
+(rust/lean/aeneas-ieee754.patch) does not map them: `max` and `min`, which may return either zero
+of a `+0`/`-0` tie.
 
 The assumption this model carries is that rustc, LLVM and the target implement binary32 and
 binary64 arithmetic in round-to-nearest-even without flushing subnormals, as Rust documents for
@@ -53,28 +56,26 @@ def qmin : ℤ := 1 - (f.bias : ℤ) - f.m
 
 end FloatFormat
 
-/-- A datum of format `f`. -/
+/-- A datum of format `f`: its IEEE class, represented by its bit pattern, every NaN by `qnan`'s. -/
 structure IEEEFloat (f : FloatFormat) where
-  bits : BitVec f.width
+  repr : BitVec f.width
 
 abbrev F32 := IEEEFloat binary32
 abbrev F64 := IEEEFloat binary64
 
-def F32.ofBits (b : BitVec 32) : F32 := ⟨b⟩
-def F64.ofBits (b : BitVec 64) : F64 := ⟨b⟩
 
 namespace IEEEFloat
 
 variable {f : FloatFormat}
 
 /-- The biased exponent field. -/
-def expField (x : IEEEFloat f) : ℕ := x.bits.toNat / 2 ^ f.m % 2 ^ f.e
+def expField (x : IEEEFloat f) : ℕ := x.repr.toNat / 2 ^ f.m % 2 ^ f.e
 
 /-- The trailing significand field. -/
-def fracField (x : IEEEFloat f) : ℕ := x.bits.toNat % 2 ^ f.m
+def fracField (x : IEEEFloat f) : ℕ := x.repr.toNat % 2 ^ f.m
 
 /-- The sign bit. -/
-def sign (x : IEEEFloat f) : Bool := decide (2 ^ (f.e + f.m) ≤ x.bits.toNat)
+def sign (x : IEEEFloat f) : Bool := decide (2 ^ (f.e + f.m) ≤ x.repr.toNat)
 
 def isNaN (x : IEEEFloat f) : Bool := x.expField == f.top && x.fracField != 0
 def isInf (x : IEEEFloat f) : Bool := x.expField == f.top && x.fracField == 0
@@ -97,14 +98,12 @@ def ofFields (s : Bool) (e t : ℕ) : IEEEFloat f :=
 def zero (s : Bool) : IEEEFloat f := ofFields s 0 0
 def inf (s : Bool) : IEEEFloat f := ofFields s f.top 0
 
-/-- Which quiet NaN an operation on `x` and `y` returns: its sign and payload. Rust leaves both
-unspecified (RFC 3514), so nothing is known of this choice. -/
-opaque nanChoice (f : FloatFormat) : IEEEFloat f → IEEEFloat f → Bool × ℕ
+/-- The quiet NaN, which stands for every NaN. -/
+def qnan : IEEEFloat f := ofFields false f.top (2 ^ (f.m - 1))
 
-/-- The quiet NaN an operation on `x` and `y` returns. -/
-def nan (x y : IEEEFloat f) : IEEEFloat f :=
-  let c := nanChoice f x y
-  ofFields c.1 f.top (2 ^ (f.m - 1) + c.2 % 2 ^ (f.m - 1))
+/-- The class of a bit pattern: itself, or `qnan` where it is a NaN. -/
+def ofRepr (b : BitVec f.width) : IEEEFloat f :=
+  if (⟨b⟩ : IEEEFloat f).isNaN then qnan else ⟨b⟩
 
 /-- `q` rounded to the nearest natural number, ties to even (`0 ≤ q`). -/
 def rne (q : ℚ) : ℕ :=
@@ -137,12 +136,12 @@ def round (q : ℚ) (z : Bool) : IEEEFloat f :=
     let e := quantum f a
     encode (decide (q < 0)) (rne (a / 2 ^ e)) e
 
-def neg (x : IEEEFloat f) : IEEEFloat f := ofFields (!x.sign) x.expField x.fracField
-def abs (x : IEEEFloat f) : IEEEFloat f := ofFields false x.expField x.fracField
+def neg (x : IEEEFloat f) : IEEEFloat f := if x.isNaN then x else ofFields (!x.sign) x.expField x.fracField
+def abs (x : IEEEFloat f) : IEEEFloat f := if x.isNaN then x else ofFields false x.expField x.fracField
 
 def add (x y : IEEEFloat f) : IEEEFloat f :=
-  if x.isNaN || y.isNaN then nan x y
-  else if x.isInf then (if y.isInf && x.sign != y.sign then nan x y else x)
+  if x.isNaN || y.isNaN then qnan
+  else if x.isInf then (if y.isInf && x.sign != y.sign then qnan else x)
   else if y.isInf then y
   else
     let r := x.toRat + y.toRat
@@ -152,18 +151,18 @@ def sub (x y : IEEEFloat f) : IEEEFloat f := add x (neg y)
 
 def mul (x y : IEEEFloat f) : IEEEFloat f :=
   let s := x.sign != y.sign
-  if x.isNaN || y.isNaN then nan x y
-  else if x.isInf || y.isInf then (if x.isZero || y.isZero then nan x y else inf s)
+  if x.isNaN || y.isNaN then qnan
+  else if x.isInf || y.isInf then (if x.isZero || y.isZero then qnan else inf s)
   else
     let r := x.toRat * y.toRat
     if r = 0 then zero s else round r false
 
 def div (x y : IEEEFloat f) : IEEEFloat f :=
   let s := x.sign != y.sign
-  if x.isNaN || y.isNaN then nan x y
-  else if x.isInf then (if y.isInf then nan x y else inf s)
+  if x.isNaN || y.isNaN then qnan
+  else if x.isInf then (if y.isInf then qnan else inf s)
   else if y.isInf then zero s
-  else if y.isZero then (if x.isZero then nan x y else inf s)
+  else if y.isZero then (if x.isZero then qnan else inf s)
   else
     let r := x.toRat / y.toRat
     if r = 0 then zero s else round r false
@@ -173,7 +172,7 @@ def truncRat (q : ℚ) : ℤ := if 0 ≤ q then ⌊q⌋ else ⌈q⌉
 
 /-- Rust's `%`: `x - trunc(x / y) * y`, exact, with `x`'s sign where it is zero. -/
 def rem (x y : IEEEFloat f) : IEEEFloat f :=
-  if x.isNaN || y.isNaN || x.isInf || y.isZero then nan x y
+  if x.isNaN || y.isNaN || x.isInf || y.isZero then qnan
   else if y.isInf then x
   else
     let r := x.toRat - truncRat (x.toRat / y.toRat) * y.toRat
@@ -198,28 +197,6 @@ instance (x y : IEEEFloat f) : Decidable (x < y) := inferInstanceAs (Decidable (
 instance (x y : IEEEFloat f) : Decidable (x ≤ y) := inferInstanceAs (Decidable (x.le y = true))
 instance : BEq (IEEEFloat f) := ⟨eq⟩
 
-/-- Which of `+0` and `-0` (`x` or `y`) Rust's `max` or `min` returns, which it leaves
-unspecified, so nothing is known of this choice. -/
-opaque zeroChoice (f : FloatFormat) : IEEEFloat f → IEEEFloat f → Bool
-
-/-- Rust's `max`: the operand that is not NaN where one is, the greater otherwise. -/
-def max (x y : IEEEFloat f) : IEEEFloat f :=
-  if x.isNaN then (if y.isNaN then nan x y else y)
-  else if y.isNaN then x
-  else if lt x y then y
-  else if lt y x then x
-  else if x.sign != y.sign then (if zeroChoice f x y then x else y)
-  else x
-
-/-- Rust's `min`: the operand that is not NaN where one is, the lesser otherwise. -/
-def min (x y : IEEEFloat f) : IEEEFloat f :=
-  if x.isNaN then (if y.isNaN then nan x y else y)
-  else if y.isNaN then x
-  else if lt x y then x
-  else if lt y x then y
-  else if x.sign != y.sign then (if zeroChoice f x y then x else y)
-  else x
-
 /-- `n as` a float of format `f`. -/
 def ofInt (f : FloatFormat) (n : ℤ) : IEEEFloat f := round n false
 
@@ -238,29 +215,25 @@ def toIScalar (ty : IScalarTy) (x : IEEEFloat f) : IScalar ty :=
 def toUScalar (ty : UScalarTy) (x : IEEEFloat f) : UScalar ty :=
   ⟨BitVec.ofNat _ (toIntSat 0 (UScalar.max ty) x).toNat⟩
 
-/-- Which quiet NaN converting the NaN `x` to format `g` returns, unspecified like `nanChoice`. -/
-opaque convertNanChoice (f g : FloatFormat) : IEEEFloat f → Bool × ℕ
-
 /-- Rust's `as` between float formats: a NaN stays a NaN, every other datum rounds its value. -/
 def convert (g : FloatFormat) (x : IEEEFloat f) : IEEEFloat g :=
-  if x.isNaN then
-    let c := convertNanChoice f g x
-    ofFields c.1 g.top (2 ^ (g.m - 1) + c.2 % 2 ^ (g.m - 1))
+  if x.isNaN then qnan
   else if x.isInf then inf x.sign
   else round x.toRat x.sign
 
 end IEEEFloat
 
+/-- The datum a literal's bit pattern denotes. -/
+def F32.ofBits (b : BitVec 32) : F32 := IEEEFloat.ofRepr b
+def F64.ofBits (b : BitVec 64) : F64 := IEEEFloat.ofRepr b
+
 /-! Rust's `f64` methods and trait impls, as the extraction names them. -/
 
-def core.f64.max (x y : F64) : F64 := IEEEFloat.max x y
-def core.f64.min (x y : F64) : F64 := IEEEFloat.min x y
 def core.f64.abs (x : F64) : F64 := IEEEFloat.abs x
 def core.f64.is_nan (x : F64) : Bool := x.isNaN
 def core.f64.is_infinite (x : F64) : Bool := x.isInf
 def core.f64.is_finite (x : F64) : Bool := x.isFinite
-def core.f64.to_bits (x : F64) : U64 := ⟨x.bits⟩
-def core.f64.from_bits (b : U64) : F64 := ⟨b.bv⟩
+def core.f64.from_bits (b : U64) : F64 := IEEEFloat.ofRepr b.bv
 
 def core.clone.impls.CloneF64.clone (x : F64) : F64 := x
 

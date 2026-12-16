@@ -3,12 +3,14 @@ nightly-2026.12.15 release) by tools/aeneas_lean.sh, which builds Aeneas from th
 
 Upstream Aeneas translates no f32 or f64 (AeneasVerif/aeneas#828). This patch translates their literals
 (by bit pattern), arithmetic (+ - * / %, which cannot fail), negation, comparisons, IEEE equality, casts
-to and from integers and between formats, and the f64 methods and trait impls Rime calls, to the IEEE 754
-model in rust/lean/Rime/Float/Model.lean, which generated files import through the new -lean-import
-option. It also numbers a trait's parent clauses that name the same trait (core's ZeroablePrimitive,
-behind NonZero, has two Copy clauses), which upstream extracts as two fields of one name. Delete it once
-an Aeneas release translates floats bit-exactly to a model with that semantics and names those clauses
-apart.
+to and from integers and between formats, and the f64 methods and trait impls whose results Rust
+determines up to a NaN's sign and payload, to the IEEE 754 model in rust/lean/Rime/Float/Model.lean, which
+generated files import through the new -lean-import option; it maps neither max nor min (either zero of
+a +0/-0 tie, each evaluation) nor to_bits. It also numbers a trait's parent clauses that name the same
+trait (core's ZeroablePrimitive, behind NonZero, has two Copy clauses), which upstream extracts as two
+fields of one name, and names no variable as a namespace of a global (a parameter `work` captured
+`work.spread`, which Lean read as its field). Delete it once an Aeneas release translates floats to a
+model with that semantics and does both.
 
 diff --git a/src/Config.ml b/src/Config.ml
 index 87e3469..22c5731 100644
@@ -151,7 +153,7 @@ index 018541a..06ed925 100644
          [%cassert] trait_decl.item_meta.span
            (List.length trait_decl.parent_clauses
 diff --git a/src/extract/ExtractBase.ml b/src/extract/ExtractBase.ml
-index f81e6f9..7cf13db 100644
+index f81e6f9..272d070 100644
 --- a/src/extract/ExtractBase.ml
 +++ b/src/extract/ExtractBase.ml
 @@ -941,6 +941,10 @@ let unop_name (unop : unop) : string =
@@ -190,23 +192,42 @@ index f81e6f9..7cf13db 100644
  let dyn_constructor () = "Dyn.mk" (* TODO: backends other than Lean *)
  let dyn_ty = "Dyn"
  
+@@ -2112,12 +2132,18 @@ let name_append_index (basename : string) (i : int) : string =
+   basename ^ string_of_int i
+ 
+ let basename_to_unique (ctx : extraction_ctx) (name : string) =
++  let names_set = ctx.names_maps.names_map.names_set in
+   let collision s =
+     (* Note that we ignore the "unsafe" names which contain in particular
+        field names: we want to allow using field names for variables if
+        the backend allows such collisions *)
+-    StringSet.mem s ctx.names_maps.names_map.names_set
++    StringSet.mem s names_set
+     || StringSet.mem s ctx.names_maps.strict_names_map.names_set
++    (* A variable named as a namespace of a global would capture the global's
++       qualified references: a local [work] reads [work.spread] as its field *)
++    || StringSet.exists
++         (fun n -> String.starts_with ~prefix:(s ^ ".") n)
++         names_set
+   in
+   basename_to_unique_aux collision name_append_index name
+ 
 diff --git a/src/extract/ExtractBuiltinLean.ml b/src/extract/ExtractBuiltinLean.ml
-index 11545ae..38db6a1 100644
+index 11545ae..ba652fb 100644
 --- a/src/extract/ExtractBuiltinLean.ml
 +++ b/src/extract/ExtractBuiltinLean.ml
-@@ -197,6 +197,20 @@ let lean_builtin_consts = []
+@@ -197,6 +197,19 @@ let lean_builtin_consts = []
  
  let lean_builtin_funs =
    [
-+    (* The IEEE 754 float model the extracting project provides (Dew: rust/lean/Rime/Float/Model.lean) *)
-+    mk_fun "core::f64::{f64}::max" "core.f64.max" ~can_fail:false;
-+    mk_fun "core::f64::{f64}::min" "core.f64.min" ~can_fail:false;
++    (* The IEEE 754 float model the extracting project provides (Dew: rust/lean/Rime/Float/Model.lean).
++       Only operations whose every result Rust determines up to a NaN's sign and payload: not
++       [max]/[min] (either zero of a [+0]/[-0] tie, each evaluation), not [to_bits] (a NaN's bits) *)
 +    mk_fun "core::f64::{f64}::abs" "core.f64.abs" ~can_fail:false;
 +    mk_fun "core::f64::{f64}::is_nan" "core.f64.is_nan" ~can_fail:false;
 +    mk_fun "core::f64::{f64}::is_infinite" "core.f64.is_infinite"
 +      ~can_fail:false;
 +    mk_fun "core::f64::{f64}::is_finite" "core.f64.is_finite" ~can_fail:false;
-+    mk_fun "core::f64::{f64}::to_bits" "core.f64.to_bits" ~can_fail:false;
 +    mk_fun "core::f64::{f64}::from_bits" "core.f64.from_bits" ~can_fail:false;
 +    mk_fun "core::clone::impls::{core::clone::Clone<f64>}::clone"
 +      "core.clone.impls.CloneF64.clone" ~can_fail:false;
@@ -215,7 +236,7 @@ index 11545ae..38db6a1 100644
      (* file: "Aeneas/Std/Alloc/Alloc.lean", line: 15 *)
      mk_fun "alloc::alloc::{core::clone::Clone<alloc::alloc::Global>}::clone"
        "alloc.alloc.CloneGlobal.clone";
-@@ -1614,6 +1628,10 @@ let lean_builtin_trait_decls =
+@@ -1614,6 +1627,10 @@ let lean_builtin_trait_decls =
  
  let lean_builtin_trait_impls =
    [

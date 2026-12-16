@@ -310,12 +310,13 @@ fn parse_facts_object(obj: &BTreeMap<String, JsonVal>) -> Result<NvgpuLeanFacts,
         .to_string();
     let sms = obj
         .get("sms")
-        .and_then(JsonVal::as_f64)
-        .map(|v| {
-            (v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&v))
-                .then_some(v as u32)
-                .and_then(NonZeroU32::new)
-                .ok_or_else(|| FactsError::InvalidJson(format!("sms {v} is not a positive count")))
+        .filter(|value| **value != JsonVal::Null)
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|v| v.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(v))
+                .and_then(|v| NonZeroU32::new(v as u32))
+                .ok_or_else(|| FactsError::InvalidJson(format!("sms {value:?} is not a positive count")))
         })
         .transpose()?;
     let smsps = obj.get("smsps").and_then(JsonVal::as_f64).map(|v| v as i64);
@@ -661,5 +662,18 @@ mod tests {
         let sku = target_by_sku("rtxpro6000", "sm_120a").unwrap();
         assert_eq!(sku.clock_hz, Some(2617e6));
         assert_eq!(sku.loaded_clock_hz(), Some(2377e6));
+    }
+
+    #[test]
+    fn a_stated_sm_count_is_a_positive_whole_u32_or_the_document_is_invalid() {
+        for stated in [r#""148""#, "true", "0", "148.5", "-1", "4294967296"] {
+            let doc = format!(r#"{{"part": "b300", "sms": {stated}}}"#);
+            assert!(matches!(parse_facts_json(&doc), Err(FactsError::InvalidJson(_))), "sms {stated}");
+        }
+        let counted = parse_facts_json(r#"{"part": "b300", "sms": 148}"#).unwrap();
+        assert_eq!(counted.sms, NonZeroU32::new(148));
+        for unstated in [r#"{"part": "b300"}"#, r#"{"part": "b300", "sms": null}"#] {
+            assert_eq!(parse_facts_json(unstated).unwrap().sms, None, "{unstated}");
+        }
     }
 }
