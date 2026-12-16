@@ -471,6 +471,34 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
                                   np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
+def test_a_widening_that_states_its_own_derivative_keeps_it_before_a_regions_product():
+    """A producer whose primal only widens its rows but whose call states its own derivative (a custom JVP
+    scaling its tangent) is the producer's to keep: the region's product differentiates through it as the
+    program does, never reading its base as a plain widening (`fused_gemm.Widened`, row 17085)."""
+    rng = np.random.default_rng(17086)
+    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
+
+    @jax.custom_jvp
+    def cast(x):
+        return x.astype(jnp.float32)
+
+    @cast.defjvp
+    def _cast_jvp(primals, tangents):
+        return cast(primals[0]), 2 * tangents[0].astype(jnp.float32)
+
+    def region(x, w):
+        return fused_gemm.product(cast(x), w, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
+
+    def summed(program):
+        return jax.jit(jax.grad(lambda x, w: jnp.sum(program(x, w)), argnums=(0, 1)))
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        fused = summed(functools.partial(fused_gemm.fused, region))(x, w)
+    for got, want in zip(fused, summed(region)(x, w), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
 def test_a_quantizing_stage_sums_its_product_as_the_region_declares():
     """A quantizing epilogue's launch sums the product as the region declares it, whatever its stores
     (`gemm`'s `summed_as`, the product's own): an fp32 product above the default precision read only

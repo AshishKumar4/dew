@@ -435,7 +435,9 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     reading it as `declared` (its precision and result dtype, `product`)."""
     (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
-    lhs, prologue, formed = _prologue(lhs_fusion, gathered=has_gather)
+    lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
+    # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
+    operands = jnp.dtype(lhs.dtype if compute is None else compute)
     # A pytree operand's fusions its own tree's (a `Gather`'s table's), each read as its leaf's value.
     rhs, *rest = (jax.tree.map(lambda fusion: fusion(), each, is_leaf=callable) for each in rest_fusions)
     it = iter(rest)
@@ -455,7 +457,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     def bare(**hooks):
         # The product as its unfused path launches it, at its declared result, with `hooks`.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, out_dtype=out_dtype,
-                         precision=precision, gather=gather, scatter=scatter,
+                         precision=precision, gather=gather, scatter=scatter, compute=compute,
                          interpret_on_cpu=interpret_on_cpu, **hooks)
 
     def weighed(call):
@@ -482,7 +484,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         if collected is None or formed is None:
             return bare(**prologue)
         value, resident, forms = weighed(functools.partial(bare, **prologue))
-        collected.append(Region(rows_count, lhs.shape[-1], width, jnp.dtype(lhs.dtype),
+        collected.append(Region(rows_count, lhs.shape[-1], width, operands,
                                 jnp.dtype(out_dtype), precision, operand_bytes, None, 0.0,
                                 float(math.prod(acc.shape) * acc.dtype.itemsize), formed, forms=forms,
                                 resident=resident))
@@ -520,7 +522,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # A last stage's stores (its codes, its partials) no product's: the launch sums as the product does.
         return gemm.gemm(lhs, rhs, group_sizes, transpose_rhs=transpose_rhs, epilogue=Hook(epilogue, sides),
                          out_dtype=dtypes[0], summed_as=(out_dtype,) if isinstance(last, LastStage) else (),
-                         out_dtypes=dtypes if several else None, precision=precision,
+                         out_dtypes=dtypes if several else None, precision=precision, compute=compute,
                          gather=gather, scatter=scatter, interpret_on_cpu=interpret_on_cpu,
                          named=(None,) * outputs + names, **prologue)
 
@@ -531,7 +533,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # body counts it, and its launch's residency weighed against the bare product's.
         consumed, resident, forms = weighed(hooked)
         collected.append(Region(
-            rows_count, lhs.shape[-1], width, jnp.dtype(lhs.dtype), jnp.dtype(out_dtype), precision,
+            rows_count, lhs.shape[-1], width, operands, jnp.dtype(out_dtype), precision,
             operand_bytes, program, float(sum(side.value.size * side.value.dtype.itemsize for side in sides)),
             float(math.prod(acc.shape) * quantized.stored_bytes(dtypes, out_forms)), formed, forms=forms,
             resident=resident, permuted_bytes=0.0 if scatter is None else float(sum(
@@ -876,9 +878,10 @@ PROLOGUE_AXES = ('rows', 'depth')
 """The prologue's launch axes, in a tile's order."""
 
 
-def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed | None]:
+def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed | None, jnp.dtype | None]:
     """The left operand's base array, the template's prologue arguments that give the operand from it (the
-    module's docstring) and its producer as priced (`Formed`), or the operand itself, none and None where the
+    module's docstring), its producer as priced (`Formed`) and the dtype the product computes in where it
+    widens its base (`Widened`: the base, no prologue), or the operand itself, none and None where the
     kernels cannot take its producer, each reported ('gemm_prologue'). A `gathered` product's producer runs
     in XLA, in its tokens' order: its derivative then sums each token's routes' cotangents before the
     producer's, as the program it came from does, where the gathered rows' prologue would pull each route
@@ -888,23 +891,23 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
              else _split(producer, values))
     if isinstance(split, Widened):
         # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`).
-        return split.base, {'compute': split.dtype}, None
+        return split.base, {}, None, split.dtype
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
         split = Refusal('gathered', "a gathered product's producer runs in its tokens' order, its derivative "
                                     "the tokens' routes summed")
     # An operand as given has no producer to fuse, and no stage to choose.
     if isinstance(split, Refusal) and split.code == 'no_producer':
-        return fusion(), {}, None
+        return fusion(), {}, None, None
     stage = _stage(PROLOGUE, split)
     if stage is None:
-        return fusion(), {}, None
+        return fusion(), {}, None, None
     base, function, sides, axes, derivative, formed = stage
     # Its stage, from the producer's program the algebra pass rewrote (`_split`), the launch takes as it is
     # (`tuning.prepared_as`), stating what it computes (`hooks.prologue_form`), which a receipt keys the
     # product's formed cell by; its derivative the producer's (`_split`'s `derivative`).
     stated = StatedPrologue(function, prologue_form(formed.stage, axes))
     return base, {'prologue': Hook(tuning.prepared_as(stated), tuple(map(Side, sides, axes))),
-                  **derivative}, formed
+                  **derivative}, formed, None
 
 
 def stated_epilogue(consumer, values: tuple, acc) -> tuple:
@@ -1125,8 +1128,12 @@ def _split(producer, values):
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
     if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
-        if _widens(jaxpr, base, out):
-            return Widened(leaves[jaxpr.invars.index(base)], jnp.dtype(made))
+        index = jaxpr.invars.index(base)
+        # Cast alone as written too, its calls unopened: a call stating its own derivative (a custom JVP
+        # whose primal casts) is the producer's to keep, staged as any producer is.
+        if _widens(jaxpr, base, out) and _widens(source.jaxpr, source.jaxpr.invars[index],
+                                                 source.jaxpr.outvars[0]):
+            return Widened(leaves[index], jnp.dtype(made))
         return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
                                         "kernels would multiply in")
     sides = [var for var in inputs if var is not base]
