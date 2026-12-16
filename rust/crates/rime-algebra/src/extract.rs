@@ -51,8 +51,8 @@ impl ExactSum {
     const SPLIT_2P1023: f64 = f64::from_bits((1023u64 + 1023) << 52);
     const SPLIT_2P1022: f64 = f64::from_bits((1023u64 + 1022) << 52);
     const SPLIT_2P1021: f64 = f64::from_bits((1023u64 + 1021) << 52);
-    const TINY_SCALE_CUTOFF: f64 = f64::from_bits((1023u64 - 1020) << 52);
-    const STICKY_SCALED: f64 = f64::from_bits((1023u64 + 900) << 52);
+    const TINY_SCALE_CUTOFF: f64 = f64::from_bits((1023u64 - 963) << 52);
+    const STICKY_SCALED: f64 = f64::from_bits((1023u64 - 1022) << 52);
 
     #[inline]
     fn strip_overflow(x: &mut f64, units: &mut i64) {
@@ -294,58 +294,70 @@ impl ExactSum {
             return f64::NEG_INFINITY;
         }
         // When `units == ±1` and the expansion opposes by `> 2^1022`, total magnitude is `< 2^1022`
-        // (potentially down to subnormals): fold `±2^1022` twice back into an unscaled expansion
-        // without overflow so all subnormal bits stay exact.
+        // (potentially down to subnormals): by Sterbenz's Lemma (`2^1022 < |top| < 2^1023`),
+        // `top ± 2^1023` is exact in one `f64` add with zero rounding error and `< 2^1022`.
         if (units == 1 && top < -Self::SPLIT_2P1022) || (units == -1 && top > Self::SPLIT_2P1022) {
-            let half = if units > 0 {
-                Self::SPLIT_2P1022
+            let rem_top = top + if units > 0 {
+                Self::SPLIT_2P1023
             } else {
-                -Self::SPLIT_2P1022
+                -Self::SPLIT_2P1023
             };
+            let rem_len = n.saturating_sub(1);
             if max_len <= 4 {
                 let mut folded = ExactSum {
                     inline: self.inline,
                     overflow: Vec::new(),
-                    len: n,
+                    len: rem_len,
                     overflow_units: 0,
                     non_finite: 0.0,
                 };
-                folded.add_core_bounded::<false>(half, max_len);
-                folded.add_core_bounded::<false>(half, max_len + 1);
-                return folded.finish_shewchuk_core(max_len + 2);
+                folded.add_core_bounded::<false>(rem_top, max_len.saturating_sub(1));
+                return folded.finish_shewchuk_core(max_len);
             }
             let mut folded = self.clone();
             folded.overflow_units = 0;
-            folded.add_core_bounded::<false>(half, usize::MAX);
-            folded.add_core_bounded::<false>(half, usize::MAX);
+            folded.truncate(rem_len);
+            folded.add_core_bounded::<false>(rem_top, usize::MAX);
             return folded.finish_shewchuk_core(usize::MAX);
         }
-        // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale by `0.25` (exact for
-        // all limbs `>= 2^-1020`, preserving any tinier tail's exact sign as a sticky limb well
-        // below `ulp(2^1021) = 2^969`) and round once to nearest-even. Because `|units| <= 2` and
-        // `|sum(v * 0.25)| < 2^1021`, neither `scaled` nor `tiny_acc` can ever reach `2^1023`.
-        let mut scaled = ExactSum::new();
+        // Otherwise exact total magnitude lies in `[2^1021, 2^1024)`: scale all limbs `>= 2^-963`
+        // directly by `0.25` (exact and preserves Shewchuk non-overlapping order with ULP >= 2^-1017),
+        // fold any smaller tail into a single non-overlapping sticky limb `±2^-1022` (sign of the
+        // largest non-zero tiny limb), add `units * 2^1021` once, and round once to nearest-even.
         let unit_scaled = (units as f64) * Self::SPLIT_2P1021;
-        let mut tiny_acc = ExactSum::new();
+        let mut scaled = ExactSum::new();
         if max_len <= 4 {
-            scaled.add_core_bounded::<false>(unit_scaled, 0);
+            let mut last_tiny = 0.0f64;
             let mut i = 0usize;
             while i < max_len && i < n {
                 let v = self.inline[i];
-                if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                    scaled.add_core_bounded::<false>(v * 0.25, i + 1);
-                } else if v != 0.0 {
-                    tiny_acc.add_core_bounded::<false>(v, i);
+                if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
+                    last_tiny = v;
                 }
                 i += 1;
             }
-            let tiny = tiny_acc.finish_shewchuk_core(max_len);
-            if tiny > 0.0 {
-                scaled.add_core_bounded::<false>(Self::STICKY_SCALED, max_len + 1);
-            } else if tiny < 0.0 {
-                scaled.add_core_bounded::<false>(-Self::STICKY_SCALED, max_len + 1);
+            let mut w = 0usize;
+            if last_tiny > 0.0 {
+                scaled.inline[w] = Self::STICKY_SCALED;
+                w += 1;
+            } else if last_tiny < 0.0 {
+                scaled.inline[w] = -Self::STICKY_SCALED;
+                w += 1;
             }
-            let r = scaled.finish_shewchuk_core(max_len + 2);
+            let mut j = 0usize;
+            while j < max_len && j < n {
+                let v = self.inline[j];
+                if v.abs() >= Self::TINY_SCALE_CUTOFF {
+                    scaled.inline[w] = v * 0.25;
+                    w += 1;
+                }
+                j += 1;
+            }
+            scaled.len = w;
+            // At most `n <= max_len` entries exist (either a tiny limb was replaced by one sticky
+            // limb or no tiny limb existed), so `w <= max_len <= 4` holds unconditionally.
+            scaled.add_core_bounded::<false>(unit_scaled, max_len);
+            let r = scaled.finish_shewchuk_core(max_len + 1);
             return if r >= Self::SPLIT_2P1022 {
                 f64::INFINITY
             } else if r <= -Self::SPLIT_2P1022 {
@@ -354,21 +366,25 @@ impl ExactSum {
                 r * 4.0
             };
         }
-        scaled.add_core_bounded::<false>(unit_scaled, usize::MAX);
+        let mut last_tiny = 0.0f64;
+        for i in 0..self.len {
+            let v = self.get(i);
+            if v != 0.0 && v.abs() < Self::TINY_SCALE_CUTOFF {
+                last_tiny = v;
+            }
+        }
+        if last_tiny > 0.0 {
+            scaled.push(Self::STICKY_SCALED);
+        } else if last_tiny < 0.0 {
+            scaled.push(-Self::STICKY_SCALED);
+        }
         for i in 0..self.len {
             let v = self.get(i);
             if v.abs() >= Self::TINY_SCALE_CUTOFF {
-                scaled.add_core_bounded::<false>(v * 0.25, usize::MAX);
-            } else if v != 0.0 {
-                tiny_acc.add_core_bounded::<false>(v, usize::MAX);
+                scaled.push(v * 0.25);
             }
         }
-        let tiny = tiny_acc.finish_shewchuk_core(usize::MAX);
-        if tiny > 0.0 {
-            scaled.add_core_bounded::<false>(Self::STICKY_SCALED, usize::MAX);
-        } else if tiny < 0.0 {
-            scaled.add_core_bounded::<false>(-Self::STICKY_SCALED, usize::MAX);
-        }
+        scaled.add_core_bounded::<false>(unit_scaled, usize::MAX);
         let r = scaled.finish_shewchuk_core(usize::MAX);
         if r >= Self::SPLIT_2P1022 {
             f64::INFINITY

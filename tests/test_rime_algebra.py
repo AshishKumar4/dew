@@ -416,7 +416,9 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     assert bool(np.isnan(np.asarray(uses_foreign_slice(jnp.asarray([-1.0, 4.0], jnp.float32)))[0]))
     closed_foreign = jax.make_jaxpr(uses_foreign_slice)(jax.ShapeDtypeStruct((2,), jnp.float32))
     _, apart_foreign = terms.proven(closed_foreign.jaxpr, deep=True)
-    foreign_out = apart_foreign[closed_foreign.jaxpr.outvars[0]]
+    foreign_var = closed_foreign.jaxpr.outvars[0]
+    assert foreign_var not in apart_foreign
+    foreign_out = apart_foreign.get(foreign_var, _rime.ALGEBRA_NOWHERE)
     assert not foreign_out.finite and not foreign_out.number
 
     closed_real_slice = jax.make_jaxpr(lambda x: jax.lax.slice(jnp.tanh(x), (0,), (2,)))(
@@ -540,7 +542,7 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
     deep_region = terms.region(closed_deep_lag)
     deep_term: Term = Term.leaf(0)
     for _ in range(sys.getrecursionlimit() + 200):
-        deep_term = Term.unary("neg", deep_term, 0)
+        deep_term = deep_term.unary("neg", 0)
     deep_region.outputs = [deep_term]
     assert derive._lag_cancels(deep_region, (), 1.0) is True
     with pytest.raises(ValueError):
