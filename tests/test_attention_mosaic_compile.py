@@ -838,11 +838,12 @@ def _gated_coop_rows() -> list[Row]:
                                                     dkv_blocks=(64, 128))
         assert not op.legal(ba, fused_keys, target)
         # The walked backward also covers long uninterrupted causal runs, its keys' walk on one multiprocessor
-        # (two columns) or a pair's, as its price takes it: no timing of either on a B200 or B300 ranks them.
+        # or a pair's, as its price takes it, apart by output (a dK pass and a dV pass, dK and dV together
+        # past its tensor memory): no timing of either on a B200 or B300 ranks them.
         derived = op.derived(ba, target)
         assert (derived is not None and not derived.fused and derived.family == "tcgen05.queries"
                 and derived.columns == 1 and derived.dkv.family in ("tcgen05.keys", "tcgen05.keys.pair")
-                and (derived.dkv.family == "tcgen05.keys.pair" or derived.dkv.columns == 2)), derived
+                and derived.outputs and derived.dkv.columns == 1), derived
         for bad in (dataclasses.replace(coop, block_q=128), dataclasses.replace(coop, block_k=128),
                     dataclasses.replace(coop, shared_keys=False), dataclasses.replace(coop, columns=2)):
             assert not op.legal(ba, bad, target), bad
