@@ -1847,7 +1847,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
         """The configs tcgen05's walked placements take for the call (`walked_layouts`), a CTA's and a pair's
         where one fits, which `derived` prices: the fused keys-first launch at the widest fitting query step,
-        else two at the widest walks their registers hold (`_over_cap`), fewest shares, by output first."""
+        else two at the widest walks their registers hold (`_over_cap`; else the narrowest), fewest shares."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1884,10 +1884,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for apart in ((False, True) if dkv_cols == 1 and placed.passes(dkv) else (False,))
                        for walked in extents for step in steps)
             first = next((config for config in configs if self.takes(ba, config, target)), None)
-            held = (dataclasses.replace(first, block_k=w, dkv_blocks=(s, first.dkv_blocks[1]))
-                    for w in extents if w <= first.block_k for s in steps if s <= first.dkv_blocks[0])
-            return first and next((each for each in held if self.takes(ba, each, target)
-                                   and not _over_cap(self._launch_models(ba, each, target))), first)
+            taken = [c for c in dkv_launch.narrower(first, extents, steps) if self.takes(ba, c, target)]
+            return next((c for c in taken if not _over_cap(self._launch_models(ba, c, target))),
+                        taken[-1] if taken else first)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
                      if config is not None)

@@ -902,6 +902,16 @@ def _dkv_stored(family: mosaic.Family, sums: tuple, views: tuple, stages: tuple,
         family.stored((family.as_row(key_sum),), (key_view,), smem=rows_stage)
 
 
+def narrower(first: BackwardTiles | None, walked: tuple[int, ...], steps: tuple[int, ...]
+             ) -> list[BackwardTiles]:
+    """`first`'s two walked launches at each dQ walk of `walked` and dK/dV step of `steps` no wider than its
+    own, widest first (`MosaicBackward.walked`'s search for walks their registers hold); none without one."""
+    if first is None:
+        return []
+    return [dataclasses.replace(first, block_k=w, dkv_blocks=(s, first.dkv_blocks[1]))
+            for w in walked if w <= first.block_k for s in steps if s <= first.dkv_blocks[0]]
+
+
 def key_copies(family: mosaic.Family, consumers: int) -> int:
     """The copies of each key gradient a dK/dV launch stores side by side and sums after it (`_graded`,
     `_dkv_launched`): a placed walk's consumers each walk query steps of their own, each summing its own
