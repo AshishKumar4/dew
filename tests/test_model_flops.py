@@ -50,7 +50,8 @@ def test_a_sampled_pass_runs_rows_each_carry_their_own_share_of_its_batchs_work(
     batch = {TEXT_KEY: ids}
     counted = prepare_counts(objective, batch, count_model=True, counts=[objective])[TRAINING_FLOPS][:, 0]
     whole = objective.training_flops(None, batch)
-    own = np.asarray([objective.training_flops(None, take_batch(batch, [row])) for row in range(2)])
+    own = np.asarray([objective.training_flops(None, take_batch(batch, slice(row, row + 1)))
+                      for row in range(2)])
     assert own[0] > own[1], own
     assert_within_roundings(counted, whole * own / own.sum(), roundings=2, dtype=np.float32)
 

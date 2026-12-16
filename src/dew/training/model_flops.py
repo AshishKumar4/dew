@@ -64,7 +64,7 @@ def prepare_counts[Loss, Effects](objective: Objective[Loss, Effects], batch: Ba
                 # part of the batch's, whose whole stays the batch's (a shared conditioning row's once).
                 shares = np.zeros(rows)
                 for row in np.flatnonzero(real):
-                    shares[row] = counted_at.training_flops(None, take_batch(batch, [int(row)]))
+                    shares[row] = counted_at.training_flops(None, take_batch(batch, slice(row, row + 1)))
             return (training * shares / max(shares.sum(), 1.0)).astype(np.float32)
 
         counted[TRAINING_FLOPS] = (spread(objective) if counts is None
