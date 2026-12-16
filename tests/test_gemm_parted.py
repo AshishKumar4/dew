@@ -14,8 +14,8 @@ from reference_error import assert_as_exact
 
 from dew.nn.kernels import gemm, generation, grouped_matmul, tuning
 from dew.nn.kernels.templates.gemm.hooks import Hooks, Parted
-from dew.nn.kernels.templates.product import declared
 from dew.nn.kernels.templates.hooks import Hook, Side
+from dew.nn.kernels.templates.product import declared
 
 pytestmark = pytest.mark.kernel
 
@@ -186,7 +186,7 @@ def test_a_parted_kernel_gradient_stored_through_an_epilogue_of_its_extent_holds
     program, on par with the plain gradient so divided (check 1): the launch binds its epilogue at one
     range's depth, not the rows' four."""
     parts = 4
-    draw = _draw(parts, False)
+    draw = _draw(parts, weighted=False)
 
     def dew(x, cotangent):
         with generation.chosen(grouped_matmul=kernel):
