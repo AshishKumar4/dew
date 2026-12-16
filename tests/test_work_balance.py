@@ -8,6 +8,7 @@ import grain.python as pygrain
 import numpy as np
 import pytest
 
+from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Loading, Memory, WorkBalance
 from dew.data.balance import WorkBalanced, balanced_order
 from dew.data.compile import compile
@@ -78,19 +79,19 @@ def test_a_balanced_batch_deals_each_steps_rows_among_its_microbatches_by_their_
 
 def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_given():
     """A read bounded in examples whose concatenating pack lays documents across rows, its batch balanced:
-    by each batch it gives, it has counted no document whose every row it has not given
-    (`dew.data.completion`), and it counts each once."""
+    by each batch it gives, it has consumed no document whose every row it has not given
+    (`dew.data.completion`), and it consumes each once."""
     lengths = [3, 9, 5, 12, 2, 7, 11, 4, 6, 10, 8, 1, 5, 9, 3, 33]
     documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(lengths)]
-    chain = Pipeline(Memory(documents)).named("docs").pack(4, fields=("id",), policy="concat")
+    chain = Pipeline(Memory(documents)).pack(4, fields=("id",), policy="concat")
     data = compile(chain.batch(4, balance=WorkBalance(split=2, steps=2)), read="streamed", loading=READ,
                    examples=len(lengths))
-    delivered = collections.Counter()
+    delivered, consumed = collections.Counter(), 0
     with contextlib.closing(data.train(DataPartition())) as stream:
         for batch in stream:
             tokens = np.asarray(batch["id"]).reshape(-1)
             delivered.update(int(identity) for identity in tokens[tokens > 0])
+            consumed += int(np.sum(batch[EXAMPLES_CONSUMED]))
             whole = sum(delivered[index + 1] == length for index, length in enumerate(lengths))
-            assert data.statistics().get("data/rows/docs", 0) <= whole, (delivered, whole)
-        counted = data.statistics().get("data/rows/docs", 0)
-    assert counted == len(lengths), counted
+            assert consumed <= whole, (delivered, consumed, whole)
+    assert consumed == len(lengths), consumed
