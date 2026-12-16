@@ -633,10 +633,14 @@ def independent_pullback(prologue, lhs, arrays, axes_of, dtype) -> bool:
         args.append(jax.ShapeDtypeStruct(shape, array.dtype))
     inputs, row_axes = tuple(args), tuple(axes)
     def build():
+        def formed(*values):
+            return prologue(*values).astype(dtype)
+
         def reverse(*values):
             *primals, cotangent = values
-            return jax.vjp(lambda *xs: prologue(*xs).astype(dtype), *primals)[1](cotangent)
-        graph = jax.make_jaxpr(reverse)(*inputs, inputs[0]).jaxpr
+            return jax.vjp(formed, *primals)[1](cotangent)
+        # The cotangent its output's: a parted prologue's (`hooks.Parted`) one range's, narrower than rows.
+        graph = jax.make_jaxpr(reverse)(*inputs, jax.eval_shape(formed, *inputs)).jaxpr
         return _same_rows(graph, row_axes)
     return tuning.once_a_call(prologue, ('row-local pullback', inputs, row_axes), build)
 
@@ -669,9 +673,13 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
                              "run of columns of its output its own (`wide.Narrowed`)")
         axes: list[tuple] = [(0, 1)] * accumulators
         inputs = [jax.ShapeDtypeStruct((rows, columns), dtype)] * accumulators
+        # Rows in column ranges (`Hooks.ranges`): the prologue's first sides its rows' further ranges, each
+        # a range's `[rows, columns]`.
+        ranged = hooks.ranges - 1 if name == 'prologue' else 0
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
             dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n in names]
-            extents = [rows if n=='groups' else s for n,s in zip(names, side.shape, strict=True)]
+            extents = ([rows, columns] if i < ranged
+                       else [rows if n=='groups' else s for n,s in zip(names, side.shape, strict=True)])
             for position in restored[i] if restored else ():
                 dims.insert(position, None)
                 extents.insert(position, 1)
@@ -693,13 +701,14 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
             return tuning.prepared_as(ColumnLocal(rule, rows_local=True) if column_local(hook) else rule)
         return tuning.once_a_call(hook, ('grouped fragment',tuple(inputs),tuple(axes),unit), make)
 
-    before = bind('prologue', routed, ba['tokens'].shape[-1], ba['tokens'].dtype, 1, 1)
+    before = bind('prologue', routed, ba['tokens'].shape[-1] // hooks.ranges, ba['tokens'].dtype, 1, 1)
     after, handed = hooks.epilogue, hooks.handed
     if after is not None and (bool(ba.get('dense')) if epilogue is None else epilogue):
         # A product's output its routed rows by its matrix's columns; a kernel gradient's (`gemm.gemm_t`'s)
-        # its tokens' depth by its cotangent's columns, as XLA's program stores it.
+        # its tokens' depth (one range's, of rows in column ranges) by its cotangent's columns, as XLA's
+        # program stores it.
         kernel = 'kernel' in ba
-        extent = routed if kernel else ba['tokens'].shape[-1]
+        extent = routed if kernel else ba['tokens'].shape[-1] // hooks.ranges
         width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))

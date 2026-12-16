@@ -49,6 +49,10 @@ class Hooks:
     depth_masked: bool = False
     """Whether the prologue's result is zeroed past the call's depth by its last side vector
     (`mosaic_gpu.depth_masked`), which a launch's alignment binds once (`MosaicGmm._aligned_operands`)."""
+    ranges: int = 1
+    """The column ranges side by side the launch's rows hold (a `Parted` prologue's): its rows' first `[rows,
+    depth]` the product's, read where they lie, each further one its next side operand's (the rows again,
+    `('rows', 'depth')`, read at that range's columns, `mosaic_gpu.gmm`'s `ranges`)."""
     handed: object = None
     """A grouped call's epilogue no fragment of its output computes (a row reading another's, `a + a[:1]`),
     bound so (`locality.bound`) in place of `epilogue`: no tiled launch traces, plans or runs it, and the
@@ -75,7 +79,42 @@ class Hooks:
     def kernel_options(self) -> dict:
         return {'prologue': self.before(), 'prologue_axes': self.prologue_axes, 'epilogue': self.after(),
                 'epilogue_axes': self.epilogue_axes, 'out_dtypes': self.out_dtypes,
-                **({'out_forms': self.out_forms} if self.out_forms else {})}
+                **({'out_forms': self.out_forms} if self.out_forms else {}),
+                **({'ranges': self.ranges} if self.ranges > 1 else {})}
+
+
+@dataclasses.dataclass(frozen=True)
+class Parted:
+    """A prologue of rows holding `parts` column ranges side by side (`gemm.gemm`'s and `gemm_t`'s: a model's
+    streams `[..., streams, depth]` laid `[rows, streams * depth]`, a free reshape): `fn(*ranges, *sides)`,
+    the product's `[rows, depth]` operand from each range's tile, as a call reads it whole (its XLA program,
+    its derivatives); a launch reads each range where it lies (`launch_parts`), no range copied out."""
+
+    fn: Callable
+    parts: int
+
+    def __post_init__(self):
+        if self.parts < 1:
+            raise ValueError(f"rows hold one column range at least, not {self.parts}")
+
+    def __call__(self, rows, *sides):
+        if rows.shape[-1] % self.parts:
+            raise ValueError(f"rows {rows.shape} hold no {self.parts} whole column ranges")
+        return self.fn(*jnp.split(rows, self.parts, axis=-1), *sides)
+
+
+def launch_parts(prologue, rows, sides: tuple, axes_of: tuple, gather=None) -> tuple:
+    """A launch's prologue, side operands, their axes and its rows' column ranges (`Hooks.ranges`) from a
+    call's: a `Parted` prologue's tile function, its rows' further ranges its first side operands (`rows`
+    itself, the array the launch reads, at `('rows', 'depth')`, each read at its range by the launch), of
+    rows read where they lie (no `gather` table); any other prologue's as given, one range."""
+    if not isinstance(prologue, Parted):
+        return prologue, tuple(sides), tuple(axes_of), 1
+    if gather is not None:
+        raise ValueError("rows in column ranges are read where they lie: a launch gathers none")
+    further = prologue.parts - 1
+    return (prologue.fn, ((rows,) * further) + tuple(sides), (('rows', 'depth'),) * further + tuple(axes_of),
+            prologue.parts)
 
 
 @dataclasses.dataclass(frozen=True)

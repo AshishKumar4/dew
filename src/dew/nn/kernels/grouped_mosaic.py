@@ -1547,9 +1547,10 @@ class MosaicGmm(_Mosaic):
             return any(len(axes) > 1 and axis in axes for axes in axes_of[:len(operands)])
 
         outputs = _stored_dtypes(ba)
+        # Rows in column ranges (`Hooks.ranges`) take whole steps: a partial last one would read the next.
         depth_partial = (rows_of(depth, tokens.dtype, *((kernel.dtype,) if trans_rhs else ()))
                          and not tiled(ba.arguments['prologue_operands'], hooks.prologue_axes, 'depth')
-                         and ba.arguments.get('gather') is None)
+                         and ba.arguments.get('gather') is None and hooks.ranges == 1)
         width_partial = (rows_of(width, *outputs, *(() if trans_rhs else (kernel.dtype,)))
                          and not tiled(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
                                        'columns')
@@ -1644,7 +1645,7 @@ class MosaicGmm(_Mosaic):
 
             dims.append(('chained', ba.arguments['chained'],
                          tuple(chained(at) for at in range(1, 1 + len(ba.arguments['chained'])))))
-        return dims
+        return _ranged_dims(dims, hooks.ranges)
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
 
@@ -1821,11 +1822,13 @@ class MosaicGmm(_Mosaic):
     def _operand_bytes(self, ba, tile: tiling.Tiles) -> tuple[tuple[float, float], tuple]:
         """The bytes an element of the products' left and right operands moves from device memory at `tile`
         (swapped, the matrix the left) and each one's decode (`pricing.step_shared_bytes`): none, but an fp32
-        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed."""
+        product's parts' (`_formed`): its rows formed in registers, its matrix's parts each streamed. Rows in
+        column ranges (`Hooks.ranges`) read each range's an element of the product's depth."""
         from .templates.gemm import pricing
 
         tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
-        rows, matrix = jnp.dtype(tokens.dtype).itemsize, jnp.dtype(kernel.dtype).itemsize
+        rows = jnp.dtype(tokens.dtype).itemsize * ba.arguments['hooks'].ranges
+        matrix = jnp.dtype(kernel.dtype).itemsize
         if (count := self._formed(ba)) is not None:
             return (rows, 2 * count), (pricing.Decoded(0, 1), None)
         return ((matrix, rows) if tile.swapped else (rows, matrix)), (None, None)
@@ -2131,15 +2134,53 @@ def _beside(held: int | None, more: int) -> int | None:
 
 def _grown(value, dims: dict | tuple, extents: dict):
     """`value` (an array, a stand-in for one, or a tuple of them, each with its own `dims`) with zeros past
-    its own along each dimension `dims` names (by padded axis, `_Mosaic._aligned`) to `extents`."""
+    its own along each dimension `dims` names (by padded axis, `_Mosaic._aligned`) to `extents`; a dimension
+    of column ranges (`_Ranges`) each range padded to its extent."""
     if isinstance(value, tuple) or isinstance(dims, tuple):
         return tuple(_grown(each, each_dims, extents) for each, each_dims in zip(value, dims, strict=True))
+    for dim, axis in dims.items():
+        if isinstance(axis, _Ranges):
+            # Each range padded on a view of its own axis, `[..., ranges, range]`: no range reads another's.
+            split = (*value.shape[:dim], axis.ranges, value.shape[dim] // axis.ranges, *value.shape[dim + 1:])
+            laid = _grown(_stood(value, split), {dim + 1: axis.axis}, extents)
+            value = _stood(laid, (*value.shape[:dim], -1, *value.shape[dim + 1:]))
     shape = list(value.shape)
     for dim, axis in dims.items():
-        shape[dim] = extents[axis]
+        if not isinstance(axis, _Ranges):
+            shape[dim] = extents[axis]
     if isinstance(value, jax.ShapeDtypeStruct):
         return jax.ShapeDtypeStruct(tuple(shape), value.dtype)
     return jnp.pad(value, tuple((0, size - held) for size, held in zip(shape, value.shape, strict=True)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ranges:
+    """A padded dimension of column ranges side by side (`Hooks.ranges`: a parted prologue's rows and its
+    further ranges), each range padded to the extent of `axis`."""
+
+    axis: str
+    ranges: int
+
+
+def _ranged_dims(dims: list, ranges: int) -> list:
+    """`_padded_dims`' entries of a call whose rows hold `ranges` column ranges (`Hooks.ranges`): its rows'
+    depth and its first further sides' (the rows again) each range's, padded range by range (`_Ranges`)."""
+    if ranges == 1:
+        return dims
+    ranged = {1: _Ranges('depth', ranges)}
+    return [(name, value, ranged if name == 'tokens'
+             else tuple(ranged if at < ranges - 1 else each for at, each in enumerate(each_dims))
+             if name == 'prologue_operands' else each_dims)
+            for name, value, each_dims in dims]
+
+
+def _stood(value, shape: tuple):
+    """`value` (an array or its stand-in) reshaped to `shape` (one dimension -1)."""
+    if isinstance(value, jax.ShapeDtypeStruct):
+        known = math.prod(each for each in shape if each != -1)
+        return jax.ShapeDtypeStruct(tuple(math.prod(value.shape) // known if each == -1 else each
+                                          for each in shape), value.dtype)
+    return value.reshape(shape)
 
 
 def _side_dims(sides: tuple, axes_of: tuple, padded: dict[str, str]) -> tuple:
