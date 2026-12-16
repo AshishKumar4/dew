@@ -1,6 +1,6 @@
 """The engine's e-graph bridge (docs/design/algebra.md §6.6): emits a region's terms and facts once via
 iterative O(V+E) postorder `ProgramBuilder` and executes saturation, `rime-facts` pricing, and DAG
-extraction natively in Rust (`_rime`, `rime-algebra`) with thread-local e-graph pooling and zero Python
+extraction natively in Rust (`_rime`, `rime-algebra`) with fresh per-job e-graphs and zero Python
 per-node callbacks."""
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from jax._src import ad_util
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
 from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
-from dew.algebra import cost, extract, rules, terms
+from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
 
@@ -244,32 +244,43 @@ def emit_bundle(
     return bundle, resolved
 
 
+def price_traced_fused(
+    region_program: str,
+    target: targets.GpuTarget,
+    leaves_payload: Mapping[int, Mapping[str, object]],
+    params_payload: Sequence[Mapping[str, object]],
+    *,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+) -> cost.Seconds:
+    """Prices an already-emitted unsaturated `region_program` under the fused schedule."""
+    traced = _rime.algebra_price_traced_region(
+        region_program,
+        target,
+        "fused",
+        leaves_payload,
+        params_payload,
+        root_name="main",
+        literals=literals,
+        expected_roots=expected_roots,
+    )
+    return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
+
+
 def price_fused_unsaturated(
     region: terms.Region,
     target: targets.GpuTarget,
     roots: Sequence[terms.Term] | None = None,
 ) -> cost.Seconds:
     """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
-    schedule = cost.fused(target)
     builder = ProgramBuilder()
     _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
-    outcome = _rime.algebra_saturate_and_extract(
-        builder.build(),
-        region.equations,
-        region.depth,
-        [],
-        target,
-        "fused",
-        leaves_payload,
-        params_payload,
-        root_name="main",
-        literals=literals_contract,
-        expected_roots=expected_roots,
+    return price_traced_fused(
+        builder.build(), target, leaves_payload, params_payload,
+        literals=literals_contract, expected_roots=expected_roots,
     )
-    _, _, total_work, _, total_extra = extract.resolve_outcome(outcome)
-    return cost.Seconds(total_work, schedule, total_extra)
 
 
 def reach_of(dtype) -> int:

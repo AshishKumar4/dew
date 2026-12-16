@@ -913,17 +913,10 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     after = cost.Seconds(total_work, schedule, total_extra)
     changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms_out, strict=True))
     if changed:
-        traced = _rime.algebra_price_traced_region(
-            region_program,
-            target,
-            "fused",
-            leaves_payload,
-            params_payload,
-            root_name="main",
-            literals=literals_contract,
-            expected_roots=expected_roots,
+        before = engine.price_traced_fused(
+            region_program, target, leaves_payload, params_payload,
+            literals=literals_contract, expected_roots=expected_roots,
         )
-        before = cost.Seconds(traced["work"], schedule)
     else:
         before = after
     picked = ({terms.key(root): form for root, form in zip(roots, forms_out, strict=True)}
