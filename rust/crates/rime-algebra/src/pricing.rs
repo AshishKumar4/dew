@@ -3215,6 +3215,31 @@ mod tests {
     use crate::extract::{ExactExtraction, extract_exact_dag};
     use rime_facts::catalog::target_by_sku;
 
+    /// A chunk product a TPU precision prices fails on an unknown precision (it priced zero work).
+    #[test]
+    fn chunk_product_fails_on_an_unknown_tpu_precision() {
+        let v5e = rime_facts::catalog::target_by_generation("v5e").unwrap();
+        let mut cspec = ChunkPriceSpec {
+            tokens: 8,
+            keys: 8,
+            values: 8,
+            decay_keys: 1,
+            apart: 1,
+            across: false,
+            readout_stride: 1,
+            target: PricedTarget::new(v5e).unwrap(),
+            schedule: PriceSchedule::Fused,
+            precision_names: vec!["HIGHEST".into()],
+            asks_default: false,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let priced = cspec.chunk_product(8, 8, 8, 1).unwrap();
+        assert!(priced.flops > 0.0);
+        cspec.precision_names = vec!["HIGHER_STILL".into()];
+        assert!(matches!(cspec.chunk_product(8, 8, 8, 1), Err(AlgebraError::Product(_))));
+    }
+
     #[test]
     fn prices_distributivity_on_real_h100_target_and_picks_factored_form() {
         let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 SXM present")).unwrap();
