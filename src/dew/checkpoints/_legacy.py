@@ -52,6 +52,14 @@ def rekeyed(tree, renames: Renames, path: tuple[str, ...] = ()):
                                                     for key, child in children])
 
 
+def rekeyed_fields(fields: dict, renames: Renames) -> dict:
+    """`fields` (a restore's tree, by state field) with each field `renames` names a mapping of rekeyed as it
+    says (`rekeyed`), every other as it is."""
+    renamed = {path[0] for path in renames}
+    return {name: rekeyed(tree, renames, (name,)) if name in renamed else tree
+            for name, tree in fields.items()}
+
+
 def inverse(renames: Renames) -> dict[tuple[str, ...], dict[str, str]]:
     """`renames` the other way: each stored name back to the template's."""
     return {path: {held: own for own, held in names.items()} for path, names in renames.items()}

@@ -517,9 +517,10 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     if held == "a train state":
         zero = jnp.zeros((), jnp.int32)
         average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
-        state = TrainState(step=zero, microstep=zero, updates=zero, variables={"params": params},
-                           opt_state=moments, ema=average, key=jax.random.key(0), scale=None,
-                           window_size=jnp.ones((), jnp.int32))
+        # At the step it is saved as.
+        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero,
+                           variables={"params": params}, opt_state=moments, ema=average,
+                           key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
 
     def earlier(node):
         # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
