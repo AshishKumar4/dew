@@ -1721,7 +1721,8 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # Its operands bf16's one part, a fused walk's dQ products a 64- or 128-row tile (tcgen05's M), its
         # hook's parameters read a part at a time unfused (as `fuses`), a tile's or a band's on one CTA alone.
         held, walked = held_walked(family, tiles)
-        paired = (family.pairs_product or family.staged_lefts) and any(k in TILED for k in self.score_kinds)
+        paired = (family.pairs_product or placed.walked(family).staged_lefts) and any(
+            k in TILED for k in self.score_kinds)
         if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.per_span > 1
                 or (self.score_kinds and config.outputs) or paired or ba.arguments["drop"] is not None
                 or config.staged_logits or config.shared_keys
