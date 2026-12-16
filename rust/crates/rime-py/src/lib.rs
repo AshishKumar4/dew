@@ -487,6 +487,7 @@ fn assemble_and_inspect<'py>(
         let kd = PyDict::new(py);
         kd.set_item("name", &k.name)?;
         kd.set_item("registers", k.registers)?;
+        kd.set_item("has_regcount", k.has_regcount)?;
         kd.set_item("frame_bytes", k.frame_bytes)?;
         kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
         kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
@@ -530,6 +531,7 @@ fn inspect_cubin_bytes<'py>(py: Python<'py>, cubin: &[u8]) -> PyResult<Bound<'py
         let kd = PyDict::new(py);
         kd.set_item("name", k.name)?;
         kd.set_item("registers", k.registers)?;
+        kd.set_item("has_regcount", k.has_regcount)?;
         kd.set_item("frame_bytes", k.frame_bytes)?;
         kd.set_item("min_stack_bytes", k.min_stack_bytes)?;
         kd.set_item("static_smem_bytes", k.static_smem_bytes)?;
@@ -822,6 +824,12 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FLAG_ACCUMULATE_INPLACE", FLAG_ACCUMULATE_INPLACE)?;
     m.add("FLAG_TRANSPOSE_A", FLAG_TRANSPOSE_A)?;
     m.add("FLAG_TRANSPOSE_B", FLAG_TRANSPOSE_B)?;
+
+    let node_kinds = PyDict::new(m.py());
+    for &(name, tag) in NodeKind::ALL_TAGS {
+        node_kinds.set_item(name, tag)?;
+    }
+    m.add("CANON_NODE_KINDS", node_kinds)?;
 
     m.add_class::<CanonSession>()?;
     m.add_class::<RegionBuilder>()?;

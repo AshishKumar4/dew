@@ -52,12 +52,6 @@ pub enum FactsError {
     UnknownTarget(String),
     #[error("target {target} is not a CUDA PTX architecture")]
     NotCudaTarget { target: TargetSm },
-    #[error("ptxas {found:?} does not support {target} (requires at least {required:?})")]
-    AssemblerTooOld {
-        target: TargetSm,
-        found: (u32, u32, u32),
-        required: (u32, u32),
-    },
     #[error("invalid ring stage count {stages}: a ring's copies through < 2 stages hide nothing")]
     InvalidRingStages { stages: i64 },
     #[error("invalid facts JSON: {0}")]
@@ -185,22 +179,6 @@ impl TargetSm {
         }
     }
 
-    /// Minimum CUDA toolkit `(major, minor)` required for `ptxas` to assemble this target.
-    pub const fn min_cuda_version(self) -> Option<(u32, u32)> {
-        match self {
-            Self::Sm75 => Some((10, 0)),
-            Self::Sm80 | Self::Sm86 => Some((11, 1)),
-            Self::Sm87 => Some((11, 4)),
-            Self::Sm89 => Some((11, 8)),
-            Self::Sm90 | Self::Sm90a => Some((12, 0)),
-            Self::Sm100 | Self::Sm100a | Self::Sm120 | Self::Sm120a => Some((12, 8)),
-            Self::Sm103 | Self::Sm103a | Self::Sm110 | Self::Sm110a | Self::Sm121 | Self::Sm121a => {
-                Some((13, 0))
-            }
-            _ => None,
-        }
-    }
-
     /// Numeric compute capability `(major, minor)` for CUDA targets.
     pub const fn compute_capability(self) -> Option<(u32, u32)> {
         match self {
@@ -259,21 +237,6 @@ impl TargetSm {
                 | Self::Sm121
                 | Self::Sm121a
         )
-    }
-
-    /// Checks whether a `ptxas` release `(major, minor, patch)` can assemble this target.
-    pub fn check_assembler_version(self, version: (u32, u32, u32)) -> Result<(), FactsError> {
-        let required = self
-            .min_cuda_version()
-            .ok_or(FactsError::NotCudaTarget { target: self })?;
-        if (version.0, version.1) < required {
-            return Err(FactsError::AssemblerTooOld {
-                target: self,
-                found: version,
-                required,
-            });
-        }
-        Ok(())
     }
 }
 
@@ -443,13 +406,5 @@ mod tests {
         assert!(TargetSm::Sm110a.supports_tcgen05());
         assert_eq!(TargetSm::parse_exact("sm_87").unwrap(), TargetSm::Sm87);
         assert!(TargetSm::parse_exact("sm_150").is_err());
-    }
-
-    #[test]
-    fn assembler_version_gating() {
-        assert!(TargetSm::Sm90a.check_assembler_version((12, 9, 86)).is_ok());
-        assert!(TargetSm::Sm100a.check_assembler_version((12, 9, 86)).is_ok());
-        assert!(TargetSm::Sm103a.check_assembler_version((12, 9, 86)).is_err());
-        assert!(TargetSm::Sm103a.check_assembler_version((13, 4, 92)).is_ok());
     }
 }

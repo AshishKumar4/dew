@@ -7,10 +7,10 @@ Certification and the compile gate read them (`report.certified`, tests/kernel_c
 import dataclasses
 import math
 import re
-import struct
 from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING
 
+import _rime
 import jax
 from google.protobuf import empty_pb2
 from google.protobuf.message import DecodeError
@@ -79,9 +79,6 @@ states the dynamic shared memory its launch asks for: in its spec (7, `GpuKernel
 `shared_memory_bytes`, deprecated)."""
 ELF = b"\x7fELF"
 """A cubin's first bytes."""
-REGISTER_COUNT, FRAME_SIZE, MAX_THREADS = 0x2F, 0x11, 0x05
-"""A cubin's `.nv.info` attributes for a function's registers a thread and its stack frame's bytes
-(EIATTR_REGCOUNT, EIATTR_FRAME_SIZE), as ptxas states them: its frame holds its spills and its locals."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -107,7 +104,7 @@ def refuses(spilled: int, codes: Collection[str]) -> bool:
 class Binary:
     """A Mosaic GPU or Pallas-Triton kernel's binary as its executable carries it (`binaries`): its name less
     the launch it carries (`LAUNCH_SUFFIX`) and that launch's digest (`named`), its registers and its stack
-    frame's bytes (spills and locals) a thread (`REGISTER_COUNT`, `FRAME_SIZE`), the dynamic shared memory
+    frame's bytes (spills and locals) a thread (`.nv.info` `EIATTR_REGCOUNT`, `EIATTR_FRAME_SIZE`), the dynamic shared memory
     its launch asks for (a Mosaic kernel proto's `smem_bytes`, a custom kernel's `shared_memory_bytes`), None
     where its proto states none, and, read `decoded`, the SASS rules its machine code breaks
     (`sass_findings_of`), None where no disassembler read it."""
@@ -129,7 +126,7 @@ class Binary:
     for its `spills` (`binaries`, certification's); empty where it spills none; None where not read, no
     disassembler listed it (`disassembler`), or it moves to a count its schedule states no role of."""
     threads: int | None = None
-    """Its threads a block, as its `.nv.info` states them (`MAX_THREADS`, its PTX's `.maxntid`); None where
+    """Its threads a block, as its `.nv.info` states them (`EIATTR_MAX_THREADS`, its PTX's `.maxntid`); None where
     it states none."""
     decreased: int | None = None
     raised: int | None = None
@@ -334,41 +331,25 @@ def _mosaic_entries(proto: bytes, fields: dict[int, list]) -> list[tuple[Binary,
 def binary_of(function: str, elf: bytes, decoded: bool = False, spills: bool = False, *,
             kind: str = "mosaic_gpu", spilled: int | None = None, listing: str | None = None) -> Binary:
     """The `Binary` of the kernel `function` from its cubin `elf` and ptxas's `spilled` bytes: its `.nv.info`
-    registers, frame and threads (`REGISTER_COUNT`, `FRAME_SIZE`, `MAX_THREADS`; a Mosaic module compiles one
+    registers, frame and threads (parsed by `_rime.inspect_cubin_bytes`; a Mosaic module compiles one
     kernel function), `decoded` its SASS findings (`sass_findings_of`), and its register reconfiguration
     (`reconfigured`) and, where it spills, the roles its spill stands in (`spilled_roles`) wherever its one
     listing is read (`sass_listing`: `decoded`, or `spills` where it spills) or given (`listing`, nvdisasm's
     of `elf`)."""
-    (sections_at,) = struct.unpack_from("<Q", elf, 0x28)
-    entry, count, names = struct.unpack_from("<HHH", elf, 0x3A)
-    headers = [struct.unpack_from("<IIQQQQIIQQ", elf, sections_at + index * entry) for index in range(count)]
-    names_at = headers[names][4]
-    stated: dict[int, int] = {}
-    for name, _, _, _, offset, size, *_ in headers:
-        title = elf[names_at + name:elf.index(b"\0", names_at + name)]
-        if title != b".nv.info" and not title.startswith(b".nv.info."):
-            continue
-        at = offset
-        while at + 4 <= offset + size:
-            form, attribute, length = struct.unpack_from("<BBH", elf, at)
-            # A sized attribute (EIFMT_SVAL) holds its symbol and value after its header; the others are
-            # their header alone.
-            if form == 0x04:
-                if attribute in (REGISTER_COUNT, FRAME_SIZE):
-                    (value,) = struct.unpack_from("<I", elf, at + 8)
-                    stated[attribute] = max(stated.get(attribute, 0), value)
-                elif attribute == MAX_THREADS:
-                    # A function's own section's: its block's three extents, no symbol before them.
-                    stated[attribute] = math.prod(struct.unpack_from("<III", elf, at + 4))
-                at += 4 + length
-            else:
-                at += 4
-    if REGISTER_COUNT not in stated:
+    kernels = _rime.inspect_cubin_bytes(elf)["kernels"]
+    reg_entries = [entry for entry in kernels if entry["has_regcount"]]
+    if not reg_entries:
         raise ValueError(f"the binary of {function} states no registers")
-    frame = stated.get(FRAME_SIZE, 0)
+    registers = max(entry["registers"] for entry in reg_entries)
+    frame = max((entry["frame_bytes"] for entry in kernels), default=0)
+    threads: int | None = None
+    for entry in kernels:
+        max_threads = entry["max_threads"]
+        if max_threads is not None:
+            threads = math.prod(max_threads)
     kernel, launch, index = kernel_of(function)
     fields = _sass_fields(elf, spilling=spilled_bytes(frame, spilled), decoded=decoded, spills=spills,
-                          registers=stated[REGISTER_COUNT], traced=launch_name(kernel, launch),
+                          registers=registers, traced=launch_name(kernel, launch),
                           listing=listing)
-    return Binary(kernel, launch, stated[REGISTER_COUNT], frame, kind=kind,
-                  threads=stated.get(MAX_THREADS), index=index, spilled=spilled, **fields)
+    return Binary(kernel, launch, registers, frame, kind=kind,
+                  threads=threads, index=index, spilled=spilled, **fields)

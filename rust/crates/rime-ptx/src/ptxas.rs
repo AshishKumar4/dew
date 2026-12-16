@@ -80,8 +80,6 @@ pub fn assemble_ptx(
     flags.extend(extra_flags.iter().cloned());
 
     let assembler = fingerprint_ptxas(ptxas_path, &flags)?;
-    // Fail cleanly before spawning ptxas when the installed CUDA toolkit cannot target `target`.
-    target.check_assembler_version(assembler.version)?;
 
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let work_dir = scratch_dir.join(format!("dew-ptxas-{}-{seq}", std::process::id()));

@@ -24,5 +24,8 @@ rime-ffi = { path = "../rime-ffi" }
 rime-ptx = { path = "../rime-ptx" }
 pyo3.workspace = true
 
+[build-dependencies]
+blake3.workspace = true
+
 [lints]
 workspace = true

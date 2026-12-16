@@ -217,16 +217,17 @@ def _active_gpu_target_sm():
 def test_gpu_abi_32site_dedup_and_extension_probe(tmp_path, monkeypatch) -> None:
     dev, target_sm = _active_gpu_target_sm()
     ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
+    assert nvdisasm_path is not None and nvdisasm_path.is_file()
     compiled_img = _rime.compile_gemm_bf16_leaf(
         target_sm,
         ptxas_path=str(ptxas_path),
         scratch_dir=str(tmp_path),
-        with_sass=nvdisasm_path is not None,
+        with_sass=True,
     )
     primary = compiled_img.kernels[0]
     assert primary.frame_bytes == 0, f"{target_sm} spilled frame bytes: {primary}"
-    if compiled_img.sass is not None:
-        assert not compiled_img.sass.has_spills, f"{target_sm} SASS spilled: {compiled_img.sass}"
+    assert compiled_img.sass is not None, f"{target_sm} with_sass=True returned unaudited sass=None"
+    assert not compiled_img.sass.has_spills, f"{target_sm} SASS spilled: {compiled_img.sass}"
 
     n_sites = 32
     cuda_32site = make_repeated_gemm_chain(

@@ -52,8 +52,15 @@ from dew import _rime
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 
+class _CompilerForbiddenError(BaseException):
+    pass
+
+compile_attempts = 0
+
 def _forbid(*_args, **_kwargs):
-    raise AssertionError("compiler invoked in compiler-free persistent-cache consumer")
+    global compile_attempts
+    compile_attempts += 1
+    raise _CompilerForbiddenError("compiler invoked in compiler-free persistent-cache consumer")
 
 _rime.resolve_cuda_tools = _forbid
 _rime.assemble_and_inspect = _forbid
@@ -78,6 +85,7 @@ except Exception as exc:
 print(json.dumps({
     "failed": failed,
     "err": err_msg,
+    "compile_attempts": compile_attempts,
     "execute_calls": _rime.ffi_probe_snapshot()["execute_calls"],
 }))
 """
@@ -793,7 +801,7 @@ def test_region_capture_unordered_cyclic_key_portability() -> None:
     assert cap_shared.param_canon_stats["edges_visited"] < 20 * n_keys, cap_shared.param_canon_stats
 
 
-def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) -> None:
+def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path, monkeypatch) -> None:
     # Verify TensorView + GemmLaunchPlan mechanically derive layouts (major-to-minor), dims, and grid.
     plan_nn = _rime.GemmLaunchPlan.derive(
         (_M, _K),
@@ -826,12 +834,13 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
     assert plan_tn.operand_views[0].leading_dim() == _M
 
     ptxas_path, nvdisasm_path = _rime.resolve_cuda_tools()
+    assert nvdisasm_path is not None and nvdisasm_path.is_file()
     fp = _rime.probe_ptxas_binary(str(ptxas_path), ["--gpu-name", "sm_90a", "-O3"])
     ver = fp["version"]
     assert ver >= (12, 0, 0)
 
     targets = ["sm_90a", "sm_100a"]
-    if ver >= (13, 0, 0):
+    if ver >= (12, 9, 0):
         targets.append("sm_103a")
 
     digests: dict[str, str] = {}
@@ -840,7 +849,7 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
             target,
             ptxas_path=str(ptxas_path),
             scratch_dir=str(tmp_path),
-            with_sass=nvdisasm_path is not None,
+            with_sass=True,
         )
         assert assembled.cubin[:4] == b"\x7fELF"
         assert len(assembled.kernels) == 1
@@ -850,18 +859,59 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
         assert primary.frame_bytes == 0, f"{target} spilled frame bytes: {primary}"
         assert primary.max_threads == (16, 16, 1)
         assert assembled.notes == (), f"{target} emitted ptxas notes: {assembled.notes}"
-        if assembled.sass is not None:
-            assert not assembled.sass.has_spills, f"{target} SASS spilled: {assembled.sass}"
-            assert assembled.sass.local_loads == 0 and assembled.sass.local_stores == 0
+        assert assembled.sass is not None, f"{target} with_sass=True returned unaudited sass=None"
+        assert not assembled.sass.has_spills, f"{target} SASS spilled: {assembled.sass}"
+        assert assembled.sass.local_loads == 0 and assembled.sass.local_stores == 0
         print(
             f"[RECEIPT] target={target} cubin_bytes={len(assembled.cubin)} "
             f"regs={primary.registers} frame={primary.frame_bytes} "
-            f"sass_spills={assembled.sass.has_spills if assembled.sass else 'n/a'} "
+            f"sass_spills={assembled.sass.has_spills} "
             f"digest={assembled.image_digest[:16]}"
         )
         digests[target] = assembled.image_digest
 
     assert len(set(digests.values())) == len(targets)
+
+    # CUDA 12 `nvidia.cuda_nvcc` ships no sibling `nvdisasm` yet must discover `nvdisasm` via
+    # `dew._devices.nvdisasm()` and assemble `sm_103a` on CUDA 12.9+ without hardcoded gates.
+    import importlib.util
+
+    from dew import _devices
+
+    if importlib.util.find_spec("nvidia.cuda_nvcc") is not None:
+        cu12_ptxas, cu12_nvdisasm = _rime.resolve_cuda_tools(preferred_package="nvidia.cuda_nvcc")
+        assert cu12_nvdisasm is not None and cu12_nvdisasm.is_file()
+        cu12_img = _rime.compile_gemm_bf16_leaf(
+            "sm_103a", ptxas_path=str(cu12_ptxas), scratch_dir=str(tmp_path), with_sass=True
+        )
+        assert cu12_img.sass is not None and not cu12_img.sass.has_spills
+
+    # Explicit `ptxas` without a sibling `nvdisasm` still resolves `nvdisasm` via `_devices`,
+    # and explicit `with_sass=True` fails loudly when no `nvdisasm` is available.
+    iso_bin = tmp_path / "isolated_bin"
+    iso_bin.mkdir()
+    iso_ptxas = iso_bin / "ptxas"
+    iso_ptxas.symlink_to(ptxas_path)
+    iso_tc = _rime.resolve_cuda_toolchain(ptxas_path=str(iso_ptxas), require_compiler=True)
+    assert iso_tc.nvdisasm is not None and iso_tc.nvdisasm.is_file()
+    iso_img = _rime.compile_gemm_bf16_leaf(
+        "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
+    )
+    assert iso_img.sass is not None and not iso_img.sass.has_spills
+
+    monkeypatch.setattr(_devices, "nvdisasm", lambda: None)
+    with pytest.raises(FileNotFoundError, match="nvdisasm"):
+        _rime.compile_gemm_bf16_leaf(
+            "sm_90a", ptxas_path=str(iso_ptxas), scratch_dir=str(tmp_path), with_sass=True
+        )
+
+    # Rust exports one canonical `CANON_NODE_KINDS` table consumed by both Python encoders.
+    from dew._rime import capture as _rime_capture
+
+    assert set(_rime.CANON_NODE_KINDS.values()) == set(range(len(_rime.CANON_NODE_KINDS)))
+    assert _stated._K_NULL == _rime.CANON_NODE_KINDS["NULL"] == _rime_capture._NK_NULL
+    assert _stated._K_PARTIAL == _rime.CANON_NODE_KINDS["PARTIAL"] == _rime_capture._NK_PARTIAL
+    assert _rime_capture._NK_UNORDERED_MAP == _rime.CANON_NODE_KINDS["UNORDERED_MAP"]
 
     sem = _rime.blake3_domain_bytes("sem", b"gemm")
     facts = _rime.blake3_domain_bytes("facts", b"sm_90a")
@@ -1230,6 +1280,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert tamper_res["failed"] is True and tamper_res["execute_calls"] == 0, tamper_res
+    assert tamper_res["compile_attempts"] == 0, tamper_res
     cached_img_file.unlink()
     missing_res = fresh(
         _PERSISTENT_CACHE_FAIL_CONSUMER,
@@ -1240,6 +1291,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert missing_res["failed"] is True and missing_res["execute_calls"] == 0, missing_res
+    assert missing_res["compile_attempts"] == 0, missing_res
     cached_img_file.write_bytes(orig_cached_bytes)
     bad_ref = bytearray(sched_ref_file.read_bytes())
     bad_ref[-1] ^= 0x01
@@ -1253,6 +1305,7 @@ def test_compiler_free_persistent_cache_hit_and_tamper(tmp_path) -> None:
         cache_dir=pcache,
     )
     assert tamper_ref_res["failed"] is True and tamper_ref_res["execute_calls"] == 0, tamper_ref_res
+    assert tamper_ref_res["compile_attempts"] == 0, tamper_ref_res
 
 
 def test_persistent_cache_dir_switch_write_through(tmp_path) -> None:

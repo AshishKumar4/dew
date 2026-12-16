@@ -38,59 +38,60 @@ from jaxlib._jax import PjitFunction
 from dew import _hashing, _rime, _sources
 from dew._canonical import Graph, Marker, canonical as legacy_canonical, whole as written_whole
 from dew._records import JSON
+from dew._rime import CANON_NODE_KINDS as _NK
 from dew._rime import facts as _rime_facts
 
 _RIME_VALUE_TYPES = (*_rime_facts.VALUE_TYPES, _rime_facts.TargetHandle)
 
-# NodeKind tags matching `rust/crates/rime-canon/src/graph.rs`.
-_K_NULL = 0
-_K_BOOL = 1
-_K_INT = 2
-_K_FLOAT_BITS = 3
-_K_COMPLEX_BITS = 4
-_K_STR = 5
-_K_BYTES = 6
-_K_DTYPE = 7
-_K_SCALAR_ARRAY = 8
-_K_ND_ARRAY = 9
-_K_JAX_ARRAY = 10
-_K_SEQUENCE = 11
-_K_SET = 12
-_K_MAP = 13
-_K_MAP_ENTRY = 14
-_K_RECORD = 15
-_K_NAMED_FIELD = 16
-_K_NAMED = 17
-_K_CLASS = 18
-_K_OWN = 19
-_K_CLASS_DEF = 20
-_K_GENERATED_FIELD = 21
-_K_FUNCTION = 22
-_K_FUNCTION_READS = 23
-_K_MODULE = 24
-_K_LOGGER = 25
-_K_PARTIAL = 26
-_K_METHOD = 27
-_K_JIT = 28
-_K_OUTER_PROGRAM = 29
-_K_NATIVE = 30
-_K_STATELESS = 31
-_K_MADE_CLASS = 32
-_K_OBJECT = 33
-_K_FORMAT = 34
-_K_LAYOUT_AUTO = 35
-_K_DEVICE = 36
-_K_DEVICE_SHARDING = 37
-_K_TRACEBACK = 38
-_K_TREE_NODE = 39
-_K_TREE_LEAF = 40
-_K_TREE_NONE = 41
-_K_CONVERTER = 42
-_K_LIBRARY_SENTINEL = 43
-_K_CUSTOM_RULE = 44
-_K_KNOWN_OVERRIDE = 45
-_K_MISSING = 46
-_K_UNSPECIFIED = 47
+# NodeKind tags exported once by Rust `rime-canon::graph::NodeKind::ALL_TAGS`.
+_K_NULL = _NK["NULL"]
+_K_BOOL = _NK["BOOL"]
+_K_INT = _NK["INT"]
+_K_FLOAT_BITS = _NK["FLOAT_BITS"]
+_K_COMPLEX_BITS = _NK["COMPLEX_BITS"]
+_K_STR = _NK["STR"]
+_K_BYTES = _NK["BYTES"]
+_K_DTYPE = _NK["DTYPE"]
+_K_SCALAR_ARRAY = _NK["SCALAR_ARRAY"]
+_K_ND_ARRAY = _NK["ND_ARRAY"]
+_K_JAX_ARRAY = _NK["JAX_ARRAY"]
+_K_SEQUENCE = _NK["SEQUENCE"]
+_K_SET = _NK["SET"]
+_K_MAP = _NK["MAP"]
+_K_MAP_ENTRY = _NK["MAP_ENTRY"]
+_K_RECORD = _NK["RECORD"]
+_K_NAMED_FIELD = _NK["NAMED_FIELD"]
+_K_NAMED = _NK["NAMED"]
+_K_CLASS = _NK["CLASS"]
+_K_OWN = _NK["OWN"]
+_K_CLASS_DEF = _NK["CLASS_DEF"]
+_K_GENERATED_FIELD = _NK["GENERATED_FIELD"]
+_K_FUNCTION = _NK["FUNCTION"]
+_K_FUNCTION_READS = _NK["FUNCTION_READS"]
+_K_MODULE = _NK["MODULE"]
+_K_LOGGER = _NK["LOGGER"]
+_K_PARTIAL = _NK["PARTIAL"]
+_K_METHOD = _NK["METHOD"]
+_K_JIT = _NK["JIT"]
+_K_OUTER_PROGRAM = _NK["OUTER_PROGRAM"]
+_K_NATIVE = _NK["NATIVE"]
+_K_STATELESS = _NK["STATELESS"]
+_K_MADE_CLASS = _NK["MADE_CLASS"]
+_K_OBJECT = _NK["OBJECT"]
+_K_FORMAT = _NK["FORMAT"]
+_K_LAYOUT_AUTO = _NK["LAYOUT_AUTO"]
+_K_DEVICE = _NK["DEVICE"]
+_K_DEVICE_SHARDING = _NK["DEVICE_SHARDING"]
+_K_TRACEBACK = _NK["TRACEBACK"]
+_K_TREE_NODE = _NK["TREE_NODE"]
+_K_TREE_LEAF = _NK["TREE_LEAF"]
+_K_TREE_NONE = _NK["TREE_NONE"]
+_K_CONVERTER = _NK["CONVERTER"]
+_K_LIBRARY_SENTINEL = _NK["LIBRARY_SENTINEL"]
+_K_CUSTOM_RULE = _NK["CUSTOM_RULE"]
+_K_KNOWN_OVERRIDE = _NK["KNOWN_OVERRIDE"]
+_K_MISSING = _NK["MISSING"]
+_K_UNSPECIFIED = _NK["UNSPECIFIED"]
 
 
 class Unestablished(ValueError):
