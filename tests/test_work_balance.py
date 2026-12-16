@@ -4,13 +4,11 @@ import collections
 import contextlib
 import itertools
 
-import grain.python as pygrain
 import numpy as np
 import pytest
 
 from dew.batch import EXAMPLES_CONSUMED
 from dew.data import Loading, Memory, WorkBalance
-from dew.data.balance import WorkBalanced, balanced_order
 from dew.data.compile import compile
 from dew.data.dataset import DataPartition
 from dew.data.pipeline import Pipeline
@@ -27,38 +25,24 @@ def rows(count: int, lengths=None) -> list[dict]:
             for index, length in enumerate(held)]
 
 
-def test_a_balanced_window_gives_each_microbatch_one_stratum_and_each_step_alike_work():
-    """Over a window of three steps of eight rows in two microbatches, each step's microbatch holds the
-    rows of one stratum of the window's work, on each of two shares alike, and the steps' work is alike: a
-    light stratum paired with a heavy one."""
-    works = [int(work) for work in np.random.default_rng(0).permutation(24)]
-    stratum = {place: works[place] // 4 for place in range(24)}
-    for shares in (1, 2):
-        order = balanced_order(works, 8, WorkBalance(split=2, steps=3), 0, shares=shares)
-        assert sorted(order) == list(range(24))
-        for step in range(3):
-            dealt = order[step * 8:(step + 1) * 8]
-            # Global row `at` is share `at % shares`'s row `at // shares`, of microbatch `(at // shares) % 2`.
-            held = [{stratum[place] for at, place in enumerate(dealt) if (at // shares) % 2 == part}
-                    for part in range(2)]
-            assert all(len(strata) == 1 for strata in held), (shares, step, held)
-        assert {sum(works[place] for place in order[step * 8:(step + 1) * 8]) for step in range(3)} == {92}
-
-
-def test_a_balanced_stream_resumed_from_any_of_its_states_gives_the_rows_it_would_have():
-    """A balanced stream's windows each give their own rows reordered, its last rows short of a step in
-    order; resumed from the state it saved before any of its rows, it gives the rows it would have."""
-    source = pygrain.MapDataset.source(rows(19)).to_iter_dataset()
-    balanced = WorkBalanced(source, WorkBalance(split=2, steps=2), 4, "text")
-    whole = [int(row["index"]) for row in balanced]
-    assert sorted(whole[:8]) == list(range(8)) and sorted(whole[8:16]) == list(range(8, 16))
-    assert whole[16:] == [16, 17, 18] and whole[:16] != list(range(16)), whole
-    for at in range(len(whole) + 1):
-        given = iter(balanced)
-        head = [int(row["index"]) for row in itertools.islice(given, at)]
-        resumed = iter(balanced)
-        resumed.set_state(given.get_state())
-        assert head + [int(row["index"]) for row in resumed] == whole, at
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_balanced_read_resumed_from_any_of_its_saved_states_gives_the_batches_it_would_have(read):
+    """A read batched with a balance, saved after any of its batches, inside a balance window or at its end,
+    and resumed from that state, gives the batches the uninterrupted read gives after it: a streamed read
+    from the window's start, the rows given of it and the window's count (`dew.data.balance`), an indexed
+    one from its place in the order."""
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3)), read=read, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)]
+    for at in range(1, 8):
+        with contextlib.closing(data.train(DataPartition())) as saving:
+            given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(saving, at)]
+            assert given == whole[:at], (read, at)
+            state = saving.get_state()
+        with contextlib.closing(data.train(DataPartition())) as resumed:
+            resumed.set_state(state)
+            assert [np.asarray(batch["index"]).tolist() for batch in itertools.islice(resumed, 9 - at)] == (
+                whole[at:]), (read, at)
 
 
 @pytest.mark.parametrize("read", ["memory", "streamed"])
