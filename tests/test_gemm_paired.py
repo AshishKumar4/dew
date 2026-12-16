@@ -142,10 +142,10 @@ def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_o
     draw = np.random.default_rng(16994)
     x = jnp.asarray(draw.integers(-2, 3, (128, FEATURES)), jnp.bfloat16)
     down, inject = (jnp.asarray(draw.integers(-2, 3, (FEATURES, width)), jnp.bfloat16) for width in (256, 4))
-    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (128, width)), jnp.float32) for width in (256, 4))
+    cotangents = tuple(jnp.asarray(draw.integers(-2, 3, (128, width)), jnp.bfloat16) for width in (256, 4))
 
     def together(x, down, inject):
-        return gemm.gemm(x, down, beside=(inject,), out_dtype=jnp.float32, interpret_on_cpu=True)
+        return gemm.gemm(x, down, beside=(inject,), out_dtype=jnp.bfloat16, interpret_on_cpu=True)
 
     with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
           tuning.seen() as launches):
@@ -156,9 +156,10 @@ def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_o
                    and len(observed.arguments.arguments.get(part) or ()) == 1
                    for observed in launches), (part, launches)
     wide = [np.asarray(each, np.float32) for each in (x, down, inject)]
+    dout = [np.asarray(each, np.float32) for each in cotangents]
     for got, want in ((outs[0], wide[0] @ wide[1]), (outs[1], wide[0] @ wide[2]),
-                      (dx, cotangents[0] @ wide[1].T + cotangents[1] @ wide[2].T),
-                      (ddown, wide[0].T @ cotangents[0]), (dinject, wide[0].T @ cotangents[1])):
+                      (dx, dout[0] @ wide[1].T + dout[1] @ wide[2].T),
+                      (ddown, wide[0].T @ dout[0]), (dinject, wide[0].T @ dout[1])):
         # Each exact sum rounded once to its output's dtype (a bf16 operand's gradient's).
         np.testing.assert_array_equal(np.asarray(got), np.asarray(jnp.asarray(want).astype(got.dtype)))
 
