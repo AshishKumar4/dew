@@ -1602,15 +1602,15 @@ class PhasedStream(Cursored):
         self._ends: list[int | None] = ends[:-1]
         self._open = [open_phase for open_phase, _ in phases]
         self._streams: dict[int, GlobalReader] = {}
-        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_dealt`).
+        # The ramp's stages in the run's records, each phase's order opened stepping by them (`_dealt`); the
+        # phases whose order a restart opened partway through it, at its own start, and the records of each
+        # the run had read then (`_position.Global.origin`, `shifts`).
         self._ramp: tuple[Stage, ...] = ()
+        self._shifts: dict[int, int] = {}
         for index in range(len(phases) if tokens is None else 1):
             self._stream(index)
         self._records = 0
         self._current: int | None = None
-        # The phase whose order a restart opened partway through it, at its own start, and the records of
-        # it the run had read then (`_position.Global.origin`); none for orders opened where they start.
-        self._shifts: dict[int, int] = {}
         self.stop_seconds = stop_seconds
         # On the step clock, the step each phase ends at (`dew.data.pipeline.Steps`), which a ramp cuts into
         # its own records (`ramp`); whether one has, its phases' last reads cut where they end.

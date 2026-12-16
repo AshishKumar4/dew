@@ -280,11 +280,12 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
                                            else -(-len(rows) // size))
         order = build.placed(batches, pipeline, partition, (at,), counted=False)
         stage = pipeline.stages[at]
+        window = stage.window if isinstance(stage, Shuffle) else None
         hold = build.held(pipeline, at) if counted and isinstance(stage, Shuffle) else None
         if hold is None:
             rows = Delivered(rows, order, size)
         else:
-            blocks = None if stage.window is None else evenly(stage.window * size)
+            blocks = None if window is None else evenly(window * size)
             placing_order = functools.partial(_delivered_as, order=order, size=size)
             rows = released_in_place(rows, placing_order, hold, ROWS, blocks=blocks)
     return rows, tuple(at for at in after if at not in placing)
