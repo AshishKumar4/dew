@@ -10,10 +10,11 @@ them imports another for these."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import jax
 import jax.numpy as jnp
@@ -262,15 +263,11 @@ def document_spans(segments, count: int, *, xp=jnp):
         np.minimum.at(first, (rows[held], number[held]), slots[held])
         np.maximum.at(end, (rows[held], number[held]), slots[held] + 1)
     else:
-        from dew.nn.sharding import rows_like, rows_put
-
-        # Each row's spans placed as its slots' rows are, where an Explicit axis splits them (a gathered
-        # loop's passes, `dew.nn.backbones.looping`), which a scatter by row number does not infer.
-        index = (jnp.arange(batch)[:, None], number)
-        first = rows_put(rows_like(jnp.full((batch, count), length, jnp.int32), segments), index,
-                         jnp.where(held, slots, length), op="min")
-        end = rows_put(rows_like(jnp.zeros((batch, count), jnp.int32), segments), index,
-                       jnp.where(held, slots + 1, 0), op="max")
+        rows = jnp.arange(batch)[:, None]
+        first = jnp.full((batch, count), length, jnp.int32).at[rows, number].min(
+            jnp.where(held, slots, length))
+        end = jnp.zeros((batch, count), jnp.int32).at[rows, number].max(
+            jnp.where(held, slots + 1, 0))
     return first, xp.where(end > 0, end, length)
 
 
@@ -280,6 +277,22 @@ def real_bounds(segments, real, count: int, *, xp=jnp):
     held = xp.asarray(real, bool) & (xp.asarray(segments) > 0)
     first, end = document_spans(xp.where(held, xp.asarray(segments, np.int32), 0), count, xp=xp)
     return first, xp.where(first < held.shape[1], end - 1, -1)
+
+
+def _per_token[F: Callable](method: F) -> F:
+    """A `Forks` method deriving per-token tables `[B, S, ...]` from a call's `segments` `[B, S]`, placed as
+    the segments are where an Explicit axis splits them (`dew.nn.sharding.placed_like`: a gathered loop's
+    passes), its tables of the row's documents beside them read on the mesh's automatic axes; a host
+    derivation (`xp` NumPy's) as it is."""
+    @functools.wraps(method)
+    def placed(self, segments, *args, **kwargs):
+        if kwargs.get("xp", jnp) is np:
+            return method(self, segments, *args, **kwargs)
+        from dew.nn.sharding import placed_like
+
+        segments = jnp.asarray(segments, jnp.int32)
+        return placed_like(functools.partial(method, self), segments)(segments, *args, **kwargs)
+    return cast(F, placed)
 
 
 @struct.dataclass
@@ -333,6 +346,7 @@ class Forks:
             return xp.zeros((*parents.shape, 0), np.int32)
         return xp.stack(chain, axis=-1)
 
+    @_per_token
     def trees(self, segments, *, xp=jnp):
         """Each token's tree `[B, S]`, from 1 in the order the trees' roots stand in the row, 0 on padding:
         the root its document's chain of ancestors ends in. A call that reads a context a tree reads each
@@ -372,6 +386,7 @@ class Forks:
             chain.shape[0], -1, 1), axis=1).reshape(chain.shape)
         return xp.sum(xp.where(chain > 0, taken, 0), axis=-1, dtype=np.int32)
 
+    @_per_token
     def positions(self, segments, base=None, valid=None, *, xp=jnp):
         """Each token's place `[B, S]`: `base` `[B]` (0 where None: an uncached call; a cached call's the
         place of the row's next token), its document's ancestors' real tokens (`valid` `[B, S]`, every one
@@ -390,6 +405,7 @@ class Forks:
         places = before + counted - opened + shift
         return xp.where(segments > 0, places, 0).astype(np.int32)
 
+    @_per_token
     def predecessors(self, segments, *, xp=jnp):
         """The slot whose output predicts each token `[B, S]`: the one before it in its document, its
         parent's last for a document's first token, -1 for a root's first token and for padding, which no
@@ -405,6 +421,7 @@ class Forks:
         before = xp.where(opening, xp.where(parent > 0, last, -1), slots - 1)
         return xp.where(segments > 0, before, -1).astype(np.int32)
 
+    @_per_token
     def runs(self, segments, reach=None):
         """Each token's key runs `[B, S, depth + 1, 2]` over the call's own slots
         (`dew.nn.inputs.AttentionMetadata.key_runs`): its ancestors whole, its root's first, then its own

@@ -43,7 +43,7 @@ import functools
 import math
 import types
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import jax
 import jax.numpy as jnp
@@ -1279,14 +1279,14 @@ def rows_read(table: jax.Array, index: tuple[jax.Array, ...]) -> jax.Array:
     return table[index] if placed is None else table.at[index].get(out_sharding=placed)
 
 
-def rows_put(target: jax.Array, index: tuple[jax.Array, ...], values, *, mode: str | None = None,
-             op: Literal["set", "add", "min", "max"] = "set") -> jax.Array:
-    """`target.at[index].<op>(values, mode=mode)`, each row writing its own entries (`index` led by the rows'
+def rows_put(target: jax.Array, index: tuple[jax.Array, ...], values, *, mode: str | None = None
+             ) -> jax.Array:
+    """`target.at[index].set(values, mode=mode)`, each row writing its own entries (`index` led by the rows'
     numbers), its result placed as `target` is where an Explicit axis splits it (`explicit_spec`), which
     JAX's scatter does not infer beside a replicated row number."""
     placed = explicit_spec(target)
-    scatter = getattr(target.at[index], op)
-    return scatter(values, mode=mode) if placed is None else scatter(values, mode=mode, out_sharding=placed)
+    held = target.at[index]
+    return held.set(values, mode=mode) if placed is None else held.set(values, mode=mode, out_sharding=placed)
 
 
 def rows_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
@@ -1309,6 +1309,20 @@ def whole_spec(like: jax.Array, ndim: int) -> jax.sharding.NamedSharding | None:
     if placed is None:
         return None
     return jax.sharding.NamedSharding(placed.mesh, jax.sharding.PartitionSpec(*(None,) * ndim))
+
+
+def placed_like[**Given, Out](function: Callable[Given, Out], like: jax.Array) -> Callable[Given, Out]:
+    """`function` traced with the mesh's Explicit axes automatic (`jax.sharding.auto_axes`), each of its
+    results placed as `like` is on its leading dimensions, the rest whole, where an Explicit axis splits
+    `like` (a gathered loop's passes, `dew.nn.backbones.looping`); `function` itself otherwise. A
+    derivation of per-token tables from a call's token ids (`dew.batch.Forks`) reads tables of the row's
+    documents beside the split ids, which no scatter, gather or selection of it could place."""
+    placed = explicit_spec(like)
+    if placed is None:
+        return function
+    # One spec for every result, its dimensions past `like`'s whole.
+    lead = jax.sharding.PartitionSpec(*tuple(placed.spec)[:like.ndim])
+    return jax.sharding.auto_axes(axes=placed.mesh.explicit_axes, out_sharding=lead)(function)
 
 
 def rows_like(x: jax.Array, like: jax.Array) -> jax.Array:
