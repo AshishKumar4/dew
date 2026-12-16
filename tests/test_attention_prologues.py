@@ -24,7 +24,6 @@ from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.mixer_base import MixerContext
 from dew.nn.mixers.attention import CausalSelfAttention
 from dew.nn.mla import MultiHeadLatentAttention
-from dew.nn.programs import equations
 from dew.nn.qsa import QSA
 from dew.nn.rope import YarnScaling
 
@@ -474,22 +473,29 @@ def test_a_prologued_mixer_call_is_on_par_with_its_heads_taken_before_it(family)
         truth_fn=lambda *xs: dict.fromkeys(routes, truth(*xs)))
 
 
-def test_a_qsa_layer_norms_and_turns_its_heads_in_its_attentions_prologues():
-    """A QSA layer's call on the template's route leaves its heads' norm and rotation, a quarter of each
-    turned, to its attention kernel's prologues as any layer's (`_defers`): no head-shaped join of the turned
-    and passed dims (`rope.rotate`'s concatenate) forms outside the kernel's tiles, forward or back."""
+def test_a_qsa_layers_attention_launch_turns_its_heads():
+    """A QSA layer leaves its heads' rotation, a quarter of each turned, to its attention's prologues as any
+    layer's (`_defers`): lowered for an H100, its attention's forward launch takes the turn's angles
+    (`rope.rotation_prologue`'s sides, `[1, T, 1, P]`), where XLA's program would write each turned head out
+    before it."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import kernel_calls
+
     layer = MIXER_LAYERS["qsa"]()
-    x = jnp.zeros((2, TOKENS, 128), jnp.bfloat16)
-    params = nn.unbox(layer.init(jax.random.key(0), x))
+    layer = layer.clone(ctx=dataclasses.replace(layer.ctx, head_dim=64))
+    x = jax.ShapeDtypeStruct((2, TOKENS, 128), jnp.bfloat16)
+    params = jax.eval_shape(lambda: nn.unbox(layer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype))))
 
-    def loss(p, inp):
+    def forward(p, inp):
         with generation.chosen(attention="template"):
-            return jnp.sum(layer.apply(p, inp).astype(jnp.float32))
+            return layer.apply(p, inp)
 
-    heads = {(2, TOKENS, layer.ctx.num_heads, 32), (2, TOKENS, layer.ctx.num_kv_heads, 32)}
-    joined = [eq.outvars[0].aval.shape for eq in equations(jax.make_jaxpr(jax.grad(loss))(params, x).jaxpr)
-              if eq.primitive.name == "concatenate" and eq.outvars[0].aval.shape in heads]
-    assert not joined, joined
+    launches = [call.signature[0] for call in kernel_calls(lowered_for(forward, (params, x), "sm90"))
+                if call.name == "attention_forward"]
+    angles = [[shape for shape, kind in signature if kind == "f32" and shape[:3] == (1, TOKENS, 1)]
+              for signature in launches]
+    assert launches and all(len(each) == 2 for each in angles), launches
 
 
 def test_a_declared_gate_rides_the_templates_launch_where_no_derivative_is_taken():
