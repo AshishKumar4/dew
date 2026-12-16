@@ -3145,9 +3145,9 @@ mod tests {
 
         // Real hardware-Work counterexample on SM90 `Walk`:
         // - Level 0 = max(cuda, special, ...) seconds; Level 1 = sum(cuda + special + ...) seconds.
-        // - Candidate A: large device_bytes (sets level 0 = T) + large operations (large level 1 tiebreak).
-        // - Candidate B: same device_bytes (exact same level 0 = T) + small operations (small level 1 tiebreak -> true optimum!).
-        // - Candidate C: slightly larger device_bytes (`*(1 + 1e-7)`, admitted under FEASIBLE_SLACK=1e-6) + 0 operations (lowest level 1!).
+        // - Candidate A: large span (pure level-0 peak T on Walk) + larger operations (large level-1 tiebreak).
+        // - Candidate B: same span (exact same level-0 peak T) + smaller operations (smaller level-1 tiebreak -> true optimum!).
+        // - Candidate C: slightly larger span (`*(1 + 1e-7)`, admitted under FEASIBLE_SLACK=1e-6) + 0 operations (lowest level 1!).
         // Also add Candidate D with `extra = +inf` to exercise `InfProbe` strict reply validation.
         let target = target_by_generation("sm90").unwrap();
         let spec = RegionPriceSpec {
@@ -3160,17 +3160,17 @@ mod tests {
             params: Vec::new(),
         };
         let work_a = Work {
-            device_bytes: 1_000_000_000_000.0,
-            operations: 100_000_000.0,
+            span: 1_000_000_000.0,
+            operations: 100_000.0,
             ..Work::default()
         };
         let work_b = Work {
-            device_bytes: 1_000_000_000_000.0,
-            operations: 10_000_000.0,
+            span: 1_000_000_000.0,
+            operations: 10_000.0,
             ..Work::default()
         };
         let work_c = Work {
-            device_bytes: 1_000_000_100_000.0, // +1e-7 relative -> admitted under FEASIBLE_SLACK=1e-6
+            span: 1_000_000_100.0, // +1e-7 relative -> admitted under FEASIBLE_SLACK=1e-6
             operations: 0.0,
             ..Work::default()
         };

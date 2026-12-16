@@ -343,8 +343,9 @@ def test_algebra_smt_audit_and_mandatory_z3_proofs():
             )
 
 
-def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
-    """Unsound NaN guards are rejected in Rust; typed PRNG keys and `float0` pass cleanly."""
+def test_proofs_nan_guard_norm_track_and_primitive_identity():
+    """Unsound NaN guards and name-colliding foreign primitives stay opaque; deep `jax.jit` and
+    sound `jax.lax` transfers propagate cleanly in Rust."""
     def _nan_guard(op):
         def _guarded(x):
             t = op(x)
@@ -428,6 +429,10 @@ def test_proofs_nan_guard_soundness_and_typed_prng_float0_boundaries():
     real_slice_out = apart_real_slice[closed_real_slice.jaxpr.outvars[0]]
     assert real_slice_out.finite and real_slice_out.number
 
+
+def test_typed_prng_key_and_float0_cotangent_boundaries():
+    """Typed PRNG keys (`jax.random.key`) and symbolic `float0` cotangents flow cleanly with
+    exact physical byte widths and `NOWHERE` proofs."""
     # Typed PRNG key (`jax.random.key`) flows cleanly through `region`, `region_payload`, and `priced`.
     def stochastic(key, x):
         noise = jax.random.normal(key, x.shape, dtype=jnp.float32)
