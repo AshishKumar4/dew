@@ -88,32 +88,57 @@ def evicted_validation(args) -> dict:
     return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
 
 
-def finished_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone past its last
-    collective, as a score the rank finishes on its host: every rank agrees the evaluation's outcome before
-    any goes on (`Evaluator.survived`) and trains past it, none training while its peer says the failure."""
+def finishing(failure: BaseException) -> None:
+    """Every rank's evaluations score, and rank 1's first then raises `failure` past its last collective, as
+    a score the rank finishes on its host would."""
     import jax
 
-    from dew.data.dataset import Loading
     from dew.training import evaluation
 
     scored, failed = evaluation.Evaluator.evaluation, []
 
-    def finishing(self, *args, **options):
+    def finished(self, *args, **options):
         made = scored(self, *args, **options)
         if jax.process_index() == 1 and not failed:
-            failed.append("finished")
-            raise RuntimeError("a score this rank cannot finish on its host")
+            failed.append(failure)
+            raise failure
         return made
 
-    evaluation.Evaluator.evaluation = finishing
+    evaluation.Evaluator.evaluation = finished
+
+
+def scored_fit(args) -> int:
+    """The step a fit scoring every step ends at."""
+    from dew.data.dataset import Loading
+
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
-    return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
+    return int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)
+
+
+def finished_validation(args) -> dict:
+    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone past its last
+    collective (`finishing`): every rank agrees the evaluation's outcome before any goes on
+    (`Evaluator.survived`) and trains past it, none training while its peer says the failure."""
+    finishing(RuntimeError("a score this rank cannot finish on its host"))
+    return {"step": scored_fit(args)}
+
+
+def interrupted_validation(args) -> dict:
+    """What stopped this rank's fit, its first evaluation interrupted on rank 1 alone past its last
+    collective (`finishing`): an interrupt is fatal, so every rank stops there, rank 1 on its interrupt and
+    its peer on the failure it names; None where the fit trained to its end."""
+    finishing(KeyboardInterrupt())
+    try:
+        scored_fit(args)
+    except (Exception, KeyboardInterrupt) as stopped:  # the stop itself is the report
+        return {"stopped": type(stopped).__name__}
+    return {"stopped": None}
 
 
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
-         "evicted_validation": evicted_validation, "finished_validation": finished_validation}
+         "evicted_validation": evicted_validation, "finished_validation": finished_validation,
+         "interrupted_validation": interrupted_validation}
 
 
 def main(argv=None) -> None:

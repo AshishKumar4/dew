@@ -176,6 +176,19 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
     assert [report["step"] for report in reports] == [3, 3]
 
 
+def test_a_pool_stops_on_every_rank_at_an_evaluation_one_rank_alone_is_interrupted_in(tmp_path):
+    """A two-process fit whose first evaluation is interrupted on rank 1 alone, past the evaluation's last
+    collective: an interrupt is fatal, so every rank stops at the evaluation's agreed outcome
+    (`dew._coordination.agreed_outcome`), rank 1 on its interrupt and rank 0 on the `PeerFailure` naming it
+    (row 17286: rank 0 trained on into a step its peer had left)."""
+    tokens = np.arange(65, dtype=np.uint16) % 64
+    train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
+    reports = run_pool("interrupted_validation", tmp_path / "pool", 2, devices=1, tokens=train.train,
+                       held_tokens=train.train, seq_len=4, timeout=300,
+                       script=Path(__file__).with_name("bounded_validation_worker.py"))
+    assert sorted(report["stopped"] for report in reports) == ["KeyboardInterrupt", "PeerFailure"]
+
+
 def test_a_real_token_budget_agrees_across_processes_after_logging_ticks(tmp_path):
     # The worker's model reads 64 rows (multiprocess_worker.VOCAB); the ramp's last target is the 65th id.
     corpus = token_corpus(tmp_path / "tokens", records=16, seq_len=4, rows=64)
