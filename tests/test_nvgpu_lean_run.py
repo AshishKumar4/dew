@@ -276,3 +276,23 @@ def test_a_cudnn_whose_linked_engines_are_another_wheels_is_not_the_plugins(tmp_
         (site / ENGINES).symlink_to(foreign / ENGINES)
 
     given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
+
+
+def test_a_carried_cudnn_is_hashed_once_for_its_files_as_they_stand(tmp_path):
+    """A launch over the install a launch before found whole reads none of its libraries (row 17167: every
+    launch hashed each of them): it holds them by their stamp, even where an engine's bytes changed under the
+    same size, modification time and inode, which no install leaves; an engine written over is hashed again,
+    and a cuda12 one there is not the plugin's."""
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
+
+    preload = loaded(tmp_path, populate)[1]
+    site, = (tmp_path / "env").glob("lib/python*/site-packages")
+    engines, before = site / ENGINES, (site / ENGINES).stat()
+    with engines.open("r+b") as file:
+        file.write(b"nvidia-cudnn-cu12\n")
+    os.utime(engines, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert loaded(tmp_path, lambda site: None)[1] == preload and not (tmp_path / "uv.log").exists()
+    engines.write_bytes(b"nvidia-cudnn-cu12\n")
+    given_its_own(tmp_path, *loaded(tmp_path, lambda site: None)[:2], 13)
