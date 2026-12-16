@@ -1740,21 +1740,19 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
     from jax.sharding import NamedSharding, PartitionSpec
 
     from dew.nn.kernels.options import owned_program
-    from dew.nn.kernels.templates.replay import as_mapped
+    from dew.nn.kernels.templates.replay import typed_map
     from dew.nn.programs import meshless, within_map
 
     mesh, manual, concrete, checked = placement
     # A program of its own (`meshless`) on its call's mesh (`_certifying_placement`, JAX's concrete one where
-    # the call's was), operands whole on each device, in its call's map, each of its type there (`as_mapped`).
+    # the call's was), operands whole on each device, in its call's map, each of its type there (`typed_map`).
     with meshless(mesh if concrete else None):
         launch, shapes = op.lowering(arguments, config)
-        mapped = as_mapped(launch, [jax.typeof(shape).mat for shape in shapes], checked) if manual else None
-        boundary = [PartitionSpec()] * len(shapes) if mapped is None else mapped.specs
-        if mapped is not None:
-            launch = jax.shard_map(mapped.run, mesh=mesh, in_specs=mapped.specs, out_specs=PartitionSpec(),
-                                   axis_names=manual, check_vma=mapped.checked)
-        specs = [jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=NamedSharding(mesh, spec))
-                 for shape, spec in zip(shapes, boundary, strict=True)]
+        whole = NamedSharding(mesh, PartitionSpec())
+        mapped = typed_map(launch, list(map(jax.typeof, shapes)), mesh, manual, checked) if manual else None
+        launch = launch if mapped is None else mapped.program
+        specs = ([jax.ShapeDtypeStruct(shape.shape, shape.dtype, sharding=whole) for shape in shapes]
+                 if mapped is None else mapped.arguments)
 
         def certified(*operands):
             return (reversed_run(launch) if reverse else launch)(*operands)
@@ -1762,7 +1760,7 @@ def lowered_launch(op, arguments: "tokamax.BoundArguments", config: Hashable,
         # Its identity as its call reads it, in its call's map (`programs.within_map`): its hooks' sides typed
         # there (a fused epilogue's scalar a step's map made), as the call's own trace took them.
         with (contextlib.nullcontext() if mapped is None
-              else within_map(mesh, manual, check_vma=mapped.checked)):
+              else within_map(mapped.mesh, manual, check_vma=mapped.checked)):
             identity = _identity(op, arguments, generation.gpu_target())
         certified.__name__ = certified.__qualname__ = _certification_name(type(op).__name__, identity, config,
                                                                           reverse)

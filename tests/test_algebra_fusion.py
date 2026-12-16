@@ -1298,6 +1298,12 @@ def exact_products_over_a_scalar(x, scale, *matrices):
             for w in matrices]
 
 
+def narrow_products_over_a_scalar(x, scale, *matrices):
+    """Projections of bf16 rows by bf16 matrices into float32, each dividing its product by a step's traced
+    scalar: the rows read by the product as its map holds them, no operation between."""
+    return [jnp.einsum("sk,kn->sn", x, w, preferred_element_type=jnp.float32) / scale for w in matrices]
+
+
 @pytest.mark.parametrize("placed", ["set mesh", "map alone", "unchecked map", "nested map"])
 def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(placed):
     """B300 float32 projections at the highest precision whose epilogues divide by a traced scalar
@@ -1313,9 +1319,10 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     thread; each kernel a worker lowered read back by the process under that kernel's own key, and each the
     process kept already read by the worker under the process's key. On the mesh set as JAX's concrete one,
     or the map alone, or a map checking no variance (`check_vma=False`, which certification replays as its
-    call's trace recorded it), or one checking none within the fsdp map's check (its operands varying over
-    fsdp still, which certification restores), each of rows of its own (which one process names apart from
-    another's), named in the context its call's were."""
+    call's trace recorded it), or one checking none within the fsdp map's check (bf16 projections reading the
+    rows as the outer map holds them, varying over fsdp still, which certification seeds at its map's
+    boundary, the launch traced under the call's own check), each of rows of its own (which one process
+    names apart from another's), named in the context its call's were."""
     from jax.sharding import NamedSharding
     from kernel_compile import certifying_aside_afresh, compiling_for
 
@@ -1327,9 +1334,12 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
     mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm103", 2))
     whole = NamedSharding(mesh, P())
     rows = {"set mesh": 128, "map alone": 192, "unchecked map": 256, "nested map": 320}[placed]
-    typed = (jax.ShapeDtypeStruct((2, rows, 512), jnp.bfloat16, sharding=NamedSharding(mesh, P("fsdp"))),
+    nested = placed == "nested map"
+    typed = (jax.ShapeDtypeStruct((2 * rows, 512) if nested else (2, rows, 512), jnp.bfloat16,
+                                  sharding=NamedSharding(mesh, P("fsdp"))),
              jax.ShapeDtypeStruct((), jnp.float32, sharding=whole),
-             *(jax.ShapeDtypeStruct((512, width), jnp.float32, sharding=whole) for width in (32, 48, 64)))
+             *(jax.ShapeDtypeStruct((512, width), jnp.bfloat16 if nested else jnp.float32, sharding=whole)
+               for width in (32, 48, 64)))
     # On the mesh's concrete devices, as a run's start lowers (`jax.set_mesh`), each launch certified on
     # the mesh its program's call runs on; or the map alone naming its mesh, none set around it, each
     # certified on the map's abstract mesh over compile-only GPUs of its kind, set as no concrete mesh
@@ -1340,8 +1350,8 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
           generation.routes() as found, kept_lowerings.watched() as ledger):
         mapped = functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("fsdp"), *(P(),) * 4),
                                    out_specs=P("fsdp"))
-        if placed == "nested map":
-            within = jax.shard_map(exact_products_over_a_scalar, in_specs=P(), out_specs=P(),
+        if nested:
+            within = jax.shard_map(narrow_products_over_a_scalar, in_specs=P(), out_specs=P(),
                                    axis_names={"tensor"}, check_vma=False)
             program = mapped(within, axis_names={"fsdp"})
         else:

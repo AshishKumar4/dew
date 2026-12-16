@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import jax
 import numpy as np
-from jax._src.core import ManualAxisType
-from jax.sharding import PartitionSpec, UnreducedKind
+from jax._src import config as jax_config
+from jax.sharding import AxisType, NamedSharding, PartitionSpec, UnreducedKind
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import report
@@ -60,12 +60,14 @@ def _avals(closed) -> list:
     return [*map(jax.typeof, closed.consts), *closed.in_avals, *closed.out_avals]
 
 
-class Mapped(NamedTuple):
-    """A launch as a certification's own map runs it (`as_mapped`): its run, each operand's spec at the map's
-    boundary, and whether the map checks variance."""
+class TypedMap(NamedTuple):
+    """A launch as certification lowers it in its call's map (`typed_map`): the program it traces, the
+    abstract arguments it traces it at, and the mesh and check its call's map held, which its identity reads
+    (`report.lowered_launch`)."""
 
-    run: Callable
-    specs: tuple[PartitionSpec, ...]
+    program: Callable
+    arguments: list[jax.ShapeDtypeStruct]
+    mesh: jax.sharding.Mesh
     checked: bool
 
 
@@ -74,47 +76,59 @@ _FINISHED = {None: jax.lax.psum, UnreducedKind.sum: jax.lax.psum, UnreducedKind.
 """The collective that states an output unreduced along an axis whole, by its reduction's kind."""
 
 
-def as_mapped(run, typed: Sequence[ManualAxisType], checked: bool) -> Mapped:
-    """`run` as its program's map ran it, each operand of its manual axis type there (`typed`, each its
-    `ManualAxisType`, whole on each device as certification holds it): reduced and unreduced along their
-    axes, of their reduction's kind, by its spec at the map's boundary, varying by JAX's cast; each output
-    stated whole (a reduced one cast to vary, a varying one summed, an unreduced one finished by its kind's
-    collective). Its map checks variance where its call's trace recorded a check (`checked`) or any operand
-    is of a type, which no unchecked map states (a checked map's variance an unchecked one within it keeps),
-    so the certification types its operands as the program did and its kernels are named and keyed as the
-    program's (`report._named`); `run` itself where it checks none. The one contract both certifications
-    of a launch in a map lower (`report.lowered_launch`, `replayed`)."""
+def typed_map(run, avals: Sequence, mesh: jax.sharding.Mesh, manual: frozenset, checked: bool) -> TypedMap:
+    """`run`, over operands of `avals` (each at its call's shape, dtype and manual axis type), as its call's
+    map holding `manual` ran it on `mesh`: each operand, whole on each device as certification holds it, of
+    its type at the map's boundary (reduced and unreduced along their axes, of their reduction's kind, by its
+    spec, on axes the map's mesh then states Explicit, as JAX states those only on; varying by JAX's cast);
+    the boundary checking variance where the call's map did (`checked`, as its trace recorded it) or any
+    operand is of a type (a checked map's variance an unchecked one within it keeps), the launch itself traced
+    under the call's own check, so its kernels are named and keyed as the program's (`report._named`); each
+    output stated whole (reduced cast to vary, varying summed, unreduced finished by its kind's collective).
+    The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
+    `replayed`)."""
+    typed = [aval.mat for aval in avals]
+    along = frozenset().union(*(each.reduced | each.unreduced for each in typed))
+    if along:
+        kinds = zip(mesh.axis_names, mesh.axis_types, strict=True)
+        mesh = jax.sharding.Mesh(mesh.devices, mesh.axis_names, axis_types=tuple(
+            AxisType.Explicit if name in along else kind for name, kind in kinds))
     specs = tuple(PartitionSpec(reduced=each.reduced, unreduced=each.unreduced,
                                 unreduced_kind=each.unreduced_kind) for each in typed)
-    if not (checked or any(not each.empty for each in typed)):
-        return Mapped(run, specs, checked=False)
+    seeded = checked or any(not each.empty for each in typed)
 
     def whole(each):
-        manual = jax.typeof(each).mat
-        if manual.reduced:
-            each = jax.lax.pcast(each, tuple(sorted(manual.reduced)), to="varying")
+        manual_type = jax.typeof(each).mat
+        if manual_type.reduced:
+            each = jax.lax.pcast(each, tuple(sorted(manual_type.reduced)), to="varying")
         if varies := tuple(sorted(jax.typeof(each).mat.varying)):
             each = jax.lax.psum(each, varies)
-        if manual.unreduced:
-            each = _FINISHED[manual.unreduced_kind](each, tuple(sorted(manual.unreduced)))
+        if manual_type.unreduced:
+            each = _FINISHED[manual_type.unreduced_kind](each, tuple(sorted(manual_type.unreduced)))
         return each
 
     def mapped(*values):
-        varied = (jax.lax.pcast(value, tuple(sorted(each.varying)), to="varying") if each.varying else value
-                  for value, each in zip(values, typed, strict=True))
-        return jax.tree.map(whole, run(*varied))
-    return Mapped(mapped, specs, checked=True)
+        varied = [jax.lax.pcast(value, tuple(sorted(each.varying)), to="varying") if each.varying else value
+                  for value, each in zip(values, typed, strict=True)]
+        with jax_config._check_vma(checked):
+            outputs = run(*varied)
+        return jax.tree.map(whole, outputs) if seeded else outputs
+
+    program = jax.shard_map(mapped, mesh=mesh, in_specs=specs, out_specs=PartitionSpec(), axis_names=manual,
+                            check_vma=seeded)
+    arguments = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(mesh, spec))
+                 for aval, spec in zip(avals, specs, strict=True)]
+    return TypedMap(program, arguments, mesh, checked)
 
 
 def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages.Lowered:
     """A captured launch (`capture`) lowered alone where its call was taken (`placed`: on its mesh, JAX's
     concrete one only where its call's trace held it so, checking variance as its call's map recorded it),
     inside a shard_map of the manual axes its program typed it over, each operand of its type there
-    (`as_mapped`), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback
+    (`typed_map`), as a gradient-free call runs it or, `reverse`, as reverse mode does (forward plus pullback
     of a unit cotangent), named `name`."""
     from jax._src.interpreters import partial_eval as pe
     from jax.extend import core as jax_core
-    from jax.sharding import NamedSharding
 
     from dew.nn.kernels.options import owned_program
     from dew.nn.programs import meshless
@@ -136,16 +150,15 @@ def replayed(closed, placed: Certifying, reverse: bool, name: str) -> jax.stages
                 for each, output in ((report._unit_cotangent(output), output) for output in outputs)]
         return [*outputs, *(each for each in pullback(ones) if each.dtype != jax.dtypes.float0)]
 
-    certified, boundary = replayed, [PartitionSpec()] * len(operands)
     if manual:
-        mapped = as_mapped(replayed, [aval.mat for aval in operands], placed.checked)
-        certified = jax.shard_map(mapped.run, mesh=mesh, in_specs=mapped.specs, out_specs=PartitionSpec(),
-                                  axis_names=manual, check_vma=mapped.checked)
-        boundary = mapped.specs
+        typed = typed_map(replayed, operands, mesh, manual, placed.checked)
+        certified, specs = typed.program, typed.arguments
+    else:
+        certified = replayed
+        specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
+            mesh, PartitionSpec() if getattr(aval, "sharding", None) is None else aval.sharding.spec))
+            for aval in operands]
     certified.__name__ = certified.__qualname__ = name
-    specs = [jax.ShapeDtypeStruct(aval.shape, aval.dtype, sharding=NamedSharding(
-        mesh, spec if manual or getattr(aval, "sharding", None) is None else aval.sharding.spec))
-        for aval, spec in zip(operands, boundary, strict=True)]
     # Trace under the caller's settings. During lowering Triton may query the architecture with
     # no active mesh, so bind the launch target even on hosts whose default backend is CPU.
     with meshless(mesh if placed.concrete else None):
