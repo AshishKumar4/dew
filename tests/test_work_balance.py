@@ -392,19 +392,22 @@ def test_a_ramped_balanced_read_resumes_inside_a_batch_only_over_the_row_shards_
 
 
 def _part(row: dict, kept: slice) -> dict:
-    """`row`, a packed window of 8 tokens, holding its `kept` slots alone, padding where the rest were."""
-    mask = np.zeros(8, bool)
+    """`row`, a packed window, holding its `kept` slots alone, padding where the rest were."""
+    size = len(np.asarray(row["id"]))
+    mask = np.zeros(size, bool)
     mask[kept] = True
-    return {name: np.where(mask, value, 0) if np.shape(value) == (8,) else value
+    return {name: np.where(mask, value, 0) if np.shape(value) == (size,) else value
             for name, value in row.items()}
 
 
 class Split:
-    """A packed window as two rows, its first six slots and its last two, the examples it counts carried on
-    the second (`dew.data.pipeline.CONSUMED`): a step making several rows of one (`Pipeline.flat_map`)."""
+    """A packed window as two rows, its first three quarters of slots and its last quarter, the examples it
+    counts carried on the second (`dew.data.pipeline.CONSUMED`): a step making several rows of one
+    (`Pipeline.flat_map`)."""
 
     def __call__(self, row: dict) -> list[dict]:
-        return [_part(row, slice(0, 6)), _part(row, slice(6, 8))]
+        cut = len(np.asarray(row["id"])) * 3 // 4
+        return [_part(row, slice(0, cut)), _part(row, slice(cut, None))]
 
 
 class SplitColumns:
@@ -415,6 +418,21 @@ class SplitColumns:
         (row,) = [dict(zip(columns, values, strict=True)) for values in zip(*columns.values(), strict=True)]
         parts = Split()(row)
         return {name: [part[name] for part in parts] for name in parts[0]}
+
+
+def credited(steps, lengths) -> int:
+    """The documents (ids 1 on, of `lengths`) `steps`' batches credit, each batch's every share at once
+    (a list of a step's shares' batches), asserted never to credit one before its every token is given:
+    by each step, the examples consumed are no more than the documents whose tokens are all given."""
+    delivered, consumed = collections.Counter(), 0
+    for shares in steps:
+        for batch in shares:
+            tokens = np.asarray(batch["id"]).reshape(-1)
+            delivered.update(int(identity) for identity in tokens[tokens > 0])
+            consumed += int(np.sum(batch.get(EXAMPLES_CONSUMED, 0)))
+        whole = sum(delivered[index + 1] == length for index, length in enumerate(lengths))
+        assert consumed <= whole, (delivered, consumed, whole)
+    return consumed
 
 
 LENGTHS = [3, 5, 2, 7, 4, 6, 1, 8, 2, 3, 5, 4, 6, 2, 7, 3]
@@ -448,17 +466,84 @@ def test_a_read_bounded_in_examples_counts_each_once_its_every_row_is_given_past
     assert consumed == len(LENGTHS), consumed
 
 
-def test_a_position_its_read_held_no_split_rows_counts_in_is_refused_naming_the_completion_rule():
+CUT = [3, 9, 5, 12, 2, 7, 11, 4, 6, 10, 8, 1, 5, 9, 3, 33]
+"""Documents' lengths, which a concatenating pack of 4 tokens lays across windows."""
+
+
+def documents(lengths) -> list[dict]:
+    return [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(lengths)]
+
+
+@pytest.mark.parametrize("reorder", ["balance", "shuffle"])
+def test_a_concatenated_read_split_past_its_pack_credits_each_document_once_its_every_token_is_given(reorder):
+    """A read bounded in examples whose concatenating pack lays documents across windows and whose windows a
+    step then splits into rows, the count on the second, balanced or shuffled: its windows reach the
+    reorder out of the pack's order, so each count waits for every row before its own
+    (`dew.data.completion.held`, row 17109): no document is credited before its every token is given, and
+    each once."""
+    chain = Pipeline(Memory(documents(CUT))).pack(4, fields=("id",), policy="concat").flat_map(Split())
+    chain = (chain.batch(4, balance=WorkBalance(steps=2)) if reorder == "balance"
+             else chain.shuffle(3, window=8).batch(4))
+    data = compile(chain, read="streamed", loading=READ, examples=len(CUT))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert credited(([batch] for batch in stream), CUT) == len(CUT)
+
+
+@pytest.mark.parametrize("reorder", ["balance", "global shuffle", "window shuffle"])
+def test_an_indexed_read_split_and_reordered_credits_in_place_on_any_count_of_readers_and_resumes(reorder):
+    """A memory read bounded in examples whose split windows are reordered (a balance's blocks, a global or
+    a window shuffle by index) holds each count in place (`dew.data.completion.released_in_place`): its order
+    stays indexed, so two readers' rows of each step are one reader's and credit no document early pool-wide,
+    and a read saved part way resumes into the batches the uninterrupted read gives after it (row 17109: the
+    counts were released by a stream the order's share cut and resume ignored)."""
+    chain = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",)).flat_map(Split())
+    chain = {"balance": lambda: chain.batch(4, balance=WorkBalance(steps=2)),
+             "global shuffle": lambda: chain.shuffle(3).batch(4),
+             "window shuffle": lambda: chain.shuffle(3, window=8).batch(4)}[reorder]()
+    data = compile(chain, read="memory", loading=READ, examples=len(LENGTHS))
+
+    def steps(partition: DataPartition) -> list[dict]:
+        with contextlib.closing(data.train(partition)) as stream:
+            return list(stream)
+
+    def tokens(*batches: dict) -> list[int]:
+        return sorted(token for batch in batches for token in np.asarray(batch["id"]).reshape(-1).tolist())
+
+    whole = steps(DataPartition())
+    halves = [steps(DataPartition(index, 2)) for index in (0, 1)]
+    assert [tokens(batch) for batch in whole] == [tokens(*step) for step in zip(*halves, strict=True)]
+    assert credited(([batch] for batch in whole), LENGTHS) == len(LENGTHS)
+    assert credited(zip(*halves, strict=True), LENGTHS) == len(LENGTHS)
+    with contextlib.closing(data.train(DataPartition())) as saving:
+        assert len(list(itertools.islice(saving, 2))) == 2
+        state = saving.get_state()
+    with contextlib.closing(data.train(DataPartition())) as resumed:
+        resumed.set_state(state)
+        rest = [np.asarray(batch["id"]).tolist() for batch in resumed]
+    assert rest == [np.asarray(batch["id"]).tolist() for batch in whole[2:]]
+
+
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_read_shuffling_its_batches_past_a_split_credits_each_document_once_its_every_batch_is_given(read):
+    """A read bounded in examples whose rows a step splits, batched and then its batches shuffled: a batch
+    is a unit of its own (`dew.data.completion.BATCHES`), so each batch's examples consumed wait for every
+    batch holding a piece of them, and a memory read's order of batch sizes compiles as before (row 17109)."""
+    chain = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",)).flat_map(Split()).batch(4)
+    data = compile(chain.shuffle(3, window=3), read=read, loading=READ, examples=len(LENGTHS))
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        assert credited(([batch] for batch in stream), LENGTHS) == len(LENGTHS)
+
+
+def test_a_position_saved_under_another_completion_rule_is_refused_naming_it():
     """A read bounded in examples, split past its bound and shuffled, whose plan states how it holds each
-    count until its example's every row is drawn (`rules.completion`): a position saved by a read that held
-    none, whose plan named no such rule, is refused naming it, not restored into iterators it saved no
-    state of."""
-    from dew.data.completion import SPLIT_ROWS
+    count until its example's every unit is drawn (`rules.completion`, `dew.data.completion.HOLDING`): a
+    position saved by a read that held otherwise, whose plan named no such rule, is refused naming it, not
+    restored into units it numbered otherwise."""
+    from dew.data.completion import HOLDING
     from dew.data.plan import PlanChanged
 
-    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(LENGTHS)]
-    chain = (Pipeline(Memory(documents)).pack(8, fields=("id",)).flat_map(Split()).shuffle(3, window=8)
-             .batch(4))
+    chain = (Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",)).flat_map(Split())
+             .shuffle(3, window=8).batch(4))
     data = compile(chain, read="streamed", loading=READ, examples=len(LENGTHS))
     with contextlib.closing(data.train(DataPartition())) as saving:
         assert len(list(itertools.islice(saving, 2))) == 2
@@ -468,7 +553,7 @@ def test_a_position_its_read_held_no_split_rows_counts_in_is_refused_naming_the_
     def unruled(value):
         if isinstance(value, dict):
             rules = value.get("rules")
-            if isinstance(rules, dict) and rules.get("completion") == SPLIT_ROWS:
+            if isinstance(rules, dict) and rules.get("completion") == HOLDING:
                 found.append(rules)
                 value = {**value, "rules": {name: rule for name, rule in rules.items()
                                             if name != "completion"}}
@@ -484,19 +569,18 @@ def test_a_position_its_read_held_no_split_rows_counts_in_is_refused_naming_the_
     assert "rules.completion" in refused.value.differs, refused.value.differs
 
 
-def test_a_run_counting_its_passes_counts_none_through_a_balanced_batch_after_its_pack():
-    """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts none through
-    a batch whose balance deals its packed windows out of their order, as through a shuffle after its pack:
-    either would hold each count back until its example's every row was read, which a read counting none
-    does not (`dew.data.bounds._placement`); the same read batched in order counts them."""
-    documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(LENGTHS)]
-    packed = Pipeline(Memory(documents)).pack(8, fields=("id",)).repeat(1)
-
-    def counts(chain) -> bool:
-        data = compile(chain, read="streamed", count_passes=True, steps=3, loading=READ)
+def test_a_run_counting_its_passes_counts_them_through_a_balance_unless_it_would_hold_them():
+    """A run bounded in steps that counts its data's passes (`compile`'s `count_passes`) counts them through
+    a balanced batch after a pack that keeps each document whole, whose counts travel with their own rows;
+    where a concatenating pack lays documents across rows, the balance would hold each count back until its
+    every row was drawn (`dew.data.completion.held`), which a read counting none does not, so it counts
+    none (`dew.data.bounds._placement`)."""
+    def counts(policy: str) -> bool:
+        packed = Pipeline(Memory(documents(LENGTHS))).pack(8, fields=("id",), policy=policy).repeat(1)
+        data = compile(packed.batch(4, balance=WorkBalance(steps=2)), read="streamed", count_passes=True,
+                       steps=3, loading=READ)
         with contextlib.closing(data.train(DataPartition())) as stream:
             return EXAMPLES_CONSUMED in next(stream)
 
-    assert counts(packed.batch(4))
-    assert not counts(packed.shuffle(3, window=8).batch(4))
-    assert not counts(packed.batch(4, balance=WorkBalance(steps=2)))
+    assert counts("first-fit")
+    assert not counts("concat")

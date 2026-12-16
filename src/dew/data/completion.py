@@ -26,6 +26,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import heapq
+import sys
 from collections.abc import Callable, Mapping, Sequence
 
 import grain.experimental as gx
@@ -392,19 +393,23 @@ class HeldInPlace(IndexedRows[Batch]):
         return len(self._rows)
 
     def record(self, index: int) -> Batch | None:
-        block, place = divmod(index, self._block)
-        if self._table is None or self._table[0] != block:
-            self._table = block, *self._tabled(block)
+        # A raw index may hold an epoch past a finite order's length (`IndexedRows`), which its parents read
+        # as theirs: the epoch's blocks are its own, from its first place.
+        size = len(self._rows)
+        epoch, local = divmod(index, size) if size != sys.maxsize else (0, index)
+        block, place = divmod(local, self._block)
+        start = epoch * size + block * self._block
+        if self._table is None or self._table[0] != start:
+            count = self._block if size == sys.maxsize else min(self._block, size - block * self._block)
+            self._table = start, *self._tabled(start, count)
         _, drawn, table = self._table
         unit = int(drawn[place])
-        return table.on(unit, record(self._rows[block * self._block + unit], "a unit of an indexed order"),
-                        self._units)
+        return table.on(unit, record(self._rows[start + unit], "a unit of an indexed order"), self._units)
 
-    def _tabled(self, block: int) -> tuple[np.ndarray, _Table]:
-        """Block `block`'s draws (each place's unit, from the block's first) and its table: each counting
-        unit's span from `hold`'s reach back to the last counting unit, or the block's first unit."""
-        start = block * self._block
-        count = min(self._block, len(self._rows) - start)
+    def _tabled(self, start: int, count: int) -> tuple[np.ndarray, _Table]:
+        """The draws of the block of `count` places from `start` (each place's unit, from the block's first)
+        and its table: each counting unit's span from `hold`'s reach back to the last counting unit, or the
+        block's first unit."""
         drawn = np.fromiter((int(self._drawn[start + place]) - start for place in range(count)), np.int64,
                             count)
         spans, counted = [], None
