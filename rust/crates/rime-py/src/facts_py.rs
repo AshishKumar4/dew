@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use std::num::{NonZeroU32, NonZeroU64};
 
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1294,7 +1295,7 @@ impl PyTargetHandle {
         shared_limit: Option<i64>,
         dense_peaks: BTreeMap<String, BTreeMap<String, f64>>,
         aliases: Vec<String>,
-        multiprocessors: Option<i64>,
+        multiprocessors: Option<NonZeroU32>,
         clock_hz: Option<f64>,
         memory_bandwidth: Option<f64>,
         memory: Option<i64>,
@@ -1856,18 +1857,18 @@ fn facts_seconds(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
 }
 
 #[pyfunction]
-fn facts_wave(multiprocessors: Option<i64>, resident: i64) -> i64 {
+fn facts_wave(multiprocessors: Option<NonZeroU32>, resident: i64) -> NonZeroU64 {
     work::wave(multiprocessors, resident)
 }
 
 #[pyfunction]
-fn facts_spread_int(programs: i64, over: i64) -> i64 {
+fn facts_spread_int(programs: i64, over: NonZeroU64) -> i64 {
     work::spread(programs, over)
 }
 
 #[pyfunction]
 #[pyo3(signature = (blocks, programs, wave_size, fewest=1))]
-fn facts_waved_spans(blocks: i64, programs: i64, wave_size: i64, fewest: i64) -> i64 {
+fn facts_waved_spans(blocks: i64, programs: i64, wave_size: NonZeroU64, fewest: i64) -> i64 {
     work::waved_spans(blocks, programs, wave_size, fewest)
 }
 
@@ -1878,7 +1879,7 @@ fn facts_sharing(programs: i64, resident: i64, target: &Bound<'_, PyAny>) -> PyR
 }
 
 #[pyfunction]
-fn facts_busiest_programs(programs: i64, wave_size: i64, multiprocessors: i64) -> i64 {
+fn facts_busiest_programs(programs: i64, wave_size: NonZeroU64, multiprocessors: NonZeroU32) -> i64 {
     work::busiest_programs(programs, wave_size, multiprocessors)
 }
 
@@ -1887,7 +1888,7 @@ fn facts_streamed(
     per_program_bytes: f64,
     busiest: i64,
     bandwidth: f64,
-    multiprocessors: i64,
+    multiprocessors: NonZeroU32,
 ) -> f64 {
     work::streamed(per_program_bytes, busiest, bandwidth, multiprocessors)
 }
