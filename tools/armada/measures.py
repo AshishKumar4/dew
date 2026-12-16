@@ -86,7 +86,7 @@ print(json.dumps({name: least_limit(device, [(p["resident"], p["beside"], p["tem
 """
 """Each unit's least pool, in the pool's bytes the lane's budget counts, by Dew's own admission
 (dew.training.memory `needed`, the inverse of `admitted`) of the most demanding of its programs on this
-GPU, its allocator's stranding counted: one accounting, the one the planner trusts.
+GPU: one accounting, the one the planner trusts.
 `needed` is the GPU's memory whose pool admits it, and the pool its share of that (`allocator_limit`)
 (train 997's review: read as pool bytes, every need was its share's inverse larger)."""
 
