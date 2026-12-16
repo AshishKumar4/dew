@@ -27,7 +27,6 @@ from dew.nn.kernels.templates.product import Support
 from dew.nn.kernels.templates.rings import Ref
 from dew.nn.kernels.templates.stores import written
 
-
 Operand = Ref | jax.Array
 """A product's operand: a tile in shared memory (a ref) or in registers (an array)."""
 
