@@ -15,7 +15,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache, _records
 from dew.nn.kernels import launches
-from dew.nn.kernels.templates import fed, mosaic, product, resources, ring_family, rings, swizzling
+from dew.nn.kernels.templates import fed, issuer, mosaic, product, resources, ring_family, rings, swizzling
 
 WAIT_MOST = 7
 """The most product groups a warpgroup's wait leaves in flight: `wgmma.wait_group`'s immediate, 0 to 7 (PTX
@@ -77,7 +77,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     def hook_columns(self, columns: int) -> int:
         # Its accumulator in registers, a hook takes a whole `HOOK_COLUMNS` of it at a time: its temporaries
         # (its side tiles, its outputs) a chunk's, so a hooked epilogue bounds no tile by them.
-        return min(columns, mosaic.HOOK_COLUMNS)
+        return min(columns, issuer.HOOK_COLUMNS)
 
     def chunks(self, accumulators: tuple, columns: int | None = None):
         # Each chunk's slice stated in the accumulator's layout, which inference keeps for what its hook
@@ -96,8 +96,8 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
 
         def scores(acc_ref):
             plgpu.wgmma(acc_ref, lhs, rhs)
-            mosaic.committed()
-            with mosaic.committed_here() as committed:
+            issuer.committed()
+            with issuer.committed_here() as committed:
                 value = between()
             # The groups `between` committed run on past the product's read (`committed_here`), no more than
             # a wait's immediate holds (`WAIT_MOST`): one leaving fewer in flight waits on the product still.
@@ -124,7 +124,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
 
     def issued_ahead(self, lhs, rhs, shape: tuple[int, int], buffer) -> None:
         # Into the walk's accumulator whatever `buffer` (its products' read before the next's issue), zeroed,
-        # not awaited: one group a run, counted as predicated (`mosaic.predicated`) as the branch issuing it
+        # not awaited: one group a run, counted as predicated (`issuer.predicated`) as the branch issuing it
         # (`Issuer.scored`'s first) is one a run decides.
         del buffer
         acc = _ahead_accumulator(shape)
@@ -134,11 +134,11 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             return
 
         def issue() -> None:
-            mosaic.committed()
+            issuer.committed()
             acc[...] = jnp.zeros(shape, jnp.float32)
             plgpu.wgmma(acc, lhs, rhs)
 
-        mosaic.predicated(issue)
+        issuer.predicated(issue)
 
     def taken(self, shape: tuple[int, int], buffer, *, pending: int, first) -> jax.Array:
         # Read once at most `pending` of the warpgroup's groups are in flight, those its walk committed after
@@ -169,12 +169,12 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
             ends = []
             for issue, acc in zip(issues, accumulators, strict=True):
                 issue(acc)
-                ends.append(mosaic.sure_commits())
+                ends.append(issuer.sure_commits())
             values = []
             for acc, end, each in zip(accumulators, ends, after, strict=True):
                 # In flight past the group read: the groups after it every run commits, which complete
-                # after it, whichever predicated groups a run commits too (`mosaic.sure_commits`).
-                value = self.read(acc, pending=mosaic.sure_commits() - end)
+                # after it, whichever predicated groups a run commits too (`issuer.sure_commits`).
+                value = self.read(acc, pending=issuer.sure_commits() - end)
                 values.append(value if each is None else each(value))
             return tuple(values)
         values = swizzling.run_scoped(scoped, *(plgpu.WGMMAAccumulatorRef(shape, jnp.float32)
@@ -190,7 +190,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
     def products(self, acc, lhs, rhs, *, accumulate: bool = True, support=None):
         mosaic.whole_products(self, support)
         interpret = launches.interpreting()  # the launch's (`launches.interpreting`)
-        mosaic.committed()
+        issuer.committed()
         if interpret and isinstance(acc, jax.Array):
             return product.stepped_sum(lhs[...], rhs[...], acc if accumulate else None)
         # A scoped accumulator, interpreted too: the interpreter's own MMA, as a fresh product's (`product`).
@@ -210,7 +210,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
 
         @pl.when(issuing)
         def _():
-            mosaic.predicated(issue)  # into `acc` in place; its returned ref no branch's value
+            issuer.predicated(issue)  # into `acc` in place; its returned ref no branch's value
 
         return acc
     def read(self, acc, *, first: int = 0, columns: int | None = None, pending: int = 0) -> jax.Array:
@@ -221,7 +221,7 @@ class WgmmaIssuer(WgmmaLayout, mosaic.Issuer):
 
     def deferred_products(self, acc, lhs: jax.Array, rhs):
         """The caller keeps the register operand unchanged until its own wait."""
-        mosaic.committed()
+        issuer.committed()
         if not launches.interpreting():
             plgpu.wgmma(acc, lhs, rhs)
         elif isinstance(acc, jax.Array):
