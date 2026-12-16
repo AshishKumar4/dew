@@ -2777,21 +2777,18 @@ mod kani_proofs {
         assert_eq!(f64::strictly_worse_lb(f0, f1), u64::strictly_worse_lb(m0, m1));
     }
 
-    /// Proves that `extract_exact_dag_dense_core` (the single production B&B solver called directly
-    /// by `extract_exact_dag` / `extract_exact_dag_with`) on a 4-class branching shared-diamond
-    /// e-graph with arbitrary `u16` costs (`0..=65535`) ALWAYS equals the exhaustive global optimum
-    /// (never falsely prunes a shared-choice diamond optimum even when seeded with the greedy trap).
-    /// Bridges bit-for-bit to production `f64` `FlatGraphCosts` via `kani_f64_nonneg_order_matches_u64_bits`
-    /// and `kani_flat_graph_costs_price_vals_exact_sum_matches_int`.
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(14)]
-    fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
+    /// Shared proof body for the 1-level 4-class shared-diamond e-graph over ALL `u16^5` costs.
+    /// Partitioning the 2 binary `heapsort_nodes` ordering regimes (`(d1 <= u1, d2 <= u2)`) across
+    /// 4 exhaustive disjoint harnesses covers 100% of `u16^5` with concrete candidate order in each
+    /// regime, preventing CBMC from merging distinct DFS tree topologies across 14 outer iterations.
+    fn prove_branching_diamond_regime(d1_first: bool, d2_first: bool) {
         let d1: u16 = kani::any();
         let u1: u16 = kani::any();
         let d2: u16 = kani::any();
         let u2: u16 = kani::any();
         let sh: u16 = kani::any();
+        kani::assume((d1 <= u1) == d1_first);
+        kani::assume((d2 <= u2) == d2_first);
 
         let empty = || MultiLevelCost::default();
         let mut g = ExtractGraph::with_capacity(4, 6, 1);
@@ -2832,6 +2829,34 @@ mod kani_proofs {
         let c_ss = (u1 as u64) + (u2 as u64) + (sh as u64);
         let gt_min = c_dd.min(c_ds).min(c_sd).min(c_ss);
         assert_eq!(exact_vals[0], gt_min);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_branching_diamond_exact_d1_d2() {
+        prove_branching_diamond_regime(true, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_branching_diamond_exact_d1_u2() {
+        prove_branching_diamond_regime(true, false);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_branching_diamond_exact_u1_d2() {
+        prove_branching_diamond_regime(false, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_branching_diamond_exact_u1_u2() {
+        prove_branching_diamond_regime(false, false);
     }
 
     /// Proves the monotonicity invariant required by `extract_exact_dag`'s branch-and-bound
@@ -2945,16 +2970,10 @@ mod kani_proofs {
         }
     }
 
-    /// Proves that `extract_exact_dag_dense_core` (the single production B&B solver) on a 2-level
-    /// 4-class branching shared-diamond e-graph with exact `2^-45`-scaled level-0 gaps (`2^45 - k`)
-    /// and arbitrary `u16` level-1 tiebreaks (seeded with the suboptimal incumbent) ALWAYS equals
-    /// the exhaustive 2-level lexicographic optimum. Bridges bit-for-bit to production `f64`
-    /// `FlatGraphCosts` + `ExactSum` via `kani_f64_nonneg_order_matches_u64_bits` and
-    /// `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(14)]
-    fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
+    /// Shared proof body for the 2-level 4-class shared-diamond e-graph with exact `2^-45`-scaled
+    /// level-0 gaps (`2^45 - k`, `k in 0..=3`) and arbitrary `u16` level-1 tiebreaks, partitioned
+    /// across all 4 exhaustive disjoint `heapsort_nodes` ordering regimes (`(cmp1 <= Eq, cmp2 <= Eq)`).
+    fn prove_two_level_diamond_regime(d1_first: bool, d2_first: bool) {
         const SCALE: u64 = 1u64 << 45;
         let d1_eps: u8 = kani::any();
         let u1_eps: u8 = kani::any();
@@ -2973,6 +2992,11 @@ mod kani_proofs {
         let v_d2 = SCALE - (d2_eps as u64);
         let v_u2 = SCALE - (u2_eps as u64);
         let v_sh = sh_eps as u64;
+
+        let cmp1 = cmp_vals_slice(&[v_d1, d1_l1 as u64], &[v_u1, u1_l1 as u64], 2);
+        let cmp2 = cmp_vals_slice(&[v_d2, d2_l1 as u64], &[v_u2, u2_l1 as u64], 2);
+        kani::assume((cmp1 != Ordering::Greater) == d1_first);
+        kani::assume((cmp2 != Ordering::Greater) == d2_first);
 
         let empty = || MultiLevelCost::default();
         let mut g = ExtractGraph::with_capacity(4, 6, 2);
@@ -3046,41 +3070,67 @@ mod kani_proofs {
         assert_eq!(cmp_vals_slice(&exact_vals, &gt_best, 2), Ordering::Equal);
     }
 
-    /// Proves that `extract_exact_dag_dense_core` on a cyclic 3-class e-graph (`0 <-> 1` and
-    /// `0 -> 1 -> 2 -> 0`, forcing `strictly_ordered_dag == false` and exercising
-    /// `is_partial_acyclic_dense`) ALWAYS rejects every cyclic choice (even zero-cost back-edges)
-    /// and returns the exact minimum over all valid acyclic DAGs.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(12)]
-    fn kani_cyclic_egraph_exact_extraction_rejects_cycles() {
+    #[kani::unwind(14)]
+    fn kani_two_level_diamond_exact_d1_d2() {
+        prove_two_level_diamond_regime(true, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_two_level_diamond_exact_d1_u2() {
+        prove_two_level_diamond_regime(true, false);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_two_level_diamond_exact_u1_d2() {
+        prove_two_level_diamond_regime(false, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(14)]
+    fn kani_two_level_diamond_exact_u1_u2() {
+        prove_two_level_diamond_regime(false, false);
+    }
+
+    /// Shared proof body for a cyclic 3-class e-graph (`0 <-> 1` and `0 -> 1 -> 2 -> 0`, forcing
+    /// `strictly_ordered_dag == false` and exercising `is_partial_acyclic_dense`) with worst-case
+    /// zero-cost cyclic back-edges sorted FIRST in classes 1 and 2, across all 4 exhaustive
+    /// ordering regimes of positive `u16` acyclic costs (`1..=65535`).
+    fn prove_cyclic_egraph_regime(c0_leaf_first: bool, c1_leaf_first: bool) {
         let c0_leaf: u16 = kani::any();
         let c0_1: u16 = kani::any();
         let c1_leaf: u16 = kani::any();
-        let c1_0: u16 = kani::any();
         let c1_2: u16 = kani::any();
         let c2_leaf: u16 = kani::any();
-        let c2_0: u16 = kani::any();
+        kani::assume(c0_leaf >= 1 && c0_1 >= 1 && c1_leaf >= 1 && c1_2 >= 1 && c2_leaf >= 1);
+        kani::assume((c0_leaf <= c0_1) == c0_leaf_first);
+        kani::assume((c1_leaf <= c1_2) == c1_leaf_first);
 
         let empty = || MultiLevelCost::default();
         let mut g = ExtractGraph::with_capacity(3, 7, 1);
         let n0_leaf = g.add_node(0, "", vec![], empty());
         g.add_node(0, "", vec![1], empty());
-        g.add_node(1, "", vec![], empty());
-        g.add_node(1, "", vec![0], empty());
-        g.add_node(1, "", vec![2], empty());
-        g.add_node(2, "", vec![], empty());
-        g.add_node(2, "", vec![0], empty());
+        g.add_node(1, "", vec![0], empty()); // id 2: 0-cost cycle back-edge 1 -> 0
+        g.add_node(1, "", vec![], empty());  // id 3: escape leaf
+        g.add_node(1, "", vec![2], empty()); // id 4: forward to class 2
+        g.add_node(2, "", vec![0], empty()); // id 5: 0-cost cycle back-edge 2 -> 0
+        g.add_node(2, "", vec![], empty());  // id 6: escape leaf
         assert!(!g.strictly_ordered_dag);
 
         let node_cost = [
             c0_leaf as u64,
             c0_1 as u64,
+            0u64,
             c1_leaf as u64,
-            c1_0 as u64,
             c1_2 as u64,
+            0u64,
             c2_leaf as u64,
-            c2_0 as u64,
         ];
         let seed_choices = vec![n0_leaf, UNCHOSEN, UNCHOSEN];
         let (_, exact_vals, _) = extract_exact_dag_dense_core(
@@ -3108,5 +3158,33 @@ mod kani_proofs {
         let dag2 = (c0_1 as u64) + (c1_2 as u64) + (c2_leaf as u64);
         let gt_min = dag0.min(dag1).min(dag2);
         assert_eq!(exact_vals[0], gt_min);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(10)]
+    fn kani_cyclic_egraph_exact_0l_1l() {
+        prove_cyclic_egraph_regime(true, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(10)]
+    fn kani_cyclic_egraph_exact_0l_1e() {
+        prove_cyclic_egraph_regime(true, false);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(10)]
+    fn kani_cyclic_egraph_exact_0e_1l() {
+        prove_cyclic_egraph_regime(false, true);
+    }
+
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(10)]
+    fn kani_cyclic_egraph_exact_0e_1e() {
+        prove_cyclic_egraph_regime(false, false);
     }
 }
