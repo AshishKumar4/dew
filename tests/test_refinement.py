@@ -741,17 +741,20 @@ def test_shortcut_loss_selects_local_chords_and_detaches_the_saved_memory():
                 "mid": midpoint.astype(jnp.bfloat16), "mid_step": jnp.int32(2),
                 "mid_time": jnp.float32(mid_time),
                 "total_passes": jnp.int32(5), "lanes_last": (first * 5).astype(jnp.bfloat16),
-                "lanes_mid": (midpoint + 1).astype(jnp.bfloat16)}
+                "lanes_mid": (midpoint + 1).astype(jnp.bfloat16), "pending_last": first[:1] * 9,
+                "pending_mid": midpoint[:1]}
         captured = walks({k: (v,) for k, v in held.items()})
 
         def query(site, anchor, bank, when):
             predicted = scale * (bank.point + bank.lanes + (when.tau + when.step)[None, ..., None])
-            return MemoryBank(predicted, bank.lanes)
+            return bank._replace(point=predicted)
 
         return refinement_sums(query, captured, run, rows=1, documents=docs, segments=segments,
                                query_times=at, term=term, model=model, best=jnp.asarray([1, 1, 1, 0])).errors
 
-    g = np.asarray([2.5, 7.5 + mid_time, 6.25, 3.75], np.float32)
+    # The first pass leaves its lanes at zero (`initial_bank`), which the first half and the halted endpoint
+    # read, the chord a quarter of the way to the last lanes' 5.
+    g = np.asarray([1.5, 7.5 + mid_time, 5.5, 2.75], np.float32)
     residual = g - np.asarray([3., 9., 9., 1.])
     np.testing.assert_array_equal(sums(1., first * 3), residual**2)
     slope, teacher = jax.grad(lambda s, m: jnp.sum(sums(s, m)), argnums=(0, 1))(1., first * 3)
@@ -786,8 +789,11 @@ def test_refinement_reads_the_chosen_pass_memory_at_each_spatial_site():
         for site, walk in ends.items():
             z = walk.last if pick is None else walk.estimates[0]
             lanes = walk.lanes_last if pick is None else walk.lanes_history[0]
-            initial = jnp.sum(walk.first, axis=0).astype(lanes.dtype)
-            bank = MemoryBank(walk.first + 0.5 * (z - walk.first), initial + 0.5 * (lanes - initial))
+            pending = walk.pending_last if pick is None else walk.pending_history[0]
+            # The first pass's lanes at zero, its offsets' total pending.
+            initial = jnp.sum(walk.first, axis=0, keepdims=True)
+            bank = MemoryBank(walk.first + 0.5 * (z - walk.first), (0.5 * lanes).astype(lanes.dtype),
+                              initial + 0.5 * (pending - initial))
             predicted = query(site, walk.anchor, bank, time)
             assert isinstance(predicted, MemoryBank)
             error = np.asarray(predicted.point, np.float64) - np.asarray(z, np.float64)

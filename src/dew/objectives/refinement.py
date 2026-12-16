@@ -30,8 +30,8 @@ import jax.numpy as jnp
 
 from dew._records import ADDED
 from dew.batch import LOOP_PASSES, Coordinates, Variables
-from dew.nn.backbones.looping import initial_bank, refined_point, residual_reads, slot_values
-from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point, later_times
+from dew.nn.backbones.looping import refined_point, residual_reads, slot_values
+from dew.nn.pass_rules import MemoryBank, TimedStep, bank_point, initial_bank, later_times
 from dew.nn.precision import at_least_fp32
 from dew.nn.protocols import REFINEMENT
 from dew.objectives.base import Ratio, Step, stream, training_rngs
@@ -154,7 +154,8 @@ class Ends(NamedTuple):
     """A walk's ends as a forward sows them (`REFINEMENT`): the block's input `anchor` (`[B, S, D]`), and the
     first pass's offsets `first` (X) and the last estimate's `last` (Y), each `[blocks, B, S, D]`; and the
     query's estimate G at the walk's point (`[blocks, B, S, D]`, trainable) where the forward asked it at the
-    documents' times (`query_at`), else None."""
+    documents' times (`query_at`), else None. Under memory lanes, the lanes and the total each bank left
+    pending (`MemoryBank.pending`) beside its last estimate, its midpoint and each exit's estimate."""
 
     anchor: jax.Array
     first: jax.Array
@@ -168,6 +169,9 @@ class Ends(NamedTuple):
     lanes_mid: jax.Array | None = None
     lanes_history: jax.Array | None = None
     mid_time: jax.Array | None = None
+    pending_last: jax.Array | None = None
+    pending_mid: jax.Array | None = None
+    pending_history: jax.Array | None = None
 
 
 @runtime_checkable
@@ -224,7 +228,9 @@ def walks(sown: Variables) -> dict[str, Ends]:
                 estimates=detached("estimates"), mid=detached("mid"),
                 mid_step=detached("mid_step"), total_passes=detached("total_passes"),
                 lanes_last=detached("lanes_last"), lanes_mid=detached("lanes_mid"),
-                lanes_history=detached("lanes_history"), mid_time=detached("mid_time"))
+                lanes_history=detached("lanes_history"), mid_time=detached("mid_time"),
+                pending_last=detached("pending_last"), pending_mid=detached("pending_mid"),
+                pending_history=detached("pending_history"))
             return
         for name, child in node.items():
             if isinstance(child, Mapping):
@@ -382,9 +388,9 @@ def _chosen_endpoint(chosen: jax.Array, owned: jax.Array, walk: Ends, first: Fie
         raise ValueError("the best refinement target needs each pass's estimate")
     history: FieldPoint = walk.estimates
     if isinstance(end, MemoryBank):
-        if walk.lanes_history is None:
-            raise ValueError("selecting a pass's memory needs the lanes recorded at each exit")
-        history = MemoryBank(walk.estimates, walk.lanes_history)
+        if walk.lanes_history is None or walk.pending_history is None:
+            raise ValueError("selecting a pass's memory needs its lanes and pending total at each exit")
+        history = MemoryBank(walk.estimates, walk.lanes_history, walk.pending_history)
     index = jnp.where(owned >= 0, chosen, len(walk.estimates))
 
     def select(i, current):
@@ -414,9 +420,10 @@ def _shortcut(walk: Ends, first: FieldPoint, target: FieldPoint, at: jax.Array, 
     point = select(bank_point(first), middle, bank_point(target))
     query_input: FieldPoint = point
     if isinstance(first, MemoryBank) and isinstance(target, MemoryBank):
-        if walk.lanes_mid is None:
-            raise ValueError("a shortcut walk with memory needs its midpoint lanes")
-        query_input = MemoryBank(point, select(first.lanes, walk.lanes_mid, target.lanes))
+        if walk.lanes_mid is None or walk.pending_mid is None:
+            raise ValueError("a shortcut walk with memory needs its midpoint lanes and pending total")
+        query_input = MemoryBank(point, select(first.lanes, walk.lanes_mid, target.lanes),
+                                 select(first.pending, walk.pending_mid, target.pending))
     return query_input, when, jnp.where(_over(before, middle), middle, bank_point(target))
 
 
@@ -463,8 +470,10 @@ def refinement_sums(query: Query | None, ends: Mapping[str, Ends], step: Step, *
             reads = residual_reads(site_model.loop) if isinstance(site_model, _LoopSite) else None
             if reads is None:
                 raise ValueError(f"a memory trajectory at {site!r} needs its residual-read site")
+            if walk.pending_last is None:
+                raise ValueError(f"a memory trajectory at {site!r} needs its last pass's pending total")
             first = initial_bank(reads, walk.first, walk.lanes_last.dtype)
-            end = MemoryBank(walk.last, walk.lanes_last)
+            end = MemoryBank(walk.last, walk.lanes_last, walk.pending_last)
         if term is not None and (continued := term.continued(site_model)):
             loop = site_model.loop if isinstance(site_model, _LoopSite) else None
             assert query is not None and loop is not None and walk.total_passes is not None
@@ -537,7 +546,7 @@ def estimate(applied: jax.Array | tuple, at: MemoryBank) -> MemoryBank: ...
 def estimate(applied: jax.Array | tuple, at: FieldPoint) -> FieldPoint:
     """Keep a query's complete state for teacher continuation, and validate its offset and lane geometry."""
     if isinstance(applied, MemoryBank) and isinstance(at, MemoryBank):
-        if applied.lanes.shape == at.lanes.shape and applied.point.shape == at.point.shape:
+        if all(jnp.shape(made) == jnp.shape(given) for made, given in zip(applied, at, strict=True)):
             return applied
     elif isinstance(applied, jax.Array) and isinstance(at, jax.Array) and applied.shape == at.shape:
         return applied

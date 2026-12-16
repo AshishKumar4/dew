@@ -154,8 +154,9 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     forward differentiated them under the weights).
     The objective is the one such a loop trains under: its prediction and its refinement term, whose query
     at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
-    them), where the walk alone reads those at its backpropagated passes' times; its memory lanes' update
-    rows train at the knots a backpropagated pass writes and a later one reads, some of each table's."""
+    them), where the walk alone reads those at its backpropagated passes' times; each row of its memory's
+    update tables, a knot's, trains where an evaluation that reads the memory applies its update there (a
+    pass, the query), none at a step's length (row 17067)."""
     from flax.traverse_util import flatten_dict
     from jax.sharding import NamedSharding, PartitionSpec as P
 

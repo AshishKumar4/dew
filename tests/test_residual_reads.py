@@ -195,7 +195,7 @@ def test_a_residual_read_loop_of_one_pass_is_its_decoder_whatever_its_reads():
     np.testing.assert_array_equal(fixed["lanes_mid"][0], fixed["lanes_history"][0][1])
     np.testing.assert_array_equal(end["mid"][0], middle["last"][0])
     np.testing.assert_array_equal(end["lanes_mid"][0], middle["lanes_last"][0])
-    start = MemoryBank(end["mid"][0], end["lanes_mid"][0])
+    start = MemoryBank(end["mid"][0], end["lanes_mid"][0], end["pending_mid"][0])
 
     def query(step):
         updated = many.apply(moved, end["anchor"][0], start, TimedStep(0.5, step), tokens, method="refined")
@@ -233,7 +233,7 @@ def test_a_multi_stream_decoders_reads_weigh_each_rows_streams_at_its_own_time()
     anchor = jnp.asarray(walk["anchor"][0])
     assert anchor.shape == (*tokens.shape, streams.hc_mult, looped.emb_features)
     assert jnp.shape(logits) == (*tokens.shape, VOCAB) and np.isfinite(np.asarray(logits)).all()
-    start = MemoryBank(walk["last"][0], walk["lanes_last"][0])
+    start = MemoryBank(walk["last"][0], walk["lanes_last"][0], walk["pending_last"][0])
 
     def query(tau) -> MemoryBank:
         updated = looped.apply(variables, anchor, start, tau, tokens, method="refined")
@@ -357,11 +357,11 @@ def test_a_one_lane_memory_is_a_gated_running_mean():
     parameters alone."""
     from dew.nn.pass_rules import CrossPassMemory
 
-    memory = CrossPassMemory(rows=1, lanes=1, features=64)
+    memory = CrossPassMemory(rows=1, update_rows=1, lanes=1, features=64)
     lanes = jnp.asarray(np.random.default_rng(0).standard_normal((1, 2, 8, 64)), jnp.float32)
     weights = jnp.ones((2, 8, 1), jnp.float32)
     variables = memory.init(jax.random.key(0), lanes, weights, method=CrossPassMemory.read)
-    assert set(variables["params"]) == {"q_beta_0", "beta_bias_0"}
+    assert set(variables["params"]) == {"q_beta_0", "update_rate_0"}
     read = memory.apply(variables, lanes, weights, method=CrossPassMemory.read)
     np.testing.assert_array_equal(read, lanes[0])
     # Its rate at its drawn parameters is a half, so a lane at the total keeps every bit.

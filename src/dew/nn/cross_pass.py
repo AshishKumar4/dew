@@ -81,8 +81,9 @@ class CrossPass:
     """Whether each site's message query holds a gain (`AttentionResiduals.gained`; Inkling 2's none)."""
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
     """Lanes of a memory of every pass before the last (`pass_rules.CrossPassMemory`, the loop's
-    `loop_memory`): seeded with the first pass's output summary, each lane moved toward each later pass's at
-    its learned rate, and read into one more slot of the bank after the blocks' summaries; zero for none."""
+    `loop_memory`): from zero, each later pass moves each lane toward the output summary of the pass before
+    at its learned rate, at its own clock, and reads them into one more slot of the bank after the blocks'
+    summaries; zero for none."""
     read_at: TimeReads | None = dataclasses.field(default=None, repr=False, metadata={ADDED: True})
     """The passes' clock (`clock`): a pass's time τ, 0 at its first two and `1 - 2^-(p - 1)` at pass p after
     them, toward 1 whatever the count (`pass_rules.halving_time`), weighed over `knots`
@@ -165,7 +166,7 @@ def message_modules(model, features: int, norm_eps: float) -> None:
             emb_features=features, norm_eps=norm_eps, sources=blocks + 1, rows=spec.rows,
             anchored=(*(0.0,) * blocks, 1.0), scaled=True, name='loop_core_read')
     if spec.memory_lanes:
-        model.loop_memory = CrossPassMemory(spec.rows, spec.memory_lanes, features, norm_eps,
+        model.loop_memory = CrossPassMemory(spec.rows, spec.rows, spec.memory_lanes, features, norm_eps,
                                             name='loop_memory')
 
 
@@ -174,17 +175,19 @@ def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
     """One pass of a loop passing messages over its block `span` from its input `x`, the block a message
     block at a time (`CrossPass.blocks`, `stack(x, block, read)`), every layer reading the bank the pass
     before left (None in a first pass; under `memory_lanes` its summaries and the memory's read, one slot
-    more), each block's residual summary (`residual_summary`) banked on axis 2 `[B, S, blocks, D]`. Its
-    output read once more as it leaves the block (`core_read`), and the memory moved toward the output's
-    summary at the pass's clock (`clock`, a first pass's at its first row), seeded with it by a first pass.
-    Its output, and the bank it leaves: the summaries, a `MemoryBank` of them and the lanes under
-    `memory_lanes`."""
+    more), each block's residual summary (`residual_summary`) banked on axis 2 `[B, S, blocks, D]`; the
+    memory moved toward the summary the pass before left pending at this pass's clock (`clock`, a first
+    pass's at its first row) before the pass reads it. Its output read once more as it leaves the block
+    (`core_read`). Its output, and the bank it leaves: the summaries, a `MemoryBank` of them, the lanes
+    and its output's summary pending under `memory_lanes` (a first pass's lanes at zero)."""
     spec = module.loop.messages
     at = _CLOCK.get()
     at = spec.clock(0) if at is None else at
-    read = bank
+    read, lanes = bank, None
     if isinstance(bank, MemoryBank):
-        held = module.loop_memory.read(bank.lanes, at)
+        # The update the pass before wrote, at this pass's clock: none is computed that no pass reads.
+        lanes = module.loop_memory.update(bank.lanes, bank.pending[0], at)
+        held = module.loop_memory.read(lanes, at)
         read = jnp.concatenate([bank.point, held.astype(bank.point.dtype)[:, :, None]], axis=2)
     summaries, entered = [], x
     for block in spec.blocks(*span):
@@ -196,13 +199,13 @@ def message_pass(module, x, bank, span: tuple[int, int], stack: Callable
         x = module.residual_moved(x, module.loop_core_read(sources, at))
     if not spec.memory_lanes:
         return x, point
-    if isinstance(bank, MemoryBank):
-        return x, MemoryBank(point, module.loop_memory.update(bank.lanes, summaries[-1], at))
-    lanes = jnp.broadcast_to(summaries[-1], (spec.memory_lanes, *summaries[-1].shape))
-    if module.is_initializing():
-        # Its memory's parameters drawn whatever count of passes a model is first drawn at.
-        module.loop_memory.read(lanes, at)
-    return x, MemoryBank(point, lanes)
+    pending = summaries[-1][None]
+    if lanes is None:
+        lanes = jnp.broadcast_to(jnp.zeros_like(pending), (spec.memory_lanes, *pending.shape[1:]))
+        if module.is_initializing():
+            # Its memory's parameters drawn whatever count of passes a model is first drawn at.
+            module.loop_memory.read(lanes, at)
+    return x, MemoryBank(point, lanes, pending)
 
 
 class CrossPassMerge(nn.Module):
