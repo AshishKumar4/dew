@@ -592,18 +592,18 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         ided = _ids_registers(family, part, ids) + (family.row_registers(held, jnp.int32) if ids else 0)
         # Its hook's parameters a part's (`attention_mosaic_dkv._placed_step`, `attention_mosaic_dq`'s): a
         # key's and a query's vectors along its rows or its part's columns, a key's slopes summed in its rows.
-        hooked, vectors = (_hook_live(family, held, part, params, grads="queries") if dq else
-                           _hook_live(family, part, held, params, grads="keys", keys_first=True))
+        hook_tiles, vectors = (_hook_live(family, held, part, params, grads="queries") if dq else
+                               _hook_live(family, part, held, params, grads="keys", keys_first=True))
         # A dQ step under a hook's parameters holds its parts' scores, cotangents and slope products to its
         # end, the walked tile's every column (ptxas's schedule of its unrolled parts; nvdisasm's live
         # ranges: a width-128 ALiBi walk held 138 registers at 32 keys a step, 248 and 40 bytes spilled at
         # 96, where its parts' count put both near 80); a dK/dV step its key slopes' products likewise (a
         # width-64 key bias's 96-query step spilled 128 bytes at 168 registers, its count 85).
         keyed = any(kind is Kind.KEY for kind, _ in params)
-        hooked += ([(held, block_k, jnp.float32)] * 3 if dq and params else
-                   [(held, block_q, jnp.float32)] * 2 if not dq and keyed else [])
-        return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hooked) + ided
-                + vectors)
+        hook_tiles += ([(held, block_k, jnp.float32)] * 3 if dq and params else
+                       [(held, block_q, jnp.float32)] * 2 if not dq and keyed else [])
+        return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hook_tiles)
+                + ided + vectors)
     logits = (block_q, block_k, jnp.float32)
     held, vectors = _hook_live(family, block_q, block_k, params, grads="queries" if dq else "keys")
     ided = _ids_registers(family, block_k, ids) + (family.row_registers(block_q, jnp.int32) if ids else 0)

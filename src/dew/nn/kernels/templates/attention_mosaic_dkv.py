@@ -908,8 +908,9 @@ def narrower(first: BackwardTiles | None, walked: tuple[int, ...], steps: tuple[
     own, widest first (`MosaicBackward.walked`'s search for walks their registers hold); none without one."""
     if first is None:
         return []
-    return [dataclasses.replace(first, block_k=w, dkv_blocks=(s, first.dkv_blocks[1]))
-            for w in walked if w <= first.block_k for s in steps if s <= first.dkv_blocks[0]]
+    dkv = first.dkv
+    return [dataclasses.replace(first, block_k=w, dkv_blocks=(s, dkv.block_k))
+            for w in walked if w <= first.block_k for s in steps if s <= dkv.block_q]
 
 
 def key_copies(family: mosaic.Family, consumers: int) -> int:
