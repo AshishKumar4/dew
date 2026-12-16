@@ -150,13 +150,11 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     from dew.mesh import DEFAULT_RULES
     from dew.nn.sharding import boxed, boxed_axes, placing
     from dew.objectives.base import Step
-    from dew.objectives.lm import IndexerTraining, LMObjective
+    from dew.objectives.lm import LMObjective
     from dew.training import Layout, MeshSpec
 
     model = frontier(1, 1, 1)
-    # Its indexers trained as a run trains them past their warm-up, by their selections' own loss.
-    objective = LMObjective(model, SEQ, indexer=IndexerTraining("sparse"))
-    batch = token_rows(VOCAB, ROWS, SEQ + 1)
+    objective, batch = LMObjective(model, SEQ), token_rows(VOCAB, ROWS, SEQ + 1)
     drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
     mesh = MeshSpec(fsdp=8).build()
     whole = NamedSharding(mesh, P())
@@ -171,7 +169,10 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
           placing(Layout(min_shard=1))):
         gradients = flatten_dict(jax.device_get(jax.jit(jax.grad(loss))(variables["params"])))
     # Each leaf by its name below its layer, counted over the layers holding it.
-    unmoved = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items() if not np.any(leaf))
+    # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
+    # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
+    unmoved = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
+                                  if not np.any(leaf) and "indexer" not in path)
     infinite = collections.Counter("/".join(path[1:]) for path, leaf in gradients.items()
                                    if not np.isfinite(leaf).all())
     assert any(path[-1] == "pass_delta" for path in gradients), sorted(gradients)

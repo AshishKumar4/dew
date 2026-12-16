@@ -71,7 +71,7 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.activations import logistic, silu
 from dew.nn.dense import Dense
-from dew.nn.joined import concatenated_dense, concatenates, mapped_with
+from dew.nn.joined import concatenated_dense, concatenates
 
 from .flops import projection_flops
 from .norms import Injected, RMSNorm
@@ -447,21 +447,11 @@ class GatedResidual(nn.Module):
             down, injected = down_proj(normed), inject_proj(normed)
         up_proj, gates = dense(hc * width, name='input_mix_weight_up'), silu(down / hc)
         # Its read as stated, which the algebra pass writes as one product of the up projection whose
-        # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`): where the projection
-        # runs on each device's rows, the read runs beside it there (`joined.mapped_with`).
-        gated = functools.partial(_gated_read, hc)
-        read = mapped_with(up_proj, gates, gated, normed)
-        if read is None:
-            read = gated(up_proj(gates), normed)
+        # epilogue reads the streams in place (`fusion._narrowed`, `wide.Narrowed`), on each device's rows.
+        weights = logistic(up_proj(gates))
+        read = jnp.mean(weights.reshape(streams.shape) * normed.reshape(streams.shape), axis=2)
         return GatedRead(read, None if injected is None else 2 * logistic(injected / hc),
                          summed.reshape(streams.shape))
-
-
-def _gated_read(hc: int, up: jax.Array, normed: jax.Array) -> jax.Array:
-    """A gated site's read: each of its `hc` streams' normed rows `[..., hc * D]` gated by the logistic of its
-    columns of the up projection `up`, their mean over the streams `[..., D]`."""
-    streams = (*up.shape[:-1], hc, up.shape[-1] // hc)
-    return jnp.mean(logistic(up).reshape(streams) * normed.reshape(streams), axis=-2)
 
 
 def gated_write(streams, injection, output):
