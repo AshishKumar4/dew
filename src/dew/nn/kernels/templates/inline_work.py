@@ -47,8 +47,9 @@ _INTEGER = frozenset({
     "arith.addi", "arith.subi", "arith.divui", "arith.divsi", "arith.remui", "arith.remsi", "arith.andi",
     "arith.ori", "arith.xori", "arith.shli", "arith.shrui", "arith.shrsi", "arith.minsi", "arith.maxsi",
     "arith.minui", "arith.maxui", "arith.cmpi", "arith.ceildivsi", "arith.floordivsi"})
-"""Elementwise integer operations, on the integer units where they compute a vector's lanes; a scalar's (an
-index, an address) is free, as `emission` takes a kernel's scalar index arithmetic."""
+"""Elementwise integer operations, on the integer units where they compute a vector's lanes or a scalar its
+lanes' data decides (`_Lanes.lane_data`: a shuffle's sums); an index's or an address's is free, as `emission`
+takes a kernel's scalar index arithmetic."""
 
 _SPECIAL = frozenset({"math.exp", "math.exp2", "math.log", "math.log2", "math.log1p", "math.tanh",
                       "math.rsqrt", "math.sqrt", "math.sin", "math.cos", "math.erf"})
@@ -535,10 +536,13 @@ class _Lanes:
         if typed is None:
             raise Uncounted(f"{name}, of no result")
         elements = _elements(typed) * issued
+        # A scalar's integer arithmetic computes where data its lanes hold decides it (a shuffle's sums, a
+        # load's ranks); an index's or an address's, its lanes' place and uniform terms decide, is free.
+        computes = isinstance(typed, ir.VectorType) or self.lane_data(op)
         if name == "arith.select":
             if _is_float(typed):
                 return Work(operations=elements)
-            return Work(integer_operations=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_operations=elements) if computes else Work()
         if name in _FLOAT:
             return Work(operations=elements)
         if name in _SPECIAL:
@@ -546,10 +550,18 @@ class _Lanes:
         if name in _CONVERSIONS:
             return Work(conversions=elements)
         if name == "arith.muli":
-            return Work(integer_multiply_adds=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_multiply_adds=elements) if computes else Work()
         if name in _INTEGER:
-            return Work(integer_operations=elements) if isinstance(typed, ir.VectorType) else Work()
+            return Work(integer_operations=elements) if computes else Work()
         raise Uncounted(f"no rule counts {name}")
+
+    def lane_data(self, op) -> bool:
+        """Whether `op` computes on data its lanes hold apart: an operand that varies between lanes, and a
+        result neither its lanes' place decides (`values`) nor an address up to a uniform term
+        (`relative`)."""
+        return (any(operand in self.varying for operand in op.operands)
+                and all(self.values.get(result) is None and result not in self.relative
+                        for result in op.results))
 
 
 # A correctly rounded division (`div.rn.f32`, `inline_forms.quotients`) one float operation, as `emission`

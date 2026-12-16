@@ -115,9 +115,9 @@ def test_inline_ptx_counts_by_its_instructions_and_an_unknown_one_is_unpriced():
 
 def test_a_warps_hardware_reduction_issues_once_where_a_butterfly_shuffles_at_each_step():
     """A warp's sum through its hardware reduction (`utils.redux`, `redux.sync`) issues one instruction on
-    every lane of its warps, as a shuffle does; the butterfly it replaces (`utils.warp_tree_reduce`) shuffles
-    at each of its five steps (row 17107: a top-k mask fell back to the butterfly where no rule priced
-    `redux.sync`, its registers past a Blackwell's budget)."""
+    every lane of its warps; the butterfly it replaces (`utils.warp_tree_reduce`) a shuffle and an add at each
+    of its five steps, the add on data its lanes hold (row 17107: a top-k mask fell back to the butterfly
+    where no rule priced `redux.sync`, its registers past a Blackwell's budget)."""
     def summed(reduce):
         def body(ctx, ref):
             del ctx, ref
@@ -129,8 +129,9 @@ def test_a_warps_hardware_reduction_issues_once_where_a_butterfly_shuffles_at_ea
         return mgpu_utils.redux(value, mask, mgpu_utils.ReductionKind.ADD)
 
     assert _counted(summed(hardware)) == Work(shuffles=128)
+    # Each step a shuffle and the add combining its lanes' sums, which data decides.
     assert _counted(summed(lambda value: mgpu_utils.warp_tree_reduce(value, arith.addi, 32))) == Work(
-        shuffles=5 * 128)
+        shuffles=5 * 128, integer_operations=5 * 128)
 
 
 def test_a_warps_tensor_core_product_counts_its_operations_in_its_mode():
