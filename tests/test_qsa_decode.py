@@ -1,0 +1,137 @@
+"""A QSA layer's decode over the windows its cache keeps (`dew.nn.qsa.cached_windows`, row 17287): each step
+keeps the keys a selection over its whole cache keeps, and a decoder and a server draw through it on par with
+their full forwards."""
+import jax
+import jax.numpy as jnp
+import numpy as np
+from model_support import allocated_cache, attending, initialized
+from serving_support import Served, assert_served_as_exact
+from test_causal_transformer import decoded_against_full, tiny as decoder
+
+from dew.inference import TextGeneration
+from dew.nn import programs
+from dew.nn.qsa import QSA, QSAIndexer, cached_windows, decode_slots, document_starts, qsa_selection
+from dew.registry import mixers
+
+QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4, "indexer_compress_ratio": 2}
+"""A layer keeping two windows of two keys and its unfinished prefix: it discards a document's keys from six
+on."""
+
+SEEDS = {"qsa cached decode": 16, "served qsa": 16}
+"""Check 1's declared seeds for each site of the file."""
+
+CALLS = (
+    # A prefill of each row's first keys: row 0 one document, row 1 a second document from slot 7, row 2 a
+    # short one.
+    {0: [(slot, 1) for slot in range(10)], 1: [(slot, 1 + (slot >= 7)) for slot in range(10)],
+     2: [(slot, 1) for slot in range(5)]},
+    *({0: [(slot, 1)], 1: [(slot, 2)], **({2: [(slot - 5, 1)]} if slot < 14 else {})}
+      for slot in range(10, 22)),
+    # Row 0 rewound to slot 14, its later keys drawn anew; row 2 taken by a request of two documents over
+    # its earlier request's windows, its first prefilled alone.
+    {0: [(14, 1)], 1: [(22, 2)], 2: [(slot, 1 + (slot >= 3)) for slot in range(6)]},
+    *({0: [(slot - 8, 1)], 1: [(slot, 2)], 2: [(slot - 17, 2)]} for slot in range(23, 40)),
+)
+"""The writes of each call to a cache of three rows: each row's `(slot, document)` per token, a row absent
+from a call taking none (its slots -1)."""
+
+
+def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps():
+    """A cache's windows written as each call's keys close them (`cached_windows`), over `CALLS`: a long
+    document, one opening mid-row off the windows' parity, a short one, a draw rewound and drawn anew, and a
+    row's later request read over its earlier one's windows (none of which a step reads): each decode step's
+    kept keys (`decode_slots`), in slot order and no more than its budget and prefix, are exactly the keys
+    `qsa_selection` keeps over the whole cache's visible keys, its turn of each window at its first slot
+    alike."""
+    spec, capacity, rows = QSA(2, 16, 4, 2), 48, 3
+    indexer = QSAIndexer(spec, dtype=jnp.float32)
+    windows = capacity // spec.indexer_compress_ratio
+    rng = np.random.default_rng(17287)
+
+    def turn(blocks, first):
+        # Any turn of a window by its first slot: one a wrong first slot changes.
+        return blocks * (1 + 0.01 * first[..., None]).astype(blocks.dtype)
+
+    def written(module, blocks, firsts, keys, documents, slots):
+        starts = document_starts(documents)
+        at = jnp.take_along_axis(starts, jnp.maximum(slots, 0), axis=1)
+        return cached_windows(spec, blocks, firsts, keys, slots, at, turn, module)
+
+    def stepped(module, blocks, firsts, keys, documents, place, query):
+        start = jnp.take_along_axis(document_starts(documents), jnp.maximum(place, 0)[:, None], axis=1)[:, 0]
+        kept, count = decode_slots(spec, query, blocks, firsts, start, place, module)
+        own = jnp.take_along_axis(documents, jnp.maximum(place, 0)[:, None], axis=1)
+        visible = (jnp.arange(capacity)[None] <= place[:, None]) & (documents == own)
+        return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[:, 0]
+
+    variables = indexer.init(jax.random.key(0), jnp.zeros((rows, 1, 8), jnp.float32),
+                             method=lambda module, x: module.pooled(module(x)[1]))
+    write = jax.jit(lambda *args: indexer.apply(variables, *args, method=written))
+    step = jax.jit(lambda *args: indexer.apply(variables, *args, method=stepped))
+    blocks, firsts = jnp.zeros((rows, windows, 16), jnp.float32), jnp.full((rows, windows), -1, jnp.int32)
+    keys, documents = np.zeros((rows, capacity, 16), np.float32), np.zeros((rows, capacity), np.int32)
+    checked = 0
+    for call in CALLS:
+        width = max(len(tokens) for tokens in call.values())
+        slots = np.full((rows, width), -1, np.int32)
+        for row, tokens in call.items():
+            for column, (slot, document) in enumerate(tokens):
+                slots[row, column], documents[row, slot] = slot, document
+                keys[row, slot] = rng.normal(size=16)
+        blocks, firsts = write(blocks, firsts, jnp.asarray(keys), jnp.asarray(documents), jnp.asarray(slots))
+        if width > 1:
+            continue
+        query = jnp.asarray(rng.normal(size=(rows, 1, 2, 16)), jnp.float32)
+        kept, count, selected = step(blocks, firsts, jnp.asarray(keys), jnp.asarray(documents),
+                                     jnp.asarray(slots[:, 0]), query)
+        for row in call:
+            mine = np.asarray(kept[row, :count[row]])
+            assert count[row] <= spec.indexer_budget + spec.indexer_compress_ratio - 1
+            assert (np.diff(mine) > 0).all(), mine
+            np.testing.assert_array_equal(mine, np.flatnonzero(selected[row]),
+                                          err_msg=f"row {row} at {call[row]}")
+            checked += 1
+    assert checked == 12 * 2 + 4 + 17 * 3
+
+
+@attending("reference")
+def test_a_qsa_decoder_decodes_on_par_with_its_full_passes():
+    """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
+    thirteen more, its steps reading only the keys they keep (`_gathered`): on par with its full passes at
+    each width (check 1, `decoded_against_full`), each discarding a window from six keys on."""
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
+    decoded_against_full(model, 3, "qsa cached decode", SEEDS["qsa cached decode"], length=16, batch=4)
+
+
+@attending("reference")
+def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward():
+    """A server of four rows over a QSA decoder, its prompts prefilled in a forward of their own (QSA takes no
+    mixed step) narrower than its rows, its rows' windows kept in its cache as their prompts and draws close
+    them: every request draws what it draws alone, its likelihoods on par with a full forward (check 1,
+    `assert_served_as_exact`)."""
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=64)
+    task = TextGeneration(model, initialized(model))
+    assert_served_as_exact(task, (Served(7), Served(5), Served(9)), "served qsa",
+                           serving={"slots": 4, "capacity": 64}, seeds=(SEEDS["served qsa"],) * 2, budget=8)
+
+
+def test_a_qsa_decode_step_reads_no_product_over_its_caches_capacity():
+    """A QSA decoder's cached step over 96 slots (48 windows, of which a query keeps two and its prefix):
+    its indexer scores the cache's windows and its attention the five keys it keeps, so no product of its
+    program reads the cache's 96 keys (where its selection scored every slot and its attention read them
+    all)."""
+    capacity = 96
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity)
+    ids = jnp.zeros((2, 1), jnp.int32)
+    params = jax.eval_shape(model.init, jax.random.key(0), ids)
+    cache = jax.eval_shape(lambda p: allocated_cache(model, p, 2), params)
+
+    def step(params, cache, ids):
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])
+
+    traced = jax.make_jaxpr(step)(params, cache, ids)
+    products = [tuple(var.aval.shape) for eq in programs.equations(traced.jaxpr)
+                if eq.primitive is jax.lax.dot_general_p for var in eq.invars]
+    assert products and not [shape for shape in products if capacity in shape], products
+    budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
+    assert [shape for shape in products if budget in shape], products
