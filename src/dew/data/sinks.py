@@ -20,7 +20,7 @@ import pyarrow.fs as pafs
 
 from dew._records import JSON
 from dew.batch import Batch
-from dew.data.dataset import Closeable
+from dew.data.dataset import closed
 from dew.data.sources.base import Source
 from dew.data.sources.codec import Value, encode
 from dew.data.sources.files import Format, _arrow_filesystem, declared_format
@@ -328,5 +328,4 @@ def export(
                              certified={"count_rules": [list(rule) for rule in sorted(rules, key=repr)],
                                         "partitioning": None if partitioning is None else list(partitioning)})
     finally:
-        if isinstance(rows, Closeable):
-            rows.close()
+        closed(rows)

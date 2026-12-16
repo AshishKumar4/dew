@@ -11,7 +11,6 @@ import numpy as np
 from dew import _position
 from dew.batch import VALID_ROWS, Batch
 from dew.data.dataset import (
-    Closeable,
     Cursored,
     DataPartition,
     FilledBatch,
@@ -26,6 +25,7 @@ from dew.data.dataset import (
     _global_position,
     _joined,
     _place,
+    closed,
     records_through,
     rows_of,
     take_batch,
@@ -175,7 +175,7 @@ class RampedStream(Forwarding, Cursored):
         (`DataPartition.ramp`): where it deals from elsewhere, or `again`, at its start."""
         if self._opened is None or (origin == self._dealt and not again):
             return
-        self._source.close()
+        closed(self._source)
         self._source, self._dealt = self._opened(origin), origin
 
     def _elastic_state(self) -> bytes:
@@ -299,8 +299,7 @@ def ramped(dataset: Loader, ramp: Ramp) -> Loader:
             if isinstance(state, bytes) and (_position.decode(state) is not None or elastic):
                 return RampedStream(stream, stages, partition, tail=dataset.tail,
                                     order_records=dataset.order_records, elastic=elastic, opened=opened)
-        if isinstance(stream, Closeable):
-            stream.close()
+        closed(stream)
         raise TypeError(
             f"a batch ramp cuts the step out of a global record order, and "
             f"{type(stream).__name__} hands over batches it has cut itself; ramp "
