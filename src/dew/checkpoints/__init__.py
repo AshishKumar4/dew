@@ -2169,10 +2169,16 @@ class Checkpoints:
         typed, template = template, None if template is None else _stored_template(template, metadata)
         frozen = (snapshot.custom_metadata or {}).get('frozen') or {}
         held: dict[str, dict] | None = None
+        renames: dict[tuple[str, ...], dict[str, str]] = {}
         if template is None:
             restored = self._host_restored(step, snapshot, metadata, local=from_local)
         else:
+            # Each leaf an earlier Dew wrote under another name asked, placed, read and decoded under the name
+            # the step holds it by (an average's byte planes among them), the whole read handed back under the
+            # template's names once (row 17119).
             state_tree = _state_tree(template, stored)
+            renames = legacy_renames(state_tree, metadata)
+            state_tree = rekeyed(state_tree, renames)
             held = _held_apart(state_tree, frozen)
             recovery = self._recovering(step) if from_local else None
             placement = (snapshot.custom_metadata or {}).get("placement", {})
@@ -2198,12 +2204,8 @@ class Checkpoints:
                     # partial_restore: a key the checkpoint holds and the template
                     # does not is skipped instead of refused. A template asking for
                     # stored collections alone asks the step for nothing.
-                    # Each leaf an earlier Dew wrote under another name asked under that one, and read
-                    # back under the template's (row 17119).
-                    renames = legacy_renames(state_tree, metadata)
-                    restored = {} if not state_tree else rekeyed(self._restored(
-                        step, rekeyed(state_tree, renames), rekeyed(restore_args, renames), local=from_local),
-                        inverse(renames))
+                    restored = {} if not state_tree else self._restored(step, state_tree, restore_args,
+                                                                         local=from_local)
                 except (TypeError, ValueError) as mismatch:
                     if mapping:
                         raise ValueError(
@@ -2232,7 +2234,7 @@ class Checkpoints:
             for path, wanted in targets.items():
                 restored = _with(restored, path, self._averages(step, metadata, restored, path, wanted,
                                                                 deltas[path], local=from_local))
-        restored = self._with_frozen(dict(restored), frozen, held)
+        restored = rekeyed(self._with_frozen(dict(restored), frozen, held), inverse(renames))
         table = None if mapping else restored.pop('position', None)
         saved = None if table is None or share is None else read_position(table, where, share)
         if typed is not None:

@@ -122,10 +122,15 @@ class CrossPass:
     def memory_mixed(self, steps: int) -> tuple[int, ...]:
         """The clock's rows (`rows`) some later pass of a loop of `steps` updates its memory at with lanes a
         pass moved (`CrossPassMemory.mixed`): those a pass from the second later one on weighs (`clock`), the
-        first later pass's update reading the zero lanes the first pass leaves (row 17116)."""
-        with jax.ensure_compile_time_eval():
-            weighed = [np.asarray(self.clock(step)) > 0 for step in range(2, steps)]
-        return tuple(int(row) for row in np.flatnonzero(np.any(weighed, axis=0))) if weighed else ()
+        first later pass's update reading the zero lanes the first pass leaves (row 17116). Found on the host
+        from the static count, running no array program where a module sets up (an abstract or compile-only
+        trace's alike): the knots around each pass's time on the knots' grid, the clock's float32 product
+        (`knot_weights`), one knot where it lands on one."""
+        if self.read_at is None:
+            return (0,) if steps > 2 else ()
+        spacing = np.float32(self.read_at.knots - 1)
+        at = [float(np.float32(halving_time(step)) * spacing) for step in range(2, steps)]
+        return tuple(sorted({knot for place in at for knot in (math.floor(place), math.ceil(place))}))
 
     def merge_flops(self, lengths, width: int, blocks: int, *, trained: bool = False) -> float:
         """One merge's work (`CrossPassMerge`) over `lengths` tokens of `width` and `blocks` summaries: its

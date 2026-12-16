@@ -490,17 +490,20 @@ def test_a_loop_memorys_every_table_trains(case):
     assert not still, still
 
 
+@pytest.mark.parametrize("held", ["a mapping", "a train state"])
 @pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
-def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written):
+def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written, held):
     """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
     run writes them (`update_rate_<k>`, `update_mix_<k>_<lane>`) or as a Dew wrote them while the update took
     the writing pass's row (`beta_bias_<row>`, `mix_bias_<row>_<lane>`: a shortcut's knot `k` at its iterative
     row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
     the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
-    the template no longer named)."""
+    the template no longer named). A train state's average of them too, which a save writes as byte planes of
+    its difference from the weights, read and decoded under the names the step holds them by."""
     import optax
 
     from dew.checkpoints import Checkpoints
+    from dew.state import TrainState
 
     rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
     looped = decoder(Loop(3, step_norm=False, rule=rule))
@@ -509,6 +512,12 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
     state = {"params": params, "opt_state": moments}
+    if held == "a train state":
+        zero = jnp.zeros((), jnp.int32)
+        average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
+        state = TrainState(step=zero, microstep=zero, updates=zero, variables={"params": params},
+                           opt_state=moments, ema=average, key=jax.random.key(0), scale=None,
+                           window_size=jnp.ones((), jnp.int32))
 
     def earlier(node):
         # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
@@ -527,14 +536,25 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
         if isinstance(node, tuple):
             children = [earlier(child) for child in node]
             return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+        if isinstance(node, TrainState):
+            return node.replace(variables=earlier(node.variables), opt_state=earlier(node.opt_state),
+                                ema=earlier(node.ema))
         return node
 
+    def trees(state):
+        # What a resume reads of the tables: the weights and the moments, and a train state's average.
+        if isinstance(state, Mapping):
+            return state
+        return {"variables": state.variables, "opt_state": state.opt_state, "ema": state.ema}
+
+    template = (jax.tree.map(jnp.zeros_like, state) if held == "a mapping" else jax.tree.map(
+        lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state))
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
         checkpoints.save(1, state if written == "as a run writes it" else earlier(state))
         checkpoints.wait()
-        restored, _ = checkpoints.restore(jax.tree.map(jnp.zeros_like, state))
-    for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(state), jax.tree.leaves(restored),
-                                 strict=True):
+        restored, _ = checkpoints.restore(template)
+    for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
+                                 jax.tree.leaves(trees(restored)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
 
 

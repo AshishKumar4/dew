@@ -661,6 +661,24 @@ def test_a_decoder_drawn_at_one_pass_holds_every_merge_a_later_pass_reads():
     assert np.all(np.isfinite(np.asarray(thrice.apply({"params": params}, ids))))
 
 
+@pytest.mark.parametrize("knots", [2, 3, 5, 8])
+def test_a_message_clocks_memory_rows_are_those_its_traced_clock_weighs_found_with_no_transfer(knots):
+    """The rows a messaged loop's later passes update its memory at with moved lanes (`memory_mixed`,
+    its memory's parameter names), those its traced clock weighs from the second later pass on, past the
+    count where a pass's time rounds to the last knot, found with no array crossing between host and device:
+    a module's setup reads them under an abstract or compile-only trace (row 17116: they were read back from
+    a clock run on a device)."""
+    from steady_state import guarded
+
+    spec = dataclasses.replace(MESSAGES, memory_lanes=2, read_at=TimeReads(knots))
+    clock = jax.jit(spec.clock)
+    for steps in (2, 3, 4, 9, 30):
+        weighed = [np.asarray(clock(jnp.int32(step))) > 0 for step in range(2, steps)]
+        want = tuple(int(row) for row in np.flatnonzero(np.any(weighed, axis=0))) if weighed else ()
+        with guarded():
+            assert spec.memory_mixed(steps) == want, steps
+
+
 @attending("reference")
 @pytest.mark.parametrize("refused", [
     lambda: Loop(2, messages=MESSAGES),
