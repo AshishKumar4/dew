@@ -1922,7 +1922,7 @@ def back_witnessed(back: BackRun, lane: Lane) -> dict[str, np.ndarray]:
                             within(back.read[n - 1, head], saturated(steps[head][name], BFLOAT16)))
                 continue
             # A key head's record the fp32 sum of its value heads', added in their order (`_chunked`); the
-            # keys' with the queries and keys launch's record added after (`mainloop_backward._keys_back`).
+            # keys' with the queries and keys launch's record added after (`wy_backward._keys_back`).
             records = back.records[name]
             group = run.heads // records.shape[1]
             for owner in range(records.shape[1]):

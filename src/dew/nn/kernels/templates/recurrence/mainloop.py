@@ -934,11 +934,28 @@ def plain_memory(family: mosaic.Family, shape: tuple, dtype):
 
 def summed_memory(family: mosaic.Family, shape: tuple[int, int]):
     """An fp32 tile a walk sums into across its steps in shared memory, which its threads write and read
-    whole in the accumulator's layout (`mainloop_backward._summed_into`): staged at the swizzle its
-    fragments pass the banks fewest times at (`Issuer.fragment_swizzle`). Plain, a 64-column tile's
-    fragment rows share their banks, four passes an access (B200 recurrence_keys_back: 30% of its shared
-    wavefronts)."""
+    whole in the accumulator's layout (`summed_into`): staged at the swizzle its fragments pass the banks
+    fewest times at (`Issuer.fragment_swizzle`). Plain, a 64-column tile's fragment rows share their banks,
+    four passes an access (B200 recurrence_keys_back: 30% of its shared wavefronts)."""
     return family.staged_memory(shape, jnp.float32, family.fragment_swizzle(shape, jnp.float32))
+
+
+
+def summed_into(call: Call, tile, value: jax.Array) -> None:
+    """`value` added into the fp32 shared `tile` in the family's accumulator layout, which each thread reads
+    and writes its own words of (`Family.tile_of`): no thread reads another's, so none waits on them."""
+    call.family.written(tile, call.family.tile_of(tile) + value, optimized=False)
+
+
+def walked_once(call: Call, streams: dict, shared: tuple[str, ...]) -> tuple[dict, dict]:
+    """A walk's `streams` (its views or its blocks, by part name) as those its steps stream and those it
+    loads once (`mosaic.Walk.once`, on a family whose walks load them, `Family.walks_once`, a persistent
+    tile's at its turn): the `shared` ones every step reads alike (`mainloop_backward._query_key_shared`,
+    `wy_backward._KEYED`). Streamed, a step each of a group's value heads loaded them again, the 4B SSD's
+    twelve where one serves."""
+    once = shared if call.family.walks_once else ()
+    held = {name: value for name, value in streams.items() if name.rstrip("0123456789") in once}
+    return {name: value for name, value in streams.items() if name not in held}, held
 
 
 def staging_tiles(family: mosaic.Family, operand: Operand, *shapes) -> tuple:
