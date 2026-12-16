@@ -472,6 +472,8 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
         rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
                 for each in seen if type(each.op) is grouped_matmul.MosaicGmm]
         assert rows[:1] == [(3 * 128, jnp.bfloat16)], (rows_dtype, rows)
+        with generation.assumed("sm103"):
+            assert fused_gemm.analysis(region, x, w).widened, rows_dtype
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
             fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
         np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
@@ -498,6 +500,9 @@ def test_a_region_reading_its_bf16_matrix_widened_multiplies_it_as_one_part():
     rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
             for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     assert rows == [(3 * 128, jnp.bfloat16)], rows
+    with generation.assumed("sm103"):
+        # Its rows are as given: no prologue of theirs is a widened base.
+        assert not fused_gemm.analysis(region, x, w).widened
     with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
         fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
     np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),

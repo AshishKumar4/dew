@@ -206,13 +206,17 @@ class Analysis:
     resident: bool = True
     """Whether the region's launch keeps, with its hooks, the residency the product's own launch takes
     (`Region.resident`): a pass fuses a neighbour only where it does."""
+    widened: bool = False
+    """Whether its launch took its rows' producer as their base widened (`Widened`, `_prologue`): the base
+    read at its own dtype, the product computing in the wider one, no prologue stage of its own."""
 
 
 def analysis(region, *inputs) -> Analysis:
     """`fused(region, *inputs)` traced for its shapes alone, nothing run: what its selectors decide, and
     its two prices (`priced`), so a pass fuses where the fused one is the less and no stage refused."""
     priced_calls: list = []
-    token = _PRICED.set(priced_calls)
+    widened: list = []
+    token, widening = _PRICED.set(priced_calls), _WIDENED.set(widened)
     try:
         # Discovery already observed the actual unbuilt direct calls. Only a region with a declared
         # fusible product needs the fuser's own stage, launch and price decisions.
@@ -225,12 +229,13 @@ def analysis(region, *inputs) -> Analysis:
         return Analysis(None, None, None, refused=str(refusal))
     finally:
         _PRICED.reset(token)
+        _WIDENED.reset(widening)
 
     def last(choice):
         return next((route for route in reversed(found) if route.choice == choice), None)
     seconds = priced(priced_calls[-1], generation.gpu_target()) if priced_calls else (None, None, False)
     return Analysis(last(EPILOGUE.choice), last(PROLOGUE.choice), last('grouped_matmul'), *seconds,
-                    resident=priced_calls[-1].resident if priced_calls else True)
+                    resident=priced_calls[-1].resident if priced_calls else True, widened=bool(widened))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -296,6 +301,11 @@ class Formed:
 _PRICED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
     contextvars.ContextVar('fused_gemm_priced', default=None))
 """The regions `_product` traces while `analysis` collects them."""
+
+_WIDENED: contextvars.ContextVar[list | None] = _cache.outside_pricing(
+    contextvars.ContextVar('fused_gemm_widened', default=None))
+"""The widened dtypes of the rows `_prologue` takes as their base widened while `analysis` collects them
+(`Analysis.widened`)."""
 
 
 def priced(region: Region, target: targets.GpuTarget) -> tuple[float | None, float | None, bool]:
@@ -897,6 +907,8 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
         # launch's own stage, its selector's to take and report as a staged one's is, so a pass weighing the
         # region reads its prologue as the kernel's (`Analysis.prologue`); in XLA where the run names it.
         if _stage(PROLOGUE, split) is not None:
+            if (taken := _WIDENED.get()) is not None:
+                taken.append(split.dtype)
             return split.base, {}, None, split.dtype
         return fusion(), {}, None, None
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
