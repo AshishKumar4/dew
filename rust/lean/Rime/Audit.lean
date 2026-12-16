@@ -19,7 +19,8 @@ the external models it trusts: the handwritten definitions (`Generated/<Crate>/F
 build fails where a guarantee's theorem is missing, states nothing of its function, or rests on an
 axiom other than Lean's own three; where an extracted crate declares an axiom (a body Aeneas could not
 translate, or an external function assumed rather than defined); and where the external models a
-function reaches through the extraction are not exactly the ones its guarantee trusts. Aeneas's own
+guarantee's programs reach through the extraction (its function's, and those of every program its
+theorem's statement runs beside it) are not exactly the ones it trusts. Aeneas's own
 library (`Aeneas.Std`) and the float model (`Rime.Float.Model`) are the translation's shared base,
 trusted by every guarantee alike. A guarantee's `domain` says in words where its theorem holds; the
 theorem's statement is what is checked.
@@ -55,7 +56,10 @@ structure Guarantee where
   proof : Name
   /-- Where it holds, in words (the theorem states it). -/
   domain : String
-  /-- The external models the function reaches. -/
+  /-- The other extracted functions the theorem's statement runs beside the entry, where it states
+  a program of several (summing with `ExactSum`: `new`, then `add` folded, then the entry). -/
+  runs : List Name := []
+  /-- The external models its functions reach. -/
   trusts : List Name := []
 
 /-- The modules Aeneas extracts, which may declare no axiom. -/
@@ -199,7 +203,8 @@ def guarantees : List Guarantee := [
   { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_spec
     domain := "every byte slice" },
   { entry := `rime_canon.framing.from_hex_digits, proof := `Rime.Canon.from_hex_digits_hex_digits
-    domain := "every 32-byte digest: its hex decodes to it" },
+    domain := "every 32-byte digest: its hex decodes to it"
+    runs := [`rime_canon.framing.hex_digits] },
   { entry := `rime_facts.work.spread, proof := `Rime.Facts.spread_spec
     domain := "every programs: i64 and over: NonZeroU64"
     trusts := readsNonZeroU64 },
@@ -224,11 +229,14 @@ def guarantees : List Guarantee := [
   { entry := `rime_facts.catalog.RegisterRaises.below, proof := `Rime.Facts.setmaxnreg_below_spec
     domain := "SETMAXNREG and every registers: i64" },
   { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.from_u16_as_u16
-    domain := "every TargetSm" },
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.as_u16] },
   { entry := `rime_facts.TargetSm.from_u16, proof := `Rime.Facts.as_u16_from_u16
-    domain := "every code: u16" },
+    domain := "every code: u16"
+    runs := [`rime_facts.TargetSm.as_u16] },
   { entry := `rime_facts.TargetSm.elf_sm_number, proof := `Rime.Facts.elf_sm_number_spec
-    domain := "every TargetSm" },
+    domain := "every TargetSm"
+    runs := [`rime_facts.TargetSm.compute_capability] },
   -- Exact summation: a count of 2^-1074 in 34 two's-complement limbs, rounded once.
   { entry := `rime_facts.exact.ExactSum.new, proof := `Rime.Facts.exact_new_spec
     domain := "the empty sum: limbs holding 0, the non-finite sum +0" },
@@ -243,14 +251,20 @@ def guarantees : List Guarantee := [
       ties to even (overflowing to an infinity), an exact zero to +0; the non-finite sum where it \
       is not finite" },
   { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_spec
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
     domain := "fewer than 2^77 summands added in order from new(): the nearest f64, ties to \
       even, to their exact sum, +0 for an exact zero; the IEEE sum of the summands that are not \
-      finite where there are any" },
+      finite where there are any"
+    trusts := [`core.f64.F64.to_bits] },
   { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_perm
-    domain := "fewer than 2^77 summands from new(): any permutation of them finishes the same" },
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
+    domain := "fewer than 2^77 summands from new(): any permutation of them finishes the same"
+    trusts := [`core.f64.F64.to_bits] },
   { entry := `rime_facts.exact.ExactSum.finish, proof := `Rime.Facts.exact_sum_le
+    runs := [`rime_facts.exact.ExactSum.new, `rime_facts.exact.ExactSum.add]
     domain := "fewer than 2^77 finite non-negative summands from new(): a sub-multiset of them, \
-      in any order, finishes no larger" },
+      in any order, finishes no larger"
+    trusts := [`core.f64.F64.to_bits] },
   -- Rates and divisors: each constructor makes a valid one; each division is by one.
   { entry := `rime_facts.work.ratio.Rate.UNLIMITED, proof := `Rime.Facts.rate_unlimited_spec
     domain := "the unlimited rate, +∞, is a rate"
@@ -550,6 +564,38 @@ def named (ci : ConstantInfo) : Array Name :=
     | _ => #[]
   ci.type.getUsedConstants ++ inner
 
+/-- Whether `n` is a program the extraction made: a definition in an extracted module, not an
+external model, whose value is a computation (`Result`). -/
+def isProgram (env : Environment) (n : Name) : Bool :=
+  match extractedModule? env n, env.find? n with
+  | some mod, some (.defnInfo v) =>
+    !externalModels.contains mod && v.type.getForallBody.isAppOf ``Aeneas.Std.Result
+  | _, _ => false
+
+/-- Whether `n` is the proof library's own: declared in a `Rime` module the extraction did not
+make. -/
+def inLibrary (env : Environment) (n : Name) : Bool := Id.run do
+  let some idx := env.getModuleIdxFor? n | return false
+  let some mod := env.header.moduleNames[idx.toNat]? | return false
+  return (`Rime).isPrefixOf mod && !extracted.any (·.isPrefixOf mod)
+
+/-- The programs a theorem's statement runs: the extracted programs it names, and those the proof
+library's definitions it names call (a fold of `add`), the library followed, the programs not. -/
+def statedPrograms (env : Environment) (stmt : Expr) : NameSet := Id.run do
+  let mut seen : NameSet := {}
+  let mut found : NameSet := {}
+  let mut todo := stmt.getUsedConstants
+  while h : 0 < todo.size do
+    let n := todo[todo.size - 1]
+    todo := todo.pop
+    if seen.contains n then continue
+    seen := seen.insert n
+    if isProgram env n then
+      found := found.insert n
+    else if inLibrary env n then
+      if let some ci := env.find? n then todo := todo ++ named ci
+  return found
+
 /-- The external models `entry` reaches, following the extraction's own declarations only, and
 whether any declaration it reaches divides by IEEE division itself rather than through the
 interpretation (`Division.quot`). -/
@@ -602,11 +648,29 @@ run_cmd do
     for a in ← collectAxioms g.proof do
       unless leanAxioms.contains a do
         failures := failures.push m!"{g.entry}: {g.proof} rests on the axiom {a}"
-    let (reached, divides) := reached env g.entry
-    let unlisted := reached.toList.filter (!g.trusts.contains ·)
-    let unreached := g.trusts.filter (!reached.contains ·)
+    -- The programs the statement runs are exactly the entry and its declared others; the models
+    -- and any direct IEEE division are those of all of them.
+    let roots := g.entry :: g.runs
+    let stated := statedPrograms env thm.type
+    for n in stated do
+      unless roots.contains n do
+        failures := failures.push m!"{g.entry}: {g.proof} runs {n}, which its guarantee does not \
+          declare among its programs {roots}"
+    for n in g.runs do
+      unless stated.contains n do
+        failures := failures.push m!"{g.entry}: its guarantee declares {n}, which {g.proof} does \
+          not run"
+    let mut models : NameSet := {}
+    let mut divides := false
+    for n in roots do
+      let (m, d) := reached env n
+      for x in m do
+        models := models.insert x
+      divides := divides || d
+    let unlisted := models.toList.filter (!g.trusts.contains ·)
+    let unreached := g.trusts.filter (!models.contains ·)
     unless unlisted.isEmpty && unreached.isEmpty do
-      failures := failures.push m!"{g.entry}: reaches the external models {reached.toList}, but its \
+      failures := failures.push m!"{g.entry}: reaches the external models {models.toList}, but its \
         guarantee trusts {g.trusts} (unlisted {unlisted}, unreached {unreached})"
     if divides then
       failures := failures.push m!"{g.entry}: reaches IEEE division other than through `Division`"

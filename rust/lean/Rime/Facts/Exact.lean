@@ -455,6 +455,21 @@ theorem count_abs (x : F64) (h : x.isFinite = true) : |count x| < countBound := 
     _ ≤ 2 ^ 53 * 2 ^ 2045 := mul_le_mul_of_nonneg_left hp (by positivity)
     _ = countBound := by rw [countBound_def, Nat.cast_pow, Nat.cast_ofNat, ← pow_add]
 
+/-- A datum whose bits below the sign are zero (either zero) counts zero. -/
+theorem count_zero (x : F64) (h : x.repr.toNat % 2 ^ 63 = 0) : count x = 0 := by
+  have hd := Nat.div_add_mod x.repr.toNat (2 ^ 63)
+  rw [h, Nat.add_zero] at hd
+  have hF0 : x.fracField = 0 := by
+    show x.repr.toNat % 2 ^ 52 = 0
+    rw [← hd, show (2 : ℕ) ^ 63 = 2 ^ 52 * 2 ^ 11 by norm_num, mul_assoc, Nat.mul_mod_right]
+  have hE0 : x.expField = 0 := by
+    show x.repr.toNat / 2 ^ 52 % 2 ^ 11 = 0
+    rw [← hd, show (2 : ℕ) ^ 63 = 2 ^ 52 * 2 ^ 11 by norm_num, mul_assoc,
+      Nat.mul_div_cancel_left _ (by positivity), Nat.mul_mod_right]
+  have hm : x.mant = 0 := by rw [IEEEFloat.mant, if_pos' hE0, hF0]
+  rw [count, hm]
+  simp
+
 /-- `add(x)`: a finite `x`'s count into the limbs, modulo `2^2176`; any other `x` added in IEEE
 arithmetic to the non-finite sum. -/
 theorem exact_add_spec (s : exact.ExactSum) (x : F64) :
@@ -468,6 +483,20 @@ theorem exact_add_spec (s : exact.ExactSum) (x : F64) :
   · simp [hfin]
   simp only [hfin, ↓reduceIte]
   have hr64 : x.repr.toNat < 2 ^ 64 := x.repr.isLt
+  -- A zero of either sign returns the sum unchanged.
+  apply WP.spec_bind (U64.ShiftLeft_IScalar_spec 1#u64 63#i32 (by decide) (by decide))
+  rintro t ⟨ht, -⟩
+  have htv : t.val = 2 ^ 63 := by
+    rw [ht, i32_63, u64size, Nat.shiftLeft_eq]; simp
+  step as ⟨z, hzr⟩
+  have hzv : z.val = x.repr.toNat % 2 ^ 63 := by rw [hzr, htv]; rfl
+  by_cases hz0 : x.repr.toNat % 2 ^ 63 = 0
+  · have hz : z = 0#u64 := u64_eq_lit.mpr (by rw [hzv, hz0]; rfl)
+    rw [if_pos' hz]
+    simp only [WP.spec_ok, true_and]
+    rw [count_zero x hz0, add_zero, emod_limbs]
+  have hz : ¬ z = 0#u64 := fun e => hz0 (by rw [← hzv, u64_eq_lit.mp e]; rfl)
+  rw [if_neg' hz]
   apply WP.spec_bind (U64.ShiftRight_IScalar_spec ⟨x.repr⟩ 52#i32 (by decide) (by decide))
   rintro i ⟨hi, -⟩
   step as ⟨biased, hbiased⟩

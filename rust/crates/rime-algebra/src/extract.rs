@@ -2932,28 +2932,28 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(35)]
+    #[kani::unwind(14)]
     fn kani_branching_diamond_exact_d1_d2() {
         prove_branching_diamond_csr([1, 2], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(35)]
+    #[kani::unwind(14)]
     fn kani_branching_diamond_exact_d1_u2() {
         prove_branching_diamond_csr([1, 2], [4, 3]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(35)]
+    #[kani::unwind(14)]
     fn kani_branching_diamond_exact_u1_d2() {
         prove_branching_diamond_csr([2, 1], [3, 4]);
     }
 
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(35)]
+    #[kani::unwind(14)]
     fn kani_branching_diamond_exact_u1_u2() {
         prove_branching_diamond_csr([2, 1], [4, 3]);
     }

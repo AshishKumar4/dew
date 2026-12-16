@@ -54,6 +54,10 @@ impl ExactSum {
             return;
         }
         let bits = x.to_bits();
+        // A zero of either sign adds nothing (pricing adds every field of a sparse `Work`).
+        if bits % (1 << 63) == 0 {
+            return;
+        }
         let biased = (bits >> 52) % 0x800;
         let fraction = bits % (1 << 52);
         // `x = ±significand · 2^(shift - 1074)`; a subnormal's significand is its fraction.

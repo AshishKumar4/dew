@@ -159,7 +159,7 @@ def exact.ExactSum.reset (self : exact.ExactSum) : Result exact.ExactSum := do
   ok { limbs := a, non_finite := (F64.ofBits 0#64) }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 113:8-118:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 117:8-122:9 -/
 @[rust_loop_body]
 def exact.ExactSum.subtract_at_loop.body
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -180,7 +180,7 @@ def exact.ExactSum.subtract_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 113:8-118:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 117:8-122:9 -/
 @[rust_loop]
 def exact.ExactSum.subtract_at_loop
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -192,7 +192,7 @@ def exact.ExactSum.subtract_at_loop
     (a, borrow, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 103:4-119:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 107:4-123:5 -/
 def exact.ExactSum.subtract_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -214,7 +214,7 @@ def exact.ExactSum.subtract_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 93:8-98:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 97:8-102:9 -/
 @[rust_loop_body]
 def exact.ExactSum.add_at_loop.body
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -235,7 +235,7 @@ def exact.ExactSum.add_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 93:8-98:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 97:8-102:9 -/
 @[rust_loop]
 def exact.ExactSum.add_at_loop
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -246,7 +246,7 @@ def exact.ExactSum.add_at_loop
     (a, carry, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 82:4-99:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 86:4-103:5 -/
 def exact.ExactSum.add_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -268,7 +268,7 @@ def exact.ExactSum.add_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 51:4-78:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 51:4-82:5
     Visibility: public -/
 def exact.ExactSum.add
   (self : exact.ExactSum) (x : F64) : Result exact.ExactSum := do
@@ -276,36 +276,41 @@ def exact.ExactSum.add
   if b
   then
     let bits ← core.f64.F64.to_bits x
-    let i ← bits >>> 52#i32
-    let biased ← i % 2048#u64
-    let i1 ← 1#u64 <<< 52#i32
-    let fraction ← bits % i1
-    let (significand, shift) ←
-      if biased = 0#u64
-      then ok (fraction, 0#usize)
-      else
-        do
-        let i2 ← fraction + i1
-        let i3 ← biased - 1#u64
-        let i4 ← lift (UScalar.cast .Usize i3)
-        ok (i2, i4)
-    let limb ← shift / 64#usize
-    let offset ← shift % 64#usize
-    let low ← significand <<< offset
-    let high ←
-      if offset = 0#usize
-      then ok 0#u64
-      else do
-           let i2 ← 64#usize - offset
-           significand >>> i2
-    let i2 ← bits >>> 63#i32
-    if i2 = 0#u64
-    then exact.ExactSum.add_at self limb low high
-    else exact.ExactSum.subtract_at self limb low high
+    let i ← 1#u64 <<< 63#i32
+    let i1 ← bits % i
+    if i1 = 0#u64
+    then ok self
+    else
+      let i2 ← bits >>> 52#i32
+      let biased ← i2 % 2048#u64
+      let i3 ← 1#u64 <<< 52#i32
+      let fraction ← bits % i3
+      let (significand, shift) ←
+        if biased = 0#u64
+        then ok (fraction, 0#usize)
+        else
+          do
+          let i4 ← fraction + i3
+          let i5 ← biased - 1#u64
+          let i6 ← lift (UScalar.cast .Usize i5)
+          ok (i4, i6)
+      let limb ← shift / 64#usize
+      let offset ← shift % 64#usize
+      let low ← significand <<< offset
+      let high ←
+        if offset = 0#usize
+        then ok 0#u64
+        else do
+             let i4 ← 64#usize - offset
+             significand >>> i4
+      let i4 ← bits >>> 63#i32
+      if i4 = 0#u64
+      then exact.ExactSum.add_at self limb low high
+      else exact.ExactSum.subtract_at self limb low high
   else ok { self with non_finite := (IEEEFloat.add self.non_finite x) }
 
 /-- [rime_facts::exact::any_below]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 200:4-202:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 204:4-206:5 -/
 @[rust_loop_body]
 def exact.any_below_loop.body
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -321,7 +326,7 @@ def exact.any_below_loop.body
   else ok (done i)
 
 /-- [rime_facts::exact::any_below]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 200:4-202:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 204:4-206:5 -/
 @[rust_loop]
 def exact.any_below_loop
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -332,7 +337,7 @@ def exact.any_below_loop
     i
 
 /-- [rime_facts::exact::any_below]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 197:0-204:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 201:0-208:1 -/
 def exact.any_below
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let limb ← «at» / 64#usize
@@ -347,7 +352,7 @@ def exact.any_below
     ok (¬ b)
 
 /-- [rime_facts::exact::bit_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 192:0-194:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 196:0-198:1 -/
 def exact.bit_at
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let i ← «at» / 64#usize
@@ -358,7 +363,7 @@ def exact.bit_at
   ok (i4 = 1#u64)
 
 /-- [rime_facts::exact::bits_from]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 180:0-189:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 184:0-193:1 -/
 def exact.bits_from
   (limbs : Array Std.U64 34#usize) («from» : Std.Usize) :
   Result Std.U64
@@ -380,7 +385,7 @@ def exact.bits_from
       low + i4
 
 /-- [rime_facts::exact::negate]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 168:4-175:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 172:4-179:5 -/
 @[rust_loop_body]
 def exact.negate_loop.body
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -402,7 +407,7 @@ def exact.negate_loop.body
   else ok (done limbs)
 
 /-- [rime_facts::exact::negate]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 168:4-175:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 172:4-179:5 -/
 @[rust_loop]
 def exact.negate_loop
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -413,14 +418,14 @@ def exact.negate_loop
     (limbs, carry, i)
 
 /-- [rime_facts::exact::negate]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 165:0-176:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 169:0-180:1 -/
 @[reducible]
 def exact.negate
   (limbs : Array Std.U64 34#usize) : Result (Array Std.U64 34#usize) := do
   exact.negate_loop limbs 1#u64 0#usize
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 134:8-136:9
+    Source: 'crates/rime-facts/src/exact.rs', lines 138:8-140:9
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.finish_loop.body
@@ -437,7 +442,7 @@ def exact.ExactSum.finish_loop.body
   else ok (done top)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 134:8-136:9
+    Source: 'crates/rime-facts/src/exact.rs', lines 138:8-140:9
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.finish_loop
@@ -449,7 +454,7 @@ def exact.ExactSum.finish_loop
     top
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 124:4-161:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 128:4-165:5
     Visibility: public -/
 def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
   let b ← lift (core.f64.is_finite self.non_finite)
