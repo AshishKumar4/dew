@@ -1692,8 +1692,9 @@ def kernel_context() -> PriceContext | None:
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
     kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
     judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices or pins (`generation.chosen`,
-    `tuning.pinned`; a tuned pick's count no price states, `_cache.KERNEL_TUNES`) and lowered as written
+    never the module a kernel lowers to; under no route choices, pins or stored picks read
+    (`generation.chosen`, `tuning.pinned`, `tuning.reading`; a tuned pick's count no price states,
+    `_cache.KERNEL_TUNES`) and lowered as written
     (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its
     kernels' names, never a launch's body;
     recording into none of a trace's collections (`_cache.RECORDING`: a certification's capture, a routes
@@ -1708,10 +1709,12 @@ def kernel_context() -> PriceContext | None:
     and for a compile-only one of its kind, where a parent on its own GPUs named every kernel its workers
     lowered on their compile-only ones apart from theirs, and lowered each again."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import compiling, report
 
     # Certifying a launch's reverse (`report._PULLED`) names its forward's kernels as the step does.
     with (_records.scoped(_PASSING, value=True), _records.scoped(report._PULLED, value=False),
+          _records.scoped(tuning._READING, value=False),
           _records.scoped(LOWERED_AS_REWRITTEN, value=False), _cache.KERNEL_JUDGED(None),
           _cache.KERNEL_CHOICES(()), _cache.KERNEL_PINS(()), _cache.unrecorded(),
           _cache.KERNEL_WEIGHED(None), _records.scoped(report._CERTIFYING, None),
@@ -1737,13 +1740,17 @@ def price_context(*, _trace: TraceContext | None = None, provenance: bool = True
 
 def price_settings() -> tuple[contextvars.ContextVar, ...]:
     """The context variables a price states by their values (its `selector`): whether a program lowers as
-    rewritten, its compile's options, whether a program's pass traces, and certification's
-    (`report.price_settings`). Any other set where a price is read is one it leaves out
-    (`_cache.outside_pricing`), or it states no price there (`price_context`'s None)."""
+    rewritten, its compile's options, whether a program's pass traces, whether its launches read stored
+    picks (`tuning.price_settings`: a tuned server's calls, whose every kernel was named by no price and kept
+    by no lowering store or worker, row 17283), and certification's (`report.price_settings`). Any other set
+    where a price is read is one it leaves out (`_cache.outside_pricing`), or it states no price there
+    (`price_context`'s None)."""
     from dew.algebra.fusion import LOWERED_AS_REWRITTEN
+    from dew.nn.kernels import tuning
     from dew.nn.kernels.templates import report
 
-    return LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *report.price_settings()
+    return (LOWERED_AS_REWRITTEN, _COMPILED_WITH, _PASSING, *tuning.price_settings(),
+            *report.price_settings())
 
 
 @functools.lru_cache(maxsize=64)

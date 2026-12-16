@@ -92,22 +92,24 @@ def backward_unrolled(lanes_: int, count: int, *, registers: int, normed: bool =
                  <= registers), None)
 
 
-def forward_registers(lanes_: int, count: int, unrolled: int, dtype, *, normed: bool, biased: bool,
+def forward_registers(lanes_: int, count: int, tokens: int, dtype, *, normed: bool, biased: bool,
                       packed: bool) -> int:
-    """The registers a forward walk's thread holds at its turn's peak (`_walked`), a thread's
-    `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count` taps and
-    its bias in fp32; the turn's `unrolled` inputs as loaded, `dtype`'s words (two 16-bit channels a
-    register, widened as each token's products read them); at a token, its pre-activation, its sigmoid's
-    denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its activation
-    and a `normed` piece's head's sum; and its scalars, its window's and turns' documents where `packed`, and
-    `WALK_SCALARS`; and the next turn's inputs, loaded a turn ahead (`ahead_turns`). The forward runs as
+    """The registers a forward walk's thread of a program's `tokens` holds at its turn's peak (`_walked`), a
+    thread's `lanes_ // THREADS` channels a value: its carry, the window's `count - 1` inputs, and its `count`
+    taps and its bias in fp32; the turn's inputs (`_unrolled(tokens)`) as loaded, `dtype`'s words (two 16-bit
+    channels a register, widened as each token's products read them); at a token, its pre-activation, its
+    sigmoid's denominator and the sigmoid (`_activated`: the reciprocal's operand and result both live), its
+    activation and a `normed` piece's head's sum; and its scalars, its window's and turns' documents where
+    `packed`, and `WALK_SCALARS`; and the next turn's inputs where the walk loads one ahead (`ahead_turns`:
+    none for a walk of one turn, which loads no successor). The forward runs as
     many programs a multiprocessor as a thread's share of its register file holds this
     (`resources.thread_programs`), each thread's registers capped for that many: a program walks its tokens
     a turn at a time, the next turn's loads in flight beside it, which the multiprocessor's other programs'
     turns hide too. Compiled uncapped, ptxas took 104 registers for Qwen3.5's conv on a B300, four
     programs a multiprocessor; its plan, 80 at six, compiles unspilled, and a ten-tap conv's at two channels a
     thread, 72 at seven, where its sigmoid's denominator uncounted planned 64, and CUDA 13's ptxas spilled."""
-    turns = 1 + ahead_turns(staged=False)
+    unrolled = _unrolled(tokens)
+    turns = 1 + ahead_turns(tokens // unrolled, staged=False)
     carried = (2 * count - 1 + biased) * lanes_ + turns * unrolled * lanes_ * jnp.dtype(dtype).itemsize / 4
     scalars = (count - 1 + turns * unrolled) * packed + WALK_SCALARS
     return resources.peak_registers(carried, (4 + normed) * lanes_, overhead=scalars)
@@ -383,7 +385,8 @@ def _walked(piece: _Piece, *, tokens: int, activation: bool, emit: Callable,
     already."""
     count, unrolled = piece.count, unrolled or _unrolled(tokens)
     first = piece.start if first is None else first
-    turns, ahead = tokens // unrolled, ahead_turns(staged=read is not None)
+    turns = tokens // unrolled
+    ahead = ahead_turns(turns, staged=read is not None)
     read = read or piece.read
     load, widened = (piece.loaded, piece.widened) if ahead else (read, lambda given: given)
 
@@ -409,13 +412,14 @@ def _walked(piece: _Piece, *, tokens: int, activation: bool, emit: Callable,
     turn(turns - 1, lax.fori_loop(0, turns - 1, turn, (window, reads_of(0))), last=True)
 
 
-def ahead_turns(*, staged: bool) -> int:
-    """The turns of inputs a walk holds loaded beyond its own (`_walked`): one where it reads global memory,
-    its next turn's loads in flight while its own computes, none where it reads a stage. A turn's loads
+def ahead_turns(turns: int, *, staged: bool) -> int:
+    """The turns of inputs a walk of `turns` holds loaded beyond its own (`_walked`, `forward_registers`):
+    one where it reads global memory, its next turn's loads in flight while its own computes, none where it
+    reads a stage or walks one turn, which has no next (row 17297). A turn's loads
     waited for before it computed, a B200's Qwen3.5-9B conv forward ran 0.101 ms against its 0.050 ms of
     HBM traffic: six programs a multiprocessor of eight 4-byte loads a thread in flight, 24 KB, where HBM's
     latency at its bandwidth holds 43 KB (REC-conv-bwd-ab-b200)."""
-    return 0 if staged else 1
+    return 0 if staged or turns < 2 else 1
 
 
 def _dispatched(operands, given, parts, lanes_: int, walk: Callable, **piece) -> None:
@@ -447,7 +451,7 @@ def forward(x, taps, bias, valid, documents, *, parts: tuple, activation: bool, 
     count, tokens, lanes_ = taps.shape[1], _tokens(length), lanes(parts, x.dtype, taps.shape[1])
     operands = [x, taps, bias, valid, documents]
     target = generation.interpreted_target() if interpret else generation.gpu_target()
-    registers = forward_registers(lanes_, count, _unrolled(tokens), x.dtype, biased=bias is not None,
+    registers = forward_registers(lanes_, count, tokens, x.dtype, biased=bias is not None,
                                   normed=any(head is not None for _, head in parts),
                                   packed=documents is not None)
     resident = max(1, resources.thread_programs(target, scan.THREADS, registers))
