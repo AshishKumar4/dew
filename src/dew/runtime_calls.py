@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from dew._builds import CUDA_BUILDS, LEAST_CUBLAS_BESIDE_TENSOR_MEMORY, PACKAGE_INDEX
 from dew._devices import _lowering_target, cublas_version, nvidia_gpus
@@ -126,9 +126,7 @@ def program_calls(program: jax.stages.Compiled | str) -> dict[str, tuple[str, ..
         return {}
     names = hlo.pool().FindEnumTypeByName("xla.PrimitiveType").values_by_number
     found: dict[str, list[str]] = {}
-    # An `xla.HloModuleProto`, a message class `hlo.pool` makes, which no static type names.
-    proto: Any = hlo.module_proto(module)
-    for computation in proto.computations:
+    for computation in hlo.walk(module).computations:
         # Each instruction's result type by its id, within its computation, whatever order it is listed in.
         typed = {instruction.id: instruction.shape.element_type for instruction in computation.instructions}
         for instruction in computation.instructions:

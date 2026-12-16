@@ -52,7 +52,7 @@ def read(assignment: Message, module: bytes) -> Assignment:
 
 def descended(text: str) -> dict[str, Any]:
     """The provenance of each instruction of HLO module `text`, by name."""
-    module: Any = hlo.module_proto(module_bytes(text))
+    module = hlo.walk(module_bytes(text))
     found = provenance(module)
     return {instruction.name: found[instruction.id] for computation in module.computations
             for instruction in computation.instructions if instruction.id in found}
