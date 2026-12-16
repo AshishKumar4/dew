@@ -19,7 +19,7 @@ from jax.extend import core as jcore
 
 from dew.algebra import forms
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written, stages_bound
-from dew.nn.derivative_kinds import KernelGlue, marked_call_p
+from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.programs import entrywise, shape_of
 
 LIVE = 3
@@ -60,35 +60,54 @@ def written(index: Index, held: set[int], base) -> list[Written]:
     return found
 
 
-def _span(equation: jcore.JaxprEqn) -> KernelGlue | None:
-    """`equation`'s kind where it is a pullback span stating its call with a hook over the operands it was
-    declared over, its first result kept; None otherwise."""
-    kind = equation.params.get("kind") if equation.primitive is marked_call_p else None
+class _Pullback(NamedTuple):
+    """A pullback span stating its call with a hook, as an equation of a body runs it (`_pullback`): its kind,
+    the operands the equation hands it, the equation's result that is its first (`first`), and the place
+    among its function's results of each other result of the equation (`rest`, in their order)."""
+
+    kind: KernelGlue
+    operands: tuple[jcore.Var, ...]
+    first: jcore.Var
+    rest: tuple[tuple[jcore.Var, int], ...]
+
+
+def _pullback(equation: jcore.JaxprEqn) -> _Pullback | None:
+    """`equation` as a pullback span stating its call with a hook (`_Pullback`): the span itself, or reached
+    through its rule's own calls (`fusion._declared_launch`), over the operands it was declared over, its
+    first result among the equation's; None otherwise."""
+    from dew.algebra import fusion
+
+    found = fusion._declared_launch(equation)
+    if found is None:
+        return None
+    span, operands, places = found
+    kind = span.params["kind"]
     if not isinstance(kind, KernelGlue) or kind.hooked is None or kind.layout is None:
         return None
-    variables = all(isinstance(var, jcore.Var) for var in equation.invars)
-    if (len(kind.operands) != len(equation.invars) or not variables
-            or not all(map(jax_core.typematch, (forms.aval(var) for var in equation.invars), kind.operands))):
-        return None
-    if kind.kept is not None and kind.kept[:1] != (0,):
+    variables = tuple(var for var in operands if isinstance(var, jcore.Var))
+    if (len(kind.operands) != len(operands) or len(variables) != len(operands)
+            or not all(map(jax_core.typematch, (forms.aval(var) for var in variables), kind.operands))):
         return None
     if LIVE not in dict(kind.statics):
         raise ValueError("a hooked pullback's live leaves are its span's static argument (nondiff_argnums "
                          f"({LIVE},)), which its call's layout reinserts; its span holds them as an operand")
-    return kind
+    kept = tuple(range(len(span.outvars))) if kind.kept is None else kind.kept
+    results = [(var, kept[place]) for var, place in zip(equation.outvars, places, strict=True)]
+    first = [var for var, place in results if place == 0]
+    if len(first) != 1:
+        return None
+    return _Pullback(kind, variables, first[0], tuple((var, place) for var, place in results if place != 0))
 
 
 def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
-    """The region of the pullback span at `place` and its first result's consumers (`written`): each
-    equation after it, entrywise, of that result's shape, reading it or a value the region made and
-    otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`); the span alone and
-    None where none is."""
+    """The region of the pullback at `place` (`_pullback`) and its first result's consumers (`written`):
+    each equation after it, entrywise, of that result's shape, reading it or a value the region made and
+    otherwise a literal, a value of its shape or a broadcast of a lower one (`_Side`); None where none is."""
     jaxpr = index.jaxpr
-    span = jaxpr.eqns[place]
-    kind = _span(span)
-    if kind is None:
+    pullback = _pullback(jaxpr.eqns[place])
+    if pullback is None:
         return None
-    first = span.outvars[0]
+    first = pullback.first
     shape = shape_of(first)
     made, chain, sides = {first}, [], {}
     for at in range(place + 1, len(jaxpr.eqns)):
@@ -109,19 +128,18 @@ def _hooked(index: Index, place: int, held: set[int]) -> Written | None:
     places = (place, *chain)
     outputs = tuple(var for var in (first, *(out for at in chain for out in jaxpr.eqns[at].outvars))
                     if var in index.escaping or not index.readers.get(var, set()) <= set(places))
-    rest = tuple(span.outvars[1:])
+    rest = tuple(var for var, _ in pullback.rest)
     readers = [reader for var in (*outputs, *rest) for reader in index.readers.get(var, ())
                if reader not in places]
     sided = tuple(sides.values())
-    inputs = (*(var for var in span.invars if isinstance(var, jcore.Var)), *(side.value for side in sided))
+    inputs = (*pullback.operands, *(side.value for side in sided))
     # Written where its every input is made and before any reader of what it makes outside it.
     at = max([place, *(index.producer[var] + 1 for var in inputs if var in index.producer)])
     if not outputs or any(reader < at for reader in readers):
         return None
-    call = functools.partial(_call, kind, tuple(jaxpr.eqns[at] for at in chain), first, sided, outputs,
-                             tuple(range(len(span.outvars)) if kind.kept is None else kind.kept)[1:],
-                             len(span.invars))
-    key = ("hooked", kind.hooked, index.structure(inputs, places, (*outputs, *rest)))
+    call = functools.partial(_call, pullback.kind, tuple(jaxpr.eqns[at] for at in chain), first, sided,
+                             outputs, tuple(place for _, place in pullback.rest), len(pullback.operands))
+    key = ("hooked", pullback.kind.hooked, index.structure(inputs, places, (*outputs, *rest)))
     return Written(places, inputs, (*outputs, *rest), at, call, key)
 
 
@@ -180,6 +198,6 @@ def _call(kind: KernelGlue, chain: Sequence[jcore.JaxprEqn], first: jcore.Var, s
     laid = Hook(hook, tuple(Side(value, side.dims) for value, side in zip(given, sides, strict=True)))
     hooked, layout = kind.hooked, kind.layout
     if hooked is None or layout is None:
-        raise ValueError("a hooked region's span states its call with a hook and its layout (`_span`)")
+        raise ValueError("a hooked region's span states its call with a hook and its layout (`_pullback`)")
     fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored), *arrays)
     return (*fused, *(rest[place - 1] for place in kept))
