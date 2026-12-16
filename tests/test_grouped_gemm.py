@@ -527,6 +527,38 @@ def test_an_fp32_products_parts_are_one_launch_on_par_with_float64(generation_na
                     seeds=SEEDS, truth_fn=product("xla", jnp.float64))
 
 
+@pytest.mark.parametrize(("matrix", "terms"), [(jnp.float32, 3), (jnp.bfloat16, 1)], ids=["fp32", "bf16"])
+def test_an_fp32_product_of_bf16_rows_splits_its_matrix_alone(matrix, terms):
+    """An fp32 product at the highest precision of rows arriving in bf16 (a norm's bf16 output the product
+    widens to its `compute`) splits only what its operands' own dtypes need into bf16 parts, its rows one
+    part, none of their zero parts stored: an fp32 matrix's three terms, a B200's joined walk reading three of
+    its 128-deep rows' copies, not six; a bf16 matrix's one bf16 product, still the template's launch. Each
+    on par with XLA's fp32 product against float64 (check 1)."""
+    sizes = jnp.asarray([96, 160], jnp.int32)
+
+    def draw(seed):
+        rng = np.random.default_rng(seed)
+        return (jnp.asarray(rng.normal(size=(256, 128)), jnp.bfloat16),
+                jnp.asarray(rng.normal(size=(2, 128, 256)) / 8, matrix))
+
+    def product(kernel, dtype=jnp.float32):
+        def run(x, w):
+            with generation.assumed("sm100"), generation.chosen(grouped_matmul=kernel):
+                # The matrix in its own dtype; float64's truth widens both.
+                w = w if dtype == jnp.float32 else w.astype(dtype)
+                return gemm.gemm(x, w, sizes, compute=dtype, out_dtype=dtype,
+                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True)
+        return run
+
+    with tuning.seen() as launched:
+        jax.eval_shape(product("mosaic"), *draw(0))
+    rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+            for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert rows == [(terms * 128, jnp.bfloat16)], rows
+    assert_as_exact(jax.jit(product("mosaic")), jax.jit(product("xla")), draw, "bf16 rows' fp32 product",
+                    seeds=SEEDS, truth_fn=product("xla", jnp.float64))
+
+
 @COMPILES_ON_CPU
 def test_an_fp32_products_formed_parts_compile_within_an_h100s_resources():
     """`mosaic_gpu.formed_count` on a compile-only H100: a mixture's expert projection at the highest

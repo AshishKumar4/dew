@@ -47,6 +47,7 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
             operands: Callable | None = None, walked_rows: int | None = None,
             walk: Callable | None = None, narrower: bool = False,
             turns_walk: Callable | None = None, gathered: Gathered | None = None,
+            gathered_dtypes: tuple = (None, None),
             fits: Callable[[int, int], bool] | None = None, placed: dict | None = None) -> Tiles | None:
     """The one tile a GEMM mainloop runs on an instruction family's `layouts` (`bundles.layouts`, its bundles
     in preference order, which share its facts but their loaders and registers) for a call whose output has
@@ -64,7 +65,9 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
     `outputs`, the dtypes its tiles store, where the derivation states their staging (`_ring_staged`);
     `hooked`, whether a column-local epilogue's hook computes them, its tile read out a chunk at a time
     (`hooks.ColumnLocal`: its side tiles and outputs a chunk's beside the ring); `operands(tile)`, the
-    launch's operands' bytes and decoded forms its tiles are priced by (`_tile_cost`), else `dtype`'s;
+    launch's operands' bytes and decoded forms its tiles are priced by (`_step_seconds`), else `dtype`'s;
+    `gathered_dtypes`, the dtype of each operand's elements its gathered rings fill (the left's, the
+    right's; None where none), a unit of each step its tiles are priced by (`pricing.step_seconds`');
     `walked_rows`, the rows its launch walks where fewer than `rows` (`linear_ce`'s), which its band reads;
     `walk(tile)`, a dense call's walk's seconds (`pricing.SplitWalk`), ranks a ping-pong family's tiles alone,
     at staged widths too where the launch stages them whole (`narrower`, `_derived_columns`); `turns_walk`,
@@ -138,7 +141,8 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                            launch_of=launch_of, grouped=grouped, depths=depths, ragged=ragged, units=units,
                            dense=dense, programs=programs, outputs=outputs, hooked=hooked, operands=operands,
                            walked_rows=walked_rows, walk=walk, narrower=narrower, gathered=gathered,
-                           fits=fits, placed={} if placed is None else placed)
+                           gathered_dtypes=gathered_dtypes, fits=fits,
+                           placed={} if placed is None else placed)
     held = on(layouts)
     turned = None if held is not None and _widest(held, layouts[0]) else _turned(layouts)
     return held if turned is None else _fewer_turns(held, on(turned), walk or turns_walk)
@@ -148,8 +152,8 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                 target, candidate, launch_of, grouped: bool, depths: tuple[int, ...] | None, ragged: bool,
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
                 operands: Callable | None, walked_rows: int | None, walk: Callable | None,
-                narrower: bool, gathered: Gathered | None, fits: Callable[[int, int], bool] | None,
-                placed: dict) -> Tiles | None:
+                narrower: bool, gathered: Gathered | None, gathered_dtypes: tuple,
+                fits: Callable[[int, int], bool] | None, placed: dict) -> Tiles | None:
     """Dew: `derived`'s tile on `layouts` at their accumulator turns."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
@@ -161,12 +165,15 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
 
     padded = grouped and not dense
+    # Every cost of its tiles reads one step's price (`_step_seconds`).
+    step = functools.partial(_step_seconds, target=target, dtype=dtype, operands=operands,
+                             gathered_dtypes=gathered_dtypes, gathered_steps=gathered is Gathered.STEPS)
     price_of = functools.cache(functools.partial(  # each tile priced once (`_best_width`, `_scheduled`)
-        _tile_cost, family=family, target=target, dtype=dtype, rows=rows, width=width, padded=padded,
-        operands=operands, walk=ranked))
+        _tile_cost, family=family, rows=rows, width=width, padded=padded, step=step, walk=ranked))
     # What a row of its tiles reads besides the callables its caller answers alike (`derived`'s `placed`).
     facts = (layouts, rows, depth, width, dtype, multiprocessors, target, grouped, depths, ragged, units,
-             dense, outputs, hooked, walked_rows, narrower, gathered, walk is None, operands is None)
+             dense, outputs, hooked, walked_rows, narrower, gathered, gathered_dtypes, walk is None,
+             operands is None)
 
     def tiled(consumers: int, programs: int, sharing: int, layouts: tuple) -> tuple[Tiles | None, bool]:
         """The tile `consumers` take at `programs` a multiprocessor on `layouts`, `sharing` of them splitting
@@ -186,8 +193,8 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
         # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
-        side = _side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps, padded=padded,
-                     operands=operands, sharing=sharing)
+        side = _side(layouts, consumers, role, most_rows, columns, rows, steps, padded=padded, step=step,
+                     sharing=sharing)
         widths = _held_widths(layouts, consumers, columns, role, most_rows, side, sharing=sharing)
         return _best_width(widths, held_tile, side, price_of=price_of, walked=ranked is not None)
 
@@ -345,25 +352,33 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     return [block_n for block_n in columns if block_n % unit_of_call == 0]
 
 
-def _tile_cost(tile: Tiles, *, family: mosaic.Family, target, dtype, rows: int, width: int,
-               padded: bool, operands: Callable | None = None,
+def _step_seconds(tile: Tiles, *, target, dtype, operands: Callable | None,
+                  gathered_dtypes: tuple, gathered_steps: bool) -> float | None:
+    """One step of `tile` on `target` (`pricing.step_seconds`), the one step price every cost of a
+    derivation's tiles reads (`_tile_cost`, `_padded_side`): its operands' bytes and decoded forms
+    `operands(tile)`'s where given (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted
+    matrix's, row 5387), else `dtype`'s, its gathered operands' fills of `gathered_dtypes`; None where
+    `target` states no tensor rate."""
+    itemsize = jnp.dtype(dtype).itemsize
+    itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
+    return pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype,
+                                gathered_dtypes=gathered_dtypes, gathered_steps=gathered_steps)
+
+
+def _tile_cost(tile: Tiles, *, family: mosaic.Family, rows: int, width: int, padded: bool, step: Callable,
                walk: Callable | None = None) -> tuple[float, float] | None:
-    """One tile's seconds per useful output element-step (`pricing.step_seconds`, weighted by tile padding as
-    `_padded_side` weighs grouped rows, tie-broken by operand reads per FLOP `1/M + 1/N`): the single cost
-    model every family's derivation reads (docs/design/kernel-templates.md §7, rows 11944, 11983); None
-    where `target` states no tensor rate. Leaving out the call's constant `rows` factor lets even `rows == 0`
-    rank its tiles alike. `operands(tile)`, where given, the launch's operands' bytes and decoded forms
-    (`grouped_matmul.MosaicGmm._operand_bytes`: a packed or converted matrix's, row 5387), else `dtype`'s.
-    `walk(tile)`, where given, the launch's walk's seconds at the tile (`derived`'s `walk`: its waves and its
-    epilogue), which then stands for its seconds per element-step, infinite where the device states no
-    rate."""
+    """One tile's seconds per useful output element-step (`step(tile)`, `_step_seconds`, weighted by tile
+    padding as `_padded_side` weighs grouped rows, tie-broken by operand reads per FLOP `1/M + 1/N`): the
+    single cost model every family's derivation reads (docs/design/kernel-templates.md §7, rows 11944,
+    11983); None where its step states none. Leaving out the call's constant `rows` factor lets even
+    `rows == 0` rank its tiles alike. `walk(tile)`, where given, the launch's walk's seconds at the tile
+    (`derived`'s `walk`: its waves and its epilogue), which then stands for its seconds per element-step,
+    infinite where the device states no rate."""
     row_tile, columns = pricing.tile_rows(tile, family), pricing.tile_columns(tile, family)
     if walk is not None:
         walked = walk(tile)
         return None if math.isinf(walked) else (walked, 1.0 / tile.block_m + 1.0 / columns)
-    itemsize = jnp.dtype(dtype).itemsize
-    itemsizes, decoded = ((itemsize, itemsize), (None, None)) if operands is None else operands(tile)
-    seconds = pricing.step_seconds(tile, target, itemsizes, decoded, issued=dtype)
+    seconds = step(tile)
     if seconds is None:
         return None
     row_work = (rows + row_tile / 2) if padded else (axes.whole(rows, row_tile))
@@ -577,13 +592,13 @@ def _steps(family: mosaic.Family, depths: tuple[int, ...] | None, depth: int | N
             if (depth is None or depth % step == 0) and step % unit == 0]
 
 
-def _side(layouts: tuple, consumers: int, role: int, most_rows: int, columns: list[int], rows: int, target,
-          dtype, steps: list[int], *, padded: bool, sharing: int, operands: Callable | None = None) -> int:
+def _side(layouts: tuple, consumers: int, role: int, most_rows: int, columns: list[int], rows: int,
+          steps: list[int], *, padded: bool, step: Callable, sharing: int) -> int:
     """`derived`'s rows at `consumers`, `sharing` of them splitting a tile's rows: a grouped call's weighing
-    its groups' padding (`_padded_side`), every other call's balancing its reads (`_balanced_side`)."""
+    its groups' padding (`_padded_side`, its tiles' steps priced by `step`), every other call's balancing
+    its reads (`_balanced_side`)."""
     if padded:
-        return _padded_side(layouts, consumers, role, most_rows, columns, rows, target, dtype, steps,
-                            operands)
+        return _padded_side(layouts, consumers, role, most_rows, columns, rows, steps, step)
     return _balanced_side(layouts, consumers, role, most_rows, sharing=sharing)
 
 
@@ -597,12 +612,12 @@ def _balanced_side(layouts: tuple, consumers: int, role: int, most_rows: int, *,
 
 
 def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, columns: list[int], rows: int,
-                 target, dtype, steps: list[int], operands: Callable | None = None) -> int:
+                 steps: list[int], step: Callable) -> int:
     """`derived`'s rows at `consumers` for a grouped call of `rows` rows a group on average: each group's
     last row tile holds half a tile of rows of padding on average, which its products multiply as any
     rows, so a tile of m rows does r / (r + m/2) of its products' work for the group's rows; the rows, in
-    whole roles up to `most_rows`, whose step on `target` (`pricing.step_seconds`: its products at the
-    tensor rate or its operands through shared memory, the longer), at the widest of `columns` the
+    whole roles up to `most_rows`, whose step (`step`, `_step_seconds`: its products at the tensor rate or
+    its operands through shared memory, the longer), at the widest of `columns` the
     consumers' accumulator area holds at those rows, costs least a row and a column of that useful work;
     the longest rows among equals. A tensor-bound step so takes shorter rows as a group's padding weighs
     more, where a step its shared memory bounds keeps the balanced side's fewer reads. An A100's mma.sync
@@ -619,8 +634,7 @@ def _padded_side(layouts: tuple, consumers: int, role: int, most_rows: int, colu
     for block_m in range(role, tallest + 1, role):
         block_n = next(block_n for block_n in columns if block_n * block_m <= area)
         tiles = Tiles(block_m, block_n, steps[0], 2, 1, warpgroups=consumers, family=layouts[0].name)
-        price = _tile_cost(tiles, family=layouts[0], target=target, dtype=dtype, rows=rows, width=block_n,
-                           padded=True, operands=operands)
+        price = _tile_cost(tiles, family=layouts[0], rows=rows, width=block_n, padded=True, step=step)
         if price is None:
             return balanced
         if best is None or price[0] <= best[0]:

@@ -1523,6 +1523,13 @@ class Transport[Allocated, Opened](abc.ABC):
     gathered input gradient's producer spilled past setmaxnreg's least with one; their tables extended to
     every tile's rows."""
 
+    gathers_four_rows: bool = False
+    """Whether its gathered rings fill a step's rows by TMA's four-row gathers (`cp.async.bulk.tensor...
+    tile::gather4`: tcgen05's load warps', `gathered.Committed`), each instruction four rows of a row's
+    swizzled 128-byte piece: a step's instructions (`pricing.step_gathers`) priced at the die's measured
+    gather fact (`targets.GpuTarget.gather_latency`), an overlapped unit of the step beside its products and
+    shared reads; none where the die states none, or the family gathers otherwise (cp.async's rows)."""
+
     selects_sources: bool = False
     """Whether a step's view may choose its source at run time among several arrays' views (`rings.Among`, a
     traced index), each step's load copying the chosen one's alone (`Ring.copied`): a ring family's; not a

@@ -1326,6 +1326,7 @@ impl PyTargetHandle {
                 Option<(f64, f64)>,
                 Option<(f64, f64)>,
                 Option<(f64, f64)>,
+                Option<(f64, f64)>,
             ),
         >,
         int8_triton_gemm: bool,
@@ -1358,7 +1359,10 @@ impl PyTargetHandle {
         let clocked_map = clocked
             .into_iter()
             .map(
-                |(k, (step, kernel_step, product, barrier, copy, mma, fence, store, store_reduce))| {
+                |(
+                    k,
+                    (step, kernel_step, product, barrier, copy, mma, fence, store, store_reduce, gather),
+                )| {
                     (
                         k,
                         Clocked {
@@ -1371,6 +1375,7 @@ impl PyTargetHandle {
                             fence,
                             store,
                             store_reduce,
+                            gather,
                         },
                     )
                 },
@@ -1601,6 +1606,7 @@ fn target_spec_to_pydict<'py>(py: Python<'py>, spec: &TargetSpec) -> PyResult<Bo
                 c.fence,
                 c.store,
                 c.store_reduce,
+                c.gather,
             ),
         )?;
     }
