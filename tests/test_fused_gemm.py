@@ -472,17 +472,18 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
 
 
 def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_product():
-    """A router's logits (`x.astype(fp32)` of bf16 rows held in batch and sequence axes, times an fp32 matrix
-    at the highest precision) through the algebra's fusion pass: the region holding the widening as its
-    prologue is taken, its widening the launch's own stage (`fused_gemm._prologue`'s `Widened`, reported as
-    the prologue's), so each launch reads the rows at their own dtype, one part against the matrix's three.
-    A B300 census's region of the widening went untaken, its stage unreported, the region without it written
-    with fp32 rows split three ways (58 GB a step, row 17085)."""
+    """A router's capped logits (`x.astype(fp32)` of bf16 rows held in batch and sequence axes, times an fp32
+    matrix at the highest precision, a softcap past it) through the algebra's fusion pass: the region holding
+    the widening as its prologue and the cap as its epilogue is taken, its widening the launch's own stage
+    (`fused_gemm._prologue`'s `Widened`, reported as the prologue's), so each launch reads the rows at their
+    own dtype, one part against the matrix's three. A B300 census's such region went untaken, its prologue
+    unreported, the region without it written with fp32 rows split three ways (58 GB a step, row 17085)."""
     from dew import algebra
     from dew.nn.kernels import grouped_matmul, tuning
 
     def logits(x, w):
-        return jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+        product = jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+        return 30.0 * jnp.tanh(product / 30.0)
 
     shapes = (jax.ShapeDtypeStruct((4, 512, 2048), jnp.bfloat16),
               jax.ShapeDtypeStruct((2048, 256), jnp.float32))
