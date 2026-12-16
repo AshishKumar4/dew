@@ -879,9 +879,9 @@ def _gemm_t_beside(lhs, cotangents: tuple, group_sizes, *, out_dtype, precision:
 class PackedCase:
     """An NVFP4 product as its selector reads it (`NVFP4`): the tile the template's packed launch plans for
     it on the target (`grouped_quantized.MosaicPackedGmm`, `plan`'s), None where it plans none, planned only
-    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows`, and whether its
-    operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the packed
-    launch reads one device's of whole."""
+    where the selector weighs the packed kernel (`gemm_words.WordPackedCase`'s rule); its `rows`, and whether
+    its operands are whole arrays (`whole`: no mesh or placement splits them, `launched_whole`), which the
+    packed launch reads one device's of whole."""
 
     plan: Callable[[], tiling.Tiles | None]
     rows: int
