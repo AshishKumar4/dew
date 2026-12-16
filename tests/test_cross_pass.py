@@ -218,12 +218,12 @@ def _results(forward):
     return jax.jit(run)
 
 
-def _step_draw(looped, *, selects: bool = False):
+def _step_draw(looped, *, selects: bool = False, shape=(2, 12)):
     """A seed's gated draw of `looped` and a cotangent of its logits; where its attention `selects` its keys
     (the 'clocked' form's QSA indexer, its keys the k site's input a pass's messages merge into), the seed's
     first draw whose selections clear `selection_margins.MARGIN`, so both runs compared select alike: near a
     tie the order each rounds in moves a block across the budget's edge."""
-    draw = with_logit_cotangent(gated_draw(looped, salt=0xC402), VOCAB, 0xC403 + looped.loop.steps)
+    draw = with_logit_cotangent(gated_draw(looped, shape, salt=0xC402), VOCAB, 0xC403 + looped.loop.steps)
     if not selects:
         return draw
     captured = selection_margins.capture(looped)
@@ -260,13 +260,18 @@ def _unrolled(looped, dtype):
 def test_a_loop_passing_messages_computes_its_passes_unrolled(case, request):
     """With nonzero gates, compare logits and every gradient to the passes unrolled by hand.
     The two-pass depth gradients stay undecided after eight draws and their redraws. Against
-    the reference as written, `seeds_for` sizes the weighed check at 256 independent draws."""
+    the reference as written, `seeds_for` sizes the weighed check at 256 independent draws.
+    The clocked forms draw eight rows of 12 tokens: their passes sum in another order than the passes
+    unrolled by hand, which agree to a few roundings (a median 3e-7 of in_proj_b's gradient, no draw past
+    9e-7, each selection clear by 6e-4 or more), so at two rows of 12 each error is a handful of roundings
+    and the ratio of two such errors spread past the tail test's 0.4."""
     form, loop = case
     looped = decoder(form, **loop)
     name = f"{form}, {loop}"
     marked = request.node.get_closest_marker("check1_shards")
+    rows = 8 if form == "clocked" else 2
     assert_as_exact(_results(looped.apply), _unrolled(looped, jnp.float32),
-                    _step_draw(looped, selects=form == "clocked"), name,
+                    _step_draw(looped, selects=form == "clocked", shape=(rows, 12)), name,
                     seeds=marked_seeds(request) if marked else 8, truth_fn=_unrolled(looped, jnp.float64),
                     conditioning=marked.kwargs.get("conditioning") if marked else None)
 
