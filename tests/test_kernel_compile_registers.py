@@ -273,14 +273,13 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
 
     assert losses(lost) == ("C7512",)
     assert not losses(dataclasses.replace(lost, spilled=None))
-    default = kc._assemblies(modules.values(), "sm90", native)
+    assembled_before = len(paths)
     monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
     assert not losses(lost)
-    # The assembler's added flags are part of its assembly: under -O0 each module assembles afresh, its
-    # code its own, never the default assembly read back from either cache (`kc.assembly_flags`).
-    unoptimized = kc._assemblies(modules.values(), "sm90", native)
-    assert all(unoptimized[module].binary.sass != made.binary.sass for module, made in default.items()), (
-        default, unoptimized)
+    # The assembler's added flags are part of its assembly (`kc.assembly_flags`, in both caches' keys): under
+    # -O0 the module assembles afresh, the default assembly never read back for it, and once.
+    kc._assemblies(modules.values(), "sm90", native)
+    assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
 
 
 @lowers("sm80")
