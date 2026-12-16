@@ -1738,8 +1738,8 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
           summed_as: tuple = (), joined: jax.Array | None = None, beside: tuple = (), chained: tuple = (),
           selected: generation.Route | None = None, visible_epilogue: bool = False, rows_dtype=None):
     """`gemm`'s value, on grouped operands; `rows_dtype`, the dtype `lhs`'s values arrived in before their
-    widening, its fp32 product's bf16 parts counted from it (`_arrived`); `summed_as`, the outputs of the
-    product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
+    widening, its fp32 product's bf16 parts counted from it (`_parts_counted`); `summed_as`, the outputs of
+    the product whose accumulator it recomputes (a reverse pass's, at fp32), whose sums it repeats
     (`product.promoted`: an fp32 output's exact sums, a 16-bit one's not); `first`, a stacked `rhs`'s matrix
     its first group reads (`_grouped`); `gather`, the rows of `lhs` its rows are, and `scatter`, the outputs'
     rows they land at (`gemm`'s); `joined`, rows of `lhs`'s shape that `paired` multiplies into the one
@@ -1750,7 +1750,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_launched, part_counts
+    from dew.nn.kernels.gemm_route import _parts_launched
 
     if isinstance(prologue, Parted) and gather is not None:
         # Gathered rows in ranges (row 17035): their operand formed apart (`_formed_rows`), its table spent.
@@ -1769,7 +1769,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
         holds = jnp.promote_types(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = part_counts(_arrived(rows_dtype, lhs.dtype), rhs.dtype if holds else lhs.dtype, precision)
+        counts = _parts_counted(rows_dtype, lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         own = functools.partial(
@@ -2222,12 +2222,18 @@ def _in_parts(product, lhs, rhs, counts: tuple[int, int], epilogue, epilogue_arr
                    dtypes)
 
 
-def _arrived(dtype, widened) -> jnp.dtype:
-    """The dtype an fp32 product's rows' bf16 parts are counted from (`part_counts`): the float `dtype` their
-    values arrived in where their `widened` dtype holds it (a bf16 row one part, its product three terms, no
-    zero parts stored), else `widened`."""
-    held = dtype is not None and jnp.issubdtype(dtype, jnp.floating)
-    return jnp.dtype(dtype if held and jnp.promote_types(dtype, widened) == jnp.dtype(widened) else widened)
+def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:
+    """An fp32 product's operands' bf16 part counts (`part_counts`): whether it splits at all its operands'
+    as it multiplies them (`lhs_dtype`, its rows widened to its compute dtype, and `rhs_dtype`), its rows'
+    count then the float dtype's their values `arrived` in where the widened rows hold it (a bf16 row one
+    part: with a bf16 matrix one bf16 product, with an fp32 one three; no zero parts stored)."""
+    from dew.nn.kernels.gemm_route import part_counts
+
+    counts = part_counts(lhs_dtype, rhs_dtype, precision)
+    if counts is None or arrived is None or not jnp.issubdtype(arrived, jnp.floating):
+        return counts
+    held = jnp.promote_types(arrived, lhs_dtype) == jnp.dtype(lhs_dtype)
+    return (bf16_part_count(arrived), counts[1]) if held else counts
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
