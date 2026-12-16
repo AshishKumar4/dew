@@ -803,8 +803,8 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
 @pytest.mark.parametrize("gated", [False, True], ids=["plain", "gated hyper-connections"])
 def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_that_many(gated):
     """A count of passes given per call over a loop scoring its first pass's exit run apart after its passes
-    (`looping._first_exit`), its passes recomputed (`Loop.remat`), its streams hyper-connected under a gated
-    head or none: the exit's switch hands its taps on to the coda, the last gate and the final norm and head
+    (`looping._first_exit`), its passes recomputed (`Loop.remat`), plain or reading its residuals over streams
+    hyper-connected under a gated head: the exit's switch hands its taps on to the coda, the last gate and the final norm and head
     that read them after it, so no switch's skipped branch, forward or transposed, fills an output with a
     zero of a parameter's type, where the exit's skipped branch wrote a zero gradient of every coda layer, the
     final norm and the gated head (row 17134); its spans run their forward once, the passes' checkpoints
@@ -815,7 +815,9 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
 
     streams = {"hyper_connections": HyperConnections(hc_mult=4, head="gated", hc_lowrank=8),
                "pre_norms": False, "final_norm": False} if gated else {}
-    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT], remat=True)
+    # Streams loop under residual reads alone, which keep them whole between passes.
+    reads = {"rule": ResidualReads(1, TimeReads(3)), "step_norm": False} if gated else {}
+    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT], remat=True, **reads)
     capped = tiny(num_layers=4, loop=loop, dtype="float32", **streams)
     counted = _scored(capped, counted=True)
     tree, *rest = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C4)(0)
