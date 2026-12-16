@@ -157,8 +157,9 @@ def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_eve
     assert sorted(report["refused"] for report in reports) == ["OutsideTable", "PeerFailure"]
 
 
-@pytest.mark.parametrize("mode, steps", [("survived_validation", 4), ("evicted_validation", 3)])
-def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode, steps):
+@pytest.mark.parametrize("mode, steps, failed", [("survived_validation", 5, [1, 2, 3, 4]),
+                                                 ("evicted_validation", 3, [1])])
+def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode, steps, failed):
     """A two-process fit whose evaluations fail on one rank alone, in work that rank does on its own, trains
     past each on every rank to its last step: each rank's own work is agreed before the next collective, so
     both meet each failure at one agreement and train on (`Evaluator.midway`) where one left its peer waiting
@@ -174,6 +175,8 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
     reports = run_pool(mode, tmp_path / "pool", 2, devices=1, tokens=train.train, held_tokens=train.train,
                        seq_len=4, timeout=300,
                        script=Path(__file__).with_name("bounded_validation_worker.py"))
+    # Every rank went on past each failure at its step, and trained on to its last update.
+    assert [report["survived"] for report in reports] == [failed, failed]
     assert [report["step"] for report in reports] == [steps, steps]
 
 

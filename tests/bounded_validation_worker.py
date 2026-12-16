@@ -30,7 +30,8 @@ def survived_validation(args) -> dict:
     rank does on its own: its rows' token count (`evaluation._counted_tokens`), the weights it brings to its
     devices (`Evaluator.averaged`), before the evaluation's first collective, its peer inside it, and past its
     last, as a score the rank finishes on its host: every rank agrees each outcome and trains past it
-    (`Evaluator.survived`, `dew._coordination.agreed_outcome`), none waiting on a peer that left."""
+    (`Evaluator.survived`, `dew._coordination.agreed_outcome`), none waiting on a peer that left, to a fifth
+    update past them; and the steps whose failure it went on past (`survivals`)."""
     import jax
 
     from dew.training import evaluation
@@ -63,7 +64,22 @@ def survived_validation(args) -> dict:
 
     evaluation._counted_tokens, evaluation.Evaluator.averaged = failing, unplaced
     evaluation.Evaluator.evaluation = evaluated
-    return {"step": scored_fit(args, steps=4)}
+    agreed = survivals()
+    return {"step": scored_fit(args, steps=5), "survived": agreed}
+
+
+def survivals() -> list[int]:
+    """The steps whose evaluation's failure this rank went on past (`Evaluator._survived`), as it goes on."""
+    from dew.training import evaluation
+
+    survived, agreed = evaluation.Evaluator._survived, []
+
+    def noted(self, failure, run, step, phase):
+        agreed.append(int(step))
+        return survived(self, failure, run, step, phase)
+
+    evaluation.Evaluator._survived = noted
+    return agreed
 
 
 def evicted_validation(args) -> dict:
@@ -86,7 +102,8 @@ def evicted_validation(args) -> dict:
         return held
 
     evaluation.fetched = unfetched
-    return {"step": hosted_fit(args)}
+    agreed = survivals()
+    return {"step": hosted_fit(args), "survived": agreed}
 
 
 def hosted_fit(args) -> int:
