@@ -488,17 +488,29 @@ pub struct ExtractGraph {
     pub nodes: Vec<ExtractNode>,
     pub class_nodes: Vec<Vec<usize>>,
     pub num_levels: usize,
+    class_sizes: Vec<usize>,
+    max_class_size: usize,
+    max_arity: usize,
+    max_level_width: usize,
     level_widths: Vec<usize>,
     level_has_added: Vec<bool>,
 }
 
 impl ExtractGraph {
     pub fn new(num_classes: usize, num_levels: usize) -> Self {
+        let mut class_nodes = Vec::with_capacity(num_classes);
+        for _ in 0..num_classes {
+            class_nodes.push(Vec::new());
+        }
         Self {
             num_classes,
             nodes: Vec::new(),
-            class_nodes: vec![Vec::new(); num_classes],
+            class_nodes,
             num_levels,
+            class_sizes: vec![0usize; num_classes],
+            max_class_size: 0,
+            max_arity: 0,
+            max_level_width: 0,
             level_widths: vec![0usize; num_levels],
             level_has_added: vec![false; num_levels],
         }
@@ -516,6 +528,9 @@ impl ExtractGraph {
             if lvl_idx < self.num_levels {
                 if lvl.summed.len() > self.level_widths[lvl_idx] {
                     self.level_widths[lvl_idx] = lvl.summed.len();
+                }
+                if lvl.summed.len() > self.max_level_width {
+                    self.max_level_width = lvl.summed.len();
                 }
                 if lvl.added != 0.0 || lvl.added.is_nan() {
                     self.level_has_added[lvl_idx] = true;
@@ -539,6 +554,9 @@ impl ExtractGraph {
                 }
             }
         }
+        if unique_children.len() > self.max_arity {
+            self.max_arity = unique_children.len();
+        }
         let id = self.nodes.len();
         self.nodes.push(ExtractNode {
             id,
@@ -549,6 +567,10 @@ impl ExtractGraph {
             cost,
         });
         self.class_nodes[owner].push(id);
+        self.class_sizes[owner] += 1;
+        if self.class_sizes[owner] > self.max_class_size {
+            self.max_class_size = self.class_sizes[owner];
+        }
         id
     }
 
@@ -1254,15 +1276,19 @@ pub fn build_milp_base(graph: &ExtractGraph, root: usize) -> SparseMilpBase {
     }
 }
 
-fn contains_usize(haystack: &[usize], needle: usize) -> bool {
+fn contains_usize_bounded(haystack: &[usize], max_len: usize, needle: usize) -> bool {
     let mut i = 0usize;
-    while i < haystack.len() {
+    while i < max_len && i < haystack.len() {
         if haystack[i] == needle {
             return true;
         }
         i += 1;
     }
     false
+}
+
+fn contains_usize(haystack: &[usize], needle: usize) -> bool {
+    contains_usize_bounded(haystack, haystack.len(), needle)
 }
 
 /// Exact lexicographic comparison of precomputed flat level-value slices over `len` levels.
@@ -1382,7 +1408,10 @@ impl FlatGraphCosts {
                     let width = graph.level_widths[lvl_idx];
                     let mut best = lvl.peak;
                     let mut s_idx = 0usize;
-                    while s_idx < width && s_idx < lvl.summed.len() {
+                    while s_idx < graph.max_level_width
+                        && s_idx < width
+                        && s_idx < lvl.summed.len()
+                    {
                         let v = lvl.summed[s_idx];
                         if v.is_nan() || v < 0.0 {
                             can_prune = false;
@@ -1530,7 +1559,9 @@ fn sift_down_nodes(
     end_rel: usize,
     flat: &FlatGraphCosts,
 ) {
-    while root_rel * 2 + 1 < end_rel {
+    let mut depth = 0usize;
+    while depth < 64 && root_rel * 2 + 1 < end_rel {
+        depth += 1;
         let left = root_rel * 2 + 1;
         let mut swap = root_rel;
         if flat.cmp_nodes(nodes[start + swap], nodes[start + left]) == Ordering::Less {
@@ -1562,7 +1593,8 @@ fn heapsort_nodes(
     max_len: usize,
     flat: &FlatGraphCosts,
 ) {
-    let n = end - start;
+    let raw_n = end - start;
+    let n = if raw_n < max_len { raw_n } else { max_len };
     if max_len <= 1 || n <= 1 {
         return;
     }
@@ -1575,12 +1607,17 @@ fn heapsort_nodes(
         return;
     }
     let mut heap_start = n / 2;
-    while heap_start > 0 {
+    let max_build = max_len / 2;
+    let mut build_steps = 0usize;
+    while build_steps < max_build && heap_start > 0 {
+        build_steps += 1;
         heap_start -= 1;
         sift_down_nodes(nodes, start, heap_start, n, flat);
     }
     let mut heap_end = n;
-    while heap_end > 1 {
+    let mut pop_steps = 0usize;
+    while pop_steps < max_len && heap_end > 1 {
+        pop_steps += 1;
         heap_end -= 1;
         let tmp = nodes[start];
         nodes[start] = nodes[start + heap_end];
@@ -1617,6 +1654,8 @@ where
 
     // Flatten non-self-loop candidates into one contiguous CSR buffer and sort each class in
     // place by precomputed flat node values ascending so optimal branches appear first.
+    let max_class_size = graph.max_class_size;
+    let max_arity = graph.max_arity;
     let mut class_offsets = vec![0usize; num_classes + 1];
     let mut sorted_nodes = Vec::with_capacity(graph.nodes.len());
     let mut cls_i = 0usize;
@@ -1624,16 +1663,16 @@ where
         class_offsets[cls_i] = sorted_nodes.len();
         let members = &graph.class_nodes[cls_i];
         let mut mi = 0usize;
-        while mi < members.len() {
+        while mi < max_class_size && mi < members.len() {
             let nid = members[mi];
-            if !contains_usize(&graph.nodes[nid].unique_children, cls_i) {
+            if !contains_usize_bounded(&graph.nodes[nid].unique_children, max_arity, cls_i) {
                 sorted_nodes.push(nid);
             }
             mi += 1;
         }
         let start = class_offsets[cls_i];
         let end = sorted_nodes.len();
-        heapsort_nodes(&mut sorted_nodes, start, end, members.len(), flat);
+        heapsort_nodes(&mut sorted_nodes, start, end, max_class_size, flat);
         cls_i += 1;
     }
     class_offsets[num_classes] = sorted_nodes.len();
@@ -1740,7 +1779,7 @@ where
         let prev_needed_len = needed_len;
         let chs = &graph.nodes[nid].unique_children;
         let mut chi = 0usize;
-        while chi < num_classes && chi < chs.len() {
+        while chi < max_arity && chi < chs.len() {
             let ch = chs[chi];
             if chosen[ch].is_none() && !in_needed[ch] {
                 in_needed[ch] = true;
@@ -1981,10 +2020,11 @@ fn is_partial_acyclic_dense(
     let epoch = *visit_epoch;
     let mut sp = 0usize;
     let max_pops = visited.len();
+    let max_arity = graph.max_arity;
     if let Some(nid) = chosen[start_cls] {
         let chs = &graph.nodes[nid].unique_children;
         let mut ci = 0usize;
-        while ci < max_pops && ci < chs.len() {
+        while ci < max_arity && ci < chs.len() {
             let ch = chs[ci];
             if ch == start_cls {
                 return false;
@@ -2008,7 +2048,7 @@ fn is_partial_acyclic_dense(
         if let Some(nid) = chosen[cur] {
             let chs = &graph.nodes[nid].unique_children;
             let mut ci = 0usize;
-            while ci < max_pops && ci < chs.len() {
+            while ci < max_arity && ci < chs.len() {
                 let ch = chs[ci];
                 if ch == start_cls {
                     return false;
