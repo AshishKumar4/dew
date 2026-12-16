@@ -172,6 +172,9 @@ class Choice(enum.StrEnum):
     NVFP4_BLOCK = 'nvfp4_block'
     NVFP4_QUANTIZE = 'nvfp4_quantize'
     PAGED_DECODE = 'paged_decode'
+    PROLOGUE_PULLBACK = 'prologue_pullback'
+    """An entrywise GEMM prologue's pullback where no product's epilogue carries it: the rows' launch or XLA's
+    fusion (`dew.nn.kernels.templates.gemm.pulled.PULLED`)."""
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
     ROUTED_SUM = 'routed_sum'

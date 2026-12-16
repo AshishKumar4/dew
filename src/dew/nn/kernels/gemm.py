@@ -73,6 +73,7 @@ from dew.nn.kernels.templates.gemm import (
     grouped_spec,
     launched_whole,
     quantized,
+    routed_rows,
     rows_gathered_wide,
     rows_permuted,
     scattered,
@@ -391,7 +392,8 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
             d_lhs, d_prologue = ((d_operand if gather is not None else d_operand.astype(tokens.dtype), ())
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
-                                                      group_sizes, d_operand.astype(compute), compute))
+                                                      group_sizes, d_operand.astype(compute), compute,
+                                                      {**options, 'gather': read}))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
             d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
@@ -811,7 +813,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         if not dense:
             # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
             # was a select XLA kept, the rows read and written again before the product.
-            lhs = jnp.where(_routed(group_sizes, lhs.shape[0])[:, None], lhs, 0)
+            lhs = jnp.where(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs, 0)
         wide = at_least_fp32(compute)  # an fp64 product's sum in fp64
         # Each group's rows contracted, XLA's ragged dot's own weight gradient (its transpose's form) on the
         # operands as they are: a pullback from a matrix made here would hand a vmapped call (a pipeline
@@ -2095,8 +2097,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
     # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
     # cotangent is its dtype), each route rounded there before the sum (row 13508, open).
-    d_lhs, d_prologue = _prologue_cotangents(prologue, lhs.astype(wide) if wide_rows else lhs,
-                                             prologue_arrays, prologue_axes, group_sizes, d_operand, compute)
+    rows = lhs.astype(wide) if wide_rows else lhs
+    d_lhs, d_prologue = _prologue_cotangents(prologue, rows, prologue_arrays, prologue_axes, group_sizes,
+                                             d_operand, compute, plain)
     sides = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
 
@@ -2133,7 +2136,7 @@ def _prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior
     sides = (*(() if prior is None else (prior,)), lhs, *arrays)
     axes = (('rows', 'columns'),) * len(sides)
     if grouped:
-        active = (jnp.arange(lhs.shape[0], dtype=jnp.int32) < jnp.sum(group_sizes)).astype(jnp.int32)
+        active = routed_rows(group_sizes, lhs.shape[0]).astype(jnp.int32)
         sides, axes = (*sides, active), (*axes, ('rows',))
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays))
     if emit_operand:
@@ -2353,17 +2356,21 @@ def _meaning_of(prologue: Callable) -> Callable:
     return _PROLOGUE_MEANINGS.get(prologue, prologue)
 
 
-def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None):
-    """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's: through
-    the VJP of `prologue(...)` rounded to `compute`. Only product rows past the routed rows have zero
-    cotangent. A whole prologue can read *inputs* past that boundary from routed outputs. Only a
-    row-independent VJP may substitute the first active row for an unused row whose derivative is
-    undefined (for example a normalization at zero)."""
+def _prologue_cotangents(prologue, lhs, arrays, axes_of, group_sizes, d_operand, compute=None,
+                         plain: dict | None = None):
+    """The cotangents of `lhs` and the prologue's side operands from the multiplied operand's, through the VJP
+    of `prologue(...)` rounded to `compute`: an entrywise one's (`_entrywise` of the rows it pulls back, the
+    product's own, gathered or not) on its launch where its selector takes it (`pulled.launched`). Rows past the routed rows take zero
+    cotangent; a whole prologue may read inputs past them, and only a row-independent VJP substitutes the
+    first active row for an unused one whose derivative is undefined (a normalization at zero)."""
+    from .templates.gemm import pulled
     from .templates.gemm.locality import independent_pullback
-    # A bound prologue pulled back through its meaning, whole (`_PROLOGUE_MEANINGS`).
-    prologue = _meaning_of(prologue)
+    entrywise = plain is not None and _entrywise(lhs, prologue, arrays, axes_of, {**plain, 'gather': None})
+    prologue = _meaning_of(prologue)  # a bound prologue pulled back through its meaning, whole
     dtype = jnp.dtype(lhs.dtype if compute is None else compute)
-    routed = _routed(group_sizes, lhs.shape[0])
+    if entrywise and (found := pulled.launched(prologue, dtype, d_operand, lhs, arrays, group_sizes)):
+        return found[0], tuple(found[1:])
+    routed = routed_rows(group_sizes, lhs.shape[0])
     nonempty = jnp.sum(group_sizes) > 0
     independent = independent_pullback(prologue, lhs, arrays, axes_of, dtype)
 
@@ -2491,8 +2498,3 @@ def _held(group_sizes) -> Callable:
 def _matrices_grouped(rhs, paired, beside: tuple) -> tuple:
     """A `gemm` call's matrices as its launches read them (`as_groups`): its own, its pair's, those beside."""
     return as_groups(rhs), None if paired is None else as_groups(paired), tuple(map(as_groups, beside))
-
-
-def _routed(group_sizes: jax.Array, rows: int) -> jax.Array:
-    """Whether each of `rows` rows belongs to a group."""
-    return jnp.arange(rows) < jnp.sum(group_sizes)

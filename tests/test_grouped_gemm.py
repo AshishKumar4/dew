@@ -790,6 +790,14 @@ def _down_input_gradients(target: str) -> list:
 def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GATED_EXPERTS) -> list:
     """Every launch a gated experts layer's loss and its gradient make on `target` (of `extents`, rows, depth,
     width and experts: `GATED_EXPERTS`)."""
+    with generation.assumed(target), tuning.seen() as launched:
+        _gated_experts_traced(extents)
+    return list(launched)
+
+
+def _gated_experts_traced(extents: tuple[int, int, int, int] = GATED_EXPERTS) -> None:
+    """A gated experts layer's loss and its gradient traced abstractly (of `extents`, rows, depth, width and
+    experts), as a step's makes them, on the target in scope."""
     from dew.nn import moe
 
     rows, depth, width, experts = extents
@@ -802,9 +810,60 @@ def _gated_experts_launches(target: str, extents: tuple[int, int, int, int] = GA
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               *(jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16),) * 2,
               jax.ShapeDtypeStruct((experts, width, depth), jnp.bfloat16))
-    with generation.assumed(target), tuning.seen() as launched:
-        jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
-    return list(launched)
+    jax.eval_shape(jax.grad(loss, argnums=(0, 1, 2, 3)), *shapes)
+
+
+@pytest.mark.parametrize("target", ["sm90", "sm100", "sm103"])
+def test_a_gated_experts_layers_gated_product_pulls_back_on_the_rows_launch_its_down_tile_leaves(target):
+    """Row 16796: a step's gated experts layer (`GATED_EXPERTS`) on an H100, a B200 and a B300, whose down
+    projection's input gradient leaves the gated product's pullback (its tile's registers refuse it as its
+    epilogue, `gemm._prologue_pulled`), takes that pullback on the rows' launch (`pulled.PULLED`: each
+    element's cotangents from its own tiles, read and written once), not XLA's fusion, which a B200 ran at a
+    third of its bandwidth (605 of 973 us); XLA's where the call names it."""
+    taken = {}
+    for named in ("pallas", "xla"):
+        with generation.assumed(target), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            _gated_experts_traced()
+        taken[named] = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+    assert taken == {"pallas": ["pallas"], "xla": ["xla"]}, taken
+
+
+def test_a_combined_down_projections_gated_product_pulls_back_on_the_rows_launch_as_xla_does():
+    """Row 16796: a mixture's down projection of a gated product its prologue (`activations.gated_hook`, the
+    up its side), its rows weighed and summed into their tokens (`combined.Combined`, whose reverse pulls the
+    prologue back apart, `gemm._prologue_cotangents`), differentiated: the prologue's pullback on the rows'
+    launch (`pulled.PULLED`, the fused epilogue's arithmetic, `hooks.PulledPrologue`) gives every gradient
+    bitwise as XLA's fusion of the same VJP does, the gate's, the up's, the matrices' and the weights'."""
+    from dew.nn.activations import gated_hook
+    from dew.nn.kernels.combined import Combined
+
+    tokens, top_k, hidden, width = 8, 2, 64, 32
+    sizes = jnp.asarray([5, 6, 5], jnp.int32)
+    draw = np.random.default_rng(16796)
+    order = jnp.asarray(draw.permutation(tokens * top_k), jnp.int32)
+    table = jnp.argsort(order).astype(jnp.int32).reshape(tokens, top_k)
+    gate, up = (jnp.asarray(draw.standard_normal((tokens * top_k, hidden)), jnp.bfloat16) for _ in range(2))
+    down = jnp.asarray(draw.standard_normal((3, hidden, width)) / 8, jnp.bfloat16)
+    weights = jnp.asarray(draw.random((tokens, top_k)), jnp.float32)
+    cotangent = jnp.asarray(draw.standard_normal((tokens, width)), jnp.float32)
+
+    def loss(gate, up, down, weights):
+        scales = jax.lax.stop_gradient(weights.ravel()[order])
+        prologue = Hook(gated_hook("swiglu"), (Side(up, ("rows", "depth")),))
+        out = gemm.gemm(gate, down, sizes, prologue=prologue, out_dtype=jnp.bfloat16,
+                        scatter=Combined(order, table, weights, scales))
+        return jnp.sum(out.astype(jnp.float32) * cotangent)
+
+    found = {}
+    for named in ("pallas", "xla"):
+        with generation.assumed("sm90", interpreted=True), generation.chosen(prologue_pullback=named), \
+                generation.routes() as routes:
+            found[named] = jax.grad(loss, argnums=(0, 1, 2, 3))(gate, up, down, weights)
+        taken = [each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK]
+        assert taken == [named], taken
+    for ours, theirs in zip(found["pallas"], found["xla"], strict=True):
+        np.testing.assert_array_equal(np.asarray(ours, np.float32), np.asarray(theirs, np.float32))
 
 
 def test_a_gated_experts_layers_hooks_hold_as_keys_and_travel_to_a_worker():

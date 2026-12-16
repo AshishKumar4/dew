@@ -180,6 +180,12 @@ def scattered(outs, scatter):
     return jax.tree.map(written, outs)
 
 
+def routed_rows(group_sizes: jax.Array, rows: int) -> jax.Array:
+    """Whether each of `rows` rows belongs to a group (`[rows]` bool): a grouped call's routed rows, the rest
+    its padding, which its pullbacks give zero cotangent."""
+    return jnp.arange(rows) < jnp.sum(group_sizes)
+
+
 def launched_whole(*operands) -> bool:
     """Whether a kernel launched on `operands` (arrays or pytrees of them) reads each whole on every device
     that runs it, as a launch with no partitioning rule does: no mesh axis the context leaves automatic
