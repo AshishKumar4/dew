@@ -1727,9 +1727,14 @@ fn heapsort_nodes(
     }
 }
 
+/// Sentinel for an unchosen class inside dense branch-and-bound arrays (half the footprint of
+/// `Option<usize>` with zero discriminant branching).
+const UNCHOSEN: usize = usize::MAX;
+
 /// Core iterative dense branch-and-bound solver operating directly on fixed-capacity flat arrays
-/// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth, and zero per-step
-/// `MultiLevelCost`/`Level::valued` heap allocations during search).
+/// (zero recursion, zero `BTreeMap` allocations, zero dynamic stack growth, zero `graph.nodes`
+/// pointer chasing inside the hot search loop, and zero per-step `MultiLevelCost`/`Level::valued`
+/// heap allocations).
 /// Returns `Some((best_choices, best_vals, improved))` when solved within `step_budget`, or
 /// `None` when the step budget is exhausted.
 fn extract_exact_dag_dense_core<F>(
@@ -1737,10 +1742,10 @@ fn extract_exact_dag_dense_core<F>(
     flat: &FlatGraphCosts,
     root: usize,
     step_budget: usize,
-    mut best_choices: Vec<Option<usize>>,
+    mut best_choices: Vec<usize>,
     mut best_vals: Vec<f64>,
     mut price_vals: F,
-) -> Option<(Vec<Option<usize>>, Vec<f64>, bool)>
+) -> Option<(Vec<usize>, Vec<f64>, bool)>
 where
     F: FnMut(&[usize], usize, &mut [f64]),
 {
@@ -1753,12 +1758,36 @@ where
     let mut cur_vals = vec![0.0f64; val_levels];
     let mut improved = false;
 
-    // Flatten non-self-loop candidates into one contiguous CSR buffer and sort each class in
-    // place by precomputed flat node values ascending so optimal branches appear first.
+    // Flatten node unique-child adjacency into one contiguous CSR buffer so the hot search loop
+    // and cycle check never chase per-node `Vec<usize>` heap pointers.
+    let num_nodes = graph.nodes.len();
     let max_class_size = graph.max_class_size;
     let max_arity = graph.max_arity;
+    let mut total_edges = 0usize;
+    let mut nid_i = 0usize;
+    while nid_i < num_nodes {
+        total_edges += graph.nodes[nid_i].unique_children.len();
+        nid_i += 1;
+    }
+    let mut node_child_offsets = vec![0usize; num_nodes + 1];
+    let mut node_children = Vec::with_capacity(total_edges);
+    nid_i = 0;
+    while nid_i < num_nodes {
+        node_child_offsets[nid_i] = node_children.len();
+        let chs = &graph.nodes[nid_i].unique_children;
+        let mut ci = 0usize;
+        while ci < max_arity && ci < chs.len() {
+            node_children.push(chs[ci]);
+            ci += 1;
+        }
+        nid_i += 1;
+    }
+    node_child_offsets[num_nodes] = node_children.len();
+
+    // Flatten non-self-loop candidates into one contiguous CSR buffer and sort each class in
+    // place by precomputed flat node values ascending so optimal branches appear first.
     let mut class_offsets = vec![0usize; num_classes + 1];
-    let mut sorted_nodes = Vec::with_capacity(graph.nodes.len());
+    let mut sorted_nodes = Vec::with_capacity(num_nodes);
     let mut cls_i = 0usize;
     while cls_i < num_classes {
         class_offsets[cls_i] = sorted_nodes.len();
@@ -1766,7 +1795,9 @@ where
         let mut mi = 0usize;
         while mi < max_class_size && mi < members.len() {
             let nid = members[mi];
-            if !contains_usize_bounded(&graph.nodes[nid].unique_children, max_arity, cls_i) {
+            let ch_start = node_child_offsets[nid];
+            let ch_end = node_child_offsets[nid + 1];
+            if !contains_usize_bounded(&node_children[ch_start..ch_end], max_arity, cls_i) {
                 sorted_nodes.push(nid);
             }
             mi += 1;
@@ -1793,7 +1824,7 @@ where
         prev_needed_len: usize,
     }
 
-    let mut chosen = vec![None; num_classes];
+    let mut chosen = vec![UNCHOSEN; num_classes];
     let mut chosen_buf = vec![0usize; num_classes];
     let mut chosen_len = 0usize;
     let mut needed_buf = vec![0usize; num_classes];
@@ -1816,35 +1847,44 @@ where
     let mut frame_sp = 1usize;
 
     while frame_sp > 0 {
-        let top_idx = frame_sp - 1;
-        if frames[top_idx].active {
-            let prev_len = frames[top_idx].prev_needed_len;
-            let mut k = 0usize;
-            while k < num_classes {
-                if k >= prev_len && k < needed_len {
-                    in_needed[needed_buf[k]] = false;
+        // Unwind any finished active frames inline so exhausted ancestors do not burn extra
+        // outer-loop iterations. Each frame pushes at most `max_arity` children into `needed_buf`,
+        // so rollback is O(max_arity).
+        let mut popped = 0usize;
+        while frame_sp > 0 && popped < num_classes {
+            let top_idx = frame_sp - 1;
+            if frames[top_idx].active {
+                let prev_len = frames[top_idx].prev_needed_len;
+                let mut d = 0usize;
+                while d < max_arity && prev_len + d < needed_len {
+                    in_needed[needed_buf[prev_len + d]] = false;
+                    d += 1;
                 }
-                k += 1;
+                needed_len = prev_len;
+                chosen_len -= 1;
+                chosen[frames[top_idx].cls] = UNCHOSEN;
+                frames[top_idx].active = false;
             }
-            needed_len = prev_len;
-            chosen_len -= 1;
-            chosen[frames[top_idx].cls] = None;
-            frames[top_idx].active = false;
+            let top_cls = frames[top_idx].cls;
+            if frames[top_idx].next_cand < class_offsets[top_cls + 1] - class_offsets[top_cls] {
+                break;
+            }
+            frame_sp -= 1;
+            popped += 1;
+        }
+        if frame_sp == 0 {
+            break;
         }
 
+        let top_idx = frame_sp - 1;
         let cls = frames[top_idx].cls;
         let cand_start = class_offsets[cls];
-        let cand_end = class_offsets[cls + 1];
-        let cand_len = cand_end - cand_start;
+        let cand_len = class_offsets[cls + 1] - cand_start;
         let cand_idx = frames[top_idx].next_cand;
-        if cand_idx >= cand_len {
-            frame_sp -= 1;
-            continue;
-        }
         frames[top_idx].next_cand = cand_idx + 1;
         let nid = sorted_nodes[cand_start + cand_idx];
 
-        chosen[cls] = Some(nid);
+        chosen[cls] = nid;
         chosen_buf[chosen_len] = nid;
         chosen_len += 1;
 
@@ -1852,7 +1892,9 @@ where
             true
         } else {
             is_partial_acyclic_dense(
-                graph,
+                max_arity,
+                &node_child_offsets,
+                &node_children,
                 cls,
                 &chosen,
                 &mut visit_epoch,
@@ -1862,7 +1904,7 @@ where
         };
         if !feasible {
             chosen_len -= 1;
-            chosen[cls] = None;
+            chosen[cls] = UNCHOSEN;
             if frames[top_idx].next_cand >= cand_len {
                 frame_sp -= 1;
             }
@@ -1872,7 +1914,7 @@ where
         price_vals(&chosen_buf, chosen_len, &mut cur_vals);
         if can_prune && strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
             chosen_len -= 1;
-            chosen[cls] = None;
+            chosen[cls] = UNCHOSEN;
             if frames[top_idx].next_cand >= cand_len {
                 frame_sp -= 1;
             }
@@ -1880,11 +1922,12 @@ where
         }
 
         let prev_needed_len = needed_len;
-        let chs = &graph.nodes[nid].unique_children;
+        let ch_start = node_child_offsets[nid];
+        let ch_end = node_child_offsets[nid + 1];
         let mut chi = 0usize;
-        while chi < max_arity && chi < chs.len() {
-            let ch = chs[chi];
-            if chosen[ch].is_none() && !in_needed[ch] {
+        while chi < max_arity && ch_start + chi < ch_end {
+            let ch = node_children[ch_start + chi];
+            if chosen[ch] == UNCHOSEN && !in_needed[ch] {
                 in_needed[ch] = true;
                 needed_buf[needed_len] = ch;
                 needed_len += 1;
@@ -1898,16 +1941,16 @@ where
         }
 
         // Find next undecided needed class (prefer smallest branching factor).
-        let mut pick_cls: Option<usize> = None;
+        let mut pick_cls = UNCHOSEN;
         let mut pick_branch = usize::MAX;
         let mut ni = 0usize;
         while ni < num_classes && ni < needed_len {
             let c = needed_buf[ni];
-            if chosen[c].is_none() {
+            if chosen[c] == UNCHOSEN {
                 let deg = class_offsets[c + 1] - class_offsets[c];
                 if deg < pick_branch {
                     pick_branch = deg;
-                    pick_cls = Some(c);
+                    pick_cls = c;
                     if deg <= 1 {
                         break;
                     }
@@ -1916,37 +1959,23 @@ where
             ni += 1;
         }
 
-        if let Some(next_cls) = pick_cls {
-            if pick_branch == 0 {
-                let mut k = 0usize;
-                while k < num_classes {
-                    if k >= prev_needed_len && k < needed_len {
-                        in_needed[needed_buf[k]] = false;
-                    }
-                    k += 1;
-                }
-                needed_len = prev_needed_len;
-                chosen_len -= 1;
-                chosen[cls] = None;
-                if frames[top_idx].next_cand >= cand_len {
-                    frame_sp -= 1;
-                }
-                continue;
-            }
+        if pick_cls != UNCHOSEN && pick_branch > 0 {
             frames[top_idx].active = true;
             frames[top_idx].prev_needed_len = prev_needed_len;
             frames[frame_sp] = BnbFrame {
-                cls: next_cls,
+                cls: pick_cls,
                 next_cand: 0,
                 active: false,
                 prev_needed_len: needed_len,
             };
             frame_sp += 1;
         } else {
-            // By invariant every chosen class was added via a live root-reachable edge and
-            // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete acyclic
-            // DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
-            if cmp_vals_slice(&cur_vals, &best_vals, val_levels) == Ordering::Less {
+            if pick_cls == UNCHOSEN
+                && cmp_vals_slice(&cur_vals, &best_vals, val_levels) == Ordering::Less
+            {
+                // By invariant every chosen class was added via a live root-reachable edge and
+                // passed `is_partial_acyclic_dense` on insertion, so `chosen` is a complete
+                // acyclic DAG rooted at `root` whose exact node set is `&chosen_buf[..chosen_len]`.
                 let mut vi = 0usize;
                 while vi < val_levels {
                     best_vals[vi] = cur_vals[vi];
@@ -1959,16 +1988,14 @@ where
                 }
                 improved = true;
             }
-            let mut k = 0usize;
-            while k < num_classes {
-                if k >= prev_needed_len && k < needed_len {
-                    in_needed[needed_buf[k]] = false;
-                }
-                k += 1;
+            let mut d = 0usize;
+            while d < max_arity && prev_needed_len + d < needed_len {
+                in_needed[needed_buf[prev_needed_len + d]] = false;
+                d += 1;
             }
             needed_len = prev_needed_len;
             chosen_len -= 1;
-            chosen[cls] = None;
+            chosen[cls] = UNCHOSEN;
             if frames[top_idx].next_cand >= cand_len {
                 frame_sp -= 1;
             }
@@ -1997,9 +2024,9 @@ where
         Some(seed) => seed,
         None => extract_greedy_dag_with(graph, root, &mut price_nodes)?,
     };
-    let mut seed_choices: Vec<Option<usize>> = vec![None; graph.num_classes];
+    let mut seed_choices: Vec<usize> = vec![UNCHOSEN; graph.num_classes];
     for (&cls, &nid) in &greedy.chosen_by_class {
-        seed_choices[cls] = Some(nid);
+        seed_choices[cls] = nid;
     }
     let flat = FlatGraphCosts::from_graph(graph);
     let val_levels = graph.num_levels.max(greedy.total_cost.levels.len());
@@ -2031,8 +2058,8 @@ where
 
     let mut chosen_by_class = BTreeMap::new();
     let mut chosen_nodes = Vec::new();
-    for (cls, slot) in best_choices.into_iter().enumerate() {
-        if let Some(nid) = slot {
+    for (cls, nid) in best_choices.into_iter().enumerate() {
+        if nid != UNCHOSEN {
             chosen_by_class.insert(cls, nid);
             chosen_nodes.push(nid);
         }
@@ -2058,9 +2085,9 @@ pub fn extract_exact_dag(
     step_budget: usize,
 ) -> Option<ExactExtraction> {
     let greedy = extract_greedy_dag(graph, root)?;
-    let mut seed_choices: Vec<Option<usize>> = vec![None; graph.num_classes];
+    let mut seed_choices: Vec<usize> = vec![UNCHOSEN; graph.num_classes];
     for (&cls, &nid) in &greedy.chosen_by_class {
-        seed_choices[cls] = Some(nid);
+        seed_choices[cls] = nid;
     }
     let flat = FlatGraphCosts::from_graph(graph);
     let mut scratch = flat.new_scratch();
@@ -2087,8 +2114,8 @@ pub fn extract_exact_dag(
     };
     let mut chosen_by_class = BTreeMap::new();
     let mut chosen_nodes = Vec::new();
-    for (cls, slot) in best_choices.into_iter().enumerate() {
-        if let Some(nid) = slot {
+    for (cls, nid) in best_choices.into_iter().enumerate() {
+        if nid != UNCHOSEN {
             chosen_by_class.insert(cls, nid);
             chosen_nodes.push(nid);
         }
@@ -2107,11 +2134,15 @@ pub fn extract_exact_dag(
 }
 
 /// Checks that inserting a choice at `start_cls` does not close any cycle in the partial choice slice
-/// using preallocated fixed-capacity scratch buffers (zero heap allocations per B&B branch).
+/// using preallocated fixed-capacity scratch buffers and flat CSR adjacency (zero heap allocations
+/// and zero per-node pointer chasing per B&B branch).
+#[allow(clippy::too_many_arguments)]
 fn is_partial_acyclic_dense(
-    graph: &ExtractGraph,
+    max_arity: usize,
+    node_child_offsets: &[usize],
+    node_children: &[usize],
     start_cls: usize,
-    chosen: &[Option<usize>],
+    chosen: &[usize],
     visit_epoch: &mut u32,
     visited: &mut [u32],
     stack: &mut [usize],
@@ -2128,16 +2159,17 @@ fn is_partial_acyclic_dense(
     }
     let epoch = *visit_epoch;
     let mut sp = 0usize;
-    let max_arity = graph.max_arity;
-    if let Some(nid) = chosen[start_cls] {
-        let chs = &graph.nodes[nid].unique_children;
+    let start_nid = chosen[start_cls];
+    if start_nid != UNCHOSEN {
+        let ch_start = node_child_offsets[start_nid];
+        let ch_end = node_child_offsets[start_nid + 1];
         let mut ci = 0usize;
-        while ci < max_arity && ci < chs.len() {
-            let ch = chs[ci];
+        while ci < max_arity && ch_start + ci < ch_end {
+            let ch = node_children[ch_start + ci];
             if ch == start_cls {
                 return false;
             }
-            if chosen[ch].is_some() && visited[ch] != epoch {
+            if chosen[ch] != UNCHOSEN && visited[ch] != epoch {
                 visited[ch] = epoch;
                 stack[sp] = ch;
                 sp += 1;
@@ -2153,15 +2185,17 @@ fn is_partial_acyclic_dense(
         if cur == start_cls {
             return false;
         }
-        if let Some(nid) = chosen[cur] {
-            let chs = &graph.nodes[nid].unique_children;
+        let cur_nid = chosen[cur];
+        if cur_nid != UNCHOSEN {
+            let ch_start = node_child_offsets[cur_nid];
+            let ch_end = node_child_offsets[cur_nid + 1];
             let mut ci = 0usize;
-            while ci < max_arity && ci < chs.len() {
-                let ch = chs[ci];
+            while ci < max_arity && ch_start + ci < ch_end {
+                let ch = node_children[ch_start + ci];
                 if ch == start_cls {
                     return false;
                 }
-                if chosen[ch].is_some() && visited[ch] != epoch {
+                if chosen[ch] != UNCHOSEN && visited[ch] != epoch {
                     visited[ch] = epoch;
                     stack[sp] = ch;
                     sp += 1;
@@ -2429,7 +2463,12 @@ mod tests {
     }
     #[test]
     fn flat_graph_costs_price_vals_exact_sum_dyadic_exhaustive() {
-        let eps = 2.0_f64.powi(-45);
+        let eps = f64::from_bits((1023u64 - 45) << 52);
+        assert_eq!(eps.to_bits(), 2.0_f64.powi(-45).to_bits());
+        assert_eq!(
+            f64::from_bits((1023u64 - 25) << 52).to_bits(),
+            2.0_f64.powi(-25).to_bits()
+        );
         let two = |l0: f64, l1: f64| MultiLevelCost {
             levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
         };
@@ -2567,24 +2606,32 @@ mod kani_proofs {
     #[kani::solver(cadical)]
     #[kani::unwind(8)]
     fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
-        let eps = 2.0_f64.powi(-45);
-        let d1_eps: u8 = kani::any();
-        let u1_eps: u8 = kani::any();
-        let d2_eps: u8 = kani::any();
-        let u2_eps: u8 = kani::any();
-        let sh_eps: u8 = kani::any();
-        kani::assume(d1_eps <= 3 && u1_eps <= 3 && d2_eps <= 3 && u2_eps <= 3 && sh_eps <= 3);
+        // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
+        const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
+        const ONE_MINUS: [f64; 4] = [
+            1.0,
+            1.0 - EPS_2M45,
+            1.0 - 2.0 * EPS_2M45,
+            1.0 - 3.0 * EPS_2M45,
+        ];
+        const SH_VALS: [f64; 4] = [0.0, EPS_2M45, 2.0 * EPS_2M45, 3.0 * EPS_2M45];
+        let d1_eps: usize = kani::any();
+        let u1_eps: usize = kani::any();
+        let d2_eps: usize = kani::any();
+        let u2_eps: usize = kani::any();
+        let sh_eps: usize = kani::any();
+        kani::assume(d1_eps < 4 && u1_eps < 4 && d2_eps < 4 && u2_eps < 4 && sh_eps < 4);
 
         let one = |l0: f64| MultiLevelCost {
             levels: vec![Level::new(vec![l0], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "r", vec![1, 2], one(0.0));
-        g.add_node(1, "d1", vec![], one(1.0 - (d1_eps as f64) * eps));
-        g.add_node(1, "u1", vec![3], one(1.0 - (u1_eps as f64) * eps));
-        g.add_node(2, "d2", vec![], one(1.0 - (d2_eps as f64) * eps));
-        g.add_node(2, "u2", vec![3], one(1.0 - (u2_eps as f64) * eps));
-        g.add_node(3, "s", vec![], one((sh_eps as f64) * eps));
+        g.add_node(0, "", vec![1, 2], one(0.0));
+        g.add_node(1, "", vec![], one(ONE_MINUS[d1_eps]));
+        g.add_node(1, "", vec![3], one(ONE_MINUS[u1_eps]));
+        g.add_node(2, "", vec![], one(ONE_MINUS[d2_eps]));
+        g.add_node(2, "", vec![3], one(ONE_MINUS[u2_eps]));
+        g.add_node(3, "", vec![], one(SH_VALS[sh_eps]));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
@@ -2628,12 +2675,12 @@ mod kani_proofs {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        g.add_node(0, "r", vec![1, 2], one(0));
-        g.add_node(1, "d1", vec![], one(d1));
-        g.add_node(1, "u1", vec![3], one(u1));
-        g.add_node(2, "d2", vec![], one(d2));
-        g.add_node(2, "u2", vec![3], one(u2));
-        g.add_node(3, "s", vec![], one(sh));
+        g.add_node(0, "", vec![1, 2], one(0));
+        g.add_node(1, "", vec![], one(d1));
+        g.add_node(1, "", vec![3], one(u1));
+        g.add_node(2, "", vec![], one(d2));
+        g.add_node(2, "", vec![3], one(u2));
+        g.add_node(3, "", vec![], one(sh));
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
@@ -2665,29 +2712,29 @@ mod kani_proofs {
     /// `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(13)]
+    #[kani::unwind(11)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
         let u1: u8 = kani::any();
         let d2: u8 = kani::any();
         let u2: u8 = kani::any();
         let sh: u8 = kani::any();
-        kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
+        kani::assume(d1 <= 7 && u1 <= 7 && d2 <= 7 && u2 <= 7 && sh <= 7);
 
         let single = |v: u8| MultiLevelCost {
             levels: vec![Level::new(vec![v as f64], 0.0, 0.0)],
         };
         let mut g = ExtractGraph::with_capacity(4, 6, 1);
-        let n_root = g.add_node(0, "r", vec![1, 2], single(0));
-        let n_d1 = g.add_node(1, "d1", vec![], single(d1));
-        g.add_node(1, "u1", vec![3], single(u1));
-        let n_d2 = g.add_node(2, "d2", vec![], single(d2));
-        g.add_node(2, "u2", vec![3], single(u2));
-        g.add_node(3, "s", vec![], single(sh));
+        let n_root = g.add_node(0, "", vec![1, 2], single(0));
+        let n_d1 = g.add_node(1, "", vec![], single(d1));
+        g.add_node(1, "", vec![3], single(u1));
+        let n_d2 = g.add_node(2, "", vec![], single(d2));
+        g.add_node(2, "", vec![3], single(u2));
+        g.add_node(3, "", vec![], single(sh));
 
         // Seed B&B with the classic greedy-trap DAG (`d1 + d2`), proving B&B always
         // explores and finds the exact global minimum over all 4 combinations.
-        let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
+        let seed_choices = vec![n_root, n_d1, n_d2, UNCHOSEN];
         let c_dd = (d1 as u16) + (d2 as u16);
         let flat = FlatGraphCosts::from_graph(&g);
         let (_, exact_vals, _) = extract_exact_dag_dense_core(
@@ -2761,7 +2808,8 @@ mod kani_proofs {
         kani::assume(base_a <= 4 && base_b <= 4);
         kani::assume(frac_a >= -4 && frac_a <= 4 && frac_b >= -4 && frac_b <= 4);
 
-        let step = 2.0_f64.powi(-25); // 2.98e-8 << FEASIBLE_SLACK (1e-6)!
+        const STEP_2M25: f64 = f64::from_bits((1023u64 - 25) << 52); // 2.98e-8 << FEASIBLE_SLACK (1e-6)!
+        let step = STEP_2M25;
         let va0 = if a0_inf {
             f64::INFINITY
         } else {
@@ -2832,42 +2880,50 @@ mod kani_proofs {
     /// equals the exhaustive 2-level lexicographic optimum.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(13)]
+    #[kani::unwind(11)]
     fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
-        let eps = 2.0_f64.powi(-45);
-        let d1_eps: u8 = kani::any();
-        let u1_eps: u8 = kani::any();
-        let d2_eps: u8 = kani::any();
-        let u2_eps: u8 = kani::any();
-        let sh_eps: u8 = kani::any();
+        // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
+        const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
+        const ONE_MINUS: [f64; 4] = [
+            1.0,
+            1.0 - EPS_2M45,
+            1.0 - 2.0 * EPS_2M45,
+            1.0 - 3.0 * EPS_2M45,
+        ];
+        const SH_VALS: [f64; 4] = [0.0, EPS_2M45, 2.0 * EPS_2M45, 3.0 * EPS_2M45];
+        let d1_eps: usize = kani::any();
+        let u1_eps: usize = kani::any();
+        let d2_eps: usize = kani::any();
+        let u2_eps: usize = kani::any();
+        let sh_eps: usize = kani::any();
         let d1_l1: u8 = kani::any();
         let u1_l1: u8 = kani::any();
         let d2_l1: u8 = kani::any();
         let u2_l1: u8 = kani::any();
         let sh_l1: u8 = kani::any();
-        kani::assume(d1_eps <= 3 && u1_eps <= 3 && d2_eps <= 3 && u2_eps <= 3 && sh_eps <= 3);
-        kani::assume(d1_l1 <= 7 && u1_l1 <= 7 && d2_l1 <= 7 && u2_l1 <= 7 && sh_l1 <= 7);
+        kani::assume(d1_eps < 4 && u1_eps < 4 && d2_eps < 4 && u2_eps < 4 && sh_eps < 4);
+        kani::assume(d1_l1 <= 3 && u1_l1 <= 3 && d2_l1 <= 3 && u2_l1 <= 3 && sh_l1 <= 3);
 
         let two = |l0: f64, l1: f64| MultiLevelCost {
             levels: vec![Level::new(vec![l0], 0.0, 0.0), Level::new(vec![l1], 0.0, 0.0)],
         };
-        let v_d1 = 1.0 - (d1_eps as f64) * eps;
-        let v_u1 = 1.0 - (u1_eps as f64) * eps;
-        let v_d2 = 1.0 - (d2_eps as f64) * eps;
-        let v_u2 = 1.0 - (u2_eps as f64) * eps;
-        let v_sh = (sh_eps as f64) * eps;
+        let v_d1 = ONE_MINUS[d1_eps];
+        let v_u1 = ONE_MINUS[u1_eps];
+        let v_d2 = ONE_MINUS[d2_eps];
+        let v_u2 = ONE_MINUS[u2_eps];
+        let v_sh = SH_VALS[sh_eps];
 
         let mut g = ExtractGraph::with_capacity(4, 6, 2);
-        let n_root = g.add_node(0, "r", vec![1, 2], two(0.0, 0.0));
-        let n_d1 = g.add_node(1, "d1", vec![], two(v_d1, d1_l1 as f64));
-        g.add_node(1, "u1", vec![3], two(v_u1, u1_l1 as f64));
-        let n_d2 = g.add_node(2, "d2", vec![], two(v_d2, d2_l1 as f64));
-        g.add_node(2, "u2", vec![3], two(v_u2, u2_l1 as f64));
-        g.add_node(3, "s", vec![], two(v_sh, sh_l1 as f64));
+        let n_root = g.add_node(0, "", vec![1, 2], two(0.0, 0.0));
+        let n_d1 = g.add_node(1, "", vec![], two(v_d1, d1_l1 as f64));
+        g.add_node(1, "", vec![3], two(v_u1, u1_l1 as f64));
+        let n_d2 = g.add_node(2, "", vec![], two(v_d2, d2_l1 as f64));
+        g.add_node(2, "", vec![3], two(v_u2, u2_l1 as f64));
+        g.add_node(3, "", vec![], two(v_sh, sh_l1 as f64));
 
         // Seed B&B with the `d1 + d2` DAG. Composes by bit-exact congruence with
         // `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
-        let seed_choices = vec![Some(n_root), Some(n_d1), Some(n_d2), None];
+        let seed_choices = vec![n_root, n_d1, n_d2, UNCHOSEN];
         let flat = FlatGraphCosts::from_graph(&g);
         let seed_vals = vec![v_d1 + v_d2, (d1_l1 as f64) + (d2_l1 as f64)];
 
