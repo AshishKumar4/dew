@@ -220,12 +220,15 @@ def _split_keys(call: Call, tiles: Tiles) -> bool:
             and (not call.gated_keys or call.alone or tiles.split_keys))
 
 
-def _walked_keys(call: Call, tiles: Tiles, table: Table | None) -> tuple[bool, int, Call]:
+def walked_keys(call: Call, tiles: Tiles, table: Table | None) -> tuple[bool, int, Call]:
     """`_states`' keys a program walks, `(plain, key_width, walk_call)`: a key block of them where each key
     and value rectangle updates independently and no forked table's loads take the whole key head (an
     ungated additive write, `plain`: a decay a head's constant slope, a unit write, no delta rule, FLA's
     chunk_fwd_h; or a gated write, `_split_keys`, mamba_ssm's chunk_state); else the key head, `walk_call`
-    the call at that width."""
+    the call at that width. The reverse walk takes the same keys (`mainloop_backward._reverse`): forming no
+    values' gradient there, each key block's rows of the memory's gradient walk apart, as fla's chunk_bwd_dh
+    splits its keys (its whole key head a program, a lightning layer's reverse walk ran 3.4 times its
+    key-split states walk on a B200, where fla's ran 1.3 times its own)."""
     plain = (call.head_slope and call.unit_write and not call.delta and not call.per_key
              and call.held == call.given)
     key_width = call.block if (plain or _split_keys(call, tiles)) and table is None else call.width
@@ -324,7 +327,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
     kept_call = _kept(call, tiles, table, keys, values, bv)
     kept, call = kept_call is not None, kept_call or call
     width, value_width, family = call.width, call.value_width, call.family
-    plain, key_width, walk_call = _walked_keys(call, tiles, table)
+    plain, key_width, walk_call = walked_keys(call, tiles, table)
     slices, walkers, walked_width = key_width // call.block, tiles.walkers, bv * tiles.walkers
     batch = h0.shape[0] // (call.heads * width)
     initial = Operand(h0.shape[0], 1, jnp.dtype(jnp.float32))
@@ -426,7 +429,7 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
                                                               *(() if table is None else table.operands)))
     if stores_corrected:
         return (*launched, stored)
-    assert held == call.given, "the values as given are held so (`Call.gated_keys`, `_walked_keys`' plain)"
+    assert held == call.given, "the values as given are held so (`Call.gated_keys`, `walked_keys`' plain)"
     h, final = launched
     return h, u, final, stored
 
