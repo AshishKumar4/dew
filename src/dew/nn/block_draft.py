@@ -29,7 +29,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import prefix_sum
+from dew.layout import prefix_sum
 from dew.nn.activations import logistic, silu
 from dew.nn.attention import Products, reference_attention
 from dew.nn.dense import Dense

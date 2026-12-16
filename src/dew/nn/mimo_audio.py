@@ -17,7 +17,7 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.conv import Conv
 from dew.nn.dense import Dense
 from dew.nn.precision import float32_dot_general

@@ -284,7 +284,7 @@ class Mamba(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each from the state and the conv history its parent leaves
+    (`dew.layout.Forks`), each from the state and the conv history its parent leaves
     (`dew.nn.linear.forked_conv`, `forked_scan`)."""
 
     emb_features: int

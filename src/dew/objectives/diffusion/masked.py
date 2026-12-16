@@ -33,20 +33,11 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.artifacts import TokenScores
-from dew.batch import (
-    DOCUMENTS_FIELD,
-    TEXT_KEY,
-    Batch,
-    Variables,
-    counted_passes,
-    field_coordinates,
-    flat_field,
-    real_slots,
-    thaw,
-)
+from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, Batch, Variables, counted_passes, thaw
 from dew.diffusion.discrete import MDLM_STEPS, REVEALED_UNDEFINED, Confident, DiscreteProcess, Unmask, aligned
 from dew.inference.tasks import MaskedGeneration, MaskedSettings, processor_settings
 from dew.inputs import Field, InputSpec, OutsideTable
+from dew.layout import field_coordinates, flat_field, real_slots
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
@@ -102,7 +93,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     """Trains a masked diffusion model on the MDLM negative ELBO.
 
     A batch holds `[B, seq_len]` token ids under `batch["text"]`, and packed
-    windows also their `text_coordinates` (`dew.batch.Coordinates`).
+    windows also their `text_coordinates` (`dew.layout.Coordinates`).
     `head_chunks` and `head_tile` set how the head is scored, as an LM's
     (`LMObjective`). `balance` trains the routers of a mixture as an LM's does
     (`ExpertBalance`, `dew.objectives.routing`).

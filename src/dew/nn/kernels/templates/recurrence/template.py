@@ -489,7 +489,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
     the forward's tiles. Its operands are the rule's: queries and keys `[B, T, H, Dk]`, values
     `[B, T, HV, Dv]`, the log decay a head's `[B, T, HV]` or a key dimension's `[B, T, HV, Dk]`, the write
     gate `[B, T, HV]`, each row's initial memory and packed documents' first tokens, and their rows'
-    documents' first slots as the batch built them (`firsts`, `dew.batch.Coordinates.firsts`); a forked
+    documents' first slots as the batch built them (`firsts`, `dew.layout.Coordinates.firsts`); a forked
     call's documents (`forked`, `chunked_launch.Forked`), its initial memories its table's given ones."""
 
     name: ClassVar[str] = "mosaic_gpu"

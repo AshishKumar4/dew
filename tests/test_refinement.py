@@ -15,11 +15,12 @@ from reference_error import assert_fp32_reduction_bound
 from test_residual_reads import VOCAB, decoder, ids, moved_reads
 from token_support import write_token_corpus
 
-from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, VALID_ROWS, coordinates
+from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, VALID_ROWS
 from dew.data import Loading, presets
 from dew.data.compile import compile
 from dew.data.dataset import Checkpointable, DataPartition
 from dew.data.sources import TokenFiles
+from dew.layout import coordinates
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.looping import refined_point as point
 from dew.nn.pass_rules import ResidualReads, TimeReads
