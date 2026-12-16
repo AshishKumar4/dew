@@ -665,9 +665,10 @@ def fake_quantized(dtype):
         out = project(rows, jnp.asarray(kernel, compute)[None], jnp.asarray([rows.shape[0]], jnp.int32))
         return out.reshape(*x.shape[:-1], kernel.shape[-1]).astype(compute)
 
-    def experts(module, x, weights, indices, sizes=None):
+    def experts(module, x, weights, indices, sizes=None, initial=None):
         # The router's counts where it counted them (`ExpertMLP.__call__`'s `sizes`): the slots' own, counted
-        # again below over every slot of `indices`.
+        # again below over every slot of `indices`. `initial`, the shared experts' output, the sum's first
+        # term.
         del sizes
         params = nn.unbox(module.variables["params"])
         compute = module.dtype or x.dtype
@@ -683,15 +684,16 @@ def fake_quantized(dtype):
         slots = jnp.zeros((chosen.shape[0], width), compute).at[order].set(
             project(hidden, down, sizes).astype(compute))
         wide = jnp.promote_types(compute, jnp.float32)
-        return jnp.einsum("...ke,...k->...e", slots.reshape(*x.shape[:-1], top_k, width).astype(wide),
-                          weights.astype(wide)).astype(compute)
+        summed = jnp.einsum("...ke,...k->...e", slots.reshape(*x.shape[:-1], top_k, width).astype(wide),
+                            weights.astype(wide))
+        return (summed if initial is None else summed + initial.astype(wide)).astype(compute)
 
     def interceptor(next_fun, args, kwargs, context):
         module = context.module
         if context.method_name == "__call__" and isinstance(module, Dense) and module.name in taken:
             return dense(module, *args)
         if context.method_name == "__call__" and isinstance(module, ExpertMLP):
-            return experts(module, *args)
+            return experts(module, *args, **kwargs)
         return next_fun(*args, **kwargs)
 
     return interceptor

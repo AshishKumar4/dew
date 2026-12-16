@@ -228,6 +228,35 @@ def _exchange_shard_of(project):
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("dispatch", ["exchange", "global"])
+def test_a_dispatchs_tokens_sum_their_slots_after_an_initial_term_placed_apart(dispatch):
+    """An expert dispatch on an Explicit expert axis, its tokens' rows split over it, summing each token's
+    slots after an initial term typed on no mesh (`ExpertMLP`'s `initial`, a mixture's shared experts'
+    output, here a value the call closes over): each token's output is its initial term plus its routes',
+    exactly (small integers through a squared ReLU), the term placed as the tokens are, where an exchange's
+    sum met it replicated beside the landed slots and the global dispatch's map refused it beside the
+    tokens."""
+    from jax.sharding import PartitionSpec as P
+
+    mesh = _exchange_mesh()
+    layer = ExpertMLP(4, 8, 8, activation="relu2", dispatch=dispatch, dtype=jnp.float32)
+    rng = np.random.default_rng(17012)
+    x, initial = (jnp.asarray(rng.integers(-2, 3, (16, 8)), jnp.float32) for _ in range(2))
+    indices = jnp.asarray(rng.integers(0, 4, (16, 2)), jnp.int32)
+    weights = jnp.asarray(rng.integers(1, 3, (16, 2)), jnp.float32)
+    shapes = nn.unbox(layer.init(jax.random.key(0), x, weights, indices))
+    params = jax.tree.map(lambda leaf: jnp.asarray(rng.integers(-1, 2, leaf.shape), leaf.dtype), shapes)
+    # The tokens' rows and the experts' banks split over the expert axis, each shard its own experts'.
+    placed = jax.sharding.NamedSharding(mesh, P("expert"))
+    with jax.set_mesh(mesh):
+        split = [jax.device_put(value, placed) for value in (x, weights, indices)]
+        banks = jax.device_put(params, placed)
+        alone = jax.jit(layer.apply)(banks, *split)
+        started = jax.jit(lambda banks, *given: layer.apply(banks, *given, initial=initial))(banks, *split)
+    np.testing.assert_array_equal(np.asarray(started), np.asarray(alone) + np.asarray(initial))
+
+
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("routing", sorted(EXCHANGE_ROUTINGS))
 def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(routing):
     """A routing whose run from one device to one shard is a token past the balanced share (its slots over
