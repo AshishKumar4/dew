@@ -185,12 +185,12 @@ pub fn all_compiler_rulesets_labeled() -> Result<Vec<(String, RulesetSpec)>, &'s
 
     push_named(scan_rules::token_affine_ruleset(true));
     push_named(scan_rules::token_affine_ruleset(false));
+    push_named(scan_rules::chunk_stateful_ruleset());
     for (id_label, sh_label, spec) in legal_chunk_audit_specs() {
         let (c_id, c_sh) = scan_rules::chunk_rulesets(spec)?;
         all.push((id_label, c_id));
         all.push((sh_label, c_sh));
     }
-    push_named(scan_rules::chunk_stateful_ruleset());
     Ok(all)
 }
 
