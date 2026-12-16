@@ -32,8 +32,8 @@ from dew._cache import INTERCEPTED, QUANTIZED_TRACE, ambient, ambient_as
 from dew._records import ADDED, RUNS
 from dew.batch import Variables, merge, part, sows_appended
 from dew.mesh import STAGE_AXIS, LayoutRefused, row_axes
-from dew.nn.dense import NVFP4_AMAX, foreign_interceptor, providing
-from dew.nn.inspection import INDEXER_COLLECTION, INSPECTED, QK
+from dew.nn.dense import NVFP4_AMAX
+from dew.nn.inspection import INDEXER_COLLECTION, QK
 from dew.nn.protocols import StagedStacks, fixed_remat
 from dew.quantization import held_scales, holds_quantized
 
@@ -1109,23 +1109,14 @@ def _spans_alone(bank: jax.Array | ReadBank | PeriodReads | SpanReads | PassRead
     period a sub-block, whose checkpoint then keeps its endpoints, not its layers' scan replayed whole; a
     training forward over a stream `x` that is one array (no single-pass hyper-connected carry), its
     layers' parameters stacked as its scan reads them (made: no initialization's),
-    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), its
-    layers applicable on their own (`_applied_alone`)."""
+    reading no store, per-layer input, host bank or row a layer reads where it lies (`LAYER_ROWS`), under no
+    interceptor (an adapter's, a quantizer's), in no quantized trace and under no capture of its modules'
+    outputs (an `intermediates` collection open: a caller's `capture_layers`), whose scope a layer applied
+    on its own would leave."""
     return (((isinstance(bank, SpanReads) and periodic) or (bank is None and in_recomputed_pass()))
             and isinstance(x, jax.Array) and train and not decode and not run.is_initializing()
             and not fetching and store is None and inputs is None and LAYER_ROWS not in run.variables
-            and _applied_alone(run))
-
-
-def _applied_alone(run: nn.Module) -> bool:
-    """Whether a run's layers may each be applied as a model of its own (`spanned.spanned_run`,
-    `_updated_in_backward`), whose calls leave the decoder's scope and its paths: no interceptor but a
-    watch of Dew's may take them (Dew's quantization's, `INTERCEPTED`; a direct Qwix provider's, whose
-    rules name paths, `providing`; any other Flax method interceptor, which may read one,
-    `foreign_interceptor`; row 17115), where a watch names a layer by the path it is stored at
-    (`inspection.watched_by`); no quantized trace holds them, and no caller captures their outputs (its
-    `intermediates`), whose filter reads their paths."""
-    return (not (INTERCEPTED.value or providing() or foreign_interceptor()) and QUANTIZED_TRACE.value is None
+            and not INTERCEPTED.value and QUANTIZED_TRACE.value is None
             and not run.is_mutable_collection('intermediates'))
 
 
@@ -1134,20 +1125,20 @@ def _updates_in_backward(run: nn.Module, specs: Sequence[LayerSpec], *, train: b
     """Whether a scanned run updates in its backward (`dew.nn.in_backward`): inside a step's plan, a
     training forward of a run of like layers, or of a period's layers repeated, that holds its parameters
     as the plan's state does, writes nothing but its output (no cache, routing statistics, probes or
-    delayed-scaling NVFP4 amaxes or a watch's summaries: `WRITTEN`, `NVFP4_AMAX`, `INSPECTED`, which a
-    layer applied on its own would sow into nothing, row 12721), reads no store, per-layer input or host
-    bank, routes no layer (`specs`), and whose layers are applicable on their own (`_applied_alone`)."""
+    delayed-scaling NVFP4 amaxes: `WRITTEN`, `NVFP4_AMAX`, which a layer applied on its own would sow into
+    nothing, row 12721), reads no store, per-layer input or host bank, routes no layer (`specs`), and runs
+    under no interceptor (an adapter's, a quantizer's), whose scope a layer applied on its own would leave."""
     current = in_backward.plan()
     if current is None or not train or decode or fetching or store is not None:
         return False
-    if inputs is not None or any(spec.routed or spec.hash_routed for spec in specs):
+    if inputs is not None or any(spec.routed or spec.hash_routed for spec in specs) or INTERCEPTED.value:
         return False
-    if not _applied_alone(run):
+    if QUANTIZED_TRACE.value is not None:
         return False
     held = run.variables
     if LAYER_ROWS in held or any(name not in held for name in (*current.moments, in_backward.NORMS)):
         return False
-    return not any(run.is_mutable_collection(name) for name in (*WRITTEN, NVFP4_AMAX, INSPECTED))
+    return not any(run.is_mutable_collection(name) for name in (*WRITTEN, "intermediates", NVFP4_AMAX))
 
 
 def _kept_without_a_rung(remat: RematPolicy | None) -> tuple[str, ...]:

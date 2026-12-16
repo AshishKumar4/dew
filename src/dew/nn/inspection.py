@@ -26,7 +26,7 @@ from dew.batch import PARTS, PROBES
 from dew.nn.backbones.layer_names import any_layer
 from dew.nn.derivative_kinds import Surrogate
 from dew.nn.derivatives import Realization, Reverse, Statement, bind
-from dew.nn.sharding import in_pipeline_stage, stored_prefix
+from dew.nn.sharding import in_pipeline_stage
 
 INSPECTED = "inspected"
 """The collection watched modules sow their outputs' summaries into."""
@@ -344,24 +344,18 @@ open block holds its interceptor alive, so no other object takes its identity wh
 
 def _named(module: nn.Module, modules: tuple[str, ...]) -> tuple[bool, bool]:
     """Whether a glob of `modules` names `module`, by its class name or its path (`layers_3/attn`, and a
-    model applied in parts, `component`, its path in its variables too, as a layer applied apart from the
-    tree it is stored in, `sharding.stored_at`, a spanned run's, row 17115), and whether one names a layer
-    of the stacked run it is (`layers_3_7`, a pipeline stage's `stages/layers_j`: any of the layers the
-    log names its entries by, the log keeping that layer's alone, `flattened`)."""
+    model applied in parts, `component`, its path in its variables too), and whether one names a layer of
+    the stacked run it is (`layers_3_7`, a pipeline stage's `stages/layers_j`: any of the layers the log
+    names its entries by, the log keeping that layer's alone, `flattened`)."""
     path = "/".join(module.path)
-    paths = (path, *("/".join((*prefix, *module.path)) for prefix in (_COMPONENT.get(), stored_prefix())
-                     if prefix))
+    part = _COMPONENT.get()
+    paths = (path, "/".join((*part, *module.path))) if part else (path,)
     named = any(fnmatch.fnmatchcase(name, glob)
                 for glob in modules for name in (type(module).__name__, *paths))
     candidate = any(any_layer(each) != each
                     and fnmatch.fnmatchcase(any_layer(each), any_layer(glob, pattern=True))
                     for each in paths for glob in modules)
     return named, candidate
-
-
-def is_watch(interceptor: Callable) -> bool:
-    """Whether `interceptor` is an open watch of Dew's (`watching`)."""
-    return id(interceptor) in _WATCHES
 
 
 def watched_by(interceptor: Callable, module: nn.Module) -> bool:
