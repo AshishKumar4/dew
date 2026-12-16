@@ -432,7 +432,8 @@ def _declared_launch(equation: jcore.JaxprEqn
     operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
     outputs = list(range(len(equation.outvars)))
     current = equation
-    for _ in range(8):
+    # Each step enters a call's one equation, a program nested in the last: the walk ends with the nesting.
+    while True:
         kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
         if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
             return current, operands, outputs
@@ -452,7 +453,6 @@ def _declared_launch(equation: jcore.JaxprEqn
         outputs = [made[id(body.outvars[index])] for index in outputs]
         operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
         current = inner
-    return None
 
 
 def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
