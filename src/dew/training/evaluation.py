@@ -33,7 +33,7 @@ from dew._coordination import (
 from dew.artifacts import Artifact, Artifacts, FixedRows
 from dew.batch import VALID_ROWS, Batch, Variables
 from dew.collective import collective_host
-from dew.data.dataset import Closeable, DataPartition, Reader, row_field, rows_of, take_batch, take_rows
+from dew.data.dataset import DataPartition, Reader, closed, row_field, rows_of, take_batch, take_rows
 from dew.data.pipeline import Dataset
 from dew.distributed.batches import (
     batch_signature,
@@ -800,8 +800,7 @@ class _Microbatches:
         return self.pending.popleft()
 
     def close(self) -> None:
-        if isinstance(self.batches, Closeable):
-            self.batches.close()
+        closed(self.batches)
 
 
 def _cut_rows(batch: Batch, rows: int | None) -> list[Batch]:
@@ -1107,8 +1106,7 @@ def _close_source(held) -> None:
     primary = sys.exception()
     error = None
     try:
-        if isinstance(held, Closeable):
-            held.close()
+        closed(held)
     except BaseException as failure:
         if primary is not None:
             primary.add_note(f"Validation iterator cleanup failed: {failure!r}")
@@ -1232,7 +1230,7 @@ class Evaluator[L, E]:
                links: Mapping[str, Link], *, examples: int | None) -> TrainState:
         """A cooldown branch's evaluation of every suite (`evaluation`'s `cooled`) at the run's step, past
         whose failure the run trains on as past a midway one's (`survived`), the branch unscored; its seconds
-        the branch's (`Trainer._cooled`). The branch's state back (`apart`)."""
+        the branch's (`dew.training._cooling.cooled`). The branch's state back (`apart`)."""
         return self.apart(run, "cooldown", state, shardings, lambda scoring: self.evaluation(
             plan, scoring, shardings, links, {}, examples=examples, cooled=True), charged=False)[1]
 

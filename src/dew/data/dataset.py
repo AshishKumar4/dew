@@ -267,6 +267,12 @@ class Closeable(Protocol):
     def close(self) -> None: ...
 
 
+def closed(stream: object) -> None:
+    """`stream` closed where it holds resources a stopped run must release (`Closeable`); nothing else."""
+    if isinstance(stream, Closeable):
+        stream.close()
+
+
 @runtime_checkable
 class Stoppable(Protocol):
     """A stream that can be asked to stop before it is drained."""
