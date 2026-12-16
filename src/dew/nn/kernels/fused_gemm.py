@@ -63,7 +63,14 @@ from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, 
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
 from dew.nn.kernels.templates import base, emission
-from dew.nn.kernels.templates.gemm import locality, pricing, quantized, rows_permuted, sides as hook_sides
+from dew.nn.kernels.templates.gemm import (
+    gather_rows,
+    locality,
+    pricing,
+    quantized,
+    rows_permuted,
+    sides as hook_sides,
+)
 from dew.nn.kernels.templates.gemm.hooks import (
     ColumnLocal,
     StatedEpilogue,
@@ -102,7 +109,8 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
     Its products sum in fp32 at least and round once to `out_dtype`, the dot's own rounding, so its
     consumers, fused into the template's epilogue under `fuser.fuse`, read the product exactly as the
     program they came from does: the accumulator tile rounded to `out_dtype`, their first operation.
-    Grouped calls may also pass `gather` and `scatter` index tables (`gemm.gemm`'s, rows 1376, 5391)."""
+    Grouped calls may also pass `gather` (a table or a `templates.gemm.Gather`) and `scatter` index tables
+    (`gemm.gemm`'s, rows 1376, 5391)."""
     if (gather is not None or scatter is not None) and group_sizes is None:
         raise ValueError("gathered or scattered rows are a grouped call's")
     declared = (precision, jnp.dtype(lhs.dtype if out_dtype is None else out_dtype))
@@ -119,7 +127,7 @@ def product(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None = None
             return jax.lax.dot_general(lhs, rhs, (((1,), (1 if transpose_rhs else 0,)), ((), ())),
                                        precision=precision, preferred_element_type=declared[1])
         matrices = jnp.swapaxes(rhs, 1, 2) if transpose_rhs else rhs
-        values = lhs if gather is None else lhs[gather]
+        values = lhs if gather is None else lhs[gather_rows(gather)]
         out = xla_products.placed_ragged_dot(values, matrices, group_sizes, precision=precision,
                                              preferred_element_type=declared[1])
         return gemm.scattered(out, scatter)
