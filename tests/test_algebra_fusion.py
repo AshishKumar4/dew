@@ -1277,6 +1277,61 @@ def test_a_region_whose_rows_a_mesh_axis_splits_runs_on_each_devices_rows(axis_t
         assert rows_read == {128}, launches
 
 
+@pytest.mark.parametrize("gate", ["per stream", "permuted"])
+def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook(gate):
+    """A hyper-connection read's norm (`norms.collapsed_rms_normalized`, its kernel's) on two compile-only
+    B200s splitting its tokens, each device's own rows (`sharding.on_shards`), differentiated through its
+    compile point (`dew.jit`): its streams' cotangent's consumers (widened, the residual streams' cotangent
+    added, a gate a token's stream spread over the features, narrowed) run in its reverse launch's hook
+    (`hooked.written`), the residual cotangent and the gate each a side of it; a gate a reshape lays onto
+    the streams transposed (`lax.reshape`'s `dimensions`) is handed as that reshape made it, which the
+    step reads the array through alone, never as the array it transposed."""
+    from flax import linen as nn
+    from jax.sharding import NamedSharding
+    from kernel_compile import compiling_for
+
+    import dew
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn import norms
+    from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.kernels.generation import compile_only_gpus
+    from dew.nn.sharding import RESIDUAL
+    from dew.training import MeshSpec
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, pre, scale, residual, weights):
+        def read(streams):
+            return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, bf16, scale_offset=True,
+                                                  scale_after_cast=False, fp32_statistics=True,
+                                                  implementation="pallas", axes=RESIDUAL)
+
+        outputs, pull = jax.vjp(read, streams)
+        (dstreams,) = pull(outputs)
+        # Each token's gate a stream, spread over the features as written (a broadcast of it laid onto the
+        # streams with a unit axis), or laid by a reshape that transposes the tokens and streams first.
+        unit = (weights[..., None] if gate == "per stream"
+                else jax.lax.reshape(weights, (*weights.shape, 1), dimensions=(0, 2, 1)))
+        laid = jnp.broadcast_to(unit, dstreams.shape)
+        return ((dstreams.astype(f32) + residual.astype(f32)) * laid).astype(bf16)
+
+    streamed, gated = (2, 8, 4, 256), (2, 8, 4)
+    shapes = ((streamed, bf16), (gated, f32), ((256,), f32), (streamed, bf16), (gated, f32))
+    mesh = MeshSpec(fsdp=2).build(compile_only_gpus("sm100", 2))
+    typed = tuple(jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, P()))
+                  for shape, dtype in shapes)
+    with compiling_for("sm100", mesh), nn.logical_axis_rules(DEFAULT_RULES), tuning.seen() as launches:
+        rewritten = dew.jit(step).trace(*typed).jaxpr
+    sides = {each.arguments.arguments["side_parts"] for each in launches
+             if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
+    assert {len(roles) for roles in sides} == {2}, sides
+    # The transposed gate reaches the launch through its reshape alone: the step's weights are read by it
+    # and by nothing else, never handed to the launch past it.
+    weights = rewritten.jaxpr.invars[-1]
+    readers = [each.primitive.name for each in rewritten.jaxpr.eqns if weights in each.invars]
+    assert gate == "per stream" or readers == ["reshape"], readers
+
+
 @pytest.mark.mesh(devices=2)
 def test_a_mapped_products_written_casts_are_replayed_as_written():
     """A manual mesh's product of cast operands replays each as typed (row 6578) and computes as written."""

@@ -77,6 +77,7 @@ from dew.nn.programs import (
     entrywise,
     inlined,
     interpreted,
+    ordered_reshape,
     ragged_layout,
     shape_of,
     with_bodies,
@@ -131,16 +132,16 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     """`jaxpr` with each attention and recurrence region a kernel of Dew's takes written as Dew's call,
     each product region the template takes fused (the module's account), and each RMSNorm and SwiGLU region
     the fused norms take written as Dew's, every call by `recognize`; `jaxpr` itself where none is."""
-    from dew.algebra import leaves, recognize, region_names, xla_dots
+    from dew.algebra import hooked, leaves, recognize, region_names, xla_dots
     from dew.nn.kernels import launches
 
-    # A body binding no product and no family's anchor at any depth holds no region of either, neither
-    # weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps alone, launched
-    # where Pallas Triton lowers (`leaves.leaf_maps`).
+    # A body binding no product, no family's anchor at any depth and no hooked pullback holds no region of
+    # any, neither weighed nor recognized (row 15691: the pass visits every nested body); its leaves' maps
+    # alone, launched where Pallas Triton lowers (`leaves.leaf_maps`).
     # Never within a launch's own body (`launches.interpreting`): a leaf map's transform, its tiles one
     # leaf's, is no update of leaves, and a launch inside it maps no shards.
     mapped = generation.triton_runs() and launches.interpreting() is None
-    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)):
+    if not recognize.binds_any(jaxpr, (*PRODUCTS, *recognize.ANCHORS)) and not hooked.anchored(jaxpr):
         maps = leaves.leaf_maps(Index(jaxpr), set()) if mapped else []
         return _spliced(jaxpr, maps, _base=choice_context(_base)) if maps else jaxpr
     base = choice_context(_base)
@@ -159,13 +160,15 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     # The products left to XLA, each as JAX's own dot writes it best (`xla_dots.written`).
     dots = xla_dots.written(index, held) if launches.interpreting() is None else []
     held.update(place for region in dots for place in region.places)
+    # A launch's pullback and its first result's consumers in its hook (`hooked.written`).
+    hooks = hooked.written(index, held, base) if launches.interpreting() is None else []
     # The entrywise maps alike over leaves of their own shapes (an optimizer's update of each parameter),
     # one launch over them all (`leaves.leaf_maps`).
     maps = leaves.leaf_maps(index, held) if mapped else []
     held.update(place for region in maps for place in region.places)
     # Each equation of a region weighed and left as written in a scope naming why (`region_names`).
     kept = region_names.declined(index, eligible_products, held, base) if _cache.NAMED_DECISIONS.value else {}
-    return _spliced(jaxpr, [*front, *norms, *products, *dots, *maps], kept=kept, _base=base)
+    return _spliced(jaxpr, [*front, *norms, *products, *dots, *hooks, *maps], kept=kept, _base=base)
 
 
 def _written_product(index: Index, region: Region, decision: RegionDecision) -> Written:
@@ -334,9 +337,10 @@ def _stated_program(span: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, Sequence[int]] |
     (beyond its results, a forward's saved values follow its value), or where it holds constants of its
     own."""
     kind = span.params["kind"]
+    # Its statement reads every array its span was bound over, which a pruned span hands it no longer.
     if (kind.layout is None or kind.declared is None or kind.declared.meaning is None
-            or len(kind.operands) != len(span.invars) or not all(map(_variable, span.invars))
-            or not all(map(jax_core.typematch, (forms.aval(var) for var in span.invars), kind.operands))):
+            or not all(map(_variable, span.invars)) or kind.given([forms.aval(var) for var in span.invars])
+            != tuple(range(len(kind.operands)))):
         return None
     held = _STATED.setdefault(span.params["call_jaxpr"].jaxpr, {})
     key = tuple(forms.aval(var) for var in span.invars)
@@ -429,7 +433,8 @@ def _declared_launch(equation: jcore.JaxprEqn
     operands: list[jcore.Var | jcore.Literal] = list(equation.invars)
     outputs = list(range(len(equation.outvars)))
     current = equation
-    for _ in range(8):
+    # Each step enters a call's one equation, a program nested in the last: the walk ends with the nesting.
+    while True:
         kind = current.params.get("kind") if current.primitive is derivative_kinds.marked_call_p else None
         if isinstance(kind, derivative_kinds.KernelGlue) and kind.declared is not None:
             return current, operands, outputs
@@ -449,7 +454,6 @@ def _declared_launch(equation: jcore.JaxprEqn
         outputs = [made[id(body.outvars[index])] for index in outputs]
         operands = [atom if isinstance(atom, jcore.Literal) else given[id(atom)] for atom in inner.invars]
         current = inner
-    return None
 
 
 def _opened(jaxpr: jcore.Jaxpr, meanings: Mapping[int, tuple[jcore.Jaxpr, list]]
@@ -703,7 +707,7 @@ class _Program:
         """The reshape that makes `var`, the `[rows, features]` matrix of a value holding its rows in several
         axes (`[batch, sequence, features]`), None for any other value."""
         maker = self.makers.get(var) if _variable(var) else None
-        if maker is None or maker.primitive is not jax.lax.reshape_p or maker.params.get("dimensions"):
+        if maker is None or not ordered_reshape(maker):
             return None
         (source,) = maker.invars
         shape, flat = shape_of(source), shape_of(var)
@@ -731,7 +735,7 @@ def _variable(atom: jcore.Var | jcore.Literal | None) -> TypeGuard[jcore.Var]:
 def _rows_laid_back(equation: jcore.JaxprEqn) -> bool:
     """Whether `equation` lays its one operand's rows back out in more axes alone, its last axis kept (a
     model's `[rows, features]` laid back as `[batch, sequence, features]`), never flattening them."""
-    if equation.primitive is not jax.lax.reshape_p or equation.params.get("dimensions"):
+    if not ordered_reshape(equation):
         return False
     (source,), (made,) = equation.invars, equation.outvars
     return (isinstance(source, jcore.Var) and shape_of(source)[-1:] == shape_of(made)[-1:]
@@ -1680,8 +1684,7 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return None
     split = jaxpr.eqns[at]
     source = split.invars[0]
-    if (split.primitive is not jax.lax.reshape_p or split.params.get("dimensions") is not None
-            or not isinstance(source, jcore.Var) or source not in made):
+    if not ordered_reshape(split) or not isinstance(source, jcore.Var) or source not in made:
         return None
     before, shape = shape_of(source), shape_of(split.outvars[0])
     if len(shape) != len(before) + 1 or shape[:-2] != before[:-1] or shape[-2] * shape[-1] != before[-1]:
