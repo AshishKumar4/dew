@@ -578,10 +578,10 @@ class _Lanes:
         raise Uncounted(f"no rule counts {name}")
 
     def computes_data(self, op) -> bool:
-        """Whether `op` computes on runtime data (`data`), alike on its lanes or apart, its result neither its
-        lanes' place decides (`values`) nor an address up to a uniform term (`relative`)."""
-        return (any(operand in self.data for operand in op.operands)
-                and all(self.values.get(made) is None and made not in self.relative for made in op.results))
+        """Whether `op` computes on runtime data (`data`), alike on its lanes or apart: data's arithmetic is
+        the kernel's own wherever its result goes, a uniform word's (`relative` holds it at a zero offset, as
+        it would an address's uniform term) too. An index's or an address's, which no data decides, is free."""
+        return any(operand in self.data for operand in op.operands)
 
 
 # A correctly rounded division (`div.rn.f32`, `inline_forms.quotients`) one float operation, as `emission`
