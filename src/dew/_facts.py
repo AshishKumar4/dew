@@ -117,15 +117,15 @@ def replay(reads: Facts) -> None:
 
 
 @contextlib.contextmanager
-def answering(fact: Callable, *, own: Callable[[Hashable], bool] = lambda key: True) -> Iterator[None]:
-    """Within the block, which sets what `fact` (a declared fact, `traced_fact`) answers, the facts read reach
-    every enclosing recording but the block's own answers of `fact` (each whose recorded key `own` takes):
-    those the block gives, not the context around it. Recorded, a value made around the block held an answer
-    its own context never gives: taken again where its caller's context answered as the block did, or made
-    again at every call."""
+def answering(*facts: Callable, own: Callable[[Hashable], bool] = lambda key: True) -> Iterator[None]:
+    """Within the block, which sets what `facts` (declared facts, `traced_fact`) answer, the facts read reach
+    every enclosing recording but the block's own answers of each of `facts` (each whose recorded key `own`
+    takes): those the block gives, not the context around it. Recorded, a value made around the block held
+    an answer its own context never gives: taken again where its caller's context answered as the block did,
+    or made again at every call."""
     with recording(alone=True) as reads:
         yield
-    set_here = {key for key in of(fact, reads) if own(key)}
+    set_here = {key for fact in facts for key in of(fact, reads) if own(key)}
     replay({key: answered for key, answered in reads.items() if key not in set_here})
 
 
