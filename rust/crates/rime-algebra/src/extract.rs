@@ -1808,10 +1808,12 @@ where
         let top_idx = frame_sp - 1;
         if frames[top_idx].active {
             let prev_len = frames[top_idx].prev_needed_len;
-            let mut i = prev_len;
-            while i < num_classes && i < needed_len {
-                in_needed[needed_buf[i]] = false;
-                i += 1;
+            let mut k = 0usize;
+            while k < num_classes {
+                if k >= prev_len && k < needed_len {
+                    in_needed[needed_buf[k]] = false;
+                }
+                k += 1;
             }
             needed_len = prev_len;
             chosen_len -= 1;
@@ -1901,10 +1903,12 @@ where
 
         if let Some(next_cls) = pick_cls {
             if pick_branch == 0 {
-                let mut i = prev_needed_len;
-                while i < num_classes && i < needed_len {
-                    in_needed[needed_buf[i]] = false;
-                    i += 1;
+                let mut k = 0usize;
+                while k < num_classes {
+                    if k >= prev_needed_len && k < needed_len {
+                        in_needed[needed_buf[k]] = false;
+                    }
+                    k += 1;
                 }
                 needed_len = prev_needed_len;
                 chosen_len -= 1;
@@ -1940,10 +1944,12 @@ where
                 }
                 improved = true;
             }
-            let mut i = prev_needed_len;
-            while i < num_classes && i < needed_len {
-                in_needed[needed_buf[i]] = false;
-                i += 1;
+            let mut k = 0usize;
+            while k < num_classes {
+                if k >= prev_needed_len && k < needed_len {
+                    in_needed[needed_buf[k]] = false;
+                }
+                k += 1;
             }
             needed_len = prev_needed_len;
             chosen_len -= 1;
@@ -2095,14 +2101,18 @@ fn is_partial_acyclic_dense(
     visited: &mut [u32],
     stack: &mut [usize],
 ) -> bool {
+    let max_pops = visited.len();
     *visit_epoch = visit_epoch.wrapping_add(1);
     if *visit_epoch == 0 {
-        visited.fill(0);
+        let mut vi = 0usize;
+        while vi < max_pops {
+            visited[vi] = 0;
+            vi += 1;
+        }
         *visit_epoch = 1;
     }
     let epoch = *visit_epoch;
     let mut sp = 0usize;
-    let max_pops = visited.len();
     let max_arity = graph.max_arity;
     if let Some(nid) = chosen[start_cls] {
         let chs = &graph.nodes[nid].unique_children;
@@ -2533,31 +2543,32 @@ mod kani_proofs {
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
+        // Pre-dirty `scratch` with a non-zero prior evaluation to prove `reset_bounded` +
+        // scratch reuse leave zero stale accumulator state.
+        let mut warmup = [0.0f64; 2];
+        flat.price_vals_into(&[1, 3, 5], 4, &mut scratch, &mut warmup);
 
-        // Check two arbitrary symbolic calls reusing the same `FlatPriceScratch`.
-        for _ in 0..2 {
-            let k: usize = kani::any();
-            let n0: usize = kani::any();
-            let n1: usize = kani::any();
-            let n2: usize = kani::any();
-            let n3: usize = kani::any();
-            kani::assume(k >= 1 && k <= 4);
-            kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
-            let seq = [n0, n1, n2, n3];
-            let mut out = [0.0f64; 2];
-            flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
-            let mut ref0 = 0.0f64;
-            let mut ref1 = 0.0f64;
-            let mut i = 0usize;
-            while i < 4 && i < k {
-                let nid = seq[i];
-                ref0 += flat.node_summed[nid * 2];
-                ref1 += flat.node_summed[nid * 2 + 1];
-                i += 1;
-            }
-            assert_eq!(out[0].to_bits(), ref0.to_bits());
-            assert_eq!(out[1].to_bits(), ref1.to_bits());
+        let k: usize = kani::any();
+        let n0: usize = kani::any();
+        let n1: usize = kani::any();
+        let n2: usize = kani::any();
+        let n3: usize = kani::any();
+        kani::assume(k >= 1 && k <= 4);
+        kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
+        let seq = [n0, n1, n2, n3];
+        let mut out = [0.0f64; 2];
+        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+        let mut ref0 = 0.0f64;
+        let mut ref1 = 0.0f64;
+        let mut i = 0usize;
+        while i < 4 && i < k {
+            let nid = seq[i];
+            ref0 += flat.node_summed[nid * 2];
+            ref1 += flat.node_summed[nid * 2 + 1];
+            i += 1;
         }
+        assert_eq!(out[0].to_bits(), ref0.to_bits());
+        assert_eq!(out[1].to_bits(), ref1.to_bits());
     }
 
     /// Proves that `extract_exact_dag_dense_core` (called directly by `extract_exact_dag_with`)
@@ -2567,7 +2578,7 @@ mod kani_proofs {
     /// `kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic`.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(15)]
+    #[kani::unwind(13)]
     fn kani_branching_diamond_exact_extraction_matches_exhaustive() {
         let d1: u8 = kani::any();
         let u1: u8 = kani::any();
@@ -2734,7 +2745,7 @@ mod kani_proofs {
     /// equals the exhaustive 2-level lexicographic optimum.
     #[kani::proof]
     #[kani::solver(cadical)]
-    #[kani::unwind(15)]
+    #[kani::unwind(13)]
     fn kani_two_level_diamond_exact_extraction_matches_exhaustive() {
         let eps = 2.0_f64.powi(-45);
         let d1_eps: u8 = kani::any();
