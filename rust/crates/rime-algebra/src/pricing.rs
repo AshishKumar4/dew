@@ -730,10 +730,7 @@ impl<'a> ChunkCriticalPathEvaluator<'a> {
         spec: &ChunkPriceSpec,
         node_works: &'a [(Work, f64)],
     ) -> Self {
-        let eff_schedule = match spec.schedule {
-            PriceSchedule::Walk => PriceSchedule::Walk,
-            PriceSchedule::Fused | PriceSchedule::Carry => PriceSchedule::Fused,
-        };
+        let eff_schedule = spec.effective_schedule();
         let prepared = PreparedSchedule::new(&spec.target, eff_schedule);
         let is_walk = eff_schedule == PriceSchedule::Walk;
         let mut node_chain_secs = Vec::with_capacity(if is_walk { node_works.len() } else { 0 });
@@ -2787,6 +2784,24 @@ pub struct ChunkPriceSpec {
 }
 
 impl ChunkPriceSpec {
+    /// Effective 2-level schedule used across chunk B&B, MILP, and reporting (`Carry` prices as `Fused`).
+    pub const fn effective_schedule(&self) -> PriceSchedule {
+        match self.schedule {
+            PriceSchedule::Walk => PriceSchedule::Walk,
+            PriceSchedule::Fused | PriceSchedule::Carry => PriceSchedule::Fused,
+        }
+    }
+
+    /// Canonical 2-level cost for one chunk `Work` under `self.effective_schedule()`.
+    pub fn work_to_cost(&self, work: &Work, extra: f64) -> MultiLevelCost {
+        match self.effective_schedule() {
+            PriceSchedule::Walk => MultiLevelCost::from_walk(work, &self.target, extra),
+            PriceSchedule::Fused | PriceSchedule::Carry => {
+                MultiLevelCost::from_fused(work, &self.target, extra)
+            }
+        }
+    }
+
     fn chunk_product(&self, rows: usize, depth: usize, cols: usize, count: usize) -> Work {
         let prec_refs: Vec<&str> = self.precision_names.iter().map(String::as_str).collect();
         product_work(
@@ -2817,12 +2832,7 @@ impl ChunkPriceSpec {
     ) -> (Work, MultiLevelCost) {
         let (total_work, total_extra) =
             accumulate_chunk_dag_work(graph, node_works, chosen_by_class, root_class);
-        let cost = match self.schedule {
-            PriceSchedule::Walk => MultiLevelCost::from_walk(&total_work, &self.target, total_extra),
-            PriceSchedule::Fused | PriceSchedule::Carry => {
-                MultiLevelCost::from_fused(&total_work, &self.target, total_extra)
-            }
-        };
+        let cost = self.work_to_cost(&total_work, total_extra);
         (total_work, cost)
     }
 }
@@ -3058,12 +3068,7 @@ pub fn build_priced_chunk_graph(
         build_extract_graph_with_map(ser_eg, tables, 2, root_name, |node, _arity| {
             let (done, extra) = chunk_node_work_and_extra(node, spec, tables);
             node_works.push((done.clone(), extra));
-            match spec.schedule {
-                PriceSchedule::Walk => MultiLevelCost::from_walk(&done, &spec.target, extra),
-                PriceSchedule::Fused | PriceSchedule::Carry => {
-                    MultiLevelCost::from_fused(&done, &spec.target, extra)
-                }
-            }
+            spec.work_to_cost(&done, extra)
         })?;
     Ok((graph, root_class, node_works))
 }

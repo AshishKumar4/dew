@@ -817,17 +817,13 @@ impl MilpSession {
                 chunk_works.len()
             )));
         }
-        let eff_schedule = match chunk_spec.schedule {
-            PriceSchedule::Walk => PriceSchedule::Walk,
-            PriceSchedule::Fused | PriceSchedule::Carry => PriceSchedule::Fused,
-        };
         let can_certify_lb = schedule_certifiability(
             &chunk_spec.target,
-            eff_schedule,
+            chunk_spec.effective_schedule(),
             chunk_works.iter().map(|(w, ex)| (w, *ex)),
         )
         .monotone_and_certifiable;
-        let device = chunk_spec.schedule != PriceSchedule::Walk;
+        let device = chunk_spec.effective_schedule() != PriceSchedule::Walk;
         let chunk_step_lat = step_latency(&chunk_spec.target, device).filter(|&v| v > 0.0 && v.is_finite());
 
         // Compute per-reachable-class max own span to build exact linear critical-path span
@@ -1156,7 +1152,7 @@ impl MilpSession {
             let include_span = self.chunk_root_span_var.is_none();
             return Ok(raw_work_milp_level(
                 &cspec.target,
-                cspec.schedule,
+                cspec.effective_schedule(),
                 done,
                 false,
                 *extra,
@@ -4627,8 +4623,8 @@ mod tests {
                     ..Work::default()
                 };
                 let mut g = ExtractGraph::new(1, 2);
-                let n_fast = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_fast, 0.0, false));
-                let _n_slow = g.add_node(0, "TermLeaf", vec![], spec.work_to_cost(&w_slow, 0.0, false));
+                let n_fast = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_fast, 0.0));
+                let _n_slow = g.add_node(0, "TermLeaf", vec![], cspec.work_to_cost(&w_slow, 0.0));
                 let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
                 let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
                 assert!(ceval.can_prune());
