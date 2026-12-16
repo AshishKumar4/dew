@@ -211,6 +211,15 @@ class SeamNorm(Protocol):
     def __call__(self, x, *, axes=None) -> jax.Array: ...
 
 
+@runtime_checkable
+class CollapsingNorm(Protocol):
+    """A pre-norm that reads a hyper-connection's read in its own pass (`dew.nn.norms.RMSNorm.collapsed`):
+    `(read, normed)` of the streams `[..., H, D]` collapsed by their weights `[..., H]`, the read placed by
+    its logical `axes`."""
+
+    def collapsed(self, streams, pre, *, axes=None) -> tuple[jax.Array, jax.Array]: ...
+
+
 def residual_normed(norm: Callable[..., jax.Array], x: jax.Array) -> jax.Array:
     """`norm` of the residual-shaped `x`: a seam norm's input placed as a residual is (`residual_axes`, a
     token's stack of them too), which its fused kernel reads to run on each shard of an automatic mesh, where
@@ -1352,7 +1361,7 @@ class DecoderBlock(nn.Module):
             held = AttentionMetadata() if attention_metadata is None else attention_metadata
             state = self._crossed(state, held.context, decode, train, held.progress,
                                   CrossContext.queries_of(held.coordinates))
-        state, taken, site = self._read(state, "attention")
+        state, taken, site, prenormed_read = self._site_read(state, "attention")
         # Each mixer site's own depth read under `depth_sites`, the first site's the layer's read.
         sites = self._mixer_sites()
         site_reads = taken if isinstance(taken, dict) else None
@@ -1382,7 +1391,7 @@ class DecoderBlock(nn.Module):
         elif isinstance(state, _Plain) and isinstance(self.input_layernorm, SeamNorm):
             state, normed = self._stream_normed(self.input_layernorm, state, None)
         else:
-            normed = self._attention_input(read)
+            normed = self._attention_input(read) if prenormed_read is None else prenormed_read
         if self.wiring.normed_residual:
             state = state._replace(x=normed)
         mixer_routes, routes = self._routes(per_layer_input)
@@ -1412,7 +1421,7 @@ class DecoderBlock(nn.Module):
                 state, mlp_input = self._stream_normed(*joined, attention_branch)
                 state, read, site = self._read(state, "mlp")
             else:
-                state, read, site = self._read(state, "mlp")
+                state, read, site, prenormed_read = self._site_read(state, "mlp")
                 # Only a mixer's sites read their own depth (`depth_sites`); the feed-forward reads one.
                 assert not isinstance(read, dict), "a feed-forward reads one input"
                 if bank is not None:
@@ -1421,9 +1430,10 @@ class DecoderBlock(nn.Module):
                 if self.wiring.shared_parallel_norm:
                     # The attention's norm, of the feed-forward's own merged input where it has one.
                     mlp_input = normed if bank is None else self._attention_input(read)
+                elif prenormed_read is not None or not self.wiring.pre_norms:
+                    mlp_input = read if prenormed_read is None else prenormed_read
                 else:
-                    mlp_input = (_read_prenormed(self.post_attention_layernorm, read)
-                                 if self.wiring.pre_norms else read)
+                    mlp_input = _read_prenormed(self.post_attention_layernorm, read)
                 if self.wiring.normed_residual:
                     state = state._replace(x=mlp_input)
             with projection_role("mlp"):  # The feed-forward's projections, as a recipe takes them by role.
@@ -1589,6 +1599,46 @@ class DecoderBlock(nn.Module):
                              "past its mixer's write: no multi-stream, parallel or normed residual")
         return prior_bank
 
+    def _stream_site(self, state: _Streams, site: Literal["attention", "mlp"]):
+        """An mHC site's read of the streams, as `(state, by, mapping, mapped)`: the state it hands on, the
+        weights it collapses the streams by, what `_write` needs (its `post` and `comb`) and the site
+        itself."""
+        spec = self.hyper_connections
+        assert spec is not None
+        mapped = self.attn_hc if site == "attention" else self.ffn_hc
+        pre, post, comb = mapped.mapping(state.streams)
+        # Under Single-Pass, a site collapses by the `pre` the site before
+        # it computed and hands its own on (V4.1 inference/model.py:968-994).
+        by = state.pre if spec.single_pass else pre
+        return _Streams(state.streams, pre if spec.single_pass else None), by, (post, comb), mapped
+
+    @nn.nowrap
+    def _collapsing(self, site: Literal["attention", "mlp"]) -> CollapsingNorm | None:
+        """The pre-norm the sublayer at `site` reads its mHC read through whole, where the read and its norm
+        run as one pass over the streams (`_site_read`): a plain mHC site's (not gated, its read
+        unscaled), no cross-pass bank merged into the read before its norm, and a norm that takes the
+        streams (`CollapsingNorm`); None elsewhere."""
+        spec = self.hyper_connections
+        if (spec is None or spec.gated or spec.hc_pre_scale != 1.0 or self.cross_pass is not None
+                or not self.wiring.pre_norms):
+            return None
+        norm = (self.input_layernorm if self.attention_norm else None) if site == "attention" else (
+            self.post_attention_layernorm if not self.wiring.shared_parallel_norm else None)
+        return norm if isinstance(norm, CollapsingNorm) else None
+
+    def _site_read(self, state: _BlockState, site: Literal["attention", "mlp"]):
+        """`_read` of the sublayer at `site` and its pre-norm's output, as `(state, input, mapping, normed)`:
+        where its norm reads an mHC site's read whole (`_collapsing`), the read and its norm one fused pass
+        over the streams, each stream read once (`CollapsingNorm.collapsed`), the normed rows named as a
+        pre-norm's are (`prenormed`); elsewhere `_read`'s, `normed` None, which its caller norms."""
+        norm = self._collapsing(site)
+        if norm is None or not isinstance(state, _Streams):
+            held, taken, mapping = self._read(state, site)
+            return held, taken, mapping, None
+        held, by, mapping, _ = self._stream_site(state, site)
+        read, normed = norm.collapsed(state.streams, by, axes=RESIDUAL)
+        return held, read, mapping, prenormed(normed)
+
     def _read(self, state: _BlockState, site: Literal["attention", "mlp"]):
         """What the sublayer at `site` reads, as `(state, input, mapping)`;
         `mapping` is what `_write` needs from the read (mHC's post and comb)."""
@@ -1602,13 +1652,8 @@ class DecoderBlock(nn.Module):
                 taken = gated(state.streams, None if state.written is None else Injected(*state.written))
                 streams = state.streams if state.written is None else constrain(taken.streams, STREAMS)
                 return _Streams(streams, state.pre), taken.read, taken.injection
-            mapped = self.attn_hc if site == "attention" else self.ffn_hc
-            pre, post, comb = mapped.mapping(state.streams)
-            # Under Single-Pass, a site collapses by the `pre` the site before
-            # it computed and hands its own on (V4.1 inference/model.py:968-994).
-            by = state.pre if spec.single_pass else pre
-            return (_Streams(state.streams, pre if spec.single_pass else None),
-                    mapped.read(by, state.streams), (post, comb))
+            held, by, mapping, mapped = self._stream_site(state, site)
+            return held, mapped.read(by, state.streams), mapping
         site_spec = self.residual_site
         assert site_spec is not None
         if site == "mlp" and site_spec.query_fed:
