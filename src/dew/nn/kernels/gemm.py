@@ -400,7 +400,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                                            wide_rows=gather is not None,
                                                            emit_operand=not call.keep_applied)
         if gather is not None:
-            d_lhs = tokens_summed(d_lhs, tokens, rows_of, gathered)
+            d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
     # it through the existing prologue when the derivative ran apart.
     formed = applied if call.keep_applied else operand

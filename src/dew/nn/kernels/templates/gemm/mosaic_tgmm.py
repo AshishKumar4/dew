@@ -170,12 +170,8 @@ def tgmm(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | np.ndarray, *,
     # steps wherever its loads past them do not read zeros (an interpreted slice clamps).
     multiple = tgmm_row_multiple(tiles, family, unstaged=unstaged, interpret=bool(interpret))
     row_axis = 1 if k_major else 0
-    lhs, rhs, beside, tables = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=row_axis,
-                                                 multiple=multiple, block_k=block_k, origin=origin,
-                                                 interpret=bool(interpret), family=family)
-    # Each table as its producer reads it, each entry's row its quotient by its slots (`rings.Rows.slots`).
-    slots = tuple(1 if table is None else table.slots for table in tables)
-    tables = tuple(None if table is None else table.table for table in tables)
+    lhs, rhs, beside, tables, slots = _tgmm_rows_padded((lhs, rhs), beside, tables, row_axis=row_axis,
+        multiple=multiple, block_k=block_k, origin=origin, interpret=bool(interpret), family=family)
     # The steps the groups' walks take together over the padded rows: whole ones where no group starts within
     # a step, else at most one more for each group starting after the first and no more groups nonempty than
     # the call's rows (`pricing.walked_tiles`), a split's runs of a group none. A group's steps from its own
@@ -251,9 +247,9 @@ def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis
                       block_k: int, origin: int, interpret: bool, family: mosaic.Family) -> tuple:
     """Dew: `tgmm`'s rows (`lhs`, its cotangent and those `beside` it) padded to whole `multiple`s, an
     operand a table gathers as it came, and each table as its launch on `family` reads it
-    (`mosaic_gpu._row_table`, a `Gather`: but where its loads read a step's entries within it, extended to
-    every entry a step reads past the last group's end within the table's extent): `(lhs, rhs, beside,
-    tables)`."""
+    (`mosaic_gpu._row_table`: but where its loads read a step's entries within it, extended to every entry a
+    step reads past the last group's end within the table's extent) and each one's entries' divisor
+    (`rings.Rows.slots`): `(lhs, rhs, beside, tables, slots)`."""
     lhs, rhs = (rows_padded(operand, row_axis, multiple) if table is None else operand
                 for operand, table in zip(operands, tables, strict=True))
     tables = tuple(
@@ -262,7 +258,9 @@ def _tgmm_rows_padded(operands: tuple, beside: tuple, tables: tuple, *, row_axis
                                               + (block_k if origin < block_k else 0),
                                               interpret=interpret, family=family, least=block_k)
         for operand, table in zip((lhs, rhs), tables, strict=True))
-    return lhs, rhs, tuple(rows_padded(operand, row_axis, multiple) for operand in beside), tables
+    slots = tuple(1 if table is None else table.slots for table in tables)
+    tables = tuple(None if table is None else table.table for table in tables)
+    return lhs, rhs, tuple(rows_padded(operand, row_axis, multiple) for operand in beside), tables, slots
 
 
 def _tgmm_split(lhs, rhs, group_sizes, shape: tuple, *, tiles: Tiles, out_dtype, multiprocessors: int,
@@ -429,8 +427,8 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
                    exact_sums: bool, walk, origin: int, tail=None, k_major: bool = False, ranges: int = 1,
                    step_scales=None, mx_scales=None, unstaged: bool = False, registers: int | None = None,
                    shared: int | None = None, stated: int | None = None, beside: Beside | None = None,
-                   beside_operands: tuple = (), epilogue=None, slots: tuple = (1, 1)
-                   ) -> jax.Array | tuple[jax.Array, ...]:
+                   beside_operands: tuple = (), epilogue=None,
+                   slots=(1, 1)) -> jax.Array | tuple[jax.Array, ...]:
     """Dew: `tgmm`'s product at a tile `tiles.warpgroups` consumer roles compute, each its depth share by all
     the columns, one MMA a step (two cooperative; ping-pong: a tile whole), on its family's bundle
     (`family_of`), its streams running across the persistent loop's tiles where the family streams so. Each
@@ -444,8 +442,7 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
     `shape` its unpadded rows' and output's extents; `stated`, the steps every tile walks, stated to its
     schedule (`tgmm_stated`: a dense call's, or a split's alike runs'); `beside`, cotangents side by side,
     `beside_operands` past `rhs`; `mx_scales`, block scales its products read; `epilogue`, each tile stored
-    through it, `formed` its operands' parts (`tgmm`'s); `slots`, each table's entries' quotient's divisor
-    (`rings.Rows.slots`)."""
+    through it, `formed` its operands' parts, `slots` its tables' entries' divisors (`tgmm`'s)."""
     lhs, rhs, tables = operands[0], operands[1], tuple(operands[2:])
     family = family_of(tiles, lhs.dtype if formed is None else jnp.bfloat16)
     rewritten = rewrites(family, k_major, unstaged)
@@ -470,12 +467,11 @@ def _tgmm_streamed(operands: tuple, groups, shape: tuple, *, tiles: Tiles, out_d
             typed, refs, tail=tail, scaled=scaled, blocked=blocked, beside=besides, ranged=(ranges, m))
         ready = None if tail is None else family.partials_ready((pair, pairs, consumers), bool(interpret))
         schedule = functools.partial(
-            _tgmm_scheduled, groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem),
-            operands=(lhs_gmem, rhs_gmem, side_gmems), tail=tail, programs=pairs, grid=grid,
-            tiles=tiles, stepped=stepped, prologue_axes=prologue_axes, interpreted=bool(interpret),
-            k_major=k_major, scale_gmems=scale_gmems, mx_gmems=mx_gmems, table_gmems=table_gmems,
-            table_slots=slots, origin=origin, dense_steps=stated,
-            beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)), parts=parts)
+            _tgmm_scheduled, beside=None if beside is None else (beside, (rhs_gmem, *beside_gmems)),
+            groups=(sizes_gmem, blocks_gmem, block_starts_gmem, order_gmem), prologue_axes=prologue_axes,
+            operands=(lhs_gmem, rhs_gmem, side_gmems), interpreted=bool(interpret), scale_gmems=scale_gmems,
+            table_gmems=table_gmems, dense_steps=stated, mx_gmems=mx_gmems, table_slots=slots, origin=origin,
+            k_major=k_major, stepped=stepped, programs=pairs, tiles=tiles, parts=parts, tail=tail, grid=grid)
 
         def scope(fixed_smems, fixed_barriers, parted, *meeting, streams):
             halves = meeting[0] if meeting else None

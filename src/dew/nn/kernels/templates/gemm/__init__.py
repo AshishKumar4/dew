@@ -7,8 +7,7 @@ import math
 from collections.abc import Sequence
 
 import jax
-from jax import lax
-from jax import numpy as jnp
+from jax import lax, numpy as jnp
 from jax.core import Tracer
 
 from dew.nn.kernels.templates import copies
