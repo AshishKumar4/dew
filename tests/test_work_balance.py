@@ -149,8 +149,8 @@ def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it
     ones) each one stratum of its window's work, and two readers' rows of a step are the step one reader
     reads."""
     records = [{"index": np.asarray(index), "length": np.asarray(index % 8 + 1)} for index in range(32)]
-    # A filter makes the read one of a stream its readers each read whole (`Pipeline.elastic`); the map after it
-    # runs on each reader's own rows unless the balance reads what it makes.
+    # A filter makes the read one of a stream its readers each read whole (`Pipeline.elastic`); the map after
+    # it runs on each reader's own rows unless the balance reads what it makes.
     chain = (Pipeline(Memory(records)).repeat().filter(kept).map(texted)
              .batch(4, balance=WorkBalance(split=2, steps=2)))
 
