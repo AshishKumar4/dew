@@ -1804,13 +1804,16 @@ def _dispatched[Parameters](
                                gathered_project=gathered_project, sizes=sizes, combined=combined,
                                dropped=capacity is not None, initial=initial)
     if exchanging and combined:
-        # An exchange's slots, each landed back where it was sent from, summed in token order.
+        # An exchange's slots, each landed back where it was sent from, summed in token order after the
+        # initial term, placed as the tokens the slots land at.
         assert input_weights is not None  # the slots' output weights (`expert_dispatch`'s `combined`)
         slots, observed = _dispatched(project, x, indices if sizes is None else (indices, sizes), parameters,
                                       None, parameter_axes=parameter_axes, num_experts=num_experts,
                                       dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
                                       capacity=capacity)
-        return weighted_slots(slots, input_weights, initial), observed
+        placed = explicit_placement(jax.typeof(slots))
+        started = _placed_initial(initial, None if placed is None else _token_spec(placed.spec, slots.ndim))
+        return weighted_slots(slots, input_weights, started), observed
     rows = x.shape[0]
     if exchanging:
         # Each expert shard sends tokens of its own: the rows are padded until
@@ -1881,10 +1884,10 @@ def _dispatched[Parameters](
     if explicit:
         # The rows resharded to their specs where their types place them otherwise (`sharding.resharded_as`,
         # as `manual_map` places its own); the parameters' specs are their types' already.
-        x, indices, input_weights, initial, counted = (
+        x, indices, input_weights, counted = (
             resharded_as(spec, operand) for spec, operand in zip(
-                (tokens, routing, weighted, started, counts), (x, indices, input_weights, initial, counted),
-                strict=True))
+                (tokens, routing, weighted, counts), (x, indices, input_weights, counted), strict=True))
+        initial = _placed_initial(initial, started)
     # The kernels carry no manual-axis type, so this map does not check them;
     # MaxText hosts its gmm the same way.
     projected, observed = jax.shard_map(
@@ -1939,6 +1942,20 @@ def _read_parameter(parameter, spec, dtype: Dtype | None, *, own_experts: int | 
     if own is not None:
         parameter = jax.lax.dynamic_slice_in_dim(parameter, jax.lax.axis_index(EXPERT_AXIS) * own, own)
     return gathered_whole(parameter, spec, dtype)
+
+
+def _token_spec(spec: P, ndim: int) -> P:
+    """The placement of the tokens slots `[..., top_k, width]` placed at `spec` sum into: theirs but the
+    slots' axis."""
+    parts = (*spec, *(None,) * (ndim - len(spec)))
+    return P(*parts[:-2], parts[-1])
+
+
+def _placed_initial(initial: jax.Array | None, spec: P | None) -> jax.Array | None:
+    """A dispatch's initial term placed at `spec`, the tokens' placement its sum reads them at, whatever
+    placement the term was handed in, a value typed on no mesh among them (which `sharding.resharded_as`
+    passes as it is); as it is where no Explicit placement types the tokens (`spec` None)."""
+    return initial if initial is None or spec is None else jax.sharding.reshard(initial, spec)
 
 
 def _sorted_locally[Parameters](
