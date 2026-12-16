@@ -13,7 +13,7 @@ import enum
 import functools
 import itertools
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import ModuleType
 from typing import NamedTuple, TypeGuard
 
@@ -532,31 +532,42 @@ def _post_order(roots: Iterable[jcore.JaxprEqn], producer: Mapping[jcore.Var, jc
     return placed
 
 
-def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn]) -> int:
+def _nbytes(var: jcore.Var) -> int:
+    """`var`'s bytes, an array's; none for a value of no shape and dtype (a token)."""
+    aval = var.aval
+    return int(aval.size) * aval.dtype.itemsize if isinstance(aval, ShapedArray) else 0
+
+
+def held_bytes(jaxpr: jcore.Jaxpr, eqns: Sequence[jcore.JaxprEqn], *, delayed: Collection[jcore.Var] = (),
+               weight: Callable[[jcore.Var], int] = _nbytes) -> int:
     """The most bytes of arrays `eqns`, run in order over `jaxpr`'s inputs into its outputs, hold live at
     once: each value from its making (an input or a value it captures, a hook's tile its launch made, from
     the start) to its last reader (an output to the end), an equation's operands and results both held while
-    it runs."""
+    it runs. `delayed`, inputs made where first read (a launch's tile loaded at its first use,
+    `on_first_read`): each held from its first reader's equation, counted in that equation's peak, one no
+    equation reads never held. `weight`, each value's size in place of its bytes (a count of a prologue's
+    tiles, `hooks.held_tiles`)."""
     last: dict[jcore.Var, int] = {}
+    first: dict[jcore.Var, int] = {}
     for at, equation in enumerate(eqns):
-        last.update((value, at) for value in equation.invars if computed(value))
+        for value in equation.invars:
+            if computed(value):
+                last[value] = at
+                first.setdefault(value, at)
     last.update((value, len(eqns)) for value in jaxpr.outvars if computed(value))
-    held = {var: _nbytes(var) for var in (*jaxpr.constvars, *jaxpr.invars) if var in last}
+    late = frozenset(delayed)
+    held = {var: weight(var) for var in (*jaxpr.constvars, *jaxpr.invars) if var in last and var not in late}
     peak = sum(held.values())
     for at, equation in enumerate(eqns):
-        made = {var: _nbytes(var) for var in equation.outvars if var in last}
+        held.update((value, weight(value)) for value in equation.invars
+                    if computed(value) and value in late and first[value] == at)
+        made = {var: weight(var) for var in equation.outvars if var in last}
         peak = max(peak, sum(held.values()) + sum(made.values()))
         for value in equation.invars:
             if computed(value) and last.get(value) == at:
                 held.pop(value, None)
         held.update(made)
     return peak
-
-
-def _nbytes(var: jcore.Var) -> int:
-    """`var`'s bytes, an array's; none for a value of no shape and dtype (a token)."""
-    aval = var.aval
-    return int(aval.size) * aval.dtype.itemsize if isinstance(aval, ShapedArray) else 0
 
 
 def flattened(jaxpr: jcore.Jaxpr, opened: Callable | None = None

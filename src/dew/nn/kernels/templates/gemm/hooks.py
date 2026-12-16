@@ -14,7 +14,7 @@ from jax.ad_checkpoint import checkpoint_name
 
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.templates.hooks import lowers
-from dew.nn.programs import on_first_read
+from dew.nn.programs import held_bytes, on_first_read
 
 
 @dataclasses.dataclass(frozen=True)
@@ -129,22 +129,13 @@ def lazily_called(fn, first, loads: tuple):
 
 def held_tiles(fn, operands: tuple) -> int:
     """The most values of its tile's shape `fn`'s program (traced on `operands`, its tile then its side
-    tiles) holds at once, each from its first use (`lazily_called`'s loads; the tile from the start) or its
-    definition to its last use: what a launch's registers hold of a prologue's tiles."""
-    jaxpr = jax.make_jaxpr(fn)(*operands).jaxpr
-    shape, ends = operands[0].shape, len(jaxpr.eqns)
-    tiled = {var for var in (*jaxpr.invars, *(out for eqn in jaxpr.eqns for out in eqn.outvars))
-             if getattr(var.aval, 'shape', None) == shape}
-    first, last = {jaxpr.invars[0]: 0}, {}
-    for at, eqn in enumerate(jaxpr.eqns):
-        for var in eqn.invars:
-            if isinstance(var, jax_core.Var):
-                first.setdefault(var, at)
-                last[var] = at
-        first.update((out, at) for out in eqn.outvars)
-    last.update((var, ends) for var in jaxpr.outvars if isinstance(var, jax_core.Var))
-    spans = [(first[var], last.get(var, first[var])) for var in tiled if var in first]
-    return max((sum(start <= at <= end for start, end in spans) for at in range(ends + 1)), default=1)
+    tiles) holds at once (`programs.held_bytes`, each such value one): its side tiles from their first use
+    (`lazily_called`'s loads), its tile from the start, each to its last use: what a launch's registers hold
+    of a prologue's tiles."""
+    closed = jax.make_jaxpr(fn)(*operands)
+    jaxpr, shape = closed.jaxpr, operands[0].shape
+    return held_bytes(jaxpr, jaxpr.eqns, delayed=jaxpr.invars[1:],
+                      weight=lambda var: int(getattr(var.aval, 'shape', None) == shape))
 
 
 @dataclasses.dataclass(frozen=True)
