@@ -82,6 +82,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
 from dew.nn.precision import at_least_fp32
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.sharding import computed_from
 
 if TYPE_CHECKING:
@@ -890,8 +891,12 @@ def _prologue(fusion, gathered: bool = False) -> tuple[jax.Array, dict, Formed |
     split = (Refusal('scalar_prefetch', "the producer reads scalar prefetch") if prefetch
              else _split(producer, values))
     if isinstance(split, Widened):
-        # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`).
-        return split.base, {}, None, split.dtype
+        # Its base read at its own dtype, the product computing in the widened one (`gemm`'s `compute`): the
+        # launch's own stage, its selector's to take and report as a staged one's is, so a pass weighing the
+        # region reads its prologue as the kernel's (`Analysis.prologue`); in XLA where the run names it.
+        if _stage(PROLOGUE, split) is not None:
+            return split.base, {}, None, split.dtype
+        return fusion(), {}, None, None
     if gathered and not (isinstance(split, Refusal) and split.code == 'no_producer'):
         split = Refusal('gathered', "a gathered product's producer runs in its tokens' order, its derivative "
                                     "the tokens' routes summed")
@@ -1079,16 +1084,17 @@ class Widened(NamedTuple):
 
 
 def _widens(jaxpr, base, out) -> bool:
-    """Whether `jaxpr` computes `out` from `base` by casts alone, each a float its result holds whole (bf16 or
-    fp16 into fp32): the value unchanged, only its dtype wider."""
+    """Whether `jaxpr` computes `out` from `base` by casts alone, each exact (`dtype_lossless_in`: bf16 or
+    fp16 into fp32): the value unchanged, only its dtype wider; never from a base of fewer than 16 bits (an
+    8-bit float's products scaled launches of their own take)."""
+    if (stored := programs.dtype_of(base)) is None or stored.itemsize < 2:
+        return False
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
     var = out
     while var is not base:
         eqn = made.get(var)
-        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p:
-            return False
-        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
-        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, cast) != cast:
+        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p or not dtype_lossless_in(
+                programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
             return False
         var = eqn.invars[0]
     return True

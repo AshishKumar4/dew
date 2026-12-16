@@ -97,6 +97,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
 from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision_values import dtype_lossless_in
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -2230,10 +2231,9 @@ def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] 
     from dew.nn.kernels.gemm_route import part_counts
 
     counts = part_counts(lhs_dtype, rhs_dtype, precision)
-    if counts is None or arrived is None or not jnp.issubdtype(arrived, jnp.floating):
+    if counts is None or arrived is None or not dtype_lossless_in(arrived, lhs_dtype):
         return counts
-    held = jnp.promote_types(arrived, lhs_dtype) == jnp.dtype(lhs_dtype)
-    return (bf16_part_count(arrived), counts[1]) if held else counts
+    return bf16_part_count(arrived), counts[1]
 
 
 def _bf16_parts(x, count: int) -> tuple[jax.Array, ...]:
