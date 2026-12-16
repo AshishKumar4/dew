@@ -501,6 +501,22 @@ def test_a_blackwell_hooked_training_backward_walks_tcgen05_and_holds_check_1_in
 
 
 @INTERPRETS
+def test_a_key_biased_blackwell_backward_in_two_dkv_column_shares_holds_check_1_interpreted():
+    """A B200's key-biased width-128 training backward on tcgen05's placed walks, its dK/dV launch in two
+    column shares (`dkv_columns`), the first alone summing the key's slopes, each of its consumers its own
+    copy: its forward and backward hold Check 1 interpreted over a causal call of two query heads a key
+    head (a later share summed slopes it holds no gradient of, and its trace raised)."""
+    from test_attention_triton import SCORE_HOOKS
+
+    pin = attention_mosaic.BackwardTiles(128, 32, 2, 1, family="tcgen05.queries", dkv_family="tcgen05.keys",
+                                         dkv_consumers=2, dkv_blocks=(64, 128), dkv_columns=2)
+    spans = template.spans(256, 256, 1, **CALLS["causal"])
+    _check_spans("causal", spans, (1, 256, 2, 1), interpret=True, backward=True, include_forward=True,
+                 width=128, score=SCORE_HOOKS["key-bias"], pins=(None, pin),
+                 target=generation.gpu_target("sm100"))
+
+
+@INTERPRETS
 def test_the_shared_keys_chunks_backward_at_width_256_holds_check_1_interpreted(without_deterministic_ops):
     """Fused shared-keys `tcgen05.chunks` backward at width 256 with sigmoid gate `output_mod`, GQA shared
     KV rows, and packed document resets crossing tile and consumer boundaries holds Check 1."""

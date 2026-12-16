@@ -556,10 +556,10 @@ def keys_first(family: mosaic.Family) -> tuple[mosaic.Product, ...]:
 
 
 def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, index, slots, carry, accumulators,
-                 *, masked: bool = True, tile: Callable | None = None):
+                 *, keyed: bool, masked: bool = True, tile: Callable | None = None):
     """Placed-role keys-first dK/dV (and optional fused dQ) consumer step over `PART`-wide TMEM slices, its
     hook's parameters read a slice's queries at a time (`_score_params`), a key parameter's slopes summed in
-    `carry` (`_dkv_step`'s)."""
+    `carry` (`_dkv_step`'s) where its column share holds them (`keyed`, the first's)."""
     family, tiles = placed.walked(walk.program.family), walk.program.tiles
     # The sums its pass keeps (`placed.by_output`): dV's reads the weights it writes, dK's the score
     # cotangents, which a pass of dV alone neither reads (its scores alone issued ahead) nor forms.
@@ -588,9 +588,10 @@ def _placed_step(walk: _Backward, rows_of, coords_of, params_of, dq_added, index
         scored = _scores(walk, coords, params, s, dp, *rows_of(q_first + first, part), masked=masked)
         (narrowed,), logits, pieces = _weighed(walk, coords, scored, (weights.dtype, pulled.dtype),
                                                one_part=False)
-        carry = tuple(total + piece for total, piece in zip(
-            carry, (piece for kind, piece in zip(walk.kinds, pieces, strict=True) if kind is Kind.KEY),
-            strict=True))
+        if keyed:
+            carry = tuple(total + piece for total, piece in zip(
+                carry, (piece for kind, piece in zip(walk.kinds, pieces, strict=True) if kind is Kind.KEY),
+                strict=True))
         if values:
             family.write_left(weights, mosaic.unscaled_part(narrowed), first=first)
         (cotangent,) = algebra.formed_parts(logits * walk.grad_scale, pulled.dtype, accurate=False, rows=True)
@@ -1529,7 +1530,9 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
         coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                       draw=None)
         added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
-        return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added, tile=tile)
+        # Its first column share's the key's gradients, as `_dkv_step`'s (`_graded`).
+        return functools.partial(_placed_step, walk, statistics, coords_of, params_of, added,
+                                 keyed=shares[0][0] == 0, tile=tile)
     store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
                                     query_first=query_first)
     coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
