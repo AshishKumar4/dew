@@ -136,8 +136,9 @@ quarter of its columns and whole column units (`grouped_matmul.MosaicGmm._replay
 def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_own():
     """A hyper-connection read's down projection (256 wide) beside its inject (4 wide, no whole column tile
     of the template's): each matrix padded to its own whole column tiles, one launch runs both side by side,
-    each output its own matrix's columns; small integers keep every product and sum exact, its value and its
-    rows' and matrices' gradients the products apart."""
+    each output its own matrix's columns; its input gradient one launch of both products chained, the
+    inject's 4-deep one padded to whole steps of its own; small integers keep every product and sum exact,
+    its value and its rows' and matrices' gradients the products apart."""
     draw = np.random.default_rng(16994)
     x = jnp.asarray(draw.integers(-2, 3, (128, FEATURES)), jnp.bfloat16)
     down, inject = (jnp.asarray(draw.integers(-2, 3, (FEATURES, width)), jnp.bfloat16) for width in (256, 4))
@@ -150,9 +151,10 @@ def test_matrices_side_by_side_of_part_column_tiles_run_in_one_launch_each_its_o
           tuning.seen() as launches):
         outs, pull = jax.vjp(together, x, down, inject)
         dx, ddown, dinject = pull(cotangents)
-    assert any(isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)
-               and len(observed.arguments.arguments.get("beside") or ()) == 1
-               for observed in launches), launches
+    for part in ("beside", "chained"):
+        assert any(isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)
+                   and len(observed.arguments.arguments.get(part) or ()) == 1
+                   for observed in launches), (part, launches)
     wide = [np.asarray(each, np.float32) for each in (x, down, inject)]
     for got, want in ((outs[0], wide[0] @ wide[1]), (outs[1], wide[0] @ wide[2]),
                       (dx, cotangents[0] @ wide[1].T + cotangents[1] @ wide[2].T),

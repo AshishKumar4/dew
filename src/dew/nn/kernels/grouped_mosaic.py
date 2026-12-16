@@ -107,7 +107,8 @@ def _matrix_extents(ba) -> tuple[int, int]:
 
 def _part(axis) -> str:
     """The axis a padded extent's key is of: a matrix's own width beside others' (`('width', part)`, `beside`)
-    is a width, padded in its units."""
+    is a width, a chained product's own depth (`('depth', part)`, `chained`) a depth, each padded in its
+    units."""
     return axis[0] if isinstance(axis, tuple) else axis
 
 
@@ -116,8 +117,19 @@ def _width(extents: Extents, default: int) -> int:
     `('width', part)`), else `default`."""
     if 'width' in extents:
         return extents['width']
-    parts = [extent for axis, extent in extents.items() if isinstance(axis, tuple)]
+    parts = [extent for axis, extent in extents.items() if isinstance(axis, tuple) and axis[0] == 'width']
     return sum(parts) if parts else default
+
+
+def _stepped(rows, matrix, steps: int, *, transposed: bool) -> tuple:
+    """A chained product (`rows` by `matrix`, `[groups, depth, width]` or `transposed`'s `[groups, width,
+    depth]`) as a launch of `steps`-deep steps runs it: its depth padded to whole steps (`_aligned`), whose
+    zero rows by zero matrix rows add nothing to the launch's one accumulator; their shapes alone."""
+    depth = axes.whole(rows.shape[1], steps)
+    shape = list(matrix.shape)
+    shape[2 if transposed else 1] = depth
+    return (jax.ShapeDtypeStruct((rows.shape[0], depth), rows.dtype),
+            jax.ShapeDtypeStruct(tuple(shape), matrix.dtype))
 
 
 def _beside_widths(widths: tuple[int, ...], config: tiling.Tiles, dtype, target) -> tuple[int, ...]:
@@ -130,8 +142,8 @@ def _beside_widths(widths: tuple[int, ...], config: tiling.Tiles, dtype, target)
 
 
 Extents = dict[str | tuple[str, int], int]
-"""A call's padded extents (`_padded_extents`), by axis: its depth and width, or each matrix's own width
-beside others' (`('width', part)`)."""
+"""A call's padded extents (`_padded_extents`), by axis: its depth and width, each matrix's own width
+beside others' (`('width', part)`), or each chained product's own depth (`('depth', part)`)."""
 
 _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict | tuple"]
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
@@ -1212,23 +1224,28 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         """The call's depth and width (`_padded_extents`) and the extents `_aligned` pads to (also used
         to size split partials in `MosaicGmm._slice_bytes`): in whole units of `family`'s tiles unless
         `config` runs the last step or column tile partial (`_partial_axes`); every axis whole given no
-        tile (`_aligned`'s).
-        Chained products' depths run as bound."""
+        tile (`_aligned`'s). Chained products' depths each whole steps of `config`'s, as bound given none."""
         extents, whole = self._whole_extents(ba, family)
-        if config is not None and (parts := [axis for axis in extents if isinstance(axis, tuple)]):
+        if config is not None and (parts := [axis for axis in extents
+                                             if isinstance(axis, tuple) and axis[0] == 'width']):
             # Matrices side by side each its own width in whole column tiles of `config`'s (`_beside_widths`).
             padded = _beside_widths(tuple(whole[axis] for axis in parts), config, self._operand_dtype(ba),
                                     target)
             whole = {**whole, **dict(zip(parts, padded, strict=True))}
-        if ba.arguments.get('chained'):
-            # Chained products meet at whole steps (`chained_refusal`): their depths run as bound, neither
-            # padded nor partial, so selection and the launch judge the same operands (a first
-            # depth of 80 padded to 128 was once derived on, and refused as bound).
-            whole = {**whole, 'depth': extents['depth']}
+        chained = bool(ba.arguments.get('chained'))
+        if chained:
+            # Chained products meet at whole steps (`chained_refusal`): given no tile each product's depth
+            # as bound, which selection judges at each tile padded (`_takes_chained`: a first depth of 80
+            # padded to 128 was once derived on, and refused as bound); at a tile each padded to whole
+            # steps of its own, never partial (a hyper-connection's 4-deep inject beside its down).
+            depths = [axis for axis in extents if _part(axis) == 'depth']
+            whole = {**whole, **{axis: extents[axis] if config is None
+                                 else axes.whole(extents[axis], config.block_k) for axis in depths}}
         if whole == extents or config is None:
             return extents, whole
         depth_partial, width_partial = self._partial_axes(ba, family, target, config)
-        partial: dict[str | tuple[str, int], bool] = {'depth': depth_partial, 'width': width_partial}
+        partial: dict[str | tuple[str, int], bool] = {'depth': depth_partial and not chained,
+                                                      'width': width_partial}
         return extents, {axis: extent if partial.get(axis) else whole[axis]
                          for axis, extent in extents.items()}
 
@@ -1587,7 +1604,9 @@ class MosaicGmm(_Mosaic):
         if ba.arguments.get('beside'):
             # Matrices side by side each its own width (`_beside_widths`), their depth the call's.
             return {'depth': depth, **{('width', at): each for at, each in enumerate(self._widths(ba))}}
-        return {'depth': depth, 'width': width}
+        # Chained products each their own depth (`_aligned_extents`), their width the call's.
+        return {'depth': depth, 'width': width, **{('depth', at): rows.shape[1] for at, (rows, _) in
+                                                   enumerate(ba.arguments.get('chained') or (), 1)}}
 
     @staticmethod
     def _widths(ba) -> tuple[int, ...]:
@@ -1618,9 +1637,13 @@ class MosaicGmm(_Mosaic):
             dims.append(('beside', ba.arguments['beside'],
                          tuple(part(at) for at in range(1, 1 + len(ba.arguments['beside'])))))
         if ba.arguments.get('chained'):
-            # Each product's matrix its width padded as the kernel's; their depths whole steps (`legal`).
-            width = {dim: axis for dim, axis in matrix.items() if axis == 'width'}
-            dims.append(('chained', ba.arguments['chained'], (({}, width),) * len(ba.arguments['chained'])))
+            # Each product's rows and matrix its own depth, its matrix's width padded as the kernel's.
+            def chained(at: int) -> tuple:
+                return {1: ('depth', at)}, {dim: ('depth', at) if axis == 'depth' else axis
+                                            for dim, axis in matrix.items()}
+
+            dims.append(('chained', ba.arguments['chained'],
+                         tuple(chained(at) for at in range(1, 1 + len(ba.arguments['chained'])))))
         return dims
 
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_m', 'depth': 'block_k', 'columns': 'block_n'}
@@ -1977,14 +2000,17 @@ class MosaicGmm(_Mosaic):
 
         arguments, hooks = ba.arguments, ba.arguments['hooks']
         matrix, transposed = self._streamed_matrix(arguments['kernel'], arguments['trans_rhs'])[:2]
-        chained = tuple((rows, self._streamed_matrix(each, arguments['trans_rhs'])[0])
+        # Each product's depth whole steps of the tile's, as the launch pads it (`_aligned_extents`).
+        tokens, matrix = _stepped(arguments['tokens'], matrix, config.block_k, transposed=transposed)
+        chained = tuple(_stepped(rows, self._streamed_matrix(each, arguments['trans_rhs'])[0], config.block_k,
+                                 transposed=transposed)
                         for rows, each in arguments['chained'])
         parts = (hooks.prologue, hooks.epilogue, arguments.get('paired'), arguments.get('joined'),
                  arguments.get('gather'), arguments.get('scatter'), arguments.get('first'),
                  arguments['exact_sums'], arguments.get('beside') or None, config.swapped or None,
                  self._scaled or None)
         family = pricing.family_of(config, self._operand_dtype(ba), target)
-        return chained_refusal(arguments['tokens'], matrix, chained, config, family,
+        return chained_refusal(tokens, matrix, chained, config, family,
                                           transpose_rhs=transposed, parts=parts) is None
 
     def _takes_beside(self, ba, config: tiling.Tiles, target=None) -> bool:
