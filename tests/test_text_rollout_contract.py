@@ -470,9 +470,9 @@ def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does(built):
     """A native episodes rollout (`RolloutScheduler.episodes`) trains a GRPO objective as a sampled one
     does (one policy, `_rescores`, `reads_reference`): reading its ratio at `sampling_temperature` 0.7, its
     packed proximal column is rescored under the step's weights, the policy its loss scores (a ratio of 1
-    over unchanged weights); and paying a reward-side reference penalty (`reward_kl`) over weights moved off the frozen
-    reference, its group's advantages part where the same draws earn none unpenalized, where the episodes
-    factory left both off (the 2026-11-26 audit: a ratio of 0.830 before any update, a penalty silently
+    over unchanged weights); and paying a reward-side reference penalty (`reward_kl`) over weights moved off
+    the frozen reference, its group's advantages part where the same draws earn none unpenalized, where the
+    episodes factory left both off (the 2026-11-26 audit: a ratio of 0.830 before any update, a penalty silently
     unpaid). Every episode earns one reward, so the group ties unpenalized and only the penalty, each
     sample's own summed log-ratio, can part it: a group's normalized advantages are the same for any
     penalty too small to reorder its rewards, which held the penalty's witness to a last bit once. A
