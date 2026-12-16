@@ -2778,7 +2778,9 @@ mod kani_proofs {
         let equations: usize = kani::any();
         let chain_depth: usize = kani::any();
         match Saturation::new(growth, depth) {
-            Err(_) => assert!(growth == 0 || depth == 0),
+            Err(_) => {
+                assert!(growth == 0 || depth == 0);
+            }
             Ok(sat) => {
                 assert!(growth >= 1 && depth >= 1);
                 let eq_n = if equations == 0 { 1 } else { equations };

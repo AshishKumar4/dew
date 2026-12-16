@@ -844,6 +844,17 @@ pub fn extremes(name: &str, operands: &[Apart], bounds: &[Option<Magnitude>]) ->
     extremes_checked(name, operands, bounds).unwrap_or(NOWHERE)
 }
 
+/// Bit-exact `2^e` for any IEEE-754 binary64 exponent `e in -1074..=1023` (zero `powif64`
+/// libm/LLVM intrinsic, Aeneas/Kani-exact).
+#[inline]
+const fn pow2_f64(exp: i32) -> f64 {
+    if exp >= -1022 {
+        f64::from_bits(((exp + 1023) as u64) << 52)
+    } else {
+        f64::from_bits(1u64 << (exp + 1074))
+    }
+}
+
 /// `Apart` for elementary unary transcendentals and roots.
 pub fn transcendental_apart(name: &str, first: Apart, bound: Option<Magnitude>) -> Apart {
     match name {
@@ -855,7 +866,7 @@ pub fn transcendental_apart(name: &str, first: Apart, bound: Option<Magnitude>) 
                     } else {
                         1.0
                     };
-                    let exp_val = 2.0_f64.powi(b.clamp(-1074, 6) as i32) * scale;
+                    let exp_val = pow2_f64(b.clamp(-1074, 6) as i32) * scale;
                     Some(-(exp_val.floor() as i64 + 2))
                 }
                 _ => None,
@@ -1071,7 +1082,7 @@ pub fn apart_bound_checked(
             if !held.finite || !apart[1].finite || u == NOTHING || exp > 6 {
                 return Ok(None);
             }
-            let factor = 2.0_f64.powi(exp.max(-64) as i32);
+            let factor = pow2_f64(exp.max(-64) as i32);
             let span = a.saturating_abs().max(u.saturating_abs()) as f64;
             let prod = factor * span;
             if !prod.is_finite() {
@@ -1742,7 +1753,7 @@ fn compute_real_bound(
                 } else {
                     1.0
                 };
-                let exp_val = 2.0_f64.powi(given[0].clamp(-1074, 6) as i32) * scale;
+                let exp_val = pow2_f64(given[0].clamp(-1074, 6) as i32) * scale;
                 Ok(Some((exp_val.floor() as i64).saturating_add(1)))
             } else {
                 Ok(None)
@@ -3079,6 +3090,13 @@ mod tests {
         )
         .unwrap();
         assert!(!wide_bad.finite);
+    }
+
+    #[test]
+    fn pow2_f64_matches_std_powi_all_exponents() {
+        for e in -1074..=1023i32 {
+            assert_eq!(pow2_f64(e).to_bits(), 2.0_f64.powi(e).to_bits(), "e={e}");
+        }
     }
 }
 
