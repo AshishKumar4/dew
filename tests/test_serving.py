@@ -634,7 +634,7 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
 
     layout = Layout(min_shard=1, tolerance=1.0)
     rows = [*zip(PROMPTS, BUDGETS, strict=True), (PROMPTS[2], BUDGETS[2])]
-    attention = options.get("attention", "auto")
+    attention = options.get("attention")
     options = {name: value for name, value in options.items() if name != "attention"}
 
     @functools.cache
@@ -645,7 +645,7 @@ def test_a_server_on_a_mesh_draws_what_each_request_draws_alone(mesh, options):
         alone = [generation.host() for generation in workload(bound)]
         with boxed(decoder_axes(bound.model)):
             placed = bound.bind(place(bound.variables, mesh, layout))
-        with chosen(attention=attention):
+        with contextlib.nullcontext() if attention is None else chosen(attention=attention):
             server, tickets = served_alongside(placed, slots=8, admission=8, **options)
         assert_sharded(placed.variables["params"], server.mesh)
         assert server.groups == jax.device_count() // (mesh.tensor * mesh.sequence)
