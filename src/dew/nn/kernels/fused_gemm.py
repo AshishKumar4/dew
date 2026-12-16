@@ -436,7 +436,8 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     (precision, out_dtype), (*operand_fusions, out_fusion) = declared, fusions
     lhs_fusion, *rest_fusions = operand_fusions
     lhs, prologue, formed = _prologue(lhs_fusion, gathered=has_gather)
-    rhs, *rest = (fusion() for fusion in rest_fusions)
+    # A pytree operand's fusions its own tree's (a `Gather`'s table's), each read as its leaf's value.
+    rhs, *rest = (jax.tree.map(lambda fusion: fusion(), each, is_leaf=callable) for each in rest_fusions)
     it = iter(rest)
     group_sizes = None if dense else next(it)
     gather = next(it) if has_gather else None
