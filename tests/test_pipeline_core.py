@@ -522,8 +522,9 @@ def test_a_stored_artifact_reads_and_writes_a_token_layout_under_the_names_it_wa
     """A token layout an artifact stores (`Coordinates`, its `Forks` among its fields, as a packed export
     writes its rows) is written under the module names stored artifacts hold, `dew.batch`'s, where it was
     first written from, and an artifact written there reads back as the layout it holds
-    (`dew._records.MOVED_CLASSES`, row 17332: the export written before the layout moved to `dew.layout` failed to read, and an export
-    written after it fingerprinted otherwise, an exact resume's comparison failing)."""
+    (`dew._records.MOVED_CLASSES`, row 17332: the export written before the layout moved to `dew.layout`
+    failed to read, and an export written after it fingerprinted otherwise, an exact resume's comparison
+    failing)."""
     from dew.data.sources import codec
     from dew.layout import Coordinates, Forks, coordinates
 
