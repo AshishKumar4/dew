@@ -104,7 +104,8 @@ def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
     flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
 
     def read_of(records):
-        return compile(Memory(records).batch(4, balance=WorkBalance(split=2, steps=3)), read=read, loading=READ)
+        chain = Memory(records).batch(4, balance=WorkBalance(split=2, steps=3))
+        return compile(chain, read=read, loading=READ)
 
     def given(stream, count):
         return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
