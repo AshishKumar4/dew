@@ -2,7 +2,7 @@
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, NamedTuple
 
 import jax
@@ -1447,14 +1447,16 @@ def key_head_walks(family: mosaic.Family, kinds: tuple, group: int, programs: in
     return group_dkv, walked, group_dkv or walked > 1
 
 
-def summed_heads_seconds(tiles: BackwardTiles, kinds: tuple, query, key, value, target: targets.GpuTarget, *,
+def summed_heads_seconds(tiles: BackwardTiles, kinds: tuple, arguments: Mapping, target: targets.GpuTarget, *,
                          fused: bool) -> float:
-    """The seconds of XLA's pass past a dK/dV launch writing one fp32 copy of dK and dV a query head
-    (`key_head_walks`' `by_key` False) summing each key head's group of them: its copies read and its sums
-    written at the device's rate (`GpuTarget.memory_rate`) beside a launch's fixed seconds; none where it
-    writes one a key head or its target states no rate. A B200's pair walk of a full width-128 call
-    (32 query heads over 8, 4096 tokens) took its query heads apart, its key heads' 128 programs short of
-    148 multiprocessors, priced 29% under the one-CTA walk that sums them in its walk, and ran 3.9% slower."""
+    """The seconds of XLA's pass past a dK/dV launch of the call's `arguments` writing one fp32 copy of dK
+    and dV a query head (`key_head_walks`' `by_key` False) summing each key head's group of them: its copies
+    read and its sums written at the device's rate (`GpuTarget.memory_rate`) beside a launch's fixed
+    seconds; none where it writes one a key head or its target states no rate. A B200's pair walk of a full
+    width-128 call (32 query heads over 8, 4096 tokens) took its query heads apart, its key heads' 128
+    programs short of 148 multiprocessors, priced 29% under the one-CTA walk that sums them in its walk, and
+    ran 3.9% slower."""
+    query, key, value = (arguments[name] for name in ("query", "key", "value"))
     batch, _, heads, width = query.shape
     kv_heads, family = key.shape[2], bundle_of(tiles, query.dtype, target=target)
     pair = holders(family, tiles.consumers) * tiles.block_k

@@ -948,7 +948,7 @@ def test_a_dkv_launch_writing_a_copy_a_query_head_is_priced_xlas_sum_of_them():
         target = generation.gpu_target()
         op, ba = _bound_backward(q, k, template.spans(4096, 4096, 1), _abstract_residuals(q.shape))
         walks = {config.dkv_family: config for config in op.walked(ba, target)}
-        summed = [dkv_launch.summed_heads_seconds(walks[name].dkv, op.score_kinds, q, k, k, target,
+        summed = [dkv_launch.summed_heads_seconds(walks[name].dkv, op.score_kinds, ba.arguments, target,
                                                   fused=walks[name].fused)
                   for name in ("tcgen05.keys.pair", "tcgen05.keys")]
     moved = sum(4 * 4096 * heads * 2 * 128 for heads in (32, 8))
