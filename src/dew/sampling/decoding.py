@@ -341,7 +341,7 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     filtered where it lies (`on_shards`): the shards' `k` candidates and their counts the one collective, no
     temporary a row's vocabulary wide but the entries' own."""
     placed = explicit_placement(jax.typeof(scores))
-    spec = tuple(placed.spec) + (None, None) if placed is not None else (None, None)
+    spec = (*placed.spec, None, None) if placed is not None else (None, None)
     rows, vocab = spec[0], spec[1]
     width = scores.shape[-1]
 

@@ -130,9 +130,10 @@ def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
     ascending = np.take_along_axis(kept, order, axis=-1).astype(np.float64)
     shares = np.exp(ascending - ascending.max(axis=-1, keepdims=True))
     mass = np.cumsum(shares / shares.sum(axis=-1, keepdims=True), axis=-1)
+    # The masses an entry's two sums may reach, the bound between them.
+    spread = reduction_bound(mass, kept.shape[-1])
     near = np.zeros(kept.shape, bool)
-    bound = reduction_bound(mass, kept.shape[-1])
-    np.put_along_axis(near, order, np.abs(mass - (1.0 - p)) <= bound, axis=-1)
+    np.put_along_axis(near, order, (mass - spread <= 1.0 - p) & (1.0 - p <= mass + spread), axis=-1)
     return near
 
 

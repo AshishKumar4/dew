@@ -29,8 +29,8 @@ from jax.sharding import NamedSharding
 
 from dew.batch import Coordinates
 
-from ..pass_rules import MemoryBank
 from ..nested import nested
+from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
 from ..protocols import EXIT_PASSES
 
