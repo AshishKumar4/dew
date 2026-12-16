@@ -140,19 +140,27 @@ def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path
     assert making.committed() == [2, 3, 4]
 
 
-@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried"])
+@pytest.mark.parametrize("after", ["wait", "close", "save", "scored", "retried", "pinned"])
 def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits_for_it(tmp_path, after):
     """A save whose asynchronous write lands short of room (`Landing`), its checkpointer's `faults`
     "continue": whichever wait meets it, the run's, a close's, the next save's or that of a score published
     for its step (`_room.landed`), skips it and goes on: the close closes, the next save lands, and the score
     names no step; the step saved again once there is room lands, and a score of it is published, as its
     last outcome says (row 17194: a close, a projection and a next save met it in Orbax's own wait and
-    raised; row 17178: a score named the absent step)."""
+    raised; row 17178: a score named the absent step). A save of pinned-host arrays, which lands before it
+    returns, meets it in its own wait and skips it alike (row 17295: it raised, and the next wait read the
+    write Orbax had failed as landed)."""
     checkpoints = Landing(str(tmp_path / "run"), {2}, keep=10)
     tree = {"x": np.arange(4.0, dtype=np.float32)}
     checkpoints.save(1, tree)
     checkpoints.wait()
-    checkpoints.save(2, tree)
+    if after == "pinned":
+        host = jax.sharding.SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+        checkpoints.save(2, {"x": jax.device_put(tree["x"], host)})
+        assert checkpoints.skipped == [2]
+        checkpoints.wait()
+    else:
+        checkpoints.save(2, tree)
     if after == "wait":
         checkpoints.wait()
     elif after == "close":
@@ -170,6 +178,29 @@ def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits
         assert {kept.step: dict(kept.metrics) for kept in checkpoints.kept()}[2]["loss"] == 1.0
     assert checkpoints.skipped == [2]
     assert checkpoints.committed() == ([1, 3] if after == "save" else [1, 2] if after == "retried" else [1])
+
+
+def test_a_preempted_run_writes_its_stop_step_again_where_its_save_landed_short_of_room(tmp_path):
+    """A run saving no final step and no step at its cadence, preempted (SIGTERM) mid-run: its stop step's
+    save, in flight as the run winds down, lands short of room (`Landing`); the stop step is owed whole until
+    its save lands, so the run writes it again and stops on it, the step a resume reads (row 17293: the run
+    reported its preemption with no checkpoint at the step)."""
+    from dew.training.runtime import Preempted
+
+    class Terminated(Counting):
+        def __next__(self):
+            batch = super().__next__()
+            if self.index == 3:
+                signal.raise_signal(signal.SIGTERM)
+            return batch
+
+    checkpoints = Landing(str(tmp_path / "run"), set(range(1, 9)), keep=10)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    with pytest.raises(Preempted) as stopped:
+        trainer.fit(Loader(lambda partition: Terminated(), None, None, BATCH), steps=8, checkpoint_every=100,
+                    checkpoint_final=False)
+    assert checkpoints.skipped == [stopped.value.step]
+    assert checkpoints.committed() == [stopped.value.step]
 
 
 class Based(Regression):

@@ -383,17 +383,15 @@ def _check_shared(directory: str) -> None:
             f"directory or one above it was moved or remade on an NFS server (`lookupcache`).")
 
 
-def _landed_in_place(store: ocp.CheckpointManager, tree: Mapping[str, object]) -> None:
-    """A save of `tree` by `store` landed before it returns where orbax writes an array of it from the
-    array's own buffer: the persistent and the local save alike. Orbax copies each array to host memory
-    before its async write and holds the copy until the write lands. An array already in pinned host
-    memory, as a host layout keeps the optimizer state and the EMA copy, stays where it is (`np.asarray` of
-    it is a view), so the caller's buffer is what the write reads, and the step after a save donates that
-    buffer: a GPU refuses ("Donation requested for buffer with external reference")."""
-    if any(isinstance(leaf, jax.Array) and leaf.sharding.memory_kind == "pinned_host"
-           for leaf in jax.tree.leaves(tree)):
-        with region("checkpoint.write_in_place"):
-            store.wait_until_finished()
+def _in_place(tree: Mapping[str, object]) -> bool:
+    """Whether a save of `tree` lands before it returns, as one orbax writes from an array's own buffer:
+    the persistent and the local save alike. Orbax copies each array to host memory before its async write
+    and holds the copy until the write lands. An array already in pinned host memory, as a host layout keeps
+    the optimizer state and the EMA copy, stays where it is (`np.asarray` of it is a view), so the caller's
+    buffer is what the write reads, and the step after a save donates that buffer: a GPU refuses ("Donation
+    requested for buffer with external reference")."""
+    return any(isinstance(leaf, jax.Array) and leaf.sharding.memory_kind == "pinned_host"
+               for leaf in jax.tree.leaves(tree))
 
 
 def placement(tree: Mapping[str, StateLeaf]) -> dict[str, str]:
@@ -962,6 +960,9 @@ class Checkpoints:
         # the bytes the save being made still writes: its payloads' and the frozen collections it stores anew.
         self._unlanded: tuple[int, int] | None = None
         self._writing, self._storing = 0, False
+        # The step an owner's attempt saves (`_room.attempted`), which meets each failure of the save's and
+        # recovers from it itself: a save of none, a direct one, settles its own as every wait does (`save`).
+        self._attempting: int | None = None
         self._rank_limits: dict[str, int] = {}
         self._rank_modes: dict[str, str] = {}
         self._pending: int | None = None
@@ -1478,9 +1479,17 @@ class Checkpoints:
         self._pending, self._unlanded = step, (step, self._writing)
         self._lacking.discard(step)
         self._frozen_pending = {digest for held in frozen.values() for digest in held.values()}
-        # Pinned-host state is written before returning (`_landed_in_place` says why).
-        with self._storage():
-            _landed_in_place(persistent, state_tree)
+        if _in_place(state_tree):
+            # Pinned-host state is written before returning (`_in_place` says why): an owner's attempt meets
+            # the write's failure, as a storage write's, and recovers from it (`_room.attempted`); a direct
+            # save settles it as every wait on the writer does (`_room.landed`), short of room skipped where
+            # `faults` says so, never a failure Orbax consumed left for a later wait to read as landed.
+            with region("checkpoint.write_in_place"):
+                if self._attempting == step:
+                    with self._storage():
+                        persistent.wait_until_finished()
+                else:
+                    landed(self)
 
     def _submit(self, persistent: ocp.CheckpointManager, step: int, payloads: Mapping[str, object],
                 scores: Mapping[str, float], custom: Mapping[str, object], held_apart: bool) -> None:
@@ -1846,7 +1855,10 @@ class Checkpoints:
                     "grids": None if grids is None else [to_record(grid, Grid) for grid in grids],
                 },
             )
-        _landed_in_place(local, state_tree)
+        if _in_place(state_tree):
+            # Pinned-host state is written before returning (`_in_place` says why).
+            with region("checkpoint.write_in_place"):
+                local.wait_until_finished()
 
     def _stage_item(self, step: int, state: TrainState, saved: bytes | None, share: DataPartition | None,
                     rollout: Mapping[str, object] | None, laid: _Laid, *, weights_only: bool = False

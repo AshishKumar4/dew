@@ -2204,9 +2204,12 @@ class Trainer(Generic[Loss, Effects]):
                 final, state = self._evaluator().final(run, plan, state, shardings, self._compiler.links(
                     self.device_mesh), missing, joined, examples=self._consumed(interval))
                 scores = scores if final is None else final.scores
-        # A token update may cross the pause and the budget at once, which still saves the whole state.
+        # A preemption's step is owed whole, whatever the final-save policy, until its save lands: one in
+        # flight that lands short of room (`Checkpoints.lost` settles it) is written again, waiting for room
+        # as a run's last save does. A token update may cross the pause and the budget at once, which still
+        # saves the whole state.
         self._saves(plan, run, interval, state, position, scores, evaluation_due=bool(scores), final=True,
-                    full=plan.paused(current, run.clock.read, interval.consumed))
+                    full=run.preempted is not None or plan.paused(current, run.clock.read, interval.consumed))
         if run.cooling is not None and run.preempted is None and run.paused is None:
             # The last step's branch, its main model scored and saved first, which a resume from the
             # step runs again where a preemption cuts it short.

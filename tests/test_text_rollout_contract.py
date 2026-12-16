@@ -465,16 +465,19 @@ def test_a_rollout_copies_the_average_onto_its_devices_only_where_it_reads_the_r
     assert jax.tree.leaves(policy.ema)[0].sharding.device_set == ({device} if copied else {apart})
 
 
-def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does():
+@pytest.mark.parametrize("built", ["episodes", "constructed"])
+def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does(built):
     """A native episodes rollout (`RolloutScheduler.episodes`) trains a GRPO objective as a sampled one
-    does (one policy, `_trained_by`): reading its ratio at `sampling_temperature` 0.7, its packed proximal
-    column is rescored under the step's weights, the policy its loss scores (a ratio of 1 over unchanged
-    weights); and paying a reward-side reference penalty (`reward_kl`) over weights moved off the frozen
+    does (one policy, `_rescores`, `reads_reference`): reading its ratio at `sampling_temperature` 0.7, its
+    packed proximal column is rescored under the step's weights, the policy its loss scores (a ratio of 1
+    over unchanged weights); and paying a reward-side reference penalty (`reward_kl`) over weights moved off the frozen
     reference, its group's advantages part where the same draws earn none unpenalized, where the episodes
     factory left both off (the 2026-11-26 audit: a ratio of 0.830 before any update, a penalty silently
     unpaid). Every episode earns one reward, so the group ties unpenalized and only the penalty, each
     sample's own summed log-ratio, can part it: a group's normalized advantages are the same for any
-    penalty too small to reorder its rewards, which held the penalty's witness to a last bit once."""
+    penalty too small to reorder its rewards, which held the penalty's witness to a last bit once. A
+    scheduler constructed over the factory's collection pays it too, as the step's objective states it
+    (row 17294: one constructed apart left it unpaid, its reference copied for nothing)."""
     from model_support import moved
 
     from dew.objectives.rl.scheduler import scored_rows
@@ -493,6 +496,8 @@ def test_an_episodes_rollout_owes_its_objective_what_a_sampled_one_does():
         episodes = RolloutScheduler.episodes(
             TextGeneration(model, params), answered, lambda episode: 1.0, objective=objective,
             max_prompt_tokens=4, max_new_tokens=4, max_turns=1, groups=2, sampling=sampling)
+        if built == "constructed":
+            episodes = RolloutScheduler(episodes.acquisition, groups=2, scorer=objective)
         batch = {"task_id": np.array([31], np.int32)}
         packed = episodes(state, batch, jax.random.key(3), objective=objective)
         return objective, state, packed
