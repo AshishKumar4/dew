@@ -7,13 +7,10 @@ score another forward. Dew's dropout draws its mask at float32 in every mode (`k
 objectives draw their condition dropout (`dew.objectives.diffusion`).
 
 The dropout a running adapted model's branches draw (`adapter_dropout`) is held here too, so a model's own
-modules read it (a looped decoder keeping its scan where masks are drawn) without importing the adapters, and
-so is how many keys a module's call drew (`draws`), which a run applying its layers apart draws lazily by
-(`drawn_keys`)."""
+modules read it (a looped decoder keeping its scan where masks are drawn) without importing the adapters."""
 
 import contextlib
 import contextvars
-from collections.abc import Iterator
 
 import flax.linen as nn
 import jax
@@ -41,52 +38,6 @@ def adapter_dropping(rate: float) -> contextlib.AbstractContextManager[None]:
     and `init` around the call, which any module of the model reads at any depth (a decoder inside an
     adapted wrapper among them)."""
     return scoped(_ADAPTER, rate)
-
-
-def draws(module: nn.Module) -> int:
-    """How many keys `module` and every module below it have drawn from the call's streams but `params`
-    (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
-    stream in a tree beside its children's, which a lifted transform shares with the scopes it lifts
-    (`flax.core.lift.pack`), so a pass that draws adds to it."""
-    def counted(counters) -> int:
-        return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
-                   for stream, held in counters.items())
-    return 0 if module.scope is None else counted(module.scope.rng_counters)
-
-
-class Drawn:
-    """Whether the layers a run applies apart drew from the keys it split for them (`drawn_keys`): each
-    application through it (`applied`) notes, as it traces, whether its call drew from any stream but
-    `params`."""
-
-    def __init__(self):
-        self.drew = False
-
-    def applied(self, module: nn.Module, variables, *args, **kwargs):
-        """`module.apply(variables, *args, **kwargs)`, noting whether its call drew (`draws`)."""
-        def call(bound: nn.Module, *args, **kwargs):
-            out = bound(*args, **kwargs)
-            self.drew = self.drew or draws(bound) > 0
-            return out
-
-        return module.apply(variables, *args, method=call, **kwargs)
-
-
-@contextlib.contextmanager
-def drawn_keys(module: nn.Module, count: int) -> Iterator[tuple[jax.Array | None, Drawn]]:
-    """`count` keys of `module`'s dropout stream, split from one draw of it (None where the call has none),
-    beside the `Drawn` its layers apply through; where they drew from none of them, the stream's draw is
-    returned as the block closes (its `make_rng` undone), so a run whose layers draw nothing (a dropout of
-    0, a call that drops nothing) leaves the stream's count as it found it, which a loop reads to tell a
-    pass drawing nothing (`looping._Passes.opened`): its window then runs its passes as one program."""
-    drawn = Drawn()
-    if not module.has_rng("dropout"):
-        yield None, drawn
-        return
-    keys = jax.random.split(module.make_rng("dropout"), count)
-    yield keys, drawn
-    if not drawn.drew:
-        module.scope.rng_counters["dropout"] -= 1
 
 
 def kept(rng: jax.Array, keep: float, shape) -> jax.Array:

@@ -49,7 +49,6 @@ from ..attention_residuals import (
 )
 from ..cross_pass import CrossPass
 from ..derivatives import formed_together
-from ..dropout import drawn_keys
 from ..host_memory import fetched, fetched_at, on_host
 from ..hyper_connections import Carried
 from ..inspection import counted, current_component, current_positions, watched_positions
@@ -1173,6 +1172,7 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
     assert current is not None
     weights = held["params"]
     count = jax.tree.leaves(weights)[0].shape[0]
+    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
     # What each layer reads of its own beside its weights: its read-only collections (a frozen layer
     # scalar's, a differential extension's head selection), stacked on the run's layer axis as its weights
     # are, which the layer's call takes as the ordinary scan's does.
@@ -1189,20 +1189,17 @@ def _updated_in_backward(run: nn.Module, x, *, attention_metadata, remat: RematP
         # each layer again after that context closed.
         with (scanned_remat(), scanned_run(run.path, first, period), stored_at(*run.path),
               ambient_as(held)):
-            return drawn.applied(alone, {"params": weights_i, **constants_i}, carry, train=True, decode=False,
-                                 kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
+            return alone.apply({"params": weights_i, **constants_i}, carry, train=True, decode=False,
+                               kv_store=None, per_layer_input=None, attention_metadata=metadata, rngs=rngs)
 
     layer = applied if remat is not None and not remat.recompute else jax.checkpoint(
         fixed_remat(applied),
         policy=jax.checkpoint_policies.save_only_these_names(*_kept_without_a_rung(remat)), prevent_cse=False)
 
-    # Each layer's key split from one draw of the run's stream, returned to it where none draws
-    # (`dropout.drawn_keys`): a first pass drawing nothing reads as one (`looping._Passes.opened`).
-    with drawn_keys(run, count) as (keys, drawn):
-        return in_backward.scanned_run(
-            (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
-            {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
-            (keys, constants), (attention_metadata, ambient()))
+    return in_backward.scanned_run(
+        (*current_component(), *run.path), layer, weights, held.get(in_backward.MASTERS),
+        {name: held[name] for name in current.moments}, in_backward.norms_of(held[in_backward.NORMS]), x,
+        (keys, constants), (attention_metadata, ambient()))
 
 
 def run_stack(layers: Sequence[DecoderBlock], block: Block, specs: Sequence[LayerSpec],

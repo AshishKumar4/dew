@@ -33,7 +33,6 @@ from dew import _cache
 
 from ..attention_residuals import SpanCarry, SpanReads, SpanState, span_reading
 from ..derivatives import Realization, Statement, bind
-from ..dropout import drawn_keys
 from ..programs import holes
 from ..protocols import fixed_remat
 from ..sharding import scanned_run, stored_at, with_stacked_axes, with_unstacked_axes
@@ -84,11 +83,9 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     finished offsets at its row of `rows` (`SpanReads.reading`); a first pass's (`bank.parameters` None)
     and a plain run's in a pass the loop recomputes (`bank` None, `carry` its stream alone) reading none.
     It returns the stream past the last sub-block, beside the state past it where `carry` holds one, each
-    sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Its sub-blocks' dropout keys
-    are split from one draw of the run's stream, returned to it where none of them draws
-    (`dropout.drawn_keys`), so a pass drawing nothing reads as one (`looping._Passes.opened`). Under a rung
-    saying so (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers'
-    checkpoint (`decoder_block.local_period_remat`). What the layers sow, each sub-block's, is stacked
+    sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Under a rung saying so
+    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint
+    (`decoder_block.local_period_remat`). What the layers sow, each sub-block's, is stacked
     on the run's iteration axis, as the run's scan stacks it, a box its module made naming that axis none
     (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters and collections, a box's
     names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
@@ -134,10 +131,10 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
         # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
         # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
         with scanned_remat(), scanned_run(path, first, period), stored_at(*path), _cache.ambient_as(held):
-            out, written = drawn.applied(alone, {"params": weights_i, **others_i}, opened, train=True,
-                                         decode=False, kv_store=None, per_layer_input=None,
-                                         attention_metadata=metadata_of(metadata), prior_bank=reads,
-                                         rngs=rngs, mutable=sowing)
+            out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
+                                       kv_store=None, per_layer_input=None,
+                                       attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
+                                       mutable=sowing)
         # What it sowed, its parameters, which it writes none of, apart.
         return out, {name: tree for name, tree in written.items() if name != "params"}
 
@@ -187,9 +184,9 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     spanned = bind(Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
                    Realization(value, forward=forward, nested=False,
                                pulled=functools.partial(_pulled, differentiated, count, moving)))
-    with drawn_keys(run, count) as (keys, drawn):
-        endpoints, sown = spanned(weights, others, keys, rows, stream, initial, fixed,
-                                  (read_weights, _cache.ambient()), arrays)
+    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
+    endpoints, sown = spanned(weights, others, keys, rows, stream, initial, fixed,
+                              (read_weights, _cache.ambient()), arrays)
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)

@@ -146,8 +146,8 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
     on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
     (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
-    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`),
-    its dropout keys drawn as its sub-blocks draw them (`dropout.drawn_keys`). Its routers' rows of change by
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`).
+    Its routers' rows of change by
     pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which that reverse, recomputing
     its sub-blocks outside the pass's router weights, left at zero (its refinement term's query, which
     evaluates the block apart, trained them all the same; a span keeping its sub-blocks' pullbacks from its

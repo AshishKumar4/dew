@@ -68,7 +68,7 @@ from ..attention_residuals import (
     unshifted_output,
 )
 from ..cross_pass import MERGE_PREFIX, clocked, message_pass
-from ..dropout import adapter_dropout, draws
+from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..moe import pass_weighed, passed_with
 from ..nested import nested
@@ -1494,8 +1494,8 @@ class _Passes:
     stopped: Stopped | None = None
     """What the stop its passes ran under left (`stopping`), None where they ran every pass."""
     draws: bool = False
-    """Whether the block's first pass drew from a stream of the call's (`ran`, `dropout.draws`), which every
-    later pass then draws from too."""
+    """Whether the block's first pass drew from a stream of the call's (`ran`, `_draws`), which every later
+    pass then draws from too."""
     driven: Driven | None = None
     """A caller's own passes (`Loop.drive`), run in place of the block's, each later one traced alone."""
     first_offsets: jax.Array | MemoryBank | None = None
@@ -1746,12 +1746,12 @@ class _Passes:
         if reads is not None and module.is_initializing():
             # Every read drawn whatever count of passes a model is first drawn at (`draw_reads`).
             draw_reads(module, x)
-        before = draws(module)
+        before = _draws(module)
         x, bank, self.left = first_pass(module, module.norm(x + self.injected) if loop.reinject else x,
                                         store=self.prelude, **self.inputs)
         # Whether the block draws from a stream of the call's (`make_rng`): its dropout, a memory mixer's
         # network's, a router's noise, whatever module of it draws (row 15800), each later pass alike.
-        self.draws = draws(module) > before
+        self.draws = _draws(module) > before
         if loop.euler and loop.steps > 1:
             # An Euler loop's first pass moves its state as every later one does (`Loop.euler`).
             x = damped(self.injected, x, loop.steps)
@@ -2351,6 +2351,17 @@ class _Passes:
         branches = (skip, run) if backprop is None else (skip, held, run)
         return taps_stopped(lambda module, carry: sown_switch(
             counted_branch(step, passes, backprop), branches, module, carry), carry[3])(module, carry)
+
+
+def _draws(module: nn.Module) -> int:
+    """How many keys `module` and every module below it have drawn from the call's streams but `params`
+    (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
+    stream in a tree beside its children's, which a lifted transform shares with the scopes it lifts
+    (`flax.core.lift.pack`), so a pass that draws adds to it."""
+    def counted(counters) -> int:
+        return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
+                   for stream, held in counters.items())
+    return 0 if module.scope is None else counted(module.scope.rng_counters)
 
 
 def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:

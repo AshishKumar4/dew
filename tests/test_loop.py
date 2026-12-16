@@ -687,14 +687,13 @@ def _scored(model, *, counted: bool):
     the last pass's gate logit, and the gradient of the logits along `cotangent` beside the exits' states'
     mean squares and gate logits' means: a call of a draw's arguments and its count of passes, which the
     model runs where `counted` (`loop_passes`) and a loop of a fixed count, the oracle, reads none of, at the
-    cap too (the review of loop-scan: the cap's oracle took the counted path); under the dropout stream a
-    training objective hands every step (`objectives.base`), whether or not the model drops masks."""
+    cap too (the review of loop-scan: the cap's oracle took the counted path)."""
     def run(tree, ids, cotangent, count):
         given = {"loop_passes": count} if counted else {}
 
         def loss(params):
             logits, sown = model.apply({**tree, "params": params}, ids, train=True, mutable=["exits"],
-                                       rngs={"dropout": jax.random.key(16973)},
+                                       rngs={"dropout": jax.random.key(16973)} if model.drops_masks else None,
                                        **given)
             exits = sown.get("exits", {})
             states, gates = tuple(exits.get("states", ())), tuple(exits.get("logits", ()))
@@ -867,15 +866,9 @@ def test_a_gathered_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_tab
 
 CUT = {**{name: loop for name, loop in COUNTED.items() if loop.get("backprop_steps")},
        "residual reads, its last pass trained": {"layers": (1, 3), "step_norm": False, "backprop_steps": 1,
-                                                 "rule": ResidualReads(1, TimeReads(3))},
-       "residual reads two layers at a time, its passes recomputed, its last pass trained": {
-           "layers": (0, 4), "step_norm": False, "backprop_steps": 1, "rule": ResidualReads(2, TimeReads(3)),
-           "remat": True},
-       **SCORED_FIRST}
+                                                 "rule": ResidualReads(1, TimeReads(3))}, **SCORED_FIRST}
 """The cut loops a count of passes runs over as held passes and a window (`loop_window`): a residual-read
-loop's passes read the block's input, a value of the step's that a held pass reads stopped, and where its
-passes are recomputed (`Loop.remat`) its first pass's run a span (`spanned.spanned_run`) whose keys draw
-nothing; a loop scoring
+loop's passes read the block's input, a value of the step's that a held pass reads stopped; a loop scoring
 its first pass's exit alone runs it after the passes, so its later passes are one run (`exit_runs`)."""
 
 
@@ -884,9 +877,7 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
     under one scan that differentiates nothing, every value it reads stopped, and the passes after it under
     one of no branch (`loop_window`): its step holds one switch, the held scan's, which no backward
-    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body), a first pass
-    drawing nothing from the dropout stream its step is handed reading as one (`dropout.drawn_keys`: a span's
-    eager draw kept every pass a switch); and where its
+    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body); and where its
     passes exit nowhere its compiled temporaries grow by the held passes' rows alone as its cap grows, where
     a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
     `held_exits`)."""
