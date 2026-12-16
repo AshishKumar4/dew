@@ -151,6 +151,38 @@ def test_a_rows_forwards_tmem_store_and_load_wait_mutations_are_caught():
         assert found.value.kind == expected, mutation
 
 
+def test_a_prologued_rows_forward_segments_its_causal_walk_as_its_plain_one():
+    """A QSA layer's width-256 heads on tcgen05's rows (24 over 2, 4096 causal tokens), their prologue (a
+    norm, a quarter of each head turned) formed in the launch: its registers, a phase ahead of the walk,
+    leave the causal walk in its segments as the plain call's (`ForwardRegisters.walk_at`, its loops alike),
+    where counted beside the walk they put its segments' bounds past a thread's registers."""
+    from dew.nn.norms import RowNorm
+    from dew.nn.rope import rotation_prologue
+
+    tokens, width = 4096, 256
+    spans = template.spans(tokens, tokens, 1, causal=True)
+    norm = RowNorm(epsilon=1e-6, dtype="bfloat16", scale_offset=False, scale_after_cast=True)
+    operands = (_sd(1, tokens, 24, width), _sd(1, tokens, 2, width), _sd(width, dtype=jnp.float32),
+                *(_sd(tokens, width // 8, dtype=jnp.float32),) * 2)
+
+    def loops(*, prologued: bool) -> int:
+        def call(q, k, weight, cos, sin):
+            turned = rotation_prologue(cos, sin, width, tokens, norm=norm, weight=weight)
+            hooks = template.Hooks(query=turned) if prologued else None
+            op, _ = attention_mosaic.bind_forward(q, k, k, spans, hooks, scale=None,
+                                                  natural=attention_mosaic.NATURAL,
+                                                  residuals=template.Kept.NONE, in_key=False)
+            assert (op.query_mod is not None) is prologued
+            return attention_mosaic.forward(q, k, k, spans, hooks)
+
+        with generation.assumed("sm103"), _pinned(ROWS_TILES):
+            traced = jax.make_jaxpr(call)(*operands)
+        return sum(eqn.primitive in (jax.lax.while_p, jax.lax.scan_p)
+                   for eqn in programs.equations(traced.jaxpr))
+
+    assert loops(prologued=True) == loops(prologued=False) > 0
+
+
 def test_a_rows_forwards_query_prologue_releases_its_issuer_once_formed_in_every_interleaving():
     """A query prologue on tcgen05's rows: its consumer forms the loaded query in place (`_prologued`) and
     then releases its issuer (`_query_ready`), every interleaving holding; its release moved before its

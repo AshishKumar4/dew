@@ -364,6 +364,14 @@ class ForwardRegisters:
             return _forward_registers_cached(self, family, tiles, peaks, columns, masked)
         return self._at(family, tiles, peaks=peaks, columns=columns, masked=masked)
 
+    def walk_at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool = False, columns: int | None = None,
+                masked: bool = False) -> int | None:
+        """`at`'s registers of the walk alone, a query prologue's apart (`before`, a phase ahead of the walk
+        whose registers it gives back): what the walk's loop holds beside its own state (a causal walk's
+        segment bounds, `attention_mosaic_launch._launched`)."""
+        walk = self if self.prologue is None else dataclasses.replace(self, prologue=None)
+        return walk.at(family, tiles, peaks=peaks, columns=columns, masked=masked)
+
     def _at(self, family: mosaic.Family, tiles: Tiles, *, peaks: bool,
             columns: int | None, masked: bool) -> int:
         width = _width(self.width, family, self.dtype)
