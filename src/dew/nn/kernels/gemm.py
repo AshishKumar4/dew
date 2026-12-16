@@ -714,18 +714,17 @@ def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Ar
     return (sums if epilogue is None else epilogue(sums)).astype(dtype)
 
 
-def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes):
+def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
+                 dtype=None):
     """A product's operand formed by XLA: `lhs`'s rows at `table`'s entries (`_gathered`; None, as they are)
-    through `prologue` (None, none), its sides read at the rows (`sides.rows`), rounded to `lhs`'s dtype as
-    a launch's stage holds it. A `Parted` prologue over gathered rows (row 17035) forms so in one fusion,
-    each range read once and one range's width written, where the rows gathered whole first would write
-    every range: a launch reads rows in ranges where they lie alone (`hooks.launch_parts`). A kernel
-    gradient's rows its launch takes no prologue for are formed so (`_made_kernel_gradient`)."""
+    through `prologue` (None, none), its sides read at the rows (`sides.rows`), rounded to `dtype` (`lhs`'s
+    where None) as a launch's stage holds it; a `Parted` prologue over gathered rows (row 17035) in one
+    fusion, each range read once (`hooks.launch_parts`): a kernel gradient's rows no launch prologue takes."""
     (rows,) = _gathered((lhs,), (table,))
     if prologue is None:
         return rows
     sides = hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, rows.shape[0])
-    return prologue(rows, *sides).astype(lhs.dtype)
+    return prologue(rows, *sides).astype(lhs.dtype if dtype is None else dtype)
 
 
 def _gathered(operands: tuple, tables: tuple) -> tuple:
@@ -2220,8 +2219,10 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         table = None if prologue is None else tables[0]
         if table is not None:
             options = {**options, 'gather': None if tables[1] is None else (None, tables[1])}
-        operand = _formed_rows(prologue, lhs.astype(compute), table, prologue_arrays, prologue_axes,
-                               group_sizes)
+        # A combined product's rows weighed at the wider cotangent's width (`combined.weighed_at`).
+        weighed = combined.weighed_at(prologue, work)
+        operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
+                               group_sizes, None if weighed is prologue else work)
         gradient = _gemm_t(operand, d_product, sizes, None, (), (), out_dtype=matrix.dtype, **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
     if plain['first'] is None:

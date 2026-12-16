@@ -12,6 +12,7 @@ slot's weight (`scaled_operand`, the operand's prologue), the cotangent's rows t
 each route's weight takes its token's cotangent against its slot's row, the product's row through the
 matrix being that row (`pulled`: the input gradient's product against the operand, no saved rows)."""
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from typing import NamedTuple
@@ -81,16 +82,38 @@ def weighted_slots(slots: jax.Array, weights: jax.Array, initial: jax.Array | No
     return jnp.sum(terms, axis=-2).astype(slots.dtype)
 
 
-def scaled(rows: jax.Array, scales: jax.Array) -> jax.Array:
-    """Each of `rows` times its slot's weight, at least fp32 and the weights' width, rounded once to the
-    rows' dtype."""
+def scaled(rows: jax.Array, scales: jax.Array, dtype=None) -> jax.Array:
+    """Each of `rows` times its slot's weight, at least fp32 and the weights' width, rounded once to `dtype`
+    (the rows' where None)."""
     wide = at_least_fp32(rows.dtype, scales.dtype)
-    return (rows.astype(wide) * scales.astype(wide)[:, None]).astype(rows.dtype)
+    return (rows.astype(wide) * scales.astype(wide)[:, None]).astype(rows.dtype if dtype is None else dtype)
 
 
-def _scaled_prologue(prologue, rows: jax.Array, *sides: jax.Array) -> jax.Array:
-    """`prologue(rows, *sides[:-1])`, each row then times its slot's weight (`sides[-1]`)."""
-    return scaled(prologue(rows, *sides[:-1]), sides[-1])
+@dataclasses.dataclass(frozen=True)
+class Weighed:
+    """A kernel gradient's operand rows weighed (`scaled_operand`): through `prologue` where given, rounded
+    to the rows' dtype as the forward's operand is, each row then times its slot's weight (its last side)
+    rounded once to `dtype`, the rows' where None: a launch's stage holds them so; where the kernel
+    gradient multiplies a wider cotangent, its width (`weighed_at`), so `(w * x)^T dy` rounds no `w * x`
+    the program's `x^T (w * dy)` never forms."""
+
+    prologue: Callable | None
+    dtype: jnp.dtype | None = None
+
+    def __call__(self, rows: jax.Array, *sides: jax.Array) -> jax.Array:
+        formed = rows if self.prologue is None else self.prologue(rows, *sides[:-1]).astype(rows.dtype)
+        return scaled(formed, sides[-1], self.dtype)
+
+
+def weighed_at(prologue, dtype):
+    """`prologue` weighing its rows into `dtype` where it is `scaled_operand`'s (`Weighed`, a parted one's
+    function too) and `dtype` is given; any other as it is."""
+    if dtype is None:
+        return prologue
+    if isinstance(prologue, Parted) and isinstance(prologue.fn, Weighed):
+        return Parted(dataclasses.replace(prologue.fn, dtype=jnp.dtype(dtype)), prologue.parts)
+    return dataclasses.replace(prologue, dtype=jnp.dtype(dtype)) if isinstance(prologue, Weighed) else (
+        prologue)
 
 
 def scaled_operand(multiplied: tuple, combined) -> tuple:
@@ -101,9 +124,8 @@ def scaled_operand(multiplied: tuple, combined) -> tuple:
     if not isinstance(combined, Combined):
         return multiplied
     rows, prologue, arrays, axes = multiplied
-    formed = (scaled if prologue is None
-              else Parted(functools.partial(_scaled_prologue, prologue.fn), prologue.parts)
-              if isinstance(prologue, Parted) else functools.partial(_scaled_prologue, prologue))
+    formed = (Weighed(None) if prologue is None else Parted(Weighed(prologue.fn), prologue.parts)
+              if isinstance(prologue, Parted) else Weighed(prologue))
     return rows, formed, (*arrays, combined.scales), (*axes, ('rows',))
 
 
