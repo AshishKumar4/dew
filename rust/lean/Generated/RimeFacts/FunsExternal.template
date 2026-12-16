@@ -21,6 +21,15 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 open rime_facts
+variable [Division]
+set_option linter.concreteInstances false
+
+/-- [core::convert::num::{impl core::convert::From<u32> for i64}::from]:
+    Source: '/rustc/library/core/src/convert/num.rs', lines 151:12-151:42; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 194:0-194:81
+    Name pattern: [core::convert::num::{core::convert::From<i64, u32>}::from]
+    Visibility: public -/
+@[rust_fun "core::convert::num::{core::convert::From<i64, u32>}::from"]
+axiom I64.Insts.CoreConvertFromU32.from : Std.U32 → Result Std.I64
 
 /-- [core::convert::num::{impl core::convert::From<u32> for f64}::from]:
     Source: '/rustc/library/core/src/convert/num.rs', lines 151:12-151:42; this code is generated from a macro invocation at: '/rustc/library/core/src/convert/num.rs', lines 242:0-242:83
@@ -48,6 +57,23 @@ axiom
     Visibility: public -/
 @[rust_fun "core::default::{core::default::Default<f64>}::default"]
 axiom F64.Insts.CoreDefaultDefault.default : Result F64
+
+/-- [core::fmt::{impl core::fmt::Display for str}::fmt]:
+    Source: '/rustc/library/core/src/fmt/mod.rs', lines 2966:4-2966:50
+    Name pattern: [core::fmt::{core::fmt::Display<str>}::fmt]
+    Visibility: public -/
+@[rust_fun "core::fmt::{core::fmt::Display<str>}::fmt"]
+axiom Str.Insts.CoreFmtDisplay.fmt
+  :
+  Str → core.fmt.Formatter → Result ((core.result.Result Unit
+    core.fmt.Error) × core.fmt.Formatter)
+
+/-- [core::mem::size_of]:
+    Source: '/rustc/library/core/src/mem/mod.rs', lines 375:0-375:34
+    Name pattern: [core::mem::size_of]
+    Visibility: public -/
+@[rust_fun "core::mem::size_of"]
+axiom core.mem.size_of (T : Type _) : Result Std.Usize
 
 /-- [core::f64::{f64}::INFINITY]
     Source: '/rustc/library/core/src/num/float_macros.rs', lines 156:4-156:28; this code is generated from a macro invocation at: '/rustc/library/core/src/num/f64.rs', lines 407:4-428:5
@@ -99,6 +125,33 @@ axiom core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone.clone
   core.num.niche_types.NonZeroU64Inner → Result
     core.num.niche_types.NonZeroU64Inner
 
+/-- [core::num::nonzero::{impl core::cmp::PartialOrd<core::num::nonzero::NonZero<T, Clause0_NonZeroInner>> for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::le]:
+    Source: '/rustc/library/core/src/num/nonzero.rs', lines 234:4-234:38
+    Name pattern: [core::num::nonzero::{core::cmp::PartialOrd<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>, core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::le]
+    Visibility: public -/
+@[rust_fun
+  "core::num::nonzero::{core::cmp::PartialOrd<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>, core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::le"]
+axiom core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le
+  {T : Type _} {Clause0_NonZeroInner : Type _} (ZeroablePrimitiveInst :
+  core.num.nonzero.ZeroablePrimitive T Clause0_NonZeroInner) (cmpPartialOrdInst
+  : core.cmp.PartialOrd T T) :
+  core.num.nonzero.NonZero T Clause0_NonZeroInner → core.num.nonzero.NonZero
+    T Clause0_NonZeroInner → Result Bool
+
+/-- [core::num::nonzero::{impl core::cmp::Ord for core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::min]:
+    Source: '/rustc/library/core/src/num/nonzero.rs', lines 269:4-269:37
+    Name pattern: [core::num::nonzero::{core::cmp::Ord<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::min]
+    Visibility: public -/
+@[rust_fun
+  "core::num::nonzero::{core::cmp::Ord<core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>>}::min"]
+axiom core.num.nonzero.NonZero.Insts.CoreCmpOrd.min
+  {T : Type _} {Clause0_NonZeroInner : Type _} (ZeroablePrimitiveInst :
+  core.num.nonzero.ZeroablePrimitive T Clause0_NonZeroInner) (cmpOrdInst :
+  core.cmp.Ord T) :
+  core.num.nonzero.NonZero T Clause0_NonZeroInner → core.num.nonzero.NonZero
+    T Clause0_NonZeroInner → Result (core.num.nonzero.NonZero T
+    Clause0_NonZeroInner)
+
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<T, Clause0_NonZeroInner>}::get]:
     Source: '/rustc/library/core/src/num/nonzero.rs', lines 614:4-614:31
     Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<@T, @Clause0_NonZeroInner>}::get]
@@ -109,6 +162,17 @@ axiom core.num.nonzero.NonZero.get
   {T : Type _} {Clause0_NonZeroInner : Type _} (ZeroablePrimitiveInst :
   core.num.nonzero.ZeroablePrimitive T Clause0_NonZeroInner) :
   core.num.nonzero.NonZero T Clause0_NonZeroInner → Result T
+
+/-- [core::num::nonzero::{core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>}::MIN]
+    Source: '/rustc/library/core/src/num/nonzero.rs', lines 1884:8-1884:27; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 2917:0-2927:1
+    Name pattern: [core::num::nonzero::{core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>}::MIN]
+    Visibility: public -/
+@[rust_const
+  "core::num::nonzero::{core::num::nonzero::NonZero<u32, core::num::niche_types::NonZeroU32Inner>}::MIN"]
+axiom core.num.nonzero.NonZeroU32NonZeroU32Inner.MIN
+  :
+  Result (core.num.nonzero.NonZero Std.U32
+    core.num.niche_types.NonZeroU32Inner)
 
 /-- [core::num::nonzero::{core::num::nonzero::NonZero<u64, core::num::niche_types::NonZeroU64Inner>}::saturating_mul]:
     Source: '/rustc/library/core/src/num/nonzero.rs', lines 1318:12-1318:66; this code is generated from a macro invocation at: '/rustc/library/core/src/num/nonzero.rs', lines 2929:0-2939:1
@@ -153,6 +217,21 @@ axiom core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add
 @[rust_fun "core::option::{core::option::Option<@T>}::or"]
 axiom core.option.Option.or
   {T : Type _} : Option T → Option T → Result (Option T)
+
+/-- [core::str::traits::{impl core::cmp::PartialEq<str> for str}::eq]:
+    Source: '/rustc/library/core/src/str/traits.rs', lines 30:4-30:37
+    Name pattern: [core::str::traits::{core::cmp::PartialEq<str, str>}::eq]
+    Visibility: public -/
+@[rust_fun "core::str::traits::{core::cmp::PartialEq<str, str>}::eq"]
+axiom Str.Insts.CoreCmpPartialEqStr.eq : Str → Str → Result Bool
+
+/-- [alloc::string::{impl alloc::string::ToString for T}::to_string]:
+    Source: '/rustc/library/alloc/src/string.rs', lines 3015:4-3015:33
+    Name pattern: [alloc::string::{alloc::string::ToString<@T>}::to_string]
+    Visibility: public -/
+@[rust_fun "alloc::string::{alloc::string::ToString<@T>}::to_string"]
+axiom alloc.string.ToString.Blanket.to_string
+  {T : Type _} (corefmtDisplayInst : core.fmt.Display T) : T → Result String
 
 /-- [alloc::vec::{alloc::vec::Vec<T>}::truncate]:
     Source: '/rustc/library/alloc/src/vec/mod.rs', lines 1736:4-1736:42

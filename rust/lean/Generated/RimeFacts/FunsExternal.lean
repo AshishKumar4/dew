@@ -6,10 +6,21 @@ public import RimeFacts.Types
 @[expose] public section
 open Aeneas Aeneas.Std Result rime_facts
 
+/-- A positive count clamped to `u64`'s range stays positive: `NonZero<u64>`'s saturating
+arithmetic. -/
+theorem clamped_ne_zero {n : ℕ} (h : n ≠ 0) :
+    ((⟨BitVec.ofNat _ (Min.min (UScalar.max .U64) n)⟩ : Std.U64).val ≠ 0) := by
+  have hmax : UScalar.max .U64 = 18446744073709551615 := by
+    rw [UScalar.max_UScalarTy_U64_eq, U64.max_eq]
+  show (BitVec.ofNat 64 (Min.min (UScalar.max .U64) n)).toNat ≠ 0
+  rw [BitVec.toNat_ofNat, hmax, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+/-- `NonZero<u64>::from(NonZero<u32>)`: the value, widened. -/
 def core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from
     (x : core.num.nonzero.NonZero Std.U32 core.num.niche_types.NonZeroU32Inner) :
     Result (core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) :=
-  ok (UScalar.cast .U64 x)
+  ok ⟨UScalar.cast .U64 x.val, by have := x.property; scalar_tac⟩
 
 /-- `str`'s `Display`, which only error messages call. -/
 opaque Str.Insts.CoreFmtDisplay.fmt :
@@ -27,36 +38,43 @@ def core.num.niche_types.NonZeroU64Inner.Insts.CoreCloneClone.clone
     (x : core.num.niche_types.NonZeroU64Inner) : Result core.num.niche_types.NonZeroU64Inner :=
   ok x
 
-/-- `NonZero::get`: the value. -/
-def core.num.nonzero.NonZero.get {T : Type} {Inner : Type}
+/-- `NonZero::get`: the value its niche holds. -/
+def core.num.nonzero.NonZero.get {T : Type} {Inner : Type} [core.num.niche_types.Niche Inner T]
     (_ : core.num.nonzero.ZeroablePrimitive T Inner) (x : core.num.nonzero.NonZero T Inner) :
     Result T :=
-  ok x
+  ok (core.num.niche_types.Niche.value x)
 
 /-- `NonZero<u64>::saturating_mul`: the product, clamped to `u64`'s range. -/
 def core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul
     (x y : core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) :
     Result (core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) :=
-  ok ⟨BitVec.ofNat _ (Min.min (UScalar.max .U64) (x.val * y.val))⟩
+  ok ⟨⟨BitVec.ofNat _ (Min.min (UScalar.max .U64) (x.val.val * y.val.val))⟩,
+    clamped_ne_zero (Nat.mul_ne_zero x.property y.property)⟩
 
 /-- `NonZero<u64>::MIN`: one. -/
 def core.num.nonzero.NonZeroU64NonZeroU64Inner.MIN :
     Result (core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) :=
-  ok 1#u64
+  ok ⟨1#u64, by decide⟩
 
 /-- `NonZero<u64>::saturating_add`: the sum, clamped to `u64`'s range. -/
 def core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add
     (x : core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) (y : Std.U64) :
     Result (core.num.nonzero.NonZero Std.U64 core.num.niche_types.NonZeroU64Inner) :=
-  ok (UScalar.saturating_add x y)
+  ok ⟨⟨BitVec.ofNat _ (Min.min (UScalar.max .U64) (x.val.val + y.val))⟩,
+    clamped_ne_zero (by have := x.property; omega)⟩
 
 /-- `str == str`: equality of their bytes. -/
 def Str.Insts.CoreCmpPartialEqStr.eq (a b : Str) : Result Bool :=
   ok (decide ((a : Slice Std.U8) = b))
 
-/-- `ToString::to_string`, which only error messages call. -/
-opaque alloc.string.ToString.Blanket.to_string {T : Type} :
-    core.fmt.Display T → T → Result String
+/-- `ToString::to_string`'s text, which only error messages read; uninterpreted. -/
+opaque alloc.string.ToString.Blanket.to_string.read {T : Type} : core.fmt.Display T → T → String
+
+/-- `ToString::to_string`, which only error messages call: it returns its text (a `Display` of a
+`str` writes it whole; allocation aside, nothing in it panics). -/
+def alloc.string.ToString.Blanket.to_string {T : Type} (d : core.fmt.Display T) (x : T) :
+    Result String :=
+  ok (alloc.string.ToString.Blanket.to_string.read d x)
 
 /-- `f64::from(u32)`: the integer, exactly. -/
 def F64.Insts.CoreConvertFromU32.from (x : Std.U32) : Result F64 :=
@@ -135,3 +153,37 @@ opaque catalog.TargetSpec.launch_seconds.read : catalog.TargetSpec → (Option F
 def catalog.TargetSpec.launch_seconds (a0 : catalog.TargetSpec) : Result (Option F64) := ok (catalog.TargetSpec.launch_seconds.read a0)
 opaque catalog.TargetSpec.tensor_rate.read : catalog.TargetSpec → Str → (Option F64)
 def catalog.TargetSpec.tensor_rate (a0 : catalog.TargetSpec) (a1 : Str) : Result (Option F64) := ok (catalog.TargetSpec.tensor_rate.read a0 a1)
+
+/-- `i64::from(u32)`: the value. -/
+def I64.Insts.CoreConvertFromU32.from (x : Std.U32) : Result Std.I64 :=
+  ok ⟨BitVec.ofNat _ x.val⟩
+
+/-- `size_of::<T>()`: `T`'s size in bytes, which the target's layout fixes; uninterpreted, so a
+theorem holds for every size. -/
+opaque core.mem.size_of.read (T : Type) : Std.Usize
+
+def core.mem.size_of (T : Type) : Result Std.Usize :=
+  ok (core.mem.size_of.read T)
+
+/-- `NonZero<T> <= NonZero<T>`: the values', ordered as `T` orders them. -/
+def core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le {T : Type} {Inner : Type}
+    [core.num.niche_types.Niche Inner T]
+    (_ : core.num.nonzero.ZeroablePrimitive T Inner) (ord : core.cmp.PartialOrd T T)
+    (a b : core.num.nonzero.NonZero T Inner) : Result Bool :=
+  ord.le (core.num.niche_types.Niche.value a) (core.num.niche_types.Niche.value b)
+
+/-- `Ord::min` of two `NonZero<T>`: the first unless the second's value is less (`Ord::min`'s
+default, `min_by(.., cmp)`). -/
+def core.num.nonzero.NonZero.Insts.CoreCmpOrd.min {T : Type} {Inner : Type}
+    [core.num.niche_types.Niche Inner T]
+    (_ : core.num.nonzero.ZeroablePrimitive T Inner) (ord : core.cmp.Ord T)
+    (a b : core.num.nonzero.NonZero T Inner) : Result (core.num.nonzero.NonZero T Inner) := do
+  let o ← ord.cmp (core.num.niche_types.Niche.value a) (core.num.niche_types.Niche.value b)
+  match o with
+  | .gt => ok b
+  | _ => ok a
+
+/-- `NonZero<u32>::MIN`: one. -/
+def core.num.nonzero.NonZeroU32NonZeroU32Inner.MIN :
+    Result (core.num.nonzero.NonZero Std.U32 core.num.niche_types.NonZeroU32Inner) :=
+  ok ⟨1#u32, by decide⟩

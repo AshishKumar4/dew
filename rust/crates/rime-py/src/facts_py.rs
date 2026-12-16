@@ -17,11 +17,23 @@ use rime_facts::catalog::{
 use rime_facts::nvgpu_lean;
 use rime_facts::op_work::{self, DotArithmeticSpec, FormsTable, OpWorkRequest};
 use rime_facts::work::{
-    self, Chain, FusedSchedule, KernelFormsKind, Rates, Serial, UnitSeconds, WalkSchedule, Work,
+    self, Chain, FusedSchedule, KernelFormsKind, PricedTarget, Rate, Rates, Serial, UnitSeconds,
+    WalkSchedule, Work,
 };
 
 fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
+}
+
+/// A supplied rate: positive (`inf` where unlimited), or a `ValueError` naming it.
+fn rate_of(name: &str, value: f64) -> PyResult<Rate> {
+    Rate::new(value)
+        .ok_or_else(|| PyValueError::new_err(format!("the {name} rate {value} is not positive")))
+}
+
+/// A supplied rate where stated (`rate_of`).
+fn stated_rate(name: &str, value: Option<f64>) -> PyResult<Option<Rate>> {
+    value.map(|v| rate_of(name, v)).transpose()
 }
 
 fn hash_f64(h: &mut impl Hasher, v: f64) {
@@ -424,7 +436,7 @@ impl PyChain {
         reduced_store_bytes=0.0,
         exposed=0.0,
         seconds=0.0,
-        stages=1
+        stages=NonZeroU32::MIN
     ))]
     fn new(
         span: f64,
@@ -445,7 +457,7 @@ impl PyChain {
         reduced_store_bytes: f64,
         exposed: f64,
         seconds: f64,
-        stages: i64,
+        stages: NonZeroU32,
     ) -> PyResult<Self> {
         let inner = Chain {
             span,
@@ -490,7 +502,7 @@ impl PyChain {
     #[getter] fn reduced_store_bytes(&self) -> f64 { self.inner.reduced_store_bytes }
     #[getter] fn exposed(&self) -> f64 { self.inner.exposed }
     #[getter] fn seconds(&self) -> f64 { self.inner.seconds }
-    #[getter] fn stages(&self) -> i64 { self.inner.stages }
+    #[getter] fn stages(&self) -> u32 { self.inner.stages.get() }
 
     #[getter]
     fn copied(&self) -> bool {
@@ -750,16 +762,16 @@ impl PyWork {
         PyTuple::new(py, items)
     }
 
-    fn __add__(&self, other: &PyWork) -> Self {
-        Self {
-            inner: self.inner.add_parallel(&other.inner),
-        }
+    fn __add__(&self, other: &PyWork) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.inner.add_parallel(&other.inner).map_err(val_err)?,
+        })
     }
 
     fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(w) = other.extract::<PyRef<'_, PyWork>>() {
             return Ok(Self {
-                inner: w.inner.add_parallel(&self.inner),
+                inner: w.inner.add_parallel(&self.inner).map_err(val_err)?,
             });
         }
         if let Ok(i) = other.extract::<i64>()
@@ -770,10 +782,10 @@ impl PyWork {
         Err(PyTypeError::new_err("unsupported operand type for + with Work"))
     }
 
-    fn then(&self, other: &PyWork) -> Self {
-        Self {
-            inner: self.inner.then(&other.inner),
-        }
+    fn then(&self, other: &PyWork) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.inner.then(&other.inner).map_err(val_err)?,
+        })
     }
 
     #[pyo3(signature = (**kwargs))]
@@ -926,6 +938,7 @@ impl PyRates {
             r.issue,
             r.fused,
         ]
+        .map(|rate| rate.map(Rate::get))
     }
 }
 
@@ -954,53 +967,53 @@ impl PyRates {
         bulk_reductions: Option<f64>,
         issue: Option<f64>,
         fused: Option<f64>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        Ok(Self {
             inner: Rates {
-                tensor,
-                tf32,
-                eight,
-                nvfp4,
-                nvfp4_k96,
-                cuda,
-                special,
-                shared,
-                kept,
-                integer,
-                multiply_adds,
-                device,
-                l2,
-                reductions,
-                partial_reductions,
-                whole_reductions,
-                pair_reductions,
-                bulk_reductions,
-                issue,
-                fused,
+                tensor: stated_rate("tensor", tensor)?,
+                tf32: stated_rate("tf32", tf32)?,
+                eight: stated_rate("eight", eight)?,
+                nvfp4: stated_rate("nvfp4", nvfp4)?,
+                nvfp4_k96: stated_rate("nvfp4_k96", nvfp4_k96)?,
+                cuda: stated_rate("cuda", cuda)?,
+                special: stated_rate("special", special)?,
+                shared: stated_rate("shared", shared)?,
+                kept: stated_rate("kept", kept)?,
+                integer: stated_rate("integer", integer)?,
+                multiply_adds: stated_rate("multiply_adds", multiply_adds)?,
+                device: stated_rate("device", device)?,
+                l2: stated_rate("l2", l2)?,
+                reductions: stated_rate("reductions", reductions)?,
+                partial_reductions: rate_of("partial_reductions", partial_reductions)?,
+                whole_reductions: rate_of("whole_reductions", whole_reductions)?,
+                pair_reductions: stated_rate("pair_reductions", pair_reductions)?,
+                bulk_reductions: stated_rate("bulk_reductions", bulk_reductions)?,
+                issue: stated_rate("issue", issue)?,
+                fused: stated_rate("fused", fused)?,
             },
-        }
+        })
     }
 
-    #[getter] fn tensor(&self) -> Option<f64> { self.inner.tensor }
-    #[getter] fn tf32(&self) -> Option<f64> { self.inner.tf32 }
-    #[getter] fn eight(&self) -> Option<f64> { self.inner.eight }
-    #[getter] fn nvfp4(&self) -> Option<f64> { self.inner.nvfp4 }
-    #[getter] fn nvfp4_k96(&self) -> Option<f64> { self.inner.nvfp4_k96 }
-    #[getter] fn cuda(&self) -> Option<f64> { self.inner.cuda }
-    #[getter] fn special(&self) -> Option<f64> { self.inner.special }
-    #[getter] fn shared(&self) -> Option<f64> { self.inner.shared }
-    #[getter] fn kept(&self) -> Option<f64> { self.inner.kept }
-    #[getter] fn integer(&self) -> Option<f64> { self.inner.integer }
-    #[getter] fn multiply_adds(&self) -> Option<f64> { self.inner.multiply_adds }
-    #[getter] fn device(&self) -> Option<f64> { self.inner.device }
-    #[getter] fn l2(&self) -> Option<f64> { self.inner.l2 }
-    #[getter] fn reductions(&self) -> Option<f64> { self.inner.reductions }
-    #[getter] fn partial_reductions(&self) -> f64 { self.inner.partial_reductions }
-    #[getter] fn whole_reductions(&self) -> f64 { self.inner.whole_reductions }
-    #[getter] fn pair_reductions(&self) -> Option<f64> { self.inner.pair_reductions }
-    #[getter] fn bulk_reductions(&self) -> Option<f64> { self.inner.bulk_reductions }
-    #[getter] fn issue(&self) -> Option<f64> { self.inner.issue }
-    #[getter] fn fused(&self) -> Option<f64> { self.inner.fused }
+    #[getter] fn tensor(&self) -> Option<f64> { self.inner.tensor.map(Rate::get) }
+    #[getter] fn tf32(&self) -> Option<f64> { self.inner.tf32.map(Rate::get) }
+    #[getter] fn eight(&self) -> Option<f64> { self.inner.eight.map(Rate::get) }
+    #[getter] fn nvfp4(&self) -> Option<f64> { self.inner.nvfp4.map(Rate::get) }
+    #[getter] fn nvfp4_k96(&self) -> Option<f64> { self.inner.nvfp4_k96.map(Rate::get) }
+    #[getter] fn cuda(&self) -> Option<f64> { self.inner.cuda.map(Rate::get) }
+    #[getter] fn special(&self) -> Option<f64> { self.inner.special.map(Rate::get) }
+    #[getter] fn shared(&self) -> Option<f64> { self.inner.shared.map(Rate::get) }
+    #[getter] fn kept(&self) -> Option<f64> { self.inner.kept.map(Rate::get) }
+    #[getter] fn integer(&self) -> Option<f64> { self.inner.integer.map(Rate::get) }
+    #[getter] fn multiply_adds(&self) -> Option<f64> { self.inner.multiply_adds.map(Rate::get) }
+    #[getter] fn device(&self) -> Option<f64> { self.inner.device.map(Rate::get) }
+    #[getter] fn l2(&self) -> Option<f64> { self.inner.l2.map(Rate::get) }
+    #[getter] fn reductions(&self) -> Option<f64> { self.inner.reductions.map(Rate::get) }
+    #[getter] fn partial_reductions(&self) -> f64 { self.inner.partial_reductions.get() }
+    #[getter] fn whole_reductions(&self) -> f64 { self.inner.whole_reductions.get() }
+    #[getter] fn pair_reductions(&self) -> Option<f64> { self.inner.pair_reductions.map(Rate::get) }
+    #[getter] fn bulk_reductions(&self) -> Option<f64> { self.inner.bulk_reductions.map(Rate::get) }
+    #[getter] fn issue(&self) -> Option<f64> { self.inner.issue.map(Rate::get) }
+    #[getter] fn fused(&self) -> Option<f64> { self.inner.fused.map(Rate::get) }
 
     #[pyo3(signature = (**kwargs))]
     fn _replace(&self, kwargs: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
@@ -1009,26 +1022,26 @@ impl PyRates {
             for (k, v) in kw.iter() {
                 let name: String = k.extract()?;
                 match name.as_str() {
-                    "tensor" => r.tensor = v.extract()?,
-                    "tf32" => r.tf32 = v.extract()?,
-                    "eight" => r.eight = v.extract()?,
-                    "nvfp4" => r.nvfp4 = v.extract()?,
-                    "nvfp4_k96" => r.nvfp4_k96 = v.extract()?,
-                    "cuda" => r.cuda = v.extract()?,
-                    "special" => r.special = v.extract()?,
-                    "shared" => r.shared = v.extract()?,
-                    "kept" => r.kept = v.extract()?,
-                    "integer" => r.integer = v.extract()?,
-                    "multiply_adds" => r.multiply_adds = v.extract()?,
-                    "device" => r.device = v.extract()?,
-                    "l2" => r.l2 = v.extract()?,
-                    "reductions" => r.reductions = v.extract()?,
-                    "partial_reductions" => r.partial_reductions = v.extract()?,
-                    "whole_reductions" => r.whole_reductions = v.extract()?,
-                    "pair_reductions" => r.pair_reductions = v.extract()?,
-                    "bulk_reductions" => r.bulk_reductions = v.extract()?,
-                    "issue" => r.issue = v.extract()?,
-                    "fused" => r.fused = v.extract()?,
+                    "tensor" => r.tensor = stated_rate("tensor", v.extract()?)?,
+                    "tf32" => r.tf32 = stated_rate("tf32", v.extract()?)?,
+                    "eight" => r.eight = stated_rate("eight", v.extract()?)?,
+                    "nvfp4" => r.nvfp4 = stated_rate("nvfp4", v.extract()?)?,
+                    "nvfp4_k96" => r.nvfp4_k96 = stated_rate("nvfp4_k96", v.extract()?)?,
+                    "cuda" => r.cuda = stated_rate("cuda", v.extract()?)?,
+                    "special" => r.special = stated_rate("special", v.extract()?)?,
+                    "shared" => r.shared = stated_rate("shared", v.extract()?)?,
+                    "kept" => r.kept = stated_rate("kept", v.extract()?)?,
+                    "integer" => r.integer = stated_rate("integer", v.extract()?)?,
+                    "multiply_adds" => r.multiply_adds = stated_rate("multiply_adds", v.extract()?)?,
+                    "device" => r.device = stated_rate("device", v.extract()?)?,
+                    "l2" => r.l2 = stated_rate("l2", v.extract()?)?,
+                    "reductions" => r.reductions = stated_rate("reductions", v.extract()?)?,
+                    "partial_reductions" => r.partial_reductions = rate_of("partial_reductions", v.extract()?)?,
+                    "whole_reductions" => r.whole_reductions = rate_of("whole_reductions", v.extract()?)?,
+                    "pair_reductions" => r.pair_reductions = stated_rate("pair_reductions", v.extract()?)?,
+                    "bulk_reductions" => r.bulk_reductions = stated_rate("bulk_reductions", v.extract()?)?,
+                    "issue" => r.issue = stated_rate("issue", v.extract()?)?,
+                    "fused" => r.fused = stated_rate("fused", v.extract()?)?,
                     other => return Err(val_err(format!("unknown Rates field {other:?}"))),
                 }
             }
@@ -1257,11 +1270,12 @@ impl PySerial {
     }
 }
 
-/// Native Rust handle holding a `TargetSpec` so pricing calls read target facts in O(1).
+/// Native Rust handle holding a target prepared for pricing (`PricedTarget`): its facts, read in
+/// O(1), and its units' rates, derived once.
 #[pyclass(name = "TargetHandle", module = "_rime", frozen)]
 #[derive(Clone)]
 pub struct PyTargetHandle {
-    pub spec: TargetSpec,
+    pub priced: PricedTarget,
 }
 
 #[pymethods]
@@ -1335,7 +1349,7 @@ impl PyTargetHandle {
         vmem_rate: Option<f64>,
         compile_topology: Option<String>,
         host_links: BTreeMap<String, f64>,
-    ) -> Self {
+    ) -> PyResult<Self> {
         let measured_map = measured
             .into_iter()
             .map(
@@ -1381,98 +1395,99 @@ impl PyTargetHandle {
                 },
             )
             .collect();
-        Self {
-            spec: TargetSpec {
-                generation,
-                device_kind,
-                shared_limit,
-                dense_peaks,
-                aliases,
-                multiprocessors,
-                clock_hz,
-                memory_bandwidth,
-                memory,
-                l2_bytes,
-                l2_partitions,
-                measured: measured_map,
-                clocked: clocked_map,
-                int8_triton_gemm,
-                triton_gemm_fusions,
-                dot_merger,
-                vmem_rate,
-                compile_topology,
-                host_links,
-                provenance: Vec::new(),
-            },
-        }
+        let spec = TargetSpec {
+            generation,
+            device_kind,
+            shared_limit,
+            dense_peaks,
+            aliases,
+            multiprocessors,
+            clock_hz,
+            memory_bandwidth,
+            memory,
+            l2_bytes,
+            l2_partitions,
+            measured: measured_map,
+            clocked: clocked_map,
+            int8_triton_gemm,
+            triton_gemm_fusions,
+            dot_merger,
+            vmem_rate,
+            compile_topology,
+            host_links,
+            provenance: Vec::new(),
+        };
+        Ok(Self {
+            priced: PricedTarget::new(spec).map_err(val_err)?,
+        })
     }
 
     fn measured_key(&self) -> Option<&str> {
-        self.spec.part_key(&self.spec.measured)
+        self.priced.spec().part_key(&self.priced.spec().measured)
     }
 
     fn clocked_key(&self) -> Option<&str> {
-        self.spec.part_key(&self.spec.clocked)
+        self.priced.spec().part_key(&self.priced.spec().clocked)
     }
 
     fn peaks_key(&self) -> Option<&str> {
-        self.spec.part_key(&self.spec.dense_peaks)
+        self.priced.spec().part_key(&self.priced.spec().dense_peaks)
     }
 
     fn host_link_rate(&self) -> Option<f64> {
-        self.spec.host_link_rate()
+        self.priced.spec().host_link_rate()
     }
 
     fn memory_rate(&self) -> Option<f64> {
-        self.spec.memory_rate()
+        self.priced.spec().memory_rate()
     }
 
     fn loaded_clock_hz(&self) -> Option<f64> {
-        self.spec.loaded_clock_hz()
+        self.priced.spec().loaded_clock_hz()
     }
 
     fn l2_rate(&self) -> Option<f64> {
-        self.spec.l2_rate()
+        self.priced.spec().l2_rate()
     }
 
     fn copy_latency(&self) -> Option<(f64, f64)> {
-        self.spec.copy_latency()
+        self.priced.spec().copy_latency()
     }
 
     fn fixed_seconds(&self) -> Option<f64> {
-        self.spec.fixed_seconds()
+        self.priced.spec().fixed_seconds()
     }
 
     fn launch_seconds(&self) -> Option<f64> {
-        self.spec.launch_seconds()
+        self.priced.spec().launch_seconds()
     }
 
     fn summed_walks(&self) -> bool {
-        self.spec.summed_walks()
+        self.priced.spec().summed_walks()
     }
 
     fn handoff_seconds(&self) -> Option<f64> {
-        self.spec.handoff_seconds()
+        self.priced.spec().handoff_seconds()
     }
 
     fn reference_workspace(&self) -> Option<i64> {
-        self.spec.reference_workspace()
+        self.priced.spec().reference_workspace()
     }
 
     fn accurate_exp(&self) -> bool {
-        self.spec.accurate_exp()
+        self.priced.spec().accurate_exp()
     }
 
     fn shared_budget(&self) -> i64 {
-        self.spec.shared_budget()
+        self.priced.spec().shared_budget()
     }
 
     fn tensor_rate(&self, mode: &str) -> Option<f64> {
-        self.spec.tensor_rate(mode)
+        self.priced.spec().tensor_rate(mode)
     }
 
     fn __repr__(&self) -> String {
-        format!("{:?}", self.spec)
+        format!("{:?}", self.priced.spec())
     }
 }
 
@@ -1710,6 +1725,7 @@ fn facts_followed<'py>(
     let a: Vec<Chain> = first.into_iter().map(|c| c.inner).collect();
     let b: Vec<Chain> = then.into_iter().map(|c| c.inner).collect();
     let out: Vec<PyChain> = work::followed_chains(&a, &b)
+        .map_err(val_err)?
         .into_iter()
         .map(|inner| PyChain { inner })
         .collect();
@@ -1724,11 +1740,11 @@ fn facts_repeated(w: &PyWork, count: f64) -> PyWork {
 }
 
 #[pyfunction]
-fn facts_most(works: Vec<PyWork>) -> PyWork {
+fn facts_most(works: Vec<PyWork>) -> PyResult<PyWork> {
     let ws: Vec<Work> = works.into_iter().map(|w| w.inner).collect();
-    PyWork {
-        inner: work::most_works(&ws),
-    }
+    Ok(PyWork {
+        inner: work::most_works(&ws).map_err(val_err)?,
+    })
 }
 
 #[pyfunction]
@@ -1755,7 +1771,7 @@ fn facts_nvfp4_product(rows_columns: i64, depth: i64, wide: bool) -> PyWork {
 fn facts_rates(target: &Bound<'_, PyAny>, device: bool) -> PyResult<PyRates> {
     let handle = extract_target(target)?;
     Ok(PyRates {
-        inner: work::rates(&handle.spec, device),
+        inner: *handle.priced.rates(device),
     })
 }
 
@@ -1763,7 +1779,7 @@ fn facts_rates(target: &Bound<'_, PyAny>, device: bool) -> PyResult<PyRates> {
 fn facts_core_rates(target: &Bound<'_, PyAny>) -> PyResult<PyRates> {
     let handle = extract_target(target)?;
     Ok(PyRates {
-        inner: work::core_rates(&handle.spec),
+        inner: *handle.priced.core_rates(),
     })
 }
 
@@ -1786,7 +1802,7 @@ fn facts_latency_bound(
     held: f64,
 ) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::latency_bound(&w.inner, &at.inner, &handle.spec, held))
+    Ok(work::latency_bound(&w.inner, &at.inner, handle.priced.spec(), held))
 }
 
 #[pyfunction]
@@ -1798,44 +1814,44 @@ fn facts_spanned(w: &PyWork, latency: Option<f64>) -> (f64, f64) {
 #[pyo3(signature = (target, *, device))]
 fn facts_step_latency(target: &Bound<'_, PyAny>, device: bool) -> PyResult<Option<f64>> {
     let handle = extract_target(target)?;
-    Ok(work::step_latency(&handle.spec, device))
+    Ok(work::step_latency(handle.priced.spec(), device))
 }
 
 #[pyfunction]
 fn facts_path(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::path(&w.inner, &handle.spec))
+    Ok(work::path(&w.inner, handle.priced.spec()))
 }
 
 #[pyfunction]
 fn facts_chained(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::chained(&w.inner, &handle.spec))
+    Ok(work::chained(&w.inner, handle.priced.spec()))
 }
 
 #[pyfunction]
 fn facts_waited_whole(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::waited_whole(&w.inner, &handle.spec))
+    Ok(work::waited_whole(&w.inner, handle.priced.spec()))
 }
 
 #[pyfunction]
 fn facts_core_computed(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::core_computed(&w.inner, &handle.spec))
+    Ok(work::core_computed(&w.inner, &handle.priced))
 }
 
 #[pyfunction]
 fn facts_copy_exposed(copied: f64, ran: f64, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::copy_exposed(copied, ran, &handle.spec))
+    Ok(work::copy_exposed(copied, ran, &handle.priced))
 }
 
 #[pyfunction]
 fn facts_grouped(on_units: &PyUnitSeconds, target: &Bound<'_, PyAny>) -> PyResult<PyUnitSeconds> {
     let handle = extract_target(target)?;
     Ok(PyUnitSeconds {
-        inner: work::grouped(on_units.inner, &handle.spec),
+        inner: work::grouped(on_units.inner, handle.priced.spec()),
     })
 }
 
@@ -1847,19 +1863,19 @@ fn facts_overlapped(
     waited: f64,
 ) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::overlapped(on_units.inner, &handle.spec, waited))
+    Ok(work::overlapped(on_units.inner, handle.priced.spec(), waited))
 }
 
 #[pyfunction]
 fn facts_walked(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::walked(&w.inner, &handle.spec))
+    Ok(work::walked(&w.inner, &handle.priced))
 }
 
 #[pyfunction]
 fn facts_seconds(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
-    Ok(work::seconds(&w.inner, &handle.spec))
+    Ok(work::seconds(&w.inner, &handle.priced))
 }
 
 #[pyfunction]
@@ -1881,7 +1897,7 @@ fn facts_waved_spans(blocks: u64, programs: u64, wave_size: NonZeroU64, fewest: 
 #[pyfunction]
 fn facts_sharing(programs: i64, resident: i64, target: &Bound<'_, PyAny>) -> PyResult<i64> {
     let handle = extract_target(target)?;
-    Ok(work::sharing(programs, resident, &handle.spec))
+    Ok(work::sharing(programs, resident, handle.priced.spec()))
 }
 
 #[pyfunction]
@@ -1895,8 +1911,9 @@ fn facts_streamed(
     busiest: i64,
     bandwidth: f64,
     multiprocessors: NonZeroU32,
-) -> f64 {
-    work::streamed(per_program_bytes, busiest, bandwidth, multiprocessors)
+) -> PyResult<f64> {
+    let bandwidth = rate_of("bandwidth", bandwidth)?;
+    Ok(work::streamed(per_program_bytes, busiest, bandwidth, multiprocessors))
 }
 
 #[pyfunction]
@@ -1913,7 +1930,7 @@ fn facts_launch_seconds(
     Ok(work::launch_seconds(
         &w.inner,
         programs,
-        &handle.spec,
+        &handle.priced,
         resident,
         warps,
         serial.map(|s| s.inner),
@@ -1928,7 +1945,7 @@ fn facts_fused_pieces<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
-        facts: handle.spec.clone(),
+        facts: handle.priced.clone(),
     };
     PyTuple::new(py, sched.pieces(&w.inner))
 }
@@ -1941,7 +1958,7 @@ fn facts_fused_unpriced<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = FusedSchedule {
-        facts: handle.spec.clone(),
+        facts: handle.priced.clone(),
     };
     PyTuple::new(py, sched.unpriced(&w.inner))
 }
@@ -1954,7 +1971,7 @@ fn facts_walk_pieces<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.spec.clone(),
+        facts: handle.priced.clone(),
     };
     PyTuple::new(py, sched.pieces(&w.inner))
 }
@@ -1967,7 +1984,7 @@ fn facts_walk_unpriced<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.spec.clone(),
+        facts: handle.priced.clone(),
     };
     PyTuple::new(py, sched.unpriced(&w.inner))
 }
@@ -1976,7 +1993,7 @@ fn facts_walk_unpriced<'py>(
 fn facts_walk_tiebreak(w: &PyWork, target: &Bound<'_, PyAny>) -> PyResult<f64> {
     let handle = extract_target(target)?;
     let sched = WalkSchedule {
-        facts: handle.spec.clone(),
+        facts: handle.priced.clone(),
     };
     Ok(sched.tiebreak(&w.inner))
 }
@@ -2070,7 +2087,7 @@ fn facts_product_mode(
     });
     let prec_refs: Vec<&str> = precision_names.iter().map(String::as_str).collect();
     op_work::product_mode_rules(
-        &handle.spec,
+        handle.priced.spec(),
         arith,
         tpu_preset_name,
         lhs_dtype,
@@ -2149,7 +2166,7 @@ fn facts_operation_work(
         dot_precision_names: &prec_refs,
         dot_asks_default,
     };
-    let inner = op_work::operation_work_rules(&req, &handle.spec).map_err(val_err)?;
+    let inner = op_work::operation_work_rules(&req, handle.priced.spec()).map_err(val_err)?;
     Ok(PyWork { inner })
 }
 

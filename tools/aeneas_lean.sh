@@ -140,7 +140,7 @@ for chain in "$lean"/Generated/*/charon-args; do
     exit 1
   fi
   mkdir -p "$staged/$module"
-  if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -abort-on-error \
+  if ! said=$("$build/aeneas" -backend lean -split-files -lean-import Rime.Float.Model -lean-variable "[Division]" -abort-on-error \
       -warnings-as-errors -no-progress-bar -dest "$staged/$module" "$staged/$name.llbc" 2>&1); then
     echo "$said" >&2
     exit 1

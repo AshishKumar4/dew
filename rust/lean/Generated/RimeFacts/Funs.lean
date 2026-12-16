@@ -25,6 +25,16 @@ set_option maxRecDepth 2048
 noncomputable section
 
 namespace rime_facts
+variable [Division]
+set_option linter.concreteInstances false
+
+/-- Trait implementation: [core::fmt::{impl core::fmt::Display for str}]
+    Source: '/rustc/library/core/src/fmt/mod.rs', lines 2965:0-2965:20
+    Name pattern: [core::fmt::Display<str>] -/
+@[reducible, rust_trait_impl "core::fmt::Display<str>"]
+def Str.Insts.CoreFmtDisplay : core.fmt.Display Str := {
+  fmt := Str.Insts.CoreFmtDisplay.fmt
+}
 
 /-- Trait implementation: [core::num::niche_types::{impl core::clone::Clone for core::num::niche_types::NonZeroU32Inner}]
     Source: '/rustc/library/core/src/num/niche_types.rs', lines 18:17-18:22; this code is generated from a macro invocation at: '/rustc/library/core/src/num/niche_types.rs', lines 117:0-142:1
@@ -90,6 +100,14 @@ def U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner :
   markerCopyInst1 := core.num.niche_types.NonZeroU64Inner.Insts.CoreMarkerCopy
 }
 
+/-- Trait implementation: [core::str::traits::{impl core::cmp::PartialEq<str> for str}]
+    Source: '/rustc/library/core/src/str/traits.rs', lines 28:0-28:28
+    Name pattern: [core::cmp::PartialEq<str, str>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<str, str>"]
+def Str.Insts.CoreCmpPartialEqStr : core.cmp.PartialEq Str Str := {
+  eq := Str.Insts.CoreCmpPartialEqStr.eq
+}
+
 /-- [rime_facts::catalog::{rime_facts::catalog::RegisterRaises}::below]:
     Source: 'crates/rime-facts/src/catalog.rs', lines 26:4-33:5
     Visibility: public -/
@@ -110,7 +128,7 @@ def catalog.SETMAXNREG : catalog.RegisterRaises :=
   { lowest := 24#i64, highest := 256#i64, step := 8#i64 }
 
 /-- [rime_facts::{rime_facts::TargetSm}::from_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 108:4-136:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 114:4-142:5
     Visibility: public -/
 def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   match code with
@@ -141,14 +159,14 @@ def TargetSm.from_u16 (code : Std.U16) : Result (Option TargetSm) := do
   | _ => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::as_u16]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 138:4-140:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 144:4-146:5
     Visibility: public -/
 def TargetSm.as_u16 (self : TargetSm) : Result Std.U16 := do
   let self1 := read_discriminant self
   ok (UScalar.cast .U16 self1)
 
 /-- [rime_facts::{rime_facts::TargetSm}::ptx_arch_name]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 143:4-170:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 149:4-176:5
     Visibility: public -/
 def TargetSm.ptx_arch_name (self : TargetSm) : Result (Option Str) := do
   match self with
@@ -178,7 +196,7 @@ def TargetSm.ptx_arch_name (self : TargetSm) : Result (Option Str) := do
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::min_ptx_isa]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 173:4-186:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 179:4-192:5
     Visibility: public -/
 def TargetSm.min_ptx_isa
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -209,7 +227,7 @@ def TargetSm.min_ptx_isa
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::compute_capability]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 205:4-220:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 211:4-226:5
     Visibility: public -/
 def TargetSm.compute_capability
   (self : TargetSm) : Result (Option (Std.U32 × Std.U32)) := do
@@ -240,7 +258,7 @@ def TargetSm.compute_capability
   | TargetSm.Tpu7x => ok none
 
 /-- [rime_facts::{rime_facts::TargetSm}::elf_sm_number]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 223:4-228:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 229:4-234:5
     Visibility: public -/
 def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
   let o ← TargetSm.compute_capability self
@@ -253,7 +271,7 @@ def TargetSm.elf_sm_number (self : TargetSm) : Result (Option Std.U32) := do
     ok (some i1)
 
 /-- [rime_facts::{rime_facts::TargetSm}::is_arch_accelerated]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 231:4-236:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 237:4-242:5
     Visibility: public -/
 def TargetSm.is_arch_accelerated (self : TargetSm) : Result Bool := do
   match self with
@@ -283,7 +301,7 @@ def TargetSm.is_arch_accelerated (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_wgmma]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 238:4-240:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 244:4-246:5
     Visibility: public -/
 def TargetSm.supports_wgmma (self : TargetSm) : Result Bool := do
   match self with
@@ -313,7 +331,7 @@ def TargetSm.supports_wgmma (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_tcgen05]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 242:4-244:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 248:4-250:5
     Visibility: public -/
 def TargetSm.supports_tcgen05 (self : TargetSm) : Result Bool := do
   match self with
@@ -343,7 +361,7 @@ def TargetSm.supports_tcgen05 (self : TargetSm) : Result Bool := do
   | TargetSm.Tpu7x => ok false
 
 /-- [rime_facts::{rime_facts::TargetSm}::supports_tma]:
-    Source: 'crates/rime-facts/src/lib.rs', lines 246:4-262:5
+    Source: 'crates/rime-facts/src/lib.rs', lines 252:4-268:5
     Visibility: public -/
 def TargetSm.supports_tma (self : TargetSm) : Result Bool := do
   match self with
@@ -372,8 +390,147 @@ def TargetSm.supports_tma (self : TargetSm) : Result Bool := do
   | TargetSm.TpuV6e => ok false
   | TargetSm.Tpu7x => ok false
 
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::UNLIMITED]
+    Source: 'crates/rime-facts/src/work.rs', lines 26:8-26:56
+    Visibility: public -/
+@[global_simps, irreducible]
+def work.ratio.Rate.UNLIMITED : Result work.ratio.Rate := do
+  let fl ← core.f64.F64.INFINITY
+  ok fl
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::new]:
+    Source: 'crates/rime-facts/src/work.rs', lines 29:8-31:9
+    Visibility: public -/
+def work.ratio.Rate.new (value : F64) : Result (Option work.ratio.Rate) := do
+  if value > (F64.ofBits 0#64)
+  then ok (some value)
+  else ok none
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::get]:
+    Source: 'crates/rime-facts/src/work.rs', lines 33:8-35:9
+    Visibility: public -/
+def work.ratio.Rate.get (self : work.ratio.Rate) : Result F64 := do
+  ok self
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::per]:
+    Source: 'crates/rime-facts/src/work.rs', lines 38:8-40:9
+    Visibility: public -/
+def work.ratio.Rate.per
+  (self : work.ratio.Rate) (amount : F64) : Result F64 := do
+  Division.quot amount self
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::times]:
+    Source: 'crates/rime-facts/src/work.rs', lines 45:8-54:9
+    Visibility: public -/
+def work.ratio.Rate.times
+  (self : work.ratio.Rate) (each : work.ratio.Rate) :
+  Result (Option work.ratio.Rate)
+  := do
+  if (IEEEFloat.mul self each) > (F64.ofBits 0#64)
+  then
+    let b ← lift (core.f64.is_finite (IEEEFloat.mul self each))
+    if b
+    then ok (some (IEEEFloat.mul self each))
+    else
+      let b1 ← lift (core.f64.is_infinite self)
+      if b1
+      then ok (some (IEEEFloat.mul self each))
+      else
+        let b2 ← lift (core.f64.is_infinite each)
+        if b2
+        then ok (some (IEEEFloat.mul self each))
+        else ok none
+  else ok none
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::count]:
+    Source: 'crates/rime-facts/src/work.rs', lines 57:8-59:9
+    Visibility: public -/
+def work.ratio.Rate.count
+  (count : core.num.nonzero.NonZero Std.U32
+  core.num.niche_types.NonZeroU32Inner) :
+  Result work.ratio.Rate
+  := do
+  let i ←
+    core.num.nonzero.NonZero.get
+      U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner count
+  let fl ← F64.Insts.CoreConvertFromU32.from i
+  ok fl
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::quotient]:
+    Source: 'crates/rime-facts/src/work.rs', lines 102:8-104:9
+    Visibility: public -/
+def work.ratio.Divisor.quotient
+  (self : work.ratio.Divisor) (numerator : F64) : Result F64 := do
+  Division.quot numerator self
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::count]:
+    Source: 'crates/rime-facts/src/work.rs', lines 88:8-90:9
+    Visibility: public -/
+def work.ratio.Divisor.count
+  (count : core.num.nonzero.NonZero Std.U64
+  core.num.niche_types.NonZeroU64Inner) :
+  Result work.ratio.Divisor
+  := do
+  let i ←
+    core.num.nonzero.NonZero.get
+      U64.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU64Inner count
+  let fl ← lift (IEEEFloat.ofUScalar binary64 i)
+  ok fl
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Rate}::shared]:
+    Source: 'crates/rime-facts/src/work.rs', lines 62:8-64:9
+    Visibility: public -/
+def work.ratio.Rate.shared
+  (self : work.ratio.Rate)
+  (count : core.num.nonzero.NonZero Std.U32
+  core.num.niche_types.NonZeroU32Inner) :
+  Result (Option work.ratio.Rate)
+  := do
+  let nz ←
+    core.num.nonzero.NonZeroU64NonZeroU64Inner.Insts.CoreConvertFromNonZeroU32NonZeroU32Inner.from
+      count
+  let d ← work.ratio.Divisor.count nz
+  let fl ← work.ratio.Divisor.quotient d self
+  work.ratio.Rate.new fl
+
+/-- [rime_facts::work::ratio::{impl core::convert::From<rime_facts::work::ratio::Rate> for rime_facts::work::ratio::Divisor}::from]:
+    Source: 'crates/rime-facts/src/work.rs', lines 72:8-74:9
+    Visibility: public -/
+def work.ratio.Divisor.Insts.CoreConvertFromRate.from
+  (rate : work.ratio.Rate) : Result work.ratio.Divisor := do
+  ok rate
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::new]:
+    Source: 'crates/rime-facts/src/work.rs', lines 79:8-85:9
+    Visibility: public -/
+def work.ratio.Divisor.new
+  (value : F64) : Result (Option work.ratio.Divisor) := do
+  if value != (F64.ofBits 0#64)
+  then ok (some value)
+  else ok none
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::stages]:
+    Source: 'crates/rime-facts/src/work.rs', lines 93:8-95:9
+    Visibility: public -/
+def work.ratio.Divisor.stages
+  (stages : core.num.nonzero.NonZero Std.U32
+  core.num.niche_types.NonZeroU32Inner) :
+  Result work.ratio.Divisor
+  := do
+  let i ←
+    core.num.nonzero.NonZero.get
+      U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner stages
+  let fl ← F64.Insts.CoreConvertFromU32.from i
+  ok fl
+
+/-- [rime_facts::work::ratio::{rime_facts::work::ratio::Divisor}::get]:
+    Source: 'crates/rime-facts/src/work.rs', lines 97:8-99:9
+    Visibility: public -/
+def work.ratio.Divisor.get (self : work.ratio.Divisor) : Result F64 := do
+  ok self
+
 /-- [rime_facts::work::{impl rime_facts::work::Settled for f64}::larger]:
-    Source: 'crates/rime-facts/src/work.rs', lines 76:4-78:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 171:4-177:5 -/
 def F64.Insts.Rime_factsWorkSettled.larger
   (self : F64) (other : F64) : Result F64 := do
   if self < other
@@ -384,7 +541,7 @@ def F64.Insts.Rime_factsWorkSettled.larger
        else ok self
 
 /-- [rime_facts::work::{impl rime_facts::work::Settled for f64}::smaller]:
-    Source: 'crates/rime-facts/src/work.rs', lines 80:4-82:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 179:4-185:5 -/
 def F64.Insts.Rime_factsWorkSettled.smaller
   (self : F64) (other : F64) : Result F64 := do
   if other < self
@@ -395,29 +552,47 @@ def F64.Insts.Rime_factsWorkSettled.smaller
        else ok self
 
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}::clone]:
-    Source: 'crates/rime-facts/src/work.rs', lines 86:16-86:21
+    Source: 'crates/rime-facts/src/work.rs', lines 189:16-189:21
     Visibility: public -/
 def work.Chain.Insts.CoreCloneClone.clone
   (self : work.Chain) : Result work.Chain := do
   ok self
 
 /-- Trait implementation: [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Chain}]
-    Source: 'crates/rime-facts/src/work.rs', lines 86:16-86:21 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 189:16-189:21 -/
 @[reducible]
 def work.Chain.Insts.CoreCloneClone : core.clone.Clone work.Chain := {
   clone := work.Chain.Insts.CoreCloneClone.clone
 }
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::copied]:
-    Source: 'crates/rime-facts/src/work.rs', lines 145:4-147:5
+    Source: 'crates/rime-facts/src/work.rs', lines 248:4-250:5
     Visibility: public -/
 def work.Chain.copied (self : work.Chain) : Result Bool := do
   if self.copies != (F64.ofBits 0#64)
   then ok true
   else ok (self.copy_bytes != (F64.ofBits 0#64))
 
+/-- [rime_facts::work::{rime_facts::work::Chain}::validate]:
+    Source: 'crates/rime-facts/src/work.rs', lines 239:4-246:5
+    Visibility: public -/
+def work.Chain.validate
+  (self : work.Chain) : Result (core.result.Result Unit FactsError) := do
+  let b ← work.Chain.copied self
+  if b
+  then
+    let i ←
+      core.num.nonzero.NonZero.get
+        U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner self.stages
+    if i < 2#u32
+    then
+      let i1 ← I64.Insts.CoreConvertFromU32.from i
+      ok (core.result.Result.Err (FactsError.InvalidRingStages i1))
+    else ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Ok ())
+
 /-- [rime_facts::work::{rime_facts::work::Chain}::then]:
-    Source: 'crates/rime-facts/src/work.rs', lines 149:4-178:5
+    Source: 'crates/rime-facts/src/work.rs', lines 252:4-281:5
     Visibility: public -/
 def work.Chain.then
   (self : work.Chain) (other : work.Chain) : Result work.Chain := do
@@ -430,7 +605,9 @@ def work.Chain.then
       if b1
       then
         let stages1 ←
-          lift (core.cmp.impls.OrdI64.min self.stages other.stages)
+          core.num.nonzero.NonZero.Insts.CoreCmpOrd.min
+            U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner
+            core.cmp.OrdU32 self.stages other.stages
         ok (self, other, stages1)
       else
         if b
@@ -466,8 +643,25 @@ def work.Chain.then
       stages
     }
 
+/-- [rime_facts::work::{rime_facts::work::Chain}::whole]:
+    Source: 'crates/rime-facts/src/work.rs', lines 283:4-292:5
+    Visibility: public -/
+def work.Chain.whole (self : work.Chain) : Result work.Chain := do
+  let nz ← core.num.nonzero.NonZeroU32NonZeroU32Inner.MIN
+  ok
+    {
+      self
+        with
+        copies := (F64.ofBits 0#64),
+        copy_bytes := (F64.ofBits 0#64),
+        whole_copies := (IEEEFloat.add self.whole_copies self.copies),
+        whole_copy_bytes :=
+          (IEEEFloat.add self.whole_copy_bytes self.copy_bytes),
+        stages := nz
+    }
+
 /-- [rime_facts::work::{rime_facts::work::Chain}::times]:
-    Source: 'crates/rime-facts/src/work.rs', lines 191:4-213:5
+    Source: 'crates/rime-facts/src/work.rs', lines 294:4-316:5
     Visibility: public -/
 def work.Chain.times
   (self : work.Chain) (count : F64) : Result work.Chain := do
@@ -496,7 +690,7 @@ def work.Chain.times
     }
 
 /-- [rime_facts::work::{rime_facts::work::Chain}::outlasts]:
-    Source: 'crates/rime-facts/src/work.rs', lines 215:4-235:5
+    Source: 'crates/rime-facts/src/work.rs', lines 318:4-338:5
     Visibility: public -/
 def work.Chain.outlasts
   (self : work.Chain) (other : work.Chain) : Result Bool := do
@@ -537,11 +731,16 @@ def work.Chain.outlasts
                                   then
                                     if self.seconds >= other.seconds
                                     then
-                                      if self.stages <= other.stages
+                                      let b ←
+                                        core.num.nonzero.NonZero.Insts.CoreCmpPartialOrdNonZero.le
+                                          U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner
+                                          core.cmp.PartialOrdU32 self.stages
+                                          other.stages
+                                      if b
                                       then ok true
                                       else
-                                        let b ← work.Chain.copied other
-                                        ok (¬ b)
+                                        let b1 ← work.Chain.copied other
+                                        ok (¬ b1)
                                     else ok false
                                   else ok false
                                 else ok false
@@ -562,7 +761,7 @@ def work.Chain.outlasts
   else ok false
 
 /-- [rime_facts::work::outlasted]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 242:4-245:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
 @[rust_loop_body]
 def work.outlasted_loop.body
   (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
@@ -582,7 +781,7 @@ def work.outlasted_loop.body
     else ok (done found)
 
 /-- [rime_facts::work::outlasted]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 242:4-245:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 345:4-348:5 -/
 @[rust_loop]
 def work.outlasted_loop
   (kept : Slice work.Chain) (chain : work.Chain) (found : Bool) (i : Std.Usize)
@@ -594,14 +793,14 @@ def work.outlasted_loop
     (found, i)
 
 /-- [rime_facts::work::outlasted]:
-    Source: 'crates/rime-facts/src/work.rs', lines 239:0-247:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 342:0-350:1 -/
 @[reducible]
 def work.outlasted
   (kept : Slice work.Chain) (chain : work.Chain) : Result Bool := do
   work.outlasted_loop kept chain false 0#usize
 
 /-- [rime_facts::work::without_outlasted]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 270:4-277:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
 @[rust_loop_body]
 def work.without_outlasted_loop.body
   (chain : work.Chain) (kept : alloc.vec.Vec work.Chain) (held : Std.Usize)
@@ -632,7 +831,7 @@ def work.without_outlasted_loop.body
   else ok (done (kept, held))
 
 /-- [rime_facts::work::without_outlasted]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 270:4-277:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 373:4-380:5 -/
 @[rust_loop]
 def work.without_outlasted_loop
   (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) (held : Std.Usize)
@@ -645,7 +844,7 @@ def work.without_outlasted_loop
     (kept, held, i)
 
 /-- [rime_facts::work::without_outlasted]:
-    Source: 'crates/rime-facts/src/work.rs', lines 267:0-280:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 370:0-383:1 -/
 def work.without_outlasted
   (kept : alloc.vec.Vec work.Chain) (chain : work.Chain) :
   Result (alloc.vec.Vec work.Chain)
@@ -654,7 +853,7 @@ def work.without_outlasted
   alloc.vec.Vec.truncate alloc.alloc.Global kept1 held
 
 /-- [rime_facts::work::kept_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 254:4-261:5
+    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
     Visibility: public -/
 @[rust_loop_body]
 def work.kept_chains_loop.body
@@ -681,7 +880,7 @@ def work.kept_chains_loop.body
   else ok (done kept)
 
 /-- [rime_facts::work::kept_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 254:4-261:5
+    Source: 'crates/rime-facts/src/work.rs', lines 357:4-364:5
     Visibility: public -/
 @[rust_loop]
 def work.kept_chains_loop
@@ -694,7 +893,7 @@ def work.kept_chains_loop
     (kept, c)
 
 /-- [rime_facts::work::kept_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 251:0-263:1
+    Source: 'crates/rime-facts/src/work.rs', lines 354:0-366:1
     Visibility: public -/
 def work.kept_chains
   (chains : Slice work.Chain) : Result (alloc.vec.Vec work.Chain) := do
@@ -702,36 +901,69 @@ def work.kept_chains
   let kept := alloc.vec.Vec.with_capacity work.Chain i
   work.kept_chains_loop chains kept 0#usize
 
+/-- [rime_facts::work::chain_room]:
+    Source: 'crates/rime-facts/src/work.rs', lines 388:0-396:1 -/
+def work.chain_room
+  (count : Option Std.Usize) :
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
+  := do
+  match count with
+  | none => ok (core.result.Result.Err FactsError.UnrepresentableChains)
+  | some count1 =>
+    let i ← core.mem.size_of work.Chain
+    let o ← lift (Usize.checked_mul count1 i)
+    match o with
+    | none => ok (core.result.Result.Err FactsError.UnrepresentableChains)
+    | some bytes =>
+      let i1 ← lift (IScalar.hcast .Usize core.num.Isize.MAX)
+      if bytes <= i1
+      then
+        let v := alloc.vec.Vec.with_capacity work.Chain count1
+        ok (core.result.Result.Ok v)
+      else ok (core.result.Result.Err FactsError.UnrepresentableChains)
+
 /-- [rime_facts::work::parallel_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 282:0-293:1
+    Source: 'crates/rime-facts/src/work.rs', lines 399:0-410:1
     Visibility: public -/
 def work.parallel_chains
   (left : Slice work.Chain) (right : Slice work.Chain) :
-  Result (alloc.vec.Vec work.Chain)
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
   := do
   let b ← core.slice.Slice.is_empty left
   if b
-  then alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone right
+  then
+    let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone right
+    ok (core.result.Result.Ok v)
   else
     let b1 ← core.slice.Slice.is_empty right
     if b1
-    then alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone left
+    then
+      let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone left
+      ok (core.result.Result.Ok v)
     else
       let i := Slice.len left
       let i1 := Slice.len right
-      let i2 ← i + i1
-      let combined := alloc.vec.Vec.with_capacity work.Chain i2
-      let combined1 ←
-        alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone
-          combined left
-      let combined2 ←
-        alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone
-          combined1 right
-      let s := alloc.vec.Vec.deref combined2
-      work.kept_chains s
+      let o ← lift (Usize.checked_add i i1)
+      let r ← work.chain_room o
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let val1 ←
+          alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone val
+            left
+        let val2 ←
+          alloc.vec.Vec.extend_from_slice work.Chain.Insts.CoreCloneClone val1
+            right
+        let s := alloc.vec.Vec.deref val2
+        let v ← work.kept_chains s
+        ok (core.result.Result.Ok v)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (alloc.vec.Vec work.Chain) (core.convert.FromSame FactsError)
+          residual
 
 /-- [rime_facts::work::followed_chains]: loop body 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 306:8-309:9
+    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
     Visibility: public -/
 @[rust_loop_body]
 def work.followed_chains_loop0_loop0.body
@@ -752,7 +984,7 @@ def work.followed_chains_loop0_loop0.body
   else ok (done product)
 
 /-- [rime_facts::work::followed_chains]: loop 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 306:8-309:9
+    Source: 'crates/rime-facts/src/work.rs', lines 425:8-428:9
     Visibility: public -/
 @[rust_loop]
 def work.followed_chains_loop0_loop0
@@ -766,7 +998,7 @@ def work.followed_chains_loop0_loop0
     (product, j)
 
 /-- [rime_facts::work::followed_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 304:4-311:5
+    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
     Visibility: public -/
 @[rust_loop_body]
 def work.followed_chains_loop0.body
@@ -785,7 +1017,7 @@ def work.followed_chains_loop0.body
   else ok (done product)
 
 /-- [rime_facts::work::followed_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 304:4-311:5
+    Source: 'crates/rime-facts/src/work.rs', lines 423:4-430:5
     Visibility: public -/
 @[rust_loop]
 def work.followed_chains_loop0
@@ -799,31 +1031,42 @@ def work.followed_chains_loop0
     (product, i)
 
 /-- [rime_facts::work::followed_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 295:0-313:1
+    Source: 'crates/rime-facts/src/work.rs', lines 414:0-432:1
     Visibility: public -/
 def work.followed_chains
   (first : Slice work.Chain) («then» : Slice work.Chain) :
-  Result (alloc.vec.Vec work.Chain)
+  Result (core.result.Result (alloc.vec.Vec work.Chain) FactsError)
   := do
   let b ← core.slice.Slice.is_empty first
   if b
-  then alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone «then»
+  then
+    let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone «then»
+    ok (core.result.Result.Ok v)
   else
     let b1 ← core.slice.Slice.is_empty «then»
     if b1
-    then alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone first
+    then
+      let v ← alloc.slice.Slice.to_vec work.Chain.Insts.CoreCloneClone first
+      ok (core.result.Result.Ok v)
     else
       let i := Slice.len first
       let i1 := Slice.len «then»
-      let i2 ← i * i1
-      let product := alloc.vec.Vec.with_capacity work.Chain i2
-      let product1 ←
-        work.followed_chains_loop0 first «then» product 0#usize
-      let s := alloc.vec.Vec.deref product1
-      work.kept_chains s
+      let o ← lift (Usize.checked_mul i i1)
+      let r ← work.chain_room o
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let product ← work.followed_chains_loop0 first «then» val 0#usize
+        let s := alloc.vec.Vec.deref product
+        let v ← work.kept_chains s
+        ok (core.result.Result.Ok v)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (alloc.vec.Vec work.Chain) (core.convert.FromSame FactsError)
+          residual
 
 /-- [rime_facts::work::read_at]:
-    Source: 'crates/rime-facts/src/work.rs', lines 316:0-318:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 435:0-437:1 -/
 def work.read_at (reads : Slice F64) (i : Std.Usize) : Result F64 := do
   let i1 := Slice.len reads
   if i < i1
@@ -831,7 +1074,7 @@ def work.read_at (reads : Slice F64) (i : Std.Usize) : Result F64 := do
   else ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::by_buffer_add]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 330:4-333:5
+    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
     Visibility: public -/
 @[rust_loop_body]
 def work.by_buffer_add_loop.body
@@ -849,7 +1092,7 @@ def work.by_buffer_add_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::by_buffer_add]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 330:4-333:5
+    Source: 'crates/rime-facts/src/work.rs', lines 449:4-452:5
     Visibility: public -/
 @[rust_loop]
 def work.by_buffer_add_loop
@@ -862,7 +1105,7 @@ def work.by_buffer_add_loop
     (out, i)
 
 /-- [rime_facts::work::by_buffer_add]:
-    Source: 'crates/rime-facts/src/work.rs', lines 320:0-335:1
+    Source: 'crates/rime-facts/src/work.rs', lines 439:0-454:1
     Visibility: public -/
 def work.by_buffer_add
   (left : Slice F64) (right : Slice F64) : Result (alloc.vec.Vec F64) := do
@@ -880,8 +1123,15 @@ def work.by_buffer_add
       let out := alloc.vec.Vec.with_capacity F64 len
       work.by_buffer_add_loop left right len out 0#usize
 
+/-- [rime_facts::work::exceeding]:
+    Source: 'crates/rime-facts/src/work.rs', lines 485:0-487:1 -/
+def work.exceeding (best : F64) (read : F64) : Result F64 := do
+  if read > best
+  then ok read
+  else ok best
+
 /-- [rime_facts::work::read_maximum]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 358:4-361:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
 @[rust_loop_body]
 def work.read_maximum_loop.body
   (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
@@ -893,13 +1143,13 @@ def work.read_maximum_loop.body
     let w1 ← Slice.index_usize works w
     let s := alloc.vec.Vec.deref w1.device_reads
     let fl ← work.read_at s i
-    let best1 ← F64.Insts.Rime_factsWorkSettled.larger best fl
+    let best1 ← work.exceeding best fl
     let w2 ← w + 1#usize
     ok (cont (best1, w2))
   else ok (done best)
 
 /-- [rime_facts::work::read_maximum]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 358:4-361:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 477:4-480:5 -/
 @[rust_loop]
 def work.read_maximum_loop
   (works : Slice work.Work) (i : Std.Usize) (best : F64) (w : Std.Usize) :
@@ -910,7 +1160,7 @@ def work.read_maximum_loop
     (best, w)
 
 /-- [rime_facts::work::read_maximum]:
-    Source: 'crates/rime-facts/src/work.rs', lines 355:0-363:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 474:0-482:1 -/
 def work.read_maximum
   (works : Slice work.Work) (i : Std.Usize) : Result F64 := do
   let w ← Slice.index_usize works 0#usize
@@ -919,7 +1169,7 @@ def work.read_maximum
   work.read_maximum_loop works i best 1#usize
 
 /-- [rime_facts::work::read_maxima]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 341:4-344:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
 @[rust_loop_body]
 def work.read_maxima_loop0.body
   (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
@@ -936,7 +1186,7 @@ def work.read_maxima_loop0.body
   else ok (done len)
 
 /-- [rime_facts::work::read_maxima]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 341:4-344:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 460:4-463:5 -/
 @[rust_loop]
 def work.read_maxima_loop0
   (works : Slice work.Work) (len : Std.Usize) (w : Std.Usize) :
@@ -947,7 +1197,7 @@ def work.read_maxima_loop0
     (len, w)
 
 /-- [rime_facts::work::read_maxima]: loop body 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 347:4-350:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
 @[rust_loop_body]
 def work.read_maxima_loop1.body
   (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
@@ -963,7 +1213,7 @@ def work.read_maxima_loop1.body
   else ok (done out)
 
 /-- [rime_facts::work::read_maxima]: loop 1:
-    Source: 'crates/rime-facts/src/work.rs', lines 347:4-350:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 466:4-469:5 -/
 @[rust_loop]
 def work.read_maxima_loop1
   (works : Slice work.Work) (len : Std.Usize) (out : alloc.vec.Vec F64)
@@ -975,7 +1225,7 @@ def work.read_maxima_loop1
     (out, i)
 
 /-- [rime_facts::work::read_maxima]:
-    Source: 'crates/rime-facts/src/work.rs', lines 338:0-352:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 457:0-471:1 -/
 def work.read_maxima
   (works : Slice work.Work) : Result (alloc.vec.Vec F64) := do
   let len ← work.read_maxima_loop0 works 0#usize 0#usize
@@ -983,7 +1233,7 @@ def work.read_maxima
   work.read_maxima_loop1 works len out 0#usize
 
 /-- [rime_facts::work::repeated_reads]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 368:4-371:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
 @[rust_loop_body]
 def work.repeated_reads_loop.body
   (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
@@ -999,7 +1249,7 @@ def work.repeated_reads_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::repeated_reads]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 368:4-371:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 492:4-495:5 -/
 @[rust_loop]
 def work.repeated_reads_loop
   (reads : Slice F64) (count : F64) (out : alloc.vec.Vec F64) (i : Std.Usize) :
@@ -1010,7 +1260,7 @@ def work.repeated_reads_loop
     (out, i)
 
 /-- [rime_facts::work::repeated_reads]:
-    Source: 'crates/rime-facts/src/work.rs', lines 365:0-373:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 489:0-497:1 -/
 def work.repeated_reads
   (reads : Slice F64) (count : F64) : Result (alloc.vec.Vec F64) := do
   let i := Slice.len reads
@@ -1018,7 +1268,7 @@ def work.repeated_reads
   work.repeated_reads_loop reads count out 0#usize
 
 /-- [rime_facts::work::repeated_chains]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 378:4-381:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
 @[rust_loop_body]
 def work.repeated_chains_loop.body
   (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
@@ -1037,7 +1287,7 @@ def work.repeated_chains_loop.body
   else ok (done out)
 
 /-- [rime_facts::work::repeated_chains]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 378:4-381:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 502:4-505:5 -/
 @[rust_loop]
 def work.repeated_chains_loop
   (chains : Slice work.Chain) (count : F64) (out : alloc.vec.Vec work.Chain)
@@ -1049,7 +1299,7 @@ def work.repeated_chains_loop
     (out, i)
 
 /-- [rime_facts::work::repeated_chains]:
-    Source: 'crates/rime-facts/src/work.rs', lines 375:0-383:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 499:0-507:1 -/
 def work.repeated_chains
   (chains : Slice work.Chain) (count : F64) :
   Result (alloc.vec.Vec work.Chain)
@@ -1059,7 +1309,7 @@ def work.repeated_chains
   work.repeated_chains_loop chains count out 0#usize
 
 /-- [rime_facts::work::{impl core::clone::Clone for rime_facts::work::Work}::clone]:
-    Source: 'crates/rime-facts/src/work.rs', lines 386:16-386:21
+    Source: 'crates/rime-facts/src/work.rs', lines 510:16-510:21
     Visibility: public -/
 def work.Work.Insts.CoreCloneClone.clone
   (self : work.Work) : Result work.Work := do
@@ -1128,7 +1378,7 @@ def work.Work.Insts.CoreCloneClone.clone
     }
 
 /-- [rime_facts::work::{impl core::default::Default for rime_facts::work::Work}::default]:
-    Source: 'crates/rime-facts/src/work.rs', lines 386:34-386:41
+    Source: 'crates/rime-facts/src/work.rs', lines 510:34-510:41
     Visibility: public -/
 def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
   let fl ← F64.Insts.CoreDefaultDefault.default
@@ -1168,7 +1418,7 @@ def work.Work.Insts.CoreDefaultDefault.default : Result work.Work := do
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::joined]:
-    Source: 'crates/rime-facts/src/work.rs', lines 420:4-452:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 544:4-576:5 -/
 def work.Work.joined
   (self : work.Work) (other : work.Work) (chains : alloc.vec.Vec work.Chain) :
   Result work.Work
@@ -1222,27 +1472,45 @@ def work.Work.joined
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::add_parallel]:
-    Source: 'crates/rime-facts/src/work.rs', lines 454:4-456:5
+    Source: 'crates/rime-facts/src/work.rs', lines 578:4-580:5
     Visibility: public -/
 def work.Work.add_parallel
-  (self : work.Work) (other : work.Work) : Result work.Work := do
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
   let s := alloc.vec.Vec.deref self.chains
   let s1 := alloc.vec.Vec.deref other.chains
-  let v ← work.parallel_chains s s1
-  work.Work.joined self other v
+  let r ← work.parallel_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let w ← work.Work.joined self other val
+    ok (core.result.Result.Ok w)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::then]:
-    Source: 'crates/rime-facts/src/work.rs', lines 458:4-460:5
+    Source: 'crates/rime-facts/src/work.rs', lines 582:4-584:5
     Visibility: public -/
 def work.Work.then
-  (self : work.Work) (other : work.Work) : Result work.Work := do
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
   let s := alloc.vec.Vec.deref self.chains
   let s1 := alloc.vec.Vec.deref other.chains
-  let v ← work.followed_chains s s1
-  work.Work.joined self other v
+  let r ← work.followed_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let w ← work.Work.joined self other val
+    ok (core.result.Result.Ok w)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::{rime_facts::work::Work}::repeated]:
-    Source: 'crates/rime-facts/src/work.rs', lines 462:4-494:5
+    Source: 'crates/rime-facts/src/work.rs', lines 586:4-618:5
     Visibility: public -/
 def work.Work.repeated
   (self : work.Work) (count : F64) : Result work.Work := do
@@ -1286,7 +1554,7 @@ def work.Work.repeated
     }
 
 /-- [rime_facts::work::{rime_facts::work::Work}::issued]:
-    Source: 'crates/rime-facts/src/work.rs', lines 496:4-505:5
+    Source: 'crates/rime-facts/src/work.rs', lines 620:4-629:5
     Visibility: public -/
 def work.Work.issued (self : work.Work) : Result F64 := do
   ok (IEEEFloat.sub (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
@@ -1294,10 +1562,255 @@ def work.Work.issued (self : work.Work) : Result F64 := do
     self.integer_operations) self.integer_multiply_adds) self.exponentials)
     self.shuffles) self.control) self.issue_excess)
 
+/-- [rime_facts::work::{rime_facts::work::Work}::with_scalar_field]:
+    Source: 'crates/rime-facts/src/work.rs', lines 631:4-664:5
+    Visibility: public -/
+def work.Work.with_scalar_field
+  (self : work.Work) (field : Str) (value : F64) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let out ← work.Work.Insts.CoreCloneClone.clone self
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq field (toStr "flops")
+  if b
+  then ok (core.result.Result.Ok { out with flops := value })
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq field (toStr "operations")
+    if b1
+    then ok (core.result.Result.Ok { out with operations := value })
+    else
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq field (toStr "exponentials")
+      if b2
+      then ok (core.result.Result.Ok { out with exponentials := value })
+      else
+        let b3 ← Str.Insts.CoreCmpPartialEqStr.eq field (toStr "conversions")
+        if b3
+        then ok (core.result.Result.Ok { out with conversions := value })
+        else
+          let b4 ←
+            Str.Insts.CoreCmpPartialEqStr.eq field (toStr "device_bytes")
+          if b4
+          then ok (core.result.Result.Ok { out with device_bytes := value })
+          else
+            let b5 ←
+              Str.Insts.CoreCmpPartialEqStr.eq field (toStr "l2_bytes")
+            if b5
+            then ok (core.result.Result.Ok { out with l2_bytes := value })
+            else
+              let b6 ←
+                Str.Insts.CoreCmpPartialEqStr.eq field (toStr "shared_bytes")
+              if b6
+              then
+                ok (core.result.Result.Ok { out with shared_bytes := value })
+              else
+                let b7 ←
+                  Str.Insts.CoreCmpPartialEqStr.eq field (toStr "tf32_flops")
+                if b7
+                then
+                  ok (core.result.Result.Ok { out with tf32_flops := value })
+                else
+                  let b8 ←
+                    Str.Insts.CoreCmpPartialEqStr.eq field (toStr "span")
+                  if b8
+                  then ok (core.result.Result.Ok { out with span := value })
+                  else
+                    let b9 ←
+                      Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                        "fp8_flops")
+                    if b9
+                    then
+                      ok (core.result.Result.Ok
+                        { out with fp8_flops := value })
+                    else
+                      let b10 ←
+                        Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                          "nvfp4_flops")
+                      if b10
+                      then
+                        ok (core.result.Result.Ok
+                          { out with nvfp4_flops := value })
+                      else
+                        let b11 ←
+                          Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                            "nvfp4_k96_flops")
+                        if b11
+                        then
+                          ok (core.result.Result.Ok
+                            { out with nvfp4_k96_flops := value })
+                        else
+                          let b12 ←
+                            Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                              "kernels")
+                          if b12
+                          then
+                            ok (core.result.Result.Ok
+                              { out with kernels := value })
+                          else
+                            let b13 ←
+                              Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                                "kept_bytes")
+                            if b13
+                            then
+                              ok (core.result.Result.Ok
+                                { out with kept_bytes := value })
+                            else
+                              let b14 ←
+                                Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                                  "integer_operations")
+                              if b14
+                              then
+                                ok (core.result.Result.Ok
+                                  { out with integer_operations := value })
+                              else
+                                let b15 ←
+                                  Str.Insts.CoreCmpPartialEqStr.eq field (toStr
+                                    "integer_multiply_adds")
+                                if b15
+                                then
+                                  ok (core.result.Result.Ok
+                                    { out with integer_multiply_adds := value })
+                                else
+                                  let b16 ←
+                                    Str.Insts.CoreCmpPartialEqStr.eq field
+                                      (toStr "unpriced_operations")
+                                  if b16
+                                  then
+                                    ok (core.result.Result.Ok
+                                      { out with unpriced_operations := value })
+                                  else
+                                    let b17 ←
+                                      Str.Insts.CoreCmpPartialEqStr.eq field
+                                        (toStr "fused_multiply_adds")
+                                    if b17
+                                    then
+                                      ok (core.result.Result.Ok
+                                        { out with fused_multiply_adds := value
+                                        })
+                                    else
+                                      let b18 ←
+                                        Str.Insts.CoreCmpPartialEqStr.eq field
+                                          (toStr "issue_excess")
+                                      if b18
+                                      then
+                                        ok (core.result.Result.Ok
+                                          { out with issue_excess := value })
+                                      else
+                                        let b19 ←
+                                          Str.Insts.CoreCmpPartialEqStr.eq
+                                            field (toStr "shuffles")
+                                        if b19
+                                        then
+                                          ok (core.result.Result.Ok
+                                            { out with shuffles := value })
+                                        else
+                                          let b20 ←
+                                            Str.Insts.CoreCmpPartialEqStr.eq
+                                              field (toStr "global_reductions")
+                                          if b20
+                                          then
+                                            ok (core.result.Result.Ok
+                                              {
+                                                out
+                                                  with
+                                                  global_reductions := value
+                                              })
+                                          else
+                                            let b21 ←
+                                              Str.Insts.CoreCmpPartialEqStr.eq
+                                                field (toStr
+                                                "partial_reductions")
+                                            if b21
+                                            then
+                                              ok (core.result.Result.Ok
+                                                {
+                                                  out
+                                                    with
+                                                    partial_reductions := value
+                                                })
+                                            else
+                                              let b22 ←
+                                                Str.Insts.CoreCmpPartialEqStr.eq
+                                                  field (toStr
+                                                  "whole_reductions")
+                                              if b22
+                                              then
+                                                ok (core.result.Result.Ok
+                                                  {
+                                                    out
+                                                      with
+                                                      whole_reductions := value
+                                                  })
+                                              else
+                                                let b23 ←
+                                                  Str.Insts.CoreCmpPartialEqStr.eq
+                                                    field (toStr
+                                                    "pair_reductions")
+                                                if b23
+                                                then
+                                                  ok (core.result.Result.Ok
+                                                    {
+                                                      out
+                                                        with
+                                                        pair_reductions :=
+                                                          value
+                                                    })
+                                                else
+                                                  let b24 ←
+                                                    Str.Insts.CoreCmpPartialEqStr.eq
+                                                      field (toStr
+                                                      "quad_reductions")
+                                                  if b24
+                                                  then
+                                                    ok (core.result.Result.Ok
+                                                      {
+                                                        out
+                                                          with
+                                                          quad_reductions :=
+                                                            value
+                                                      })
+                                                  else
+                                                    let b25 ←
+                                                      Str.Insts.CoreCmpPartialEqStr.eq
+                                                        field (toStr
+                                                        "bulk_reductions")
+                                                    if b25
+                                                    then
+                                                      ok (core.result.Result.Ok
+                                                        {
+                                                          out
+                                                            with
+                                                            bulk_reductions :=
+                                                              value
+                                                        })
+                                                    else
+                                                      let b26 ←
+                                                        Str.Insts.CoreCmpPartialEqStr.eq
+                                                          field (toStr
+                                                          "control")
+                                                      if b26
+                                                      then
+                                                        ok
+                                                          (core.result.Result.Ok
+                                                          {
+                                                            out
+                                                              with
+                                                              control := value
+                                                          })
+                                                      else
+                                                        let s ←
+                                                          alloc.string.ToString.Blanket.to_string
+                                                            Str.Insts.CoreFmtDisplay
+                                                            field
+                                                        ok
+                                                          (core.result.Result.Err
+                                                          (FactsError.UnknownWorkField
+                                                          s))
+
 /-- [rime_facts::work::{rime_facts::work::Work}::widened]:
-    Source: 'crates/rime-facts/src/work.rs', lines 544:4-573:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 668:4-699:5 -/
 def work.Work.widened
-  (self : work.Work) (other : work.Work) : Result work.Work := do
+  (self : work.Work) (other : work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
   let fl ← F64.Insts.Rime_factsWorkSettled.larger self.flops other.flops
   let fl1 ←
     F64.Insts.Rime_factsWorkSettled.larger self.operations other.operations
@@ -1361,7 +1874,82 @@ def work.Work.widened
     F64.Insts.Rime_factsWorkSettled.larger self.control other.control
   let s := alloc.vec.Vec.deref self.chains
   let s1 := alloc.vec.Vec.deref other.chains
-  let v ← work.parallel_chains s s1
+  let r ← work.parallel_chains s s1
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    ok (core.result.Result.Ok
+      {
+        self
+          with
+          flops := fl,
+          operations := fl1,
+          exponentials := fl2,
+          conversions := fl3,
+          device_bytes := fl4,
+          l2_bytes := fl5,
+          shared_bytes := fl6,
+          tf32_flops := fl7,
+          span := fl8,
+          fp8_flops := fl9,
+          nvfp4_flops := fl10,
+          nvfp4_k96_flops := fl11,
+          kernels := fl12,
+          kept_bytes := fl13,
+          integer_operations := fl14,
+          integer_multiply_adds := fl15,
+          unpriced_operations := fl16,
+          fused_multiply_adds := fl17,
+          shuffles := fl18,
+          global_reductions := fl19,
+          partial_reductions := fl20,
+          whole_reductions := fl21,
+          pair_reductions := fl22,
+          quad_reductions := fl23,
+          bulk_reductions := fl24,
+          control := fl25,
+          chains := val
+      })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Work (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::{rime_facts::work::Work}::scaled_per_program]:
+    Source: 'crates/rime-facts/src/work.rs', lines 702:4-735:5
+    Visibility: public -/
+def work.Work.scaled_per_program
+  (self : work.Work)
+  (programs : core.num.nonzero.NonZero Std.U64
+  core.num.niche_types.NonZeroU64Inner) :
+  Result work.Work
+  := do
+  let count ← work.ratio.Divisor.count programs
+  let fl ← work.ratio.Divisor.quotient count self.flops
+  let fl1 ← work.ratio.Divisor.quotient count self.operations
+  let fl2 ← work.ratio.Divisor.quotient count self.exponentials
+  let fl3 ← work.ratio.Divisor.quotient count self.conversions
+  let fl4 ← work.ratio.Divisor.quotient count self.device_bytes
+  let v ← alloc.vec.CloneVec.clone core.clone.CloneF64 self.device_reads
+  let fl5 ← work.ratio.Divisor.quotient count self.shared_bytes
+  let fl6 ← work.ratio.Divisor.quotient count self.tf32_flops
+  let fl7 ← work.ratio.Divisor.quotient count self.fp8_flops
+  let fl8 ← work.ratio.Divisor.quotient count self.nvfp4_flops
+  let fl9 ← work.ratio.Divisor.quotient count self.nvfp4_k96_flops
+  let fl10 ← work.ratio.Divisor.quotient count self.integer_operations
+  let fl11 ← work.ratio.Divisor.quotient count self.integer_multiply_adds
+  let fl12 ← work.ratio.Divisor.quotient count self.unpriced_operations
+  let fl13 ← work.ratio.Divisor.quotient count self.fused_multiply_adds
+  let fl14 ← work.ratio.Divisor.quotient count self.issue_excess
+  let fl15 ← work.ratio.Divisor.quotient count self.shuffles
+  let fl16 ← work.ratio.Divisor.quotient count self.global_reductions
+  let fl17 ← work.ratio.Divisor.quotient count self.partial_reductions
+  let fl18 ← work.ratio.Divisor.quotient count self.whole_reductions
+  let fl19 ← work.ratio.Divisor.quotient count self.pair_reductions
+  let fl20 ← work.ratio.Divisor.quotient count self.quad_reductions
+  let fl21 ← work.ratio.Divisor.quotient count self.bulk_reductions
+  let fl22 ← work.ratio.Divisor.quotient count self.control
+  let v1 ←
+    alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone self.chains
   ok
     {
       self
@@ -1371,99 +1959,73 @@ def work.Work.widened
         exponentials := fl2,
         conversions := fl3,
         device_bytes := fl4,
-        l2_bytes := fl5,
-        shared_bytes := fl6,
-        tf32_flops := fl7,
-        span := fl8,
-        fp8_flops := fl9,
-        nvfp4_flops := fl10,
-        nvfp4_k96_flops := fl11,
-        kernels := fl12,
-        kept_bytes := fl13,
-        integer_operations := fl14,
-        integer_multiply_adds := fl15,
-        unpriced_operations := fl16,
-        fused_multiply_adds := fl17,
-        shuffles := fl18,
-        global_reductions := fl19,
-        partial_reductions := fl20,
-        whole_reductions := fl21,
-        pair_reductions := fl22,
-        quad_reductions := fl23,
-        bulk_reductions := fl24,
-        control := fl25,
-        chains := v
-    }
-
-/-- [rime_facts::work::{rime_facts::work::Work}::scaled_per_program]:
-    Source: 'crates/rime-facts/src/work.rs', lines 575:4-607:5
-    Visibility: public -/
-def work.Work.scaled_per_program
-  (self : work.Work) (count : F64) : Result work.Work := do
-  let v ← alloc.vec.CloneVec.clone core.clone.CloneF64 self.device_reads
-  let v1 ←
-    alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone self.chains
-  ok
-    {
-      self
-        with
-        flops := (IEEEFloat.div self.flops count),
-        operations := (IEEEFloat.div self.operations count),
-        exponentials := (IEEEFloat.div self.exponentials count),
-        conversions := (IEEEFloat.div self.conversions count),
-        device_bytes := (IEEEFloat.div self.device_bytes count),
         device_reads := v,
-        shared_bytes := (IEEEFloat.div self.shared_bytes count),
-        tf32_flops := (IEEEFloat.div self.tf32_flops count),
-        fp8_flops := (IEEEFloat.div self.fp8_flops count),
-        nvfp4_flops := (IEEEFloat.div self.nvfp4_flops count),
-        nvfp4_k96_flops := (IEEEFloat.div self.nvfp4_k96_flops count),
+        shared_bytes := fl5,
+        tf32_flops := fl6,
+        fp8_flops := fl7,
+        nvfp4_flops := fl8,
+        nvfp4_k96_flops := fl9,
         kernels := (F64.ofBits 0#64),
-        integer_operations := (IEEEFloat.div self.integer_operations count),
-        integer_multiply_adds :=
-          (IEEEFloat.div self.integer_multiply_adds count),
-        unpriced_operations := (IEEEFloat.div self.unpriced_operations count),
-        fused_multiply_adds := (IEEEFloat.div self.fused_multiply_adds count),
-        issue_excess := (IEEEFloat.div self.issue_excess count),
-        shuffles := (IEEEFloat.div self.shuffles count),
-        global_reductions := (IEEEFloat.div self.global_reductions count),
-        partial_reductions := (IEEEFloat.div self.partial_reductions count),
-        whole_reductions := (IEEEFloat.div self.whole_reductions count),
-        pair_reductions := (IEEEFloat.div self.pair_reductions count),
-        quad_reductions := (IEEEFloat.div self.quad_reductions count),
-        bulk_reductions := (IEEEFloat.div self.bulk_reductions count),
-        control := (IEEEFloat.div self.control count),
+        integer_operations := fl10,
+        integer_multiply_adds := fl11,
+        unpriced_operations := fl12,
+        fused_multiply_adds := fl13,
+        issue_excess := fl14,
+        shuffles := fl15,
+        global_reductions := fl16,
+        partial_reductions := fl17,
+        whole_reductions := fl18,
+        pair_reductions := fl19,
+        quad_reductions := fl20,
+        bulk_reductions := fl21,
+        control := fl22,
         chains := v1
     }
 
 /-- [rime_facts::work::most_works]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 623:4-628:5
+    Source: 'crates/rime-facts/src/work.rs', lines 751:4-761:1
     Visibility: public -/
 @[rust_loop_body]
 def work.most_works_loop.body
   (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
   (next : Std.Usize) :
-  Result (ControlFlow (work.Work × F64 × Std.Usize) (work.Work × F64))
+  Result (ControlFlow (work.Work × F64 × Std.Usize) (core.result.Result
+    work.Work FactsError))
   := do
   let i := Slice.len works
   if next < i
   then
     let w ← Slice.index_usize works next
     let next1 ← next + 1#usize
-    let acc1 ← work.Work.widened acc w
-    let fl ← work.Work.issued w
-    let max_issued1 ← F64.Insts.Rime_factsWorkSettled.larger max_issued fl
-    ok (cont (acc1, max_issued1, next1))
-  else ok (done (acc, max_issued))
+    let r ← work.Work.widened acc w
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let fl ← work.Work.issued w
+      let max_issued1 ← F64.Insts.Rime_factsWorkSettled.larger max_issued fl
+      ok (cont (val, max_issued1, next1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          work.Work (core.convert.FromSame FactsError) residual
+      ok (done r1)
+  else
+    let v ← work.read_maxima works
+    let fl ← work.Work.issued { acc with device_reads := v }
+    let fl1 ←
+      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl max_issued)
+        (F64.ofBits 0#64)
+    ok (done (core.result.Result.Ok
+      { acc with device_reads := v, issue_excess := fl1 }))
 
 /-- [rime_facts::work::most_works]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 623:4-628:5
+    Source: 'crates/rime-facts/src/work.rs', lines 751:4-761:1
     Visibility: public -/
 @[rust_loop]
 def work.most_works_loop
   (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
   (next : Std.Usize) :
-  Result (work.Work × F64)
+  Result (core.result.Result work.Work FactsError)
   := do
   loop
     (fun (acc1, max_issued1, next1) => work.most_works_loop.body works acc1
@@ -1471,319 +2033,868 @@ def work.most_works_loop
     (acc, max_issued, next)
 
 /-- [rime_facts::work::most_works]:
-    Source: 'crates/rime-facts/src/work.rs', lines 610:0-633:1
+    Source: 'crates/rime-facts/src/work.rs', lines 738:0-761:1
     Visibility: public -/
-def work.most_works (works : Slice work.Work) : Result work.Work := do
+def work.most_works
+  (works : Slice work.Work) :
+  Result (core.result.Result work.Work FactsError)
+  := do
   let b ← core.slice.Slice.is_empty works
   if b
-  then work.Work.Insts.CoreDefaultDefault.default
+  then
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    ok (core.result.Result.Ok w)
   else
     let first ← Slice.index_usize works 0#usize
     let v ←
       alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone first.chains
     let w ← work.Work.Insts.CoreCloneClone.clone first
     let max_issued ← work.Work.issued first
-    let (acc, max_issued1) ←
-      work.most_works_loop works
-        {
-          w
-            with
-            device_reads := (alloc.vec.Vec.new F64),
-            issue_excess := (F64.ofBits 0#64),
-            chains := v
-        } max_issued 1#usize
-    let v1 ← work.read_maxima works
-    let fl ← work.Work.issued { acc with device_reads := v1 }
-    let fl1 ←
-      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl max_issued1)
-        (F64.ofBits 0#64)
-    ok { acc with device_reads := v1, issue_excess := fl1 }
+    work.most_works_loop works
+      {
+        w
+          with
+          device_reads := (alloc.vec.Vec.new F64),
+          issue_excess := (F64.ofBits 0#64),
+          chains := v
+      } max_issued 1#usize
 
-/-- [rime_facts::work::nonzero_or]:
-    Source: 'crates/rime-facts/src/work.rs', lines 680:0-685:1 -/
-def work.nonzero_or
-  (opt : Option F64) (fallback : Option F64) : Result (Option F64) := do
-  match opt with
-  | none => ok fallback
-  | some v => if v != (F64.ofBits 0#64)
-              then ok opt
-              else ok fallback
+/-- [rime_facts::work::multiplied]:
+    Source: 'crates/rime-facts/src/work.rs', lines 763:0-772:1
+    Visibility: public -/
+def work.multiplied
+  (field : Str) (flops : F64) :
+  Result (core.result.Result work.Work FactsError)
+  := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq field (toStr "operations")
+  if b
+  then
+    let fl ← Division.quot flops (F64.ofBits 4611686018427387904#64)
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    ok (core.result.Result.Ok
+      { w with operations := fl, fused_multiply_adds := fl })
+  else
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    work.Work.with_scalar_field w field flops
+
+/-- [rime_facts::work::nvfp4_product]:
+    Source: 'crates/rime-facts/src/work.rs', lines 776:0-783:1
+    Visibility: public -/
+def work.nvfp4_product
+  (rows_columns : Std.I64) (depth : Std.I64) (wide : Bool) :
+  Result work.Work
+  := do
+  let extended ←
+    if wide
+    then do
+         let i ← depth / 256#i64
+         i * 192#i64
+    else ok 0#i64
+  let i ← lift (IScalar.cast .I128 rows_columns)
+  let i1 ← depth - extended
+  let i2 ← lift (IScalar.cast .I128 i1)
+  let i3 ← i * i2
+  let fl ← lift (IEEEFloat.ofIScalar binary64 i3)
+  let i4 ← lift (IScalar.cast .I128 rows_columns)
+  let i5 ← lift (IScalar.cast .I128 extended)
+  let i6 ← i4 * i5
+  let fl1 ← lift (IEEEFloat.ofIScalar binary64 i6)
+  let w ← work.Work.Insts.CoreDefaultDefault.default
+  ok
+    {
+      w
+        with
+        nvfp4_flops := (IEEEFloat.mul (F64.ofBits 4611686018427387904#64) fl),
+        nvfp4_k96_flops :=
+          (IEEEFloat.mul (F64.ofBits 4611686018427387904#64) fl1)
+    }
+
+/-- [rime_facts::work::stated]:
+    Source: 'crates/rime-facts/src/work.rs', lines 811:0-819:1 -/
+def work.stated
+  (rate : Str) (value : Option F64) :
+  Result (core.result.Result (Option work.ratio.Rate) FactsError)
+  := do
+  match value with
+  | none => ok (core.result.Result.Ok none)
+  | some v =>
+    let o ← work.ratio.Rate.new v
+    match o with
+    | none => ok (core.result.Result.Err (FactsError.InvalidRate rate))
+    | some _ => ok (core.result.Result.Ok o)
 
 /-- [rime_facts::work::per_second]:
-    Source: 'crates/rime-facts/src/work.rs', lines 688:0-693:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 824:0-836:1 -/
 def work.per_second
-  (per_clock : Option F64) (each : Option F64) : Result (Option F64) := do
-  match per_clock with
-  | none => ok none
-  | some p =>
-    match each with
-    | none => ok none
-    | some e => ok (some (IEEEFloat.mul p e))
+  (rate : Str) (per_clock : Option F64) (each : Option work.ratio.Rate) :
+  Result (core.result.Result (Option work.ratio.Rate) FactsError)
+  := do
+  let r ← work.stated rate per_clock
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match val with
+    | none => ok (core.result.Result.Ok none)
+    | some p =>
+      match each with
+      | none => ok (core.result.Result.Ok none)
+      | some e =>
+        let o ← work.ratio.Rate.times p e
+        match o with
+        | none =>
+          ok (core.result.Result.Err (FactsError.UnrepresentableRate rate))
+        | some _ => ok (core.result.Result.Ok o)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
 
 /-- [rime_facts::work::residual]:
-    Source: 'crates/rime-facts/src/work.rs', lines 696:0-701:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 841:0-863:1 -/
 def work.residual
-  (slower : Option F64) (fast : F64) (each : Option F64) :
-  Result (Option F64)
+  (rate : Str) (slower : Option work.ratio.Rate)
+  (fast : Option work.ratio.Rate) :
+  Result (core.result.Result (Option work.ratio.Rate) FactsError)
   := do
   match slower with
-  | none => ok none
+  | none => ok (core.result.Result.Ok none)
   | some s =>
-    if s != (F64.ofBits 0#64)
-    then
-      if s < fast
-      then
-        work.per_second (some (IEEEFloat.div
-          (F64.ofBits 4607182418800017408#64) (IEEEFloat.sub (IEEEFloat.div
-          (F64.ofBits 4607182418800017408#64) s) (IEEEFloat.div
-          (F64.ofBits 4607182418800017408#64) fast)))) each
-      else ok none
-    else ok none
+    match fast with
+    | none => ok (core.result.Result.Ok none)
+    | some f =>
+      let fl ← work.ratio.Rate.get s
+      let fl1 ← work.ratio.Rate.get f
+      if fl >= fl1
+      then ok (core.result.Result.Ok none)
+      else
+        let b ← lift (core.f64.is_infinite fl1)
+        if b
+        then ok (core.result.Result.Ok slower)
+        else
+          let d ← work.ratio.Divisor.Insts.CoreConvertFromRate.from f
+          let slack ← work.ratio.Divisor.quotient d (IEEEFloat.sub fl1 fl)
+          let o ← work.ratio.Divisor.new slack
+          match o with
+          | none =>
+            ok (core.result.Result.Err (FactsError.UnrepresentableRate rate))
+          | some slack1 =>
+            let fl2 ← work.ratio.Divisor.quotient slack1 fl
+            let o1 ← work.ratio.Rate.new fl2
+            match o1 with
+            | none =>
+              ok (core.result.Result.Err (FactsError.UnrepresentableRate rate))
+            | some r =>
+              let fl3 ← work.ratio.Rate.get r
+              let b1 ← lift (core.f64.is_finite fl3)
+              if b1
+              then ok (core.result.Result.Ok o1)
+              else
+                ok (core.result.Result.Err (FactsError.UnrepresentableRate
+                  rate))
 
-/-- [rime_facts::work::rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 703:0-806:1
-    Visibility: public -/
-def work.rates
-  (target : catalog.TargetSpec) (device : Bool) : Result work.Rates := do
-  let clock ← catalog.TargetSpec.loaded_clock_hz target
-  let (target1, each) ←
+/-- [rime_facts::work::clocks_each]:
+    Source: 'crates/rime-facts/src/work.rs', lines 867:0-879:1 -/
+def work.clocks_each
+  (target : catalog.TargetSpec) (device : Bool) :
+  Result (core.result.Result (Option work.ratio.Rate) FactsError)
+  := do
+  let o ← catalog.TargetSpec.loaded_clock_hz target
+  let r ← work.stated (toStr "clock") o
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
     if device
     then
-      do
-      let o ←
-        match clock with
-        | none => ok none
-        | some c =>
-          match target.multiprocessors with
-          | none => ok none
-          | some m =>
-            if c != (F64.ofBits 0#64)
-            then
-              do
-              let i ←
-                core.num.nonzero.NonZero.get
-                  U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner m
-              let fl ← F64.Insts.CoreConvertFromU32.from i
-              ok (some (IEEEFloat.mul c fl))
-            else ok none
-      ok (target, o)
-    else ok (target, clock)
-  let arch ← catalog.TargetSpec.architecture target1
-  let is_tpu ← catalog.TargetSpec.is_tpu target1
-  let o ← catalog.TargetSpec.tensor_rate target1 (toStr "16bit")
-  let tensor ← work.per_second o each
-  let o1 ← catalog.TargetSpec.tensor_rate target1 (toStr "8bit")
-  let eight ← work.per_second o1 each
-  let (tensor1, eight1) ←
+      match val with
+      | none => ok (core.result.Result.Ok none)
+      | some c =>
+        match target.multiprocessors with
+        | none => ok (core.result.Result.Ok none)
+        | some m =>
+          let r1 ← work.ratio.Rate.count m
+          let o1 ← work.ratio.Rate.times c r1
+          match o1 with
+          | none =>
+            ok (core.result.Result.Err (FactsError.UnrepresentableRate (toStr
+              "device clock")))
+          | some _ => ok (core.result.Result.Ok o1)
+    else ok (core.result.Result.Ok val)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Option work.ratio.Rate) (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::tensor_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 883:0-896:1 -/
+def work.tensor_rates
+  (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
+  :
+  Result (core.result.Result ((Option work.ratio.Rate) × (Option
+    work.ratio.Rate)) FactsError)
+  := do
+  let o ← catalog.TargetSpec.tensor_rate target (toStr "16bit")
+  let r ← work.per_second (toStr "tensor") o each
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o1 ← catalog.TargetSpec.tensor_rate target (toStr "8bit")
+    let r1 ← work.per_second (toStr "eight-bit tensor") o1 each
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      if device
+      then
+        let o2 ← catalog.TargetSpec.bf16_peak target
+        let r2 ← work.stated (toStr "bf16 peak") o2
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let tensor ← core.option.Option.or val val2
+          let o3 ← catalog.TargetSpec.fp8_peak target
+          let r3 ← work.stated (toStr "fp8 peak") o3
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val3 =>
+            let eight ← core.option.Option.or val1 val3
+            let o4 ← core.option.Option.or eight tensor
+            ok (core.result.Result.Ok (tensor, o4))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ((Option work.ratio.Rate) × (Option work.ratio.Rate))
+            (core.convert.FromSame FactsError) residual
+      else
+        let o2 ← core.option.Option.or val1 val
+        ok (core.result.Result.Ok (val, o2))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        ((Option work.ratio.Rate) × (Option work.ratio.Rate))
+        (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      ((Option work.ratio.Rate) × (Option work.ratio.Rate))
+      (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::narrow_tensor_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 899:0-908:1 -/
+def work.narrow_tensor_rates
+  (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
+  Result (core.result.Result ((Option work.ratio.Rate) × (Option
+    work.ratio.Rate) × (Option work.ratio.Rate)) FactsError)
+  := do
+  let o ← catalog.TargetSpec.tensor_rate target (toStr "tf32")
+  let r ← work.per_second (toStr "tf32 tensor") o each
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o1 ← catalog.TargetSpec.tensor_rate target (toStr "nvfp4")
+    let r1 ← work.per_second (toStr "nvfp4 tensor") o1 each
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let o2 ← catalog.TargetSpec.tensor_rate target (toStr "nvfp4_k96")
+      let r2 ← work.per_second (toStr "nvfp4 k96 tensor") o2 each
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        ok (core.result.Result.Ok (val, val1, val2))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+        work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+      work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::memory_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 913:0-942:1 -/
+def work.memory_rates
+  (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
+  :
+  Result (core.result.Result ((Option work.ratio.Rate) × (Option
+    work.ratio.Rate) × (Option work.ratio.Rate) × (Option work.ratio.Rate))
+    FactsError)
+  := do
+  let is_tpu ← catalog.TargetSpec.is_tpu target
+  let r ← work.stated (toStr "vmem") target.vmem_rate
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
     if device
     then
-      do
-      let o2 ← catalog.TargetSpec.bf16_peak target1
-      let tensor2 ← core.option.Option.or tensor o2
-      let o3 ← catalog.TargetSpec.fp8_peak target1
-      let eight2 ← core.option.Option.or eight o3
-      ok (tensor2, eight2)
-    else ok (tensor, eight)
-  let eight2 ← work.nonzero_or eight1 tensor1
-  let (target2, kept) ←
-    if device
-    then
-      if is_tpu
-      then ok (target1, target1.vmem_rate)
-      else do
-           let fl ← core.f64.F64.INFINITY
-           ok (target1, some fl)
-    else do
-         let fl ← core.f64.F64.INFINITY
-         ok (target1, some fl)
-  let (target3, held, staged) ←
-    if is_tpu
-    then ok (target2, arch.multiprocessor, target2.vmem_rate)
+      let o ← catalog.TargetSpec.memory_rate target
+      let r1 ← work.stated (toStr "memory") o
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        if is_tpu
+        then
+          let r2 ← work.ratio.Rate.UNLIMITED
+          ok (core.result.Result.Ok (val, some r2, val1, val1))
+        else
+          let o1 ← catalog.TargetSpec.l2_rate target
+          let r2 ← work.stated (toStr "l2") o1
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r3 ← work.ratio.Rate.UNLIMITED
+            let r4 ← lift (core.option.Option.unwrap_or val2 r3)
+            ok (core.result.Result.Ok (some r3, some r3, val1, some r4))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+          FactsError) residual
     else
-      do
-      let (o2, o3) ←
-        match arch.multiprocessor with
-        | none => ok (none, none)
+      if is_tpu
+      then
+        let r1 ← work.ratio.Rate.UNLIMITED
+        ok (core.result.Result.Ok (some r1, val, some r1, some r1))
+      else
+        let a ← catalog.TargetSpec.architecture target
+        match a.multiprocessor with
+        | none =>
+          let r1 ← work.ratio.Rate.UNLIMITED
+          ok (core.result.Result.Ok (some r1, none, some r1, some r1))
         | some h =>
-          do
           let fl ←
             lift (IEEEFloat.ofIScalar binary64 h.shared_bytes_per_clock)
-          let staged1 ← work.per_second (some fl) each
-          ok (arch.multiprocessor, staged1)
-      ok (target2, o2, o3)
+          let r1 ← work.per_second (toStr "shared") (some fl) each
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r2 ← work.ratio.Rate.UNLIMITED
+            ok (core.result.Result.Ok (some r2, val1, some r2, some r2))
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+      work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+      FactsError) residual
+
+/-- [rime_facts::work::per_second_of]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1057:0-1069:1 -/
+def work.per_second_of
+  (rate : Str) (per_clock : Option work.ratio.Rate)
+  (each : Option work.ratio.Rate) :
+  Result (core.result.Result (Option work.ratio.Rate) FactsError)
+  := do
+  match per_clock with
+  | none => ok (core.result.Result.Ok none)
+  | some p =>
+    match each with
+    | none => ok (core.result.Result.Ok none)
+    | some e =>
+      let o ← work.ratio.Rate.times p e
+      match o with
+      | none =>
+        ok (core.result.Result.Err (FactsError.UnrepresentableRate rate))
+      | some _ => ok (core.result.Result.Ok o)
+
+/-- [rime_facts::work::reduction_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 946:0-971:1 -/
+def work.reduction_rates
+  (target : catalog.TargetSpec) (each : Option work.ratio.Rate) :
+  Result (core.result.Result ((Option work.ratio.Rate) × work.ratio.Rate ×
+    work.ratio.Rate × (Option work.ratio.Rate) × (Option work.ratio.Rate))
+    FactsError)
+  := do
+  let a ← catalog.TargetSpec.architecture target
+  let r ←
+    work.stated (toStr "global reduction requests")
+      a.rates.global_reduction_requests_per_clock
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ←
+      work.stated (toStr "whole reduction requests")
+        a.rates.whole_reduction_requests_per_clock
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let fast ←
+        match val with
+        | none => match val1 with
+                  | none => ok none
+                  | some _ => ok val1
+        | some h =>
+          do
+          let r2 ←
+            match val1 with
+            | none => ok h
+            | some w =>
+              do
+              let fl ← work.ratio.Rate.get h
+              let fl1 ← work.ratio.Rate.get w
+              if fl < fl1
+              then ok w
+              else ok h
+          ok (some r2)
+      let r2 ← work.residual (toStr "partial reductions") val fast
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let r3 ← work.residual (toStr "whole reductions") val1 fast
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let r4 ← work.per_second_of (toStr "reductions") fast each
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            let r5 ←
+              work.per_second_of (toStr "partial reductions") val2 each
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let r6 ← work.ratio.Rate.UNLIMITED
+              let r7 ← lift (core.option.Option.unwrap_or val5 r6)
+              let r8 ←
+                work.per_second_of (toStr "whole reductions") val3 each
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r8
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val6 =>
+                let r9 ← lift (core.option.Option.unwrap_or val6 r6)
+                let r10 ←
+                  work.per_second (toStr "pair reduction requests")
+                    a.rates.pair_reduction_requests_per_clock each
+                let cf7 ← core.result.Result.Insts.CoreOpsTry.branch r10
+                match cf7 with
+                | core.ops.control_flow.ControlFlow.Continue val7 =>
+                  let r11 ←
+                    work.per_second (toStr "bulk reductions")
+                      a.rates.l2_reduction_bytes_per_clock each
+                  let cf8 ← core.result.Result.Insts.CoreOpsTry.branch r11
+                  match cf8 with
+                  | core.ops.control_flow.ControlFlow.Continue val8 =>
+                    ok (core.result.Result.Ok (val4, r7, r9, val7, val8))
+                  | core.ops.control_flow.ControlFlow.Break residual =>
+                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                      ((Option work.ratio.Rate) × work.ratio.Rate ×
+                      work.ratio.Rate × (Option work.ratio.Rate) × (Option
+                      work.ratio.Rate)) (core.convert.FromSame FactsError)
+                      residual
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    ((Option work.ratio.Rate) × work.ratio.Rate ×
+                    work.ratio.Rate × (Option work.ratio.Rate) × (Option
+                    work.ratio.Rate)) (core.convert.FromSame FactsError)
+                    residual
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  ((Option work.ratio.Rate) × work.ratio.Rate ×
+                  work.ratio.Rate × (Option work.ratio.Rate) × (Option
+                  work.ratio.Rate)) (core.convert.FromSame FactsError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate
+                × (Option work.ratio.Rate) × (Option work.ratio.Rate))
+                (core.convert.FromSame FactsError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate
+              × (Option work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
+            (Option work.ratio.Rate) × (Option work.ratio.Rate))
+            (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
+          (Option work.ratio.Rate) × (Option work.ratio.Rate))
+          (core.convert.FromSame FactsError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
+        (Option work.ratio.Rate) × (Option work.ratio.Rate))
+        (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      ((Option work.ratio.Rate) × work.ratio.Rate × work.ratio.Rate ×
+      (Option work.ratio.Rate) × (Option work.ratio.Rate))
+      (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::vector_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 976:0-1019:1 -/
+def work.vector_rates
+  (target : catalog.TargetSpec) (device : Bool) (each : Option work.ratio.Rate)
+  :
+  Result (core.result.Result ((Option work.ratio.Rate) × (Option
+    work.ratio.Rate) × (Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+    (Option work.ratio.Rate) × (Option work.ratio.Rate)) FactsError)
+  := do
+  let arch ← catalog.TargetSpec.architecture target
   let lanes ←
     match arch.rates.vector_per_clock with
     | none => ok none
     | some v =>
       do
       let fl ←
-        match held with
+        match arch.multiprocessor with
         | none => ok v
-        | some _ => ok (IEEEFloat.div v (F64.ofBits 4611686018427387904#64))
+        | some _ => Division.quot v (F64.ofBits 4611686018427387904#64)
       ok (some fl)
-  let fl ←
-    lift (core.option.Option.unwrap_or
-      arch.rates.global_reduction_requests_per_clock (F64.ofBits 0#64))
-  let fl1 ←
-    lift (core.option.Option.unwrap_or
-      arch.rates.whole_reduction_requests_per_clock (F64.ofBits 0#64))
-  let fast ← F64.Insts.Rime_factsWorkSettled.larger fl fl1
-  let «partial» ←
-    work.residual arch.rates.global_reduction_requests_per_clock fast each
-  let filled ←
-    work.residual arch.rates.whole_reduction_requests_per_clock fast each
-  let issue ←
-    match held with
-    | none => do
-              let fl2 ← core.f64.F64.INFINITY
-              ok (some fl2)
-    | some h =>
-      if device
-      then do
-           let fl2 ← core.f64.F64.INFINITY
-           ok (some fl2)
-      else
-        do
-        let fl2 ← lift (IEEEFloat.ofIScalar binary64 h.issue_per_clock)
-        work.per_second (some fl2) each
-  let l2 ←
+  match arch.multiprocessor with
+  | none =>
+    let r ← work.ratio.Rate.UNLIMITED
+    let r1 ←
+      work.per_second (toStr "vector") arch.rates.vector_per_clock each
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let r2 ← work.per_second (toStr "vector") lanes each
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        let r3 ←
+          work.per_second (toStr "exponentials")
+            arch.rates.exponentials_per_clock each
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val2 =>
+          let r4 ←
+            work.per_second (toStr "integer") arch.rates.integer_per_clock each
+          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf3 with
+          | core.ops.control_flow.ControlFlow.Continue val3 =>
+            let r5 ←
+              work.per_second (toStr "integer multiply-adds")
+                arch.rates.integer_multiply_adds_per_clock each
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue val4 =>
+              ok (core.result.Result.Ok (val1, val2, val3, val4, some r, val))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+                work.ratio.Rate) × (Option work.ratio.Rate))
+                (core.convert.FromSame FactsError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate))
+            (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+          FactsError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+        work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+        work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+        FactsError) residual
+  | some h =>
     if device
     then
-      if is_tpu
-      then catalog.TargetSpec.memory_rate target3
-      else
-        do
-        let o2 ← catalog.TargetSpec.l2_rate target3
-        let fl2 ←
-          match o2 with
-          | none => core.f64.F64.INFINITY
-          | some v =>
-            if v != (F64.ofBits 0#64)
-            then ok v
-            else core.f64.F64.INFINITY
-        ok (some fl2)
-    else do
-         let fl2 ← core.f64.F64.INFINITY
-         ok (some fl2)
-  let o2 ← catalog.TargetSpec.tensor_rate target3 (toStr "tf32")
-  let o3 ← work.per_second o2 each
-  let o4 ← catalog.TargetSpec.tensor_rate target3 (toStr "nvfp4")
-  let o5 ← work.per_second o4 each
-  let o6 ← catalog.TargetSpec.tensor_rate target3 (toStr "nvfp4_k96")
-  let o7 ← work.per_second o6 each
-  let o8 ← work.per_second lanes each
-  let o9 ← work.per_second arch.rates.exponentials_per_clock each
-  let o10 ←
-    if device
-    then do
-         let fl2 ← core.f64.F64.INFINITY
-         ok (some fl2)
-    else ok staged
-  let o11 ← work.per_second arch.rates.integer_per_clock each
-  let o12 ← work.per_second arch.rates.integer_multiply_adds_per_clock each
-  let o13 ←
-    if device
-    then catalog.TargetSpec.memory_rate target3
-    else do
-         let fl2 ← core.f64.F64.INFINITY
-         ok (some fl2)
-  let o14 ← if fast != (F64.ofBits 0#64)
-              then ok (some fast)
-              else ok none
-  let o15 ← work.per_second o14 each
-  let fl2 ←
-    match «partial» with
-    | none => core.f64.F64.INFINITY
-    | some v => if v != (F64.ofBits 0#64)
-                then ok v
-                else core.f64.F64.INFINITY
-  let fl3 ←
-    match filled with
-    | none => core.f64.F64.INFINITY
-    | some v => if v != (F64.ofBits 0#64)
-                then ok v
-                else core.f64.F64.INFINITY
-  let o16 ← work.per_second arch.rates.pair_reduction_requests_per_clock each
-  let o17 ← work.per_second arch.rates.l2_reduction_bytes_per_clock each
-  let b := core.option.Option.is_none held
-  if b
-  then
-    let o18 ← work.per_second arch.rates.vector_per_clock each
-    ok
-      {
-        tensor := tensor1,
-        tf32 := o3,
-        eight := eight2,
-        nvfp4 := o5,
-        nvfp4_k96 := o7,
-        cuda := o8,
-        special := o9,
-        shared := o10,
-        kept,
-        integer := o11,
-        multiply_adds := o12,
-        device := o13,
-        l2,
-        reductions := o15,
-        partial_reductions := fl2,
-        whole_reductions := fl3,
-        pair_reductions := o16,
-        bulk_reductions := o17,
-        issue,
-        fused := o18
-      }
-  else
-    let fl4 ← core.f64.F64.INFINITY
-    ok
-      {
-        tensor := tensor1,
-        tf32 := o3,
-        eight := eight2,
-        nvfp4 := o5,
-        nvfp4_k96 := o7,
-        cuda := o8,
-        special := o9,
-        shared := o10,
-        kept,
-        integer := o11,
-        multiply_adds := o12,
-        device := o13,
-        l2,
-        reductions := o15,
-        partial_reductions := fl2,
-        whole_reductions := fl3,
-        pair_reductions := o16,
-        bulk_reductions := o17,
-        issue,
-        fused := (some fl4)
-      }
+      let r ← work.ratio.Rate.UNLIMITED
+      let r1 ← work.per_second (toStr "vector") lanes each
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r2 ←
+          work.per_second (toStr "exponentials")
+            arch.rates.exponentials_per_clock each
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r3 ←
+            work.per_second (toStr "integer") arch.rates.integer_per_clock each
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r4 ←
+              work.per_second (toStr "integer multiply-adds")
+                arch.rates.integer_multiply_adds_per_clock each
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              ok (core.result.Result.Ok (val, val1, val2, val3, some r, some
+                r))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+                work.ratio.Rate) × (Option work.ratio.Rate))
+                (core.convert.FromSame FactsError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate))
+            (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+          FactsError) residual
+    else
+      let fl ← lift (IEEEFloat.ofIScalar binary64 h.issue_per_clock)
+      let r ← work.per_second (toStr "issue") (some fl) each
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let r1 ← work.ratio.Rate.UNLIMITED
+        let r2 ← work.per_second (toStr "vector") lanes each
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          let r3 ←
+            work.per_second (toStr "exponentials")
+              arch.rates.exponentials_per_clock each
+          let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r3
+          match cf2 with
+          | core.ops.control_flow.ControlFlow.Continue val2 =>
+            let r4 ←
+              work.per_second (toStr "integer") arch.rates.integer_per_clock
+                each
+            let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf3 with
+            | core.ops.control_flow.ControlFlow.Continue val3 =>
+              let r5 ←
+                work.per_second (toStr "integer multiply-adds")
+                  arch.rates.integer_multiply_adds_per_clock each
+              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r5
+              match cf4 with
+              | core.ops.control_flow.ControlFlow.Continue val4 =>
+                ok (core.result.Result.Ok (val1, val2, val3, val4, val, some
+                  r1))
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+                  (Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+                  (Option work.ratio.Rate) × (Option work.ratio.Rate))
+                  (core.convert.FromSame FactsError) residual
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                ((Option work.ratio.Rate) × (Option work.ratio.Rate) ×
+                (Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+                work.ratio.Rate) × (Option work.ratio.Rate))
+                (core.convert.FromSame FactsError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+              work.ratio.Rate) × (Option work.ratio.Rate))
+              (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+            work.ratio.Rate) × (Option work.ratio.Rate))
+            (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          ((Option work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate) × (Option
+          work.ratio.Rate) × (Option work.ratio.Rate)) (core.convert.FromSame
+          FactsError) residual
 
-/-- [rime_facts::work::core_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 808:0-821:1
+/-- [rime_facts::work::derived_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1024:0-1054:1 -/
+def work.derived_rates
+  (target : catalog.TargetSpec) (device : Bool) :
+  Result (core.result.Result work.Rates FactsError)
+  := do
+  let r ← work.clocks_each target device
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← work.tensor_rates target device val
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (tensor, eight) := val1
+      let r2 ← work.narrow_tensor_rates target val
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (tf32, nvfp4, nvfp4_k96) := val2
+        let r3 ← work.memory_rates target device val
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let (kept, shared, device_rate, l2) := val3
+          let r4 ← work.reduction_rates target val
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            let (reductions, partial_reductions, whole_reductions,
+              pair_reductions, bulk_reductions) :=
+              val4
+            let r5 ← work.vector_rates target device val
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let (cuda, special, integer, multiply_adds, issue, fused) := val5
+              ok (core.result.Result.Ok
+                {
+                  tensor,
+                  tf32,
+                  eight,
+                  nvfp4,
+                  nvfp4_k96,
+                  cuda,
+                  special,
+                  shared,
+                  kept,
+                  integer,
+                  multiply_adds,
+                  device := device_rate,
+                  l2,
+                  reductions,
+                  partial_reductions,
+                  whole_reductions,
+                  pair_reductions,
+                  bulk_reductions,
+                  issue,
+                  fused
+                })
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                work.Rates (core.convert.FromSame FactsError) residual
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              work.Rates (core.convert.FromSame FactsError) residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            work.Rates (core.convert.FromSame FactsError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          work.Rates (core.convert.FromSame FactsError) residual
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        work.Rates (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.Rates (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::{rime_facts::work::PricedTarget}::new]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1110:5
     Visibility: public -/
-def work.core_rates (target : catalog.TargetSpec) : Result work.Rates := do
-  let «at» ← work.rates target false
-  let b ← catalog.TargetSpec.is_tpu target
-  if b
-  then
-    let r ← work.rates target true
-    match r.device with
-    | none => ok «at»
-    | some whole =>
-      let sms ←
-        match target.multiprocessors with
-        | none => ok (F64.ofBits 4607182418800017408#64)
-        | some m =>
-          do
-          let i ←
-            core.num.nonzero.NonZero.get
-              U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner m
-          F64.Insts.CoreConvertFromU32.from i
-      ok { «at» with device := (some (IEEEFloat.div whole sms)) }
-  else ok «at»
+def work.PricedTarget.new
+  (spec : catalog.TargetSpec) :
+  Result (core.result.Result work.PricedTarget FactsError)
+  := do
+  let r ← work.derived_rates spec false
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let r1 ← work.derived_rates spec true
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let b ← catalog.TargetSpec.is_tpu spec
+      if b
+      then
+        match val1.device with
+        | none =>
+          ok (core.result.Result.Ok
+            { spec, multiprocessor := val, device := val1, core := val })
+        | some whole =>
+          match spec.multiprocessors with
+          | none =>
+            ok (core.result.Result.Ok
+              {
+                spec,
+                multiprocessor := val,
+                device := val1,
+                core := { val with device := val1.device }
+              })
+          | some m =>
+            let o ← work.ratio.Rate.shared whole m
+            match o with
+            | none =>
+              ok (core.result.Result.Err (FactsError.UnrepresentableRate (toStr
+                "core memory")))
+            | some _ =>
+              ok (core.result.Result.Ok
+                {
+                  spec,
+                  multiprocessor := val,
+                  device := val1,
+                  core := { val with device := o }
+                })
+      else
+        ok (core.result.Result.Ok
+          { spec, multiprocessor := val, device := val1, core := val })
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        work.PricedTarget (core.convert.FromSame FactsError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      work.PricedTarget (core.convert.FromSame FactsError) residual
+
+/-- [rime_facts::work::{rime_facts::work::PricedTarget}::spec]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1112:4-1114:5
+    Visibility: public -/
+def work.PricedTarget.impl.spec
+  (self : work.PricedTarget) : Result catalog.TargetSpec := do
+  ok self.spec
+
+/-- [rime_facts::work::{rime_facts::work::PricedTarget}::rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1117:4-1123:5
+    Visibility: public -/
+def work.PricedTarget.rates
+  (self : work.PricedTarget) (device : Bool) : Result work.Rates := do
+  if device
+  then ok self.device
+  else ok self.multiprocessor
+
+/-- [rime_facts::work::{rime_facts::work::PricedTarget}::core_rates]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1127:4-1129:5
+    Visibility: public -/
+def work.PricedTarget.core_rates
+  (self : work.PricedTarget) : Result work.Rates := do
+  ok self.core
+
+/-- [rime_facts::work::{rime_facts::work::UnitSeconds}::as_array]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1147:4-1159:5
+    Visibility: public -/
+def work.UnitSeconds.as_array
+  (self : work.UnitSeconds) : Result (Array F64 9#usize) := do
+  ok
+    (Array.make 9#usize [
+      self.tensor, self.cuda, self.special, self.on_chip, self.device,
+      self.integer, self.reductions, self.issue, self.unpriced
+      ])
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::sum]:
-    Source: 'crates/rime-facts/src/work.rs', lines 853:4-863:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1162:4-1172:5
     Visibility: public -/
 def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
   ok (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
@@ -1792,7 +2903,7 @@ def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
     self.issue) self.unpriced)
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::max_unit]:
-    Source: 'crates/rime-facts/src/work.rs', lines 866:4-877:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1175:4-1186:5
     Visibility: public -/
 def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   let fl ← core.f64.F64.NEG_INFINITY
@@ -1807,11 +2918,11 @@ def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   F64.Insts.Rime_factsWorkSettled.larger fl8 self.unpriced
 
 /-- [rime_facts::work::price_group]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 883:4-897:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1192:4-1206:5 -/
 @[rust_loop_body]
 def work.price_group_loop.body
-  (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64)
-  (sum : F64) (i : Std.Usize) :
+  (items : Slice (F64 × (Option work.ratio.Rate)))
+  (unpriced_out : alloc.vec.Vec F64) (sum : F64) (i : Std.Usize) :
   Result (ControlFlow ((alloc.vec.Vec F64) × F64 × Std.Usize) (F64 ×
     (alloc.vec.Vec F64)))
   := do
@@ -1831,7 +2942,10 @@ def work.price_group_loop.body
         do
         let sum2 ←
           if amount != (F64.ofBits 0#64)
-          then ok (IEEEFloat.add sum (IEEEFloat.div amount ps))
+          then
+            do
+            let fl ← work.ratio.Rate.per ps amount
+            ok (IEEEFloat.add sum fl)
           else ok sum
         let unpriced_out2 ← alloc.vec.Vec.push unpriced_out (F64.ofBits 0#64)
         ok (unpriced_out2, sum2)
@@ -1840,11 +2954,11 @@ def work.price_group_loop.body
   else ok (done (sum, unpriced_out))
 
 /-- [rime_facts::work::price_group]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 883:4-897:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1192:4-1206:5 -/
 @[rust_loop]
 def work.price_group_loop
-  (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64)
-  (sum : F64) (i : Std.Usize) :
+  (items : Slice (F64 × (Option work.ratio.Rate)))
+  (unpriced_out : alloc.vec.Vec F64) (sum : F64) (i : Std.Usize) :
   Result (F64 × (alloc.vec.Vec F64))
   := do
   loop
@@ -1853,16 +2967,17 @@ def work.price_group_loop
     (unpriced_out, sum, i)
 
 /-- [rime_facts::work::price_group]:
-    Source: 'crates/rime-facts/src/work.rs', lines 880:0-899:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1189:0-1208:1 -/
 @[reducible]
 def work.price_group
-  (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64) :
+  (items : Slice (F64 × (Option work.ratio.Rate)))
+  (unpriced_out : alloc.vec.Vec F64) :
   Result (F64 × (alloc.vec.Vec F64))
   := do
   work.price_group_loop items unpriced_out (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::units]:
-    Source: 'crates/rime-facts/src/work.rs', lines 901:0-958:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1210:0-1267:1
     Visibility: public -/
 def work.units
   (work1 : work.Work) («at» : work.Rates) :
@@ -1937,7 +3052,7 @@ def work.units
      }, unpriced9)
 
 /-- [rime_facts::work::latency_bound]:
-    Source: 'crates/rime-facts/src/work.rs', lines 960:0-978:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1269:0-1290:1
     Visibility: public -/
 def work.latency_bound
   (work1 : work.Work) («at» : work.Rates) (target : catalog.TargetSpec)
@@ -1951,27 +3066,63 @@ def work.latency_bound
     match mp.issue_interval with
     | none => ok (F64.ofBits 0#64)
     | some interval =>
-      if held <= (F64.ofBits 0#64)
-      then ok (F64.ofBits 0#64)
-      else
-        match «at».issue with
-        | none => ok (F64.ofBits 0#64)
-        | some issue_rate =>
-          let b ← lift (core.f64.is_infinite issue_rate)
-          if b
-          then ok (F64.ofBits 0#64)
-          else
-            let fl ← lift (IEEEFloat.ofIScalar binary64 mp.issue_per_clock)
-            let fl1 ← work.Work.issued work1
-            let fl2 ←
-              F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.div interval
-                (IEEEFloat.div held (IEEEFloat.div fl
-                (F64.ofBits 4629700416936869888#64))))
-                (F64.ofBits 4607182418800017408#64)
-            ok (IEEEFloat.mul (IEEEFloat.div fl1 issue_rate) fl2)
+      let o ← work.ratio.Divisor.new held
+      match o with
+      | none => ok (F64.ofBits 0#64)
+      | some h =>
+        let fl ← work.ratio.Divisor.get h
+        let b ← lift (core.f64.is_nan fl)
+        if b
+        then
+          match «at».issue with
+          | none => ok (F64.ofBits 0#64)
+          | some issue_rate =>
+            let fl1 ← work.ratio.Rate.get issue_rate
+            let b1 ← lift (core.f64.is_infinite fl1)
+            if b1
+            then ok (F64.ofBits 0#64)
+            else
+              let fl2 ←
+                lift (IEEEFloat.ofIScalar binary64 mp.issue_per_clock)
+              let schedulers ←
+                Division.quot fl2 (F64.ofBits 4629700416936869888#64)
+              let fl3 ← work.Work.issued work1
+              let fl4 ← work.ratio.Rate.per issue_rate fl3
+              let fl5 ←
+                work.ratio.Divisor.quotient h (IEEEFloat.mul interval
+                  schedulers)
+              let fl6 ←
+                F64.Insts.Rime_factsWorkSettled.larger fl5
+                  (F64.ofBits 4607182418800017408#64)
+              ok (IEEEFloat.mul fl4 fl6)
+        else
+          if fl > (F64.ofBits 0#64)
+          then
+            match «at».issue with
+            | none => ok (F64.ofBits 0#64)
+            | some issue_rate =>
+              let fl1 ← work.ratio.Rate.get issue_rate
+              let b1 ← lift (core.f64.is_infinite fl1)
+              if b1
+              then ok (F64.ofBits 0#64)
+              else
+                let fl2 ←
+                  lift (IEEEFloat.ofIScalar binary64 mp.issue_per_clock)
+                let schedulers ←
+                  Division.quot fl2 (F64.ofBits 4629700416936869888#64)
+                let fl3 ← work.Work.issued work1
+                let fl4 ← work.ratio.Rate.per issue_rate fl3
+                let fl5 ←
+                  work.ratio.Divisor.quotient h (IEEEFloat.mul interval
+                    schedulers)
+                let fl6 ←
+                  F64.Insts.Rime_factsWorkSettled.larger fl5
+                    (F64.ofBits 4607182418800017408#64)
+                ok (IEEEFloat.mul fl4 fl6)
+          else ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 980:0-988:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1292:0-1300:1
     Visibility: public -/
 def work.spanned
   (work1 : work.Work) (latency : Option F64) : Result (F64 × F64) := do
@@ -1983,7 +3134,7 @@ def work.spanned
     | some lat => ok (IEEEFloat.mul work1.span lat, (F64.ofBits 0#64))
 
 /-- [rime_facts::work::step_latency]:
-    Source: 'crates/rime-facts/src/work.rs', lines 990:0-996:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1302:0-1308:1
     Visibility: public -/
 def work.step_latency
   (target : catalog.TargetSpec) (device : Bool) : Result (Option F64) := do
@@ -1992,7 +3143,7 @@ def work.step_latency
   else catalog.TargetSpec.kernel_step_seconds target
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1017:4-1040:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1329:4-1352:5 -/
 def work.Latencies.of
   (target : catalog.TargetSpec) : Result work.Latencies := do
   let o ← catalog.TargetSpec.product_latency target
@@ -2042,47 +3193,65 @@ def work.Latencies.of
     }
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::waited]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1043:4-1061:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1355:4-1377:5 -/
 def work.Latencies.waited
   (self : work.Latencies) (chain : work.Chain) : Result F64 := do
   let fl ←
     F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add (IEEEFloat.mul
       chain.whole_copies self.copied) (IEEEFloat.mul chain.whole_copy_bytes
       self.per_byte)) (F64.ofBits 0#64)
-  let fl1 ← lift (IEEEFloat.ofIScalar binary64 chain.stages)
-  let fl2 ←
-    F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add (IEEEFloat.add
+  let b ← work.Chain.copied chain
+  if b
+  then
+    let d ← work.ratio.Divisor.stages chain.stages
+    let ring ←
+      work.ratio.Divisor.quotient d (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.mul chain.copies self.copied) (IEEEFloat.mul
+        chain.copy_bytes self.per_byte)) (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.mul chain.span
+        self.step) (IEEEFloat.mul chain.products self.fixed)) (IEEEFloat.mul
+        chain.columns self.per_column)) (IEEEFloat.mul chain.mma_products
+        self.mma_fixed)) (IEEEFloat.mul chain.mma_columns self.mma_per_column))
+        (IEEEFloat.mul chain.fences self.fence)) (IEEEFloat.mul
+        chain.fence_bytes self.per_fenced)) (IEEEFloat.mul chain.stores
+        self.stored)) (IEEEFloat.mul chain.store_bytes self.per_stored))
+        (IEEEFloat.mul chain.reduced_stores self.reduced)) (IEEEFloat.mul
+        chain.reduced_store_bytes self.per_reduced)) (IEEEFloat.mul
+        chain.barriers self.barrier)) chain.exposed) fl))
+    let fl1 ←
+      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
+        (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.mul chain.span
+        self.step) (IEEEFloat.mul chain.products self.fixed)) (IEEEFloat.mul
+        chain.columns self.per_column)) (IEEEFloat.mul chain.mma_products
+        self.mma_fixed)) (IEEEFloat.mul chain.mma_columns self.mma_per_column))
+        (IEEEFloat.mul chain.fences self.fence)) (IEEEFloat.mul
+        chain.fence_bytes self.per_fenced)) (IEEEFloat.mul chain.stores
+        self.stored)) (IEEEFloat.mul chain.store_bytes self.per_stored))
+        (IEEEFloat.mul chain.reduced_stores self.reduced)) (IEEEFloat.mul
+        chain.reduced_store_bytes self.per_reduced)) (IEEEFloat.mul
+        chain.barriers self.barrier)) chain.exposed) fl) ring
+    ok (IEEEFloat.add fl1 chain.seconds)
+  else
+    ok (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
       (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
       (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
-      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.mul chain.span
-      self.step) (IEEEFloat.mul chain.products self.fixed)) (IEEEFloat.mul
-      chain.columns self.per_column)) (IEEEFloat.mul chain.mma_products
-      self.mma_fixed)) (IEEEFloat.mul chain.mma_columns self.mma_per_column))
-      (IEEEFloat.mul chain.fences self.fence)) (IEEEFloat.mul chain.fence_bytes
+      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.mul chain.span self.step)
+      (IEEEFloat.mul chain.products self.fixed)) (IEEEFloat.mul chain.columns
+      self.per_column)) (IEEEFloat.mul chain.mma_products self.mma_fixed))
+      (IEEEFloat.mul chain.mma_columns self.mma_per_column)) (IEEEFloat.mul
+      chain.fences self.fence)) (IEEEFloat.mul chain.fence_bytes
       self.per_fenced)) (IEEEFloat.mul chain.stores self.stored))
       (IEEEFloat.mul chain.store_bytes self.per_stored)) (IEEEFloat.mul
       chain.reduced_stores self.reduced)) (IEEEFloat.mul
       chain.reduced_store_bytes self.per_reduced)) (IEEEFloat.mul
-      chain.barriers self.barrier)) chain.exposed) fl) (IEEEFloat.div
-      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.mul chain.copies self.copied)
-      (IEEEFloat.mul chain.copy_bytes self.per_byte)) (IEEEFloat.add
-      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
-      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
-      (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
-      (IEEEFloat.mul chain.span self.step) (IEEEFloat.mul chain.products
-      self.fixed)) (IEEEFloat.mul chain.columns self.per_column))
-      (IEEEFloat.mul chain.mma_products self.mma_fixed)) (IEEEFloat.mul
-      chain.mma_columns self.mma_per_column)) (IEEEFloat.mul chain.fences
-      self.fence)) (IEEEFloat.mul chain.fence_bytes self.per_fenced))
-      (IEEEFloat.mul chain.stores self.stored)) (IEEEFloat.mul
-      chain.store_bytes self.per_stored)) (IEEEFloat.mul chain.reduced_stores
-      self.reduced)) (IEEEFloat.mul chain.reduced_store_bytes
-      self.per_reduced)) (IEEEFloat.mul chain.barriers self.barrier))
-      chain.exposed) fl)) fl1)
-  ok (IEEEFloat.add fl2 chain.seconds)
+      chain.barriers self.barrier)) chain.exposed) fl) chain.seconds)
 
 /-- [rime_facts::work::chained]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1068:4-1071:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1384:4-1387:5
     Visibility: public -/
 @[rust_loop_body]
 def work.chained_loop.body
@@ -2103,7 +3272,7 @@ def work.chained_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::chained]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1068:4-1071:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1384:4-1387:5
     Visibility: public -/
 @[rust_loop]
 def work.chained_loop
@@ -2116,7 +3285,7 @@ def work.chained_loop
     (longest, i)
 
 /-- [rime_facts::work::chained]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1064:0-1073:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1380:0-1389:1
     Visibility: public -/
 def work.chained
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2124,7 +3293,7 @@ def work.chained
   work.chained_loop work1 latencies (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::path]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1075:0-1079:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1391:0-1395:1
     Visibility: public -/
 def work.path
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2134,7 +3303,7 @@ def work.path
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::waited_whole]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1090:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1407:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waited_whole_loop.body
@@ -2157,7 +3326,7 @@ def work.waited_whole_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::waited_whole]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1090:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1407:5
     Visibility: public -/
 @[rust_loop]
 def work.waited_whole_loop
@@ -2171,7 +3340,7 @@ def work.waited_whole_loop
     (longest, i)
 
 /-- [rime_facts::work::waited_whole]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1081:0-1092:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1397:0-1409:1
     Visibility: public -/
 def work.waited_whole
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2182,7 +3351,7 @@ def work.waited_whole
   work.waited_whole_loop work1 copied per_byte (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::grouped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1094:0-1109:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1411:0-1426:1
     Visibility: public -/
 def work.grouped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) :
@@ -2211,7 +3380,7 @@ def work.grouped
     else ok on_units
 
 /-- [rime_facts::work::overlapped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1111:0-1118:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1428:0-1435:1
     Visibility: public -/
 def work.overlapped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) (waited : F64) :
@@ -2228,33 +3397,59 @@ def work.overlapped
     ok (IEEEFloat.add fl1 waited)
   else work.UnitSeconds.max_unit issued
 
+/-- [rime_facts::work::core_computed]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1437:0-1440:1
+    Visibility: public -/
+def work.core_computed
+  (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
+  let r ← work.PricedTarget.core_rates target
+  let (us, _) ← work.units work1 r
+  let ts ← work.PricedTarget.impl.spec target
+  let ran ← work.grouped us ts
+  F64.Insts.Rime_factsWorkSettled.larger ran.tensor ran.cuda
+
+/-- [rime_facts::work::copy_exposed]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1442:0-1447:1
+    Visibility: public -/
+def work.copy_exposed
+  (copied : F64) (ran : F64) (target : work.PricedTarget) : Result F64 := do
+  let r ← work.PricedTarget.core_rates target
+  match r.device with
+  | none => ok (F64.ofBits 0#64)
+  | some rate =>
+    let fl ← work.ratio.Rate.per rate copied
+    F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl ran)
+      (F64.ofBits 0#64)
+
 /-- [rime_facts::work::walked]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1132:0-1135:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1449:0-1452:1
     Visibility: public -/
 def work.walked
-  (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
-  let «at» ← work.rates target false
-  let (us, _) ← work.units work1 «at»
-  let fl ← work.overlapped us target (F64.ofBits 0#64)
-  let fl1 ← work.path work1 target
+  (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
+  let spec ← work.PricedTarget.impl.spec target
+  let r ← work.PricedTarget.rates target false
+  let (us, _) ← work.units work1 r
+  let fl ← work.overlapped us spec (F64.ofBits 0#64)
+  let fl1 ← work.path work1 spec
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1137:0-1142:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1454:0-1459:1
     Visibility: public -/
 def work.seconds
-  (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
-  let o ← catalog.TargetSpec.launch_seconds target
+  (work1 : work.Work) (target : work.PricedTarget) : Result F64 := do
+  let spec ← work.PricedTarget.impl.spec target
+  let o ← catalog.TargetSpec.launch_seconds spec
   let launch ← lift (core.option.Option.unwrap_or o (F64.ofBits 0#64))
-  let «at» ← work.rates target true
-  let (us, _) ← work.units work1 «at»
-  let fl ← work.overlapped us target (F64.ofBits 0#64)
-  let fl1 ← work.path work1 target
+  let r ← work.PricedTarget.rates target true
+  let (us, _) ← work.units work1 r
+  let fl ← work.overlapped us spec (F64.ofBits 0#64)
+  let fl1 ← work.path work1 spec
   let worked ← F64.Insts.Rime_factsWorkSettled.larger fl fl1
   ok (IEEEFloat.add worked (IEEEFloat.mul work1.kernels launch))
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1145:0-1147:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1462:0-1468:1 -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -2270,7 +3465,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1151:0-1157:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1472:0-1478:1
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -2288,7 +3483,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1161:0-1165:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1482:0-1486:1
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -2311,14 +3506,14 @@ def work.spread
   ok (IScalar.cast .I64 whole1)
 
 /-- [rime_facts::work::DIGIT]
-    Source: 'crates/rime-facts/src/work.rs', lines 1168:0-1168:41 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1489:0-1489:41 -/
 @[global_simps, irreducible]
 def work.DIGIT : Result Std.U128 := do
   let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
   i + 1#u128
 
 /-- [rime_facts::work::wide_product]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1172:0-1175:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1493:0-1496:1 -/
 def work.wide_product
   (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
   let i ← work.DIGIT
@@ -2335,7 +3530,7 @@ def work.wide_product
   ok (i7, i9)
 
 /-- [rime_facts::work::ceil_quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1178:0-1180:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1499:0-1501:1 -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
   let b ← core.num.U128.is_multiple_of x d
@@ -2343,7 +3538,7 @@ def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   i + i1
 
 /-- [rime_facts::work::cheaper]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1183:0-1185:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1504:0-1506:1 -/
 def work.cheaper
   (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
   let (i, i1) := a
@@ -2355,7 +3550,7 @@ def work.cheaper
        else ok false
 
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1189:0-1193:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1510:0-1519:1 -/
 def work.spans_price
   (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
@@ -2381,7 +3576,7 @@ def work.spans_price
   work.wide_product waves i7
 
 /-- [rime_facts::work::waved_spans]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1200:4-1207:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1526:4-1533:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_loop.body
@@ -2412,7 +3607,7 @@ def work.waved_spans_loop.body
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1200:4-1207:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1526:4-1533:5
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_loop
@@ -2432,7 +3627,7 @@ def work.waved_spans_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1196:0-1209:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1522:0-1535:1
     Visibility: public -/
 def work.waved_spans
   (blocks : Std.U64) (programs : Std.U64)
@@ -2448,7 +3643,7 @@ def work.waved_spans
   work.waved_spans_loop blocks programs wave_size count count best_price
 
 /-- [rime_facts::work::sharing]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1211:0-1216:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1537:0-1542:1
     Visibility: public -/
 def work.sharing
   (programs : Std.I64) (resident : Std.I64) (target : catalog.TargetSpec) :
@@ -2464,7 +3659,7 @@ def work.sharing
     ok (core.cmp.impls.OrdI64.min resident i)
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1220:0-1228:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1546:0-1554:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)
@@ -2490,10 +3685,10 @@ def work.busiest_programs
   core.num.I64.saturating_mul i2 i3
 
 /-- [rime_facts::work::streamed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1230:0-1237:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1556:0-1563:1
     Visibility: public -/
 def work.streamed
-  (per_program_bytes : F64) (busiest : Std.I64) (bandwidth : F64)
+  (per_program_bytes : F64) (busiest : Std.I64) (bandwidth : work.ratio.Rate)
   (multiprocessors : core.num.nonzero.NonZero Std.U32
   core.num.niche_types.NonZeroU32Inner) :
   Result F64
@@ -2503,28 +3698,29 @@ def work.streamed
     core.num.nonzero.NonZero.get
       U32.Insts.CoreNumNonzeroZeroablePrimitiveNonZeroU32Inner multiprocessors
   let fl1 ← F64.Insts.CoreConvertFromU32.from i
-  ok (IEEEFloat.div (IEEEFloat.mul (IEEEFloat.mul fl per_program_bytes) fl1)
-    bandwidth)
+  work.ratio.Rate.per bandwidth (IEEEFloat.mul (IEEEFloat.mul fl
+    per_program_bytes) fl1)
 
 /-- [rime_facts::work::{rime_facts::work::Serial}::hidden]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1255:4-1261:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1581:4-1587:5
     Visibility: public -/
 def work.Serial.hidden
   (self : work.Serial) (tensor : F64) (issue : F64) : Result F64 := do
   if self.consumers < 3#i64
   then ok (F64.ofBits 0#64)
   else
+    let i ← self.consumers - 1#i64
+    let nz ← work.at_least_one i
+    let d ← work.ratio.Divisor.count nz
     let fl ←
       F64.Insts.Rime_factsWorkSettled.smaller (IEEEFloat.mul tensor self.ahead)
         issue
-    let i ← self.consumers - 2#i64
-    let fl1 ← lift (IEEEFloat.ofIScalar binary64 i)
-    let i1 ← self.consumers - 1#i64
-    let fl2 ← lift (IEEEFloat.ofIScalar binary64 i1)
-    ok (IEEEFloat.div (IEEEFloat.mul fl fl1) fl2)
+    let i1 ← self.consumers - 2#i64
+    let fl1 ← lift (IEEEFloat.ofIScalar binary64 i1)
+    work.ratio.Divisor.quotient d (IEEEFloat.mul fl fl1)
 
 /-- [rime_facts::work::{rime_facts::work::ResidentWave<'_0>}::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1281:4-1293:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1607:4-1619:5 -/
 def work.ResidentWave.seconds
   (self : work.ResidentWave) (held : Std.I64) : Result F64 := do
   let i ← held - 1#i64
@@ -2552,41 +3748,40 @@ def work.ResidentWave.seconds
     F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.mul fl1 fl2) self.lone
 
 /-- [rime_facts::work::streamed_busiest]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1375:0-1386:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1706:0-1723:1 -/
 def work.streamed_busiest
   (per_program : work.Work) (programs : Std.I64) (resident : Std.I64)
-  (target : catalog.TargetSpec) :
+  (priced : work.PricedTarget) :
   Result F64
   := do
+  let target ← work.PricedTarget.impl.spec priced
   let b ← catalog.TargetSpec.is_tpu target
   if b
   then ok (F64.ofBits 0#64)
   else
-    let r ← work.rates target true
+    let r ← work.PricedTarget.rates priced true
     match target.multiprocessors with
     | none => ok (F64.ofBits 0#64)
     | some sms =>
       match r.device with
       | none => ok (F64.ofBits 0#64)
       | some bandwidth =>
-        if bandwidth > (F64.ofBits 0#64)
-        then
-          let nz ← work.wave target.multiprocessors resident
-          let busiest ← work.busiest_programs programs nz sms
-          work.streamed per_program.device_bytes busiest bandwidth sms
-        else ok (F64.ofBits 0#64)
+        let nz ← work.wave target.multiprocessors resident
+        let busiest ← work.busiest_programs programs nz sms
+        work.streamed per_program.device_bytes busiest bandwidth sms
 
 /-- [rime_facts::work::launch_seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1296:0-1367:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1622:0-1698:1
     Visibility: public -/
 def work.launch_seconds
-  (work1 : work.Work) (programs : Std.I64) (target : catalog.TargetSpec)
+  (work1 : work.Work) (programs : Std.I64) (priced : work.PricedTarget)
   (resident : Std.I64) (warps : F64) (serial : Option work.Serial) :
   Result F64
   := do
+  let target ← work.PricedTarget.impl.spec priced
   let count ← lift (core.cmp.impls.OrdI64.max programs 1#i64)
-  let fl ← lift (IEEEFloat.ofIScalar binary64 count)
-  let per_program ← work.Work.scaled_per_program work1 fl
+  let nz ← work.at_least_one count
+  let per_program ← work.Work.scaled_per_program work1 nz
   let (o, sms) ←
     match target.multiprocessors with
     | none =>
@@ -2600,9 +3795,9 @@ def work.launch_seconds
           m
       ok (target.multiprocessors, sms1)
   let per_sm ← work.spread count sms
-  let nz ← work.wave o resident
-  let waves ← work.spread count nz
-  let «at» ← work.core_rates { target with multiprocessors := o }
+  let nz1 ← work.wave o resident
+  let waves ← work.spread count nz1
+  let «at» ← work.PricedTarget.core_rates priced
   let (on_units, _) ← work.units per_program «at»
   let b := core.option.Option.is_some serial
   let turns ←
@@ -2628,8 +3823,8 @@ def work.launch_seconds
     | none => ok (F64.ofBits 0#64)
     | some s =>
       do
-      let fl1 ← work.Serial.hidden s on_units.tensor on_units.issue
-      ok (IEEEFloat.sub (IEEEFloat.add on_units.tensor on_units.issue) fl1)
+      let fl ← work.Serial.hidden s on_units.tensor on_units.issue
+      ok (IEEEFloat.sub (IEEEFloat.add on_units.tensor on_units.issue) fl)
   let throughput ← F64.Insts.Rime_factsWorkSettled.larger taken chain
   let a ←
     catalog.TargetSpec.architecture { target with multiprocessors := o }
@@ -2645,8 +3840,9 @@ def work.launch_seconds
       if warps > (F64.ofBits 0#64)
       then
         do
-        let fl1 ← lift (IEEEFloat.ofIScalar binary64 m.issue_per_clock)
-        if warps <= (IEEEFloat.div fl1 (F64.ofBits 4629700416936869888#64))
+        let fl ← lift (IEEEFloat.ofIScalar binary64 m.issue_per_clock)
+        let fl1 ← Division.quot fl (F64.ofBits 4629700416936869888#64)
+        if warps <= fl1
         then
           let fl2 ←
             work.latency_bound per_program «at»
@@ -2659,8 +3855,8 @@ def work.launch_seconds
   let chunk ← lift (core.cmp.impls.OrdI64.max i 1#i64)
   let full ← per_sm / chunk
   let left ← per_sm % chunk
-  let fl1 ← lift (IEEEFloat.ofIScalar binary64 full)
-  let fl2 ←
+  let fl ← lift (IEEEFloat.ofIScalar binary64 full)
+  let fl1 ←
     work.ResidentWave.seconds
       {
         per_program,
@@ -2675,7 +3871,7 @@ def work.launch_seconds
         exposed,
         lone
       } chunk
-  let fl3 ←
+  let fl2 ←
     if left > 0#i64
     then
       work.ResidentWave.seconds
@@ -2693,31 +3889,30 @@ def work.launch_seconds
           lone
         } left
     else ok (F64.ofBits 0#64)
-  let fl4 ← lift (IEEEFloat.ofIScalar binary64 waves)
-  let fl5 ←
-    F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add (IEEEFloat.mul fl1
-      fl2) fl3) (IEEEFloat.mul fl4 walked)
-  let fl6 ←
-    work.streamed_busiest per_program count resident
-      { target with multiprocessors := o }
-  let wave_secs ← F64.Insts.Rime_factsWorkSettled.larger fl5 fl6
+  let fl3 ← lift (IEEEFloat.ofIScalar binary64 waves)
+  let fl4 ←
+    F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add (IEEEFloat.mul fl
+      fl1) fl2) (IEEEFloat.mul fl3 walked)
+  let fl5 ← work.streamed_busiest per_program count resident priced
+  let wave_secs ← F64.Insts.Rime_factsWorkSettled.larger fl4 fl5
   let o1 ←
     catalog.TargetSpec.launch_seconds { target with multiprocessors := o }
-  let fl7 ← lift (core.option.Option.unwrap_or o1 (F64.ofBits 0#64))
-  let fl8 ← work.seconds work1 { target with multiprocessors := o }
-  F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add wave_secs fl7) fl8
+  let fl6 ← lift (core.option.Option.unwrap_or o1 (F64.ofBits 0#64))
+  let fl7 ← work.seconds work1 priced
+  F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add wave_secs fl6) fl7
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1395:4-1399:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1732:4-1735:5
     Visibility: public -/
 def work.FusedSchedule.pieces
   (self : work.FusedSchedule) (done1 : work.Work) :
   Result (alloc.vec.Vec F64)
   := do
-  let «at» ← work.rates self.facts true
-  let o ← catalog.TargetSpec.fixed_seconds self.facts
+  let ts ← work.PricedTarget.impl.spec self.facts
+  let o ← catalog.TargetSpec.fixed_seconds ts
   let fixed ← lift (core.option.Option.unwrap_or o (F64.ofBits 0#64))
-  let (us, _) ← work.units done1 «at»
+  let r ← work.PricedTarget.rates self.facts true
+  let (us, _) ← work.units done1 r
   let fl ← work.UnitSeconds.sum us
   let y ←
     lift (Std.Array.to_slice
@@ -2727,16 +3922,17 @@ def work.FusedSchedule.pieces
   ok (alloc.slice.Slice.into_vec y)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1403:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1737:4-1739:5
     Visibility: public -/
 def work.FusedSchedule.spanned
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
-  let o ← work.step_latency self.facts true
+  let ts ← work.PricedTarget.impl.spec self.facts
+  let o ← work.step_latency ts true
   let (fl, _) ← work.spanned done1 o
   ok fl
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1409:8-1412:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1745:8-1748:9
     Visibility: public -/
 @[rust_loop_body]
 def work.FusedSchedule.price_loop.body
@@ -2754,7 +3950,7 @@ def work.FusedSchedule.price_loop.body
   else ok (done price)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1409:8-1412:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1745:8-1748:9
     Visibility: public -/
 @[rust_loop]
 def work.FusedSchedule.price_loop
@@ -2764,7 +3960,7 @@ def work.FusedSchedule.price_loop
     (price, i)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1405:4-1414:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1741:4-1750:5
     Visibility: public -/
 def work.FusedSchedule.price
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -2772,15 +3968,87 @@ def work.FusedSchedule.price
   let price ← work.FusedSchedule.spanned self done1
   work.FusedSchedule.price_loop pieces price 0#usize
 
+/-- [rime_facts::work::{rime_facts::work::FusedSchedule}::tiebreak]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1752:4-1754:5
+    Visibility: public -/
+def work.FusedSchedule.tiebreak
+  (self : work.FusedSchedule) (_done : work.Work) : Result F64 := do
+  ok (F64.ofBits 0#64)
+
+/-- [rime_facts::work::{rime_facts::work::FusedSchedule}::unpriced]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1756:4-1765:5
+    Visibility: public -/
+def work.FusedSchedule.unpriced
+  (self : work.FusedSchedule) (done1 : work.Work) :
+  Result (alloc.vec.Vec F64)
+  := do
+  let r ← work.PricedTarget.rates self.facts true
+  let (_, out) ← work.units done1 r
+  let ts ← work.PricedTarget.impl.spec self.facts
+  let o ← work.step_latency ts true
+  let (_, fl) ← work.spanned done1 o
+  let out1 ← alloc.vec.Vec.push out fl
+  let o1 ← catalog.TargetSpec.fixed_seconds ts
+  let b := core.option.Option.is_none o1
+  if b
+  then alloc.vec.Vec.push out1 done1.kernels
+  else alloc.vec.Vec.push out1 (F64.ofBits 0#64)
+
+/-- [rime_facts::work::{rime_facts::work::WalkSchedule}::pieces]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1775:4-1778:5
+    Visibility: public -/
+def work.WalkSchedule.pieces
+  (self : work.WalkSchedule) (done1 : work.Work) :
+  Result (alloc.vec.Vec F64)
+  := do
+  let r ← work.PricedTarget.rates self.facts false
+  let (on_units, _) ← work.units done1 r
+  let ts ← work.PricedTarget.impl.spec self.facts
+  let us ← work.grouped on_units ts
+  let a ← work.UnitSeconds.as_array us
+  let s ← lift (Array.to_slice a)
+  alloc.slice.Slice.to_vec core.clone.CloneF64 s
+
+/-- [rime_facts::work::{rime_facts::work::WalkSchedule}::spanned]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1780:4-1782:5
+    Visibility: public -/
+def work.WalkSchedule.spanned
+  (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
+  let ts ← work.PricedTarget.impl.spec self.facts
+  work.path done1 ts
+
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1450:4-1452:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1784:4-1786:5
     Visibility: public -/
 def work.WalkSchedule.price
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
   work.walked done1 self.facts
 
+/-- [rime_facts::work::{rime_facts::work::WalkSchedule}::tiebreak]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1788:4-1790:5
+    Visibility: public -/
+def work.WalkSchedule.tiebreak
+  (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
+  let r ← work.PricedTarget.rates self.facts false
+  let (us, _) ← work.units done1 r
+  work.UnitSeconds.sum us
+
+/-- [rime_facts::work::{rime_facts::work::WalkSchedule}::unpriced]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1792:4-1796:5
+    Visibility: public -/
+def work.WalkSchedule.unpriced
+  (self : work.WalkSchedule) (done1 : work.Work) :
+  Result (alloc.vec.Vec F64)
+  := do
+  let r ← work.PricedTarget.rates self.facts false
+  let (_, out) ← work.units done1 r
+  let ts ← work.PricedTarget.impl.spec self.facts
+  let o ← work.step_latency ts false
+  let (_, fl) ← work.spanned done1 o
+  alloc.vec.Vec.push out fl
+
 /-- [rime_facts::work::cheaper_values]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1478:4-1481:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1810:4-1813:5
     Visibility: public -/
 @[rust_loop_body]
 def work.cheaper_values_loop.body
@@ -2801,7 +4069,7 @@ def work.cheaper_values_loop.body
   else ok (done within)
 
 /-- [rime_facts::work::cheaper_values]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1478:4-1481:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1810:4-1813:5
     Visibility: public -/
 @[rust_loop]
 def work.cheaper_values_loop
@@ -2815,7 +4083,7 @@ def work.cheaper_values_loop
     (within, i)
 
 /-- [rime_facts::work::cheaper_values]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1467:0-1483:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1799:0-1815:1
     Visibility: public -/
 def work.cheaper_values
   (form_value : F64) (form_unpriced : Slice F64) (than_value : F64)
@@ -2830,5 +4098,637 @@ def work.cheaper_values
     then work.cheaper_values_loop form_unpriced than_unpriced true 0#usize
     else ok false
   else ok false
+
+/-- [rime_facts::work::mosaic_division]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1826:0-1832:1
+    Visibility: public -/
+def work.mosaic_division : Result work.Work := do
+  let w ← work.Work.Insts.CoreDefaultDefault.default
+  ok
+    {
+      w
+        with
+        operations := (F64.ofBits 4619567317775286272#64),
+        exponentials := (F64.ofBits 4607182418800017408#64)
+    }
+
+/-- [rime_facts::work::ieee_division]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1834:0-1840:1
+    Visibility: public -/
+def work.ieee_division : Result work.Work := do
+  let w ← work.Work.Insts.CoreDefaultDefault.default
+  ok
+    {
+      w
+        with
+        operations := (F64.ofBits 4618441417868443648#64),
+        exponentials := (F64.ofBits 4607182418800017408#64)
+    }
+
+/-- [rime_facts::work::polynomial_form]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1842:0-1860:1
+    Visibility: public -/
+def work.polynomial_form (prim_name : Str) : Result (Option work.Work) := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "erf")
+  if b
+  then
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    ok (some
+      {
+        w
+          with
+          operations := (F64.ofBits 4626604192193052672#64),
+          exponentials := (F64.ofBits 4607182418800017408#64),
+          integer_operations := (F64.ofBits 4611686018427387904#64)
+      })
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "atan2")
+    if b1
+    then
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok (some
+        {
+          w
+            with
+            operations := (F64.ofBits 4630404104378646528#64),
+            exponentials := (F64.ofBits 4611686018427387904#64),
+            integer_operations := (F64.ofBits 4613937818241073152#64)
+        })
+    else ok none
+
+/-- [rime_facts::work::kernel_form]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1862:0-1934:1
+    Visibility: public -/
+def work.kernel_form
+  (kind : work.KernelFormsKind) (prim_name : Str) :
+  Result (Option work.Work)
+  := do
+  match kind with
+  | work.KernelFormsKind.None => ok none
+  | work.KernelFormsKind.Approximate =>
+    let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp")
+    if b
+    then
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok (some
+        {
+          w
+            with
+            operations := (F64.ofBits 4607182418800017408#64),
+            exponentials := (F64.ofBits 4607182418800017408#64)
+        })
+    else
+      let b1 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log")
+      if b1
+      then
+        let w ← work.Work.Insts.CoreDefaultDefault.default
+        ok (some
+          {
+            w
+              with
+              operations := (F64.ofBits 4607182418800017408#64),
+              exponentials := (F64.ofBits 4607182418800017408#64)
+          })
+      else
+        let b2 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp2")
+        if b2
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            { w with exponentials := (F64.ofBits 4607182418800017408#64) })
+        else
+          let b3 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log2")
+          if b3
+          then
+            let w ← work.Work.Insts.CoreDefaultDefault.default
+            ok (some
+              { w with exponentials := (F64.ofBits 4607182418800017408#64) })
+          else
+            let b4 ←
+              Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "tanh")
+            if b4
+            then
+              let w ← work.Work.Insts.CoreDefaultDefault.default
+              ok (some
+                { w with exponentials := (F64.ofBits 4607182418800017408#64) })
+            else
+              let b5 ←
+                Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "sin")
+              if b5
+              then
+                let w ← work.Work.Insts.CoreDefaultDefault.default
+                ok (some
+                  { w with exponentials := (F64.ofBits 4607182418800017408#64)
+                  })
+              else
+                let b6 ←
+                  Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "cos")
+                if b6
+                then
+                  let w ← work.Work.Insts.CoreDefaultDefault.default
+                  ok (some
+                    {
+                      w
+                        with
+                        exponentials := (F64.ofBits 4607182418800017408#64)
+                    })
+                else
+                  let b7 ←
+                    Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "sqrt")
+                  if b7
+                  then
+                    let w ← work.Work.Insts.CoreDefaultDefault.default
+                    ok (some
+                      {
+                        w
+                          with
+                          operations := (F64.ofBits 4613937818241073152#64),
+                          exponentials := (F64.ofBits 4607182418800017408#64)
+                      })
+                  else
+                    let b8 ←
+                      Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr
+                        "rsqrt")
+                    if b8
+                    then
+                      let w ← work.Work.Insts.CoreDefaultDefault.default
+                      ok (some
+                        {
+                          w
+                            with
+                            operations := (F64.ofBits 4613937818241073152#64),
+                            exponentials := (F64.ofBits 4607182418800017408#64)
+                        })
+                    else
+                      let b9 ←
+                        Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr
+                          "logistic")
+                      if b9
+                      then
+                        let w ← work.Work.Insts.CoreDefaultDefault.default
+                        ok (some
+                          {
+                            w
+                              with
+                              operations := (F64.ofBits 4613937818241073152#64),
+                              exponentials :=
+                                (F64.ofBits 4611686018427387904#64)
+                          })
+                      else
+                        let b10 ←
+                          Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr
+                            "div")
+                        if b10
+                        then let w ← work.mosaic_division
+                             ok (some w)
+                        else work.polynomial_form prim_name
+  | work.KernelFormsKind.Accurate =>
+    let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp")
+    if b
+    then
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok (some
+        {
+          w
+            with
+            operations := (F64.ofBits 4619567317775286272#64),
+            exponentials := (F64.ofBits 4607182418800017408#64),
+            conversions := (F64.ofBits 4607182418800017408#64),
+            integer_operations := (F64.ofBits 4607182418800017408#64)
+        })
+    else
+      let b1 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp2")
+      if b1
+      then
+        let w ← work.Work.Insts.CoreDefaultDefault.default
+        ok (some
+          { w with exponentials := (F64.ofBits 4607182418800017408#64) })
+      else
+        let b2 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log")
+        if b2
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            {
+              w
+                with
+                operations := (F64.ofBits 4626604192193052672#64),
+                conversions := (F64.ofBits 4607182418800017408#64),
+                integer_operations := (F64.ofBits 4616189618054758400#64)
+            })
+        else
+          let b3 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log2")
+          if b3
+          then
+            let w ← work.Work.Insts.CoreDefaultDefault.default
+            ok (some
+              {
+                w
+                  with
+                  operations := (F64.ofBits 4627167142146473984#64),
+                  conversions := (F64.ofBits 4607182418800017408#64),
+                  integer_operations := (F64.ofBits 4616189618054758400#64)
+              })
+          else
+            let b4 ←
+              Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "tanh")
+            if b4
+            then
+              let w ← work.Work.Insts.CoreDefaultDefault.default
+              ok (some
+                {
+                  w
+                    with
+                    operations := (F64.ofBits 4623507967449235456#64),
+                    exponentials := (F64.ofBits 4611686018427387904#64),
+                    integer_operations := (F64.ofBits 4613937818241073152#64)
+                })
+            else
+              let b5 ←
+                Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "logistic")
+              if b5
+              then
+                let w ← work.Work.Insts.CoreDefaultDefault.default
+                ok (some
+                  {
+                    w
+                      with
+                      operations := (F64.ofBits 4621256167635550208#64),
+                      exponentials := (F64.ofBits 4611686018427387904#64),
+                      conversions := (F64.ofBits 4607182418800017408#64),
+                      integer_operations := (F64.ofBits 4607182418800017408#64)
+                  })
+              else
+                let b6 ←
+                  Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "sqrt")
+                if b6
+                then
+                  let w ← work.Work.Insts.CoreDefaultDefault.default
+                  ok (some
+                    {
+                      w
+                        with
+                        operations := (F64.ofBits 4613937818241073152#64),
+                        exponentials := (F64.ofBits 4607182418800017408#64)
+                    })
+                else
+                  let b7 ←
+                    Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "rsqrt")
+                  if b7
+                  then
+                    let w ← work.Work.Insts.CoreDefaultDefault.default
+                    ok (some
+                      {
+                        w
+                          with
+                          operations := (F64.ofBits 4613937818241073152#64),
+                          exponentials := (F64.ofBits 4607182418800017408#64)
+                      })
+                  else
+                    let b8 ←
+                      Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "div")
+                    if b8
+                    then let w ← work.mosaic_division
+                         ok (some w)
+                    else work.polynomial_form prim_name
+
+/-- [rime_facts::work::xla_form]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1936:0-1975:1
+    Visibility: public -/
+def work.xla_form (prim_name : Str) : Result (Option work.Work) := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp")
+  if b
+  then
+    let w ← work.Work.Insts.CoreDefaultDefault.default
+    ok (some
+      {
+        w
+          with
+          operations := (F64.ofBits 4618441417868443648#64),
+          exponentials := (F64.ofBits 4607182418800017408#64),
+          integer_operations := (F64.ofBits 4607182418800017408#64)
+      })
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "exp2")
+    if b1
+    then
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok (some
+        {
+          w
+            with
+            operations := (F64.ofBits 4619567317775286272#64),
+            exponentials := (F64.ofBits 4607182418800017408#64),
+            integer_operations := (F64.ofBits 4607182418800017408#64)
+        })
+    else
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log")
+      if b2
+      then
+        let w ← work.Work.Insts.CoreDefaultDefault.default
+        ok (some
+          {
+            w
+              with
+              operations := (F64.ofBits 4626041242239631360#64),
+              conversions := (F64.ofBits 4607182418800017408#64),
+              integer_operations := (F64.ofBits 4616189618054758400#64)
+          })
+      else
+        let b3 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log2")
+        if b3
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            {
+              w
+                with
+                operations := (F64.ofBits 4626322717216342016#64),
+                conversions := (F64.ofBits 4607182418800017408#64),
+                integer_operations := (F64.ofBits 4616189618054758400#64)
+            })
+        else
+          let b4 ← Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "log1p")
+          if b4
+          then
+            let w ← work.Work.Insts.CoreDefaultDefault.default
+            ok (some
+              {
+                w
+                  with
+                  operations := (F64.ofBits 4626041242239631360#64),
+                  conversions := (F64.ofBits 4607182418800017408#64),
+                  integer_operations := (F64.ofBits 4618441417868443648#64)
+              })
+          else
+            let b5 ←
+              Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "sqrt")
+            if b5
+            then
+              let w ← work.Work.Insts.CoreDefaultDefault.default
+              ok (some
+                {
+                  w
+                    with
+                    operations := (F64.ofBits 4613937818241073152#64),
+                    exponentials := (F64.ofBits 4607182418800017408#64)
+                })
+            else
+              let b6 ←
+                Str.Insts.CoreCmpPartialEqStr.eq prim_name (toStr "rsqrt")
+              if b6
+              then
+                let w ← work.Work.Insts.CoreDefaultDefault.default
+                ok (some
+                  {
+                    w
+                      with
+                      operations := (F64.ofBits 4613937818241073152#64),
+                      exponentials := (F64.ofBits 4607182418800017408#64)
+                  })
+              else ok none
+
+/-- [rime_facts::work::conversion_form]:
+    Source: 'crates/rime-facts/src/work.rs', lines 1977:0-2014:1
+    Visibility: public -/
+def work.conversion_form
+  (src_dtype : Str) (dst_dtype : Str) : Result (Option work.Work) := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq src_dtype (toStr "float32")
+  if b
+  then
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "bfloat16")
+    if b1
+    then
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok (some { w with conversions := (F64.ofBits 4602678819172646912#64) })
+    else
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float16")
+      if b2
+      then
+        let w ← work.Work.Insts.CoreDefaultDefault.default
+        ok (some { w with conversions := (F64.ofBits 4602678819172646912#64) })
+      else
+        let b3 ←
+          Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float8_e4m3fn")
+        if b3
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            { w with conversions := (F64.ofBits 4602678819172646912#64) })
+        else
+          let b4 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "int32")
+          if b4
+          then
+            let w ← work.Work.Insts.CoreDefaultDefault.default
+            ok (some
+              {
+                w
+                  with
+                  operations := (F64.ofBits 4611686018427387904#64),
+                  conversions := (F64.ofBits 4607182418800017408#64)
+              })
+          else ok none
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq src_dtype (toStr "bfloat16")
+    if b1
+    then
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float32")
+      if b2
+      then
+        let w ← work.Work.Insts.CoreDefaultDefault.default
+        ok (some
+          { w with integer_operations := (F64.ofBits 4607182418800017408#64) })
+      else
+        let b3 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float16")
+        if b3
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            {
+              w
+                with
+                conversions := (F64.ofBits 4602678819172646912#64),
+                integer_operations := (F64.ofBits 4607182418800017408#64)
+            })
+        else ok none
+    else
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq src_dtype (toStr "float16")
+      if b2
+      then
+        let b3 ← Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float32")
+        if b3
+        then
+          let w ← work.Work.Insts.CoreDefaultDefault.default
+          ok (some
+            { w with operations := (F64.ofBits 4607182418800017408#64) })
+        else ok none
+      else
+        let b3 ←
+          Str.Insts.CoreCmpPartialEqStr.eq src_dtype (toStr "float8_e4m3fn")
+        if b3
+        then
+          let b4 ←
+            Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float32")
+          if b4
+          then
+            let w ← work.Work.Insts.CoreDefaultDefault.default
+            ok (some
+              {
+                w
+                  with
+                  operations := (F64.ofBits 4607182418800017408#64),
+                  conversions := (F64.ofBits 4602678819172646912#64)
+              })
+          else ok none
+        else
+          let b4 ← Str.Insts.CoreCmpPartialEqStr.eq src_dtype (toStr "int32")
+          if b4
+          then
+            let b5 ←
+              Str.Insts.CoreCmpPartialEqStr.eq dst_dtype (toStr "float32")
+            if b5
+            then
+              let w ← work.Work.Insts.CoreDefaultDefault.default
+              ok (some
+                { w with conversions := (F64.ofBits 4607182418800017408#64) })
+            else ok none
+          else ok none
+
+/-- [rime_facts::work::software_division_work]:
+    Source: 'crates/rime-facts/src/work.rs', lines 2016:0-2047:1
+    Visibility: public -/
+def work.software_division_work
+  (is_cuda_mp : Bool) (kind : work.KernelFormsKind) : Result work.Work := do
+  if is_cuda_mp
+  then
+    match kind with
+    | work.KernelFormsKind.None =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635470653959438336#64),
+            exponentials := (F64.ofBits 4613937818241073152#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64),
+            fused_multiply_adds := (F64.ofBits 4621819117588971520#64)
+        }
+    | work.KernelFormsKind.Approximate =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635963235168681984#64),
+            exponentials := (F64.ofBits 4613937818241073152#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64),
+            fused_multiply_adds := (F64.ofBits 4621819117588971520#64)
+        }
+    | work.KernelFormsKind.Accurate =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635963235168681984#64),
+            exponentials := (F64.ofBits 4613937818241073152#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64),
+            fused_multiply_adds := (F64.ofBits 4621819117588971520#64)
+        }
+  else
+    match kind with
+    | work.KernelFormsKind.None =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635118810238550016#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64)
+        }
+    | work.KernelFormsKind.Approximate =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635400285215260672#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64)
+        }
+    | work.KernelFormsKind.Accurate =>
+      let w ← work.Work.Insts.CoreDefaultDefault.default
+      ok
+        {
+          w
+            with
+            operations := (F64.ofBits 4635400285215260672#64),
+            conversions := (F64.ofBits 4618441417868443648#64),
+            integer_operations := (F64.ofBits 4636385447633747968#64)
+        }
+
+/-- [rime_facts::work::tpu_passes]:
+    Source: 'crates/rime-facts/src/work.rs', lines 2049:0-2056:1
+    Visibility: public -/
+def work.tpu_passes (precision_name : Str) : Result (Option Std.I64) := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq precision_name (toStr "DEFAULT")
+  if b
+  then ok (some 1#i64)
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq precision_name (toStr "HIGH")
+    if b1
+    then ok (some 3#i64)
+    else
+      let b2 ←
+        Str.Insts.CoreCmpPartialEqStr.eq precision_name (toStr "HIGHEST")
+      if b2
+      then ok (some 6#i64)
+      else ok none
+
+/-- [rime_facts::work::tpu_algorithm_precision]:
+    Source: 'crates/rime-facts/src/work.rs', lines 2058:0-2065:1
+    Visibility: public -/
+def work.tpu_algorithm_precision
+  (preset_name : Str) : Result (Option Str) := do
+  let b ←
+    Str.Insts.CoreCmpPartialEqStr.eq preset_name (toStr "BF16_BF16_F32")
+  if b
+  then ok (some (toStr "DEFAULT"))
+  else
+    let b1 ←
+      Str.Insts.CoreCmpPartialEqStr.eq preset_name (toStr "BF16_BF16_F32_X3")
+    if b1
+    then ok (some (toStr "HIGH"))
+    else
+      let b2 ←
+        Str.Insts.CoreCmpPartialEqStr.eq preset_name (toStr "BF16_BF16_F32_X6")
+      if b2
+      then ok (some (toStr "HIGHEST"))
+      else ok none
+
+/-- [rime_facts::work::mode_work_field]:
+    Source: 'crates/rime-facts/src/work.rs', lines 2067:0-2075:1
+    Visibility: public -/
+def work.mode_work_field (mode : Str) : Result Str := do
+  let b ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "16bit")
+  if b
+  then ok (toStr "flops")
+  else
+    let b1 ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "tf32")
+    if b1
+    then ok (toStr "tf32_flops")
+    else
+      let b2 ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "8bit")
+      if b2
+      then ok (toStr "fp8_flops")
+      else
+        let b3 ← Str.Insts.CoreCmpPartialEqStr.eq mode (toStr "fp32")
+        if b3
+        then ok (toStr "operations")
+        else ok (toStr "unpriced_operations")
 
 end rime_facts
