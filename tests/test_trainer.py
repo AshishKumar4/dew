@@ -234,6 +234,31 @@ def test_a_run_trains_past_a_validation_warm_that_fails_and_scores_its_evaluatio
                                                                     log_every=1, eval_every=2)
 
 
+class CountedWarm(Regression):
+    """A regression counting its validation programs built over shapes (a warm's, `warms`)."""
+
+    def __init__(self):
+        super().__init__()
+        self.warms = 0
+
+    def _validation_report(self, variables, batch, step, *, loss, evaluate):
+        self.warms += any(isinstance(leaf, jax.ShapeDtypeStruct) for leaf in jax.tree.leaves(variables))
+        return super()._validation_report(variables, batch, step, loss=loss, evaluate=evaluate)
+
+
+def test_a_run_whose_validation_warm_cannot_run_beside_training_never_waits_on_one(tmp_path):
+    """A run whose validation warm cannot run beside its training (a rollout's, as a pool's, a profiled or a
+    tuned one's) leaves its evaluations to compile their programs where each first runs: the loop never stops
+    for a warm (`Trainer._warmed`; row 17286: it waited one out after its first save), and every evaluation
+    scores."""
+    objective, tracker = CountedWarm(), RecordingTracker()
+    state = make_trainer(tmp_path, objective=objective, tracker=tracker,
+                         rollout=lambda state, batch, key, **options: batch).fit(
+        dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=2, checkpoint_every=1)
+    assert int(state.step) == 4 and objective.warms == 0
+    assert {2, 4} <= {step for step, scalars in tracker.scalars if "val/loss" in scalars}
+
+
 def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
     """A cooldown branch's evaluation or a run's final one that fails ends no run, as a midway one's does not
     (`Evaluator.survived`): past a failed cooldown evaluation the run trains on to its last step and scores

@@ -157,7 +157,7 @@ def test_a_pool_whose_held_out_share_holds_a_token_past_its_table_refuses_on_eve
     assert sorted(report["refused"] for report in reports) == ["OutsideTable", "PeerFailure"]
 
 
-@pytest.mark.parametrize("mode", ["survived_validation", "evicted_validation"])
+@pytest.mark.parametrize("mode", ["survived_validation", "evicted_validation", "finished_validation"])
 def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_path, mode):
     """A two-process fit whose evaluations fail on one rank alone, in work that rank does on its own, trains
     past each on every rank to its last step: each rank's own work is agreed before the next collective, so
@@ -165,7 +165,9 @@ def test_a_pool_trains_past_an_evaluation_one_rank_fails_on_its_host_alone(tmp_p
     in the next. Its rows' token count, then the weights it brings to its devices (`survived_validation`);
     or, keeping its average in the host's memory, the average as it comes to the devices after every rank
     freed its live weights for it (`evicted_validation`): every rank, the failing one and its peer that met
-    the failure at the agreement, puts them back (`Evaluator.restored`)."""
+    the failure at the agreement, puts them back (`Evaluator.restored`); or past the evaluation's last
+    collective, a score it finishes on its host (`finished_validation`): every rank agrees the evaluation's
+    outcome before any goes on (`Evaluator.survived`, row 17286)."""
     tokens = np.arange(65, dtype=np.uint16) % 64
     train = write_token_corpus(tmp_path / "tokens", tokens, tokens, vocab_size=64)
     reports = run_pool(mode, tmp_path / "pool", 2, devices=1, tokens=train.train, held_tokens=train.train,

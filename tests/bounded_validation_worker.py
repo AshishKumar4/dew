@@ -88,8 +88,32 @@ def evicted_validation(args) -> dict:
     return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
 
 
+def finished_validation(args) -> dict:
+    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone past its last
+    collective, as a score the rank finishes on its host: every rank agrees the evaluation's outcome before
+    any goes on (`Evaluator.survived`) and trains past it, none training while its peer says the failure."""
+    import jax
+
+    from dew.data.dataset import Loading
+    from dew.training import evaluation
+
+    scored, failed = evaluation.Evaluator.evaluation, []
+
+    def finishing(self, *args, **options):
+        made = scored(self, *args, **options)
+        if jax.process_index() == 1 and not failed:
+            failed.append("finished")
+            raise RuntimeError("a score this rank cannot finish on its host")
+        return made
+
+    evaluation.Evaluator.evaluation = finishing
+    trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
+    data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
+    return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
+
+
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
-         "evicted_validation": evicted_validation}
+         "evicted_validation": evicted_validation, "finished_validation": finished_validation}
 
 
 def main(argv=None) -> None:
