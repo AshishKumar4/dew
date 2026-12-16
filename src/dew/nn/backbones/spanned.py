@@ -130,14 +130,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     arrays, metadata_of = holes(attention_metadata, lambda leaf: isinstance(leaf, jax.Array | np.ndarray))
     # The metadata a sub-block reads that a derivative moves (a cross-attention's context).
     moving = tuple(place for place, leaf in enumerate(arrays) if _differentiable(leaf))
-    # Outside a pass the loop recomputes, each sub-block's forward keeps its pullback for the reverse, its
-    # residuals the run's rung's: a checkpoint of its own keeping `kept` where the run names no rung or one
-    # recomputing named residuals itself, and its layers' own checkpoints under a rung keeping named
-    # residuals, on device or offloaded (`DecoderBlock._rematted`), where its sub-blocks read no finished
-    # offsets (a first pass's, a plain run's; row 17070). A later evaluation's sub-blocks read every finished
-    # offset, which their layers' checkpoints hold among their inputs, a sub-block's pullback the pass's
-    # every offset and the pass's pullbacks n times n of them (row 16804): under such a rung they keep their
-    # endpoints, as a pass the loop recomputes keeps its own, and the reverse recomputes each sub-block.
+    # Where each sub-block's forward keeps its pullback (the docstring's last sentence; rows 16804, 17070).
     pulled = not _RECOMPUTED.get() and (kept is not None or initial is None)
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
 
@@ -210,13 +203,16 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
-    last = endpoints[-1]
-    if state is None:
-        return last
-    opened = _opened(stream, endpoints)
-    finished = None if initial is None else (endpoints - opened).astype(initial.dtype)
+    return endpoints[-1] if state is None else _closed(stream, state, endpoints)
+
+
+def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array) -> SpanCarry:
+    """The carry past a span's last sub-block, from the `stream` it opened at and its sub-blocks' `endpoints`:
+    each sub-block's offset written in `state`'s dtypes, the finished ones where `state` reads them."""
+    last, opened = endpoints[-1], _opened(stream, endpoints)
+    finished = None if state.finished is None else (endpoints - opened).astype(state.finished.dtype)
     written = endpoints.astype(state.written.dtype) - opened.astype(state.written.dtype)
-    return SpanCarry(last, SpanState(last, finished, written, jnp.asarray(count, jnp.int32)))
+    return SpanCarry(last, SpanState(last, finished, written, jnp.asarray(endpoints.shape[0], jnp.int32)))
 
 
 def _opened(stream: jax.Array, endpoints: jax.Array) -> jax.Array:

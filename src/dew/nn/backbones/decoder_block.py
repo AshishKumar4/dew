@@ -733,7 +733,7 @@ def remat_policy(
         unknown = sorted(set(value) - set(fields))
         if unknown:
             raise ValueError(f"a remat record holds a policy's fields, {fields}, got {unknown}")
-        return RematPolicy(**value)
+        return dataclasses.replace(RematPolicy(), **value)
     raise ValueError(
         f"remat is a RematPolicy, its name, its record, or None, not {value!r}")
 
@@ -798,8 +798,8 @@ def remat_record(remat: RematPolicy | None) -> JSON:
     names = [name for name, policy in REMAT_POLICIES.items() if policy == remat]
     if names:
         return names[0]
-    lists = ({'recompute': list(remat.recompute)} if remat.recompute
-             else {'save': list(remat.save), 'offload': list(remat.offload)})
+    lists: dict[str, JSON] = ({'recompute': list(remat.recompute)} if remat.recompute
+                              else {'save': list(remat.save), 'offload': list(remat.offload)})
     # Each field added since records were first saved (`ADDED`) where it holds other than its default.
     return {**lists, **{field.name: getattr(remat, field.name) for field in dataclasses.fields(remat)
                         if field.metadata.get(ADDED) and getattr(remat, field.name) != field.default}}

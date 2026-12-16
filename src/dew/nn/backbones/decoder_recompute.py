@@ -143,8 +143,9 @@ def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
         case {"save": list(saves), "offload": list(offloads), **rest} if (
                 named is None and not rest.get("recompute") and set(rest) <= fields
                 and {str(name) for name in (*saves, *offloads)} <= known):
-            named = RematPolicy(**rest, save=tuple(Residual(str(name)) for name in saves),
-                                offload=tuple(Residual(str(name)) for name in offloads))
+            named = dataclasses.replace(RematPolicy(), **rest,
+                                        save=tuple(Residual(str(name)) for name in saves),
+                                        offload=tuple(Residual(str(name)) for name in offloads))
         case _:
             pass
     here, there = rank(decoder.remat), None if named is None and record is not None else rank(named)

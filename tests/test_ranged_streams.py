@@ -478,7 +478,9 @@ def test_a_gated_sites_read_on_a_split_mesh_narrows_each_devices_product():
 
     def step(variables, streams):
         def read(variables, streams):
-            return site.apply(variables, streams).read
+            gated = site.apply(variables, streams)
+            assert isinstance(gated, hyper_connections.GatedRead)
+            return gated.read
 
         out, pull = jax.vjp(read, variables, streams)
         return pull(out)
