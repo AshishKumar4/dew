@@ -255,6 +255,14 @@ class CompileAccounting:
                       oracle_unkeyable=unkeyable)
         print(f"oracle verdicts: {held} held, {solved} solved, {refused} refused, {unkeyable} unkeyable",
               flush=True)
+        # The marked spans that fell short of being shared (`dew.algebra.records.spans`): each traced afresh.
+        spans = algebra_records.spans(process=True) if algebra_records is not None else {}
+        unkeyed, unheld, identified, undeclared = (
+            spans.get(outcome, 0) for outcome in ("unkeyed", "unheld", "identified", "undeclared"))
+        result.update(spans_unkeyed=unkeyed, spans_unheld=unheld, spans_identified=identified,
+                      spans_undeclared=undeclared)
+        print(f"unshared spans: {unkeyed} unkeyed, {unheld} unheld, {identified} identified, "
+              f"{undeclared} undeclared", flush=True)
         writer = sys.modules.get("compile_evidence")
         result.update(optional_compile_writes_queued=writer.WRITES.queued if writer else 0,
                       optional_compile_writes_skipped=writer.WRITES.skipped if writer else 0)

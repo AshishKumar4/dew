@@ -6,7 +6,6 @@ them onto the lanes.
 
 Fast defaults only: an accurate form keeps its exact exponential."""
 
-import dataclasses
 import functools
 import operator
 from collections.abc import Callable
@@ -19,9 +18,10 @@ from jax._src.pallas import mpmd
 from jax._src.pallas.mosaic_gpu import core as gpu_core
 from jax.extend import core as jcore
 
+from dew._rime import facts as cost, op_work as operation_work
 from dew.nn import programs
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates import cost, emission, operation_work, report
+from dew.nn.kernels.templates import emission, report
 
 POLY_EX2 = (1.0, 0.695146143436431884765625, 0.227564394474029541015625, 0.077119089663028717041015625)
 """2^f on [0, 1] as a cubic in f, lowest power first: Sollya's `fpminimax(2^x, 3, [|single...|], [0;1],
@@ -188,7 +188,7 @@ def derived_split(kernel, unit: int, alike: tuple[tuple[int, ...], ...] | None =
                cost.Work())
     if not step.exponentials:
         return None
-    other = cost.repeated(dataclasses.replace(step, exponentials=0.0), 1.0 / step.exponentials)
+    other = cost.repeated(step.replace(exponentials=0.0), 1.0 / step.exponentials)
     # Its every step's tile of a width (a peeled, a paired and a last step's alike) derived once.
     return functools.cache(functools.partial(emulated_columns, target, other=other, unit=unit))
 

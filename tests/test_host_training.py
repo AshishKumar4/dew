@@ -701,6 +701,33 @@ def test_a_fit_its_devices_hold_only_streamed_trains_as_the_streamed_layout_stat
 
 
 @pytest.mark.usefixtures("scanned_stacks")
+@pytest.mark.parametrize("short", [0, 4], ids=["no-plan", "no-room-for-the-state"])
+def test_a_fit_its_devices_hold_no_plan_of_tries_its_optimizer_state_on_the_host_before_it_refuses(short):
+    """A fresh fit on GPUs (the host's CPUs standing in for H100s) that hold no plan of the decoder's step,
+    whether its Adam state stays on them or is kept in the host's memory (`Layout(host=("opt_state",))`,
+    whose chunks the commit fetches a CPU's compile counts among the step's temporaries) or its parameters
+    are streamed, tries the optimizer state in the host's memory before it refuses
+    (`streaming._spilled_taken`, the commit's fields the state holds: no EMA here), and its choice records
+    the field set it tried (`Choice.spilled`): on devices that hold its state between steps, whose plan's
+    search was refused, and on devices short of a quarter of it (`short`), which refuse its layout
+    (`Overfull`) and hold it with its optimizer state in the host's memory."""
+    from model_support import memory_limited_to
+
+    from dew.mesh import LayoutRefused
+    from dew.training.ahead import stand_in_gpus
+    from dew.training.planning import PlanRefused
+
+    state, *_ = streaming_needs()
+    limit = state - (state // short if short else 0)
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.devices("cpu"), memory_limited_to(limit)):
+        refused = streaming_decoder(optimizer=STREAMING_ADAM)
+        with pytest.raises((PlanRefused, LayoutRefused)):
+            refused.fit(streaming_data(), steps=1, log_every=100)
+    choice = refused.layout_choice
+    assert choice is not None and choice.spilled == (("opt_state",),) and not choice.held, choice
+
+
+@pytest.mark.usefixtures("scanned_stacks")
 @pytest.mark.tpu(reason="a TPU prices the streamed step by its stated host link (row 7908)")
 def test_a_tpu_that_holds_only_the_streamed_step_streams_on_par_with_its_device_plan():
     """A fresh bf16 fit on a TPU stated to hold the decoder's streamed step and not its device plan (its
@@ -869,6 +896,17 @@ def test_a_streamed_step_one_process_cannot_compile_leaves_every_process_on_the_
     assert [report["priced"] for report in reports] == [1, 1], reports
     assert [report["streams"] for report in reports] == [False, False], reports
     assert [report["choice"]["fits"] for report in reports] == [False, False], reports
+
+
+def test_a_state_one_process_cannot_hold_is_refused_on_every_process_alike_before_it_spills(tmp_path):
+    """Two processes choosing a fresh run's layout on pools that straddle its state between steps, one too
+    small for it, read its overflow alike (`Overfull`, the pool's one reading in `Layout.validate`): both try
+    its optimizer state in the host's memory and end alike, neither waiting on the other, where a process
+    whose own devices held the state raised its peer's failure and its peer tried the spill alone."""
+    from test_multiprocess import run_pool
+
+    reports = run_pool("overfull_straddled", tmp_path / "pool", 2, timeout=900)
+    assert reports[0] == reports[1] and reports[0]["spilled"] == [["opt_state"]], reports
 
 
 @attending("xla")

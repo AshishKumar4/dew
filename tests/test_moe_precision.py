@@ -470,6 +470,86 @@ def test_an_expert_layers_step_over_its_own_slots_scatters_no_float(recipe):
     assert not scattered, scattered
 
 
+@pytest.mark.parametrize("activation", ["swiglu", "relu2"], ids=["gated", "ungated"])
+def test_an_expert_layers_mxfp8_step_rounds_its_fp32_banks_where_their_quantization_reads_them(activation):
+    """An expert layer's training step under the MXFP8 recipe takes each fp32 bank's compute values where
+    its quantization reads the master (`projections.recipe_projection`'s `rounded_to`, the gate and up
+    joined as one product's columns, `recipe_joined`'s): no bf16 copy of a bank anywhere in its program,
+    where each bank was cast to bf16 and back behind barriers before its quantize read it; the banks'
+    gradients the master's fp32."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+
+    rng = np.random.default_rng(17001)
+    layer = ExpertMLP(num_experts=4, hidden_features=32, out_features=64, dtype=jnp.bfloat16,
+                      activation=activation)
+    x = jnp.asarray(rng.normal(size=(12, 64)), jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(12)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (12, 2)), jnp.float32)
+    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
+    banks = {leaf.shape for leaf in jax.tree.leaves(params) if leaf.ndim == 3}
+
+    def loss(params, x):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
+
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
+    with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
+          generation.run_precision(numerics)):
+        closed = jax.make_jaxpr(jax.grad(loss))(params, x)
+        grads = jax.eval_shape(jax.grad(loss), params, x)
+    copies = [read for eqn in programs.equations(closed.jaxpr)
+              if eqn.primitive is jax.lax.convert_element_type_p and eqn.params["new_dtype"] == jnp.bfloat16
+              and isinstance(read := eqn.invars[0].aval, ShapedArray) and read.shape in banks]
+    assert banks and not copies, copies
+    assert all(leaf.dtype == jnp.float32 for leaf in jax.tree.leaves(grads))
+
+
+def test_an_expert_layers_mxfp8_step_chains_its_projections_quantizing_its_hidden_activation_once():
+    """An expert layer's gated MLP under the MXFP8 recipe runs its three projections as one chain
+    (`projections.recipe_chain`): a B200's step quantizes its hidden activation in one launch reading the
+    gate's and up's products (`mx_gated_quantize`), the activation never stored, where its projections ran
+    apart, the activation formed and then quantized on its own; its value and its gradients are those of its
+    projections apart, which a rung retaining the gated product (never formed by the chain) runs."""
+    from dew.nn import programs
+    from dew.nn.moe import ExpertMLP
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics
+    from dew.nn.residuals import Residual, recomputing
+
+    rng = np.random.default_rng(17013)
+    layer = ExpertMLP(num_experts=4, hidden_features=32, out_features=64, dtype=jnp.bfloat16,
+                      activation="swiglu")
+    x = jnp.asarray(rng.normal(size=(12, 64)), jnp.bfloat16)
+    indices = jnp.asarray(np.stack([rng.permutation(4)[:2] for _ in range(12)]), jnp.int32)
+    weights = jnp.asarray(rng.uniform(0.1, 1.0, (12, 2)), jnp.float32)
+    params = layer.init(jax.random.key(0), x, weights, indices)["params"]
+
+    def loss(params, x):
+        return jnp.sum(jnp.asarray(layer.apply({"params": params}, x, weights, indices), jnp.float32))
+
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe="mxfp8", roles=("experts",)))
+    with (generation.assumed("sm100"), kernel_choices(mx_quantize="pallas"),
+          generation.run_precision(numerics)):
+        program = jax.make_jaxpr(loss)(params, x)
+    names = [str(eqn.params.get("name_and_src_info") or eqn.params.get("name"))
+             for eqn in programs.equations(program.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
+    assert sum("mx_gated_quantize" in name for name in names) == 1, names
+
+    step = jax.value_and_grad(loss, argnums=(0, 1))
+    with generation.run_precision(numerics):
+        chained = jax.jit(step)(params, x)
+        with recomputing((), retained=(Residual.GATED_PRODUCT,)):
+            apart = jax.jit(step)(params, x)
+    paths = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_flatten_with_path(chained)[0]]
+    same = [np.array_equal(one, two) for one, two in zip(jax.tree.leaves(chained), jax.tree.leaves(apart),
+                                                          strict=True)]
+    assert dict(zip(paths, same, strict=True)) == dict.fromkeys(paths, True)
+
+
 TOKENS, WIDTH = 512, 256
 """An expert layer's tokens and width in its launches' witnesses (`_launched_step`)."""
 

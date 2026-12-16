@@ -2095,6 +2095,28 @@ def mode_streamed_refused(args) -> dict:
     return {"streams": trainer.host_master, "choice": trainer.layout_choice.record(), "priced": len(priced)}
 
 
+def mode_overfull_straddled(args) -> dict:
+    """A fresh fit choosing its layout across two processes on stand-in H100s whose pools straddle its state
+    between steps, process 0's two MiB, process 1's roomy: each process's refusal, where it refused, and the
+    field sets its choice tried keeping in the host's memory, which the pool's one reading of the state's
+    overflow decides (`Overfull`, agreed in `Layout.validate`)."""
+    from model_support import memory_limited_to
+    from test_host_training import STREAMING_ADAM, assumed_on_cpu, streaming_data, streaming_decoder
+
+    from dew.training.ahead import stand_in_gpus
+
+    memory = memory_limited_to(2 * 2 ** 20) if args.process_id == 0 else 80 * 2 ** 30
+    refused = None
+    with assumed_on_cpu("sm90"), stand_in_gpus(jax.local_devices(), memory):
+        trainer = streaming_decoder(optimizer=STREAMING_ADAM)
+        try:
+            trainer.fit(streaming_data(), steps=1, log_every=100)
+        except Exception as error:  # The outcome each process reports, compared across them.
+            refused = type(error).__name__
+    choice = trainer.layout_choice
+    return {"refused": refused, "spilled": None if choice is None else choice.record()["spilled"]}
+
+
 def mode_whole_validation(args) -> dict:
     """The validation passes of the evaluated objectives in `--part` i (`POOLED`'s ith), and in part 0
     `Perplexity`'s, on this pool, as `tests/test_whole_validation.py` runs them on one process."""
@@ -2246,6 +2268,7 @@ def mode_watched_agreement(args) -> dict:
 MODES = {"matrix": mode_matrix, "token_budget": mode_token_budget, "schedule_fit": mode_schedule_fit,
          "decision_publish": mode_decision_publish, "watched_agreement": mode_watched_agreement,
          "host_training": mode_host_training, "streamed_refused": mode_streamed_refused,
+         "overfull_straddled": mode_overfull_straddled,
          "whole_validation": mode_whole_validation, "host_fields": mode_host_fields,
          "topology": mode_topology, "data": mode_data, "online_data": mode_online_data,
          "packed": functools.partial(mode_data, packed=True), "masked_generation": mode_masked_generation,

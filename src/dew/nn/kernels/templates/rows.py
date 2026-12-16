@@ -19,8 +19,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as gpu, triton
 
+from dew._rime import facts as cost
 from dew.nn.kernels import generation, launches, targets
-from dew.nn.kernels.templates import across, bundles, cost, mosaic, outputs, resources, rings, scan
+from dew.nn.kernels.templates import across, bundles, mosaic, outputs, resources, rings, scan
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.sharding import varied_alike
 
@@ -112,6 +113,8 @@ class Row:
 
     held: Any
     interpret: bool
+    exchanged: Any = None
+    """The shared memory its rank decisions' counts are exchanged through (`map_rows`' `ranked`), or None."""
 
     def _laid(self, values):
         return values if self.interpret else gpu.layout_cast(values, scan.blocked(values.size))
@@ -132,30 +135,46 @@ class Row:
         """Reduce with the same lane layout and scratch as a warpgroup scan."""
         return scan.summed(values.astype(jnp.float32), self.held, interpret=self.interpret)
 
+    def ranked(self, held, threshold, base, bound, decision: "scan.Ranked"):
+        """How many of a rank decision's candidates meet `bound` (`scan.ranked`), every position the same,
+        through the shared memory `map_rows` allocated for its decisions (`ranked`)."""
+        return scan.ranked(held, threshold, base, bound, self.exchanged, decision, interpret=self.interpret)
 
-def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0):
+
+def map_rows(x, transform: Callable, *, out_type: Callable, name: str, pad: float = 0, ranked: int = 0,
+             beside: tuple = ()):
     """Map one warpgroup per row. `out_type` receives the padded operand for axis provenance.
-    A vector result is a whole-program output, so exactly one row can write it."""
+    A vector result is a whole-program output, so exactly one row can write it. With `ranked`, the bits a
+    rank decision of its transform's takes (`Row.ranked`), the shared memory they exchange through. With
+    `beside`, further rows each `(array, pad)` of `x`'s shape, loaded beside its own and handed to
+    `transform` after them (a prologue's inputs the program forms its row from)."""
     rows, size = x.shape
     width = padded(size)
-    if width != size:
-        x = jnp.pad(x, ((0, 0), (0, width - size)), constant_values=pad)
+
+    def padded_row(array, fill):
+        return array if width == size else jnp.pad(array, ((0, 0), (0, width - size)), constant_values=fill)
+
+    x = padded_row(x, pad)
+    given = (x, *(padded_row(array, fill) for array, fill in beside))
     declared = out_type(x)
     if rows != 1 and any(len(out.shape) == 1 for out in declared):
         raise ValueError("a vector output needs a single row to write it")
     interpret = generation.backend() != "gpu"
 
-    def entry(source, *refs):
-        *destinations, held = refs
+    def entry(*refs):
+        sources, refs = refs[:len(given)], refs[len(given):]
+        destinations, (held, *exchanged) = refs[:len(declared)], refs[len(declared):]
         index = lax.axis_index("rows")
-        values = gpu.load(source.at[index], layout=scan.blocked(width), optimized=False)
-        answer = transform(Row(held, interpret), values)
+        values = [gpu.load(source.at[index], layout=scan.blocked(width), optimized=False)
+                  for source in sources]
+        answer = transform(Row(held, interpret, *exchanged), *values)
         for output, value in zip(destinations, answer, strict=True):
             dest = output.at[index] if len(output.shape) == 2 else output
             gpu.store(dest, value, optimized=False)
 
-    return tuple(_warpgroup(entry, (x,), declared, name=name, grid=(rows,), width=width,
-                            vectors=1 + len(declared), interpret=interpret, scratch=(scan.scratch(),)))
+    scratch = (scan.scratch(), *((scan.ranked_scratch(ranked),) if ranked else ()))
+    return tuple(_warpgroup(entry, given, declared, name=name, grid=(rows,), width=width,
+                            vectors=len(given) + len(declared), interpret=interpret, scratch=scratch))
 
 
 def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
@@ -163,7 +182,16 @@ def _masked(entry, operands, out_type, *, name, grid, warps, interpret):
     # masked gathers or scatters, or a lane count different from a warpgroup.
     params = triton.CompilerParams(num_warps=warps, num_stages=1)
     return launches.pallas_call(entry, name=name, grid=grid, out_shape=out_type, interpret=interpret,
-                                compiler_params=params)(*operands)
+                                compiler_params=params,
+                                cost_estimate=_no_products(operands, out_type))(*operands)
+
+
+def _no_products(operands, out_type) -> pl.CostEstimate:
+    """A row launch's cost as its call states it (`launches.pallas_call`): no matrix product, so no FLOPs
+    the step's count reads (its call's `cost_estimate_json`), and the bytes of its operands and outputs."""
+    held = [leaf for leaf in jax.tree.leaves((operands, out_type)) if hasattr(leaf, "shape")]
+    return pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=sum(
+        math.prod(leaf.shape) * jnp.dtype(leaf.dtype).itemsize for leaf in held))
 
 
 def _warps():
@@ -189,39 +217,65 @@ def block_shape(block: int) -> tuple[int, int]:
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[True],
-               tile: tuple[int, int] | None = None, warps: int | None = None) -> jax.Array: ...
+               tile: tuple[int, int] | None = None, warps: int | None = None,
+               tiled: bool = False, parts: int = 1, kept=None) -> jax.Array: ...
 @overload
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: Literal[False] = False,
-               tile: tuple[int, int] | None = None,
-               warps: int | None = None) -> tuple[jax.Array, jax.Array]: ...
+               tile: tuple[int, int] | None = None, warps: int | None = None,
+               tiled: bool = False, parts: int = 1, kept=None) -> tuple[jax.Array, ...]: ...
 def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool, interpret: bool,
                code_dtype, pack: int = 1, tensor=None, live=None, decoded: bool = False,
-               tile: tuple[int, int] | None = None, warps: int | None = None):
+               tile: tuple[int, int] | None = None, warps: int | None = None, tiled: bool = False,
+               parts: int = 1, kept=None):
     """A masked block map. The hook sees fp32 rows in the blocked orientation and returns
     the codes and scale bytes in that orientation. A decoded hook returns only the values,
-    which are placed back in source order. Packed codes occupy one byte per `pack` entries."""
+    which are placed back in source order. Packed codes occupy one byte per `pack` entries. `tiled`: the
+    scale bytes stored in Blackwell's block-scale tiles (`mosaic_sm100.scales_tiled`'s layout, each stored
+    at its `scale_tile_place`) as its block-scaled products read them, no pass laying them out after; each
+    matrix's rows of the laid orientation whole 128s and its scales a row whole 4s. `parts`: the source
+    `[..., rows, parts * depth]` its `parts` equal column ranges side by side (a joined product's gate and
+    up), each tile read in each at its column, the hook given one fp32 tile a part and its codes and scales
+    one part's wide, `depth`, in either orientation; none decoded. `kept`, a dtype: the hook returns the
+    values it coded too, stored in `kept` in the source's layout one part wide (`[..., rows, depth]`, a gated
+    MLP's hidden activation kept beside its codes), a third output; none decoded."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
     height, width = block_shape(block) if tile is None else tile
     if (height if transpose else width) % block or block % pack:
         raise ValueError("a tile must contain whole blocks and each block whole packed units")
-    depth, total = x.shape[-1], math.prod(x.shape[:-1])
+    if tiled and decoded:
+        raise ValueError("a decoded map stores values in the source's layout, no scales to tile")
+    if kept is not None and decoded:
+        raise ValueError("a decoded map's values are its one output: none kept beside codes")
+    if parts < 1 or (parts > 1 and decoded) or x.shape[-1] % parts:
+        raise ValueError(f"a map of {parts} column ranges reads whole ranges of a source {x.shape} "
+                         f"(decoded={decoded}): its codes and scales stored, one range wide, no values "
+                         "in the source's own layout")
+    joined, total = x.shape[-1], math.prod(x.shape[:-1])
+    depth = joined // parts
     period = x.shape[-2] if x.ndim > 1 else 1
     along = period if transpose else depth
     if along % block:
         raise ValueError(f"extent {along} leaves a partial block of {block}")
-    source = x.reshape(total, depth)
+    source = x.reshape(total, joined)
     # The rows of each period a load reads, where a caller states fewer than all: none read past them.
     bound = () if live is None else (jnp.reshape(jnp.asarray(live, jnp.int32), (1,)),)
     scale = () if tensor is None else (jnp.asarray(tensor, jnp.float32).reshape(1),)
     source, *rest = varied_alike((source, *bound, *scale))
     bound, scale = rest[:len(bound)], rest[len(bound):]
-    shape = (*x.shape[:-2], depth, period) if transpose else x.shape
-    across = math.prod(shape[:-1])
+    shape = (*x.shape[:-2], depth, period) if transpose else (*x.shape[:-1], depth)
+    across, scales = math.prod(shape[:-1]), along // block
+    tiles = _scale_tiles(shape, scales) if tiled else None
     if decoded:
         out_type = (jax.ShapeDtypeStruct(source.shape, code_dtype),)
     else:
+        # Tiled, the scale bytes as rows of a tile's lanes' bytes (`mosaic_sm100.scale_tile_place`'s).
+        lane = mosaic_sm100.SCALE_TILE[1]
+        laid = (across, scales) if tiles is None else (across * scales // lane, lane)
         out_type = (jax.ShapeDtypeStruct((across, along // pack), code_dtype),
-                   jax.ShapeDtypeStruct((across, along // block), jnp.uint8))
+                   jax.ShapeDtypeStruct(laid, jnp.uint8),
+                   *(() if kept is None else (jax.ShapeDtypeStruct((total, depth), kept),)))
 
     def entry(src, *refs):
         ends, refs = refs[:len(bound)], refs[len(bound):]
@@ -232,12 +286,18 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
         at = rows[:, None], cols[None, :]
         inside = (at[0] < total) & (at[1] < depth)
         valid = inside if not ends else inside & ((at[0] % period) < ends[0][0])
-        values = triton.load(src.at[at], mask=valid, other=0).astype(jnp.float32)
-        value = transform(values.T if transpose else values, *extra)
+        # Each part's tile at its own columns, one load a part (`parts`); the first at the tile's own.
+        values = [triton.load(src.at[at if not part else (at[0], at[1] + part * depth)], mask=valid,
+                              other=0).astype(jnp.float32) for part in range(parts)]
+        value = transform(*(each.T if transpose else each for each in values), *extra)
         if decoded:
             triton.store(outputs_[0].at[at], value.T if transpose else value, mask=inside)
             return
-        for dest, array, stride in zip(outputs_, value, (pack, block), strict=True):
+        if kept is not None:
+            *value, coded = value
+            triton.store(outputs_[2].at[at], (coded.T if transpose else coded).astype(kept), mask=inside)
+        for dest, array, stride, placed in zip(outputs_[:2], value, (pack, block), (False, tiles is not None),
+                                               strict=True):
             if transpose:
                 starts = r + stride * jnp.arange(height // stride)
                 out = cols[:, None] + depth * (starts[None, :] // period)
@@ -247,6 +307,8 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                 starts = c // stride + jnp.arange(width // stride)
                 index = rows[:, None], starts[None, :]
                 mask = (index[0] < total) & (index[1] < depth // stride)
+            if placed:
+                index = mosaic_sm100.scale_tile_place(*index, scales)
             triton.store(dest.at[index], array, mask=mask)
 
     grid = pl.cdiv(total, height), pl.cdiv(depth, width)
@@ -254,7 +316,25 @@ def map_blocks(x, transform: Callable, *, block: int, name: str, transpose: bool
                      warps=_warps() if warps is None else warps, interpret=interpret)
     if decoded:
         return mapped[0].reshape(x.shape)
-    return tuple(a.reshape(*shape[:-1], along // k) for a, k in zip(mapped, (pack, block), strict=True))
+    codes, scale_bytes, *values = mapped
+    return (codes.reshape(*shape[:-1], along // pack),
+            scale_bytes.reshape(*shape[:-1], scales) if tiles is None else scale_bytes.reshape(tiles),
+            *(each.reshape(*x.shape[:-1], depth) for each in values))
+
+
+def _scale_tiles(shape: tuple[int, ...], scales: int) -> tuple[int, ...]:
+    """The shape `map_blocks`' tiled scale bytes take for a laid `shape` (`[..., rows, along]`), `scales` a
+    row: its matrices' leading axes, then their block-scale tiles (`mosaic_sm100.scale_tiles`). Refused where
+    a matrix's rows are no whole tiles of rows or its scales a row no whole tile's (partial tiles, which the
+    products read whole: `mosaic_sm100.scales_tileable`)."""
+    from dew.nn.kernels.templates import mosaic_sm100
+
+    laid = jax.ShapeDtypeStruct((*shape[:-1], scales), jnp.uint8)
+    if len(shape) < 2 or not mosaic_sm100.scales_tileable(laid):
+        raise ValueError(f"block scales {laid.shape} lie in no whole tiles of {mosaic_sm100.SCALE_ROWS} rows "
+                         f"and {mosaic_sm100.SCALES_A_ROW} scales a row, so none are stored tiled")
+    *lead, rows, _ = laid.shape
+    return (*lead, *mosaic_sm100.scale_tiles(rows, scales))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -361,58 +441,76 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
 
 
-def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *, name: str,
-               interpret: bool, mosaic: bool = True) -> jax.Array:
+def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = None, *,
+               initial: jax.Array | None = None, name: str, interpret: bool,
+               mosaic: bool = True) -> jax.Array:
     """Each output row the sum of the rows of `rows` its row of `table` names, each scaled by its weight where
     `weights` is given: `out[t] = sum_k rows[table[t, k]] * weights[t, k]`, each term widened to fp32 at
     least (and to the weights' dtype), summed in the order `k` runs, from 0, and rounded once to the rows'
     dtype; each output row written once by the one program owning it, no atomics, whatever repeats the table
-    holds: a routed combine (tokens summing the rows their routes name). `rows` `[N, D]`, `table` `[T, K]`
-    int32, each index in range (unchecked: an index past `N` reads past the rows), `weights` `[T, K]`;
-    `[T, D]` of the rows' dtype. A program a tile of a row's columns, its `K` rows' loads issued together, on
-    the warpgroup (`_warpgroup`, a tile of `scan.THREADS` columns times a power of two dividing the width);
-    a masked launch where none does or the warpgroup takes none (`warpgroups`, `mosaic` the caller's
-    admission)."""
-    scaled = weights is not None
-    operands = tuple(varied_alike((rows, table, *((weights,) if scaled else ()))))
+    holds: a routed combine (tokens summing the rows their routes name). With `initial` `[T, D]` (a shared
+    expert's output beside the routed ones), the sum starts from its row, widened as the terms are (and to
+    its dtype): `out[t] = initial[t] + sum_k ...`, its rows read once beside the routes', no second pass
+    adding them. `rows` `[N, D]`, `table` `[T, K]` int32, each index in range (unchecked: an index past `N`
+    reads past the rows), `weights` `[T, K]`; `[T, D]` of the rows' dtype. A program a tile of a row's
+    columns, its `K` rows' loads issued together, on the warpgroup (`_warpgroup`, a tile of `scan.THREADS`
+    columns times a power of two dividing the width); a masked launch where none does or the warpgroup takes
+    none (`warpgroups`, `mosaic` the caller's admission)."""
+    scaled, started = weights is not None, initial is not None
+    given = (*((weights,) if scaled else ()), *((initial,) if started else ()))
+    operands = tuple(varied_alike((rows, table, *given)))
     _, width = operands[0].shape
     tokens, routes = operands[1].shape
-    if not routes or (scaled and operands[2].shape != (tokens, routes)):
-        raise ValueError(f"a gathered sum takes one route a row at least, a weight a route: table "
-                         f"{operands[1].shape}, weights {None if weights is None else weights.shape}")
+    if (not routes or (scaled and operands[2].shape != (tokens, routes))
+            or (started and operands[-1].shape != (tokens, width))):
+        raise ValueError(f"a gathered sum takes one route a row at least, a weight a route and an initial "
+                         f"row a token: table {operands[1].shape}, weights "
+                         f"{None if weights is None else weights.shape}, initial "
+                         f"{None if initial is None else initial.shape}")
     wide = jnp.promote_types(operands[0].dtype, jnp.float32)
-    if scaled:
-        wide = jnp.promote_types(wide, operands[2].dtype)
+    for each in operands[2:]:
+        wide = jnp.promote_types(wide, each.dtype)
     target = _target()
-    # Each route's loaded tile live beside the sum and its rounding.
-    live = routes + 2
+    # Each route's loaded tile live beside the sum and its rounding, and the initial row's where given.
+    live = routes + 2 + started
     most = min(_capacity(target, live), pl.next_power_of_2(width))
     columns = _dividing(width, most) if width % scan.THREADS == 0 else None
     out_type = outputs.output(operands[0].dtype, outputs.axis(operands[1], 0), outputs.axis(operands[0], 1))
 
-    def summed(load: Callable, weight: Callable | None) -> jax.Array:
+    def summed(load: Callable, weight: Callable | None, first: Callable | None) -> jax.Array:
         def term(k: int) -> jax.Array:
             value = load(k).astype(wide)
             return value if weight is None else value * weight(k).astype(wide)
 
-        # Route by route, from the first: the sum the order of `k` states, never a tree's.
-        total = term(0)
+        # From the initial row where given, then route by route from the first: the sum the order of `k`
+        # states, never a tree's.
+        total = term(0) if first is None else first().astype(wide) + term(0)
         for k in range(1, routes):
             total = total + term(k)
         return total
+
+    def split(refs: tuple) -> tuple:
+        """A launch's refs past the source and the table: its weights', its initial rows' (None where not
+        given) and its output's."""
+        *inputs, out = refs
+        return (inputs[0] if scaled else None), (inputs[-1] if started else None), out
 
     if warpgroups(target, mosaic) and columns is not None:
         tile = columns
 
         def entry(source, table_ref, *refs):
-            *scale, out = refs
+            scale, first, out = split(refs)
             t, start = lax.axis_index("rows"), lax.axis_index("columns") * tile
 
             def load(k):
                 return gpu.load(source.at[table_ref[t, k], pl.ds(start, tile)],
                                 layout=scan.blocked(tile), optimized=False)
 
-            total = summed(load, (lambda k: scale[0][t, k]) if scale else None)
+            def started_from():
+                return gpu.load(first.at[t, pl.ds(start, tile)], layout=scan.blocked(tile), optimized=False)
+
+            total = summed(load, None if scale is None else (lambda k: scale[t, k]),
+                           None if first is None else started_from)
             gpu.store(out.at[t, pl.ds(start, tile)], total.astype(out.dtype), optimized=False)
 
         (summed_rows,) = _warpgroup(entry, operands, (out_type,), name=name, grid=(tokens, width // tile),
@@ -420,7 +518,7 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
         return summed_rows
 
     def masked(source, table_ref, *refs):
-        *scale, out = refs
+        scale, first, out = split(refs)
         t = pl.program_id(0)
         cols = pl.program_id(1) * most + jnp.arange(most)
         within = cols < width
@@ -428,7 +526,11 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
         def load(k):
             return triton.load(source.at[table_ref[t, k], cols], mask=within, other=0)
 
-        total = summed(load, (lambda k: scale[0][t, k]) if scale else None)
+        def started_from():
+            return triton.load(first.at[t, cols], mask=within, other=0)
+
+        total = summed(load, None if scale is None else (lambda k: scale[t, k]),
+                       None if first is None else started_from)
         triton.store(out.at[t, cols], total.astype(out.dtype), mask=within)
 
     return _masked(masked, operands, out_type, name=name, grid=(tokens, pl.cdiv(width, most)),
@@ -591,9 +693,10 @@ def leaves(groups, transform: Callable, *, dtypes: tuple, name: str, interpret: 
         lax.switch(leaf, [mapped(group) for group in range(count)])
 
     params = triton.CompilerParams(num_warps=_warps(), num_stages=1)
+    operands = (table, *held, *called, *flat)
     made = launches.pallas_call(entry, name=name, grid=(sum(chunks),), out_shape=tuple(out_type),
-                                interpret=interpret, compiler_params=params,
-                                input_output_aliases=aliased)(table, *held, *called, *flat)
+                                interpret=interpret, compiler_params=params, input_output_aliases=aliased,
+                                cost_estimate=_no_products(operands, out_type))(*operands)
     mapped_out = [tuple(made[group * len(dtypes) + at].reshape(groups[group][0].shape)
                         for at in range(len(dtypes))) for group in range(count)]
     if partial is None:

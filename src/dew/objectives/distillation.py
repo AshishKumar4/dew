@@ -514,6 +514,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
     def evaluate(self, params: Variables, batch: Batch, step: Step) -> Artifacts | None:
         return self.student.evaluate(self.student_variables(params), batch, self._student_step(step))
 
+    @property
+    def draws_preview(self) -> bool:
+        """The student's, whose preview this one is."""
+        return self.student.draws_preview
+
     def preview_refusal(self) -> str | None:
         """The student's, whose preview this one is."""
         return self.student.preview_refusal()

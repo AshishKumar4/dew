@@ -97,3 +97,25 @@ def decoded_weight_dot(x, weights, *, dtype=jnp.float32):
     w_dec = (weights.decoded(jnp.float64) if dtype == jnp.float64
              else weights.decoded(jnp.bfloat16).astype(dtype))
     return jax.lax.dot(x.astype(dtype), w_dec, preferred_element_type=dtype)
+
+
+def split_and_alone(pulled, rows, matrices, cotangent, sizes, *, devices: int = 8) -> tuple[list, list]:
+    """`pulled(rows, matrices, cotangent, sizes)` (a recipe's grouped call and its pullback) with `rows` and
+    `cotangent` split by their rows over an Explicit data axis of `devices`, the `sizes` counting every
+    device's rows, and each device's share run alone, its sizes its share of each group: the split run's
+    leaves and each device's, as arrays."""
+    from dew.distributed.placement import MeshSpec
+
+    ends, starts = np.cumsum(sizes), np.cumsum(sizes) - sizes
+    share, alone = rows.shape[0] // devices, []
+    for device in range(devices):
+        lo, hi = device * share, (device + 1) * share
+        local = np.clip(ends, lo, hi) - np.clip(starts, lo, hi)
+        alone.append([np.asarray(leaf) for leaf in jax.jit(pulled)(
+            rows[lo:hi], matrices, cotangent[lo:hi], jnp.asarray(local, jnp.int32))])
+    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:devices])
+    with jax.set_mesh(mesh):
+        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data", None))
+        leaves = jax.jit(pulled)(jax.device_put(rows, split), matrices, jax.device_put(cotangent, split),
+                                 jnp.asarray(sizes, jnp.int32))
+    return [np.asarray(leaf) for leaf in leaves], alone

@@ -19,9 +19,10 @@ from kernel_compile import lowered_for
 from reference_error import assert_as_exact, with_gradients
 from tuned import each_config
 
+from dew._rime import facts as cost
 from dew.nn import programs
 from dew.nn.kernels import fused_gemm, gemm, generation, grouped_launch, grouped_matmul, tuning
-from dew.nn.kernels.templates import bodies, compiling, cost, mosaic_sm90, product, resources, tail
+from dew.nn.kernels.templates import bodies, compiling, mosaic_sm90, product, resources, tail
 from dew.nn.kernels.templates.gemm import (
     allocations,
     derivation,

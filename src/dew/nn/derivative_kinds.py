@@ -113,6 +113,9 @@ class KernelGlue:
     layout: Callable | None = dataclasses.field(default=None, compare=False)
     operands: tuple = dataclasses.field(default=(), compare=False)
     kept: tuple[int, ...] | None = dataclasses.field(default=None, compare=False)
+    hooked: Callable | None = dataclasses.field(default=None, compare=False)
+    """A launch's pullback span's call with a hook on its first result before its store
+    (`dew.nn.derivatives.Realization.hooked`), which the algebra pass fills; None for any other span."""
 
 
 def undeclared[K](kind: K) -> K | Protected | KernelGlue:
@@ -197,14 +200,19 @@ class Quantized:
     `NvFp4Block.quantized`), whichever route its selector takes: its operand's `format` codes ('mxfp8',
     'nvfp4') and their scales, one each `block` values along its last axis or, `transposed`, along its rows
     (the codes in contraction order), its outputs the codes, then the scales (then NVFP4's tensor scale), its
-    operands the values, then a supplied tensor scale where `scaled`, then a live-row bound where `masked`. A
-    fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
+    operands the values, then a supplied tensor scale where `scaled`, then a live-row bound where `masked`;
+    its values first rounded in-register to the dtype `rounded` names where given (a wider master's values in
+    the compute dtype, `precision.rounded_operand`'s, rounded where the quantization reads them); its scales
+    written in the tcgen05 tile order a template product reads (`mosaic_sm100.scales_tiled`) where `tiled`.
+    A fusion pass takes it as a product's quantizing epilogue (`templates.gemm.quantized.quantize_stage`);
     inlined, it lowers to its body."""
     format: str
     block: int
     transposed: bool
     scaled: bool = False
     masked: bool = False
+    rounded: str | None = None
+    tiled: bool = False
 
 
 type Kind = (Protected | Surrogate | KernelGlue | Algebra | WalkStep | Streamed | TileVisit | Issued | Taken

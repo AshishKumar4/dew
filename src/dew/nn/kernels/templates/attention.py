@@ -341,9 +341,13 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
             else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
-    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`).
+    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
+    # bound but given lengths and starts already (`KeyBits.bounded`).
     marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
-    bits = clipped_bits(runs.words, start, end, marked) if packed else None
+    bits = None
+    if packed:
+        held = runs.bounded and lengths is None and starts is None
+        bits = runs.words if held else clipped_bits(runs.words, start, end, marked)
     if packed and (runs.documented or segment_ids is None):
         # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
         # ids beside them, a padding query's interval already empty.
@@ -717,6 +721,13 @@ def _bits_tiles(bits: jax.Array, block_k: int, keys: int) -> tuple[jax.Array, ja
     return jnp.moveaxis(seen, 1, 2), jnp.moveaxis(whole, 1, 2)
 
 
+def bits_words(keys: int) -> int:
+    """The words of `keys` keys' bits (`KeyBits`) a call's walks read: each key's word and one past, none set.
+    A selection writing as many (`sparse_selection.selected_bits`) hands a call whose tiles end at its last
+    key its bits with no pad between them and the kernel (`worded`)."""
+    return -(-keys // 32) + 1
+
+
 def worded(bits: jax.Array, words: int) -> jax.Array:
     """Packed keys' bits `[B, W, Q]` at `words` words: their first `words`, or past their own none set."""
     held = bits.shape[1]
@@ -786,6 +797,29 @@ def _row_bits_walk(bits: jax.Array, pair: int, block_k: int, keys: int) -> tuple
 
 
 bits_walk = nested(_bits_walk, static_argnames=("pair", "block_k", "keys"))
+
+
+def _bits_readers(bits: jax.Array, block_q: int, block_k: int, keys: int, walked: int
+                  ) -> tuple[jax.Array, jax.Array]:
+    """The walk over the query tiles of `block_q` queries each program of a keys-first walk reads
+    (`_walk_table`), a program `walked` key blocks of `block_k` keys: those some query of which sees a key of
+    one of its blocks, off the keys' bits (`key_bits`, `KeyBits`) over the call's `keys` key rows, a tile
+    no query of which sees one never stepped; each row by its own (`row_shards`)."""
+    return row_shards(functools.partial(_row_bits_readers, block_q=block_q, block_k=block_k, keys=keys,
+                                        walked=walked), bits)
+
+
+def _row_bits_readers(bits: jax.Array, block_q: int, block_k: int, keys: int, walked: int
+                      ) -> tuple[jax.Array, jax.Array]:
+    seen, _ = _bits_tiles(bits, block_k, keys)
+    read = jnp.swapaxes(jnp.any(_blocked(seen, block_q, fill=False), axis=2), 1, 2)  # [B, Kb, Qb]
+    rows, blocks, tiles = read.shape
+    programs = -(-blocks // walked)
+    read = jnp.pad(read, ((0, 0), (0, programs * walked - blocks), (0, 0)))
+    return _walk_table(jnp.any(read.reshape(rows, programs, walked, tiles), axis=2))
+
+
+bits_readers = nested(_bits_readers, static_argnames=("block_q", "block_k", "keys", "walked"))
 
 
 def _readers(ranges: jax.Array, key_blocks: int) -> tuple[jax.Array, jax.Array]:

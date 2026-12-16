@@ -124,8 +124,7 @@ def shipped() -> str:
 
 
 DERIVING = ("dew.algebra", "dew.nn.programs", "dew.nn.precision_values", "dew.nn.division_primitive",
-            "dew.nn.kernels.targets", "dew.nn.kernels.multiprocessor", "dew.nn.kernels.templates.cost",
-            "dew.nn.kernels.templates.operation_work", "dew.nn.kernels.templates.product_modes")
+            "dew.nn.kernels.targets", "dew._rime.facts", "dew._rime.op_work")
 """The packages and modules whose code in `derive`'s closure a derivation runs, keyed (`key`): the algebra's
 (its rules, engine, extractor, codec and pricing), the dtype and precision tables its proofs and prices
 read, and the templates' pricing, product modes, device facts and the program forms it prices. What else

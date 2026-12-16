@@ -15,15 +15,17 @@ import jax.numpy as jnp
 import numpy as np
 from jax._src import core as jax_core
 from jax._src.interpreters import mlir as jax_mlir
+from jax._src.lib.mlir.dialects import llvm
 from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
 from jax._src.state import types as state_types
 from jax.experimental.mosaic.gpu import fragmented_array, utils as mgpu_utils
+from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from jax.extend.mlir.dialects import arith, func
 from jax.typing import DTypeLike
 
+from dew._rime.facts import Work, most, repeated
 from dew.nn.kernels import generation, targets
-from dew.nn.kernels.templates.cost import Work, most, repeated
 from dew.nn.kernels.templates.provenance import mgpu_layout
 
 LANES = mgpu_utils.WARPGROUP_SIZE
@@ -255,7 +257,7 @@ def _stand_in_type(aval, kind, strides: tuple[int, ...] | None = None) -> ir.Typ
         assert isinstance(viewed, state_types.AbstractRef), viewed
         inner = viewed.inner_aval
         assert isinstance(inner, jax_core.ShapedArray), inner
-        shared = "smem" in str(aval.memory_space).lower()
+        shared = aval.memory_space == plgpu.SMEM
         # A semaphore's words its i32 counters (an extended dtype, Mosaic GPU's `SemaphoreRef`).
         element = (ir.IntegerType.get_signless(32) if jnp.issubdtype(inner.dtype, jax.dtypes.extended)
                    else mgpu_utils.dtype_to_ir_type(inner.dtype))
@@ -776,7 +778,7 @@ def _reduced(mnemonic: str, places: np.ndarray | None, running: np.ndarray, issu
                        for starts in held if starts.size)
                    for shift in shifts)
     field = "pair_reductions" if width <= 8 else "quad_reductions"
-    return dataclasses.replace(Work(device_bytes=moved, control=issued), **{field: float(requests)})
+    return Work(device_bytes=moved, control=issued).replace(**{field: float(requests)})
 
 
 def _filled(words: list, shift: int, width: int) -> tuple[int, int]:
@@ -1068,7 +1070,8 @@ def _bytes_of(memref: ir.MemRefType) -> int:
 
 
 def _shared(address_type: ir.Type) -> bool:
-    """Whether an address is into shared memory: a memref in its space, an LLVM pointer of address space 3."""
+    """Whether an address is into shared memory: a memref in its space (`mgpu_utils.smem`), an LLVM pointer of
+    its address space (`mgpu_utils.WORKGROUP_NVPTX_ADDRESS_SPACE`)."""
     if isinstance(address_type, ir.MemRefType):
-        return address_type.memory_space is not None and "workgroup" in str(address_type.memory_space)
-    return "ptr<3>" in str(address_type)
+        return address_type.memory_space is not None and address_type.memory_space == mgpu_utils.smem()
+    return address_type == llvm.PointerType.get(mgpu_utils.WORKGROUP_NVPTX_ADDRESS_SPACE)

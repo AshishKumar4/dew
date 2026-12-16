@@ -325,9 +325,10 @@ def gpu_lane(python: str, tests: list[str], out: Path, *, cache: str, processes:
     # The memory the GPU gives a process, less what its driver and firmware keep: the total XLA and a node's
     # session take this lane's fraction of (within nvidia-smi's MiB). Of the GPU's whole memory, a share was
     # a pool short by what the driver keeps (2026-11-11: a GH200's 1,103 of 97,871 MiB made a 5.91 GiB share
-    # a 5.84 GiB pool, which ran out).
-    [total] = ((int(whole) - int(kept)) * 2 ** 20 for whole, kept in
-               (answer.split(",") for answer in ci.run_keys.gpu_query("memory.total,memory.reserved")))
+    # a 5.84 GiB pool, which ran out). XLA takes the fraction of each GPU the lane sees, so of several (two
+    # emulated H100s, a node's GPUs) it is the least, which every one of them holds.
+    total = min((int(whole) - int(kept)) * 2 ** 20 for whole, kept in
+                (answer.split(",") for answer in ci.run_keys.gpu_query("memory.total,memory.reserved")))
     # A job holding the whole GPU is given no fraction (a node sets one for a part of a GPU alone, its
     # session's settings): its processes may take what one process takes by JAX's own default (row 2570).
     budget = float(os.environ.get("XLA_PYTHON_CLIENT_MEM_FRACTION", ci.WHOLE_GPU)) * total

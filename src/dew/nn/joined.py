@@ -359,9 +359,14 @@ def joined_dense(x: jax.Array, projections: Sequence[Dense], *, axis: int) -> ja
 
 
 def concatenated_dense(x: jax.Array, projections: Sequence[Dense]) -> tuple[jax.Array, ...]:
-    """`projections`' outputs of `x`, each its own width, from one GEMM of their kernels side by side
-    (`_one_product`): a recipe's product of them quantizing `x` once (`side_by_side`'s, under a run's
-    recipe that takes them alike), else each its own call."""
+    """`projections`' outputs of `x`, each its own width: one launch over their kernels' columns, each its own
+    output (`beside_dense`), where a launch takes them side by side (`BESIDE_SUPPORTS`: no matrix of them
+    concatenated, padded and its output sliced again at every step, the custom-call boundaries' census);
+    else one GEMM of their kernels concatenated (`_one_product`): a recipe's product of them quantizing `x`
+    once (`side_by_side`'s, under a run's recipe that takes them alike), else each its own call."""
+    beside = BesideCase(projections, x, None)
+    if not beside.found.recipe and all(requirement.holds(beside) for requirement in BESIDE_SUPPORTS):
+        return beside_dense(dataclasses.replace(beside.plan, forward=beside.route))
     y = _one_product(x, projections, lambda parts: jnp.concatenate(parts, axis=-1))
     if y is None:
         return tuple(projection(x) for projection in projections)
@@ -495,9 +500,10 @@ class BesideCase:
     dtype (`uniform`); whether any one's 16-bit product rounds once with its fp32 bias (`widened`: XLA's
     widened product, `dense._rounds_once`, which no launch takes); and whether a launch takes their product
     side by side (`route`: `gemm.side_by_side`'s forward route, of a device's own rows where a mesh splits
-    them alone, `plan`), its forward and its input gradient independent choices (`gemm.side_by_side`)."""
+    them alone, `plan`), its forward and its input gradient independent choices (`gemm.side_by_side`). Its
+    `choice` the one a call may name them by, None where none does (`concatenated_dense`'s)."""
 
-    def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice):
+    def __init__(self, projections: Sequence[Dense], x: jax.Array, choice: Choice | None):
         self.projections, self.x, self.choice = projections, x, choice
         self.refused: KernelRefused | None = None
         """Why a kernel the call names refuses their forward side by side (`route`), where one does."""
@@ -518,7 +524,7 @@ class BesideCase:
         operands = prepared(self.x, self.projections, leaves)
         paths = tuple(map(kernel_path, self.projections))
         placement = shard_placement(operands.inputs[0], operands.kernels, paths)
-        named = forced(self.choice) == 'joined'
+        named = self.choice is not None and forced(self.choice) == 'joined'
         return BesidePlan(operands, placement, self.projections[0].precision, named)
 
     @functools.cached_property
@@ -582,8 +588,8 @@ BESIDE_SUPPORTS: tuple[Requirement[BesideCase], ...] = (
                 lambda case: (case.found.recipe or not case.plan.named
                               or forced(Choice.GROUPED_MATMUL) in (None, 'mosaic')),
                 lambda case: (f"grouped_matmul {forced(Choice.GROUPED_MATMUL)!r} is named beside "
-                              f"{case.choice.value} 'joined', whose product runs the grouped GEMM template's "
-                              "launches"),
+                              f"{case.choice and case.choice.value} 'joined', whose product runs the grouped "
+                              "GEMM template's launches"),
                 row=INHERENT),
     Requirement('launched', lambda case: case.found.recipe or case.route is not None,
                 lambda case: ("no launch takes the projections' product side by side, its forward or its "

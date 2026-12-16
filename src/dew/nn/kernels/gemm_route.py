@@ -17,7 +17,7 @@ from dew import _cache
 from dew.nn.kernels import generation, grouped_matmul, selection, tuning, xla_products
 from dew.nn.kernels.gemm import _gemm_call
 from dew.nn.kernels.templates.gemm import launched_whole, sides as hook_sides
-from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks
+from dew.nn.kernels.templates.gemm.hooks import NO_HOOKS, Hooks, launch_parts
 from dew.nn.kernels.templates.product import bf16_part_count, declared
 from dew.nn.precision import exact_products
 from dew.nn.precision_values import asks_default_precision
@@ -189,7 +189,7 @@ def _keeps_tile(plain: grouped_matmul.GroupedCase, hooked: grouped_matmul.Groupe
 def _tile_waves(case: grouped_matmul.GroupedCase, ba, tile) -> tuple[int, int]:
     """Scheduled wave count and per-CTA output area for `tile` on `case`'s `pricing.gmm_walk` grid
     (group boundaries, clusters, splits, and swapped axes)."""
-    from dew.nn.kernels.templates import cost as unit_cost
+    from dew._rime import facts as unit_cost
     from dew.nn.kernels.templates.gemm import pricing
 
     target = case.call.target
@@ -223,10 +223,13 @@ def _prologue_keeps_launch(lhs, rhs, group_sizes, prologue, prologue_arrays, pro
     dense = group_sizes is None
     sizes = DENSE_SIZES if dense else group_sizes.astype(jnp.int32)
     product = declared(lhs.dtype, options['precision'], outputs=(out_dtype,), operands=(lhs.dtype, rhs.dtype))
-    sides, axes, broadcast = hook_sides.launchable(prologue_arrays, prologue_axes)
+    # A parted prologue's rows' further ranges its first sides (`launch_parts`), as `_gemm_t` launches it.
+    tabled = any(table is not None for table in options['gather'] or ())
+    fn, ops, along, parts = launch_parts(prologue, lhs, prologue_arrays, prologue_axes, tabled or None)
+    sides, axes, broadcast = hook_sides.launchable(ops, along)
     kernels, cases = [], []
     for hooks, after in ((NO_HOOKS, ()),
-                         (Hooks(prologue, axes, prologue_broadcast=broadcast), sides)):
+                         (Hooks(fn, axes, prologue_broadcast=broadcast, ranges=parts), sides)):
         call = grouped_matmul.tgmm_call(lhs, rhs.astype(lhs.dtype), sizes, after, options['gather'],
                                         out_dtype=out_dtype, hooks=hooks, interpret=interpret,
                                         promoted=product.promoted, dense=dense)

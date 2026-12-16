@@ -343,7 +343,8 @@ def test_a_fused_backwards_scope_is_its_own_forms_whether_or_not_it_folds():
 
 def test_backward_and_liveness_caches_match_fresh():
     """`BackwardTiles.dkv`, `_BACKWARD_SCOPES`, and `liveness._shaped_words` caches match fresh values."""
-    from dew.nn.kernels.templates import attention_mosaic_registers, cost, emission, liveness, resources
+    from dew._rime import facts as cost
+    from dew.nn.kernels.templates import attention_mosaic_registers, emission, liveness, resources
 
     plain = attention_mosaic.BackwardTiles(64, 64, 2, 1, family=WGMMA)
     fed = dataclasses.replace(plain, family="wgmma.fed", consumers=2)
@@ -639,6 +640,17 @@ def test_counted_registers_and_sass_disassembly_contracts(monkeypatch):
                "/*0020*/ USETMAXREG.TRY_ALLOC 0xe8 ;\n/*0030*/ LDL R6, [R2] ;")
     assert sass.spilled_roles(spilled) == (sass.CONSUMERS, sass.PRODUCER)
     assert sass.reconfigured(spilled) == (40, 232)
+    # A schedule moving its lowered warpgroup up past the entry share (an issuer's 152) and a raised role
+    # below it (a dQ reader's 72): each move named by its count's role, whichever way it goes, one moving to
+    # a count its schedule states none of unread.
+    moves = {0x98: frozenset({sass.PRODUCER}), 0x48: frozenset({sass.CONSUMERS}),
+             0x80: frozenset({sass.CONSUMERS})}
+    issuer = ("/*0000*/ USETMAXREG.TRY_ALLOC.CTAPOOL UP0, 0x98 ;\n/*0010*/ STL [R2], R4 ;\n"
+              "/*0020*/ USETMAXREG.DEALLOC 0x48 ;\n/*0030*/ FFMA R0, R1, R2, R3 ;\n"
+              "/*0040*/ USETMAXREG.TRY_ALLOC 0x80 ;\n")
+    assert sass.spilled_roles(issuer, moves) == (sass.PRODUCER,)
+    assert sass.reconfigured(issuer, moves) == (152, 128)
+    assert sass.spilled_roles(issuer.replace("0x98", "0x90"), moves) is None
     assert sass.uses_tmem("/*0000*/ LDTM.16dp256bit.x4 R4, [UR4] ;")
     assert not sass.uses_tmem("/*0000*/ FFMA R0, R1, R2, R3 ;")
     faulty = (".L_loop:\n/*0000*/ R2UR UR4, R2 ;\n/*0010*/ BRA.U.ANY `(.L_loop)` ;\n.L_mma:\n"
@@ -684,6 +696,25 @@ def test_a_blackwell_forward_a_compile_refuses_whole_takes_another_familys_whole
         taken = op.remaining(ba)
     assert isinstance(taken, attention_mosaic.Tiles)
     assert taken.columns is None and taken.family != "tcgen05.rows", taken
+
+
+def test_a_b200_gated_d256_forward_walks_in_one_launch_its_assembler_holds():
+    """A B200's gated d256 forward (16 heads over 4, 12288 causal tokens, a sigmoid output gate, its output
+    kept) derives a whole tcgen05 walk, one launch, its registers its assembler's (`assembled_registers`):
+    an estimate past their budgets refused tcgen05's chunks of two consumers (242 past 240) and rows of one,
+    though each compiles spill-free, so the derivation took rows in 32-column launches, each walking every
+    score again, 7.0 ms against the chunks' 3.39."""
+    from dew.nn.kernels.templates.hooks import Hook, Side
+    from dew.nn.mixers.attention import gated
+
+    q, k = _sd(1, 12288, 16, 256), _sd(1, 12288, 4, 256)
+    hooks = template.Hooks(output=Hook(lambda o, g: gated(o, g, "sigmoid"), (Side(q, template.Kind.OUTPUT),)))
+    with generation.assumed("sm100"):
+        op, ba = attention_mosaic.bind_forward(q, k, k, template.spans(12288, 12288, 1, causal=True), hooks,
+                                               scale=None, natural=attention_mosaic.NATURAL,
+                                               residuals=template.Kept.OUTPUT, scaled=False, in_key=False)
+        derived = op.derived(ba, generation.gpu_target())
+    assert derived.family.startswith("tcgen05") and derived.columns is None, derived
 
 
 def test_a_blackwell_training_forward_a_compile_refuses_steps_down_to_a_priced_offer():

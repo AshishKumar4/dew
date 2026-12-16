@@ -28,9 +28,9 @@ LIGHTNING_SEEDS = 32
 (`lightning_fast_forms_are_as_exact_as`)."""
 
 
-def drawn(seed: int, **shape) -> Chunk:
+def drawn(seed: int, packed: bool = False, **shape) -> Chunk:
     """A seed's lightning operands: the queries, keys and values bf16, as MiniMax's layer calls the rule."""
-    (operands,) = hooked_draw(HOOKS, packed=False, seed=seed, **shape)
+    (operands,) = hooked_draw(HOOKS, packed=packed, seed=seed, **shape)
     narrow = {name: getattr(operands, name).astype(jnp.bfloat16) for name in ('query', 'key', 'value')}
     return dataclasses.replace(operands, **narrow)
 
@@ -139,7 +139,7 @@ def test_a_head_constant_lightning_decay_matches_the_broadcast_gradient():
 
 def test_an_fp32_lightning_training_step_traces_on_an_h100s_template():
     """An fp32 lightning call's training step (a head's constant decay, no write gate: its states walk hands
-    the values on as given, `states._walked_keys`' plain) traced for an H100's template, where its values
+    the values on as given, `states.walked_keys`' plain) traced for an H100's template, where its values
     pass between launches in fp32's three bf16 parts: it traces, the states launch's values held as given
     whatever their parts (a composed decoder's fp32 lightning layer raised on a check of their array's
     dtype against the held operand's)."""
@@ -210,6 +210,38 @@ def test_lightning_attentions_gradients_with_its_decay_held_are_those_it_differe
 
     assert_as_exact(jax.jit(_held_gradients(run)), jax.jit(_live_gradients(run)), draw_seed,
                     "lightning attention with decay held", seeds=8,
+                    truth_fn=jax.jit(_held_gradients(functools.partial(token_by_token, HOOKS))))
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["one row", "packed"])
+@pytest.mark.check1_shards(seeds=8, per_task=4)
+def test_lightning_attention_two_key_blocks_wide_trains_as_its_halves_do_interpreted(packed):
+    """Lightning attention 128 keys wide (MiniMax-Text-01's heads; two of the interpreted H100 bundle's key
+    blocks) on the template under the run's fast forms, interpreted, over one row and packed documents: its
+    states and reverse walks a key block a program (`states.walked_keys`, fla's chunk_fwd_h and
+    chunk_bwd_dh), its output, final memory and every operand's gradient on par from float64 with its two
+    64-key halves' calls' (a head's memory's key rows apart: the output and the values' gradient the halves'
+    sums, the queries', keys' and initial memory's gradients each half's own; check 1, the truth the
+    recurrence a token at a time in float64)."""
+    from test_recurrence_chunk import cotangents
+
+    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64))
+
+    def halves(given):
+        def half(keys):
+            return run(dataclasses.replace(given, query=given.query[..., keys], key=given.key[..., keys],
+                                           state=given.state[..., keys, :]))
+
+        (out, final), (more, rest) = half(slice(0, 64)), half(slice(64, 128))
+        summed = out.astype(jnp.float32) + more.astype(jnp.float32)
+        return summed.astype(out.dtype), jnp.concatenate([final, rest], axis=-2)
+
+    def draw(seed):
+        given = drawn(seed, packed, key_width=128, value_width=64)
+        return given, cotangents(given, seed)
+
+    assert_as_exact(jax.jit(_held_gradients(run)), jax.jit(_held_gradients(halves)), draw,
+                    f"lightning attention two key blocks wide, packed={packed}", seeds=8,
                     truth_fn=jax.jit(_held_gradients(functools.partial(token_by_token, HOOKS))))
 
 

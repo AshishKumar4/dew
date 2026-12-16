@@ -1067,7 +1067,7 @@ def recorded(q, k, v, g, beta, h0, *, starts=None, max_segments: int | None = No
                             records=False)
 
         kept_o, kept_final, forward_kept = kept(*operands, starts=starts)
-        a, (w, h, c, _, _) = forward_kept
+        a, (w, h, c, *_) = forward_kept
         for native, own in ((o, kept_o), (final, kept_final)):
             assert np.array_equal(np.asarray(native).view(np.uint8), np.asarray(own).view(np.uint8)), \
                 "the certify build is the production program"

@@ -272,9 +272,44 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
     bits = selected_bits(mask, groups, own)
     runs = selected_runs(top_k_selection(jnp.asarray(scores), jnp.asarray(complete), picks),
                          jnp.asarray(bounds.astype(np.int32)), own=own, causal=False)
-    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32, queries)
+    assert isinstance(bits, KeyBits) and bits.words.shape == (rows, keys // 32 + 1, queries)
     np.testing.assert_array_equal(np.asarray(template.dense(template.spans(queries, keys, rows, runs=bits))),
                                   np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
+
+
+def test_a_selection_of_no_keys_packs_one_empty_word():
+    """`selected_bits` of a call with no keys reads no choice: its words are the one past its keys its
+    attention's walks read (`bits_words`), none set."""
+    from dew.nn.sparse_selection import selected_bits
+
+    bits = selected_bits(jnp.zeros((2, 4, 0), jnp.bool_), jnp.zeros((2, 0), jnp.int32))
+    np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
+
+
+def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
+    """Each query's unfinished prefix starts at the end of its document's last complete window closed at or
+    before it (`qsa._tail_starts`: a binary search over `document_windows`' windows), as reducing every
+    query's windows says (row 16992): documents interleaved with invalid tokens and padding among them in
+    one row, contiguous in the other."""
+    from dew.nn.block_sparse import window_runs
+    from dew.nn.documents import document_windows
+    from dew.nn.qsa import _tail_starts
+
+    rng = np.random.default_rng(16992)
+    length, rate = 96, 4
+    docs = rng.integers(0, 4, (2, length)).astype(np.int32)
+    docs[1] = np.sort(docs[1])
+    docs = jnp.asarray(docs)
+    real = (docs != 0) & jnp.asarray(rng.random((2, length)) < 0.85)
+    windows = document_windows(docs, real, rate)
+    ends = window_runs(windows)[..., 1]
+    slots = jnp.arange(length)[None, :, None]
+    complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
+                & (windows.document[:, None] == docs[..., None]))
+    expected = jnp.max(jnp.where(complete, ends[:, None], 0), axis=-1)
+    found = _tail_starts(windows, ends, docs)
+    assert np.asarray(expected).any(), expected
+    np.testing.assert_array_equal(np.asarray(found), np.asarray(expected))
 
 
 @COMPILES_ON_CPU
@@ -307,6 +342,37 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
     compiled = lowered_for(chosen, (scores, keep), "sm90").compile()
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("split", ["keep", "both"])
+def test_a_top_k_mask_of_scores_and_a_keep_split_apart_runs_on_each_rows_own_shard(split):
+    """`top_k_keys` on the kernel (interpreted as an H100's) of scores and a `keep` Explicit axes split apart:
+    replicated scores beside a `keep` split by row (`keep`), or scores split by row over one axis beside a
+    `keep` split by query over the other (`both`, a 2 x 2 mesh): the rows the order keys of both would
+    split, each shard's own, the mask the unplaced call's bit for bit, split as those keys would be."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import top_k_keys
+
+    rng = np.random.default_rng(16988)
+    scores = rng.integers(-3, 4, (4, 6, 160)).astype(np.float32) / 2
+    keep = rng.random(scores.shape) < 0.6
+    if split == "keep":
+        mesh = jax.make_mesh((2,), ("data",), (AxisType.Explicit,), devices=jax.devices()[:2])
+        placed, held, rows = P(), P("data"), P("data")
+    else:
+        mesh = jax.make_mesh((2, 2), ("data", "seq"), (AxisType.Explicit,) * 2, devices=jax.devices()[:4])
+        placed, held, rows = P("data"), P(None, "seq"), P("data", "seq")
+    with generation.assumed("sm90", interpreted=True), generation.chosen(top_k="mosaic"):
+        alone = top_k_keys(jnp.asarray(scores), jnp.asarray(keep), 24)
+        given = (jax.device_put(scores, NamedSharding(mesh, placed)),
+                 jax.device_put(keep, NamedSharding(mesh, held)))
+        with jax.set_mesh(mesh):
+            mask = jax.jit(lambda s, k: top_k_keys(s, k, 24))(*given)
+    np.testing.assert_array_equal(np.asarray(mask), np.asarray(alone))
+    assert mask.sharding.is_equivalent_to(NamedSharding(mesh, rows), mask.ndim)
 
 
 @pytest.mark.mesh(devices=2)

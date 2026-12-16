@@ -35,6 +35,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import overload
 
+import _rime
 from dew import _environment
 from dew._cache import VERSION_FILE, keep, kept_beside, read_kept
 from dew._imports import SeededModule, Walk
@@ -68,11 +69,18 @@ REVIEWED = {
         "the module a kernel's stored picks name, an op's class or a hook: a launch's records key on the "
         "code of each (`report.launch_code`)",
     "dew.quantization:_qwix:module": "Qwix's modules, a library's",
+    "dew.nn.kernels.templates.kept_lowerings:_asking:module":
+        "the module of each of JAX's lowerings that asks a provider (`kept_lowerings._PROVIDERS`: Pallas "
+        "Mosaic GPU's and Triton's lowering_provider), JAX's code",
     "dew.nn.kernels.templates.lowering_workers:_variable:module":
         "the module of a context variable a shipped launch's recipe names (Dew's or a library's), a lowering "
         "worker imports to set it: it reaches a kernel's body only as a state its launch's identity holds",
     "dew.nn.kernels.templates.lowering_workers:_variable_names:sys.modules":
         "a module already imported: the context variables its namespace holds, which a recipe names",
+    "dew.nn.programs:_bound_primitive:module":
+        "the module binding a primitive a pickled program names (`programs.pickled`), JAX's or Dew's, "
+        "imported where the program was traced: what the primitive computes is keyed by the program's own "
+        "digest (its jaxpr, each primitive by name), which its launch's records key on",
     "dew.registry:imported:module":
         "a class a record names, a model's: it reaches a kernel's launch only as its op's fields and hooks, "
         "whose code a launch's records key on (`report.launch_code`)",
@@ -100,7 +108,6 @@ REVIEWED = {
     **dict.fromkeys((
         "dew._cache:unintercepted:sys.modules", "dew._devices:_seen:sys.modules",
         "dew._devices:backend_open:sys.modules", "dew._devices:flags_hold:sys.modules",
-        "dew._devices:opens_tpu:sys.modules",
         "dew._code:_tied:sys.modules",
         "dew._sources:file_of:sys.modules", "dew._sources:function_reads:sys.modules",
         "dew._sources:generated_fields:sys.modules", "dew._sources:own_source:sys.modules",
@@ -109,6 +116,7 @@ REVIEWED = {
         "dew._stated:_named:sys.modules", "dew._stated:_stateless:sys.modules",
         "dew._stated:_walked:sys.modules", "dew._stated:_wrapping:sys.modules",
         "dew.data.pipeline:_main_importable:sys.modules", "dew.nn.dense:providing:sys.modules",
+        "dew.nn.programs:_primitive_places:sys.modules",
         "dew.nn.kernels.templates.kept_lowerings:_stated_code:sys.modules",
         "dew.quantization:_quantized_array:sys.modules",
         "dew.data.sources.memory:_table_records:sys.modules", "dew.data.storage:is_filesystem:sys.modules"),
@@ -190,13 +198,7 @@ def scoped_digest(*roots: str) -> str:
                        f"{unread or 'a file is gone since the tree was listed'}") from None
 
 
-@functools.cache
-def whole_digest() -> str:
-    """The digest of every module of Dew's as this process's snapshot holds them (`_TREE`), the release's
-    version not read: what a record of code no closure bounds keys on (a launch with a hook,
-    `provenance_code`; a rung, a verified mapping, a saved source's export), which reads every file. A
-    file gone since the tree was listed is none of it. Every file of the packages is read, a module's whose
-    name is no identifier among them (importlib loads `dew/extra-name.py`)."""
+def _whole_digest(*, rust_digest: str | None = None) -> str:
     digest = hashlib.sha256()
     try:
         for relative in _listed():
@@ -204,7 +206,19 @@ def whole_digest() -> str:
                 digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
     except _Untied as untied:
         return _untied_digest(str(untied))
+    resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
+    digest.update(f"_rime\0{resolved}\0".encode())
     return digest.hexdigest()
+
+
+@functools.cache
+def whole_digest() -> str:
+    """The digest of every module of Dew's as this process's snapshot holds them (`_TREE`), the release's
+    version not read: what a record of code no closure bounds keys on (a launch with a hook,
+    `provenance_code`; a rung, a verified mapping, a saved source's export), which reads every file. A
+    file gone since the tree was listed is none of it. Every file of the packages is read, a module's whose
+    name is no identifier among them (importlib loads `dew/extra-name.py`)."""
+    return _whole_digest()
 
 
 @functools.cache
@@ -215,12 +229,24 @@ def _untied_digest(why: str) -> str:
     return hashlib.sha256(b"untied\0" + os.urandom(16)).hexdigest()
 
 
-def _digest(modules: Collection[str]) -> str:
+def _digest(modules: Collection[str], *, rust_digest: str | None = None) -> str:
     """The digest of `modules` by their paths and contents as this process's snapshot holds them
-    (`_contents`): the files of `modules` alone are read."""
+    (`_contents`): the files of `modules` alone are read, plus `_rime`'s build-time Rust source
+    digest whenever the closure reaches `dew._rime` or imports `_rime`."""
     digest = hashlib.sha256()
+    uses_rime = False
     for module in sorted(modules):
-        digest.update(f"{_TREE[module]}\0{_contents(module)}\0".encode())
+        relative = _TREE[module]
+        digest.update(f"{relative}\0{_contents_at(relative)}\0".encode())
+        if not uses_rime and (
+            module == "dew._rime"
+            or module.startswith("dew._rime.")
+            or b"import _rime" in _read(relative)
+        ):
+            uses_rime = True
+    if uses_rime:
+        resolved = _rime.RIME_SOURCE_DIGEST if rust_digest is None else rust_digest
+        digest.update(f"_rime\0{resolved}\0".encode())
     return digest.hexdigest()
 
 
