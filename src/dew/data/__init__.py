@@ -34,7 +34,7 @@ if TYPE_CHECKING:  # written from _EXPORTS (tools/gen_exports.py)
     from dew.data import audio, chat, images, preferences, presets, prompts, text, video
     from dew.data.chat import Role
     from dew.data.dataset import Loading
-    from dew.data.pipeline import Dataset, Phase, Rejected, Steps, Tokens, concat, mix, phases
+    from dew.data.pipeline import Dataset, Phase, Rejected, Steps, Tokens, WorkBalance, concat, mix, phases
     from dew.data.sources import TFDS, Files, Hub, Memory, Source, from_grain, from_hf, from_iter, from_torch
     from dew.data.text import ByteTokenizer, HFTokenizer
 
@@ -57,6 +57,7 @@ _EXPORTS = {
     "Phase": "dew.data.pipeline",
     "Steps": "dew.data.pipeline",
     "Tokens": "dew.data.pipeline",
+    "WorkBalance": "dew.data.pipeline",
     "TFDS": "dew.data.sources",
     "Files": "dew.data.sources",
     "Hub": "dew.data.sources",
@@ -87,6 +88,7 @@ __all__ = [
     "Source",
     "Steps",
     "Tokens",
+    "WorkBalance",
     "audio",
     "chat",
     "concat",

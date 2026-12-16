@@ -113,6 +113,7 @@ from dew.data.pipeline import (
     MEMBER,
     MEMBERS,
     POSITION,
+    TOKEN_FIELDS,
     Artifact,
     Batched,
     BatchedGroups,
@@ -133,6 +134,7 @@ from dew.data.pipeline import (
     Mixture,
     Native,
     Pack,
+    PackedLayout,
     Pipeline,
     Prefetch,
     RandomMap,
@@ -144,6 +146,7 @@ from dew.data.pipeline import (
     Stage,
     TokenSplit,
     Windows,
+    WorkBalance,
     Workers,
     accounts,
     allocation,
@@ -460,6 +463,27 @@ def _completes(pipeline: Pipeline, at: int, counting: bool) -> bool:
     stages or those a memory read ran as it held its rows (`_written`), so each count waits for its
     example's every window (`dew.data.completion`)."""
     return counting and cuts(_written(pipeline.source, pipeline.stages[:at]))
+
+
+def _work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
+    """The field a balanced batch reads its rows' work along (`WorkBalance.field`): the one it names, else
+    the first token field of the last pack before the batch, or of the packed source's, else the default."""
+    if balance.field is not None:
+        return balance.field
+    packs = [stage for stage in pipeline.stages[:pipeline.batch_at] if isinstance(stage, Pack)]
+    if packs:
+        return packs[-1].fields[0]
+    if isinstance(pipeline.source, PackedLayout):
+        return pipeline.source.packed_layout()[0].fields[0]
+    return TOKEN_FIELDS[0]
+
+
+def _dealt(rows: int, balance: WorkBalance | None) -> int:
+    """`rows`, a share's rows a step, which a balance deals evenly among its microbatches."""
+    if balance is not None and rows % balance.split:
+        raise ValueError(f"a balance deals a share's {rows} rows a step among {balance.split} microbatches "
+                         "evenly; give a batch whose share splits so")
+    return rows
 
 
 def _reach(pipeline: Pipeline, at: int) -> int | None:
@@ -2230,7 +2254,7 @@ class _Build:
         drop = batch_stage.drop_remainder if self.training else False
         after = pipeline.after_batch
         if not isinstance(rows, pygrain.MapDataset):
-            stream = _as_iter(rows, self.loading).batch(
+            stream = self.balanced(_as_iter(rows, self.loading), pipeline, size).batch(
                 size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn)
             )
             if not drop and fill:
@@ -2249,6 +2273,12 @@ class _Build:
         share = partition.first(offset)
         held, real = (partition.cut(offset), True) if self.training else partition.held(len(whole), offset)
         rows = whole[held]
+        if self.training and (balance := batch_stage.balance) is not None:
+            # Each block of the share's rows in its balanced order, by index (`WorkBalancedRows`): a resume
+            # seeks into its batches as the run read them.
+            from dew.data.balance import WorkBalancedRows
+
+            rows = WorkBalancedRows(rows, balance, _dealt(size, balance), _work_field(balance, pipeline))
         batches = rows.batch(size, drop_remainder=drop, batch_fn=_Batched(batch_stage.batch_fn))
         if not drop and fill:
             # A pool's shares of a global order that ends step together, a share past the order's last
@@ -2280,10 +2310,31 @@ class _Build:
         rows = self.records(dataclasses.replace(pipeline, stages=pipeline.stages[:cut]), DataPartition())
         maps = tuple(stage for stage in pipeline.stages[cut:batched_at] if isinstance(stage, Map))
         drop = batch_stage.drop_remainder
-        stream = _ElasticBatches(_as_iter(rows, self.loading), maps, partition, batch_stage.size, drop=drop,
+        # The read's whole order balanced, each share's rows among its microbatches as it cuts them.
+        ordered = self.balanced(_as_iter(rows, self.loading), pipeline, batch_stage.size,
+                                shares=partition.count)
+        stream = _ElasticBatches(ordered, maps, partition, batch_stage.size, drop=drop,
                                  fill=fill and not drop, batch_fn=_Batched(batch_stage.batch_fn),
                                  threads=self.loading.threads)
         return stream, pipeline.after_batch
+
+    def balanced(self, rows: pygrain.IterDataset, pipeline: Pipeline, batch: int, *,
+                 shares: int = 1) -> pygrain.IterDataset:
+        """A training read's `rows`, `batch` of them a step over `shares` shares, dealt among each step's
+        microbatches by their work where the batch says how (`BatchStage.balance`, `dew.data.balance`); a
+        run bounded in examples whose layout lays them across rows releases each example's count once its
+        every row is given (`dew.data.completion`), as a shuffle after the layout does."""
+        balance = pipeline.fixed_batch.balance
+        if not self.training or balance is None:
+            return rows
+        from dew.data.balance import WorkBalanced
+
+        field = _work_field(balance, pipeline)
+        _dealt(batch // shares, balance)
+        if not _completes(pipeline, pipeline.batch_at, self.counting(pipeline)):
+            return WorkBalanced(rows, balance, batch, field, shares=shares)
+        units = Numbered(rows, reach=_reach(pipeline, pipeline.batch_at))
+        return Completed(WorkBalanced(units, balance, batch, field, shares=shares))
 
     def placed[Item](self, batches: pygrain.MapDataset[Item], pipeline: Pipeline, partition: DataPartition,
                      after: tuple[int, ...]) -> pygrain.MapDataset[Item]:

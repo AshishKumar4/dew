@@ -1,0 +1,74 @@
+"""A packed read's rows dealt among a step's microbatches by their attention work (`dew.data.WorkBalance`)."""
+
+import contextlib
+import itertools
+
+import grain.python as pygrain
+import numpy as np
+import pytest
+
+from dew.data import Loading, Memory, WorkBalance
+from dew.data.balance import WorkBalanced, balanced_order
+from dew.data.compile import compile
+from dew.data.dataset import DataPartition
+
+READ = Loading(workers=0, threads=1, read_buffer=8, worker_buffer=1)
+
+
+def rows(count: int) -> list[dict]:
+    """`count` rows of 8 tokens, row `i` one document of `i % 8 + 1` of them, the rest padding: its work
+    `(i % 8 + 1) ** 2`."""
+    return [{"index": np.asarray(index), "text": np.ones(8, np.int32),
+             "text_segment_ids": np.asarray([1] * (index % 8 + 1) + [0] * (7 - index % 8), np.int32)}
+            for index in range(count)]
+
+
+def test_a_balanced_window_gives_each_microbatch_one_stratum_and_each_step_alike_work():
+    """Over a window of three steps of eight rows in two microbatches, each step's microbatch holds the
+    rows of one stratum of the window's work, on each of two shares alike, and the steps' work is alike: a
+    light stratum paired with a heavy one."""
+    works = [int(work) for work in np.random.default_rng(0).permutation(24)]
+    stratum = {place: works[place] // 4 for place in range(24)}
+    for shares in (1, 2):
+        order = balanced_order(works, 8, WorkBalance(split=2, steps=3), 0, shares=shares)
+        assert sorted(order) == list(range(24))
+        for step in range(3):
+            dealt = order[step * 8:(step + 1) * 8]
+            # Global row `at` is share `at % shares`'s row `at // shares`, of microbatch `(at // shares) % 2`.
+            held = [{stratum[place] for at, place in enumerate(dealt) if (at // shares) % 2 == part}
+                    for part in range(2)]
+            assert all(len(strata) == 1 for strata in held), (shares, step, held)
+        assert {sum(works[place] for place in order[step * 8:(step + 1) * 8]) for step in range(3)} == {92}
+
+
+def test_a_balanced_stream_resumed_from_any_of_its_states_gives_the_rows_it_would_have():
+    """A balanced stream's windows each give their own rows reordered, its last rows short of a step in
+    order; resumed from the state it saved before any of its rows, it gives the rows it would have."""
+    source = pygrain.MapDataset.source(rows(19)).to_iter_dataset()
+    balanced = WorkBalanced(source, WorkBalance(split=2, steps=2), 4, "text")
+    whole = [int(row["index"]) for row in balanced]
+    assert sorted(whole[:8]) == list(range(8)) and sorted(whole[8:16]) == list(range(8, 16))
+    assert whole[16:] == [16, 17, 18] and whole[:16] != list(range(16)), whole
+    for at in range(len(whole) + 1):
+        given = iter(balanced)
+        head = [int(row["index"]) for row in itertools.islice(given, at)]
+        resumed = iter(balanced)
+        resumed.set_state(given.get_state())
+        assert head + [int(row["index"]) for row in resumed] == whole, at
+
+
+@pytest.mark.parametrize("read", ["memory", "streamed"])
+def test_a_balanced_batch_deals_each_steps_rows_among_its_microbatches_by_their_work(read):
+    """A read batched with a balance (`Pipeline.batch(balance=...)`) gives each window of two steps its own
+    rows, each step's two microbatches (its even rows and its odd ones) each of one stratum of the window's
+    work, whether it reads its rows by index or as a stream."""
+    data = compile(Memory(rows(16)).batch(4, balance=WorkBalance(split=2, steps=2)), read=read, loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as stream:
+        steps = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
+    for window in range(2):
+        held = sorted(range(window * 8, window * 8 + 8), key=lambda index: (index % 8, index))
+        stratum = {index: at // 2 for at, index in enumerate(held)}
+        dealt = steps[window * 2:window * 2 + 2]
+        assert sorted(itertools.chain(*dealt)) == list(range(window * 8, window * 8 + 8)), steps
+        assert all(stratum[step[0]] == stratum[step[2]] and stratum[step[1]] == stratum[step[3]]
+                   for step in dealt), steps
