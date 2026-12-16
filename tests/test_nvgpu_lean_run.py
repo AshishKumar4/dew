@@ -144,8 +144,8 @@ def test_the_cuda12_locks_cudnn_is_installed_once_a_machine_first_on_the_library
         assert lib.is_relative_to(tmp_path / "home") and (lib / "libcudnn.so.9").is_file(), path
 
 
-LIB = "nvidia/cudnn/lib/libcudnn.so.9"
-"""Where each cuDNN wheel (cu12, cu13) lays its core library."""
+LIB, ENGINES = "nvidia/cudnn/lib/libcudnn.so.9", "nvidia/cudnn/lib/libcudnn_engines_precompiled.so.9"
+"""Where each cuDNN wheel (cu12, cu13) lays its core library and one of its engines'."""
 
 LOADER = ("import importlib, importlib.util, pathlib; m = importlib.import_module('nvidia.cudnn'); "
           "print(pathlib.Path(m.__path__[0]) / 'lib'); "
@@ -154,10 +154,10 @@ LOADER = ("import importlib, importlib.util, pathlib; m = importlib.import_modul
 path's lib/, loaded by absolute path), and whether a host's other nvidia package still imports."""
 
 
-def loaded(tmp_path: Path, populate) -> tuple[str, Path, bool]:
+def loaded(tmp_path: Path, populate, inherited: str = "/elsewhere") -> tuple[str, Path, bool]:
     """In an environment of its own that `populate` lays out (given its site-packages, where a host's packages
-    would be), the pinned bundle in place: the library path the runner gives its command, the directory the
-    plugin's preload takes cuDNN from, and whether nvidia.cublas imports."""
+    would be), the pinned bundle in place and `inherited` its library path: the library path the runner gives
+    its command, the directory the plugin's preload takes cuDNN from, and whether nvidia.cublas imports."""
     home = tmp_path / "bundle"
     home.mkdir(exist_ok=True)
     (home / "accel.sh").write_text("")
@@ -166,7 +166,7 @@ def loaded(tmp_path: Path, populate) -> tuple[str, Path, bool]:
     site, = (tmp_path / "env").glob("lib/python*/site-packages")
     populate(site)
     environ.update(NVGPU_LEAN_HOME=str(home), NVGPU_LEAN_CACHE=str(tmp_path / "cache"),
-                   LD_LIBRARY_PATH="/elsewhere")
+                   LD_LIBRARY_PATH=inherited)
     command = ["sh", "-c", 'echo "$LD_LIBRARY_PATH"; python3 -c "$0"', LOADER]
     done = subprocess.run(["bash", str(script), *command], env=environ, capture_output=True, text=True,
                           check=False)
@@ -175,17 +175,22 @@ def loaded(tmp_path: Path, populate) -> tuple[str, Path, bool]:
     return path, Path(preload), cublas == "True"
 
 
-def test_a_cuda13_environment_runs_on_its_own_cudnn_and_installs_none(tmp_path):
+def test_a_cuda13_environment_runs_on_its_own_cudnn_first_on_both_paths(tmp_path):
     """The main tier's emulated runs on a Colab L4 run in the cuda13 lock's environment, which installs cuDNN
-    with its plugin: the plugin preloads that one and the runner adds no other (row 17097: the cuda12 wheel
-    first on the path aborted XLA)."""
+    with its plugin: the plugin preloads that one, and its directory goes ahead of an inherited one holding
+    the cuda12 libraries on the library path, which the core looks up its engines on before its own directory
+    (row 17097: cuda12 engines beside a cuda13 core aborted XLA's compile); nothing is installed."""
+    foreign = tmp_path / "foreign"
+    installed(foreign, "nvidia-cudnn-cu12", "9.27.0.42", (LIB, ENGINES))
+
     def populate(site):
         installed(site, "jax-cuda13-plugin", "1")
-        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB,))
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
 
-    path, preload, _ = loaded(tmp_path, populate)
+    inherited = str(foreign / "nvidia/cudnn/lib")
+    path, preload, _ = loaded(tmp_path, populate, inherited)
     site, = (tmp_path / "env").glob("lib/python*/site-packages")
-    assert path == "/elsewhere" and preload == site / "nvidia/cudnn/lib"
+    assert preload == site / "nvidia/cudnn/lib" and path == f"{preload}:{inherited}"
     assert not (tmp_path / "uv.log").exists()
 
 
@@ -233,5 +238,16 @@ def test_a_cudnn_another_wheel_overwrote_is_not_the_plugins(tmp_path):
         installed(site, "jax-cuda13-plugin", "1")
         installed(site, "nvidia-cudnn-cu13", "9.24.0.43", (LIB,))
         installed(site, "nvidia-cudnn-cu12", "9.29.0.40", (LIB,))
+
+    given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
+
+
+def test_a_cudnn_whose_engines_another_wheel_overwrote_is_not_the_plugins(tmp_path):
+    """A cuda13 cuDNN whose core is its own but whose engines a cuda12 wheel installed over is not whole: the
+    runner installs the cuda13 one rather than preload a core beside another CUDA's engines."""
+    def populate(site):
+        installed(site, "jax-cuda13-plugin", "1")
+        installed(site, "nvidia-cudnn-cu13", "9.27.0.42", (LIB, ENGINES))
+        installed(site, "nvidia-cudnn-cu12", "9.27.0.42", (ENGINES,))
 
     given_its_own(tmp_path, *loaded(tmp_path, populate)[:2], 13)
