@@ -362,6 +362,7 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
 
 def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
+    from dew.nn.kernels.packed_bits import packed_bits
     from dew.nn.kernels.templates.attention import bits_words
 
     rows, queries, entries = chosen.shape
@@ -371,6 +372,12 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
+    if entries and backend() == "gpu":
+        # A GPU's packing its own launch's, its words written where the walks read them (`packed_bits`).
+        documents = None if query_ids is None or key_ids is None else (
+            query_ids, jnp.pad(key_ids.astype(jnp.int32), ((0, 0), (0, 32 * words - keys))))
+        bound = jnp.zeros((rows, queries, 2), jnp.int32) if own is None else own
+        return jax.lax.stop_gradient(packed_bits(chosen, entry, bound, documents))
     named = (entry >= 0) & (entry < entries)
     # Each query's choices read along its own row of the selection (`[Q, T]`, an entry's neighbours
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks

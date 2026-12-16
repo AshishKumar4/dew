@@ -286,6 +286,63 @@ def test_a_selection_of_no_keys_packs_one_empty_word():
     np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
 
 
+def test_a_gpus_packing_sets_each_keys_bit_as_its_entrys_choice_interpreted():
+    """`packed_bits`, a GPU's own launch packing a selection's keys (row 17106: XLA's packing took 6.13 ms of
+    a B200's QSA step at 32768 queries), interpreted over blocks it fills in part (100 queries, 11 words):
+    key k's bit of a query's word is its entry's choice, a key of no entry none's, or within the query's own
+    run; with documents, for the queries of its id alone, a key of id 0 for none."""
+    from dew.nn.kernels.packed_bits import packed_bits
+
+    rng = np.random.default_rng(17106)
+    rows, queries, entries, words = 2, 100, 80, 11
+    keys = 32 * words
+    chosen = rng.random((rows, queries, entries)) < 0.3
+    entry = rng.integers(-2, entries + 3, (rows, keys)).astype(np.int32)
+    first = rng.integers(0, keys, (rows, queries))
+    own = np.stack([first, np.minimum(first + rng.integers(0, 40, first.shape), keys)], -1).astype(np.int32)
+    query_ids = rng.integers(0, 3, (rows, queries), np.int32)
+    key_ids = rng.integers(0, 3, (rows, keys), np.int32)
+    named = (entry >= 0) & (entry < entries)
+    read = np.broadcast_to(np.clip(entry, 0, entries - 1)[:, None, :], (rows, queries, keys))
+    place = np.arange(keys)[None, None]
+    seen = (np.take_along_axis(chosen, read, axis=2) & named[:, None, :]) | (
+        (place >= own[..., :1]) & (place < own[..., 1:]))
+    alike = (key_ids[:, None, :] == query_ids[..., None]) & (key_ids[:, None, :] != 0)
+
+    def words_of(bits):
+        weighed = bits.reshape(rows, queries, words, 32).astype(np.uint64) << np.arange(32, dtype=np.uint64)
+        return weighed.sum(-1).astype(np.uint32).view(np.int32).transpose(0, 2, 1)
+
+    for documents, expected in ((None, seen), ((query_ids, key_ids), seen & alike)):
+        held = None if documents is None else tuple(map(jnp.asarray, documents))
+        got = packed_bits(jnp.asarray(chosen), jnp.asarray(entry), jnp.asarray(own), held, interpret=True)
+        np.testing.assert_array_equal(np.asarray(got), words_of(expected))
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
+    """A B300's QSA selection packed as its attention reads it (`selected_bits` at 4096 queries over 1024
+    windows of 4 keys, with documents): its words a `packed_bits` launch's, which compiles, where XLA's
+    reduction laid them out down the selection's columns."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import triton_kernels
+    from dew.nn.kernels.templates import compiling
+    from dew.nn.sparse_selection import selected_bits
+
+    rows, queries, entries = 1, 4096, 1024
+    args = (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
+            *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
+                                                                     (rows, queries))))
+
+    def packed(chosen, groups, own, docs):
+        return selected_bits(chosen, groups, own, (docs, docs)).words
+
+    lowered = lowered_for(jax.jit(packed), args, "sm103")
+    assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
+    compiling.xla_compiled(lowered, None)
+
+
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
     """Each query's unfinished prefix starts at the end of its document's last complete window closed at or
     before it (`qsa._tail_starts`: a binary search over `document_windows`' windows), as reducing every
