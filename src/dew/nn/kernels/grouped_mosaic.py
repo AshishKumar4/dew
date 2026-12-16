@@ -951,11 +951,13 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile
         # (`derivation.paired_first`), each its own derivation, the first that holds a tile taken; a gathered
-        # call's pair's and one CTA's tiles each, the one its walk prices less (a pair's CTA gathers its rows
-        # once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512 at one
-        # turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128, 317 on
-        # one CTA's 128 x 512), the pair's of a tie.
-        ranked = turned if single and self._gathered(ba) is not None else None
+        # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
+        # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
+        # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
+        # priced 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie.
+        apart = call.arguments.get('beside') or call.arguments.get('chained')
+        ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
+                  if self._gathered(ba) is not None and not apart else None)
         for layouts in self._groups(ba, target):
             tiles = []
             for tried in derivation.paired_first(layouts, rows):

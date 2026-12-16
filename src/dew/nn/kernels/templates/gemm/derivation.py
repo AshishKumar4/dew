@@ -145,7 +145,11 @@ def derived(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, 
                            placed={} if placed is None else placed)
     held = on(layouts)
     turned = None if held is not None and _widest(held, layouts[0]) else _turned(layouts)
-    return held if turned is None else _fewer_turns(held, on(turned), walk or turns_walk)
+    taken = held if turned is None else _fewer_turns(held, on(turned), walk or turns_walk)
+    # A gathered product's pair whose whole swizzle's widths hold no tile: its half's (`_derived_columns`).
+    if taken is None and layouts[0].pairs_product and gathered is Gathered.ROWS:
+        return on(layouts, halved=True)
+    return taken
 
 
 def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dtype, multiprocessors: int,
@@ -153,13 +157,15 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                 units: tuple[int, int, int], dense: bool, programs: int | None, outputs: tuple, hooked: bool,
                 operands: Callable | None, walked_rows: int | None, walk: Callable | None,
                 narrower: bool, gathered: Gathered | None, gathered_dtypes: tuple,
-                fits: Callable[[int, int], bool] | None, placed: dict) -> Tiles | None:
-    """Dew: `derived`'s tile on `layouts` at their accumulator turns."""
+                fits: Callable[[int, int], bool] | None, placed: dict, halved: bool = False) -> Tiles | None:
+    """Dew: `derived`'s tile on `layouts` at their accumulator turns, at the widths below the widest
+    swizzle's where `halved` (`_derived_columns`)."""
     # The facts the layouts share (their instruction family's); each layout's registers bound the shapes.
     family = layouts[0]
     # The walk ranks a ping-pong family's tiles alone (mma.sync's: row 15790).
     ranked = walk if any(layout.takes_pingpong for layout in layouts) else None
-    columns = _derived_columns(family, width, dtype, units[1], staged=ranked is not None and narrower)
+    columns = _derived_columns(family, width, dtype, units[1], staged=ranked is not None and narrower,
+                               halved=halved)
     steps = _steps(family, depths, depth, dtype, units[2])
     if not steps:
         return None  # no step the call's depth takes, so no tile (a 64-deep NVFP4 product on tcgen05's 256)
@@ -317,7 +323,7 @@ def paired_first(layouts: tuple, rows: int) -> tuple[tuple, ...]:
 
 
 def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int, *,
-                     staged: bool = False) -> list[int]:
+                     staged: bool = False, halved: bool = False) -> list[int]:
     """Dew: `derived`'s widths, widest first: whole rows of the widest swizzle, as well as its column unit,
     where the call's width has one (the objective prices reads, not a narrower staging swizzle's, and an
     A100's 160-wide forward tiles, staged at a 64-byte swizzle, ran slower than its 128-wide ones where the
@@ -332,15 +338,23 @@ def _derived_columns(family: mosaic.Family, width: int, dtype, unit_of_call: int
     blocks staged at the swizzle their width takes), the half swizzle's widths besides: every width the widest
     swizzle divides it by is an odd number of its rows, so a tile two roles tall holds one swizzle's width at
     most (gpt-oss's 2880, 45 of them: an A100's grouped forward at 64 x 160 ran faster than at 64 x 192 or 128
-    x 96)."""
+    x 96). `halved`, the widths below the widest swizzle's alone, at the half swizzle's step: a gathered
+    product's pair where none of the widest swizzle's holds a tile (`derived`), its epilogue holding two
+    accumulators' read-outs beside each other (a fused gate and up's SwiGLU: 368 registers a thread at a
+    pair's 64 columns, past 255), so its CTAs walk the call's gathered rows halved rather than one CTA
+    alone (a B300's 256-expert MoE layer's gate and up, top-8 of 32768 tokens, 2048 -> 512: the pair's 32
+    columns priced 616 us, one CTA's 128 x 64 2035)."""
     widest = min(width, family.widest_product or width)
     unit = family.column_unit(dtype)
     swizzled = math.lcm(unit, swizzling.SWIZZLE_BYTES // jnp.dtype(dtype).itemsize)
+    half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
+    if halved:
+        return [block_n for block_n in range(min(widest, swizzled - 1) // half * half, 0, -half)
+                if width % block_n == 0 and block_n % unit_of_call == 0]
     columns = ([block_n for block_n in range(widest - widest % swizzled, 0, -swizzled)
                 if width % block_n == 0]
                or [block_n for block_n in range(widest - widest % unit, 0, -unit) if width % block_n == 0])
     odd = family.operands_in_registers and width % swizzled == 0 and width // swizzled % 2 == 1
-    half = math.lcm(unit, swizzling.swizzle_columns(dtype, swizzling.SWIZZLE_BYTES // 2))
     # A pair's block-scaled call stages narrower too: at 128 columns a CTA two accumulator turns of the pair's
     # 256 fill tensor memory before its scale rings (64 a CTA of an MXFP8 matrix's rows), which one turn
     # holds (`_turned`).

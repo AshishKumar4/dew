@@ -519,6 +519,33 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
     assert gathered[2] > 1 and plain[2] > 1 and gathered[3] == 1, (gathered, plain)
 
 
+def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
+    """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
+    epilogue) on a B300: at the pair's 64 columns the epilogue holds both accumulators' read-outs past 255
+    registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
+    half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
+    tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
+    walks): 616 us a call against one CTA's 128 x 64 at 2035."""
+    from dew.nn import activations
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 256, 2048, 512, 32768
+    sizes = np.full((experts,), 8 * tokens // experts, np.int32)
+    hook = activations.gated_hook("swiglu", None)
+
+    def fused(x, gate, up, table):
+        return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
+                         gather=table, epilogue=Hook(activations.rounded_gated(hook, bf16)),
+                         named=("gate", "up", None))
+
+    stack = jax.ShapeDtypeStruct((experts, depth, width), bf16)
+    table = jax.ShapeDtypeStruct((8 * tokens,), jnp.int32)
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), stack, stack, table)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(fused, *shapes)
+    [tile] = {each.config for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)}
+    assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
