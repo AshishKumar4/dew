@@ -90,7 +90,7 @@ class Tcgen05Placed(Tcgen05Rings):
         return 64
 
     @property
-    def layout(self) -> plgpu.Layout:
+    def layout(self) -> plgpu_core.SomeLayout:
         return TMEM
 
     @property

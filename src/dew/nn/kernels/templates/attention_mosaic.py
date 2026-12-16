@@ -1729,7 +1729,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.score_kinds
                 or ba.arguments["drop"] is not None or self.per_span > 1 or config.staged_logits
                 or config.shared_keys or tiles.consumers != family.consumers
-                or (config.fused and (not family.holds_keys or family.staged_lefts
+                or (config.fused and (not family.holds_keys or placed.walked(family).staged_lefts
                                       or tiles.block_q not in (64, 128)))):
             return False
         held, walked = held_walked(family, tiles)

@@ -513,7 +513,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     _HOME = "tcgen05's accumulators live in tensor memory, issued into by a walk's persist (`Tcgen05Rings`)"
 
     @property
-    def layout(self) -> plgpu.Layout:
+    def layout(self) -> plgpu_core.SomeLayout:
         return STORED
 
     @property
