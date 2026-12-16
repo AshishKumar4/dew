@@ -596,6 +596,19 @@ class Layout:
         with self._declared({}):
             return self._leaf_spec(mesh, path, value)
 
+    def typed[TreeT](self, mesh: Mesh | AbstractMesh, at: Sequence[str], tree: TreeT) -> TreeT:
+        """`tree`, a variables tree's at `at` (its collection, then its module's path), each array typed on
+        the mesh in context where this layout places it on `mesh` (`leaf_spec`), which moves none: a
+        gathered loop's region (`dew.nn.sharding.explicit_over`) reads so each leaf it does not gather, which
+        a scan of the region's layers then stacks beside those it does (row 17118)."""
+        def placed(where: KeyPath, value):
+            if not isinstance(value, jax.Array):
+                return value
+            keys = (*map(jax.tree_util.DictKey, at), *where)
+            return jax.sharding.reshard(value, self.leaf_spec(mesh, keys, value))
+
+        return jax.tree_util.tree_map_with_path(placed, unboxed(tree))
+
     def _leaf_spec(self, mesh: Mesh | AbstractMesh, path, value) -> P:
         """`leaf_spec` under the declared axes in context: the axes the leaf's module declared, or the
         shape heuristic, a leaf below `min_shard` or on a mesh no parameter axis splits whole, what lands

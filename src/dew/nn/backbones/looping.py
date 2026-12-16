@@ -1428,7 +1428,7 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
             return handed_over(handed.pop(path), axes)
         replicated = GATHERED_COPY in variables and _read_leaf(loop, path[0])
         if not (replicated or gathered_reads(loop, span, path)):
-            return raw
+            return layout.typed(mesh, ('params', *scope[1:], *path), raw)
         # A leaf the region places anew is read as placed: its copy, placed as stored, is not, but where
         # gathered alike below.
         copy = copies.pop(path, None)
@@ -1452,11 +1452,12 @@ def _gathered_params(variables: Mapping[str, Mapping], *, gathering: _Gathering,
     if unread := sorted(handed):
         raise ValueError(f"a handed copy is a matrix's the gathered passes sum (`summed_reads`), not "
                          f"{'/'.join(unread[0])}'s")
-    # The handed copies read into the parameters, the region holds none of them: a scan of the passes'
-    # layers stacks every collection they are handed (`decoder_stages.scanned`), the copies typed on the mesh
-    # outside the region among them, which no stack of the region's joins.
-    held = {name: tree for name, tree in variables.items() if name != GATHERED_COPY}
-    return {**held, 'params': params, **({COPIES: unflatten_dict(copies)} if COPIES in variables else {})}
+    # The handed copies read into the parameters; every other leaf typed on the region's mesh as it lies.
+    held = {name: tree if decoder.is_mutable_collection(name) else layout.typed(mesh, (name, *scope[1:]),
+                                                                                 tree)
+            for name, tree in variables.items() if name not in (GATHERED_COPY, 'params', COPIES)}
+    left = layout.typed(mesh, (COPIES, *scope[1:]), unflatten_dict(copies))
+    return {**held, 'params': params, **({COPIES: left} if COPIES in variables else {})}
 
 
 @dataclasses.dataclass
