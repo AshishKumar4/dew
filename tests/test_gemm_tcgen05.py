@@ -281,27 +281,32 @@ def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(gene
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_a_dense_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name):
-    """Row 16429: the 4B's up projection's MXFP8 kernel gradient as a dense call (12,288 rows into 2560 by
-    9216: 96 128-row steps every tile walks, known as it traces, `mosaic_tgmm._spanned_steps`) derives a tile
-    whose scale rings hold a span of its steps a slot (`MosaicMxTgmm._spanned`), the launch legal at it."""
+@pytest.mark.parametrize("groups", [1, 16], ids=["dense", "grouped"])
+def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name, groups):
+    """Row 16429: the 4B's up projection's MXFP8 kernel gradient (12,288 rows into 2560 by 9216) derives a
+    tile whose scale rings hold a span of its walks' steps a slot (`MosaicMxTgmm._spanned`), the launch legal
+    at it: as a dense call, a whole divisor of the 96 128-row steps every tile walks; as 16 groups whose
+    sizes it reads as it runs, at most a group's 6 steps, each walk's slots its own
+    (`mosaic.ScaleSpans.ragged`)."""
     from dew.nn.kernels import formats, grouped_quantized
 
     rows, depth, width = 12288, 2560, 9216
+    steps = rows // 128 // groups
 
-    def gradient(x, dy):
+    def gradient(x, dy, sizes):
         lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
         return grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, jnp.asarray([rows], jnp.int32), out_dtype="float32", interpret=False,
-            dense=True, mx_scales=(lhs.scales, rhs.scales))
+            lhs.codes.T, rhs.codes.T, sizes, out_dtype="float32", interpret=False, dense=groups == 1,
+            mx_scales=(lhs.scales, rhs.scales))
 
     with generation.assumed(generation_name), tuning.seen() as launched:
         jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16))
+                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+                                 jax.ShapeDtypeStruct((groups,), jnp.int32))
         [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
                                      if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         assert isinstance(config, tiling.Tiles), config
-        assert config.scale_span > 1 and rows // config.block_k % config.scale_span == 0, config
+        assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 

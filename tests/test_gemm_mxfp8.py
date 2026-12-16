@@ -291,35 +291,41 @@ def test_an_mx_products_scale_rings_hold_a_span_of_steps_a_slot(span):
 @pytest.mark.parametrize("span", [2, 3, 16])
 def test_a_scale_span_is_whole_spans_of_a_block_scaled_products_unsplit_steps(span):
     """Row 16429: a tile whose scale rings hold `span` steps a slot (`Tiles.scale_span`) launches a
-    block-scaled product whose tiles' walks are whole spans of the steps they state; walks of a span and a
-    step, walks whose steps are read at run time (a grouped kernel gradient's), a product with no block
-    scales, or a split tile is refused (`mosaic_gpu.spanned_refused`), as no slot may hold two walks' steps;
-    a span past a tensor map's box (`copies.BOX_ELEMENTS` along its axis) is no tile's, one copy a slot."""
+    block-scaled product whose tiles' walks are whole spans of the steps they state, or walks of any steps
+    where each walk's slots are its own (`ragged`, a kernel gradient's); otherwise walks of a span and a step
+    or of steps read at run time, and any product with no block scales or a split tile, are refused
+    (`mosaic_gpu.spanned_refused`), as no slot may hold two walks' steps; a span past a tensor map's box
+    (`copies.BOX_ELEMENTS` along its axis) is no tile's, one copy a slot."""
     from dew.nn.kernels.templates import copies
     from dew.nn.kernels.templates.gemm import mosaic_gpu
 
     tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
     scales = (jnp.zeros((1, 4 * span, 32, 16), jnp.float8_e8m0fnu),) * 2
+    split = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", splits=2, scale_span=span)
+    for steps in (4 * span, span + 1, None):
+        mosaic_gpu.spanned_refused(tile, steps, scales, ragged=True)
     mosaic_gpu.spanned_refused(tile, 4 * span, scales)
-    for refused in ((tile, span + 1, scales), (tile, None, scales), (tile, 4 * span, None),
-                    (tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", splits=2, scale_span=span), 4 * span,
-                     scales)):
+    for refused, ragged in (((tile, span + 1, scales), False), ((tile, None, scales), False),
+                            ((tile, 4 * span, None), False), ((split, 4 * span, scales), False),
+                            ((tile, None, None), True), ((split, None, scales), True)):
         with pytest.raises(ValueError):
-            mosaic_gpu.spanned_refused(*refused)
+            mosaic_gpu.spanned_refused(*refused, ragged=ragged)
     with pytest.raises(ValueError):
         tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=2 * copies.BOX_ELEMENTS)
 
 
 @INTERPRETS
-@pytest.mark.parametrize("span", [1, 2, 4])
-def test_a_dense_mx_kernel_gradients_scale_rings_hold_a_span_of_its_steps_a_slot(span):
-    """Row 16429: a dense MXFP8 kernel gradient (one group of every row, `mosaic_tgmm.tgmm`'s `dense`, its
-    walks' steps known as it traces: `_spanned_steps`) pinned on tcgen05 at a tile whose scale rings hold
-    `span` steps a slot, interpreted as a B200's over 512 rows (four 128-row steps), each 32-row block's and
-    each 128-feature tile's scale one or two independently: bitwise the decoded operands' product in XLA,
-    every sum exact."""
+@pytest.mark.parametrize(("blocks", "span"), [((4,), 1), ((4,), 2), ((4,), 3), ((3, 1, 0, 2), 2),
+                                              ((3, 1, 0, 2), 4)])
+def test_an_mx_kernel_gradients_scale_rings_hold_a_span_of_its_walks_steps_a_slot(blocks, span):
+    """Row 16429: an MXFP8 kernel gradient, dense (one group of every row, `mosaic_tgmm.tgmm`'s `dense`) or
+    grouped (its group sizes read as it runs, `blocks` 128-row steps each, an empty group among them), pinned
+    on tcgen05 at a tile whose scale rings hold `span` steps a slot, each walk's slots its own
+    (`mosaic.ScaleSpans.ragged`: a walk of fewer steps than a span, or not whole spans, its last slot cut at
+    its last step), interpreted as a B200's, each 32-row block's and each 128-feature tile's scale one or two
+    independently: bitwise the decoded operands' product in XLA, every sum exact."""
     rng = np.random.default_rng(16430)
-    rows = 512
+    rows = 128 * sum(blocks)
 
     def operand(width):
         tokens = rng.integers(0, 2, (rows // 32, 1)).repeat(32, axis=0)
@@ -329,14 +335,15 @@ def test_a_dense_mx_kernel_gradients_scale_rings_hold_a_span_of_its_steps_a_slot
     lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True)
                 for each in (operand(256), operand(128)))
     tile = tiling.Tiles(128, 128, 128, 3, 1, family="tcgen05", scale_span=span)
+    sizes = jnp.asarray([128 * each for each in blocks], jnp.int32)
     with (generation.assumed("sm100"), tuning.pinned({grouped_quantized.MosaicMxTgmm: tile}),
           tuning.seen() as launched):
-        native = jax.jit(lambda: grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, jnp.asarray([rows], jnp.int32), out_dtype="float32", interpret=True,
-            dense=True, mx_scales=(lhs.scales, rhs.scales)))()
+        native = jax.jit(lambda sizes: grouped_quantized.MosaicMxTgmm()(
+            lhs.codes.T, rhs.codes.T, sizes, out_dtype="float32", interpret=True, dense=len(blocks) == 1,
+            mx_scales=(lhs.scales, rhs.scales)))(sizes)
     with generation.assumed("sm100"), generation.chosen(**{gemm.MXFP8.choice: "xla"}):
         decoded = jax.jit(lambda: gemm.block_scaled_gradient(
-            lhs, rhs, jnp.asarray([rows // 128], jnp.int32), gemm.MXFP8, out_dtype=jnp.float32,
+            lhs, rhs, jnp.asarray(blocks, jnp.int32), gemm.MXFP8, out_dtype=jnp.float32,
             interpret_on_cpu=True))()
     configs = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
     assert [config.scale_span for config in configs if isinstance(config, tiling.Tiles)] == [span], configs

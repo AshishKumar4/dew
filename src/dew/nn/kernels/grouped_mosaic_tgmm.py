@@ -101,11 +101,23 @@ class MosaicTgmm(_Mosaic):
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:
-        # `mosaic_tgmm.tgmm_stated`); none of a grouped call's, whose groups' rows set its walks at run time.
+        # `mosaic_tgmm.tgmm_stated`); a grouped call's a group's on average, whose rows set its walks as they
+        # run, each walk's slots its own (`mosaic.ScaleSpans.ragged`).
         from .templates.gemm import pricing
 
         ran, tile = self._ran(ba, tile, target)
-        return self._steps(ran, tile, pricing.family_of(tile, self._operand_dtype(ran), target), tailed=False)
+        family = pricing.family_of(tile, self._operand_dtype(ran), target)
+        if (stated := self._steps(ran, tile, family, tailed=False)) is not None:
+            return stated
+        rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
+        return rows // tile.block_k // max(ran.arguments['sizes'].shape[0], 1) or None
+
+    def _scale_spans(self, ba, steps: int) -> tuple[int, ...]:
+        # A dense call's whole divisors of its stated steps; a grouped call's any of its groups' (each walk's
+        # slots its own, its last one's cut at its last step).
+        from .templates.mosaic_sm100 import scale_spans
+
+        return scale_spans(steps, whole=bool(ba.arguments.get('dense')))
 
     def _generated_extents(self, ba) -> tuple[int, int | None, int]:
         # A gradient tile's rows are the tokens' width; its steps run over a group's rows, padded to whole

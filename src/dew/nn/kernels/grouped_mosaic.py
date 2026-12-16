@@ -656,20 +656,19 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
     def _spanned(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` at the widest scale span its walk takes for nothing (`Tiles.scale_span`, row 16429): a span
-        its tiles' walks' steps take (`_spanned_steps`, `mosaic_sm100.scale_spans`: whole spans, each a
-        tensor map's box) whose launch plans as deep a ring (`resources.plan`, its slots' shared memory
+        its tiles' walks' steps take (`_spanned_steps`, `_scale_spans`: each a tensor map's box) whose
+        launch plans as deep a ring (`resources.plan`, its slots' shared memory
         counted) and the call takes (`_admits`), where it balances no tail (`_balancing`, which a span
         forgoes: `pricing.merges`). Each of its block-scale rings then copies a slot of the span's steps at
         once, at the same depth and producer lead (`mosaic_sm100.spanned_slots`): fewer copies a step, never
         more of anything, its saving the copies' fact (`Work.tma_copies`)."""
         from .templates import resources
         from .templates.gemm import pricing
-        from .templates.mosaic_sm100 import scale_spans
 
         if self._balancing(ba, tile, target) is not None:
             return tile
         steps = self._spanned_steps(ba, tile, target)
-        for span in () if steps is None else (span for span in scale_spans(steps) if span > 1):
+        for span in () if steps is None else (span for span in self._scale_spans(ba, steps) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):
                 continue
@@ -687,6 +686,14 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         ran, tile = self._ran(ba, tile, target)
         _, depth, _ = self._generated_extents(ran)
         return None if depth is None or depth % tile.block_k else depth // tile.block_k
+
+    def _scale_spans(self, ba, steps: int) -> tuple[int, ...]:
+        """The scale spans the call `ba`'s walks of `steps` steps take, widest first
+        (`mosaic_sm100.scale_spans`): a product's whole divisors of them, every tile's walk alike."""
+        from .templates.mosaic_sm100 import scale_spans
+
+        del ba
+        return scale_spans(steps)
 
     def _staged(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles:
         """`tile` staging its outputs as its epilogue reads them out: a column-local hook

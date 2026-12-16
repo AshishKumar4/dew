@@ -506,14 +506,16 @@ SCALE_BLOCK = ((1, 1, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
 
 
 @functools.cache
-def scaled_walk(stages: int, span: int, tiles: tuple):
+def scaled_walk(stages: int, span: int, tiles: tuple, ragged: bool = False):
     """The tcgen05 family's persistent walk at `span` steps a scale ring's slot (`Tcgen05Rings.spanned`,
     `mosaic_sm100.ScaleRing`): FP8 rows' and matrix's rings beside their scales' rings, each step's
     block-scaled product (`Tcgen05Issuer.scaled_products`: its scale tiles copied to tensor memory, then the
     product reading them) into one accumulator, the products' commit giving back each slot, its tiles' steps
-    `tiles` (each whole spans); each program, the epilogue warpgroup's and each of the issuing warpgroup's
-    warps', and the barriers' arrivals."""
+    `tiles` (each whole spans; `ragged`, any, each walk's slots its own: `mosaic.ScaleSpans.ragged`); each
+    program, the epilogue warpgroup's and each of the issuing warpgroup's warps', and the barriers'
+    arrivals."""
     family = mosaic_sm100.RINGS.spanned(span, (mosaic_sm100.SCALE_ROWS, mosaic_sm100.SCALE_ROWS))
+    family = family.ragged_spans() if ragged else family
     starts = [sum(tiles[:index]) for index in range(len(tiles))]
     blocks = {"rows": SCALED, "matrix": SCALED, "a_scales": SCALE_BLOCK, "b_scales": SCALE_BLOCK}
     accumulator = SCALED[0]
@@ -552,36 +554,41 @@ def scaled_walk(stages: int, span: int, tiles: tuple):
     with generation.assumed("sm100"):
         kernel = family.kernel(body, out_type=jax.ShapeDtypeStruct((8, 8), jnp.float32), grid=(1,),
                                grid_names=("programs",), consumers=1, interpret=False, name="scaled_model")
-        # Spanned, each step its own axis (`mosaic_sm100.spanned_scales`).
-        split = (steps,) if span == 1 else (steps, 1)
+        # Spanned, each step its own axis (`mosaic_sm100.spanned_scales`), a ragged span's read past the last.
+        split = (steps,) if span == 1 else (steps + (span - 1 if ragged else 0), 1)
         operands = (*(jax.ShapeDtypeStruct((128, steps * 128), jnp.float8_e4m3fn) for _ in range(2)),
                     *(jax.ShapeDtypeStruct((1, *split, *mosaic_sm100.SCALE_TILE), jnp.float8_e8m0fnu)
                       for _ in range(2)))
         return programs(kernel, *operands, threads=2)
 
 
-SCALED_CASES = [(2, 1, (2,)), (2, 2, (2, 2)), (3, 2, (4,)), (2, 4, (4,)), (4, 4, (4, 0, 4)), (2, 3, (3, 3)),
-                (3, 3, (6,))]
-"""A block-scaled walk's operand slots, its scale rings' steps a slot, and each persistent tile's steps (each
+SCALED_CASES = [(2, 1, (2,), False), (2, 2, (2, 2), False), (3, 2, (4,), False), (2, 4, (4,), False),
+                (4, 4, (4, 0, 4), False), (2, 3, (3, 3), False), (3, 3, (6,), False), (2, 2, (3, 1, 2), True),
+                (3, 3, (2, 4, 0, 1), True), (2, 4, (5,), True)]
+"""A block-scaled walk's operand slots, its scale rings' steps a slot, each persistent tile's steps (each
 whole spans, an empty tile among them; a span of three, its place among a slot's steps traced where the
-operand rings' slots are not whole spans of it, a constant of the unrolled rotation's where they are)."""
+operand rings' slots are not whole spans of it, a constant of the unrolled rotation's where they are) and
+whether its walks' slots are their own (ragged: walks of any steps, a slot cut at a walk's last step, as a
+grouped kernel gradient's groups' rows set them)."""
 
 
-@pytest.mark.parametrize(("stages", "span", "tiles"), SCALED_CASES, ids=[
-    f"stages{stages}-span{span}-tiles{'-'.join(map(str, tiles))}" for stages, span, tiles in SCALED_CASES])
+@pytest.mark.parametrize(("stages", "span", "tiles", "ragged"), SCALED_CASES, ids=[
+    f"stages{stages}-span{span}-tiles{'-'.join(map(str, tiles))}{'-ragged' if ragged else ''}"
+    for stages, span, tiles, ragged in SCALED_CASES])
 def test_a_block_scaled_walk_of_spanned_scale_rings_holds_every_property_in_every_interleaving(stages, span,
-                                                                                               tiles):
+                                                                                               tiles, ragged):
     """Row 16429: the tcgen05 family's block-scaled walk as the toolkit builds it, its scale rings holding
     `span` steps a slot (`mosaic_sm100.ScaleRing`): each slot's scale tiles one copy a stream at its first
     step, awaited there, each step's tiles copied into the step's tensor memory and read by its product, the
     slot given back by the commit after its last step's product; every interleaving explored, each property
     held: no copy into a slot (or a step's tensor memory) a product or scale copy still reads, no early or
     missing arrival, every slot's last release seen by the producer's drain. Each slot is one copy of its
-    span's steps."""
-    threads, arrivals = scaled_walk(stages, span, tiles)
-    steps = sum(tiles)
+    span's steps; ragged, each walk's whole spans and a cut one past them, its last given back at its last
+    step."""
+    threads, arrivals = scaled_walk(stages, span, tiles, ragged)
+    steps, slots = sum(tiles), sum(-(-each // span) for each in tiles)
     loads = sum(event.kind == "load" for program in threads for event in program)
-    assert loads == 2 * steps + 2 * steps // span
+    assert loads == 2 * steps + 2 * slots
     assert explore(threads, arrivals) > 0
 
 

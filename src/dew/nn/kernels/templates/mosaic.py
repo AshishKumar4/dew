@@ -987,13 +987,23 @@ class ScaleSpans(NamedTuple):
     """The steps a slot of each of a block-scaled tile's scale rings holds, by its ring's name: its rows'
     (`a_scales`) and its matrix's (`b_scales`). One statement its family carries (`Family.spanned`) from its
     tile to its rings' allocation and opening (`Family.streams`, `opened`), its scales' split and their
-    views (`mosaic_sm100.spanned_scales`, `block_scale_views`)."""
+    views (`mosaic_sm100.spanned_scales`, `block_scale_views`). `ragged`: each walk's slots from its own
+    first step, its last one's span cut at its last step, their turns carried across the walks
+    (`persistent.tiled`'s `spans`, `turns`): a kernel gradient's, whose groups' rows set where its walks
+    start and how far as they run; else every walk is whole spans from its counter's (a product's)."""
     a_scales: int = 1
     b_scales: int = 1
+    ragged: bool = False
 
     def at(self, name: str) -> int:
         """The steps stream `name`'s slot holds: a step's where no scale ring is named so."""
-        return self._asdict().get(name, 1)
+        return {'a_scales': self.a_scales, 'b_scales': self.b_scales}.get(name, 1)
+
+    def turns(self, steps):
+        """The slot turns a walk of `steps` steps takes of its widest ring (`ragged`'s): its whole spans and
+        a cut one past them."""
+        span = max(self.a_scales, self.b_scales)
+        return (steps + span - 1) // span
 
 
 STEPPED = ScaleSpans()
@@ -1143,6 +1153,11 @@ class Family[Allocated, Opened, Accumulator](Issuer[Accumulator], Transport[Allo
         `scale_spans`: itself at one, a step's, else None."""
         del extents
         return self if span == 1 else None
+
+    def ragged_spans(self) -> "Family":
+        """It holding its scale spans from each walk's own first step (`ScaleSpans.ragged`): itself where
+        none spans several steps."""
+        return self
 
     @property
     def register_step(self) -> int:

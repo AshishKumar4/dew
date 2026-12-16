@@ -1268,28 +1268,32 @@ def _mx_refused(mx_scales, tiles: Tiles, family: mosaic.Family, *, transpose_rhs
                          f"({family.name}'s do not, or its call or {tiles} is not one it takes)")
 
 
-def spanned_refused(tiles: Tiles, steps: int | None, mx_scales) -> None:
+def spanned_refused(tiles: Tiles, steps: int | None, mx_scales, *, ragged: bool = False) -> None:
     """Dew: `gmm`'s and `tgmm`'s refusal of a tile whose block-scale rings hold several steps a slot
     (`Tiles.scale_span`, `mosaic_sm100.ScaleRing`): but a block-scaled product's (`mx_scales`), unsplit, its
-    tiles' walks each `steps` steps from row 0, whole spans, so each slot's steps are one tile's, in order;
-    None where its walks' steps are not stated: a partial last step's, or a grouped kernel gradient's, whose
-    groups' rows, read at run time, set where each walk starts and how far, which no slot's span aligns with
-    then (a dense one's walk its rows', `tgmm_stated`)."""
+    tiles' walks each `steps` steps from row 0, whole spans, so each slot's steps are one tile's, in order
+    (None where a partial last step leaves them unstated); or, `ragged`, walks of any steps, each walk's
+    slots its own (`mosaic.ScaleSpans.ragged`: a kernel gradient's groups, whose rows set its walks as they
+    run)."""
     span = tiles.scale_span
-    if span > 1 and (mx_scales is None or tiles.splits != 1 or steps is None or steps % span):
+    unaligned = not ragged and (steps is None or steps % span)
+    if span > 1 and (mx_scales is None or tiles.splits != 1 or unaligned):
         raise ValueError(f"{tiles}: a scale span of {span} steps a slot is a block-scaled product's, "
                          f"unsplit, its tiles' walks whole spans of stated steps, not {steps}")
 
 
-def spanned_mx_scales(family: mosaic.Family, tiles: Tiles, mx_scales, dtype):
+def spanned_mx_scales(family: mosaic.Family, tiles: Tiles, mx_scales, dtype, *, interpret=False):
     """Dew: `gmm`'s and `tgmm`'s block scales of `dtype` products as `family`'s scale rings read them
     (`mosaic.Family.scale_spans`, its tile's span, which `spanned_refused` takes): each stream of several
-    steps a slot split into its steps of `tiles.block_k` (`mosaic_sm100.spanned_scales`)."""
+    steps a slot split into its steps of `tiles.block_k` (`mosaic_sm100.spanned_scales`), a ragged span's
+    read past the last padded where no tensor copy's bounds read zeros (`interpret`, or a family's loads
+    unbounded: `mosaic.Transport.bounded_loads`)."""
     if mx_scales is None:
         return None
     _, per = block_format(dtype)
+    past = family.scale_spans.ragged and (bool(interpret) or not family.bounded_loads)
     return mosaic_sm100.spanned_scales(mx_scales, family.scale_spans,
-                                       tiles.block_k // per // mosaic_sm100.SCALES_A_ROW)
+                                       tiles.block_k // per // mosaic_sm100.SCALES_A_ROW, past=past)
 
 
 def _body_reads(tables: tuple, when, into, flagged: bool) -> tuple[tuple, tuple[bool, bool, bool]]:
