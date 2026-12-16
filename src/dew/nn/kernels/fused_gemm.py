@@ -438,8 +438,10 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
     lhs, prologue, formed, compute = _prologue(lhs_fusion, gathered=has_gather)
     # The dtype its product multiplies in: a widened base's widened one (`Widened`), else its rows'.
     operands = jnp.dtype(lhs.dtype if compute is None else compute)
-    # A pytree operand's fusions its own tree's (a `Gather`'s table's), each read as its leaf's value.
-    rhs, *rest = (jax.tree.map(lambda fusion: fusion(), each, is_leaf=callable) for each in rest_fusions)
+    # A pytree operand's fusions its own tree's (a `Gather`'s table's), each read as its leaf's value; the
+    # matrix's own (`_matrix`) at its base's dtype where its producer only widens it.
+    rhs, *rest = (jax.tree.map(_matrix if not at else lambda fusion: fusion(), each, is_leaf=callable)
+                  for at, each in enumerate(rest_fusions))
     it = iter(rest)
     group_sizes = None if dense else next(it)
     gather = next(it) if has_gather else None
@@ -1078,20 +1080,55 @@ class Widened(NamedTuple):
     dtype: jnp.dtype
 
 
-def _widens(jaxpr, base, out) -> bool:
-    """Whether `jaxpr` computes `out` from `base` by casts alone, each a float its result holds whole (bf16 or
-    fp16 into fp32): the value unchanged, only its dtype wider."""
+def _cast_from(jaxpr) -> int | None:
+    """The input `jaxpr`'s one output is cast from alone, each cast exact (`gemm.widens_exactly`: bf16 or fp16
+    into fp32), by its place among the inputs: its value unchanged, only its dtype wider. None where the
+    output is computed, or cast from an input of fewer than 16 bits (an 8-bit float's products scaled
+    launches of their own take) or of its own dtype."""
     made = {eqn.outvars[0]: eqn for eqn in jaxpr.eqns}
-    var = out
-    while var is not base:
-        eqn = made.get(var)
-        if eqn is None or eqn.primitive is not jax.lax.convert_element_type_p:
-            return False
-        source, cast = programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)
-        if not jnp.issubdtype(source, jnp.floating) or jnp.promote_types(source, cast) != cast:
-            return False
+    if len(jaxpr.outvars) != 1 or not isinstance(var := jaxpr.outvars[0], jax_core.Var):
+        return None
+    while (eqn := made.get(var)) is not None:
+        if eqn.primitive is not jax.lax.convert_element_type_p or not gemm.widens_exactly(
+                programs.dtype_of(eqn.invars[0]), programs.dtype_of(var)):
+            return None
         var = eqn.invars[0]
-    return True
+    base = programs.dtype_of(var) if var in jaxpr.invars else None
+    if base is None or base.itemsize < 2 or base == programs.dtype_of(jaxpr.outvars[0]):
+        return None
+    return jaxpr.invars.index(var)
+
+
+def _widening(source, closed, leaves) -> Widened | None:
+    """`Widened` of a producer whose program, its calls opened (`closed`), casts one of its inputs to its
+    output alone (`_cast_from`), and as written, its calls unopened (`source`), casts that same input: a call
+    stating its own derivative (a custom JVP whose primal casts) is the producer's to keep. None else."""
+    index = _cast_from(closed.jaxpr)
+    if index is None or _cast_from(source.jaxpr) != index:
+        return None
+    return Widened(leaves[index], jnp.dtype(programs.dtype_of(closed.jaxpr.outvars[0])))
+
+
+def _traced(producer, values) -> tuple:
+    """`producer(values)`'s program as the algebra pass rewrites it, before the fuser stages it
+    (docs/design/algebra.md §2: its calls unopened), the same opened (`_inlined`: a fused norm's launch it
+    reads opened to its meaning where its rows are the operand's, `_opened`), and the values' leaves."""
+    leaves, treedef = jax.tree.flatten(values)
+
+    def flat(*leaves):
+        return producer(jax.tree.unflatten(treedef, list(leaves)))
+
+    source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
+    operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
+    return source, jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves), leaves
+
+
+def _matrix(fusion):
+    """A product's matrix from its fusion: its producer's base read at its own dtype where the producer only
+    widens it (`_widening`: a bf16 matrix cast to fp32, its parts then its own one), else as made."""
+    producer, values, prefetch = fuser.get_fusion_values(fusion)
+    widened = None if prefetch else _widening(*_traced(producer, values))
+    return fusion() if widened is None else widened.base
 
 
 def _split(producer, values):
@@ -1107,16 +1144,9 @@ def _split(producer, values):
     where only whole arrays meet it; where a launch's derivative takes the prologue's on its tiles too (a
     producer of custom derivatives), each order's derivative the meaning's on its tiles (`ProducerTiles`,
     `prologue_tiling`); none where JAX's derivative of the stage is the producer's."""
-    leaves, treedef = jax.tree.flatten(values)
-
-    def flat(*leaves):
-        return producer(jax.tree.unflatten(treedef, list(leaves)))
-
-    # The producer as the algebra pass rewrites it, before the fuser stages it (docs/design/algebra.md §2);
-    # a fused norm's launch it reads opened to its meaning where its rows are the operand's (`_opened`).
-    source = jax.make_jaxpr(algebra.rewritten(flat))(*leaves)
-    operand = tuple(programs.shape_of(source.jaxpr.outvars[0])) if len(source.jaxpr.outvars) == 1 else None
-    closed = jax.make_jaxpr(functools.partial(_inlined, source, operand=operand))(*leaves)
+    source, closed, leaves = _traced(producer, values)
+    if (widened := _widening(source, closed, leaves)) is not None:
+        return widened
     jaxpr = closed.jaxpr
     [out] = jaxpr.outvars
     shape = programs.shape_of(out)
@@ -1128,12 +1158,6 @@ def _split(producer, values):
         return Refusal('no_base', "the operand's every element is computed, none loaded")
     base = full[0]
     if (stored := programs.dtype_of(base)) != (made := programs.dtype_of(out)):
-        index = jaxpr.invars.index(base)
-        # Cast alone as written too, its calls unopened: a call stating its own derivative (a custom JVP
-        # whose primal casts) is the producer's to keep, staged as any producer is.
-        if _widens(jaxpr, base, out) and _widens(source.jaxpr, source.jaxpr.invars[index],
-                                                 source.jaxpr.outvars[0]):
-            return Widened(leaves[index], jnp.dtype(made))
         return Refusal('dtype_changes', f"the producer turns its {stored} base into {made}, which the "
                                         "kernels would multiply in")
     sides = [var for var in inputs if var is not base]
