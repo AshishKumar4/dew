@@ -312,7 +312,7 @@ def _laid_groups(rows: jax.Array, group_sizes: jax.Array | None, groups: int) ->
 
 def recipe_chain(rows: jax.Array, up: jax.Array, down: jax.Array, activation: Callable, *, out_dtype,
                  gate: jax.Array | None = None, tensor_scales: tuple | None = None,
-                 names: tuple[str, str] | None = None, group_sizes: jax.Array | None = None,
+                 names: tuple[str, ...] | None = None, group_sizes: jax.Array | None = None,
                  rounded_to: DTypeLike | None = None) -> jax.Array | None:
     """`recipe_projection(activation(recipe_projection(rows, up)), down)` of an ungated MLP's rows (`[rows,
     in]`, any count; `up` `[in, hidden]`, `down` `[hidden, out]`, dense) as one chain where the run trains in
@@ -709,7 +709,7 @@ def _chain_pulled(backward, activation, out_dtype, interpret, live, residuals, c
 
 def chain(recipe: str, x: jax.Array, w_up: jax.Array, w_down: jax.Array, activation, *, out_dtype,
           tensor_scales: tuple | None = None, gate: jax.Array | None = None,
-          names: tuple[str, str] | None = None, interpret_on_cpu: bool = False) -> jax.Array:
+          names: tuple[str, ...] | None = None, interpret_on_cpu: bool = False) -> jax.Array:
     """`recipe`'s projection of `activation(projection(x, w_up))` through `w_down` (`RECIPES`') of `x`'s
     rows (`[rows, depth]`, whole 128-row blocks, one group of them; `w_up` `[1, depth, hidden]`, `w_down`
     `[1, hidden, width]`), each product rounded to `out_dtype`, the activation of the rounded up projection
@@ -740,7 +740,7 @@ def chain(recipe: str, x: jax.Array, w_up: jax.Array, w_down: jax.Array, activat
 
 
 def _chained(recipe: str, x, w_up, w_down, activation, *, out_dtype, gate, live: int, interpret: bool,
-             tensor_scales: tuple | None = None, names: tuple[str, str] | None = None,
+             tensor_scales: tuple | None = None, names: tuple[str, ...] | None = None,
              group_blocks: jax.Array | None = None, rounded: DTypeLike | None = None,
              grouped: bool = False) -> jax.Array:
     """The `recipe` chain's declared-derivative call (`_recipe_chain`) of `x`'s whole blocks, one group's or
