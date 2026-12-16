@@ -303,9 +303,9 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     """A bf16 decoder of one QSA attention layer that keeps 71 windows a query, 72 runs with the query's own,
     more than a GPU walk holds in registers: its training step lowered for an H100 packs its selection's
     keys as bits with no runs (`selected_bits`; no bitwise-or scatter of runs into words, row 16707) and
-    hands its attention kernels those bits as it writes them (`bits_words`, no pad between), a word to 32
-    keys of each query, never runs' bounds, which a walk would stream from memory every step, forward and
-    back (row 16618)."""
+    hands its attention kernels those bits as it writes them (`bits_words`, `KeyBits.bounded`: no pad or
+    clip of them between), a word to 32 keys of each query, never runs' bounds, which a walk would stream
+    from memory every step, forward and back (row 16618)."""
     from dew.nn.kernels.lowered import kernel_calls, read_operations, typed
     from dew.training import MeshSpec
 
@@ -332,19 +332,21 @@ def test_a_qsa_decoder_selecting_more_runs_than_a_walk_holds_hands_its_kernels_t
     backward = [call for call in launches if "forward" not in call.name]
     bits = ((4, keys // 32 + 1, keys), "i32")
 
-    def grown(operation):
-        # What a pad grows its operand to, where it grows it.
-        if operation.name != "stablehlo.pad" or typed(operation.operands)[0] == typed(operation.results)[0]:
+    def rewritten(operation):
+        # A pass over a value of the bits' shape: a pad growing it, or an and narrowing it (`clipped_bits`).
+        if operation.name not in ("stablehlo.pad", "stablehlo.and"):
             return None
-        return typed(operation.results)[0]
+        (shape, _), source = typed(operation.results)[0], typed(operation.operands)[0]
+        grown = operation.name == "stablehlo.and" or source[0] != shape
+        return shape if shape == bits[0] and grown else None
 
-    padded = read_operations(lowered, grown)
+    passes = read_operations(lowered, rewritten)
     unread = [call.name for call in launches if bits not in call.signature[0]]
     bounded = [(call.name, shape) for call in launches for shape, kind in call.signature[0]
                if kind == "i32" and RUNS in shape]
     assert forward and backward and not unread and not bounded, ([call.name for call in launches], unread,
                                                                  bounded)
-    assert bits not in padded, padded
+    assert not passes, passes
 
 
 def test_a_release_qsa_layer_over_32k_keys_takes_every_route_an_sm103_gpu_prefers():

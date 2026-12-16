@@ -317,7 +317,9 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
 
     rows, queries, entries = chosen.shape
     keys = groups.shape[-1]
-    words = -(-keys // 32)
+    # The words the template's walks read, the last past every key none's (`bits_words`): its kernels take
+    # them as written, no pad of them between.
+    words = bits_words(keys)
     places = jnp.arange(32 * words, dtype=jnp.int32)
     entry = jnp.pad(groups.astype(jnp.int32), ((0, 0), (0, 32 * words - keys)), constant_values=-1)
     named = (entry >= 0) & (entry < entries)
@@ -325,8 +327,12 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     # adjacent) and its words packed there; the packed words alone, 32 keys an element, laid as the walks
     # read them (`[W, Q]`). A read of each key's choices down the selection's columns took every query's
     # `T` entries apart (row 16974: 34 GB of traffic a call for its 268 MiB on a B300).
-    seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
-    seen = seen & named[:, None, :]  # [B, Q, 32 W]
+    if entries:
+        seen = jax.vmap(lambda each, at: jnp.take(each, at, axis=1))(chosen, jnp.clip(entry, 0, entries - 1))
+        seen = seen & named[:, None, :]  # [B, Q, 32 W]
+    else:
+        # A selection of no entries chooses no key, and reads no choice.
+        seen = jnp.zeros((rows, queries, 32 * words), jnp.bool_)
     if own is not None:
         at = places[None, None, :]
         seen = seen | ((at >= own[..., 0, None]) & (at < own[..., 1, None]))
@@ -337,9 +343,6 @@ def _row_selected_bits(chosen, groups, own=None, query_ids=None, key_ids=None):
     # The bits of a word's keys are distinct powers of two: their sum is their or.
     packed = jnp.sum(jnp.where(seen, bit, jnp.uint32(0)).reshape(rows, queries, words, 32), axis=3,
                      dtype=jnp.uint32)
-    # The words past the keys' the template's walks read too (`bits_words`), none set, laid with the keys'
-    # by the transpose that lays them, so its kernels take them as written, no pad of them between.
-    packed = jnp.pad(packed, ((0, 0), (0, 0), (0, bits_words(keys) - words)))
     return jax.lax.stop_gradient(jax.lax.bitcast_convert_type(jnp.swapaxes(packed, 1, 2), jnp.int32))
 
 

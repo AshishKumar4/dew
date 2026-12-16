@@ -277,6 +277,15 @@ def test_a_top_k_mask_found_with_no_sort_is_its_selection_and_its_keys_bits_are_
                                   np.asarray(template.dense(template.spans(queries, keys, rows, runs=runs))))
 
 
+def test_a_selection_of_no_keys_packs_one_empty_word():
+    """`selected_bits` of a call with no keys reads no choice: its words are the one past its keys its
+    attention's walks read (`bits_words`), none set."""
+    from dew.nn.sparse_selection import selected_bits
+
+    bits = selected_bits(jnp.zeros((2, 4, 0), jnp.bool_), jnp.zeros((2, 0), jnp.int32))
+    np.testing.assert_array_equal(np.asarray(bits.words), np.zeros((2, 1, 4), np.int32))
+
+
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("entries", "launches"), [(1024, 1), (8192, 1), (32768, 2)])
 def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, launches):

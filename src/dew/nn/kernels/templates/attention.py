@@ -341,9 +341,13 @@ def spans(queries: int, keys: int, batch: int, *, causal: bool = False, sliding_
             else "causal" if causal else "full")
     if valid is not None:
         query_ids, key_ids = _valid_ids(query_ids, key_ids, jnp.asarray(valid, bool), batch, queries)
-    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`).
+    # Packed keys' bits hold the call's key validity themselves (`clipped_bits`); bounded ones hold every
+    # bound but given lengths and starts already (`KeyBits.bounded`).
     marked = None if valid is None else jnp.broadcast_to(jnp.asarray(valid, bool), (batch, keys))
-    bits = clipped_bits(runs.words, start, end, marked) if packed else None
+    bits = None
+    if packed:
+        held = runs.bounded and lengths is None and starts is None
+        bits = runs.words if held else clipped_bits(runs.words, start, end, marked)
     if packed and (runs.documented or segment_ids is None):
         # Bits holding the call's documents (`KeyBits.documented`), or a call of none: the walks read no
         # ids beside them, a padding query's interval already empty.
