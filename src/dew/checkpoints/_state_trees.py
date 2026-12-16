@@ -288,7 +288,7 @@ def _holders(tree) -> list[tuple[TreePath, tuple[str, ...]]]:
     return [((), CHECKPOINTED), *nested]
 
 
-def _variable_trees(tree) -> dict[TreePath, Mapping[str, object]]:
+def _variable_trees(tree) -> dict[TreePath, Variables]:
     """The variables trees a step's state tree holds, by where they sit, each keyed by collection: the
     variables and the EMA (`dew.state.VARIABLE_FIELDS`), the run's and each DiLoCo group's."""
     from dew.state import VARIABLE_FIELDS

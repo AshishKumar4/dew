@@ -139,9 +139,10 @@ def test_a_save_short_of_room_is_sized_by_what_it_writes_not_by_a_stored_frozen_
 
 
 def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write(tmp_path):
-    """A run whose first save fails with no space as it stores its mebibyte frozen base, before its own arrays:
-    the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the base and
-    the step's arrays, which a retry writes, not the base's alone; its next save stores the base and lands."""
+    """A run whose first save fails with no space as it stores its mebibyte frozen base, before its own
+    arrays: the skip it reports (`CheckpointSkipped.needed`) is every byte that save had still to write, the
+    base and the step's arrays, which a retry writes, not the base's alone; its next save stores the base
+    and lands."""
     tracker = RecordingTracker()
     checkpoints = Quoted(str(tmp_path / "run"), scheduled({1: 1}), nospace, at="frozen",
                          room=Stated(1 << 60), keep=10)

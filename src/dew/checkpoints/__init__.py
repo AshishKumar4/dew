@@ -1655,7 +1655,7 @@ class Checkpoints:
                                                 if name not in values})
         return kept_tree, digests
 
-    def _store(self, path: epath.Path, value: Mapping[str, object], held_apart: bool) -> None:
+    def _store(self, path: epath.Path, value: Variables, held_apart: bool) -> None:
         """One collection held apart written into the frozen store at `path` (`_frozen`)."""
         with region("checkpoint.frozen"), ocp.Checkpointer(_handler()) as checkpointer:
             checkpointer.save(path, args=ocp.args.PyTreeSave(value, save_args=save_args(value, held_apart)))
