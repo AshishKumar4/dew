@@ -449,7 +449,10 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
     attention projection's at the highest precision) reads the rows at their own dtype, the product
     computing in fp32 (`fused_gemm.Widened`): the rows one bf16 part, none of their all-zero parts split off
     and stored, its terms the matrix's three, where the widened rows' six took a B300's joined walk through
-    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085)."""
+    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085). Rows an
+    8-bit float widens are no such widening (an 8-bit float's products scaled launches of their own take):
+    the region runs them as its program does, bit for bit, its analysis never asking JAX's lattice, which
+    promotes no 8-bit float implicitly, to promote them."""
     from dew.nn.kernels import grouped_matmul, tuning
 
     rng = np.random.default_rng(17085)
@@ -465,10 +468,12 @@ def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
     rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
             for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     assert rows == [(3 * 128, jnp.bfloat16)], rows
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-        fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
-    np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
-                                  np.asarray(jax.jit(region)(x, w)).view(np.uint32))
+    for rows_dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
+        x = x.astype(rows_dtype)
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
+        np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
+                                      np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
 def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_product():
@@ -492,25 +497,6 @@ def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_prod
     rows = [(each.arguments.arguments["tokens"].shape, each.arguments.arguments["tokens"].dtype)
             for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
     assert rows == [((2048, 2048), jnp.bfloat16)] * 3, rows
-
-
-def test_a_region_reading_8_bit_rows_widened_multiplies_them_as_its_program_does():
-    """Rows an 8-bit float widens to fp32 before a region's product are no widening its product reads at
-    their own dtype (an 8-bit float's products scaled launches of their own take): the region runs them as
-    its program does, bit for bit, its analysis never asking JAX's lattice, which promotes no 8-bit float
-    implicitly, to promote them (row 17085)."""
-    rng = np.random.default_rng(17088)
-    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.float8_e4m3fn)
-    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
-
-    def region(x, w):
-        return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
-                                  precision=jax.lax.Precision.HIGHEST)
-
-    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-        fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
-    np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
-                                  np.asarray(jax.jit(region)(x, w)).view(np.uint32))
 
 
 def test_a_widening_that_states_its_own_derivative_keeps_it_before_a_regions_product():
