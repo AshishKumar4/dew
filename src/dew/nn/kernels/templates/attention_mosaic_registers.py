@@ -45,6 +45,7 @@ from dew.nn.kernels.templates.attention_mosaic_trig import (
     has_rewritable_trig,
     has_trig,
     prologue_out_widths,
+    prologue_rows,
     rewrite_trig as rewrite_trig_program,
 )
 from dew.nn.programs import branches, called, equations, flattened
@@ -369,9 +370,10 @@ class ForwardRegisters:
         in_kernel_prescale = self.prescaled or (tiles.natural_form and self.rewalk_prescaled)
         if self.prologue is not None:
             hook, kinds, dtypes, widths, query_trig = self.prologue
-            rewrite = (tiles.block_q, width, prologue_out_widths(kinds, widths)) in query_trig
-            before = prologue_registers(family, tiles.block_q, width, self.dtype, hook, kinds, dtypes,
-                                        widths, rewrite_trig=rewrite)
+            rows = prologue_rows(family, tiles.block_q)
+            rewrite = (rows, width, prologue_out_widths(kinds, widths)) in query_trig
+            before = prologue_registers(family, rows, width, self.dtype, hook, kinds, dtypes, widths,
+                                        rewrite_trig=rewrite)
         elif (in_kernel_prescale and powered_in_kernel(family, self.dtype, parts=self.parts)
               and query_swizzle(family) is None):
             before = resources.live_registers(family, [], [(tiles.block_q, width, self.dtype)])

@@ -26,6 +26,7 @@ from dew.nn.kernels.templates import (
     swizzling,
     walks,
 )
+from dew.nn.kernels.templates.issuer import ACCUMULATOR_COLUMNS, RegisterHome
 from dew.nn.kernels.templates.mosaic_sm100 import (
     PAIRED,
     STORED,
@@ -101,6 +102,13 @@ class Tcgen05Placed(Tcgen05Rings):
     @property
     def column(self):
         return TMEM.reduce(0)
+
+    @property
+    def prologue_home(self) -> RegisterHome:
+        # A query prologue's 64 rows at a time in the WGMMA layout, a row across four lanes: in its own
+        # layout, a row a thread, a 128-row tile's every column a thread's, and a width's sides too.
+        wgmma = plgpu.Layout.WGMMA
+        return RegisterHome(wgmma, wgmma.reduce(1), wgmma.reduce(0), 64, ACCUMULATOR_COLUMNS)
 
     @property
     def lane_columns(self) -> int:

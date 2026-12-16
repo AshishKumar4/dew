@@ -64,7 +64,7 @@ from dew.nn.kernels.templates.attention_mosaic_program import (
 )
 from dew.nn.kernels.templates.attention_mosaic_registers import ForwardRegisters, staged_prologue_for
 from dew.nn.kernels.templates.attention_mosaic_scores import launch_grid
-from dew.nn.kernels.templates.attention_mosaic_trig import prologue_out_widths
+from dew.nn.kernels.templates.attention_mosaic_trig import prologue_out_widths, prologue_rows
 from dew.nn.kernels.templates.ring_family import RingFamily
 
 
@@ -150,7 +150,8 @@ def _launch(query, key, value, spans: _Spans | None, hooked: _Hooked, *,
         out_widths = prologue_out_widths(
             kinds_of(hooks.query.sides),
             tuple(ref.shape[-1] if ref.ndim else 0 for ref in hooked.query))
-        query_trig = (tiles.block_q, query.shape[-1], out_widths) in registered.prologue[4]
+        geometry = (prologue_rows(family, tiles.block_q), query.shape[-1], out_widths)
+        query_trig = geometry in registered.prologue[4]
     return _launched(query, key, value,
                      fwd._Read(spans, hooked, anchors, None if table is None else table[0],
                            None if walks is None else walks.blocks, sources, block, into, kept=keeping,
@@ -186,6 +187,21 @@ def _query_barriers(barriers, index, parts: int):
     if parts == 1:
         return barriers.at[index]
     return tuple(barriers.at[index * parts + part] for part in range(parts))
+
+
+def _prologue_released(program: _Program, barriers, index: int) -> Callable[[], None] | None:
+    """Consumer `index`'s release of its issuer once it forms its query's prologue in place (`fwd._query_of`):
+    an arrival at its `_query_ready` barrier; None where no issuer waits on it."""
+    if program.query_program is None or not program.family.places_on_role:
+        return None
+    return functools.partial(plgpu.barrier_arrive, _query_ready(program, barriers, index))
+
+
+def _query_ready(program: _Program, barriers, index: int):
+    """The barrier a placed walk's issuer reads consumer `index`'s query tile past: its load's, or where its
+    consumer forms the query's prologue in place (`fwd._query_of`), the one the consumer then arrives at,
+    past every consumer's loads' (`fwd._forward_allocations`)."""
+    return barriers.at[index + (program.tiles.consumers if program.query_program is not None else 0)]
 
 
 def _query_view(family: mosaic.Family, q, row, rows, head, *, batch: int, parts: int, heads: int,
@@ -372,7 +388,8 @@ def _launch_body(program: _Program, layout, spec: algebra.Forward, hooks: Hooks,
                       past_walks=walked, segmented=segmented, walking=walking, reach=reach,
                       column_offset=column_offset,
                       pingpong=(mosaic.Turns(family, refs.schedule, index, named=not interpret)
-                                if paired and program.deferred else None))
+                                if paired and program.deferred else None),
+                      ready=_prologue_released(at, refs.q_loaded, index))
 
         if persistent:
             _persisted(program, streams, located_at, consumer, heads=heads, batch=batch, queries=queries,
@@ -423,7 +440,8 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
     plan = forward_block_plan((block_q, hook_width), value_width, out_dtype, fwd._output_spec(hooks),
                               training=training)
     query_staged = (None if not callable(hooks.query.fn) else staged_prologue_for(
-        block_q, width, jnp.dtype(query.dtype), hooks.query.fn, kinds_of(hooks.query.sides),
+        prologue_rows(family, block_q), width, jnp.dtype(query.dtype), hooks.query.fn,
+        kinds_of(hooks.query.sides),
         tuple(jnp.dtype(ref.dtype).name for ref in read.hooked.query),
         tuple(ref.shape[-1] if ref.ndim else 0 for ref in read.hooked.query), rewrite_trig=query_trig))
     spec = dataclasses.replace(spec, approximate=approximate(
@@ -445,7 +463,9 @@ def _launched(query, key, value, read: fwd._Read, *, hooks: Hooks, spec: algebra
                                          certified=certified, codes=codes, parts=parts,
                                          interpret=bool(interpret), params=params,
                                          in_key=value_columns is not None, decides=decides,
-                                         deferred=program.deferred, short_query=short_query)
+                                         deferred=program.deferred, short_query=short_query,
+                                         released=fwd.released_barriers(family, consumers,
+                                                                        prologue=query_staged is not None))
     heads_flat = head_flat(family, out_dtype, value_width)
     heads_first = head_first(family, out_dtype, value_width)
     query_in = jnp.swapaxes(query, 1, 2) if short_query else head_layout(family, query)
@@ -561,7 +581,7 @@ def _issuer(program: _Program, streams, refs, placed: Callable) -> Callable | No
         served = range(program.tiles.consumers)
         family.issuing(streams, program.products, *own, first=own[0],
                        lefts=tuple({"query": refs.q_smem.at[consumer]} for consumer in served),
-                       ready=tuple(_query_barriers(refs.q_loaded, consumer, 1) for consumer in served),
+                       ready=tuple(_query_ready(program, refs.q_loaded, consumer) for consumer in served),
                        # One consumer's reach the program's own walk.
                        reaches=None if len(served) == 1 else tuple(
                            program.reach(pair_first + consumer * program.tiles.block_q, refs.read.spans,

@@ -9,6 +9,8 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 
+from dew.nn.precision import at_least_fp32
+
 from . import generation
 from .generation import INHERENT
 from .selection import Kernel, Op, Requirement, select
@@ -90,7 +92,7 @@ def routes_summed(cotangent: jax.Array, table: jax.Array, dtype) -> jax.Array:
     if routed_launch(cotangent, table):
         return gather_sum(cotangent, table, name="routes_pulled").astype(dtype)
     # At least fp32 and the cotangent's own width (an fp64 output's rows under x64), rounded after the sum.
-    wide = jnp.promote_types(jnp.promote_types(jnp.dtype(dtype), jnp.float32), cotangent.dtype)
+    wide = at_least_fp32(dtype, cotangent.dtype)
     slots = cotangent[table.ravel()].astype(wide)
     return jnp.sum(slots.reshape(*table.shape, cotangent.shape[-1]), axis=1).astype(dtype)
 

@@ -127,8 +127,7 @@ def test_a_triton_template_binary_in_compile_mosaic_kernels_reports_shared_regis
         assert unread["tmem"] is None and "tensor memory columns" in unread["unread"]
         assert kc.mosaic_failures([{**record, "tmem_limit": 512, "kernels": [unread]}])
 
-    estimate = {clean.traced: "Resources(smem_scratch_bytes=1024, tmem_scratch_cols=0, "
-                               "tmem_collective_scratch_cols=0)"}
+    estimate = {clean.traced: (1024, 0)}
     missing = {r.kind: r for r in kc.reports(estimate, [clean])}
     assert "binary" in missing["mosaic_gpu"].unread and not missing["triton"].unread
     mosaic = assembled.Binary(clean.kernel, tag, 64, 0, "mosaic_gpu", shared=1024)
@@ -240,15 +239,17 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
     """Force a cold build. Compare the executable's own report to an independent verbose assembly."""
     native, = kc.cuda_builds()
     paths = []
-    assemble = kc._ptxas_cubin
+    assemble = kc._assembled
 
     def counted(ptx, generation, ptxas):
         paths.append(ptxas)
         return assemble(ptx, generation, ptxas)
 
-    monkeypatch.setattr(kc, "_ptxas_cubin", counted)
-    monkeypatch.setattr(compile_evidence, "read", lambda _: None)
-    monkeypatch.setattr(compile_evidence, "write", lambda *_: None)
+    monkeypatch.setattr(kc, "_assembled", counted)
+    # A shared store of this test's own, empty: the build cold, each assembly kept under its key.
+    store: dict = {}
+    monkeypatch.setattr(compile_evidence, "read", store.get)
+    monkeypatch.setattr(compile_evidence, "write", lambda key, body: store.__setitem__(key, body()))
     kc._assembly.cache_clear()
     tile = jax.ShapeDtypeStruct((64, 128), jnp.float32)
     copy = kc.staged_copy(tile.shape, tile.dtype, name="cold_copy")
@@ -274,8 +275,43 @@ def test_a_cold_mosaic_program_is_assembled_once_by_each_toolchain(monkeypatch):
 
     assert losses(lost) == ("C7512",)
     assert not losses(dataclasses.replace(lost, spilled=None))
+    # The assembler's added flags are part of its assembly (`kc.assembly_flags`), in both caches' keys. With
+    # this process's memo warm with the default assembly, -O0 assembles each module afresh, once, and the
+    # default flags then read the default assembly back.
+    assembled_before = len(paths)
+
+    def assemblies() -> dict:
+        return kc._assemblies(modules.values(), "sm90", native, decoded=False)
+
+    default = assemblies()
+    assert len(paths) == assembled_before
     monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
     assert not losses(lost)
+    unoptimized = assemblies()
+    assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    assert assemblies() == default
+    # The store alone, the memo cleared before each read: each flags' assembly read back under its own key.
+    kc._assembly.cache_clear()
+    assert assemblies() == default
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    kc._assembly.cache_clear()
+    assert assemblies() == unoptimized
+    assert paths[assembled_before:] == [kc.ptxas_of(native)] * len(modules), paths
+    # Another build's judge (`_Rebuilt`) holds the assemblies it read (`made`), by their flags too: warm with
+    # the default flags' assembly, it answers -O0 with -O0's, another binary, and the default flags with the
+    # default's again.
+    judge = kc._Rebuilt(native, "sm90")
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    judged = judge.assemble(modules.values())
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", "-O0")
+    rejudged = judge.assemble(modules.values())
+    assert rejudged == kc._assemblies(modules.values(), "sm90", native) != judged
+    monkeypatch.delenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS")
+    assert judge.assemble(modules.values()) == judged
+    # Its arguments as the fork forwards them: split at spaces alone.
+    monkeypatch.setenv("JAX_MOSAIC_GPU_PTXAS_EXTRA_FLAGS", " -O0  --fmad=false\t-v ")
+    assert kc.assembly_flags() == ("-O0", "--fmad=false\t-v")
 
 
 @lowers("sm80")

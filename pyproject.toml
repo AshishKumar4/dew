@@ -39,14 +39,15 @@ dependencies = [
     # client of the plugin through them alone (Compiled.buffer_assignment). A
     # bump runs the GPU checks docs/installation.md lists under "Bumping JAX"
     # first: CI is CPU-only.
-    "jax>=0.12.2.post27,<0.12.3",
-    # jax 0.12.2.post27 reads a compiled module one instruction at a time, past the 2 GiB a protobuf holds (row
-    # 16549), reads a refusal's facts off JaxRuntimeError.payloads instead of its message (the brittleness audit's
-    # #26-#31), and names a program's private functions in a native pass (row 16850). Its jaxlib is 0.12.2.post27
-    # on every machine, whose XLA fuses a dynamic slice only where it starts aligned (a token shift's unaligned
-    # targets reached a Mosaic GPU kernel as an unaligned buffer); its macOS and Windows builds install and compute
-    # on hosted runners (the fork's check-install).
-    "jaxlib==0.12.2.post27",
+    "jax>=0.12.2.post28,<0.12.3",
+    # jax 0.12.2.post28 reads a compiled module one instruction at a time, past the 2 GiB a protobuf holds,
+    # reads a refusal's facts off JaxRuntimeError.payloads instead of its message, names a program's private
+    # functions in a native pass, and states what ptxas makes of a Mosaic GPU kernel
+    # (jax.extend.mosaic_gpu.assembly_report) and the scratch a Pallas lowering estimated (its kernel record),
+    # natives it reads from its jaxlib alone: 0.12.2.post28 on every machine, whose XLA fuses a dynamic slice
+    # only where it starts aligned; its macOS and Windows builds install and compute on hosted runners (the
+    # fork's check-install).
+    "jaxlib==0.12.2.post28",
     # optax 0.2.8's Muon: the preconditionings Dew's Muon iterates by (`preconditioning`, its AOL and Schatten
     # first steps, whose clamp dew.newton_schulz reads) and the iteration, layout and shape scalings it calls.
     "optax>=0.2.8",
@@ -152,14 +153,14 @@ dew = "dew._cli.main:main"
 # release jax posts, with Mosaic GPU's fixes (docs/installation.md), which only Dew's package index serves,
 # beside its jaxlib (the dependencies above), which reads a program's buffer assignment from them. Named
 # here, not through jax's own `cuda12` extra, which pins the release's plugins (jaxlib's version). They are
-# Linux's jaxlib's build, 0.12.2.post27, on x86_64 and aarch64 alike. Each GPU lock resolves for every machine
+# Linux's jaxlib's build, 0.12.2.post28, on x86_64 and aarch64 alike. Each GPU lock resolves for every machine
 # at once, carrying each machine's pins under its markers (tools/lock_environment.sh).
-cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post27",
-          "jax-cuda12-pjrt==0.12.2.post27",
+cuda12 = ["jax-cuda12-plugin[with-cuda]==0.12.2.post28",
+          "jax-cuda12-pjrt==0.12.2.post28",
           "dew-flash-attn-cu12~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu12~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')"]
-cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post27",
-          "jax-cuda13-pjrt==0.12.2.post27",
+cuda13 = ["jax-cuda13-plugin[with-cuda]==0.12.2.post28",
+          "jax-cuda13-pjrt==0.12.2.post28",
           "dew-flash-attn-cu13~=0.3.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           "dew-cutlass-cu13~=0.2.3; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
           # The SASS rules' disassembler (`templates.sass.disassembler`) on a GPU host installed from the extra
@@ -337,8 +338,8 @@ torchax = ["torch>=2.14,<2.15", "torchax==0.0.14.dev20260922", "accelerate>=1.15
 # cuda12 lock's, through which the plugin's XLA links a Pallas-Triton kernel as the GPU's does: without it,
 # ptxas alone assembled SwigluBackward's (4096, 4) kernel at 80 registers and an 8-byte frame where the GPUs'
 # held 124 (row 15155, FS-CERT-LINK-a100).
-kernel-compile = ["jax-cuda12-plugin==0.12.2.post27; sys_platform == 'linux' and platform_machine == 'x86_64'",
-                  "jax-cuda12-pjrt==0.12.2.post27; sys_platform == 'linux' and platform_machine == 'x86_64'",
+kernel-compile = ["jax-cuda12-plugin==0.12.2.post28; sys_platform == 'linux' and platform_machine == 'x86_64'",
+                  "jax-cuda12-pjrt==0.12.2.post28; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-nvjitlink-cu12~=12.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
                   "nvidia-cuda-nvcc==13.4.92; sys_platform == 'linux' and platform_machine == 'x86_64'",
