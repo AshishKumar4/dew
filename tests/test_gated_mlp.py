@@ -3,6 +3,8 @@ interpreted as a GPU on a CPU (its training step compiled within resources and u
 tests/test_gemm_formed.py), and its selector's call site in `GatedMLP`."""
 
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -682,17 +684,43 @@ def test_a_fused_mlp_over_named_xla_products_hands_off_for_that_naming(generatio
     assert (route.kernel, route.refusal.code) == ("apart", "named")
 
 
-@pytest.mark.parametrize(("generation_name", "preferred"),
-                         [pytest.param("sm90", "fused", marks=on_generation("sm90")),
-                          pytest.param("sm103", "apart", marks=on_generation("sm103"))])
-def test_a_grouped_gated_expert_mlp_is_priced_and_honors_named_and_handoff_gates(generation_name, preferred):
+@on_generation("sm103")
+def test_a_b300_stating_a_gather_fact_prices_its_expert_pairs_rows_by_their_gather4_instructions():
+    """A die's gathered step costs its TMA four-row gathers at the die's measured gather fact
+    (`Clocked.gather`, row 17069), never a share fitted to one timing: a 256-expert bank of 2048 to 512
+    experts over a step's top-8 routed tokens on a B300 stating a slow gather (20 ns an instruction) runs
+    apart, whose fused pair stages 64 columns a CTA and so gathers its rows once a column tile where each
+    projection apart gathers them once at 512; stating a fast one (1 ps), it runs fused, as where it states
+    none."""
+    from dew.nn import gated_mlp
+    from dew.nn.kernels import targets
+
+    tokens = jax.ShapeDtypeStruct((24576, 2048), jnp.bfloat16)
+    routed = jax.ShapeDtypeStruct((8 * 24576,), jnp.int32)
+    experts = (jax.ShapeDtypeStruct((256, 2048, 512), jnp.bfloat16),
+               jax.ShapeDtypeStruct((256, 512, 2048), jnp.bfloat16))
+    counts = jax.ShapeDtypeStruct((256,), jnp.int32)
+    b300 = targets.TARGETS["sm103"]
+
+    def preferred(per_gather: float) -> list:
+        clocks = dataclasses.replace(b300.clocks, gather=(0.0, per_gather))
+        stated = dataclasses.replace(b300, clocked={**b300.clocked, b300.device_kind: clocks})
+        assert stated.gather_latency == (0.0, per_gather)
+        with generation.assumed(stated), generation.routes() as routes:
+            gated_mlp.fuses_grouped(tokens, experts, None, ("swiglu", None), group_sizes=counts,
+                                    gather=routed)
+        return [route.preferred for route in routes if route.choice == "gated_mlp"]
+
+    assert preferred(20e-9) == ["apart"]
+    assert preferred(1e-12) == ["fused"]
+
+
+@pytest.mark.parametrize("generation_name", generations("sm90", "sm103"))
+def test_a_grouped_gated_expert_mlp_is_priced_fused_and_honors_named_and_handoff_gates(generation_name):
     """A grouped expert MLP (row 12847) is weighed by its price as its launches run it, its routed rows
     gathered and every expert's matrices read: a 256-expert bank of 2048 to 512 experts over a step's top-8
-    routed tokens runs as priced by default, never refused unweighed (row 16713): fused on an H100; apart on
-    a B300, whose fused pair stages 64 columns a CTA and so gathers its rows once a column tile, at the rate
-    tcgen05's four-row gathers fill them (1975 us a call measured), where each projection apart takes 512
-    columns and gathers them once. Named apart it runs apart; a fused piece the template refuses hands it off
-    apart, under the template's row."""
+    routed tokens runs fused by default, its preference priced, never refused unweighed (row 16713). Named
+    apart it runs apart; a fused piece the template refuses hands it off apart, under the template's row."""
     from dew.nn import gated_mlp
 
     swiglu = ("swiglu", None)
@@ -706,10 +734,9 @@ def test_a_grouped_gated_expert_mlp_is_priced_and_honors_named_and_handoff_gates
     down = jax.ShapeDtypeStruct((4, 256, 128), jnp.bfloat16)
     with generation.assumed(generation_name):
         with generation.routes() as default_routes:
-            fuses = gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts, gather=routed)
-        assert fuses == (preferred == "fused")
+            assert gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts, gather=routed)
         assert [(route.kernel, route.preferred) for route in default_routes
-                if route.choice == "gated_mlp"] == [(preferred, preferred)]
+                if route.choice == "gated_mlp"] == [("fused", "fused")]
         with generation.chosen(gated_mlp="apart"):
             assert not gated_mlp.fuses_grouped(tokens, experts, None, swiglu, group_sizes=counts,
                                                gather=routed)

@@ -118,14 +118,6 @@ PAIRED_COLUMNS = 16
 """The columns a CTA's half of a pair's product's right operand steps by (Mosaic GPU's 2-CTA `tcgen05.mma`:
 each CTA's N a multiple of 16)."""
 
-GATHER_FILL_SHARE = 0.11
-"""The share of a multiprocessor's shared-memory rate at which tcgen05's load warps fill a step's gathered
-rows (`mosaic.Transport.gather_fill_share`): four rows an instruction, each a step's segment of one row. A
-B300's 256-expert gathered gate||up pair at 128 x 64 (32768 tokens top-8, 2048 -> 512) ran 1975 us a call;
-its walk, its 3542 steps a multiprocessor each filling 128 gathered rows of 64, prices so at this share (672
-where it priced its rows as any; at 0.17, 1317), its unpaired projections' 128 x 512 walks, products-bound,
-unchanged; `GEMM-paired-moe-tiles-b300` re-measures each tile's."""
-
 
 def swizzled(dtype, contraction: int) -> tuple:
     """A stage's transforms for an operand block of `dtype` contracting `contraction` elements a step: 8-row
@@ -325,13 +317,17 @@ class Accumulator:
     product's left operand a role wrote there (`Tcgen05Issuer.write`: FlashAttention 4's narrowed weights,
     16-bit, two to a column); its columns (`ref`; None for a tile that multiplies nothing, whose chunks are
     zeros), its shape and dtype, whether a product adds onto it (not at a tile's first step: tensor
-    memory starts unset), and whether every product issued into it is committed and awaited (`awaited`:
-    `Tcgen05ChunksIssuer.register_products`', read as it lies)."""
+    memory starts unset), whether every product issued into it is committed and awaited (`awaited`:
+    `Tcgen05ChunksIssuer.register_products`', read as it lies), and the register layout it reads whole in
+    where its tensor memory takes no view of its columns (`whole`: a pair's 64-row collective accumulator's,
+    `Layout.TCGEN05_M64_COLLECTIVE`, its columns split over the lanes' halves; None for a row a lane's, read
+    a span of columns at a time)."""
     ref: Ref | None
     shape: tuple[int, int]
     accumulate: jax.Array | bool = False
     dtype: Any = jnp.float32
     awaited: bool = False
+    whole: plgpu_core.SomeLayout | None = None
 
 
 class CommittedRing(rings.Ring):
@@ -544,7 +540,7 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     _HOME = "tcgen05's accumulators live in tensor memory, issued into by a walk's persist (`Tcgen05Rings`)"
 
     @property
-    def layout(self) -> plgpu.Layout:
+    def layout(self) -> plgpu_core.SomeLayout:
         return STORED
 
     @property
@@ -606,6 +602,12 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
         count = width - first if columns is None else columns
         if acc.ref is None:
             return self.zeros((rows, count))
+        if acc.whole is not None:
+            # Its tensor memory takes no view of its columns (`Accumulator.whole`): read whole, in its layout.
+            if (first, count) != (0, width):
+                raise ValueError(f"a {acc.shape} accumulator in {acc.whole} reads whole, not {count} "
+                                 f"columns from {first}")
+            return plgpu.async_load_tmem(acc.ref, layout=acc.whole)
         return plgpu.async_load_tmem(column_span(acc.ref, first, count), layout=layout)
 
     def write(self, acc: Accumulator, value: jax.Array, *, first: int = 0) -> None:
@@ -766,7 +768,7 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
     consumers = 1
     gathers_rows = True  # its load warp's TMA four-row gathers (`gathered.Committed`, row 1376)
     bounds_entries = True  # its load warps' entries read within the table (`gathered.Gathers`, `filled`)
-    gather_fill_share = GATHER_FILL_SHARE  # its load warps' four-row gathers (`GATHER_FILL_SHARE`)
+    gathers_four_rows = True  # its load warps' TMA four-row gathers (`gathered.Gathers`)
     takes_pingpong = False  # its accumulators in tensor memory turn by tile (`persist`), one product warp
     claims_tiles = True  # its issuing warpgroup claims the tiles (`persist`'s `claimed`, `CLAIMING`)
     reads_settled = False  # its load warps' own `persist`

@@ -11,6 +11,7 @@ import pytest
 from generation_support import COMPILES_ON_CPU, INTERPRETS
 from jax.ad_checkpoint import checkpoint_name
 from jax.experimental import io_callback
+from process_support import fresh
 from reference_error import assert_as_exact
 
 from dew.nn import norms
@@ -56,19 +57,14 @@ def _residual(rows, w, residual):
     return added(fused_gemm.product(rows, w, out_dtype=jnp.float32), residual).astype(jnp.bfloat16)
 
 
-@COMPILES_ON_CPU
-def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
+def _regions_told() -> dict:
     """Six fused regions, gated products and residual projections of six widths, certified beside their trace
-    on a compile-only sm90: each launch past a block's first few (`lowering_workers.STARTING`), its epilogue
-    among it, ships to a lowering worker (`templates.lowering_workers`), the epilogue carried as its
-    consumer's flat program (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every
-    kernel the workers lowered under its own key, lowering none here again (`unshared`). Each epilogue was a
-    closure over its program, which no pickle carries: a cold step lowered every such launch on its own
-    thread."""
+    on a compile-only sm90 past the verdicts any earlier run kept (`kernel_compile.certifying_aside_afresh`):
+    the lowering workers' and the lowerings' events it told, and its grouped launches and those of them an
+    epilogue joins."""
     import kernel_compile as kc
 
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.templates import report
 
     widths = (512, 640, 768, 896, 1024, 1152)
 
@@ -80,28 +76,40 @@ def test_a_fused_regions_launches_are_lowered_by_lowering_workers():
     placed = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
     shapes = ((4096, 1024), *(shape for width in widths for shape in ((1024, width), (4096, width))))
     operands = tuple(jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=placed) for shape in shapes)
-    told: dict[str, int] = {}
-
-    def heard(event, *args, **kwargs):
-        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
-            name = event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]
-            told[name] = told.get(name, 0) + 1
-
-    jax.monitoring.register_event_listener(heard)
-    try:
-        with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"),
-              kc.compiling_for("sm90", mesh), report.certifying(mesh.devices.flat[0]),
-              report.certifying_aside(), tuning.seen() as seen):
-            jax.jit(regions).trace(*operands)
-    finally:
-        jax.monitoring.unregister_event_listener(heard)
+    with (generation.chosen(grouped_matmul="mosaic", gemm_epilogue="fused"), kc.compiling_for("sm90", mesh),
+          kc.certifying_aside_afresh(mesh.devices.flat[0]) as told, tuning.seen() as seen):
+        jax.jit(regions).trace(*operands)
     epilogues = [each.arguments.arguments["hooks"].epilogue for each in seen
                  if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert len(epilogues) == len(widths) and all(epilogue is not None for epilogue in epilogues), epilogues
-    assert told.get("workers/shipped", 0) >= 3, told
-    assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, told
-    missed = ("workers/unshipped", "workers/failed", "lowerings/unshared")
-    assert not any(told.get(each) for each in missed), told
+    return {"told": dict(told), "launches": len(epilogues),
+            "epilogues": sum(epilogue is not None for epilogue in epilogues)}
+
+
+_REGIONS_AGAIN = """
+import json
+from test_fused_gemm import _regions_told
+print(json.dumps(_regions_told()))
+"""
+
+
+@COMPILES_ON_CPU
+def test_a_fused_regions_launches_are_lowered_by_lowering_workers(tmp_path):
+    """Six fused regions certified beside their trace on a compile-only sm90 (`_regions_told`), in two runs of
+    one tree over one compilation cache, beside which each keeps its verdicts: in each, each launch past a
+    block's first few (`lowering_workers.STARTING`), its epilogue among it, ships to a lowering worker
+    (`templates.lowering_workers`), the epilogue carried as its consumer's flat program
+    (`fused_gemm._Epilogue`, `programs.pickled`), and the certification reads every kernel the workers
+    lowered under its own key, lowering none here again (`unshared`). Each epilogue was a closure over its
+    program, which no pickle carries: a cold step lowered every such launch on its own thread. Reading the
+    first run's verdicts from the host's store, the second had nothing to certify and shipped nothing (a CI
+    host's run over main's tree)."""
+    for run in (fresh(_REGIONS_AGAIN, cache_dir=tmp_path / "cache") for _ in range(2)):
+        told = run["told"]
+        assert run["launches"] == run["epilogues"] == 6, run
+        assert told.get("workers/shipped", 0) >= 3, run
+        assert told.get("workers/lowered", 0) + told.get("workers/read", 0) >= 3, run
+        assert not any(told.get(each) for each in ("workers/unshipped", "workers/failed",
+                                                     "lowerings/unshared")), run
 
 
 @COMPILES_ON_CPU
