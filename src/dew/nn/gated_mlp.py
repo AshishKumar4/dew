@@ -672,9 +672,9 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
                                          groups=groups, gathered=gathered, prologue=prologue)
 
     # Each projection apart its own launch, its bias its epilogue (`projections.bias_hook`), one output.
-    apart = [walked(None if bias is None or bias.fn is None else bias, (dtype,), paired=False)
-             for bias in biases[:2]]
-    walks = (walked(launch, output_dtypes, paired=True), None if None in apart else sum(apart))
+    gate, up = (walked(None if bias is None or bias.fn is None else bias, (dtype,), paired=False)
+                for bias in biases[:2])
+    walks = (walked(launch, output_dtypes, paired=True), None if gate is None or up is None else gate + up)
     outputs = len(output_dtypes)
     region = fused_gemm.Region(
         rows=rows, depth=depth, width=2 * hidden, operands=dtype, result=dtype, precision=precision,
