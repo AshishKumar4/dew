@@ -1294,8 +1294,109 @@ def work.Work.issued (self : work.Work) : Result F64 := do
     self.integer_operations) self.integer_multiply_adds) self.exponentials)
     self.shuffles) self.control) self.issue_excess)
 
+/-- [rime_facts::work::{rime_facts::work::Work}::widened]:
+    Source: 'crates/rime-facts/src/work.rs', lines 544:4-573:5 -/
+def work.Work.widened
+  (self : work.Work) (other : work.Work) : Result work.Work := do
+  let fl ← F64.Insts.Rime_factsWorkSettled.larger self.flops other.flops
+  let fl1 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.operations other.operations
+  let fl2 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.exponentials other.exponentials
+  let fl3 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.conversions other.conversions
+  let fl4 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.device_bytes other.device_bytes
+  let fl5 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.l2_bytes other.l2_bytes
+  let fl6 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shared_bytes other.shared_bytes
+  let fl7 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.tf32_flops other.tf32_flops
+  let fl8 ← F64.Insts.Rime_factsWorkSettled.larger self.span other.span
+  let fl9 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.fp8_flops other.fp8_flops
+  let fl10 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_flops other.nvfp4_flops
+  let fl11 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.nvfp4_k96_flops
+      other.nvfp4_k96_flops
+  let fl12 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.kernels other.kernels
+  let fl13 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.kept_bytes other.kept_bytes
+  let fl14 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.integer_operations
+      other.integer_operations
+  let fl15 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.integer_multiply_adds
+      other.integer_multiply_adds
+  let fl16 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.unpriced_operations
+      other.unpriced_operations
+  let fl17 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.fused_multiply_adds
+      other.fused_multiply_adds
+  let fl18 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.shuffles other.shuffles
+  let fl19 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.global_reductions
+      other.global_reductions
+  let fl20 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.partial_reductions
+      other.partial_reductions
+  let fl21 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.whole_reductions
+      other.whole_reductions
+  let fl22 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.pair_reductions
+      other.pair_reductions
+  let fl23 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.quad_reductions
+      other.quad_reductions
+  let fl24 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.bulk_reductions
+      other.bulk_reductions
+  let fl25 ←
+    F64.Insts.Rime_factsWorkSettled.larger self.control other.control
+  let s := alloc.vec.Vec.deref self.chains
+  let s1 := alloc.vec.Vec.deref other.chains
+  let v ← work.parallel_chains s s1
+  ok
+    {
+      self
+        with
+        flops := fl,
+        operations := fl1,
+        exponentials := fl2,
+        conversions := fl3,
+        device_bytes := fl4,
+        l2_bytes := fl5,
+        shared_bytes := fl6,
+        tf32_flops := fl7,
+        span := fl8,
+        fp8_flops := fl9,
+        nvfp4_flops := fl10,
+        nvfp4_k96_flops := fl11,
+        kernels := fl12,
+        kept_bytes := fl13,
+        integer_operations := fl14,
+        integer_multiply_adds := fl15,
+        unpriced_operations := fl16,
+        fused_multiply_adds := fl17,
+        shuffles := fl18,
+        global_reductions := fl19,
+        partial_reductions := fl20,
+        whole_reductions := fl21,
+        pair_reductions := fl22,
+        quad_reductions := fl23,
+        bulk_reductions := fl24,
+        control := fl25,
+        chains := v
+    }
+
 /-- [rime_facts::work::{rime_facts::work::Work}::scaled_per_program]:
-    Source: 'crates/rime-facts/src/work.rs', lines 542:4-574:5
+    Source: 'crates/rime-facts/src/work.rs', lines 575:4-607:5
     Visibility: public -/
 def work.Work.scaled_per_program
   (self : work.Work) (count : F64) : Result work.Work := do
@@ -1336,102 +1437,41 @@ def work.Work.scaled_per_program
     }
 
 /-- [rime_facts::work::most_works]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 590:4-621:5
+    Source: 'crates/rime-facts/src/work.rs', lines 623:4-628:5
     Visibility: public -/
 @[rust_loop_body]
 def work.most_works_loop.body
-  (works : Slice work.Work) (fl : F64) (fl1 : F64) (fl2 : F64) (fl3 : F64)
-  (fl4 : F64) (fl5 : F64) (fl6 : F64) (fl7 : F64) (fl8 : F64) (fl9 : F64)
-  (fl10 : F64) (fl11 : F64) (fl12 : F64) (fl13 : F64) (fl14 : F64) (fl15 : F64)
-  (fl16 : F64) (fl17 : F64) (fl18 : F64) (fl19 : F64) (fl20 : F64) (fl21 : F64)
-  (fl22 : F64) (fl23 : F64) (fl24 : F64) (fl25 : F64)
-  (v : alloc.vec.Vec work.Chain) (max_issued : F64) (next : Std.Usize) :
-  Result (ControlFlow (F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 ×
-    F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64
-    × F64 × F64 × F64 × F64 × F64 × F64 × F64 × (alloc.vec.Vec
-    work.Chain) × F64 × Std.Usize) (F64 × F64 × F64 × F64 × F64 × F64 ×
-    F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64
-    × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 ×
-    (alloc.vec.Vec work.Chain) × F64))
+  (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
+  (next : Std.Usize) :
+  Result (ControlFlow (work.Work × F64 × Std.Usize) (work.Work × F64))
   := do
   let i := Slice.len works
   if next < i
   then
     let w ← Slice.index_usize works next
     let next1 ← next + 1#usize
-    let fl26 ← F64.Insts.Rime_factsWorkSettled.larger fl w.flops
-    let fl27 ← F64.Insts.Rime_factsWorkSettled.larger fl1 w.operations
-    let fl28 ← F64.Insts.Rime_factsWorkSettled.larger fl2 w.exponentials
-    let fl29 ← F64.Insts.Rime_factsWorkSettled.larger fl3 w.conversions
-    let fl30 ← F64.Insts.Rime_factsWorkSettled.larger fl4 w.device_bytes
-    let fl31 ← F64.Insts.Rime_factsWorkSettled.larger fl5 w.l2_bytes
-    let fl32 ← F64.Insts.Rime_factsWorkSettled.larger fl6 w.shared_bytes
-    let fl33 ← F64.Insts.Rime_factsWorkSettled.larger fl7 w.tf32_flops
-    let fl34 ← F64.Insts.Rime_factsWorkSettled.larger fl8 w.span
-    let fl35 ← F64.Insts.Rime_factsWorkSettled.larger fl9 w.fp8_flops
-    let fl36 ← F64.Insts.Rime_factsWorkSettled.larger fl10 w.nvfp4_flops
-    let fl37 ← F64.Insts.Rime_factsWorkSettled.larger fl11 w.nvfp4_k96_flops
-    let fl38 ← F64.Insts.Rime_factsWorkSettled.larger fl12 w.kernels
-    let fl39 ← F64.Insts.Rime_factsWorkSettled.larger fl13 w.kept_bytes
-    let fl40 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl14 w.integer_operations
-    let fl41 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl15 w.integer_multiply_adds
-    let fl42 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl16 w.unpriced_operations
-    let fl43 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl17 w.fused_multiply_adds
-    let fl44 ← F64.Insts.Rime_factsWorkSettled.larger fl18 w.shuffles
-    let fl45 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl19 w.global_reductions
-    let fl46 ←
-      F64.Insts.Rime_factsWorkSettled.larger fl20 w.partial_reductions
-    let fl47 ← F64.Insts.Rime_factsWorkSettled.larger fl21 w.whole_reductions
-    let fl48 ← F64.Insts.Rime_factsWorkSettled.larger fl22 w.pair_reductions
-    let fl49 ← F64.Insts.Rime_factsWorkSettled.larger fl23 w.quad_reductions
-    let fl50 ← F64.Insts.Rime_factsWorkSettled.larger fl24 w.bulk_reductions
-    let fl51 ← F64.Insts.Rime_factsWorkSettled.larger fl25 w.control
-    let s := alloc.vec.Vec.deref v
-    let s1 := alloc.vec.Vec.deref w.chains
-    let v1 ← work.parallel_chains s s1
-    let fl52 ← work.Work.issued w
-    let max_issued1 ← F64.Insts.Rime_factsWorkSettled.larger max_issued fl52
-    ok (cont (fl26, fl27, fl28, fl29, fl30, fl31, fl32, fl33, fl34, fl35, fl36,
-      fl37, fl38, fl39, fl40, fl41, fl42, fl43, fl44, fl45, fl46, fl47, fl48,
-      fl49, fl50, fl51, v1, max_issued1, next1))
-  else
-    ok (done (fl, fl1, fl2, fl3, fl4, fl5, fl6, fl7, fl8, fl9, fl10, fl11,
-      fl12, fl13, fl14, fl15, fl16, fl17, fl18, fl19, fl20, fl21, fl22, fl23,
-      fl24, fl25, v, max_issued))
+    let acc1 ← work.Work.widened acc w
+    let fl ← work.Work.issued w
+    let max_issued1 ← F64.Insts.Rime_factsWorkSettled.larger max_issued fl
+    ok (cont (acc1, max_issued1, next1))
+  else ok (done (acc, max_issued))
 
 /-- [rime_facts::work::most_works]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 590:4-621:5
+    Source: 'crates/rime-facts/src/work.rs', lines 623:4-628:5
     Visibility: public -/
 @[rust_loop]
 def work.most_works_loop
-  (works : Slice work.Work) (fl : F64) (fl1 : F64) (fl2 : F64) (fl3 : F64)
-  (fl4 : F64) (fl5 : F64) (fl6 : F64) (fl7 : F64) (fl8 : F64) (fl9 : F64)
-  (fl10 : F64) (fl11 : F64) (fl12 : F64) (fl13 : F64) (fl14 : F64) (fl15 : F64)
-  (fl16 : F64) (fl17 : F64) (fl18 : F64) (fl19 : F64) (fl20 : F64) (fl21 : F64)
-  (fl22 : F64) (fl23 : F64) (fl24 : F64) (fl25 : F64)
-  (v : alloc.vec.Vec work.Chain) (max_issued : F64) (next : Std.Usize) :
-  Result (F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 ×
-    F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64 × F64
-    × F64 × F64 × F64 × F64 × F64 × (alloc.vec.Vec work.Chain) × F64)
+  (works : Slice work.Work) (acc : work.Work) (max_issued : F64)
+  (next : Std.Usize) :
+  Result (work.Work × F64)
   := do
   loop
-    (fun (fl26, fl27, fl28, fl29, fl30, fl31, fl32, fl33, fl34, fl35, fl36,
-      fl37, fl38, fl39, fl40, fl41, fl42, fl43, fl44, fl45, fl46, fl47, fl48,
-      fl49, fl50, fl51, v1, max_issued1, next1) => work.most_works_loop.body
-      works fl26 fl27 fl28 fl29 fl30 fl31 fl32 fl33 fl34 fl35 fl36 fl37 fl38
-      fl39 fl40 fl41 fl42 fl43 fl44 fl45 fl46 fl47 fl48 fl49 fl50 fl51 v1
+    (fun (acc1, max_issued1, next1) => work.most_works_loop.body works acc1
       max_issued1 next1)
-    (fl, fl1, fl2, fl3, fl4, fl5, fl6, fl7, fl8, fl9, fl10, fl11, fl12, fl13,
-      fl14, fl15, fl16, fl17, fl18, fl19, fl20, fl21, fl22, fl23, fl24, fl25,
-      v, max_issued, next)
+    (acc, max_issued, next)
 
 /-- [rime_facts::work::most_works]:
-    Source: 'crates/rime-facts/src/work.rs', lines 577:0-626:1
+    Source: 'crates/rime-facts/src/work.rs', lines 610:0-633:1
     Visibility: public -/
 def work.most_works (works : Slice work.Work) : Result work.Work := do
   let b ← core.slice.Slice.is_empty works
@@ -1443,89 +1483,24 @@ def work.most_works (works : Slice work.Work) : Result work.Work := do
       alloc.vec.CloneVec.clone work.Chain.Insts.CoreCloneClone first.chains
     let w ← work.Work.Insts.CoreCloneClone.clone first
     let max_issued ← work.Work.issued first
-    let (fl, fl1, fl2, fl3, fl4, fl5, fl6, fl7, fl8, fl9, fl10, fl11, fl12,
-      fl13, fl14, fl15, fl16, fl17, fl18, fl19, fl20, fl21, fl22, fl23, fl24,
-      fl25, v1, max_issued1) ←
-      work.most_works_loop works w.flops w.operations w.exponentials
-        w.conversions w.device_bytes w.l2_bytes w.shared_bytes w.tf32_flops
-        w.span w.fp8_flops w.nvfp4_flops w.nvfp4_k96_flops w.kernels
-        w.kept_bytes w.integer_operations w.integer_multiply_adds
-        w.unpriced_operations w.fused_multiply_adds w.shuffles
-        w.global_reductions w.partial_reductions w.whole_reductions
-        w.pair_reductions w.quad_reductions w.bulk_reductions w.control v
-        max_issued 1#usize
-    let v2 ← work.read_maxima works
-    let fl26 ←
-      work.Work.issued
+    let (acc, max_issued1) ←
+      work.most_works_loop works
         {
-          flops := fl,
-          operations := fl1,
-          exponentials := fl2,
-          conversions := fl3,
-          device_bytes := fl4,
-          l2_bytes := fl5,
-          device_reads := v2,
-          shared_bytes := fl6,
-          tf32_flops := fl7,
-          span := fl8,
-          fp8_flops := fl9,
-          nvfp4_flops := fl10,
-          nvfp4_k96_flops := fl11,
-          kernels := fl12,
-          kept_bytes := fl13,
-          integer_operations := fl14,
-          integer_multiply_adds := fl15,
-          unpriced_operations := fl16,
-          fused_multiply_adds := fl17,
-          issue_excess := (F64.ofBits 0#64),
-          shuffles := fl18,
-          global_reductions := fl19,
-          partial_reductions := fl20,
-          whole_reductions := fl21,
-          pair_reductions := fl22,
-          quad_reductions := fl23,
-          bulk_reductions := fl24,
-          control := fl25,
-          chains := v1
-        }
-    let fl27 ←
-      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl26 max_issued1)
+          w
+            with
+            device_reads := (alloc.vec.Vec.new F64),
+            issue_excess := (F64.ofBits 0#64),
+            chains := v
+        } max_issued 1#usize
+    let v1 ← work.read_maxima works
+    let fl ← work.Work.issued { acc with device_reads := v1 }
+    let fl1 ←
+      F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.sub fl max_issued1)
         (F64.ofBits 0#64)
-    ok
-      {
-        flops := fl,
-        operations := fl1,
-        exponentials := fl2,
-        conversions := fl3,
-        device_bytes := fl4,
-        l2_bytes := fl5,
-        device_reads := v2,
-        shared_bytes := fl6,
-        tf32_flops := fl7,
-        span := fl8,
-        fp8_flops := fl9,
-        nvfp4_flops := fl10,
-        nvfp4_k96_flops := fl11,
-        kernels := fl12,
-        kept_bytes := fl13,
-        integer_operations := fl14,
-        integer_multiply_adds := fl15,
-        unpriced_operations := fl16,
-        fused_multiply_adds := fl17,
-        issue_excess := fl27,
-        shuffles := fl18,
-        global_reductions := fl19,
-        partial_reductions := fl20,
-        whole_reductions := fl21,
-        pair_reductions := fl22,
-        quad_reductions := fl23,
-        bulk_reductions := fl24,
-        control := fl25,
-        chains := v1
-      }
+    ok { acc with device_reads := v1, issue_excess := fl1 }
 
 /-- [rime_facts::work::nonzero_or]:
-    Source: 'crates/rime-facts/src/work.rs', lines 673:0-678:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 680:0-685:1 -/
 def work.nonzero_or
   (opt : Option F64) (fallback : Option F64) : Result (Option F64) := do
   match opt with
@@ -1535,7 +1510,7 @@ def work.nonzero_or
               else ok fallback
 
 /-- [rime_facts::work::per_second]:
-    Source: 'crates/rime-facts/src/work.rs', lines 681:0-686:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 688:0-693:1 -/
 def work.per_second
   (per_clock : Option F64) (each : Option F64) : Result (Option F64) := do
   match per_clock with
@@ -1546,7 +1521,7 @@ def work.per_second
     | some e => ok (some (IEEEFloat.mul p e))
 
 /-- [rime_facts::work::residual]:
-    Source: 'crates/rime-facts/src/work.rs', lines 689:0-694:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 696:0-701:1 -/
 def work.residual
   (slower : Option F64) (fast : F64) (each : Option F64) :
   Result (Option F64)
@@ -1566,7 +1541,7 @@ def work.residual
     else ok none
 
 /-- [rime_facts::work::rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 696:0-799:1
+    Source: 'crates/rime-facts/src/work.rs', lines 703:0-806:1
     Visibility: public -/
 def work.rates
   (target : catalog.TargetSpec) (device : Bool) : Result work.Rates := do
@@ -1784,7 +1759,7 @@ def work.rates
       }
 
 /-- [rime_facts::work::core_rates]:
-    Source: 'crates/rime-facts/src/work.rs', lines 801:0-814:1
+    Source: 'crates/rime-facts/src/work.rs', lines 808:0-821:1
     Visibility: public -/
 def work.core_rates (target : catalog.TargetSpec) : Result work.Rates := do
   let «at» ← work.rates target false
@@ -1808,7 +1783,7 @@ def work.core_rates (target : catalog.TargetSpec) : Result work.Rates := do
   else ok «at»
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::sum]:
-    Source: 'crates/rime-facts/src/work.rs', lines 846:4-856:5
+    Source: 'crates/rime-facts/src/work.rs', lines 853:4-863:5
     Visibility: public -/
 def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
   ok (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add (IEEEFloat.add
@@ -1817,7 +1792,7 @@ def work.UnitSeconds.sum (self : work.UnitSeconds) : Result F64 := do
     self.issue) self.unpriced)
 
 /-- [rime_facts::work::{rime_facts::work::UnitSeconds}::max_unit]:
-    Source: 'crates/rime-facts/src/work.rs', lines 859:4-870:5
+    Source: 'crates/rime-facts/src/work.rs', lines 866:4-877:5
     Visibility: public -/
 def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   let fl ← core.f64.F64.NEG_INFINITY
@@ -1832,7 +1807,7 @@ def work.UnitSeconds.max_unit (self : work.UnitSeconds) : Result F64 := do
   F64.Insts.Rime_factsWorkSettled.larger fl8 self.unpriced
 
 /-- [rime_facts::work::price_group]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 876:4-890:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 883:4-897:5 -/
 @[rust_loop_body]
 def work.price_group_loop.body
   (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64)
@@ -1865,7 +1840,7 @@ def work.price_group_loop.body
   else ok (done (sum, unpriced_out))
 
 /-- [rime_facts::work::price_group]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 876:4-890:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 883:4-897:5 -/
 @[rust_loop]
 def work.price_group_loop
   (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64)
@@ -1878,7 +1853,7 @@ def work.price_group_loop
     (unpriced_out, sum, i)
 
 /-- [rime_facts::work::price_group]:
-    Source: 'crates/rime-facts/src/work.rs', lines 873:0-892:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 880:0-899:1 -/
 @[reducible]
 def work.price_group
   (items : Slice (F64 × (Option F64))) (unpriced_out : alloc.vec.Vec F64) :
@@ -1887,7 +1862,7 @@ def work.price_group
   work.price_group_loop items unpriced_out (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::units]:
-    Source: 'crates/rime-facts/src/work.rs', lines 894:0-951:1
+    Source: 'crates/rime-facts/src/work.rs', lines 901:0-958:1
     Visibility: public -/
 def work.units
   (work1 : work.Work) («at» : work.Rates) :
@@ -1962,7 +1937,7 @@ def work.units
      }, unpriced9)
 
 /-- [rime_facts::work::latency_bound]:
-    Source: 'crates/rime-facts/src/work.rs', lines 953:0-971:1
+    Source: 'crates/rime-facts/src/work.rs', lines 960:0-978:1
     Visibility: public -/
 def work.latency_bound
   (work1 : work.Work) («at» : work.Rates) (target : catalog.TargetSpec)
@@ -1996,7 +1971,7 @@ def work.latency_bound
             ok (IEEEFloat.mul (IEEEFloat.div fl1 issue_rate) fl2)
 
 /-- [rime_facts::work::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 973:0-981:1
+    Source: 'crates/rime-facts/src/work.rs', lines 980:0-988:1
     Visibility: public -/
 def work.spanned
   (work1 : work.Work) (latency : Option F64) : Result (F64 × F64) := do
@@ -2008,7 +1983,7 @@ def work.spanned
     | some lat => ok (IEEEFloat.mul work1.span lat, (F64.ofBits 0#64))
 
 /-- [rime_facts::work::step_latency]:
-    Source: 'crates/rime-facts/src/work.rs', lines 983:0-989:1
+    Source: 'crates/rime-facts/src/work.rs', lines 990:0-996:1
     Visibility: public -/
 def work.step_latency
   (target : catalog.TargetSpec) (device : Bool) : Result (Option F64) := do
@@ -2017,7 +1992,7 @@ def work.step_latency
   else catalog.TargetSpec.kernel_step_seconds target
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::of]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1010:4-1033:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1017:4-1040:5 -/
 def work.Latencies.of
   (target : catalog.TargetSpec) : Result work.Latencies := do
   let o ← catalog.TargetSpec.product_latency target
@@ -2067,7 +2042,7 @@ def work.Latencies.of
     }
 
 /-- [rime_facts::work::{rime_facts::work::Latencies}::waited]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1036:4-1054:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1043:4-1061:5 -/
 def work.Latencies.waited
   (self : work.Latencies) (chain : work.Chain) : Result F64 := do
   let fl ←
@@ -2107,7 +2082,7 @@ def work.Latencies.waited
   ok (IEEEFloat.add fl2 chain.seconds)
 
 /-- [rime_facts::work::chained]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1061:4-1064:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1068:4-1071:5
     Visibility: public -/
 @[rust_loop_body]
 def work.chained_loop.body
@@ -2128,7 +2103,7 @@ def work.chained_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::chained]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1061:4-1064:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1068:4-1071:5
     Visibility: public -/
 @[rust_loop]
 def work.chained_loop
@@ -2141,7 +2116,7 @@ def work.chained_loop
     (longest, i)
 
 /-- [rime_facts::work::chained]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1057:0-1066:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1064:0-1073:1
     Visibility: public -/
 def work.chained
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2149,7 +2124,7 @@ def work.chained
   work.chained_loop work1 latencies (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::path]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1068:0-1072:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1075:0-1079:1
     Visibility: public -/
 def work.path
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2159,7 +2134,7 @@ def work.path
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::waited_whole]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1078:4-1083:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1090:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waited_whole_loop.body
@@ -2182,7 +2157,7 @@ def work.waited_whole_loop.body
   else ok (done longest)
 
 /-- [rime_facts::work::waited_whole]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1078:4-1083:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1085:4-1090:5
     Visibility: public -/
 @[rust_loop]
 def work.waited_whole_loop
@@ -2196,7 +2171,7 @@ def work.waited_whole_loop
     (longest, i)
 
 /-- [rime_facts::work::waited_whole]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1074:0-1085:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1081:0-1092:1
     Visibility: public -/
 def work.waited_whole
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2207,7 +2182,7 @@ def work.waited_whole
   work.waited_whole_loop work1 copied per_byte (F64.ofBits 0#64) 0#usize
 
 /-- [rime_facts::work::grouped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1087:0-1102:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1094:0-1109:1
     Visibility: public -/
 def work.grouped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) :
@@ -2236,7 +2211,7 @@ def work.grouped
     else ok on_units
 
 /-- [rime_facts::work::overlapped]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1104:0-1111:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1111:0-1118:1
     Visibility: public -/
 def work.overlapped
   (on_units : work.UnitSeconds) (target : catalog.TargetSpec) (waited : F64) :
@@ -2254,7 +2229,7 @@ def work.overlapped
   else work.UnitSeconds.max_unit issued
 
 /-- [rime_facts::work::walked]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1125:0-1128:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1132:0-1135:1
     Visibility: public -/
 def work.walked
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2265,7 +2240,7 @@ def work.walked
   F64.Insts.Rime_factsWorkSettled.larger fl fl1
 
 /-- [rime_facts::work::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1130:0-1135:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1137:0-1142:1
     Visibility: public -/
 def work.seconds
   (work1 : work.Work) (target : catalog.TargetSpec) : Result F64 := do
@@ -2279,7 +2254,7 @@ def work.seconds
   ok (IEEEFloat.add worked (IEEEFloat.mul work1.kernels launch))
 
 /-- [rime_facts::work::at_least_one]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1138:0-1140:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1145:0-1147:1 -/
 def work.at_least_one
   (count : Std.I64) :
   Result (core.num.nonzero.NonZero Std.U64
@@ -2295,7 +2270,7 @@ def work.at_least_one
   core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_add nz i
 
 /-- [rime_facts::work::wave]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1144:0-1150:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1151:0-1157:1
     Visibility: public -/
 def work.wave
   (multiprocessors : Option (core.num.nonzero.NonZero Std.U32
@@ -2313,7 +2288,7 @@ def work.wave
     core.num.nonzero.NonZeroU64NonZeroU64Inner.saturating_mul held nz
 
 /-- [rime_facts::work::spread]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1154:0-1158:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1161:0-1165:1
     Visibility: public -/
 def work.spread
   (programs : Std.I64)
@@ -2336,14 +2311,14 @@ def work.spread
   ok (IScalar.cast .I64 whole1)
 
 /-- [rime_facts::work::DIGIT]
-    Source: 'crates/rime-facts/src/work.rs', lines 1161:0-1161:41 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1168:0-1168:41 -/
 @[global_simps, irreducible]
 def work.DIGIT : Result Std.U128 := do
   let i ← lift (UScalar.cast .U128 core.num.U64.MAX)
   i + 1#u128
 
 /-- [rime_facts::work::wide_product]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1165:0-1168:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1172:0-1175:1 -/
 def work.wide_product
   (a : Std.U128) (b : Std.U64) : Result (Std.U128 × Std.U64) := do
   let i ← work.DIGIT
@@ -2360,7 +2335,7 @@ def work.wide_product
   ok (i7, i9)
 
 /-- [rime_facts::work::ceil_quotient]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1171:0-1173:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1178:0-1180:1 -/
 def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   let i ← x / d
   let b ← core.num.U128.is_multiple_of x d
@@ -2368,7 +2343,7 @@ def work.ceil_quotient (x : Std.U128) (d : Std.U128) : Result Std.U128 := do
   i + i1
 
 /-- [rime_facts::work::cheaper]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1176:0-1178:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1183:0-1185:1 -/
 def work.cheaper
   (a : (Std.U128 × Std.U64)) (b : (Std.U128 × Std.U64)) : Result Bool := do
   let (i, i1) := a
@@ -2380,7 +2355,7 @@ def work.cheaper
        else ok false
 
 /-- [rime_facts::work::spans_price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1182:0-1186:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1189:0-1193:1 -/
 def work.spans_price
   (blocks : Std.U64) (programs : Std.U64)
   (wave_size : core.num.nonzero.NonZero Std.U64
@@ -2406,7 +2381,7 @@ def work.spans_price
   work.wide_product waves i7
 
 /-- [rime_facts::work::waved_spans]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1193:4-1200:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1200:4-1207:5
     Visibility: public -/
 @[rust_loop_body]
 def work.waved_spans_loop.body
@@ -2437,7 +2412,7 @@ def work.waved_spans_loop.body
   else ok (done best_count)
 
 /-- [rime_facts::work::waved_spans]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1193:4-1200:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1200:4-1207:5
     Visibility: public -/
 @[rust_loop]
 def work.waved_spans_loop
@@ -2457,7 +2432,7 @@ def work.waved_spans_loop
     (count, best_count, best_price)
 
 /-- [rime_facts::work::waved_spans]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1189:0-1202:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1196:0-1209:1
     Visibility: public -/
 def work.waved_spans
   (blocks : Std.U64) (programs : Std.U64)
@@ -2473,7 +2448,7 @@ def work.waved_spans
   work.waved_spans_loop blocks programs wave_size count count best_price
 
 /-- [rime_facts::work::sharing]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1204:0-1209:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1211:0-1216:1
     Visibility: public -/
 def work.sharing
   (programs : Std.I64) (resident : Std.I64) (target : catalog.TargetSpec) :
@@ -2489,7 +2464,7 @@ def work.sharing
     ok (core.cmp.impls.OrdI64.min resident i)
 
 /-- [rime_facts::work::busiest_programs]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1213:0-1221:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1220:0-1228:1
     Visibility: public -/
 def work.busiest_programs
   (programs : Std.I64)
@@ -2515,7 +2490,7 @@ def work.busiest_programs
   core.num.I64.saturating_mul i2 i3
 
 /-- [rime_facts::work::streamed]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1223:0-1230:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1230:0-1237:1
     Visibility: public -/
 def work.streamed
   (per_program_bytes : F64) (busiest : Std.I64) (bandwidth : F64)
@@ -2532,7 +2507,7 @@ def work.streamed
     bandwidth)
 
 /-- [rime_facts::work::{rime_facts::work::Serial}::hidden]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1248:4-1254:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1255:4-1261:5
     Visibility: public -/
 def work.Serial.hidden
   (self : work.Serial) (tensor : F64) (issue : F64) : Result F64 := do
@@ -2549,7 +2524,7 @@ def work.Serial.hidden
     ok (IEEEFloat.div (IEEEFloat.mul fl fl1) fl2)
 
 /-- [rime_facts::work::{rime_facts::work::ResidentWave<'_0>}::seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1274:4-1286:5 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1281:4-1293:5 -/
 def work.ResidentWave.seconds
   (self : work.ResidentWave) (held : Std.I64) : Result F64 := do
   let i ← held - 1#i64
@@ -2577,7 +2552,7 @@ def work.ResidentWave.seconds
     F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.mul fl1 fl2) self.lone
 
 /-- [rime_facts::work::streamed_busiest]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1368:0-1379:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1375:0-1386:1 -/
 def work.streamed_busiest
   (per_program : work.Work) (programs : Std.I64) (resident : Std.I64)
   (target : catalog.TargetSpec) :
@@ -2602,7 +2577,7 @@ def work.streamed_busiest
         else ok (F64.ofBits 0#64)
 
 /-- [rime_facts::work::launch_seconds]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1289:0-1360:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1296:0-1367:1
     Visibility: public -/
 def work.launch_seconds
   (work1 : work.Work) (programs : Std.I64) (target : catalog.TargetSpec)
@@ -2733,7 +2708,7 @@ def work.launch_seconds
   F64.Insts.Rime_factsWorkSettled.larger (IEEEFloat.add wave_secs fl7) fl8
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::pieces]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1388:4-1392:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1395:4-1399:5
     Visibility: public -/
 def work.FusedSchedule.pieces
   (self : work.FusedSchedule) (done1 : work.Work) :
@@ -2752,7 +2727,7 @@ def work.FusedSchedule.pieces
   ok (alloc.slice.Slice.into_vec y)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::spanned]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1394:4-1396:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1401:4-1403:5
     Visibility: public -/
 def work.FusedSchedule.spanned
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -2761,7 +2736,7 @@ def work.FusedSchedule.spanned
   ok fl
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1402:8-1405:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1409:8-1412:9
     Visibility: public -/
 @[rust_loop_body]
 def work.FusedSchedule.price_loop.body
@@ -2779,7 +2754,7 @@ def work.FusedSchedule.price_loop.body
   else ok (done price)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1402:8-1405:9
+    Source: 'crates/rime-facts/src/work.rs', lines 1409:8-1412:9
     Visibility: public -/
 @[rust_loop]
 def work.FusedSchedule.price_loop
@@ -2789,7 +2764,7 @@ def work.FusedSchedule.price_loop
     (price, i)
 
 /-- [rime_facts::work::{rime_facts::work::FusedSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1398:4-1407:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1405:4-1414:5
     Visibility: public -/
 def work.FusedSchedule.price
   (self : work.FusedSchedule) (done1 : work.Work) : Result F64 := do
@@ -2798,14 +2773,14 @@ def work.FusedSchedule.price
   work.FusedSchedule.price_loop pieces price 0#usize
 
 /-- [rime_facts::work::{rime_facts::work::WalkSchedule}::price]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1443:4-1445:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1450:4-1452:5
     Visibility: public -/
 def work.WalkSchedule.price
   (self : work.WalkSchedule) (done1 : work.Work) : Result F64 := do
   work.walked done1 self.facts
 
 /-- [rime_facts::work::cheaper_values]: loop body 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1471:4-1474:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1478:4-1481:5
     Visibility: public -/
 @[rust_loop_body]
 def work.cheaper_values_loop.body
@@ -2826,7 +2801,7 @@ def work.cheaper_values_loop.body
   else ok (done within)
 
 /-- [rime_facts::work::cheaper_values]: loop 0:
-    Source: 'crates/rime-facts/src/work.rs', lines 1471:4-1474:5
+    Source: 'crates/rime-facts/src/work.rs', lines 1478:4-1481:5
     Visibility: public -/
 @[rust_loop]
 def work.cheaper_values_loop
@@ -2840,7 +2815,7 @@ def work.cheaper_values_loop
     (within, i)
 
 /-- [rime_facts::work::cheaper_values]:
-    Source: 'crates/rime-facts/src/work.rs', lines 1460:0-1476:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1467:0-1483:1
     Visibility: public -/
 def work.cheaper_values
   (form_value : F64) (form_unpriced : Slice F64) (than_value : F64)

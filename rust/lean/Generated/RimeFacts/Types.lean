@@ -135,7 +135,7 @@ structure catalog.Measured where
   summed_walks : Bool
 
 /-- [rime_facts::catalog::Clocked]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 213:0-225:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 213:0-226:1
     Visibility: public -/
 structure catalog.Clocked where
   step : Option F64
@@ -185,14 +185,14 @@ structure Provenance where
   source : String
 
 /-- [rime_facts::catalog::FactProvenance]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 229:0-232:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 230:0-233:1
     Visibility: public -/
 structure catalog.FactProvenance where
   field : String
   provenance : Provenance
 
 /-- [rime_facts::catalog::TargetSpec]
-    Source: 'crates/rime-facts/src/catalog.rs', lines 236:0-257:1
+    Source: 'crates/rime-facts/src/catalog.rs', lines 237:0-258:1
     Visibility: public -/
 structure catalog.TargetSpec where
   generation : String
@@ -311,7 +311,7 @@ structure work.Work where
   chains : alloc.vec.Vec work.Chain
 
 /-- [rime_facts::work::Rates]
-    Source: 'crates/rime-facts/src/work.rs', lines 650:0-671:1
+    Source: 'crates/rime-facts/src/work.rs', lines 657:0-678:1
     Visibility: public -/
 structure work.Rates where
   tensor : Option F64
@@ -336,7 +336,7 @@ structure work.Rates where
   fused : Option F64
 
 /-- [rime_facts::work::UnitSeconds]
-    Source: 'crates/rime-facts/src/work.rs', lines 818:0-828:1
+    Source: 'crates/rime-facts/src/work.rs', lines 825:0-835:1
     Visibility: public -/
 structure work.UnitSeconds where
   tensor : F64
@@ -350,7 +350,7 @@ structure work.UnitSeconds where
   unpriced : F64
 
 /-- [rime_facts::work::Latencies]
-    Source: 'crates/rime-facts/src/work.rs', lines 992:0-1007:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 999:0-1014:1 -/
 structure work.Latencies where
   step : F64
   fixed : F64
@@ -368,14 +368,14 @@ structure work.Latencies where
   per_byte : F64
 
 /-- [rime_facts::work::Serial]
-    Source: 'crates/rime-facts/src/work.rs', lines 1233:0-1236:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1240:0-1243:1
     Visibility: public -/
 structure work.Serial where
   consumers : Std.I64
   ahead : F64
 
 /-- [rime_facts::work::ResidentWave]
-    Source: 'crates/rime-facts/src/work.rs', lines 1258:0-1270:1 -/
+    Source: 'crates/rime-facts/src/work.rs', lines 1265:0-1277:1 -/
 structure work.ResidentWave where
   per_program : work.Work
   «at» : work.Rates
@@ -390,13 +390,13 @@ structure work.ResidentWave where
   lone : F64
 
 /-- [rime_facts::work::FusedSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1383:0-1385:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1390:0-1392:1
     Visibility: public -/
 structure work.FusedSchedule where
   facts : catalog.TargetSpec
 
 /-- [rime_facts::work::WalkSchedule]
-    Source: 'crates/rime-facts/src/work.rs', lines 1428:0-1430:1
+    Source: 'crates/rime-facts/src/work.rs', lines 1435:0-1437:1
     Visibility: public -/
 structure work.WalkSchedule where
   facts : catalog.TargetSpec
