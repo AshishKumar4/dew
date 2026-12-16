@@ -913,6 +913,39 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 
 
 @COMPILES_ON_CPU
+@pytest.mark.parametrize("width", [64, 128])
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_sunk_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width):
+    """A training step under attention sinks (gpt-oss's, its heads 64 wide; 4 query heads over 2, 4096 causal
+    tokens) on a B200 and a B300: its backward's tcgen05 walks lower, compile with no launch refused and every
+    kernel unspilled. Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its
+    collective layout tiles (a width-64 walk's 192-query step did not lower), its register model reading its
+    turn whole (a width-128 walk's 128-query step spilled 504 bytes, refused)."""
+    from kernel_compile import lowered_for
+    from test_attention_mosaic_compile import _gated_hooks
+
+    from dew.nn.kernels.templates import compiling, report
+
+    tokens = 4096
+    q, k = (jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16) for heads in (4, 2))
+    hooked = _gated_hooks("sinks", tokens, width)
+
+    def trained(query, key, dout):
+        spans = template.spans(tokens, tokens, 1, causal=True)
+        _, *saved = attention_mosaic.forward(query, key, key, spans, hooked, residuals=template.Kept.SPLIT)
+        grads = attention_mosaic.backward(query, key, key, spans, hooked, dout, residuals=tuple(saved),
+                                          accurate=False)
+        return grads.query, grads.key, grads.value
+
+    with generation.assumed(target), report.refusals():
+        compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (q, k, q), target), None)
+        refused = report.refused_launches()
+    assert refused == (), refused
+    found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
+    assert found and all(binary.spills == 0 for binary in found), found
+
+
+@COMPILES_ON_CPU
 def test_a_gated_sunk_or_anchored_forward_on_tcgen05s_rows_compiles_spill_free_on_a_b200():
     """`tcgen05.rows` forwards under an output gate, its sides read in the layout its sums leave tensor memory
     in, from sinks' valueless state, and its anchored training walk, its peaks on its relaunch family's walk,
