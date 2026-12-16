@@ -85,6 +85,61 @@ pub enum NodeKind {
 }
 
 impl NodeKind {
+    /// Canonical `(NAME, tag)` table exported once to Python encoders (`dew._stated` and
+    /// `dew._rime.capture`) so `NodeKind` numeric tags have a single Rust owner.
+    pub const ALL_TAGS: &'static [(&'static str, u8)] = &[
+        ("NULL", Self::Null as u8),
+        ("BOOL", Self::Bool as u8),
+        ("INT", Self::Int as u8),
+        ("FLOAT_BITS", Self::FloatBits as u8),
+        ("COMPLEX_BITS", Self::ComplexBits as u8),
+        ("STR", Self::Str as u8),
+        ("BYTES", Self::Bytes as u8),
+        ("DTYPE", Self::DType as u8),
+        ("SCALAR_ARRAY", Self::ScalarArray as u8),
+        ("ND_ARRAY", Self::NdArray as u8),
+        ("JAX_ARRAY", Self::JaxArray as u8),
+        ("SEQUENCE", Self::Sequence as u8),
+        ("SET", Self::Set as u8),
+        ("MAP", Self::Map as u8),
+        ("MAP_ENTRY", Self::MapEntry as u8),
+        ("RECORD", Self::Record as u8),
+        ("NAMED_FIELD", Self::NamedField as u8),
+        ("NAMED", Self::Named as u8),
+        ("CLASS", Self::Class as u8),
+        ("OWN", Self::Own as u8),
+        ("CLASS_DEF", Self::ClassDef as u8),
+        ("GENERATED_FIELD", Self::GeneratedField as u8),
+        ("FUNCTION", Self::Function as u8),
+        ("FUNCTION_READS", Self::FunctionReads as u8),
+        ("MODULE", Self::Module as u8),
+        ("LOGGER", Self::Logger as u8),
+        ("PARTIAL", Self::Partial as u8),
+        ("METHOD", Self::Method as u8),
+        ("JIT", Self::Jit as u8),
+        ("OUTER_PROGRAM", Self::OuterProgram as u8),
+        ("NATIVE", Self::Native as u8),
+        ("STATELESS", Self::Stateless as u8),
+        ("MADE_CLASS", Self::MadeClass as u8),
+        ("OBJECT", Self::Object as u8),
+        ("FORMAT", Self::Format as u8),
+        ("LAYOUT_AUTO", Self::LayoutAuto as u8),
+        ("DEVICE", Self::Device as u8),
+        ("DEVICE_SHARDING", Self::DeviceSharding as u8),
+        ("TRACEBACK", Self::Traceback as u8),
+        ("TREE_NODE", Self::TreeNode as u8),
+        ("TREE_LEAF", Self::TreeLeaf as u8),
+        ("TREE_NONE", Self::TreeNone as u8),
+        ("CONVERTER", Self::Converter as u8),
+        ("LIBRARY_SENTINEL", Self::LibrarySentinel as u8),
+        ("CUSTOM_RULE", Self::CustomRule as u8),
+        ("KNOWN_OVERRIDE", Self::KnownOverride as u8),
+        ("MISSING", Self::Missing as u8),
+        ("UNSPECIFIED", Self::Unspecified as u8),
+        ("UNORDERED_SET", Self::UnorderedSet as u8),
+        ("UNORDERED_MAP", Self::UnorderedMap as u8),
+    ];
+
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Null),
@@ -141,6 +196,19 @@ impl NodeKind {
         }
     }
 }
+
+const _: () = {
+    // Compile-time guarantee that `NodeKind::ALL_TAGS` covers every tag `0..ALL_TAGS.len()` densely
+    // and matches `NodeKind::from_u8` 1-to-1.
+    let mut idx = 0usize;
+    while idx < NodeKind::ALL_TAGS.len() {
+        let (_, tag) = NodeKind::ALL_TAGS[idx];
+        assert!(tag as usize == idx);
+        assert!(NodeKind::from_u8(tag).is_some());
+        idx += 1;
+    }
+    assert!(NodeKind::from_u8(NodeKind::ALL_TAGS.len() as u8).is_none());
+};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CanonError {

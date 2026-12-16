@@ -18,6 +18,7 @@ GEMM_LEAF_SMEM_BYTES: int
 FLAG_ACCUMULATE_INPLACE: int
 FLAG_TRANSPOSE_A: int
 FLAG_TRANSPOSE_B: int
+CANON_NODE_KINDS: dict[str, int]
 CUDA_EXPONENTIALS: float
 INTEGER_PER_CLOCK: float
 SHARED_BUDGET: int
@@ -32,6 +33,7 @@ class PtxasProbe(TypedDict):
 class KernelCubinDict(TypedDict):
     name: str
     registers: int
+    has_regcount: bool
     frame_bytes: int
     min_stack_bytes: int
     static_smem_bytes: int
