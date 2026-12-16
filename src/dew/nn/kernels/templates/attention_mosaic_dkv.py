@@ -579,13 +579,15 @@ REDUCED = 2
 class _PlacedDq:
     """Ringed dQ staging between compute warpgroups and per-role reducer warps on placed fused walks. Where
     the walk takes its key head's query heads in turn (`walked_group`), `one` is a head's steps: a step past
-    the first head's adds into the next's rows (`located`)."""
+    the first head's adds into the next's rows (`located`); a step's query tile `tile`'s where the walk is
+    indexed (`_Program.reader_walk`)."""
 
     walk: _Backward
     dq_ref: Any
     stages: tuple
     place: tuple
     one: Any = None
+    tile: Callable | None = None
 
     def staged(self, turn: int):
         return self.stages[0].at[turn]
@@ -683,7 +685,7 @@ class _PlacedDq:
             for _ in range(placed.TURNS):
                 marked = mosaic.step_index(marked)
             head, index = self.located(lo, lo + role + placed.TURNS * marked)
-            view = self._view(index * block_q, head=head)
+            view = self._view(_query_tile(self.tile, index) * block_q, head=head)
             for index, (first, columns) in enumerate(pieces):
                 turn = self._turn(ordinal, index)
                 plgpu.barrier_wait(filled.at[turn.slot], phase=turn.rotation)
@@ -721,7 +723,8 @@ class _PlacedDq:
                 def step(n=n, turn=turn):
                     slots = placed.PlacedSlots(n, turn, first=False, more=n + 1 < count)
                     head, at = self.located(lo, lo + n)
-                    self.added(placed.walked(family).dq_read(slots), at * block_q, slots, head)
+                    self.added(placed.walked(family).dq_read(slots), _query_tile(self.tile, at) * block_q,
+                               slots, head)
 
                 pl.when(n < count)(step)
             return carry
@@ -1219,7 +1222,7 @@ def _dkv_columns(query, key, value, dout, peak, total, anchor, delta, key_index,
         views = {} if group_dkv else viewed(head * walked)
         streams_opened = streams if group_dkv else family.opened(streams, views)
         passes, one = (walked, streamed[1] - streamed[0]) if placing and walked > 1 else (1, None)
-        ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one)
+        ring = (_PlacedDq(walk, dq_ref, tuple(fused_stages), (row, head * walked), one, tile=tile)
                 if placing and walk.fused else None)
         def consumer(index):
             holder, kv_head = 0 if split or placing else index, head if by_key else lax.div(head, group)
@@ -1411,7 +1414,7 @@ def _consumer_step(walk: _Backward, place: tuple, k_first, index: int, holder: i
     if family.places_on_role:
         coords_of = functools.partial(_coords, family, spans_of, row, k_first=k_first, keys_first=True,
                                       draw=None)
-        added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place) if walk.fused else None
+        added = _PlacedDq(walk, dq_ref, tuple(fused_stages), place, tile=tile) if walk.fused else None
         return functools.partial(_placed_step, walk, statistics, coords_of, added, tile=tile)
     store_tiles = functools.partial(_tiles_stored, family, tile_refs, tile_stage, place, k_first, index,
                                     query_first=query_first)

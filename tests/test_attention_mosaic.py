@@ -476,11 +476,11 @@ def test_runs_past_a_walks_registers_are_read_as_their_keys_bits_interpreted():
 
 @INTERPRETS
 def test_a_keys_first_walk_read_by_bits_steps_its_programs_reading_query_tiles_alone():
-    """A dK/dV launch apart from dQ's (no dQ added a step) over a call read by its keys' bits walks each
-    program's reading query tiles alone (`indexed_readers`): its table holds each program's tiles some query
-    of which sees a key of its blocks, in order (`bits_readers`), never the tiles between them its readers'
-    envelope holds; and its gradients, a step's tile its program's entry, are on par with the reference
-    (check 1) on sm90's register walk and sm100's placed one."""
+    """A dK/dV launch over a call read by its keys' bits walks each program's reading query tiles alone
+    (`indexed_readers`): its table holds each program's tiles some query of which sees a key of its blocks,
+    in order (`bits_readers`), never the tiles between them its readers' envelope holds; and its gradients,
+    a step's tile its program's entry, are on par with the reference (check 1) on sm90's register walk apart
+    from dQ's and sm100's placed walk, apart and adding dQ a step (its reducer's rows the step's tile's)."""
     queries, block = 512, 64
     tiles = queries // block
     place = np.arange(queries)
@@ -500,12 +500,14 @@ def test_a_keys_first_walk_read_by_bits_steps_its_programs_reading_query_tiles_a
             steps = np.asarray(table[0, program * tiles:program * tiles + int(count[0, program])])
             np.testing.assert_array_equal(steps, np.flatnonzero(held))
     assert any(np.flatnonzero(held).size < np.ptp(np.flatnonzero(held)) + 1 for held in read.T), read
-    apart = {"sm90": attention_mosaic.BackwardTiles(block, block, 2, 1, family="wgmma", fused=False),
-             "sm100": attention_mosaic.BackwardTiles(64, 32, 2, 1, family="mma.sync.produced",
-                                                     dkv_family="tcgen05.keys", dkv_consumers=2,
-                                                     dkv_blocks=(64, 128))}
-    _check_spans("indexed readers", spans, (1, queries, 2, 1), list(apart.items()), interpret=True,
-                 backward=True, routed=False, seeds=8)
+    placed_keys = {"dkv_family": "tcgen05.keys", "dkv_consumers": 2, "dkv_blocks": (64, 128)}
+    arms = [("sm90", attention_mosaic.BackwardTiles(block, block, 2, 1, family="wgmma", fused=False)),
+            ("sm100", attention_mosaic.BackwardTiles(64, 32, 2, 1, family="mma.sync.produced",
+                                                     **placed_keys)),
+            ("sm100", attention_mosaic.BackwardTiles(64, 64, 2, 1, fused=True, family="mma.sync.produced",
+                                                     **placed_keys))]
+    _check_spans("indexed readers", spans, (1, queries, 2, 1), arms, interpret=True, backward=True,
+                 routed=False, seeds=8)
 
 
 def _host_primitives(jaxpr) -> list:

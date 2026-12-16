@@ -138,10 +138,8 @@ def _launch_backward(query, key, value, dout, start, end, query_ids, key_ids, sc
                                        consumers=dkv.consumers)
         same = (dkv.block_q, dkv.block_k) == (tiles.block_q, tiles.block_k)
         found = spans if same else _spans_of(spec, padded, dkv.block_q, dkv.block_k, layout, readers=True)
-        if walk.fused:
-            return found, key_walk
-        # A launch apart from dQ's (no dQ added a step) walks each program's reading query tiles alone where
-        # the call is read by its bits (`indexed_readers`): a tile no query of which sees its keys none.
+        # Its programs walk their blocks' reading query tiles alone where the call is read by its bits
+        # (`indexed_readers`): a tile no query of which sees their keys none.
         return indexed_readers(found, dkv.block_q, dkv.block_k, padded.key_rows,
                                holders(layout, dkv.consumers)), key_walk
     if walk.fused:
