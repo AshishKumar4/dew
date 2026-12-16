@@ -19,7 +19,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from dew.mesh import logical_spec
+from dew.mesh import kept_axes, logical_spec, mesh_axes
 from dew.nn.attention import AttentionImpl, KeyBits, dispatched_route, scaled_dot_product_attention
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
@@ -367,13 +367,17 @@ def selected_bits(chosen, groups, own=None, documents=None) -> KeyBits:
 
 
 def _selection_rows(chosen) -> tuple:
-    """The axes a selection `[B, Q, T]`'s batch and queries lie on: its type's placement on a mesh's
-    Explicit axes, else the residual stream's logical layout (`RESIDUAL`, which a QSA layer's scores keep).
-    An active axis neither names (a tensor axis splitting heads) holds the packing whole on each of its
-    shards, as the template takes its words (`on_attention_shards`: replicated past their batch)."""
+    """The axes a selection `[B, Q, T]`'s batch and queries lie on, each dimension's: the Explicit axes its
+    type places it on, then the Auto axes the residual stream's logical layout does (`RESIDUAL`, which a QSA
+    layer's scores keep), which no Explicit placement states. An active axis neither names (a tensor axis
+    splitting heads) holds the packing whole on each of its shards, as the template takes its words
+    (`on_attention_shards`: replicated past their batch)."""
+    auto = set(jax.sharding.get_abstract_mesh().auto_axes)
     placed = explicit_placement(jax.typeof(chosen))
-    spec = placed.spec if placed is not None else logical_spec(RESIDUAL[:2], chosen.shape[:2])
-    return (*spec, None, None)[:2]
+    stated = (*(() if placed is None else placed.spec), None, None)[:2]
+    laid = (*kept_axes(logical_spec(RESIDUAL[:2], chosen.shape[:2]), auto.__contains__), None, None)[:2]
+    rows = (mesh_axes(each) + mesh_axes(automatic) for each, automatic in zip(stated, laid, strict=True))
+    return tuple(None if not axes else axes[0] if len(axes) == 1 else axes for axes in rows)
 
 
 def _packed_on_shards(chosen, entry, own, documents):
