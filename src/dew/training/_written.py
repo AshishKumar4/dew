@@ -96,9 +96,7 @@ def saved_checkpoint[L, E](
             saved: list[bool] = []
             trainer._report(CheckpointRequested(checkpoints.directory), step, lambda: saved.append(
                 checkpoints.written(step, write, final=run.train is None, say=trainer._display.note)))
-            for skipped in checkpoints.unsaid():
-                skip = CheckpointSkipped(checkpoints.directory, skipped, checkpoints.needed[skipped])
-                trainer._report(skip, step)
+            unsaid_reported(trainer, checkpoints, interval, step)
             if saved == [True]:
                 interval.saved(step, resumable=not weights_only)
         if local:
@@ -110,6 +108,15 @@ def saved_checkpoint[L, E](
             run.last_local_saved = step
     trainer._display.status("")
     return time.perf_counter() - began
+
+
+def unsaid_reported(trainer: Trainer, checkpoints: Checkpoints, interval: Interval, step: int) -> None:
+    """Each save the checkpointer skipped since it was last read (`Checkpoints.unsaid`), its one settled
+    outcome: reported at `step` (`CheckpointSkipped`), and no longer the interval's last save
+    (`Interval.unsaved`), where a save in flight landed short of room after the run moved on."""
+    for skipped in checkpoints.unsaid():
+        trainer._report(CheckpointSkipped(checkpoints.directory, skipped, checkpoints.needed[skipped]), step)
+        interval.unsaved(skipped)
 
 
 def checkpoint_envelope[L, E](trainer: Trainer[L, E], state: TrainState,

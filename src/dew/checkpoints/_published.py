@@ -21,6 +21,7 @@ from etils import epath
 from dew._coordination import agreed
 from dew._files import write_atomically
 from dew._records import record
+from dew.checkpoints._room import landed
 from dew.checkpoints._step_records import PROGRESS_FIELDS
 
 if TYPE_CHECKING:
@@ -97,7 +98,12 @@ def published_scores(checkpoints: Checkpoints, step: int, metrics: Mapping[str, 
 
     if not metrics and checkpoints._provisional != step:
         return
-    checkpoints._open().wait_until_finished()
+    checkpoints._open()
+    landed(checkpoints)
+    if step in checkpoints.skipped:
+        # A save skipped for room as it landed holds no step to score, nor to hold whole for its scores.
+        checkpoints._provisional = None if checkpoints._provisional == step else checkpoints._provisional
+        return
     if metrics:
         if step not in checkpoints._committed:
             checkpoints._cache_step(step, checkpoints._open())

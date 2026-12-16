@@ -140,7 +140,7 @@ from dew.training._fit import (
     validation_read,
     waited_read,
 )
-from dew.training._written import read_taken, reported_outcome, saved_checkpoint
+from dew.training._written import read_taken, reported_outcome, saved_checkpoint, unsaid_reported
 from dew.training.budget import Horizon, Pause, Plateau
 from dew.training.cadence import Counted
 from dew.training.compiler import Compiled, CompiledStep, StepCompiler, freshly_held, planned_over
@@ -2124,8 +2124,15 @@ class Trainer(Generic[Loss, Effects]):
         candidate = bool(winners) or (run.stopped and checkpoints is not None)
         if checkpoints is None:
             return
-        persistent = (interval.last_saved != current or (final and checkpoints.lost(current))) and (
-            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full)
+        if final:
+            # This step's save in flight settled (`Checkpoints.lost`) and each skipped save's outcome taken
+            # (`unsaid_reported`): a save the run asked of this step and lost is owed, whatever the final-save
+            # policy, until it lands or its failure is raised.
+            checkpoints.lost(current)
+            unsaid_reported(self, checkpoints, interval, current)
+        owed = final and run.saved is not None and run.saved[0] == current and interval.last_saved != current
+        persistent = owed or (interval.last_saved != current and (
+            run.checkpoint_due or candidate or (final and plan.checkpoint_final) or full))
         # A step resumed from its local copy alone saved persistently writes that copy again as one save with
         # it, the scores published for it either tier's.
         promoted = (persistent and interval.resumable == current and interval.last_saved != current

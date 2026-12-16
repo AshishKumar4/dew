@@ -19,19 +19,24 @@ def steps_in(directory: str) -> int:
 
 
 class Quota(Room):
-    """A filesystem of `limit` bytes on which each of the run's committed steps takes `unit` bytes (the bytes
-    of the state its saves write, `Quoted` sets it) and nothing else takes any: a save of `size` bytes is
-    refused below `size` beside `MARGIN` free, as Dew's estimate of a save's room reads it."""
+    """A filesystem of `limit` bytes on which each of the run's committed steps takes the bytes of the state
+    its saves write (`unit`, `Quoted` sets it), as stored: `encoded` of them, a compressed write's share, and
+    nothing else takes any. A save of `size` bytes is refused below what it stores beside `MARGIN` free."""
 
-    def __init__(self, limit: int):
-        self.limit, self.unit = limit, 0
+    def __init__(self, limit: int, encoded: float = 1.0):
+        self.limit, self.unit, self.encoded = limit, 0, encoded
+
+    @property
+    def stored(self) -> int:
+        """The bytes a committed step takes, as stored."""
+        return int(self.unit * self.encoded)
 
     def held(self, directory: str) -> tuple[int, int, int]:
-        return max(self.limit - self.unit * steps_in(directory), 0), 1 << 20, 1 << 20
+        return max(self.limit - self.stored * steps_in(directory), 0), 1 << 20, 1 << 20
 
     def refuses(self, directory: str, size: int) -> bool:
         self.unit = size
-        return self.held(directory)[0] < size + MARGIN
+        return self.held(directory)[0] < self.stored + MARGIN
 
 
 class Stated(Room):
@@ -64,6 +69,36 @@ def quota(step: int) -> BaseException:
 def wrapped(step: int) -> BaseException:
     """A store's write failure as TensorStore raises one through Orbax: no errno, no cause."""
     return ValueError(f"tensorstore: Error writing local file for step {step}: write failed")
+
+
+class Landing(Checkpoints):
+    """Checkpoints whose persistent saves of the steps in `failing` write nothing and fail for room as they
+    land, once each: the failure Orbax raises from the wait that meets an asynchronous write short of room."""
+
+    def __init__(self, directory: str, failing: set[int], **options):
+        super().__init__(directory, **options)
+        self.failing, self._landing = set(failing), None
+
+    def _submit(self, persistent, step, payloads, scores, custom, held_apart):
+        if step in self.failing:
+            self.failing.discard(step)
+            self._landing = nospace(step)
+            return
+        super()._submit(persistent, step, payloads, scores, custom, held_apart)
+
+    def _open(self):
+        manager = super()._open()
+        if not getattr(manager, "landing", False):
+            waited = manager.wait_until_finished
+
+            def wait_until_finished() -> None:
+                waited()
+                failed, self._landing = self._landing, None
+                if failed is not None:
+                    raise failed
+
+            manager.wait_until_finished, manager.landing = wait_until_finished, True
+        return manager
 
 
 class Quoted(Checkpoints):

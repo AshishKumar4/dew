@@ -16,7 +16,7 @@ import pytest
 from affine_run import BATCH, Counting, Regression
 from process_support import run_pool
 from recording import RecordingTracker
-from room_support import Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
+from room_support import Landing, Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
 
 from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, need
@@ -112,6 +112,90 @@ def test_a_full_disk_makes_room_skips_a_step_mid_run_and_holds_the_last_save_unt
         run(raising, 8)
     assert raised.value.errno == errno.ENOSPC and raising.refused == [7]
     assert raising.committed() == [4, 6]
+
+
+def test_a_full_disk_deletes_only_the_older_steps_its_stored_save_needs(tmp_path):
+    """A run whose saves store half their state's bytes (`Quota(encoded=0.5)`, a compressed write), three
+    steps kept, then a disk with room for half a stored step more: its fourth save fails with no space,
+    deletes its oldest step alone and lands as it is tried again after it, the second step kept (row 17179:
+    steps were deleted until the room held the state's raw bytes, both older ones where one was enough)."""
+    directory = str(tmp_path / "run")
+    quota = Quota(1 << 60, encoded=0.5)
+
+    def run(checkpoints: Quoted, steps: int) -> None:
+        trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=steps, checkpoint_every=1)
+
+    def checkpointer() -> Quoted:
+        return Quoted(directory, lambda step, size: quota.refuses(directory, size), nospace, room=quota,
+                      keep=10)
+
+    first = checkpointer()
+    run(first, 3)
+    assert first.committed() == [1, 2, 3] and first.refused == []
+    quota.limit = MARGIN + 3 * quota.stored + quota.stored // 2
+    making = checkpointer()
+    run(making, 4)
+    assert making.refused == [4] and making.skipped == []
+    assert making.committed() == [2, 3, 4]
+
+
+@pytest.mark.parametrize("after", ["wait", "close", "save", "scored"])
+def test_a_save_landing_short_of_room_is_skipped_wherever_the_checkpointer_waits_for_it(tmp_path, after):
+    """A save whose asynchronous write lands short of room (`Landing`), its checkpointer's `faults`
+    "continue": whichever wait meets it, the run's, a close's, the next save's or that of a score published
+    for its step (`_room.landed`), skips it and goes on: the close closes, the next save lands, and the score
+    names no step (row 17194: a close, a projection and a next save met it in Orbax's own wait and raised;
+    row 17178: a score named the absent step)."""
+    checkpoints = Landing(str(tmp_path / "run"), {2}, keep=10)
+    tree = {"x": np.arange(4.0, dtype=np.float32)}
+    checkpoints.save(1, tree)
+    checkpoints.wait()
+    checkpoints.save(2, tree)
+    if after == "wait":
+        checkpoints.wait()
+    elif after == "close":
+        checkpoints.close()
+    elif after == "save":
+        checkpoints.save(3, tree)
+        checkpoints.wait()
+    else:
+        checkpoints.scored(2, {"loss": 1.0})
+    assert checkpoints.skipped == [2]
+    assert checkpoints.committed() == ([1, 3] if after == "save" else [1])
+
+
+def test_a_preempted_runs_save_landing_short_of_room_is_written_again_whatever_its_final_policy(tmp_path,
+                                                                                               monkeypatch):
+    """A run saving every step, with no final save of its own (`checkpoint_final=False`), preempted at its
+    third step, whose save of that step lands short of room after the run asked it (`Landing`): ending, the
+    run settles it (`Checkpoints.lost`), takes it back from its interval (`Interval.unsaved`) and writes it
+    again, owed whatever the final policy, reporting the skip once (row 17178: the save counted as made when
+    it was asked, and the stopped run ended on none)."""
+    import signal
+
+    import dew.training.trainer as fitting
+    from dew.training.runtime import Preempted, PreemptionNotice
+
+    asked = [0]
+
+    class Noticed(PreemptionNotice):
+        def reached(self) -> bool:
+            asked[0] += 1
+            if asked[0] == 3:
+                signal.raise_signal(signal.SIGTERM)
+            return super().reached()
+
+    tracker = RecordingTracker()
+    checkpoints = Landing(str(tmp_path / "run"), {3}, keep=10)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints,
+                      tracker=tracker)
+    monkeypatch.setattr(fitting, "PreemptionNotice", Noticed)
+    with pytest.raises(Preempted):
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=6, checkpoint_every=1,
+                    checkpoint_final=False)
+    assert checkpoints.skipped == [3] and checkpoints.committed()[-1] == 3, checkpoints.committed()
+    assert [record.step for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)] == [3]
 
 
 class Based(Regression):
