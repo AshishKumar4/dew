@@ -1424,15 +1424,14 @@ def phase_batch(loader: Loader, partition: DataPartition, phase: int) -> Batch |
     that delivers none, which no step reads. No metadata states a phase's batch whole (its chain fixes some
     fields' shapes, `Loader.fields`, none their dtypes), so it is read."""
     from dew.batch import PHASE, Phase
-    from dew.data.dataset import Closeable
+    from dew.data.dataset import closed
 
     own = loader.phases[phase] if loader.phases else loader
     stream = own.train(partition)
     try:
         delivered = next(stream, None)
     finally:
-        if isinstance(stream, Closeable):
-            stream.close()
+        closed(stream)
     return None if delivered is None else {**delivered, PHASE: Phase(phase)}
 
 

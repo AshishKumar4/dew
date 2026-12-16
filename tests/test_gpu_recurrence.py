@@ -352,6 +352,13 @@ def selective_cells() -> list[Cell]:
                functools.partial(selective_template.the_layer_is_as_exact_under_the_template, packed, held),
                "sm90", native={"documents": "packed" if packed else "one", "state": str(held)})
           for packed, held in ((False, None), (True, None), (False, "through the template"))),
+        # A decode cache's steps, each call its own chunk and its training step's backward the derivation's
+        # (the channel walk's where it prices below the blocked one, `selective.walked_backward`).
+        Cell("a Mamba layer is as exact under the template: packed False, a held state through the template, "
+             "decode steps",
+             functools.partial(selective_template.the_layer_is_as_exact_under_the_template, packed=False,
+                               held="through the template", length=selective_template.DECODE_STEPS),
+             "sm90", native={"documents": "one", "state": "through the template", "tokens": "decode steps"}),
         # A forked call: its documents' states taken from and stored to its table across a program's chunks,
         # each read back by threads other than its writers' (`Family.kept`, `mosaic.synced`), held to the
         # portable scan, as no upstream forks a call; its decays libdevice's expf

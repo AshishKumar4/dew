@@ -10,6 +10,7 @@ its step lowered for GPUs free of the performance cliffs a whole-model profile f
 attention arm traced inside a gathered loop's Explicit region (`test_each_...`)."""
 
 import contextlib
+import dataclasses
 
 import jax
 import jax.numpy as jnp
@@ -17,6 +18,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from recording import RecordingTracker
+from test_confidence_exit import _perturbed
 from test_mixers import KIND_FIELDS
 from token_support import token_rows
 
@@ -42,30 +44,33 @@ SHAPE = {"vocab_size": VOCAB, "emb_features": WIDTH, "num_heads": 4, "num_kv_hea
          "mlp_features": 2 * WIDTH, "max_seq_len": SEQ, "dtype": "float32"}
 
 
-def looped(block: tuple[int, int], *, gathered: bool) -> Loop:
+def looped(block: tuple[int, int], *, gathered: bool, recomputed: bool = False) -> Loop:
     """Four passes of `block`, the first two backpropagated, their count spread over a run's steps, each
-    pass reading the earlier passes' residuals block by block (`ResidualReads`)."""
+    pass reading the earlier passes' residuals block by block (`ResidualReads`), its routers changing by
+    pass (`Loop.router_deltas`), each pass recomputed in its backward where `recomputed` (`Loop.remat`)."""
     reads = ResidualReads(block_size=4, read_at=TimeReads(knots=3, anchor_shift=True, shortcut=True),
                           adapter_rank=4, step_gate=True, memory_lanes=4)
     return Loop(4, layers=block, step_norm=False, backprop_steps=2, exits=False, sampler="spread",
-                rule=reads, gathered=gathered)
+                rule=reads, gathered=gathered, router_deltas=True, remat=recomputed)
 
 
 EXPERTS = Mixture(experts=4, top_k=2)
 """The frontier's routed experts, four a layer, two a token."""
 
 
-def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, kinds: dict = HYBRID,
-             **shape) -> CausalTransformer:
-    """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped, its
-    feed-forwards `EXPERTS`' routed experts, its mixers `kinds`, `shape` over `SHAPE`."""
+def frontier(prelude: int, block: int, coda: int, *, gathered: bool = False, recomputed: bool = False,
+             kinds: dict = HYBRID, **shape) -> CausalTransformer:
+    """The composed decoder over `prelude`, `block` and `coda` periods of `PERIOD`, its block looped (its
+    passes recomputed where `recomputed`), its feed-forwards `EXPERTS`' routed experts, its mixers `kinds`,
+    `shape` over `SHAPE`."""
     layers = 4 * (prelude + block + coda)
     lookup = Engram(layer_ids=(2,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
                     head_dim=8, compressed_vocab_size=VOCAB)
     return CausalTransformer(**{**SHAPE, **shape}, num_layers=layers, layer_types=PERIOD * (layers // 4),
                              kinds=kinds, mixture=EXPERTS, engram=lookup,
                              hyper_connections=HyperConnections(),
-                             loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered))
+                             loop=looped((4 * prelude, 4 * (prelude + block)), gathered=gathered,
+                                         recomputed=recomputed))
 
 
 def trainer_of(model, mesh, steps: int | None = None, **given):
@@ -134,6 +139,72 @@ def test_a_frontier_decoder_trains_evaluates_saves_resumes_and_scores_on_its_mes
     same = jax.tree.map(lambda one, other: bool(np.array_equal(one, other)), *jax.device_get(
         (later.variables["params"], unbroken.variables["params"])))
     assert all(jax.tree.leaves(same))
+
+
+@pytest.mark.mesh(devices=8)
+def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient():
+    """Every parameter of the composed decoder takes a finite, nonzero gradient of its objective's loss
+    on eight devices that split every weight, its block's later passes each one scan of their sub-blocks
+    (`spanned.spanned_run`), its first pass's among them, each pass recomputed in its backward (`Loop.remat`)
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`).
+    Its routers' rows of change by
+    pass (`Loop.router_deltas`) take theirs from the walk's prediction alone, which that reverse, recomputing
+    its sub-blocks outside the pass's router weights, left at zero (its refinement term's query, which
+    evaluates the block apart, trained them all the same; a span keeping its sub-blocks' pullbacks from its
+    forward differentiated them under the weights).
+    The objective is the one such a loop trains under: its prediction and its refinement term, whose query
+    at each row's drawn time and step length reads every knot's rows (`TimeReads.shortcut`'s jumps among
+    them), where the walk alone reads those at its backpropagated passes' times; each row of its memory's
+    update tables, a knot's, trains where an evaluation that reads the memory applies its update there (a
+    pass, the query), none at a step's length (row 17067)."""
+    from flax.traverse_util import flatten_dict
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.objectives.base import Step
+    from dew.objectives.lm import LMObjective
+    from dew.objectives.refinement import RefinementLoss
+    from dew.training import Layout, MeshSpec
+
+    model = frontier(1, 1, 1, recomputed=True,
+                     remat=dataclasses.replace(REMAT_POLICIES["minimal"], spanned_local=True))
+    predicting, objective = LMObjective(model, SEQ), LMObjective(model, SEQ, refinement=RefinementLoss(0.5))
+    batch = token_rows(VOCAB, ROWS, SEQ + 1)
+    drawn = model.init(jax.random.key(0), jnp.asarray(batch["text"][:, :SEQ]))
+    mesh = MeshSpec(fsdp=8).build()
+    whole = NamedSharding(mesh, P())
+    # Every weight moved off its initialization, where a branch initialized to zero (a read's adapter, its
+    # gates) leaves the leaves behind it no gradient: a step at a generic point, as a run's after its first.
+    variables, batch = jax.device_put((_perturbed(nn.unbox(drawn), jax.random.key(17044)), batch), whole)
+    rest = {name: tree for name, tree in variables.items() if name != "params"}
+    step = Step(step=jnp.int32(0), key=jax.random.key(1), ema=None)
+
+    def gradient(objective):
+        def loss(params):
+            return objective.reduce_loss(objective.loss({**rest, "params": params}, batch, step)[0])[0]
+        return jax.grad(loss)
+
+    with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), boxed(boxed_axes(drawn)),
+          placing(Layout(min_shard=1))):
+        predicted, gradients = map(flatten_dict, jax.device_get(jax.jit(
+            lambda params: (gradient(predicting)(params), gradient(objective)(params)))(variables["params"])))
+    deltas = {"/".join(path): bool(np.any(leaf))
+              for path, leaf in predicted.items() if path[-1] == "pass_delta"}
+    assert deltas and all(deltas.values()), deltas
+    # Each leaf by its name below its layer, each row of a memory's update tables its own (`CrossPassMemory`:
+    # a row the pass that applies its update reads, row 17067). A QSA indexer's weights choose its keys alone,
+    # which no derivative reads, and no loss of the objective's trains them (`IndexerTraining` takes an MLA
+    # indexer or MSA's selection): every other leaf takes one.
+    moved: dict[str, bool] = {}
+    for path, leaf in gradients.items():
+        if "indexer" not in path:
+            name = "/".join(path[1:])
+            moved[name] = moved.get(name, False) or bool(np.any(leaf))
+    unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
+    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
+    assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
 @pytest.mark.mesh(devices=8)

@@ -47,6 +47,7 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.batch import Coordinates, Forks, document_ranks, prefix_sum, real_places, valid_order
 from dew.nn.activations import logistic
+from dew.nn.blocks import TokenEmbedding
 from dew.nn.dense import Dense
 
 from .flops import conv_flops, projection_flops
@@ -55,7 +56,7 @@ from .kv_cache import Opened, cache_variables, compute_dtype, kept, stated
 from .linear import DepthwiseConv1d, _stream_order, fork_histories, forked_conv, held_conv1d
 from .norms import RMSNorm
 from .precision import at_least_fp32, float32_dot_general, rms_statistics
-from .sharding import declared
+from .sharding import RESIDUAL, declared
 
 __all__ = ["Engram", "PLELayer", "compressed_token_map"]
 
@@ -410,10 +411,11 @@ class EngramLayer(nn.Module):
     def __call__(self, streams, hash_ids, call: MixerCall = PLAIN_CALL):
         media = None if call.metadata is None else call.metadata.media
         token_mask = None if media is None else ~media
-        # The rows are gathered from the table in its storage dtype and cast
-        # after, so the table itself is never cast whole.
-        table = nn.Embed(self.rows, self.head_dim, name='embed',
-                         embedding_init=declared(nn.initializers.normal(1.0), ('vocab', None)))
+        # The rows are gathered from the table in its storage dtype and cast after, so the table itself is
+        # never cast whole, placed as the ids are where an Explicit axis splits them (`blocks.table_rows`):
+        # inside a gathered loop's region, its rows by the stream's.
+        table = TokenEmbedding(self.rows, self.head_dim, name='embed',
+                               embedding_init=declared(nn.initializers.normal(1.0), ('vocab', None)))
         dtype = streams.dtype if self.dtype is None else self.dtype
         looked = table(hash_ids).astype(dtype).reshape(*hash_ids.shape[:2], -1)
         kv = Dense(self.emb_features * (self.hc_mult + 1), use_bias=False, dtype=self.dtype,
@@ -525,17 +527,19 @@ class PLELayer(nn.Module):
         dense = functools.partial(Dense, use_bias=self.use_bias, dtype=self.dtype, precision=self.precision,
                                   dot_general=float32_dot_general)
         norm = functools.partial(RMSNorm, epsilon=self.norm_eps, scale_offset=True, groups=hc, dtype=dtype)
-        key = norm(name='norm_key')(dense(hc * width, name='key_proj')(looked))
+        # Each norm's rows placed as the residual's: its fused kernel runs on a mesh as a layer's norm does.
+        key = norm(name='norm_key')(dense(hc * width, name='key_proj')(looked), axes=RESIDUAL)
         key = key.reshape(batch, length, hc, width)
         value = dense(width, name='value_proj')(looked)
-        query = norm(name='norm_query')(streams.reshape(batch, length, hc * width)).reshape(key.shape)
+        query = norm(name='norm_query')(streams.reshape(batch, length, hc * width), axes=RESIDUAL)
+        query = query.reshape(key.shape)
         dot = jnp.sum(key * query, axis=-1)
         # Scaled in at least fp32 by the width's root at that precision, a float64 run's in float64.
         wide = at_least_fp32(dot.dtype)
         dot = dot.astype(wide) / jnp.sqrt(jnp.asarray(width, wide))
         gate = jnp.sign(dot) * jnp.sqrt(jnp.maximum(jnp.abs(dot), 1e-6))
         gated = (logistic(gate)[..., None] * value[:, :, None, :]).reshape(batch, length, hc * width)
-        normed = norm(name='norm_conv')(gated)
+        normed = norm(name='norm_conv')(gated, axes=RESIDUAL)
         if token_mask is not None:
             gated = jnp.where(token_mask[..., None], gated, 0).astype(gated.dtype)
             normed = jnp.where(token_mask[..., None], normed, 0).astype(normed.dtype)

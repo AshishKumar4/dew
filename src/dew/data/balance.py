@@ -1,16 +1,18 @@
-"""A packed read's rows dealt among a step's microbatches by their attention work (`WorkBalance`).
+"""A packed read's rows dealt among a step's row shards by their attention work (`WorkBalance`).
 
 Rows packed to one length hold one row's matmul work each, and attention work that grows with the square of
 each document's length: a row of one long document holds many times a row of many short ones. Every data
 parallel rank runs a step's microbatches together, so a rank whose rows hold the long documents holds the
-others at each microbatch's collectives. Over a window of `steps` steps' rows, the rows are ranked by their
-work (`row_work`) and cut into strata a microbatch's rows each; each step takes one stratum a microbatch,
-opposite strata paired across its microbatches, so every rank's rows in a microbatch are of one stratum, and
-each row goes to the place its microbatch reads it from (`dew.training.compiler.loop_passes`: a share's
-row `r * split + m` is microbatch `m`'s). A window is read whole before its first row is given, the next
-read a row for each row given, and its position saved, as a window shuffle's (`dew.data.ordering.Windowed`):
-where its parent stood at its start, the window's count and the rows given of it, so a resume reads the
-window again and gives on from where it stood."""
+others at each microbatch's collectives. A device's microbatch `m` of a step run in `split` is every row of
+the device's own whose place among them is `m` modulo `split` (`dew.training.distributed.microbatch`), so
+where the rows at each place hold like work on every device, every microbatch does, whatever the split.
+Over a window of `steps` steps' rows, ranked by their work (`row_work`), each step takes one row of each
+`steps` of like rank, so the window's steps hold like work; each step's rows, ranked again, are cut into
+strata of one row a row shard (`DataPartition.row_multiple` of each share), the lightest at each device's
+first place, each stratum's rows dealt among the shards by the window's draw. A window is read whole
+before its first row is given, the next read a row for each row given, and its position saved, as a window
+shuffle's (`dew.data.ordering.Windowed`): where its parent stood at its start, the window's count and the
+rows given of it, so a resume reads the window again and gives on from where it stood."""
 
 from __future__ import annotations
 
@@ -40,14 +42,6 @@ def work_field(balance: WorkBalance, pipeline: Pipeline) -> str:
     return TOKEN_FIELDS[0]
 
 
-def dealt(rows: int, balance: WorkBalance | None) -> int:
-    """`rows`, a share's rows a step, which a balance deals evenly among its microbatches."""
-    if balance is not None and rows % balance.split:
-        raise ValueError(f"a balance deals a share's {rows} rows a step among {balance.split} microbatches "
-                         "evenly; give a batch whose share splits so")
-    return rows
-
-
 def row_work(row: Batch, field: str) -> int:
     """`row`'s attention work: the sum of its documents' squared lengths in real tokens along `field`, read
     through its token layout as the decoder reads it (`dew.batch.token_layout`: the row's `Coordinates`, a
@@ -63,34 +57,35 @@ def row_work(row: Batch, field: str) -> int:
     return int(lengths @ lengths)
 
 
-def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *,
-                   shares: int = 1) -> list[int]:
+def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, window: int, *, shares: int = 1,
+                   shards: int = 1) -> list[int]:
     """The places of a window's rows (each of `works`) in the order they are given: each step's `batch`
-    rows (over `shares` shares, each taking every `shares`-th) dealt among the step's `balance.split`
-    microbatches, a stratum of like work a microbatch, alike on every share. The window's `window`th draw
-    (by `balance.seed`) orders its steps and each step's microbatches; its rows past its last whole step
-    keep their order."""
-    split = balance.split
-    micro = batch // split
+    rows over `shares` shares (each taking every `shares`-th) and `shards` row shards a share (each taking
+    its consecutive rows), at each place on a row shard a stratum of like work, alike on every shard. The
+    window's steps take one row of each `balance.steps` of like rank, so every step's work is alike and
+    each step holds one set of rows at any count of shares or shards; the window's `window`th draw (by
+    `balance.seed`) orders its steps and deals each stratum's rows among the shards. Its rows past its last
+    whole step keep their order."""
     steps = len(works) // batch
-    whole = steps * batch
+    whole, spread = steps * batch, shares * shards
     ranked = sorted(range(whole), key=lambda place: (works[place], place))
-    strata = [ranked[at:at + micro] for at in range(0, whole, micro)]
     draws = np.random.default_rng([balance.seed & 0xFFFFFFFF, window])
     order = []
     for step in map(int, draws.permutation(steps)):
-        # A step's microbatch m takes the m-th split of strata at the step's place, odd ones counted from the
-        # far end, so a step pairs light strata with heavy ones and every step's work is alike.
-        taken = [strata[part * steps + (step if part % 2 == 0 else steps - 1 - step)]
-                 for part in range(split)]
-        taken = [taken[slot] for slot in map(int, draws.permutation(split))]
-        # The step's rows by place: a share's row r is microbatch r % split's; across shares, the global row
-        # g is share g % shares's row g // shares.
+        # Each `steps` rows of like rank give the step one, odd ones counted from the far end, so a step
+        # pairs light rows with heavy ones and every step's work is alike: its rows, by rank.
+        held = [ranked[at + (step if at // steps % 2 == 0 else steps - 1 - step)]
+                for at in range(0, whole, steps)]
+        # A stratum of `spread` like rows at each place on a shard, dealt among the shards by the draw; the
+        # step's row of share `share`'s row shard `shard` at place `at` is its share's row
+        # `shard * places + at`, the step's row `(shard * places + at) * shares + share`.
+        places = batch // spread
         dealt = [0] * batch
-        for part, stratum in enumerate(taken):
-            for rank, place in enumerate(stratum):
-                local, share = divmod(rank, shares)
-                dealt[(local * split + part) * shares + share] = place
+        for at in range(places):
+            stratum = held[at * spread:(at + 1) * spread]
+            for slot, place in zip(map(int, draws.permutation(spread)), stratum, strict=True):
+                shard, share = divmod(slot, shares)
+                dealt[(shard * places + at) * shares + share] = place
         order.extend(dealt)
     return order + list(range(whole, len(works)))
 
@@ -99,12 +94,14 @@ def balanced_order(works: Sequence[int], batch: int, balance: WorkBalance, windo
 class Balanced(WindowOrder):
     """A balance's window order (`dew.data.ordering.WindowOrder`): each window of `balance.steps` steps of
     `batch` rows given in its balanced order (`balanced_order`), each row's work read along `field`, over
-    `shares` shares; it reads its windows whole, as it orders them by what their rows hold."""
+    `shares` shares of `shards` row shards each; it reads its windows whole, as it orders them by what their
+    rows hold."""
 
     balance: WorkBalance
     batch: int
     field: str
     shares: int = 1
+    shards: int = 1
     size: int = dataclasses.field(init=False)
     name: ClassVar[str] = "WorkBalancedDatasetIterator"
 
@@ -113,20 +110,21 @@ class Balanced(WindowOrder):
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         works = [row_work(row, self.field) for row in records]
-        return [records[place]
-                for place in balanced_order(works, self.batch, self.balance, window, shares=self.shares)]
+        return [records[place] for place in balanced_order(works, self.batch, self.balance, window,
+                                                            shares=self.shares, shards=self.shards)]
 
 
 class WorkBalanced(pygrain.IterDataset[Batch]):
     """A stream of a share's rows, each window of `balance.steps` steps of `batch` rows given in its balanced
-    order (`Balanced`), each row's work read along `field`; over `shares` shares where the stream is the
-    whole read's (an elastic read's, each share keeping every `shares`-th row). Its windows are read and its
-    position saved as a window shuffle's (`dew.data.ordering.Windowed`)."""
+    order (`Balanced`) over the share's `shards` row shards, each row's work read along `field`; over
+    `shares` shares where the stream is the whole read's (an elastic read's, each share keeping every
+    `shares`-th row). Its windows are read and its position saved as a window shuffle's
+    (`dew.data.ordering.Windowed`)."""
 
     def __init__(self, parent: pygrain.IterDataset[Batch], balance: WorkBalance, batch: int, field: str, *,
-                 shares: int = 1):
+                 shares: int = 1, shards: int = 1):
         super().__init__(parent)
-        self._rows, self._order = parent, Balanced(balance, batch, field, shares)
+        self._rows, self._order = parent, Balanced(balance, batch, field, shares, shards)
 
     def __iter__(self) -> Windowed:
         return Windowed(self._rows.__iter__(), self._order)
@@ -134,17 +132,18 @@ class WorkBalanced(pygrain.IterDataset[Batch]):
 
 class WorkBalancedRows[Item](IndexedRows[Item]):
     """A global order's `given` items, each block of `balance.steps` steps of `batch` rows (over `shares`
-    shares, each cutting every `shares`-th) given in the balanced order of the `rows` at their places
-    (`balanced_order`), each row's work read along `field`: the order's rows themselves, or a twin of their
-    draws a phase continuing a corpus reads (`dew.data.compile._drawn_order`). A block's order is made as an
-    item of it is first asked and kept while its items are asked, so no read holds more than one block's.
-    Each step's rows are one set at any count of shares, so a run resumed at another count trains them."""
+    shares, each cutting every `shares`-th, of `shards` row shards each) given in the balanced order of the
+    `rows` at their places (`balanced_order`), each row's work read along `field`: the order's rows
+    themselves, or a twin of their draws a phase continuing a corpus reads (`dew.data.compile._drawn_order`).
+    A block's order is made as an item of it is first asked and kept while its items are asked, so no read
+    holds more than one block's. Each step's rows are one set at any count of shares or shards, so a run
+    resumed at another count trains them."""
 
     def __init__(self, given: pygrain.MapDataset, rows: pygrain.MapDataset, balance: WorkBalance, batch: int,
-                 field: str, *, shares: int = 1):
+                 field: str, *, shares: int = 1, shards: int = 1):
         super().__init__(given)
         self._given, self._rows, self._balance, self._batch = given, rows, balance, batch
-        self._field, self._shares = field, shares
+        self._field, self._shares, self._shards = field, shares, shards
         self._size = balance.steps * batch
         self._block: tuple[int, list[int]] | None = None
 
@@ -158,5 +157,6 @@ class WorkBalancedRows[Item](IndexedRows[Item]):
             held = range(start, min(start + self._size, len(self._rows)))
             # A row the read drops (None) holds no work.
             works = [0 if (row := self._rows[at]) is None else row_work(row, self._field) for at in held]
-            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares)
+            self._block = block, balanced_order(works, self._batch, self._balance, block, shares=self._shares,
+                                                shards=self._shards)
         return self._given[block * self._size + self._block[1][place]]

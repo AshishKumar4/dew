@@ -213,7 +213,7 @@ class _Shared:
     definitions: dict[jax_core.Jaxpr, frozenset] = dataclasses.field(default_factory=dict)  # `defined`'s
     fencing: dict[jax_core.Jaxpr, bool] = dataclasses.field(default_factory=dict)  # `scan_counts.fences`'s
     touched: set[int] = dataclasses.field(default_factory=set)
-    numbering: "_Numbering" = dataclasses.field(default_factory=lambda: _Numbering())
+    numbering: provenance.Numbering = dataclasses.field(default_factory=provenance.Numbering)
     """Its static values' numbers (`_Counting.number`), every count of it numbering alike."""
 
     def defined(self, jaxpr: jax_core.Jaxpr) -> frozenset:
@@ -230,52 +230,6 @@ class _Shared:
                 equation.primitive, [v.aval for v in equation.invars], [v.aval for v in equation.outvars],
                 equation.params, self.target, forms=self.forms)
         return work
-
-
-class _Numbering:
-    """The value numbers of a body's static values (`_Counting.number`), interned: each a small integer from
-    1, a key of integers and its operation's own data alone (`operation`: an operation, its parameters, its
-    operands' numbers), so a key is shallow however deep the value it numbers; which numbers are constants
-    (of literals alone), whose work the compile folds."""
-
-    def __init__(self) -> None:
-        self.ids: dict[Hashable, int] = {}
-        self.constants: set[int] = set()
-        self.parameters: dict[jax_core.JaxprEqn, Hashable] = {}
-        self.literals: dict[int, tuple] = {}
-
-    def of(self, key: Hashable, *, constant: bool) -> int:
-        """`key`'s number, a new one the first time it is asked for."""
-        if (number := self.ids.get(key)) is None:
-            number = self.ids[key] = len(self.ids) + 1
-            if constant:
-                self.constants.add(number)
-        return number
-
-    def literal(self, atom: jax_core.Literal) -> tuple:
-        """A literal's concrete value and number. The shared lifetime plans hold each owning
-        Jaxpr while its loops and roles revisit the same unhashable literal objects."""
-        if (found := self.literals.get(id(atom))) is None:
-            held = np.asarray(atom.val)
-            number = self.of(("literal", str(held.dtype), held.shape, held.tobytes()), constant=True)
-            found = self.literals[id(atom)] = (atom.val if held.ndim else held[()], number)
-        return found
-
-    def fresh(self) -> int:
-        """A number of its own: a static value its binder names none of (`_Counting.mark`)."""
-        return self.of(("bound", len(self.ids)), constant=False)
-
-    def operation(self, equation, given: Sequence["Number"]) -> int:
-        """A static equation's number: its primitive, its parameters' structural key (`terms.parameter_key`)
-        and its operands' numbers, as the compile's CSE keys it; a constant where its operands are, which
-        the compile folds."""
-        # The algebra reads this module's counts as it is imported (`expanded`).
-        from dew.algebra import terms
-
-        constant = bool(given) and all(number in self.constants for number in given)
-        if equation not in self.parameters:
-            self.parameters[equation] = terms.parameter_key(dict(equation.params))
-        return self.of((equation.primitive, self.parameters[equation], tuple(given)), constant=constant)
 
 
 _ISSUED = object()
@@ -545,8 +499,8 @@ def _past(work: Work, base: Work) -> Work:
 
 
 Number = int | bool
-"""A value's number where the program's constants alone decide it (`_Numbering`, `_Counting.number`), else
-False; True a binder's static value it names no number of (`_Counting.mark`)."""
+"""A value's number where the program's constants alone decide it (`provenance.Numbering`,
+`_Counting.number`), else False; True a binder's static value it names no number of (`_Counting.mark`)."""
 
 
 class _Live(NamedTuple):
@@ -1019,8 +973,10 @@ class _Counting:
         if operation is None:
             return [False] * count
         numbering = self.shared.numbering
-        return [numbering.of((operation, index), constant=operation in numbering.constants)
-                for index in range(count)]
+        outputs = [numbering.of((operation, index), constant=operation in numbering.constants)
+                   for index in range(count)]
+        numbering.varying.update(dict.fromkeys(outputs, numbering.varying.get(operation)))
+        return outputs
 
     def number(self, atom) -> Number:
         """`atom`'s value number where the program's constants alone decide it (`_static`): a literal's its
@@ -1093,6 +1049,8 @@ class _Counting:
         place (`_placed`), a platform's branch, a divisibility hint's operand, and a known choice among known
         values."""
         primitive, params = equation.primitive, equation.params
+        if primitive not in _HELD:
+            return None
         if primitive is lax.axis_index_p:
             return [self.place(params["axis_name"])]
         if primitive is lax.convert_element_type_p and values[0] is _ISSUED:
@@ -1135,9 +1093,10 @@ class _Counting:
         if (held := self.held_values(equation, values)) is not None:
             return held
         if operation is not None:
-            # Literal expressions fold away. Other static arithmetic is charged once outside the loop.
+            # Literal expressions fold away. Other static arithmetic is charged once outside the loop, a
+            # thread's distinct values alone (`distinct`).
             if primitive in _ARITHMETIC and operation not in self.shared.numbering.constants:
-                self.hoist(self.shared.price(equation), operation)
+                self.hoist(self.distinct(equation, operation), operation)
             return unknown
         if primitive in _ARITHMETIC:
             self.add(self.computed(equation))
@@ -1667,6 +1626,18 @@ class _Counting:
         return self.run(inner, values, constants, given, [True] * len(constants),
                         used=used if len(used) == len(inner.outvars) else None)
 
+    def distinct(self, equation, number: int) -> Work:
+        """A static equation's work as its compile issues it, each value a thread holds once: its distinct
+        indices along the dimensions the value varies along (`provenance.varying`, `thread_extents`), a row
+        index's shift in an mma.sync accumulator's `[64, 64]` two a thread, not 32; whole where unknown."""
+        work, varying = self.shared.price(equation), self.shared.numbering.varying.get(number)
+        out = equation.outvars[0]
+        if varying is None or (extents := provenance.thread_extents(self.scope.get(out),
+                                                                     tuple(out.aval.shape))) is None:
+            return work
+        held, distinct = math.prod(extents), math.prod(extents[dim] for dim in varying)
+        return work if distinct >= held else repeated(work, distinct / held)
+
     def hoist(self, work: Work, number: int) -> None:
         """Static work (of the program's constants alone) at the equation being counted: inside a loop, its
         site's once (`hoisted`; the compiler hoists it out of every loop, however often any trip or arm
@@ -1847,6 +1818,12 @@ def _placed(primitive, values: list):
         return dataclasses.replace(place, plus=place.plus + 1)
     return place.compared(primitive, other) if place is values[0] else None
 
+
+_HELD = frozenset({lax.axis_index_p, control_flow.platform_index_p, pallas.multiple_of_p, lax.select_n_p,
+                   *programs.SCALAR_FOLDED})
+"""The primitives whose outputs a count may hold (`_Counting.held_values`): a place, a platform's branch, a
+divisibility hint, a choice, and the scalar folds (`programs.SCALAR_FOLDED`: a conversion, a negation and
+the operations a step's place reads, `_placed`, among them); any other's it holds none of."""
 
 _MARKS = (derivative_kinds.Rare, derivative_kinds.WalkStep, derivative_kinds.Streamed,
           derivative_kinds.TileVisit, derivative_kinds.Issued, derivative_kinds.Taken)

@@ -181,6 +181,58 @@ def test_one_trainer_step_moves_the_adapter_and_nothing_else(decoder, loaded, re
 
 
 @attending("reference")
+@pytest.mark.mesh(devices=8)
+@pytest.mark.parametrize("stack_scan", ["scanned"], indirect=True)
+def test_an_adapted_decoders_step_prices_its_kernels_whatever_its_branches_drop(decoder, loaded, reference,
+                                                                                stack_scan):
+    """A loaded adapter's training step, the decoder's stack scanned and its weights and rows split over eight
+    devices, under no dropout of its branches and under some: every projection's call inside the step reads
+    one portable price context (`options.price_context`), the same under both, while each step reads its own
+    dropout (`dropout.adapter_dropout`, held in the trace's key alone: `_cache.outside_pricing`), and every
+    factor takes a nonzero gradient. The branches' dropout, set on every adapted call, was no price's, so no
+    adapted model's kernel lowering or price was kept or reused across processes (row 17066)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.dropout import adapter_dropout
+    from dew.nn.kernels import options
+    from dew.nn.sharding import placing
+
+    tokens = np.asarray(reference["input_ids"])
+    mesh = MeshSpec(fsdp=8).build()
+    whole = NamedSharding(mesh, P())
+    batch = jax.device_put({"text": jnp.asarray(tokens[np.arange(8) % len(tokens)])}, whole)
+    step = Step(jnp.int32(0), jax.random.key(1), None)
+
+    def stepped(dropout: float) -> list:
+        adapter = _rebound(loaded, decoder.model, dropout=dropout)
+        variables = jax.device_put(adapter.variables, whole)
+        objective = LMObjective(adapter.model, tokens.shape[1] - 1, variables=variables, ema_decay=None)
+        rest = {name: tree for name, tree in variables.items() if name != "params"}
+        seen = []
+
+        def watched(call, args, kwargs, context):
+            if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
+                seen.append((options.price_context(), adapter_dropout()))
+            return call(*args, **kwargs)
+
+        def loss(params):
+            return objective.scalar_loss({**rest, "params": params}, batch, step)[0]
+
+        with (jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+              nn.intercept_methods(watched)):
+            gradients = jax.jit(jax.grad(loss))(variables["params"])
+        assert all(np.any(np.asarray(leaf)) for leaf in jax.tree.leaves(gradients)), dropout
+        return seen
+
+    none, some = stepped(0.0), stepped(0.1)
+    contexts = [context for context, _ in none + some]
+    assert contexts and contexts[0] is not None, contexts[:1]
+    assert all(each == contexts[0] for each in contexts), len(contexts)
+    assert {rate for _, rate in none} == {0.0} and {rate for _, rate in some} == {0.1}, (none[:1], some[:1])
+
+
+@attending("reference")
 def test_a_source_fine_tunes_through_its_own_adapted_bundle(decoder, reference, tmp_path):
     """`source.adapt(LoRA(...))` is the source with the adapted model, the
     factors and the adapter beside them. An objective over it trains the

@@ -1,10 +1,12 @@
-"""A packed read's rows dealt among a step's microbatches by their attention work (`dew.data.WorkBalance`)."""
+"""A packed read's rows dealt among a step's row shards by their attention work (`dew.data.WorkBalance`)."""
 
 import collections
 import contextlib
+import functools
 import itertools
 import json
 
+import jax
 import numpy as np
 import pytest
 
@@ -27,13 +29,34 @@ def rows(count: int, lengths=None) -> list[dict]:
             for index, length in enumerate(held)]
 
 
+def assert_dealt(given: list[list[int]], length, steps: int, shards: int = 1) -> None:
+    """`given`, the rows (by index) of each step a share's balanced read gave over `shards` row shards (each
+    its consecutive rows), its windows of `steps` steps whole, of rows whose work grows with
+    `length(index)`: each step takes one row of each `steps` of like rank in its window, and each place on
+    a shard holds a stratum of like work, the step's `shards` rows of that rank (one shard: the step's rows
+    given by rank)."""
+
+    def ranked(held):
+        return sorted(held, key=lambda index: (length(index), index))
+
+    for start in range(0, len(given), steps):
+        window = given[start:start + steps]
+        whole = ranked([index for step in window for index in step])
+        blocks = [set(whole[at:at + steps]) for at in range(0, len(whole), steps)]
+        for step in window:
+            assert all(len(block & set(step)) == 1 for block in blocks), (window, blocks)
+            order, places = ranked(step), len(step) // shards
+            assert all({step[shard * places + at] for shard in range(shards)}
+                       == set(order[at * shards:(at + 1) * shards]) for at in range(places)), (step, shards)
+
+
 @pytest.mark.parametrize("read", ["memory", "streamed"])
 def test_a_balanced_read_resumed_from_any_of_its_saved_states_gives_the_batches_it_would_have(read):
     """A read batched with a balance, saved after any of its batches, inside a balance window or at its end,
     and resumed from that state, gives the batches the uninterrupted read gives after it: a streamed read
     from the window's start, the rows given of it and the window's count (`dew.data.balance`), an indexed
     one from its place in the order."""
-    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3)), read=read, loading=READ)
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(steps=3)), read=read, loading=READ)
     with contextlib.closing(data.train(DataPartition())) as stream:
         whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)]
     for at in range(1, 8):
@@ -65,7 +88,7 @@ def test_a_window_shuffled_balanced_line_read_resumes_from_any_saved_state_as_bo
     lines.write_text("".join(json.dumps({"index": index, "length": (index * 5) % 8 + 1}) + "\n"
                              for index in range(40)))
     chain = Pipeline(Files(str(lines), format="jsonl")).map(Rowed()).shuffle(5, window=6).batch(
-        4, balance=WorkBalance(split=2, steps=2))
+        4, balance=WorkBalance(steps=2))
     data = compile(chain, read="streamed", loading=READ)
     with contextlib.closing(data.train(DataPartition())) as stream:
         whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 12)]
@@ -107,7 +130,7 @@ def earlier(state: bytes) -> bytes:
 def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its_window_cursor():
     """A streamed balanced read saved inside a window as its balance's own iterator saved it (`parent`,
     `window`, `given`, row 17071) resumes into the batches the uninterrupted read gives after it."""
-    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(split=2, steps=3)), read="streamed",
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(steps=3)), read="streamed",
                    loading=READ)
     with contextlib.closing(data.train(DataPartition())) as stream:
         whole = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 9)]
@@ -125,8 +148,6 @@ def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its
 def laid(row: dict) -> dict:
     """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
     (`text_coordinates`, a row of them), its flat segment ids gone."""
-    import jax
-
     from dew.batch import coordinates
 
     segments = np.asarray(row["text_segment_ids"])[None]
@@ -145,7 +166,7 @@ def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
     flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
 
     def read_of(records):
-        chain = Memory(records).batch(4, balance=WorkBalance(split=2, steps=3))
+        chain = Memory(records).batch(4, balance=WorkBalance(steps=3))
         return compile(chain, read=read, loading=READ)
 
     def given(stream, count):
@@ -165,21 +186,40 @@ def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
         assert given(resumed, 5) == orders[1][4:]
 
 
+@pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize("read", ["memory", "streamed"])
-def test_a_balanced_batch_deals_each_steps_rows_among_its_microbatches_by_their_work(read):
-    """A read batched with a balance (`Pipeline.batch(balance=...)`) gives each window of two steps its own
-    rows, each step's two microbatches (its even rows and its odd ones) each of one stratum of the window's
-    work, whether it reads its rows by index or as a stream."""
-    data = compile(Memory(rows(16)).batch(4, balance=WorkBalance(split=2, steps=2)), read=read, loading=READ)
-    with contextlib.closing(data.train(DataPartition())) as stream:
-        steps = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
-    for window in range(2):
-        held = sorted(range(window * 8, window * 8 + 8), key=lambda index: (index % 8, index))
-        stratum = {index: at // 2 for at, index in enumerate(held)}
-        dealt = steps[window * 2:window * 2 + 2]
-        assert sorted(itertools.chain(*dealt)) == list(range(window * 8, window * 8 + 8)), steps
-        assert all(stratum[step[0]] == stratum[step[2]] and stratum[step[1]] == stratum[step[3]]
-                   for step in dealt), steps
+def test_a_balanced_batch_holds_like_work_in_each_microbatch_on_every_device_at_any_split(read):
+    """A read batched with a balance, which names no split, read on a mesh of four row shards as a trainer
+    reads it (its partition the mesh's, `DataPartition.of`), each step placed on the devices as a step
+    takes its batch and cut into microbatches as a step cuts it (`dew.training.distributed.microbatch`):
+    at every split the devices' rows allow, each microbatch holds rows of like work on every device, the
+    same strata of its step's ranked rows; each window's steps hold like work (`assert_dealt`), whether the
+    read reads its rows by index or as a stream."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec
+
+    from dew.mesh import batch_axes
+    from dew.training.distributed import microbatch
+
+    lengths = np.random.default_rng(3).integers(1, 9, 64)
+    mesh = jax.make_mesh((4,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:4])
+    partition = DataPartition.of(mesh)
+    assert (partition.count, partition.row_multiple) == (1, 4), partition
+    data = compile(Memory(rows(64, lengths)).batch(16, balance=WorkBalance(steps=2)), read=read, loading=READ)
+    with contextlib.closing(data.train(partition)) as stream:
+        given = [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
+    assert_dealt(given, lambda index: lengths[index], steps=2, shards=4)
+    sharding = NamedSharding(mesh, PartitionSpec(batch_axes(mesh)))
+    for step in given:
+        ranked = sorted(step, key=lambda index: (lengths[index], index))
+        stratum = {index: at // 4 for at, index in enumerate(ranked)}
+        placed = {"index": jax.make_array_from_process_local_data(sharding, np.asarray(step, np.int32))}
+        for split in (1, 2, 4):
+            # The microbatch over the devices as the step's rows are, each device its block of them.
+            cut = jax.jit(functools.partial(microbatch, split=split), out_shardings={"index": sharding})
+            for part in range(split):
+                shards = cut(placed, part)["index"].addressable_shards
+                held = [sorted(stratum[int(index)] for index in np.asarray(shard.data)) for shard in shards]
+                assert len(held) == 4 and all(each == held[0] for each in held), (step, split, part, held)
 
 
 def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_given():
@@ -189,7 +229,7 @@ def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_g
     lengths = [3, 9, 5, 12, 2, 7, 11, 4, 6, 10, 8, 1, 5, 9, 3, 33]
     documents = [{"id": np.full(length, index + 1, np.int32)} for index, length in enumerate(lengths)]
     chain = Pipeline(Memory(documents)).pack(4, fields=("id",), policy="concat")
-    data = compile(chain.batch(4, balance=WorkBalance(split=2, steps=2)), read="streamed", loading=READ,
+    data = compile(chain.batch(4, balance=WorkBalance(steps=2)), read="streamed", loading=READ,
                    examples=len(lengths))
     delivered, consumed = collections.Counter(), 0
     with contextlib.closing(data.train(DataPartition())) as stream:
@@ -204,11 +244,11 @@ def test_a_balanced_read_bounded_in_examples_counts_each_once_its_every_row_is_g
 
 def test_a_balanced_global_order_holds_each_steps_rows_at_any_count_of_readers():
     """A global order batched with a balance is balanced whole before its readers cut it
-    (`WorkBalancedRows`): each step holds one set of rows whether one reader reads it or two, so a run
-    saved on two readers resumes on one training the steps it would have."""
+    (`WorkBalancedRows`): each step holds one set of rows whether one reader reads it or two, over one row
+    shard each or more, so a run saved on two readers resumes on one training the steps it would have."""
     # Lengths of no order of the rows', so no reader's share ranks its rows as the whole order ranks them.
     lengths = np.random.default_rng(1).integers(1, 9, 32)
-    data = compile(Memory(rows(32, lengths)).batch(4, balance=WorkBalance(split=2, steps=2)), read="indexed",
+    data = compile(Memory(rows(32, lengths)).batch(4, balance=WorkBalance(steps=2)), read="indexed",
                    loading=READ)
 
     def steps(partition: DataPartition) -> list[list[int]]:
@@ -216,8 +256,10 @@ def test_a_balanced_global_order_holds_each_steps_rows_at_any_count_of_readers()
             return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 8)]
 
     whole = [sorted(step) for step in steps(DataPartition())]
-    first, second = steps(DataPartition(0, 2)), steps(DataPartition(1, 2))
-    assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole
+    assert [sorted(step) for step in steps(DataPartition(row_multiple=4))] == whole
+    for shards in (1, 2):
+        first, second = (steps(DataPartition(index, 2, row_multiple=shards)) for index in (0, 1))
+        assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == whole, shards
 
 
 def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
@@ -227,7 +269,7 @@ def test_a_phase_continuing_a_balanced_corpus_trains_each_of_its_rows_once():
     from dew.data.pipeline import Phases
 
     phased = [Pipeline(Memory(rows(64)), name="docs").repeat() for _ in range(2)]
-    data = compile(Pipeline(Phases(tuple(phased), (3, None))).batch(4, balance=WorkBalance(split=2, steps=2)),
+    data = compile(Pipeline(Phases(tuple(phased), (3, None))).batch(4, balance=WorkBalance(steps=2)),
                    read="memory", seed=0, loading=READ)
     with contextlib.closing(data.train(DataPartition())) as stream:
         trained = [index for batch in itertools.islice(stream, 8)
@@ -249,25 +291,98 @@ def texted(row: dict) -> dict:
 
 def test_an_elastic_balanced_read_reads_its_rows_work_past_the_maps_that_make_it():
     """An elastic read whose last steps are maps of each record alone that make the field its balance reads:
-    the maps run before the rows' work is read, each step's two microbatches (its even rows and its odd
-    ones) each one stratum of its window's work, and two readers' rows of a step are the step one reader
-    reads."""
+    the maps run before the rows' work is read, each step's rows dealt by that work (`assert_dealt`), and
+    two readers' rows of a step are the step one reader reads."""
     records = [{"index": np.asarray(index), "length": np.asarray(index % 8 + 1)} for index in range(32)]
     # A filter makes the read one of a stream its readers each read whole (`Pipeline.elastic`); the map after
     # it runs on each reader's own rows unless the balance reads what it makes.
     chain = (Pipeline(Memory(records)).repeat().filter(kept).map(texted)
-             .batch(4, balance=WorkBalance(split=2, steps=2)))
+             .batch(4, balance=WorkBalance(steps=2)))
 
     def steps(partition: DataPartition) -> list[list[int]]:
         with contextlib.closing(compile(chain.elastic(), loading=READ).train(partition)) as stream:
             return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, 4)]
 
     read = steps(DataPartition())
-    for window in range(2):
-        held = sorted(range(window * 8, window * 8 + 8), key=lambda index: (index % 8, index))
-        stratum = {index: at // 2 for at, index in enumerate(held)}
-        assert all(stratum[step[0]] == stratum[step[2]] and stratum[step[1]] == stratum[step[3]]
-                   for step in read[window * 2:window * 2 + 2]), read
+    assert_dealt(read, lambda index: index % 8 + 1, steps=2)
     first, second = steps(DataPartition(0, 2)), steps(DataPartition(1, 2))
     assert [sorted(left + right) for left, right in zip(first, second, strict=True)] == [
         sorted(step) for step in read]
+
+
+def test_a_position_saved_under_another_dealing_is_refused_naming_the_balance_rule():
+    """A balanced read's position saved inside a window by a Dew that dealt its rows by another rule, whose
+    plan named none (the dealing before `WorkBalance.DEALING`: each microbatch's rows a stratum of a split
+    the read was given), is refused by this read naming the rule (`rules.balance`), not resumed into rows
+    its window would now give in another order."""
+    from dew.data.plan import PlanChanged
+
+    data = compile(Memory(rows(40)).batch(4, balance=WorkBalance(steps=3)), read="streamed", loading=READ)
+    with contextlib.closing(data.train(DataPartition())) as saving:
+        assert len(list(itertools.islice(saving, 2))) == 2
+        state = json.loads(saving.get_state())
+    found = []
+
+    def unruled(value):
+        if isinstance(value, dict):
+            rules = value.get("rules")
+            if isinstance(rules, dict) and rules.get("balance") == WorkBalance.DEALING:
+                found.append(rules)
+                value = {**value, "rules": {name: rule for name, rule in rules.items() if name != "balance"}}
+            return {name: unruled(held) for name, held in value.items()}
+        if isinstance(value, list):
+            return [unruled(held) for held in value]
+        return value
+
+    earlier = json.dumps(unruled(state)).encode()
+    assert len(found) == 1, found
+    with contextlib.closing(data.train(DataPartition())) as resumed, pytest.raises(PlanChanged) as refused:
+        resumed.set_state(earlier)
+    assert "rules.balance" in refused.value.differs, refused.value.differs
+
+
+@pytest.mark.parametrize("elastic", [False, True], ids=["global", "elastic"])
+def test_a_ramped_balanced_read_resumes_inside_a_batch_only_over_the_row_shards_that_dealt_it(elastic):
+    """A balanced read ramped from 4 records a step to its batch of 8 (`Ramp`), whose first steps each read
+    half a batch its balance dealt over the reader's row shards: saved inside that batch, it resumes into
+    the rows the uninterrupted read gives over the same row shards, and over others it is refused naming the
+    topology (`topology.balance`), which deal the rest of that batch's rows otherwise; saved at a batch's
+    end, it resumes over other row shards into the rows of the steps the uninterrupted read gives, a step's
+    rows one set over any (`dew.data.ramp.RampedStream`)."""
+    from dew.data.dataset import Ramp
+    from dew.data.plan import PlanChanged
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(5).integers(1, 9, 32)
+    balance = WorkBalance(steps=1)
+    if elastic:
+        records = [{"index": np.asarray(index), "length": np.asarray(length)}
+                   for index, length in enumerate(lengths)]
+        data = compile((Pipeline(Memory(records)).repeat().filter(kept).map(texted).batch(8, balance=balance)
+                        .elastic()), loading=READ)
+    else:
+        data = compile(Memory(rows(32, lengths)).batch(8, balance=balance), read="indexed", loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+    one, two = DataPartition(), DataPartition(row_multiple=2)
+
+    def given(stream, count):
+        return [np.asarray(batch["index"]).tolist() for batch in itertools.islice(stream, count)]
+
+    with contextlib.closing(train(one)) as stream:
+        whole = given(stream, 5)
+    assert [len(step) for step in whole] == [4, 4, 8, 8, 8], whole
+    for at in (1, 2):
+        with contextlib.closing(train(one)) as saving:
+            assert given(saving, at) == whole[:at]
+            state = saving.get_state()
+        with contextlib.closing(train(one)) as resumed:
+            resumed.set_state(state)
+            assert given(resumed, 5 - at) == whole[at:], at
+        with contextlib.closing(train(two)) as other:
+            if at == 1:
+                with pytest.raises(PlanChanged) as refused:
+                    other.set_state(state)
+                assert "topology.balance" in refused.value.differs, refused.value.differs
+            else:
+                other.set_state(state)
+                assert [sorted(step) for step in given(other, 3)] == [sorted(step) for step in whole[2:]]

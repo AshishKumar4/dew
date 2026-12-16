@@ -123,9 +123,20 @@ class QSAIndexer(nn.Module):
 
 
 def _scores(spec, query, mean, first, turn, indexer):
+    """Each query's blocks' scores `[B, S, G]`, its heads' agreements with the blocks' keys summed past their
+    relu, and those agreements `[B, S, heads, G]`."""
     block_keys = turn(indexer.pooled(mean), first)
     agreements = index_agreements(query, block_keys)
-    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5
+    return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * spec.indexer_head_dim ** -0.5, agreements
+
+
+def _sown(indexer, scores, agreements, complete, budget: int) -> None:
+    """The selection the indexer makes, its `budget` of the `complete` blocks by `scores`, sown whole
+    (`mla.sow_selection`), as every indexer sows its own: a caller opening the collection reads how near a
+    tie each query's choice is."""
+    from .mla import sow_selection  # mla reads the attention mixers, which read this module
+
+    sow_selection(indexer, scores, agreements, complete, budget)
 
 
 def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer, *, kept: int) -> KeyBits:
@@ -150,11 +161,12 @@ def qsa_bits(spec: QSA, query, keys, documents, valid, turn, indexer: QSAIndexer
         real = real & jnp.broadcast_to(valid, real.shape)
     windows = document_windows(docs, real, spec.indexer_compress_ratio)
     mean = windows.gathered(keys.astype(jnp.promote_types(keys.dtype, jnp.float32))).mean(axis=2)
-    scores = _scores(spec, query, mean.astype(keys.dtype), windows.sources[..., 0], turn, indexer)
+    scores, agreements = _scores(spec, query, mean.astype(keys.dtype), windows.sources[..., 0], turn, indexer)
     ends = window_runs(windows)[..., 1]
     slots = jnp.arange(length, dtype=jnp.int32)[None, :, None]
     complete = (windows.live[:, None] & (ends[:, None] <= slots + 1)
                 & (windows.document[:, None] == docs[..., None]))
+    _sown(indexer, scores, agreements, complete, spec.blocks)
     chosen = top_k_keys(scores, complete, spec.blocks)
     # The tail starts after the last complete window, even when that window was discarded.
     start = _tail_starts(windows, ends, docs)
@@ -234,10 +246,12 @@ def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer):
         return summed / jnp.maximum(count, 1)[:, None], count, first, last_slot
 
     mean, count, first, last_slot = jax.vmap(pooled)(keys, block, seen)
-    scores = _scores(spec, query, mean.astype(keys.dtype), jnp.minimum(first, total - 1), turn, indexer)
+    scores, agreements = _scores(spec, query, mean.astype(keys.dtype), jnp.minimum(first, total - 1), turn,
+                                 indexer)
     # A block is a candidate for a query that sees its last key, whole.
     complete = (count == ratio)[:, None, :] & jnp.take_along_axis(
         visible, jnp.broadcast_to(jnp.maximum(last_slot, 0)[:, None, :], (batch, length, total)), axis=-1)
+    _sown(indexer, scores, agreements, complete, spec.blocks)
     chosen = top_k_keys(scores, complete, spec.blocks)  # [B, S, G]: whether each query keeps each block
     key_block = jnp.broadcast_to(jnp.minimum(block, total - 1)[:, None, :], (batch, length, total))
     in_complete = jnp.take_along_axis(complete, key_block, axis=-1) & (block < total)[:, None, :]

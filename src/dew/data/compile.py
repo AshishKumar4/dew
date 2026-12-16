@@ -1810,7 +1810,7 @@ def _training_reader(
         opened = GlobalStream(
             functools.partial(build.batches, pipeline, partition),
             build.batch,
-            plan,
+            named,
             build.loading,
             resume=resume,
             endless=build.lowering.endless,
@@ -1834,8 +1834,10 @@ def _training_plan(
 ) -> Plan:
     """The plan a training read of `partition` names (`Identified.identity`), refused as that read would be
     where its share cannot read it: the order's, read in a global order; else with its build's rules and
-    its share's topology, which its positions name. Read as its reader is made (`_training_reader`) and
-    before, where no reader is made (`_training_stated`)."""
+    its share's topology, which its positions name. A balanced read's states the shares and row shards its
+    balance dealt each step over (`balance`), which a position inside a step resumes on alone
+    (`dew.data.ramp.RampedStream`). Read as its reader is made (`_training_reader`) and before, where no
+    reader is made (`_training_stated`)."""
     partition.rows(build.batch)
     if plan.volatile and partition.readers > 1:
         raise ValueError("volatile pipeline requires one reader per share until its bytes are persisted")
@@ -1856,14 +1858,18 @@ def _training_plan(
                          "read differently in each; persist its bytes first (`Pipeline.cache`), or read it "
                          "with Loading(workers=0)")
     _one_shape(host, partition)
+    # The topology a balance deals a step's rows over (`dew.data.balance.balanced_order`), the same at a
+    # step's end on any (its rows one set) and another inside it.
+    dealt = {"balance": [partition.count, partition.row_multiple]} if "balance" in plan.rules else {}
     if build.global_order:
-        return plan
+        return dataclasses.replace(plan, topology=dealt)
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
     # holds (`GRAIN`).
     return dataclasses.replace(
         plan, rules={**build.rules(pipeline), "grain": GRAIN},
         # An elastic read's order is one reader's at any count, its position every reader's.
-        topology={"elastic": True} if build.elastic else {
+        topology={"elastic": True, **dealt} if build.elastic else {
+            **dealt,
             "shares": partition.count,
             "share": partition.index,
             # A read in its inputs' order in any count of workers (`_Build.in_order`) names none.

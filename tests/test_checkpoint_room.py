@@ -18,6 +18,7 @@ from process_support import run_pool
 from recording import RecordingTracker
 from room_support import Quota, Quoted, Stated, nospace, quota, scheduled, wrapped
 
+from dew.checkpoints import Checkpoints
 from dew.checkpoints._room import MARGIN, need
 from dew.data.dataset import Loader
 from dew.telemetry.records import CheckpointSkipped
@@ -153,6 +154,43 @@ def test_a_save_failing_at_its_frozen_base_is_sized_by_all_it_had_still_to_write
     (skip,) = [record for _, record in tracker.artifacts if isinstance(record, CheckpointSkipped)]
     assert (skip.step, checkpoints.refused, checkpoints.committed()) == (1, [1], [2])
     assert skip.needed > base, (skip.needed, base)
+
+
+@pytest.mark.parametrize("failure", [
+    lambda step: PermissionError(errno.EACCES, f"Permission denied writing step {step}"),
+    lambda step: OSError(errno.EROFS, f"Read-only file system writing step {step}"),
+    lambda step: TypeError(f"step {step}'s state holds a leaf no handler serializes")])
+def test_a_save_failing_for_no_want_of_room_on_a_full_disk_ends_the_run_untouched(tmp_path, failure):
+    """A save that fails for a permission, a read-only filesystem or a leaf it cannot serialize, on a disk
+    stating no room at all, is no full disk (`_room.short`: an errno says what failed, and a failure no
+    storage write raises names no room): the run ends with its own error, no step deleted or skipped."""
+    directory = str(tmp_path / "run")
+    checkpoints = Quoted(directory, scheduled({3: 1}), failure, room=Stated(0), keep=10)
+    trainer = Trainer(Regression(), optax.sgd(0.01), key=jax.random.key(0), checkpoints=checkpoints)
+    with pytest.raises((OSError, TypeError)) as raised:
+        trainer.fit(Loader(lambda partition: Counting(), None, None, BATCH), steps=4, checkpoint_every=1)
+    assert type(raised.value) is type(failure(3))
+    assert checkpoints.refused == [3] and checkpoints.skipped == [] and checkpoints.committed() == [1, 2]
+
+
+def test_a_save_its_own_ranking_refuses_on_a_full_disk_raises_and_deletes_nothing(tmp_path):
+    """A save refused before it writes (its ranking's direction turned on a run whose steps ranked the
+    metric the other way, `Checkpoints._ranked`), on a disk stating no room, after it counted its bytes: its
+    `ValueError` is the save's own and no storage write's (`Checkpoints._storage`), so it is raised, no step
+    deleted or skipped, as on any disk."""
+    from dew.checkpoints import Ranking
+
+    checkpoints = Checkpoints(str(tmp_path / "run"), room=Stated(0), keep=10)
+    tree = {"x": np.arange(4.0, dtype=np.float32)}
+
+    def saving(step: int, mode: str):
+        return lambda: checkpoints.save(step, tree, ranking=Ranking("loss", float(step), mode=mode))
+
+    for step in (1, 2):
+        assert checkpoints.written(step, saving(step, "min"), final=False, say=print)
+    with pytest.raises(ValueError):
+        checkpoints.written(3, saving(3, "max"), final=False, say=print)
+    assert checkpoints.skipped == [] and checkpoints.committed() == [1, 2]
 
 
 def test_a_quota_failure_its_filesystem_states_room_for_waits_out_its_backoff(tmp_path):

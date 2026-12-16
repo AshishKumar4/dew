@@ -4,6 +4,7 @@ rung restored. The decoder's methods of these names read them here."""
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING
 
 from dew._records import JSON
@@ -32,9 +33,9 @@ def standing(policy: RematPolicy | None) -> RematPolicy | None:
         return policy
     if policy in RETIRED_RUNGS:
         return RETIRED_RUNGS[policy]
-    if policy.recompute:
+    if not policy.listed:
         return None
-    bases = [rung for rung in DECODER_REMAT if rung is not None and not rung.recompute
+    bases = [rung for rung in DECODER_REMAT if rung is not None and rung.listed
              and set(rung.save) <= set(policy.save) and set(rung.offload) <= set(policy.offload)]
     most = max((len(rung.save) for rung in bases), default=None)
     found = [rung for rung in bases if len(rung.save) == most]
@@ -127,21 +128,24 @@ def restored[D: CausalTransformer](decoder: D, record: JSON) -> D:
     climbed to (`RETIRED_RUNGS`) is restored as itself, so the resumed run computes what the run it continues
     did, and placed where the rung that took its place stands, on either side: a record naming it, or the
     decoder at it as a shape's earlier record left it. A save list a fit's walk kept more names beside is
-    restored as itself, at its base's place (`standing`)."""
+    restored as itself, at its base's place (`standing`), every field it records its own (`remat_record`):
+    one off the ladder (`RematPolicy.spanned_local`) leaves the decoder as it is."""
     def rank(policy: RematPolicy | None) -> int | None:
         stands = standing(policy)
         return None if policy is not None and stands is None else DECODER_REMAT.index(stands)
 
     named = next((rung for rung in (*DECODER_REMAT, *RETIRED_RUNGS) if remat_record(rung) == record), None)
-    # A recorded save list of names this Dew knows, recomputing nothing by name; any other record is off
-    # the ladder, the decoder kept as it is.
+    # A recorded save list of names this Dew knows, recomputing nothing by name, beside the policy's other
+    # fields; any other record is off the ladder, the decoder kept as it is.
     known = {str(residual) for residual in Residual}
+    fields = {field.name for field in dataclasses.fields(RematPolicy)}
     match record:
         case {"save": list(saves), "offload": list(offloads), **rest} if (
-                named is None and not rest.get("recompute")
+                named is None and not rest.get("recompute") and set(rest) <= fields
                 and {str(name) for name in (*saves, *offloads)} <= known):
-            named = RematPolicy(save=tuple(Residual(str(name)) for name in saves),
-                                offload=tuple(Residual(str(name)) for name in offloads))
+            named = dataclasses.replace(RematPolicy(), **rest,
+                                        save=tuple(Residual(str(name)) for name in saves),
+                                        offload=tuple(Residual(str(name)) for name in offloads))
         case _:
             pass
     here, there = rank(decoder.remat), None if named is None and record is not None else rank(named)

@@ -252,8 +252,11 @@ class StagedWriter:
 def stored(parts, views, *, smem, wait: bool = True) -> None:
     """Each of `parts` (a register array or a `StagedWriter`) written whole to its view of `views` through
     the shared buffer `smem`, in turn, a chunk of its columns at a time where `smem` is narrower (`chunked`),
-    the buffer reused once its copy has read it; the last copy waited for unless `wait` is false, when it
-    stays in flight, one store group (`Family.store_wait`)."""
+    the buffer reused once its copy has read it; the last copy's reads of `smem` waited for unless `wait` is
+    false, when it stays in flight, one store group (`Family.store_wait`). Its writes to global memory land
+    on their own: a reader of them within the launch waits for them where it makes them visible
+    (`Family.visible`, `kept`, a partial's exchange), so no wait for them follows every store (on a B200 a
+    full wait's L1 invalidate, `CCTL.IVALL`, took 1.5% to 7% of the recurrence launches' warp stalls)."""
     pieces = [piece for part, view in zip(parts, views, strict=True)
               for piece in ([(part, view)] if isinstance(part, StagedWriter) else chunked(part, view, smem))]
     last = len(pieces) - 1
@@ -264,10 +267,8 @@ def stored(parts, views, *, smem, wait: bool = True) -> None:
             smem[...] = part.astype(smem.dtype)
         plgpu.commit_smem()
         plgpu.copy_smem_to_gmem(smem, view)
-        if index < last:
+        if index < last or wait:
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
-        elif wait:
-            plgpu.wait_smem_to_gmem(0)
 
 
 EXCHANGED_COLUMNS = 32

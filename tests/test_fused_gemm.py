@@ -444,6 +444,89 @@ def test_a_product_quantized_after_its_epilogue_stores_the_quantizes_own_outputs
                         f"fused_gemm {recipe} quantizing epilogue", truth_fn=truth, seeds=8)
 
 
+def test_a_region_reading_its_bf16_rows_widened_multiplies_them_as_one_part():
+    """A region's product of bf16 rows its program widens first (`x.astype(fp32) @ w`, a router's or an
+    attention projection's at the highest precision) reads the rows at their own dtype, the product
+    computing in fp32 (`fused_gemm.Widened`): the rows one bf16 part, none of their all-zero parts split off
+    and stored, its terms the matrix's three, where the widened rows' six took a B300's joined walk through
+    six copies of them. On XLA's launch it is the program's own product, bit for bit (row 17085). Rows an
+    8-bit float widens are no such widening (an 8-bit float's products scaled launches of their own take):
+    the region runs them as its program does, bit for bit, its analysis never asking JAX's lattice, which
+    promotes no 8-bit float implicitly, to promote them."""
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    rng = np.random.default_rng(17085)
+    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
+
+    def region(x, w):
+        return fused_gemm.product(x.astype(jnp.float32), w, out_dtype=jnp.float32,
+                                  precision=jax.lax.Precision.HIGHEST)
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.eval_shape(functools.partial(fused_gemm.fused, region), x, w)
+    rows = [(each.arguments.arguments["tokens"].shape[1], each.arguments.arguments["tokens"].dtype)
+            for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert rows == [(3 * 128, jnp.bfloat16)], rows
+    for rows_dtype in (jnp.bfloat16, jnp.float8_e4m3fn):
+        x = x.astype(rows_dtype)
+        with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+            fused = jax.jit(functools.partial(fused_gemm.fused, region))(x, w)
+        np.testing.assert_array_equal(np.asarray(fused).view(np.uint32),
+                                      np.asarray(jax.jit(region)(x, w)).view(np.uint32))
+
+
+def test_a_routers_widened_rows_through_the_fusion_pass_are_one_part_of_its_product():
+    """A router's capped logits (`x.astype(fp32)` of bf16 rows held in batch and sequence axes, times an fp32
+    matrix at the highest precision, a softcap past it) through the algebra's fusion pass: the region holding
+    the widening as its prologue and the cap as its epilogue is taken, its widening the launch's own stage
+    (`fused_gemm._prologue`'s `Widened`, reported as the prologue's), so each launch reads the rows at their
+    own dtype, one part against the matrix's three. A B300 census's such region went untaken, its prologue
+    unreported, the region without it written with fp32 rows split three ways (58 GB a step, row 17085)."""
+    from dew import algebra
+    from dew.nn.kernels import grouped_matmul, tuning
+
+    def logits(x, w):
+        product = jnp.einsum("bsk,kn->bsn", x.astype(jnp.float32), w, precision=jax.lax.Precision.HIGHEST)
+        return 30.0 * jnp.tanh(product / 30.0)
+
+    shapes = (jax.ShapeDtypeStruct((4, 512, 2048), jnp.bfloat16),
+              jax.ShapeDtypeStruct((2048, 256), jnp.float32))
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+        jax.make_jaxpr(algebra.rewritten(logits, kernels=True))(*shapes)
+    rows = [(each.arguments.arguments["tokens"].shape, each.arguments.arguments["tokens"].dtype)
+            for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert rows == [((2048, 2048), jnp.bfloat16)] * 3, rows
+
+
+def test_a_widening_that_states_its_own_derivative_keeps_it_before_a_regions_product():
+    """A producer whose primal only widens its rows but whose call states its own derivative (a custom JVP
+    scaling its tangent) is the producer's to keep: the region's product differentiates through it as the
+    program does, never reading its base as a plain widening (`fused_gemm.Widened`, row 17085)."""
+    rng = np.random.default_rng(17086)
+    x = jnp.asarray(rng.standard_normal((256, 128)), jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((128, 256)) / 16, jnp.float32)
+
+    @jax.custom_jvp
+    def cast(x):
+        return x.astype(jnp.float32)
+
+    @cast.defjvp
+    def _cast_jvp(primals, tangents):
+        return cast(primals[0]), 2 * tangents[0].astype(jnp.float32)
+
+    def region(x, w):
+        return fused_gemm.product(cast(x), w, out_dtype=jnp.float32, precision=jax.lax.Precision.HIGHEST)
+
+    def summed(program):
+        return jax.jit(jax.grad(lambda x, w: jnp.sum(program(x, w)), argnums=(0, 1)))
+
+    with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
+        fused = summed(functools.partial(fused_gemm.fused, region))(x, w)
+    for got, want in zip(fused, summed(region)(x, w), strict=True):
+        np.testing.assert_array_equal(np.asarray(got, np.float32), np.asarray(want, np.float32))
+
+
 def test_a_quantizing_stage_sums_its_product_as_the_region_declares():
     """A quantizing epilogue's launch sums the product as the region declares it, whatever its stores
     (`gemm`'s `summed_as`, the product's own): an fp32 product above the default precision read only

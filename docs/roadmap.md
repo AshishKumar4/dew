@@ -9,12 +9,12 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Kernels and performance
 
 - GEMM cells at parity: the template the default on every NVIDIA cell. [6318, 12687, 13508, 15380, 1295, 153, 2109, 5363, 5634, 5666, 13557, 13743, 13751]
-- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427, 16586]
-- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14311, 14493, 17056, 17057, 17058, 17059]
+- One recurrence algebra, the template for every form and product, and port retirement. [10525, 13064, 2076, 3426, 3427]
+- Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17056, 17057, 17059]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16511, 16564, 16566]
-- P0 findings. [16706]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16564, 16566, 17126, 17127]
+- P0 findings. [16706, 17085]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
 - Performance measurements. [569, 1378]
@@ -23,8 +23,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Model consumers fused through the template's hooks. [1376, 3422, 14084, 16680, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
-- The full November-December audit's findings, each fixed at its cause. [16597]
-- P1 findings. [16798]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
 - Native TPU GEMM dispatch. [14327, 1560]
 - Exact on every path, every edge and every derivative order. [6267, 2656]
@@ -32,14 +30,14 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Attention stability: check 1 on the accurate form, finiteness on the default, everywhere. [14611, 5327]
 - Recurrent layers on the template's hooks, decode and conv on the toolkit, and entering memory. [14093]
 - kernel-templates.md's attention as built. [14191]
-- P2 findings. [16796]
+- P2 findings. [16796, 17087]
 - Hand the frameworks what they do well: JAX, Flax, XLA, Optax, Orbax, Grain, cuDNN and cuBLAS. [15464]
 - MoE transport, role-aware low precision and observability. [4515]
 - Carried upstream fixes, deleted with their releases. [15044, 15062, 15083]
 
 ## Models and interop
 
-- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 16971, 16972, 16973, 17067]
+- Generalized residual-write loop refinement and continuous endpoint fields across backbones and objectives. [16804, 16805, 17108, 17128]
 - Every recurrence transition and state family. [1300, 1450, 1451, 1452, 1456, 1457, 1459, 1460, 1646]
 - The suite's wall. [5478, 15245, 15248, 15253, 15254]
 - Stacks, scans and looped models. [15351]
@@ -51,7 +49,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Training and parallelism
 
 - Time to first step: the compile path's re-derivations. [5556, 16020]
-- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17062, 17066]
+- Memory Planner Miss-Driven ≤2-Step Search, Fast XLA Sizing & Cold-Compile Elimination. [6593, 8527, 8541, 12300, 16062, 16011, 16107, 16109, 16222, 16230, 16551, 17109]
 - P0 findings. [16816, 16817]
 - 4B Real-Token MFU Breakthrough from Existing Profiles. [11942]
 - Distributed and memory training modes. [6638, 6646, 6698, 156, 873, 1306, 617]

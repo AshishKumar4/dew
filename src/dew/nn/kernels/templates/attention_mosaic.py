@@ -1045,7 +1045,6 @@ class MosaicForward(_Mainloop[Tiles]):
                 return picked[0] if len(picked) == 1 or choose is None else choose(picked)
         return None
 
-
     def _launchable(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                     priced: bool = True) -> Tiles | None:
         """`config` as it launches, its natural rewalk's tiles named (`_relaunched`), where that is legal
@@ -1723,13 +1722,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                       tiles: BackwardTiles, target: targets.GpuTarget) -> bool:
         """Check legality and TMEM fit for a role-placed (`placed.Tcgen05Walked`) backward launch."""
         query = ba.arguments["query"]
-        # Its operands 16-bit of one part (bf16: fp16's weights and cotangents two scaled parts, whose
-        # products no placed walk issues), a fused walk's dQ products a 64- or 128-row tile of its queries
-        # (tcgen05's M).
-        if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.score_kinds
-                or ba.arguments["drop"] is not None or self.per_span > 1 or config.staged_logits
-                or config.shared_keys or tiles.consumers != family.consumers
-                or (config.fused and (not family.holds_keys or tiles.block_q not in (64, 128)))):
+        # Its operands bf16's one part, a fused walk's dQ products a 64- or 128-row tile (tcgen05's M), its
+        # hook's parameters a head's, a query's or a key's, read a part at a time, unfused (as `fuses`).
+        if (jnp.dtype(query.dtype) != jnp.dtype(jnp.bfloat16) or self.accurate or self.per_span > 1
+                or (self.score_kinds and (config.outputs or any(kind in TILED for kind in self.score_kinds)))
+                or ba.arguments["drop"] is not None or config.staged_logits or config.shared_keys
+                or tiles.consumers != family.consumers or (config.fused and (
+                    self.score_kinds or not family.holds_keys or tiles.block_q not in (64, 128)))):
             return False
         held, walked = held_walked(family, tiles)
         if held != family.rows:
@@ -1823,7 +1822,7 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                          and (dq_summed(family, config.consumers)
                               or (config.shared_keys and config.consumers <= family.shared_consumers)))):
             return False
-        if (min(config.block_q, config.block_k) < family.role_rows
+        if (not family.places_on_role and min(config.block_q, config.block_k) < family.role_rows
                 and not _fewer_hooked(self.score_mod, family)):
             return False
         if not (_columns_legal(ba, config, family, dtype)
@@ -1846,11 +1845,9 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         return Template.legal(self, ba, config, target)
 
     def walked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[BackwardTiles, ...]:
-        """The configs whose launches tcgen05's walked placements take for the call (`walked_layouts`,
-        `placed.Tcgen05Walked`), on one CTA and over a pair (`placed.Tcgen05PairedKeys`), each where one fits,
-        which `derived` prices: the fused keys-first launch at the largest fitting query step where one fits;
-        else two launches (dQ queries-first, dK/dV keys-first) in the fewest fitting column shares, a dK/dV
-        launch apart by output before columns (`outputs`). Empty where the device has none or none fits."""
+        """The configs tcgen05's walked placements take for the call (`walked_layouts`), a CTA's and a pair's
+        where one fits, which `derived` prices: the fused keys-first launch at the widest fitting query step,
+        else two at the widest walks their registers hold (`_over_cap`; else the narrowest), fewest shares."""
         query, key = ba.arguments["query"], ba.arguments["key"]
         found = {family.name: family for family in walked_layouts(target.generation, query.dtype)}
         keys, queries = found.get(placed.KEYS.name), found.get(placed.QUERIES.name)
@@ -1886,7 +1883,10 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                        for dq_cols, dkv_cols in column_pairs
                        for apart in ((False, True) if dkv_cols == 1 and placed.passes(dkv) else (False,))
                        for walked in extents for step in steps)
-            return next((config for config in configs if self.takes(ba, config, target)), None)
+            first = next((config for config in configs if self.takes(ba, config, target)), None)
+            taken = [c for c in dkv_launch.narrower(first, extents, steps) if self.takes(ba, c, target)]
+            return next((c for c in taken if not _over_cap(self._launch_models(ba, c, target))),
+                        taken[-1] if taken else first)
 
         return tuple(config for config in (two(dkv) for dkv in launches if dkv is not None)
                      if config is not None)
@@ -2039,7 +2039,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                 return None
             budgeted = bundle_of(config, ba.arguments["query"].dtype, target=target).budgets_registers
             launches = self._launch_models(ba, config, target) if budgeted else ()
-            unpriced = False
             residency = ({dq: max(1, launches[0 if dq else -1][2].most) for dq in (True, False)}
                          if launches else dict.fromkeys((True, False), self.resident(ba, config, target)))
             rates = [cost.rates(target, device=device) for device in (False, True)]
@@ -2047,13 +2046,13 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
                                             target=target).products_overlap else cost.Serial()
                       for dq in (True, False)}
             latency = cost.step_latency(target, device=False)
-            total = 0.0
-            for dq, work, programs, held, warps in found:
-                resident = residency[dq] if held is None else max(1, min(residency[dq], held))
-                total += cost.launch_seconds(work, programs, target, resident=resident,
-                                             warps=warps, serial=serial[dq])
-                unpriced = (unpriced or any(any(cost.units(work, at)[1]) for at in rates)
-                            or bool(cost.spanned(work, latency)[1]))
+            unpriced = any(any(any(cost.units(work, at)[1]) for at in rates) or cost.spanned(work, latency)[1]
+                           for _, work, *_ in found)
+            total = sum(cost.launch_seconds(work, programs, target, warps=warps, serial=serial[dq], resident=(
+                residency[dq] if held is None else max(1, min(residency[dq], held))))
+                for dq, work, programs, held, warps in found)
+            if not self.query_only:
+                total += dkv_launch.summed_heads_seconds(config, self.score_kinds, ba.arguments, target)
         return 2 if _over_cap(launches) else int(unpriced), total
 
     def planned_roles(self, ba: tokamax.BoundArguments, config: BackwardTiles, target: targets.GpuTarget):
@@ -2358,7 +2357,6 @@ class MosaicBackward(_Mainloop[BackwardTiles]):
         # (`assembled.Binary.refused`); the accurate form's launches walk to its models' (`_two_launches`).
         del ba, target
         return True
-
 
     def _family(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> mosaic.Family | None:
         """The family its dQ launch takes: the device's first backward layout whose form takes the call

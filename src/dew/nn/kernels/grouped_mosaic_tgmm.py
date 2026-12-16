@@ -292,7 +292,8 @@ class MosaicTgmm(_Mosaic):
         # The rows' bytes their prologue's side tiles' too (`_rows_bytes`: a parted prologue's ranges).
         itemsizes = (_rows_bytes(ba), ba.arguments['cotangent'].dtype.itemsize)
         step = pricing.step_seconds(tile, target, itemsizes, issued=self._operand_dtype(ba),
-                                    terms=mosaic_gpu.formed_terms(self._formed(ba)))
+                                    terms=mosaic_gpu.formed_terms(self._formed(ba)),
+                                    gathered_dtypes=self._gathered_dtypes(ba), gathered_steps=True)
         rows = walked_rows(ba.arguments['tokens'], ba.arguments.get('gather'), gradient=True)
         groups = ba.arguments['sizes'].shape[0]
         whole_steps = bool(ba.arguments.get('whole_steps'))

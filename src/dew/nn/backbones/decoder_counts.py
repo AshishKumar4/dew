@@ -169,11 +169,10 @@ def _message_flops(decoder: CausalTransformer, lengths, *, trained: bool) -> flo
     loop = decoder.loop
     if loop is None or loop.messages is None:
         return 0.0
-    first, end = loop.span(decoder.num_layers)
-    banked = len(loop.messages.blocks(first, end))
+    banked = loop.messages.slots(*loop.span(decoder.num_layers))
     blocks = decoder.counted_blocks()
     return (loop.steps - 1) * sum(blocks[index].message_flops(lengths, banked, trained=trained)
-                                  for index in range(first, end))
+                                  for index in range(*loop.span(decoder.num_layers)))
 
 
 def _root_flops(decoder: CausalTransformer, lengths, depth_counter) -> float:

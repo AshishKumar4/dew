@@ -10,6 +10,7 @@ them imports another for these."""
 from __future__ import annotations
 
 import dataclasses
+import functools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
@@ -19,6 +20,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import struct, traverse_util
+
+from dew.mesh import inferred_like
 
 if TYPE_CHECKING:
     from dew._records import JSON
@@ -278,6 +281,21 @@ def real_bounds(segments, real, count: int, *, xp=jnp):
     return first, xp.where(first < held.shape[1], end - 1, -1)
 
 
+def _per_token[Out](method: Callable[..., Out]) -> Callable[..., Out]:
+    """A `Forks` method deriving per-token tables `[B, S, ...]` from a call's `segments` `[B, S]`, placed as
+    the segments are where an Explicit axis splits them (`dew.mesh.inferred_like`: a gathered loop's
+    passes), its tables of the row's documents beside them read on the mesh's automatic axes; a host
+    derivation (`xp` NumPy's) as it is."""
+    @functools.wraps(method)
+    def placed(self, segments, *args, **kwargs) -> Out:
+        if kwargs.pop("xp", jnp) is np:
+            return method(self, segments, *args, xp=np, **kwargs)
+        # The forks themselves an argument, so their tables read on the automatic axes too.
+        segments = jnp.asarray(segments, jnp.int32)
+        return inferred_like(method, segments)(self, segments, *args, **kwargs)
+    return placed
+
+
 @struct.dataclass
 class Forks:
     """A row's documents of which some continue another: a forest of shared prefixes. `parents` `[B, D]`
@@ -329,6 +347,7 @@ class Forks:
             return xp.zeros((*parents.shape, 0), np.int32)
         return xp.stack(chain, axis=-1)
 
+    @_per_token
     def trees(self, segments, *, xp=jnp):
         """Each token's tree `[B, S]`, from 1 in the order the trees' roots stand in the row, 0 on padding:
         the root its document's chain of ancestors ends in. A call that reads a context a tree reads each
@@ -368,6 +387,7 @@ class Forks:
             chain.shape[0], -1, 1), axis=1).reshape(chain.shape)
         return xp.sum(xp.where(chain > 0, taken, 0), axis=-1, dtype=np.int32)
 
+    @_per_token
     def positions(self, segments, base=None, valid=None, *, xp=jnp):
         """Each token's place `[B, S]`: `base` `[B]` (0 where None: an uncached call; a cached call's the
         place of the row's next token), its document's ancestors' real tokens (`valid` `[B, S]`, every one
@@ -386,6 +406,7 @@ class Forks:
         places = before + counted - opened + shift
         return xp.where(segments > 0, places, 0).astype(np.int32)
 
+    @_per_token
     def predecessors(self, segments, *, xp=jnp):
         """The slot whose output predicts each token `[B, S]`: the one before it in its document, its
         parent's last for a document's first token, -1 for a root's first token and for padding, which no
@@ -401,6 +422,7 @@ class Forks:
         before = xp.where(opening, xp.where(parent > 0, last, -1), slots - 1)
         return xp.where(segments > 0, before, -1).astype(np.int32)
 
+    @_per_token
     def runs(self, segments, reach=None):
         """Each token's key runs `[B, S, depth + 1, 2]` over the call's own slots
         (`dew.nn.inputs.AttentionMetadata.key_runs`): its ancestors whole, its root's first, then its own

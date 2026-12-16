@@ -370,11 +370,10 @@ class DepthAttention(nn.Module):
         # quantization may own or a caller watches runs as it is (`watched_or_owned`). An anchored site's
         # sources are a tuple of `[B, S, D]` arrays, exactly as many as it reads, its rows' weights `at` and,
         # where it reads them, the loop's `keys` of those sources (`identity_keys`), and those it reads where
-        # not all (`valid`, `anchored_departure`'s).
+        # not all (`valid`, `anchored_departure`'s). Its tables are the launch's last operand, the one whose
+        # reads wait for the cotangent and whose gradients leave with the values' (`derivatives._launched`).
         if self.anchored is not None:
-            operands = (tuple(values), jnp.asarray(at, jnp.float32), self.read_parameters(keys), valid)
-            attended = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps,
-                                         scaled=self.scaled)
+            attended, operands = self._anchored_read(values, at, keys, valid)
         else:
             read = depth_rectified if self.rectified else depth_attended
             operands = (values, (self.scale, self.kernel, *((self.bias,) if self.rectified else ())))
@@ -382,10 +381,43 @@ class DepthAttention(nn.Module):
                                          normalize_values=self.normalize_values, scaled=self.scaled)
         return attended(*operands) if watched_or_owned(self) else _bound_read(attended, operands)
 
+    def shifted(self, state, values, at, keys=None, valid=None) -> AppliedShift:
+        """An anchored site's read (`__call__`) applied to the stream `state` it departs from: the stream it
+        hands on and the shift that stream retained (`AppliedShift`), the departure added inside the read's
+        launch, so no wide copy of the stream leaves it. A call a watch, a provider or a quantization takes
+        (`watched_or_owned`) is the module's own call, which they see, its departure then added apart."""
+        if watched_or_owned(self):
+            return shifted_input(state, self(values, at, keys, valid))
+        return _bound_shift(state, *self._anchored_read(values, at, keys, valid))
+
+    def _anchored_read(self, values, at, keys, valid):
+        """An anchored site's read of its operands and those operands, its tables last."""
+        assert self.anchored is not None, "a mixing site's read moves no stream it departs from"
+        operands = (tuple(values), jnp.asarray(at, jnp.float32), valid, self.read_parameters(keys))
+        read = functools.partial(_anchored, starts=self.anchored, eps=self.norm_eps, scaled=self.scaled)
+        return read, operands
+
 
 def _bound_read(attended, operands):
+    # A launch's last operand is its tables' (`derivatives._launched`): its reverse reads them once their
+    # cotangent has arrived and returns the values' cotangents with their gradients formed.
     return bind(Statement("test_a_bound_launch_holds_every_order", meaning=attended),
                 Realization(attended, launch=True))(*operands)
+
+
+def _bound_shift(state, attended, operands) -> AppliedShift:
+    """`state` shifted by the read `attended` of `operands` (`shifted_input`) as one launch of the read and
+    the shift (`_bound_read`): the launch hands on the stream in its own dtype, never the wide departure."""
+    shifting = functools.partial(_shifted_by, attended)
+    shifted = bind(Statement("test_a_bound_launch_holds_every_order", meaning=shifting),
+                   Realization(shifting, launch=True))(state, *operands)
+    return AppliedShift(shifted, state, at_least_fp32(state.dtype))
+
+
+def _shifted_by(attended, state, *operands):
+    """`state` plus the departure `attended(*operands)`, as its dtype holds it (`shifted_input`)."""
+    departure = attended(*operands)
+    return (state.astype(departure.dtype) + departure).astype(state.dtype)
 
 
 def _layer_rows(parameters, start: int, count: int):
@@ -436,9 +468,10 @@ class ReadBank:
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
-    def departure(self, state, parameters):
+    def read(self, state, parameters):
+        """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
         read = functools.partial(_anchored, starts=self.starts, eps=self.eps, scaled=self.scaled)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, parameters, None))
+        return read, ((*self.sources, state - self.opened), self.weights, None, parameters)
 
 
 @struct.dataclass
@@ -451,7 +484,7 @@ class PassRead:
     the stream past the layer's mixer by its own row `parameters` (`LayerRows.mid`), None where its layer
     reads once."""
 
-    applied: jax.Array
+    applied: AppliedShift
     bank: ReadBank | PeriodReads | None = None
     parameters: Any = None
     differential: bool = struct.field(pytree_node=False, default=False)
@@ -463,14 +496,14 @@ class PassRead:
 
     def stream(self, state):
         """`state`, a stream with the layer's read's shift in it, without the shift."""
-        return unshifted_output(state, self.applied)
+        return self.applied.unshifted(state)
 
     def departure(self, state):
         """The shift moving `state`, the stream past the mixer with the layer's read's shift in it, to the
         stream plus the feed-forward's read's departure: the read taken at the stream itself (its partial
         offset the mixer's update among it), less the layer's read's shift."""
         assert self.bank is not None, "a layer whose sublayers read once takes no feed-forward's read"
-        return self.bank.departure(self.stream(state), self.parameters) - self.applied
+        return bank_departure(self.bank, self.stream(state), self.parameters) - self.applied.wide()
 
 
 @struct.dataclass
@@ -583,21 +616,49 @@ class PeriodReads:
     def rows(self, first: int, count: int):
         return _layer_rows(self.parameters, first - self.first, count)
 
-    def departure(self, state, parameters):
+    def read(self, state, parameters):
+        """A layer's read of the stream `state` by its rows `parameters`, and its operands."""
         tables, starts, partial = parameters
         valid = jnp.concatenate([self.valid, jnp.reshape(partial, (1,)).astype(self.valid.dtype)])
         read = functools.partial(_masked, eps=self.eps, scaled=self.scaled)
-        return _bound_read(read, ((*self.sources, state - self.opened), self.weights, tables, starts, valid))
+        return read, ((*self.sources, state - self.opened), self.weights, starts, valid, tables)
 
 
-def shifted_input(state, departure):
-    """Apply a read and return the shift the stream actually retained, including its rounding."""
+def bank_departure(bank: ReadBank | PeriodReads, state, parameters) -> jax.Array:
+    """A run's layer's departure from the stream `state` by its rows `parameters`, one launch of its read."""
+    return _bound_read(*bank.read(state, parameters))
+
+
+def bank_shifted(bank: ReadBank | PeriodReads, state, parameters) -> AppliedShift:
+    """`state` shifted by a run's layer's read by its rows `parameters` (`bank_departure`), the read and the
+    shift one launch (`_bound_shift`)."""
+    return _bound_shift(state, *bank.read(state, parameters))
+
+
+@struct.dataclass
+class AppliedShift:
+    """The shift a read left in the stream it was handed: that stream (`state`) and the stream the read
+    handed on (`shifted`), each in the stream's dtype, so no wide copy of the stream outlives the read; the
+    shift itself (`wide`), their difference in the read's wide `dtype`, formed where it is read."""
+
+    shifted: jax.Array
+    state: jax.Array
+    dtype: Any = struct.field(pytree_node=False)
+
+    def wide(self) -> jax.Array:
+        """The shift the stream retained, its rounding among it."""
+        return self.shifted.astype(self.dtype) - self.state.astype(self.dtype)
+
+    def unshifted(self, out) -> jax.Array:
+        """`out`, the stream past the layer the shifted stream entered, the shift taken back off it, so the
+        stream keeps the layer's own update."""
+        return (out.astype(self.dtype) - self.wide()).astype(out.dtype)
+
+
+def shifted_input(state, departure) -> AppliedShift:
+    """`state` moved by a read's `departure` as its dtype holds it, and the shift it retained."""
     shifted = (state.astype(departure.dtype) + departure).astype(state.dtype)
-    return shifted, shifted.astype(departure.dtype) - state.astype(departure.dtype)
-
-
-def unshifted_output(out, applied):
-    return (out.astype(applied.dtype) - applied).astype(out.dtype)
+    return AppliedShift(shifted, state, departure.dtype)
 
 
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
@@ -656,12 +717,12 @@ def depth_mixed(keys: jax.Array, queries: jax.Array, values: jax.Array, *, scale
     return computed_einsum('bsnq,bsnd->bsqd', weights, values, dtype=compute)
 
 
-def _anchored(values, at, tables, valid, *, starts, eps, scaled):
+def _anchored(values, at, valid, tables, *, starts, eps, scaled):
     """An anchored site's read (`DepthAttention.__call__`) of its operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
 
-def _masked(values, at, tables, starts, valid, *, eps, scaled):
+def _masked(values, at, starts, valid, tables, *, eps, scaled):
     """A sub-block's read in a scan over its pass's sub-blocks (`PeriodReads`) of its padded operands."""
     return anchored_departure(values, starts, at, tables, norm_eps=eps, scaled=scaled, valid=valid)
 
@@ -736,19 +797,22 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     else:
         read = jnp.sum(valid.astype(wide))
         shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
+    adapted = tables.adapter_a is not None and tables.adapter_b is not None
     departed = jnp.zeros(values[0].shape, wide)
+    # The stream the starts weigh, which the adapters read, summed in the same pass over the sources.
+    stream = jnp.zeros(values[0].shape, wide) if adapted else None
     for index, (value, start) in enumerate(zip(values, starts, strict=True)):
-        share = shares[..., index, None]
+        share, held, start = shares[..., index, None], value.astype(wide), jnp.asarray(start, wide)
         if tables.bias is not None:
-            share = share * (jnp.asarray(start, wide)
-                             + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
-        departed = departed + (share - jnp.asarray(start, wide)) * value.astype(wide)
-    if tables.adapter_a is not None and tables.adapter_b is not None:
-        # Interpolate the low-rank maps' results. Multiplying interpolated factors
-        # instead would introduce cross terms between neighbouring rows.
-        stream = sum(jnp.asarray(start, wide) * value.astype(wide)
-                     for value, start in zip(values, starts, strict=True))
-        normalized = residual_rmsnorm(stream, norm_eps)
-        low = jnp.einsum('...d,rdk->...rk', normalized, tables.adapter_a.astype(wide))
-        departed += jnp.einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b.astype(wide))
+            share = share * (start + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
+        departed = departed + (share - start) * held
+        stream = None if stream is None else stream + start * held
+    if stream is not None:
+        # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
+        # cross terms between neighbouring rows. Each product the sources' compute dtype's
+        # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
+        compute = values[0].dtype
+        low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
+                              dtype=compute)
+        departed += computed_einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b, dtype=compute)
     return departed

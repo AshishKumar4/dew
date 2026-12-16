@@ -171,21 +171,18 @@ def early_exits_refused(model: CausalTransformer) -> str | None:
 
 def _messaged_blocks(model: CausalTransformer, messages: CrossPass) -> None:
     """Refuse a loop passing messages (`Loop.messages`) where its blocks' summaries are not one stream's:
-    hyper-connections over its blocks and AltUp carry several, a normed residual makes each sublayer's
-    normed input the stream a merge would leave as it is, and under attention residuals a block's summary
-    is the depth state's partial sum, whole only where the message blocks are the depth blocks. A
+    AltUp carries several copies, which no merge reads one of (hyper-connections' streams summarize by
+    their mean, `residual_summary`), a normed residual makes each sublayer's normed input the stream a merge
+    would leave as it is, and under attention residuals a block's summary is the depth state's partial sum,
+    whole only where the message blocks are the depth blocks. A
     provider's store carries across a pass's message blocks (`looping._passed`, row 12929). The one
     statement of these refusals (row 10858)."""
-    residuals, loop, hc = model.attention_residuals, model.loop, model.hyper_connections
+    residuals, loop = model.attention_residuals, model.loop
     assert loop is not None
-    # Streams over a range of layers apart from the loop's blocks leave its blocks one stream.
-    streamed = hc is not None and (hc.hc_layers is None or any(
-        hc.hc_layers[0] < end and first < hc.hc_layers[1] for first, end in loop.schedule(model.num_layers)))
-    if streamed or model.altup is not None or model.normed_residual:
-        raise ValueError("a loop passing messages summarizes each block by its one residual stream and "
-                         "merges into a sublayer's input, leaving that stream as it is: hyper-connections "
-                         "over its blocks and AltUp carry several, and a normed residual makes the normed "
-                         "input the stream")
+    if model.altup is not None or model.normed_residual:
+        raise ValueError("a loop passing messages summarizes each block by its residual and merges into a "
+                         "sublayer's input, leaving the residual as it is: AltUp carries several copies, and "
+                         "a normed residual makes the normed input the stream")
     if loop.exiting and (refused := early_exits_refused(model)) is not None:
         raise ValueError(refused)
     first, _ = loop.span(model.num_layers)
@@ -246,13 +243,13 @@ def refuse_unbuildable(model: CausalTransformer, kinds: Mapping[str, ResolvedKin
     _kinds(model, kinds)
     _ranged_streams(model)
     messages = None if model.loop is None else model.loop.messages
-    # A residual-read loop norms nothing between its passes: each evaluation starts from the block's input
-    # and the offsets, hyper-connections' streams whole over the whole stack, so every state of the block
-    # holds them (an array, not Single-Pass's carried collapse beside them); a range of layers enters and
-    # leaves them at its ends, which `_plain_between_passes` admits within a phase.
+    # A residual-read loop, and one passing messages, norms nothing between its passes: each evaluation
+    # starts from the block's input (and the offsets), hyper-connections' streams whole over the whole stack,
+    # so every state of the block holds them (an array, not Single-Pass's carried collapse beside them); a
+    # range of layers enters and leaves them at its ends, which `_plain_between_passes` admits within a phase.
     hc = model.hyper_connections
-    streamed = (model.loop is not None and isinstance(model.loop.rule, ResidualReads)
-                and hc is not None and hc.hc_layers is None and not hc.single_pass)
+    looped = model.loop is not None and (isinstance(model.loop.rule, ResidualReads) or messages is not None)
+    streamed = looped and hc is not None and hc.hc_layers is None and not hc.single_pass
     carried = [name for name in ("altup", "hyper_connections", "attention_residuals", "dspark")
                if getattr(model, name) is not None and not _plain_between_passes(model, name)
                # A loop passing messages enters every pass at the block's input, so its passes refill the

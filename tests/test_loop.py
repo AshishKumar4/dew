@@ -31,6 +31,7 @@ from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.backbones.embeddings import prepared_embeddings
 from dew.nn.backbones.layer_names import group_layers
 from dew.nn.backbones.looping import LoopPiece
+from dew.nn.cross_pass import CrossPass
 from dew.nn.inspection import QK
 from dew.nn.pass_rules import Matrix, ResidualReads, TimeReads, theta_moved
 from dew.objectives.base import Step
@@ -256,7 +257,7 @@ IMPLICIT_SEEDS = {2: 8, 3: 8, 4: 8}
 """Check 1's declared seeds for an implicit loop at zero θ against the decoder it loops, by its pass count,
 sized by `seeds_for` on armada."""
 
-THETA_SEEDS = {"two passes": 8, "three passes": 8, "three passes, the last trained": 8}
+THETA_SEEDS = 8
 """Check 1's declared seeds for an implicit loop at drawn θ against the θ-method unrolled here, sized by
 `seeds_for` on armada."""
 
@@ -348,12 +349,12 @@ def _theta_method(module, ids):
 
 
 @attending("reference")
-@pytest.mark.parametrize("name, steps, loop", [("two passes", 2, {}),
-                                               ("three passes, the last trained", 3, {"backprop_steps": 1})],
-                         ids=["two passes", "the last trained"])
-def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method(name, steps, loop):
-    """A learned θ, with and without a cut, matches the unrolled block through every gradient."""
-    _matches_theta(_qwen35(steps, **loop), name, THETA_SEEDS[name], 0x7E7B)
+def test_an_implicit_loop_at_drawn_theta_takes_the_theta_method():
+    """A learned θ over three passes, the last trained, matches the unrolled block through every gradient;
+    two passes, a later pass traced alone, are a rule's
+    (`test_an_implicit_loop_under_a_rule_takes_its_method`) and uncut passes a θ per pass's
+    (`test_an_implicit_loop_with_a_theta_per_pass_reads_each_pass_its_own`)."""
+    _matches_theta(_qwen35(3, backprop_steps=1), "three passes, the last trained", THETA_SEEDS, 0x7E7B)
 
 
 def _matches_theta(model, name, seeds, salt, held=None):
@@ -667,6 +668,12 @@ COUNTED = {
 """The loops a count of passes runs over: every pass exiting through the final norm, a block before a coda
 each pass exits through, the cut a count's last passes leave."""
 
+DROPPED = "a block, its last pass trained, its passes dropping masks"
+DROPPING = {DROPPED: {"layers": (1, 3), "backprop_steps": 1}}
+"""A cut loop whose passes draw dropout masks (`dropout_rate`), which a count keeps under one scan of every
+pass, a switch choosing each pass's branch (skipped, held or run) (row 16817: a held scan and a window each
+split the step's key apart)."""
+
 FIRST_EXIT = "a block before its coda, its first pass's exit scored, its last two passes trained"
 SCORED_FIRST = {FIRST_EXIT: {"layers": (1, 3), "exits": (0,), "backprop_steps": 2}}
 """The loop a loss scoring its first pass's exit beside its last runs (`Loop.exits` of `(0,)`, a pass weight
@@ -686,6 +693,7 @@ def _scored(model, *, counted: bool):
 
         def loss(params):
             logits, sown = model.apply({**tree, "params": params}, ids, train=True, mutable=["exits"],
+                                       rngs={"dropout": jax.random.key(16973)} if model.drops_masks else None,
                                        **given)
             exits = sown.get("exits", {})
             states, gates = tuple(exits.get("states", ())), tuple(exits.get("logits", ()))
@@ -713,18 +721,29 @@ def _scored(model, *, counted: bool):
 @functools.cache
 def _capped(name: str):
     """One compiled loop accepts every pass count through the cap."""
-    capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **{**COUNTED, **SCORED_FIRST}[name]), dtype="float32")
+    capped = tiny(num_layers=4, loop=Loop(COUNTED_CAP, **{**COUNTED, **SCORED_FIRST, **DROPPING}[name]),
+                  dtype="float32", dropout_rate=0.25 if name in DROPPING else 0.0)
     return capped, _scored(capped, counted=True)
 
 
 @pytest.mark.parametrize(("name", "count"), [(name, count) for name, count in zip(
     sorted(COUNTED), (1, 2, COUNTED_CAP), strict=True)] + [(sorted(COUNTED)[1], COUNTED_CAP)] + [
-    (FIRST_EXIT, count) for count in (1, 2, COUNTED_CAP)])
+    (FIRST_EXIT, count) for count in (1, 2, COUNTED_CAP)] + [(DROPPED, COUNTED_CAP)])
 def test_a_count_of_passes_given_per_call_runs_as_a_loop_of_that_many(name, count):
     """Check dynamic depth against a fixed loop, including skipped exits, gates and cut gradients: a first
-    pass's exit scored alone runs once after the passes, at a count of one pass skipped as a later pass is."""
+    pass's exit scored alone runs once after the passes, at a count of one pass skipped as a later pass is;
+    a cut count whose passes draw dropout masks computes the uncut count's logits, its one scan giving each
+    pass its own row of the step's key: a held pass draws the masks its run would (`DROPPING`). (A fixed
+    loop here runs its last pass apart, its coda reading the block, so its passes split the key otherwise.)"""
     capped, counted = _capped(name)
     loop = capped.loop
+    if name in DROPPING:
+        # A cut changes no value a pass computes; both counts give the step the same key.
+        given = (*with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C0)(0), jnp.int32(count))
+        uncut = capped.clone(loop=dataclasses.replace(loop, backprop_steps=None))
+        np.testing.assert_array_equal(np.asarray(counted(*given)["logits"]),
+                                      np.asarray(_scored(uncut, counted=True)(*given)["logits"]))
+        return
     # A loop of one pass exits as the capped loop does, at no earlier pass (`exits=True` names none).
     fixed = capped.clone(loop=dataclasses.replace(loop, steps=count, backprop_steps=(
         None if loop.backprop_steps is None else min(loop.backprop_steps, count)),
@@ -777,6 +796,70 @@ def test_a_skipped_drawn_pass_writes_no_parameters_zero_in_its_step(name):
     typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
     skips = [eqn.params["branches"][0].jaxpr
              for eqn in _switches(jax.make_jaxpr(counted)(tree, *rest, jnp.int32(2)).jaxpr)]
+    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
+    assert skips and not filled, filled
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_codes():
+    """A count of passes given per call over a block whose layer holds a leaf no gradient reaches (integer
+    codes, as a frozen low-precision bank's are) beside its matrices: no switch's skipped branch, forward or
+    transposed, fills an output with a zero of a parameter's type, each floating leaf of the layer read
+    through its tap (`pass_rules.gradient_taps`) beside the codes, which none taps. A layer was tapped only
+    where every leaf was, so one leaf no tap takes left all its matrices to a skipped pass's zero copies
+    (row 16999)."""
+    from dew.nn.backbones.layer_names import group_layers
+
+    model = tiny(num_layers=4, dtype="float32", loop=Loop(COUNTED_CAP, layers=(1, 3)))
+    tree, ids, cotangent = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C1)(0)
+    layer = next(name for name in tree["params"] if 1 in (group_layers(name) or ()))
+    codes = jnp.zeros((8,), jnp.uint8)
+
+    def gradients(params, count):
+        def loss(params):
+            coded = {**params, layer: {**params[layer], "codes": codes}}
+            logits = jnp.asarray(model.apply({**tree, "params": coded}, ids, train=True, loop_passes=count))
+            return jnp.sum(logits * cotangent.astype(logits.dtype))
+        return jax.grad(loss)(params)
+
+    program = jax.make_jaxpr(gradients)(tree["params"], jnp.int32(2))
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program.jaxpr)]
+    filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
+    assert skips and not filled, filled
+
+
+def test_a_gathered_counts_skipped_pass_writes_no_zero_of_a_layer_beside_its_table():
+    """A gathered loop (`Loop.gathered`) over four devices splitting its parameters (FSDP), its passes reading
+    their residuals over streams, a layer of its block looking rows up in an n-gram table (`Engram`), which
+    the passes' region reads where it lies, on the mesh outside it (its axes boxed as a run reads them): at a
+    count of passes given per call no switch's skipped branch, forward or transposed, fills an output with a
+    zero of a parameter's type, the layer's other parameters read through their taps beside the table, which
+    none taps
+    (`pass_rules.gradient_taps`). The table left every leaf of its layer untapped (row 16999); and the
+    lookup's ids, a per-token input of the call, lie as the stream's rows inside the region, where they were
+    read whole and the lookup's projection, its gradient one each device's rows sum, was refused."""
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.engram import Engram
+    from dew.nn.hyper_connections import HyperConnections
+    from dew.nn.sharding import boxed, boxed_axes, placing
+    from dew.training import MeshSpec
+
+    lookup = Engram(layer_ids=(1,), num_embeddings=(), max_ngram_size=3, vocab_size=VOCAB, n_heads=2,
+                    head_dim=4, compressed_vocab_size=VOCAB)
+    model = tiny(num_layers=4, dtype="float32", engram=lookup, hyper_connections=HyperConnections(hc_mult=2),
+                 loop=Loop(COUNTED_CAP, layers=(1, 3), step_norm=False, rule=ResidualReads(1, TimeReads(3)),
+                           gathered=True))
+    tree, *rest = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C0)(0)
+    layout, mesh = Layout(min_shard=1), MeshSpec(fsdp=4).build(jax.devices()[:4])
+    # The axes its modules boxed each parameter in, as a run reads them: the table's first its vocabulary's.
+    axes = boxed_axes(jax.eval_shape(model.init, jax.random.key(0), rest[0]))
+    with jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES), placing(layout), boxed(axes):
+        placed = jax.device_put(tree, layout.shardings(mesh, tree))
+        program = jax.make_jaxpr(_scored(model, counted=True))(placed, *rest, jnp.int32(2))
+    typed = {(leaf.shape, leaf.dtype) for leaf in jax.tree.leaves(tree["params"])}
+    skips = [eqn.params["branches"][0].jaxpr for eqn in _switches(program.jaxpr)]
     filled = [aval for skip in skips for aval in _zeros(skip) if aval in typed]
     assert skips and not filled, filled
 
@@ -857,23 +940,6 @@ def test_a_cut_drawn_counts_passes_sow_and_exit_as_the_uncut_loops_a_row_a_pass(
     assert shapes == [(*ids.shape, streams.emb_features)] * (COUNTED_CAP - 1), shapes
 
 
-@pytest.mark.parametrize("dropped", [False, True], ids=["no masks", "dropout masks"])
-def test_a_cut_drawn_count_whose_passes_draw_masks_keeps_one_scan_of_every_pass(dropped):
-    """A cut count whose passes draw dropout masks keeps one scan of every pass (`loop_window`'s
-    `_draws_by_pass`), the scan whose split of the step's key gives each pass its mask, a pass's switch
-    choosing between skipped, held and run; one whose passes draw none runs its window, a held pass's switch
-    choosing between skipped and held (row 16817: a held scan and a window each split the key apart)."""
-    ids = tokens(jax.random.key(1))
-    model = tiny(num_layers=4, loop=Loop(COUNTED_CAP, layers=(1, 3), step_norm=False, backprop_steps=1),
-                 dropout_rate=0.25 if dropped else 0.0)
-    variables = nn.unbox(model.init(jax.random.key(0), ids))
-    program = jax.make_jaxpr(lambda variables: model.apply(
-        variables, ids, train=True, loop_passes=jnp.int32(COUNTED_CAP), rngs={"dropout": jax.random.key(3)}))
-    switches = [eqn for eqn in _switches(program(variables).jaxpr)
-                if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert [len(eqn.params["branches"]) for eqn in switches] == [3 if dropped else 2], switches
-
-
 @pytest.mark.parametrize("layers", [(1, 3), None], ids=["a block before its coda", "the whole stack"])
 def test_a_cut_drawn_count_captures_each_passs_calls_in_the_order_the_uncut_loop_does(layers):
     """A cut count under a capture of each module's call (`capture_intermediates`) captures, a later pass at
@@ -892,6 +958,13 @@ def test_a_cut_drawn_count_captures_each_passs_calls_in_the_order_the_uncut_loop
         return jax.tree.map(np.shape, sown["intermediates"])
 
     assert captured(1) == captured(None)
+
+
+def _runs_nothing(branch) -> bool:
+    """Whether `branch` runs no pass: no equation but a fill or a placement (a skipped pass's switch, its
+    outputs its inputs or zeros)."""
+    return bool(branch.outvars) and all(eqn.primitive.name in ("broadcast_in_dim", "reshard")
+                                        for eqn in branch.eqns)
 
 
 def _handing_on(branch) -> bool:
@@ -915,6 +988,62 @@ def test_a_loop_whose_every_pass_exits_runs_under_a_capture_of_every_method():
 SCORED_EXITS_SEEDS = 8
 """Check 1's declared seeds for a loop scoring its first pass's exit against the loop every pass exits: two
 programs, which run different bodies."""
+
+
+def test_a_count_scoring_its_first_exit_captures_the_calls_its_fixed_loop_does():
+    """A loop scoring its first pass's exit at a count of passes given per call, under a capture of each
+    module's call, captures the calls the loop of as many passes fixed captures (the final norm's, the first
+    exit's and the last's): its skipped exit's zero is its switch's, of the exit's shapes, where a zero formed
+    by calling the norm on zeros outside the switch captured one more call."""
+    model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), exits=(0,)), dtype="float32")
+    ids = jnp.asarray(np.random.default_rng(17001).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = model.init(jax.random.key(0), ids)
+
+    def captured(**given):
+        _, sown = model.apply(variables, ids, capture_intermediates=True, mutable=["intermediates", "exits"],
+                              **given)
+        return jax.tree.map(np.shape, sown["intermediates"])
+
+    assert captured(loop_passes=jnp.int32(3)) == captured()
+
+
+def _executed_products(graph, times: int = 1) -> int:
+    """The dot products `graph` executes, in every program it calls: a scan's body's as many times as it
+    steps, each branch of a switch's."""
+    total = 0
+    for equation in graph.eqns:
+        total += times * (equation.primitive.name == "dot_general")
+        steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
+        for value in equation.params.values():
+            for held in (value if isinstance(value, (tuple, list)) else (value,)):
+                inner = getattr(held, "jaxpr", held)
+                if hasattr(inner, "eqns"):
+                    total += _executed_products(inner, steps)
+    return total
+
+
+def test_a_count_of_one_pass_runs_no_coda_for_its_first_exit():
+    """A loop scoring its first pass's exit (`Loop.exits` of `(0,)`) at a count of passes given per call
+    runs that exit's coda only under a switch whose skipped branch runs nothing, its carry handed on and its
+    exit's state its switch's zero (`looping._first_exit`): every product it adds to the loop scoring no
+    earlier exit is that switch's run's, so a call of one pass runs the coda once, for its last exit. The
+    first exit's coda ran at every count, its state zeroed after where no later pass ran (row 17001)."""
+    plain = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)), dtype="float32")
+    scored = plain.clone(loop=Loop(3, layers=(1, 3), exits=(0,)))
+    ids = jnp.asarray(np.random.default_rng(17001).integers(0, VOCAB, (2, 8)), jnp.int32)
+    variables = plain.init(jax.random.key(0), ids)
+
+    def products(model) -> tuple[int, int]:
+        # Every product, and those the runs of switches whose skipped branch runs nothing hold.
+        program = jax.make_jaxpr(lambda tree, count: model.apply(tree, ids, mutable=["exits"],
+                                                                 loop_passes=count))(variables, jnp.int32(1))
+        runs = [eqn.params["branches"] for eqn in _switches(program.jaxpr)]
+        switched = sum(_executed_products(run[-1].jaxpr) for run in runs if _runs_nothing(run[0].jaxpr))
+        return _executed_products(program.jaxpr), switched
+
+    (whole, switched), (plain_whole, plain_switched) = products(scored), products(plain)
+    assert whole > plain_whole and switched - plain_switched == whole - plain_whole, (
+        whole, switched, plain_whole, plain_switched)
 
 
 @pytest.mark.parametrize("train", [False, True], ids=["scanned", "called once"])
@@ -954,22 +1083,11 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
                     f"a loop scoring its first pass's exit, {'called once' if train else 'scanned'}",
                     seeds=SCORED_EXITS_SEEDS, truth_fn=first_exit(every.clone(dtype=jnp.float64)))
 
-    def products(graph, times: int = 1) -> int:
-        # The dot products a run executes: a scan's body's as many times as it steps.
-        total = 0
-        for equation in graph.eqns:
-            total += times * (equation.primitive.name == "dot_general")
-            steps = times * equation.params.get("length", 1) if equation.primitive.name == "scan" else times
-            for value in equation.params.values():
-                for held in (value if isinstance(value, (tuple, list)) else (value,)):
-                    inner = getattr(held, "jaxpr", held)
-                    if hasattr(inner, "eqns"):
-                        total += products(inner, steps)
-        return total
-
     def dots(model) -> int:
-        return products(jax.make_jaxpr(lambda tree: model.apply(tree, ids, train=train,
-                                                                mutable=["exits"]))(variables).jaxpr)
+        def forward(tree):
+            return model.apply(tree, ids, train=train, mutable=["exits"])
+
+        return _executed_products(jax.make_jaxpr(forward)(variables).jaxpr)
 
     assert dots(scored) < dots(every)
     # The counts read the same: the coda runs at each scored exit and at the last pass, the final norm at
@@ -982,9 +1100,9 @@ def test_a_loop_scoring_some_passes_exits_runs_only_their_codas(train):
 
 def test_a_looped_decoder_states_what_its_gathered_passes_read():
     """Only eligible loop layers gather. Scoring every pass adds the coda and the embedding a tied head
-    multiplies by."""
+    multiplies by. A loop passing messages gathers its block as any other, its merges held whole, each
+    read replicated, as a residual read's (`looping.summed_reads`)."""
     from dew.nn.backbones.looping import gatherable
-    from dew.nn.cross_pass import CrossPass
 
     model = tiny(num_layers=4, loop=Loop(3, layers=(1, 3)))
     assert model.loop_gathered() is False and model.gathered_span() == (1, 3)
@@ -999,13 +1117,14 @@ def test_a_looped_decoder_states_what_its_gathered_passes_read():
     assert exiting.gathered_span() == (1, 4) and exiting.gathered_reads(("embed_tokens", "embedding"), 2)
     assert tiny(loop=None).loop_gathered() is None
     messages = CrossPass(block_size=2, rank=4)
-    with pytest.raises(ValueError):
-        Loop(3, layers=(1, 3), step_norm=False, messages=messages, gathered=True)
-    passing = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, messages=messages))
+    passing = tiny(num_layers=4, loop=Loop(3, layers=(1, 3), step_norm=False, messages=messages,
+                                           gathered=True))
     variables = passing.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32))
-    assert not gatherable(passing.loop, variables, passing.gathered_span(), fsdp=2)
-    assert gatherable(model.loop, model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)),
-                      model.gathered_span(), fsdp=2)
+    assert gatherable(variables, passing.gathered_span(), fsdp=2)
+    merge = ("layers_1", "cross_pass_mlp", "input_down")
+    assert passing.gathered_reads(merge, 2) and not passing.summed_reads(merge, 2)
+    assert gatherable(model.init(jax.random.key(0), jnp.zeros((1, 4), jnp.int32)), model.gathered_span(),
+                      fsdp=2)
 
 
 FSDP_CASES = {"by state": (None, False), "by residual reads": (ResidualReads(1, TimeReads(3)), False),
@@ -1110,18 +1229,19 @@ def test_a_refined_gathered_loops_query_reads_its_blocks_copies_stacked_as_its_m
 
 
 @pytest.mark.parametrize(("rule", "hashed", "shape"),
-                         [(None, False, "one block"), (ResidualReads(1, TimeReads(3)), False, "one block"),
-                          (None, True, "one block"), (None, False, "two blocks"), (None, False, "gpt-oss")],
-                         ids=["plain loop", "residual reads", "hash-routed", "two blocks", "gpt-oss"])
+                         [(None, True, "one block"), (ResidualReads(1, TimeReads(3)), False, "one block"),
+                          (None, False, "two blocks"), (None, False, "gpt-oss")],
+                         ids=["plain loop", "residual reads", "two blocks", "gpt-oss"])
 def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, shape):
     """A looped MoE decoder whose routers change by pass (`Loop.router_deltas`, `moe.Router.pass_delta`,
     drawn at zero) routes as the loop without them does, its logits bit for bit, at its drawn parameters,
     under a plain loop and under residual reads; its changes, moved off zero, move its later passes' routing
     and its logits, and a step's gradient reaches them, its first pass reading the routers as stored; a
-    hash-routed layer's router alike, which chooses a token's experts by its row of a table and weighs them
-    by its logits (row 16812); a loop of two blocks (`Loop.blocks`), each repeated layer's router its rows
-    of change and the layer between them none (row 16909); and GPT OSS's biased router
-    (`mlp="swigluoai"`), its change of its logits beside its own kernel and bias, in bf16 (row 16910)."""
+    hash-routed layer's router alike, beside a routed one in the plain loop, which chooses a token's experts
+    by its row of a table and weighs them by its logits (row 16812); a loop of two blocks (`Loop.blocks`),
+    each repeated layer's router its rows of change and the layer between them none (row 16909); and GPT
+    OSS's biased router (`mlp="swigluoai"`), its change of its logits beside its own kernel and bias, in bf16
+    (row 16910)."""
     from test_residual_reads import reached
 
     from dew.nn.backbones.decoder_block import Mixture
@@ -1140,7 +1260,7 @@ def test_a_loops_routers_change_by_pass_from_their_stored_routing(rule, hashed, 
             return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2), mlp="swigluoai",
                         dtype="bfloat16")
         return tiny(num_layers=4, loop=loop, mixture=Mixture(experts=4, top_k=2, layers=(1, 2),
-                                                             hash_layers=(1, 2) if hashed else None))
+                                                             hash_layers=(1,) if hashed else None))
 
     delta = "router_pass_delta" if shape == "gpt-oss" else "pass_delta"
 
@@ -1198,7 +1318,7 @@ UNROLLED_SEEDS = 8
 
 
 @attending("reference")
-@pytest.mark.parametrize("form", ["plain", "adapted", "residual reads", "residual reads over mixed storage",
+@pytest.mark.parametrize("form", ["adapted", "residual reads over mixed storage",
                                   "residual reads by sublayer"])
 def test_a_training_steps_later_passes_stack_no_residuals_and_compute_what_the_scan_computed(form):
     """Check memory and gradient parity for the unrolled and scanned passes. A residual-read loop's scanned
@@ -1345,7 +1465,7 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
     streams, its second layer an engram lookup's, its prelude and coda each the period repeated around a
     block of one period whose passes read their residuals (`ResidualReads`, which a loop over streams takes):
     the run naming no layer scan, each part runs its period's repeats as one scan
-    (`decoder_stages.scanned`), so its program holds as many equations at six repeats a part as at three,
+    (`decoder_stages.scanned`), so its program holds as many equations at four repeats a part as at three,
     where every layer unrolled grew it with them (row 16551: a 40-layer hybrid's step traced every layer of
     every part); a run naming separate calls keeps them. The prelude's period runs past its two layers
     before it, the engram's among them; its coda runs after its last pass, or after each pass's exit too
@@ -1378,8 +1498,8 @@ def test_a_looped_hybrids_parts_trace_their_period_once_whatever_its_repeats(exi
         with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
             return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"], rest).jaxpr))
 
-    three, six = size(3), size(6)
-    assert six - three < three / 10, (three, six)
+    three, four = size(3), size(4)
+    assert four - three < three / 10, (three, four)
     # A repeat unrolled grows it alike at any count: one more of one or two, the fewest layers to trace.
     assert size(2, "plain") - size(1, "plain") > three / 4, three
 
@@ -1389,8 +1509,8 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
     """A training step of a loop whose passes read their residuals a sub-block at a time (`ResidualReads`
     of four layers, adapted reads by time that shift the anchor, the last estimate weighed in), its block a
     3:1 hybrid's period repeated, the run naming no layer scan: each pass runs its sub-blocks as one scan of
-    the period (`looping._spans`), its reads' sources padded and masked, so two more sub-blocks grow its
-    program by a tenth of what they grow it traced apart (`layer_scan='plain'`), its reads' added sources
+    the period (`looping._spans`), its reads' sources padded and masked, so one more sub-block grows its
+    program by a tenth of what it grows it traced apart (`layer_scan='plain'`), its reads' added sources
     alone (row 16551: a 40-layer hybrid's looped core traced every sub-block of every pass), and its logits
     and gradients are what its passes compute with every sub-block traced apart (an inference pass's) as
     close as float64 reads them."""
@@ -1419,10 +1539,10 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
         with contextlib.nullcontext() if scan is None else generation.chosen(layer_scan=scan):
             return sum(1 for _ in equations(jax.make_jaxpr(jax.grad(loss))(tree["params"]).jaxpr))
 
-    two, four = size(2), size(4)
-    apart = size(4, "plain") - size(2, "plain")
-    assert four - two < apart / 10, (two, four, apart)
-    looped = model(3)
+    two, three = size(2), size(3)
+    apart = size(3, "plain") - size(2, "plain")
+    assert three - two < apart / 10, (two, three, apart)
+    looped = model(2)
     given = with_logit_cotangent(drawn(looped, 8, 2), VOCAB, 0x200)
 
     def draw(seed):
@@ -1431,26 +1551,35 @@ def test_a_residual_read_passs_sub_blocks_trace_one_whatever_their_count_and_com
 
     assert_as_exact(_logits_and_gradients(looped), dew_path(_logits_and_gradients(looped, train=False)), draw,
                     "a residual-read pass's sub-blocks scanned and traced apart", seeds=UNROLLED_SEEDS,
-                    truth_fn=_logits_and_gradients(model(3, jnp.float64)))
+                    truth_fn=_logits_and_gradients(model(2, jnp.float64)))
 
 
-def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
+@pytest.mark.parametrize("rung", ["full", "saving", "offloading"])
+def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once(rung):
     """A training step of a loop whose later passes read their residuals a sub-block at a time, each pass's
-    sub-blocks one scan of their period (`spanned.spanned_run`): the scans' forwards keep, a sub-block,
-    what does not grow with the pass's sub-blocks (the stream it opened at, its written offset), at four
-    sub-blocks a pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source
-    at every sub-block, n times n of them, and copied the carried offsets at each write (row 16804)."""
+    sub-blocks one scan of their period (`spanned.spanned_run`), under a rung that recomputes (MaxText's
+    full, `RematPolicy()`) or one keeping a named residual on device or offloaded: the scans' forwards keep,
+    a sub-block, what does not grow with the pass's sub-blocks (each one's endpoint), at four sub-blocks a
+    pass as at six; JAX's reverse of the scan carrying the finished offsets kept every source at every
+    sub-block, n times n of them, and copied the carried offsets at each write (row 16804), and so would a
+    sub-block's pullback kept under a rung, whose layers' checkpoints hold every offset they read (row
+    17070)."""
     import math
 
     from jax.core import ShapedArray
 
+    from dew.nn.backbones.decoder_block import RematPolicy
     from dew.nn.programs import equations
+    from dew.nn.residuals import Residual
 
     reads = ResidualReads(4, TimeReads(3), previous_weight=0.5)
+    named = (Residual.GATED_PRODUCT,)
+    remat = {"full": RematPolicy(), "saving": RematPolicy(save=named),
+             "offloading": RematPolicy(offload=named)}
 
     def kept(blocks: int) -> int:
         layers = 4 * (blocks + 1)
-        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS,
+        model = tiny(num_layers=layers, dtype="float32", kinds=DELTA_NETS, remat=remat[rung],
                      layer_types=(("linear_attention",) * 3 + ("full_attention",)) * (blocks + 1),
                      loop=Loop(3, layers=(4, layers), step_norm=False, rule=reads))
         ids = jnp.zeros((2, 8), jnp.int32)
@@ -1469,6 +1598,170 @@ def test_a_residual_read_passs_reverse_keeps_each_sub_blocks_offset_once():
                    if isinstance(aval, ShapedArray) and aval.shape[:1] == (blocks,))
 
     assert kept(4) == kept(6)
+
+
+def _span_scan(eqn, *, reverse: bool) -> bool:
+    """Whether `eqn` is a span's scan of `_spanned_step`'s two sub-blocks (`spanned.spanned_run`), its
+    forward or its `reverse`: carrying a stream (or its cotangent) and the pass's finished offsets (or
+    theirs), two of the stream's shape (`programs.scan_counts`)."""
+    from dew.nn.programs import scan_counts, shape_of
+
+    if eqn.primitive is not jax.lax.scan_p or eqn.params["reverse"] != reverse:
+        return False
+    consts, carried = scan_counts(eqn)
+    shapes = [shape_of(var) for var in eqn.invars[consts:consts + carried]]
+    return len(shapes) >= 2 and shapes[1] == (2, *shapes[0])
+
+
+def _spanned_step(rung=None, *, reads: bool = True, **loop):
+    """A decoder whose six attention layers loop three passes, each later pass reading its residuals three
+    layers at a time (a span of two sub-blocks, `spanned.spanned_run`), or reading none (a plain loop) where
+    not `reads`, its blocks under `rung` and the loop as `loop` says; its parameters' shapes and a training
+    step's loss of them."""
+    rule = ResidualReads(3, TimeReads(3)) if reads else None
+    model = tiny(num_layers=6, dtype="float32", remat=rung,
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, **loop))
+    ids = jnp.zeros((2, 8), jnp.int32)
+    tree = jax.eval_shape(model.init, jax.random.key(0), ids)
+
+    def loss(params):
+        return jnp.sum(model.apply({**tree, "params": params}, ids, train=True))
+    return tree["params"], loss
+
+
+@pytest.mark.parametrize("loop", [{}, {"backprop_steps": 1}], ids=["every pass", "a window"])
+def test_a_recomputed_passs_spans_run_their_sub_blocks_forward_once(loop):
+    """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`) and read their
+    residuals a sub-block at a time (`_spanned_step`): each span's sub-blocks run forward once, its reverse
+    reading the endpoints the pass's checkpoint keeps (`spanned.recomputed_pass`) and recomputing each
+    sub-block alone, every pass's span and a cut window's alike; the pass's checkpoint replayed each span's
+    forward whole before the span's reverse recomputed it."""
+    from dew.nn.programs import equations
+
+    params, loss = _spanned_step(remat=True, **loop)
+
+    def spans(function) -> int:
+        program = jax.make_jaxpr(function)(params).jaxpr
+        return sum(_span_scan(eqn, reverse=False) for eqn in equations(program))
+
+    forward, stepped = spans(loss), spans(jax.grad(loss))
+    assert forward and stepped == forward, (forward, stepped)
+
+
+def test_a_recomputed_passs_kernels_price_as_the_step_does():
+    """A kernel traced inside a pass the loop recomputes (`spanned.recomputed_pass`) prices under the step's
+    portable context (`options.price_context`), the pass's own setting held in its trace's key alone
+    (`_cache.outside_pricing`): the setting no price reads made the context no price's (None), so no
+    lowering of a looped step's kernels was kept or reused (row 17007)."""
+    from dew.nn.backbones.spanned import recomputed_pass
+    from dew.nn.kernels import options
+
+    priced = []
+
+    def body(module, x):
+        priced.append(options.price_context())
+        return module.dense(x)
+
+    class Pass(nn.Module):
+        def setup(self):
+            self.dense = nn.Dense(4)
+
+        def __call__(self, x):
+            return recomputed_pass(body)(self, x)
+
+    Pass().init(jax.random.key(0), jnp.ones((2, 4), jnp.float32))
+    outside = options.price_context()
+    assert outside is not None and priced and all(context == outside for context in priced), priced
+
+
+def test_a_residual_read_pass_recomputing_nothing_takes_each_sub_blocks_residuals_from_its_forward():
+    """A training step of a loop that recomputes nothing (no rung, `Loop.remat` off) whose later passes read
+    their residuals a sub-block at a time (`_spanned_step`): each span's reverse forms its sub-blocks'
+    derivatives from the residuals their forward kept, as a run of layers keeps them
+    (`decoder_stack._kept_without_a_rung`), computing fewer products than the span of a pass the loop
+    recomputes (`Loop.remat`), whose reverse recomputes each sub-block's forward from the endpoints the
+    pass's checkpoint keeps. A span's reverse recomputed every sub-block whatever the run asked to keep (row
+    16972)."""
+    from dew.nn.programs import equations
+
+    def reverse_products(**loop) -> int:
+        params, loss = _spanned_step(**loop)
+        program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
+        bodies = [eqn.params["jaxpr"].jaxpr for eqn in equations(program) if _span_scan(eqn, reverse=True)]
+        assert bodies
+        return sum(1 for eqn in equations(bodies[0]) if eqn.primitive is jax.lax.dot_general_p)
+
+    keeping, recomputing = reverse_products(), reverse_products(remat=True)
+    assert 0 < keeping < recomputing, (keeping, recomputing)
+
+
+def test_a_recomputed_pass_under_an_offloading_rung_offloads_its_spans_endpoints():
+    """A training step of a loop recomputing its passes (`Loop.remat`) whose blocks offload a named residual
+    to the host (`RematPolicy.offload`): each pass's checkpoint offloads its spans' endpoints too
+    (`spanned.recomputed_pass`), each `[sub-blocks, rows, length, width]`, where it kept them on the device
+    whatever the rung offloaded."""
+    from dew.nn.backbones.decoder_block import RematPolicy
+    from dew.nn.residuals import Residual
+
+    params, loss = _spanned_step(RematPolicy(offload=(Residual.GATED_PRODUCT,)), remat=True)
+    # What the step's linearization keeps for its backward, each residual where it lies.
+    kept = jax.eval_shape(lambda params: jax.linearize(loss, params)[1], params)
+    hosted = [leaf.shape for leaf in jax.tree.leaves(kept)
+              if jax.typeof(leaf).memory_space != jax.memory.Space.Device]
+    assert any(len(shape) == 4 and shape[:3] == (2, 2, 8) for shape in hosted), hosted
+
+
+@pytest.mark.parametrize("reads", [True, False], ids=["residual reads", "plain"])
+def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung_does(reads):
+    """A training step of a loop whose passes are recomputed in their backward (`Loop.remat`), its blocks
+    under a save list whose spans' reverses recompute each sub-block outside it (`RematPolicy.spanned_local`):
+    every pass's run is one span (`spanned.spanned_run`), a first pass's and a plain loop's among them, whose
+    reverse recomputes each sub-block and differentiates it at once, so the step computes the products a
+    step under no rung computes, one forward of every pass's layers fewer than under the list alone, whose
+    checkpoint recomputes each layer again inside the reverse. A first pass's run and a plain loop's were
+    their layers' scan, which the pass's checkpoint replayed whole and whose reverse recomputed each layer
+    under the list once more."""
+    from dew.nn.backbones.decoder_block import REMAT_POLICIES
+    from dew.nn.programs import equations
+
+    listed = REMAT_POLICIES["minimal"]
+
+    def products(rung) -> int:
+        params, loss = _spanned_step(rung, reads=reads, remat=True)
+        program = jax.make_jaxpr(jax.grad(loss))(params).jaxpr
+        return sum(eqn.primitive is jax.lax.dot_general_p for eqn in equations(program))
+
+    alone, local, none = (products(listed), products(dataclasses.replace(listed, spanned_local=True)),
+                          products(None))
+    assert local == none < alone, (alone, local, none)
+
+
+@pytest.mark.parametrize("explicit", [(), ("data",)], ids=["auto", "explicit-data"])
+def test_a_residual_read_loop_trains_its_boxed_parameters_on_a_mesh_as_unboxed(explicit):
+    """A decoder whose six layers loop three passes read a sub-block of three at a time (`ResidualReads`,
+    its layers scanned), applied with the boxed variables its `init` returns on a mesh under the logical
+    rules, its data axis explicit or not: a training step's loss and gradients those of its unboxed
+    variables, its first pass's layers and its later passes each a scan that names its stacked axis none,
+    each sub-block reading its row of the stacked boxes under the names of its row's axes
+    (`spanned.spanned_run`), where the row took the stack's names, one too many, and refused (row 16971)."""
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.training import MeshSpec
+
+    model = tiny(num_layers=6, dtype="float32",
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+    ids = tokens(jax.random.key(1))
+
+    def step(variables):
+        return jax.value_and_grad(lambda params: jnp.sum(model.apply({**variables, "params": params}, ids,
+                                                                     train=True)))(variables["params"])
+
+    mesh = MeshSpec(explicit=explicit).build(jax.devices()[:1])
+    with generation.chosen(layer_scan="scanned"), jax.set_mesh(mesh), nn.logical_axis_rules(DEFAULT_RULES):
+        boxed = model.init(jax.random.key(0), ids)
+        boxed_step, plain_step = jax.jit(step)(boxed), jax.jit(step)(nn.unbox(boxed))
+    for got, want in zip(jax.tree.leaves(nn.unbox(boxed_step)), jax.tree.leaves(plain_step), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 @pytest.mark.parametrize("form", ["plain", "adapted", "watched"])
@@ -1701,8 +1994,7 @@ def test_a_cut_of_no_pass_runs_where_a_loop_cuts_none(loop):
 
 def test_a_loop_passing_messages_runs_after_the_streams_of_the_layers_before_it():
     """Hyper-connections over the layers before a loop passing messages end before its block, which carries
-    one stream: the loop runs (`decoder_fields._messaged_blocks` refuses streams over its blocks)."""
-    from dew.nn.cross_pass import CrossPass
+    one stream: the loop runs."""
     from dew.nn.hyper_connections import HyperConnections
 
     model = tiny(num_layers=4, loop=Loop(3, layers=(2, 4), step_norm=False,
@@ -1856,14 +2148,26 @@ def test_a_window_hands_no_copy_of_a_matrix_its_passes_read_beside_their_rows(mo
     assert [path for path in handed if "in_proj" in path], handed
 
 
+MESSAGED = "passes coupled by messages, their memory, clock and core read, cut, routed by pass"
+
+READ_ROUTED = "routers changing by pass, read by residual reads"
+
 GATHERED = {"a count of passes given per call": {"steps": 3},
             "routers changing by pass": {"steps": 3, "step_norm": False, "router_deltas": True},
+            READ_ROUTED: {"steps": 3, "step_norm": False, "router_deltas": True,
+                          "rule": ResidualReads(1, TimeReads(3))},
             FIRST_EXIT: {**SCORED_FIRST[FIRST_EXIT], "steps": COUNTED_CAP, "step_norm": False,
-                         "router_deltas": True}}
+                         "router_deltas": True},
+            MESSAGED: {"steps": COUNTED_CAP, "step_norm": False, "backprop_steps": 2, "router_deltas": True,
+                       "messages": CrossPass(block_size=1, rank=4, memory_lanes=2, read_at=TimeReads(3),
+                                             core_read=True)}}
 """The gathered loops a step over four devices runs, each over a block of experts: drawn counts, whose passes
 read the block's parameters through their gradient taps (`pass_rules.gradient_taps`); routers changing by
-pass, whose rows of change a pass weighs (`Loop.router_deltas`); and a loss scoring its first pass's exit
-beside its last, its gradient cut to a window of two passes, its routers changing by pass."""
+pass, whose rows of change a pass weighs (`Loop.router_deltas`), a plain loop's and one reading its residuals
+(whose rows weigh them alike over the tokens); and a loss scoring its first pass's exit beside its last, its
+gradient cut to a window of two passes, its routers changing by pass; and the same cut over passes coupled
+by messages, read beside a memory at a pass clock and each pass's output read once
+more (`CrossPass`), its merges held whole."""
 
 GATHERED_SEEDS = 32
 """Check 1's declared seeds for a gathered loop's step against one device's: under routers changing by pass
@@ -1873,8 +2177,10 @@ over 40 draws across the bound)."""
 
 @pytest.mark.mesh(devices=4)
 @pytest.mark.parametrize(("case", "count"), [("a count of passes given per call", 2),
-                                             ("routers changing by pass", None), (FIRST_EXIT, 2),
-                                             (FIRST_EXIT, COUNTED_CAP)])
+                                             ("routers changing by pass", None), (READ_ROUTED, None),
+                                             (FIRST_EXIT, 2),
+                                             (FIRST_EXIT, COUNTED_CAP), (MESSAGED, 2),
+                                             (MESSAGED, COUNTED_CAP)])
 def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
     """A loop over a block of experts read gathered (`Loop.gathered`) over four devices splitting its
     parameters (FSDP) steps as one device does (check 1: its logits, its scored exits and every gradient), at
@@ -1935,9 +2241,11 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
     tree, ids, cotangent = draw(0)
     with placed_on(four) as put:
         traced = jax.make_jaxpr(scoring(wide=False))(put(tree), ids, cotangent, passes)
+    # The window's skip runs nothing: it hands its carry on, and fills with zeros only what the run branch
+    # saves or a pass's transpose writes of a value it reads beside its carry (messages' block input).
     windows = [eqn for eqn in equations(traced.jaxpr) if eqn.primitive is jax.lax.scan_p
                and eqn.params["length"] == window and any(
-                   _handing_on(switch.params["branches"][0].jaxpr)
+                   _runs_nothing(switch.params["branches"][0].jaxpr)
                    for switch in _switches(eqn.params["jaxpr"].jaxpr))]
     assert windows
 

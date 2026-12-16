@@ -52,8 +52,9 @@ from dew.algebra.shared_derived import (
     shared_component_36,
     shared_component_44,
     shared_component_45,
-    shared_component_53,
+    shared_component_47,
     shared_component_54,
+    shared_component_55,
 )
 
 
@@ -255,7 +256,7 @@ def _selective_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9):
     v14 = _generated.bound(lax.mul_p, v12, x6, out_dtype=None)
     v15 = _generated.bound(lax.mul_p, v11, x9, out_dtype=None)
     v16 = _generated.bound(lax.add_p, v14, v15)
-    v18, v21, v22 = shared_component_53(x1, x5, x6, x3, x2, x4, x8, v11)
+    v18, v21, v22 = shared_component_54(x1, x5, x6, x3, x2, x4, x8, v11)
     return (v13, v16, v18, v21, v22)
 
 
@@ -279,21 +280,9 @@ def _selective_read_0(
         x17, x1, x18, x2, x19, x3, x20, x4, x21, x5, x22, x6, x23, x7, x24, x8)
     v43, v44, v45, v46, v47, v48, v49, v50 = shared_component_44(
         x25, x9, x26, x10, x27, x11, x28, x12, x29, x13, x30, x14, x31, x15, x32, x16)
-    v51 = _generated.bound(lax.add_p, v35, v36)
-    v52 = _generated.bound(lax.add_p, v37, v38)
-    v53 = _generated.bound(lax.add_p, v39, v40)
-    v54 = _generated.bound(lax.add_p, v41, v42)
-    v55 = _generated.bound(lax.add_p, v43, v44)
-    v56 = _generated.bound(lax.add_p, v45, v46)
-    v57 = _generated.bound(lax.add_p, v47, v48)
-    v58 = _generated.bound(lax.add_p, v49, v50)
-    v59 = _generated.bound(lax.add_p, v51, v52)
-    v60 = _generated.bound(lax.add_p, v53, v54)
-    v61 = _generated.bound(lax.add_p, v55, v56)
-    v62 = _generated.bound(lax.add_p, v57, v58)
-    v63 = _generated.bound(lax.add_p, v59, v60)
-    v64 = _generated.bound(lax.add_p, v61, v62)
-    v65 = _generated.bound(lax.add_p, v63, v64)
+    v57, = shared_component_47(v35, v36, v37, v38, v39, v40, v41, v42)
+    v64, = shared_component_47(v43, v44, v45, v46, v47, v48, v49, v50)
+    v65 = _generated.bound(lax.add_p, v57, v64)
     v66 = _generated.bound(lax.mul_p, x33, x34, out_dtype=None)
     v67 = _generated.bound(lax.add_p, v65, v66)
     return (v67,)
@@ -302,7 +291,7 @@ def _selective_read_0(
 def _selective_scaled_adjoint_0(x1, x2, x3, x4, x5, x6, x7, x8, x9, x10):
     v12, v29, v32 = shared_component_24(
         x1, x2, x3, x7, x5, x1, x10, x6, x9, jnp.dtype('float32'), (x1.shape[0],), ())
-    v34, v37, v38 = shared_component_53(x1, x5, x6, x3, x2, x4, x8, v12)
+    v34, v37, v38 = shared_component_54(x1, x5, x6, x3, x2, x4, x8, v12)
     return (v29, v32, v34, v37, v38)
 
 
@@ -412,7 +401,7 @@ def _ssd_chunk_pullback_0(x1, x2, x3, x4, x5, x6, x7):
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x1.shape[1]), (x1.shape[0], x1.shape[1]))
     v181, = lax.switch(v178, (shared_branch_0, shared_branch_1), v116, v175, v174, x7)
-    v192, v193, v194, v197 = shared_component_54(
+    v192, v193, v194, v197 = shared_component_55(
         v70, x1, v181, v121, v126, x7, v167, (x1.shape[0], 1), (0,), (x1.shape[0], x1.shape[1]), (0, 1),
         jnp.dtype('float32'), (), (1, 0), jnp.dtype('int32'))
     v200, = lax.switch(v197, (shared_branch_0, shared_branch_1), v116, v194, v167, v193)
@@ -444,7 +433,7 @@ def _ssd_chunk_pullback_1(x1, x2, x3, x4, x5, x6, x7):
         (x1.shape[0],), (), (1, x1.shape[0]), (1,), (0, 1), (0,), (1, 0), (x1.shape[0], 1),
         (x1.shape[0], x2.shape[1]), (x1.shape[0], x1.shape[0]))
     v181, = lax.switch(v178, (shared_branch_0, shared_branch_1), v116, v175, v174, x7)
-    v192, v193, v194, v197 = shared_component_54(
+    v192, v193, v194, v197 = shared_component_55(
         v70, x1, v181, v121, v126, x7, v167, (x1.shape[0], 1), (0,), (x1.shape[0], x2.shape[1]), (0, 1),
         jnp.dtype('float32'), (), (1, 0), jnp.dtype('int32'))
     v200, = lax.switch(v197, (shared_branch_0, shared_branch_1), v116, v194, v167, v193)

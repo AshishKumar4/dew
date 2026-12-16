@@ -60,6 +60,7 @@ from dew.data.dataset import (
     Position,
     Stage,
     StepPhases,
+    closed,
     row_field,
     rows_of,
     stream_ends,
@@ -1264,8 +1265,7 @@ def _opened_at(loader: Loader, partition: DataPartition, position: bytes | None)
             restore_position(_positioned(stream), position)
         yield stream
     finally:
-        if isinstance(stream, Closeable):
-            stream.close()
+        closed(stream)
 
 
 def data_resumed(loader: Loader, partition: DataPartition, position: Callable[[], bytes | None],
@@ -1511,8 +1511,7 @@ def phases_ended(opened: Callable[[], Iterator[Batch]], place: bytes | _position
         while stage < len(ends) - 1 and committed >= (ends[stage] or 0):
             state, stage = source.ending(state), stage + 1
     except BaseException:
-        if isinstance(source, Closeable):
-            source.close()
+        closed(source)
         raise
     return source, state, stage
 
@@ -1528,8 +1527,8 @@ def committed_place(loader: Loader, partition: DataPartition, position: bytes, c
     if ends is None:
         return position
     reached = phases_ended(functools.partial(loader.train, partition), position, ends, committed)
-    if reached is not None and isinstance(reached[0], Closeable):
-        reached[0].close()
+    if reached is not None:
+        closed(reached[0])
     return position if reached is None else reached[1]
 
 

@@ -1058,27 +1058,28 @@ def test_a_transposed_hooks_custom_derivative_holds_every_order():
 
 
 def test_a_stored_expert_primal_holds_every_order():
-    """A stored expert, its kernel gathered in bf16, differentiates as the dispatch over that kernel."""
+    """A stored expert, its kernel gathered in bf16, differentiates as the dispatch over that kernel, its
+    sums' initial term (`expert_dispatch`'s `initial`) among what it differentiates."""
     from dew.nn import moe
 
     indices = jnp.zeros((6,), jnp.int32)
 
-    def run(x, indices, parameters, weights):
-        return (x @ parameters["kernel"]) * weights[:, None]
+    def run(x, indices, parameters, weights, initial):
+        return (x @ parameters["kernel"]) * weights[:, None] + initial
 
     def bank(kernel, collect):
         return jax.vmap(lambda part: collect(part, jax.sharding.PartitionSpec("bank")),
                         axis_name="bank")(kernel.reshape(2, 8, 4))[0]
 
-    def stored(x, kernel, weights):
+    def stored(x, kernel, weights, initial):
         whole = bank(kernel, lambda shard, spec: gathered_whole(shard, spec, jnp.bfloat16))
-        return moe._stored_primal(run, x, indices, {"kernel": whole}, weights)
+        return moe._stored_primal(run, x, indices, {"kernel": whole}, weights, initial)
 
-    def plain(x, kernel, weights):
-        return run(x, indices, {"kernel": bank(kernel, gathered_whole)}, weights)
+    def plain(x, kernel, weights, initial):
+        return run(x, indices, {"kernel": bank(kernel, gathered_whole)}, weights, initial)
 
-    primals = normal_draw(597, (6, 16), (16, 4), (6,))
-    direction = normal_draw(598, (6, 16), (16, 4), (6,))
+    primals = normal_draw(597, (6, 16), (16, 4), (6,), (6, 4))
+    direction = normal_draw(598, (6, 16), (16, 4), (6,), (6, 4))
     (cotangent,) = normal_draw(599, (6, 4))
     assert_contract(stored, primals, direction, cotangent, "a stored expert primal", truth_fn=plain,
                     plain_fn=plain, taking=BOUND_ORDERS)
@@ -1189,24 +1190,29 @@ def test_an_expert_routes_gather_holds_every_order(kernel):
                         taking=BOUND_ORDERS)
 
 
+@pytest.mark.parametrize("started", [False, True], ids=["summed", "started"])
 @pytest.mark.parametrize("kernel", ROUTED_KERNELS)
-def test_an_expert_routes_combine_holds_every_order(kernel):
+def test_an_expert_routes_combine_holds_every_order(kernel, started):
     """`moe._combined_routes`, each token's routes' rows weighed and summed where they lie, bound with its
     reverse: each sorted row's cotangent read at its token, each weight's its row against its token's, no
-    scatter: on each of its kernels (`ROUTED_KERNELS`)."""
+    scatter, and where its sums start from an initial term (`started`, a mixture's shared experts' output)
+    that term's the token's own: on each of its kernels (`ROUTED_KERNELS`)."""
     from dew.nn import moe
 
     inverse = jnp.argsort(ROUTES).astype(jnp.int32)
-    operands = normal_draw(16708, (6, 4), (3, 2))
-    directions = normal_draw(16709, (6, 4), (3, 2))
+    shapes = ((6, 4), (3, 2), *([(3, 4)] if started else []))
+    operands, directions = normal_draw(16708, *shapes), normal_draw(16709, *shapes)
     (cotangent,) = normal_draw(16710, (3, 4))
 
-    def plain(projected, weights):
-        return jnp.einsum("tkd,tk->td", projected[inverse].reshape(3, 2, 4), weights)
+    def combined(projected, weights, *initial):
+        return moe._combined_routes(projected, weights, ROUTES, inverse, *initial)
+
+    def plain(projected, weights, *initial):
+        summed = jnp.einsum("tkd,tk->td", projected[inverse].reshape(3, 2, 4), weights)
+        return summed + initial[0] if initial else summed
 
     with generation.assumed("sm90", interpreted=True), generation.chosen(routed_sum=kernel):
-        assert_contract(lambda projected, weights: moe._combined_routes(projected, weights, ROUTES, inverse),
-                        operands, directions, cotangent, "an expert routes combine", plain_fn=plain,
+        assert_contract(combined, operands, directions, cotangent, "an expert routes combine", plain_fn=plain,
                         taking=BOUND_ORDERS)
 
 

@@ -15,15 +15,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import after_walk, bodies, persistent, resources, stores, swizzling
-from dew.nn.kernels.templates.mosaic import (
-    Family,
-    Product,
-    Turns,
-    ahead_streams,
-    commits,
-    stepped,
-    sure_commits,
-)
+from dew.nn.kernels.templates.issuer import Product, commits, sure_commits
+from dew.nn.kernels.templates.mosaic import Family, Turns, ahead_streams, stepped
 from dew.nn.kernels.templates.rings import (
     JOINED,
     JoinedRing,
@@ -580,13 +573,15 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
             plgpu.wait_smem_to_gmem(0, wait_read_only=True)
         stored(parts, views, smem=smem, wait=wait)
 
-    def store_wait(self, pending: int) -> None:
-        plgpu.wait_smem_to_gmem(pending, wait_read_only=True)
+    def store_wait(self, pending: int, *, landed: bool = False) -> None:
+        plgpu.wait_smem_to_gmem(pending, wait_read_only=not landed)
 
     def visible(self, interpret: bool) -> None:
-        # TMA wrote them in the async proxy; the threads' loads read in the generic one (PTX's proxy fence).
+        # Every store's writes landed (`store_wait`'s `landed`); TMA wrote them in the async proxy, the
+        # threads' loads read in the generic one (PTX's proxy fence).
         if interpret:
             return
+        self.store_wait(0, landed=True)
         plgpu.inline_mgpu()(Fenced())()
 
     def moved_partials(self, summed, partials, opening, opened, first, gathered, store, combine, *,
@@ -614,7 +609,6 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
                 plgpu.commit_smem()
                 plgpu.copy_smem_to_gmem(smem.at[index % 2], refs.at[at, :, pl.ds(column, EXCHANGED_COLUMNS)])
             # Every write landed, in the async proxy, before the counter's release in the generic one.
-            plgpu.wait_smem_to_gmem(0)
             self.visible(interpret)
 
         def merged() -> None:

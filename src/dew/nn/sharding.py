@@ -49,6 +49,7 @@ import jax
 import jax.numpy as jnp
 import optax
 from flax import linen as nn
+from flax.core import meta
 from flax.typing import Initializer
 from jax._src import ad_util, config as jax_config, core as jax_core
 from jax._src.lax import lax as lax_internal
@@ -66,6 +67,7 @@ from dew.mesh import (
     MeshAxes,
     axis_rules,
     bound_rules,
+    explicit_placement,
     kept_axes,
     logical_spec,
     mesh_axes,
@@ -600,13 +602,19 @@ def _summed_over(spec: jax.sharding.PartitionSpec, axes: frozenset[str]) -> jax.
 
 def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
     """`operands` (a map's operand's leaves under one spec, `manual_map`'s and `dew.nn.moe`'s dispatch's),
-    each an Explicit placement resharded to `spec`, its partitions padded to the operand's rank and its
-    reductions kept, where its type places it otherwise."""
+    each placed at `spec`, its partitions padded to the operand's rank and its reductions kept: an Explicit
+    placement resharded where its type places it otherwise, and an array its type places on no mesh (a
+    value the call closes over) placed there under a mesh in context with Explicit axes, whose map refuses
+    an operand off it. With no `spec`, each as it is."""
     def placed(x):
-        held = explicit_placement(jax.typeof(x)) if isinstance(x, jax.Array) else None
-        if held is None or spec is None:
+        if spec is None or not isinstance(x, jax.Array):
             return x
+        held = explicit_placement(jax.typeof(x))
         wanted = spec.update(partitions=(*spec.partitions, *(None,) * (x.ndim - len(spec.partitions))))
+        if held is None:
+            meshless = not jax.typeof(x).sharding.mesh.axis_names
+            explicit = bool(jax.sharding.get_abstract_mesh().explicit_axes)
+            return jax.sharding.reshard(x, wanted) if meshless and explicit else x
         given = held.spec.update(partitions=(*held.spec.partitions,
                                              *(None,) * (x.ndim - len(held.spec.partitions))))
         alike = (tuple(map(mesh_axes, given.partitions)) == tuple(map(mesh_axes, wanted.partitions))
@@ -1076,17 +1084,6 @@ def row_shards[R](local: Callable[..., R], *operands, whole: tuple = ()) -> R:
     operands = jax.tree.map(on_rows, operands)
     whole = tuple(jax.sharding.reshard(array, every) for array in whole)
     return manual_map(local, (spec,) * len(operands) + (every,) * len(whole), spec)(*operands, *whole)
-
-
-def explicit_placement(aval: ShapedArray) -> jax.sharding.NamedSharding | None:
-    """Where the type `aval` (`jax.typeof`'s) places its value where its mesh has an Explicit axis, None
-    otherwise. A value no Explicit axis splits on such a mesh (a replicated one) still has its placement:
-    the one lookup of an Explicit placement, which `explicit_spec` narrows to a split, a reshard restores
-    (`dew.nn.aligned`), a product infers from its operands (`dew.nn.kernels.xla_products`) and a trainer
-    types its batch by (row 8838)."""
-    sharding = aval.sharding
-    explicit = isinstance(sharding, jax.sharding.NamedSharding) and sharding.mesh.explicit_axes
-    return sharding if explicit else None
 
 
 def leading_row(stacked, index: tuple[int, ...]):
@@ -1718,6 +1715,23 @@ def stored_path(path) -> tuple:
         tail = (*run[:-1], f"{LAYERS}{first + position}", *(rest if period == 1 else rest[1:]))
         break
     return tuple(jax.tree_util.DictKey(name) for name in (names[0], *tail))
+
+
+def with_stacked_axes(tree, count: int):
+    """`tree`, its leaves stacked on `count` new leading axes, with a parameter its module boxed with its axes
+    (`nn.with_logical_partitioning`) keeping its box, which names the new axes none (`meta.add_axis`), as a
+    scan stacking it does (`metadata_params`)."""
+    for _ in range(count):
+        tree = meta.add_axis(tree, 0, {nn.PARTITION_NAME: None})
+    return tree
+
+
+def with_unstacked_axes(tree, count: int):
+    """`tree`, its leaves a row of a stacked run's with `count` leading axes taken off, its boxes keeping the
+    names of the axes the row keeps (`meta.remove_axis`), `with_stacked_axes`' inverse."""
+    for _ in range(count):
+        tree = meta.remove_axis(tree, 0, {nn.PARTITION_NAME: None})
+    return tree
 
 
 __all__ = ["ADAPTER_RANK", "RESIDUAL", "Link", "Schedule", "layers_of"]

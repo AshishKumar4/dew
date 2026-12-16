@@ -162,13 +162,17 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
     """An adapter set of two adapters over different layers of one decoder, one over layer 0's q and one
     over layer 1's: each layer's update is its own adapter's or none, and each row's logits are those of
     its adapter alone, on par with that adapter against its float64 twin (check 1). A scanned stack, which
-    runs its like layers under one factor pair, runs layers whose adapters differ as runs of their own."""
+    runs its like layers under one factor pair, runs layers whose adapters differ as runs of their own. Its
+    call traced, every projection prices its kernels under a portable context (`options.price_context`): the
+    rows the call names are its branch's own (`_Branch.rows`), where a context variable holding them, which
+    no price stated, left an adapter set's every kernel unpriced, its lowerings never reused (row 17066)."""
     from pathlib import Path
 
     from arm_arithmetic import widened
 
     from dew.interop.pretrained import Pretrained
     from dew.lora import AdapterSet
+    from dew.nn.kernels import options
 
     decoder = Pretrained.load(Path(__file__).resolve().parent / "fixtures" / "hf" / "llama-tiny",
                               dtype="float32")
@@ -204,6 +208,17 @@ def test_an_adapter_set_whose_adapters_adapt_different_layers_runs_each_rows_own
 
     assert_as_exact(served, alone("float32"), draw, "adapter set over different layers",
                     seeds=ADAPTED_LAYERS_SEEDS, truth_fn=alone("float64"))
+    priced = []
+
+    def watched(call, args, kwargs, context):
+        if isinstance(context.module, nn.Dense) and context.method_name == "__call__":
+            priced.append(options.price_context())
+        return call(*args, **kwargs)
+
+    with nn.intercept_methods(watched):
+        jax.jit(lambda tokens: adapters.model.apply(adapters.variables, tokens,
+                                                    adapters=jnp.asarray([0, 1], jnp.int32)))(*draw(0))
+    assert priced and None not in priced, len(priced)
 
 
 BASE_ROW_SEEDS = 8
