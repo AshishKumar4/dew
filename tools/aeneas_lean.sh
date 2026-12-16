@@ -1,7 +1,7 @@
 #!/bin/sh
 # Rime's Lean 4 proofs, checked against the Rust that ships. Charon and Aeneas extract each crate's pinned
-# chain (rust/lean/Generated/<Crate>/start-from: the items Charon starts from) into Lean, which must match
-# the extraction checked in under rust/lean/Generated; Lake then builds every proof, and Rime.Audit fails the
+# chain (rust/lean/Generated/<Crate>/charon-args: the items Charon starts from and keeps opaque, one argument a
+# line) into Lean, which must match the extraction checked in under rust/lean/Generated; Lake then builds every proof, and Rime.Audit fails the
 # build where a guarantee's theorem rests on anything but Lean's own axioms or the extraction holds an axiom:
 #   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
 #   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated (pinning lake-manifest.json), then build
@@ -96,7 +96,7 @@ export ELAN_HOME="$home/elan"
     fetch "https://github.com/leanprover/elan/releases/download/$elan_version/elan-$elan_triple.tar.gz" \
       "$elan_sha" "$home/elan-$elan_version.tar.gz"
     tar -xzf "$home/elan-$elan_version.tar.gz" -C "$home"
-    "$home/elan-init" -y -q --no-modify-path --default-toolchain none
+    "$home/elan-init" -y --no-modify-path --default-toolchain none > /dev/null
     rm "$home/elan-init" "$home/elan-$elan_version.tar.gz"
   fi
 ) 9>"$home/.lock"
@@ -106,14 +106,14 @@ export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust
 staged=$(mktemp -d "$home/extract.XXXXXX")
 trap 'rm -rf "$staged"' EXIT
 stale=false
-for chain in "$lean"/Generated/*/start-from; do
+for chain in "$lean"/Generated/*/charon-args; do
   dir=$(dirname "$chain")
   module=$(basename "$dir")
   crate=$(echo "$module" | sed -E 's/([a-z0-9])([A-Z])/\1-\2/g' | tr '[:upper:]' '[:lower:]')
   name=$(echo "$crate" | tr - _)
-  starts=$(grep -v '^$' "$chain" | paste -sd, -)
+  # shellcheck disable=SC2046 # one Charon argument a line, none holding a space
   if ! said=$(cd "$root/rust/crates/$crate" && CARGO_TARGET_DIR="$home/charon-target" "$release/charon" cargo \
-      --preset=aeneas --start-from "$starts" --dest-file "$staged/$name.llbc" 2>&1); then
+      --preset=aeneas $(grep -v '^$' "$chain") --dest-file "$staged/$name.llbc" 2>&1); then
     echo "$said" >&2
     exit 1
   fi
