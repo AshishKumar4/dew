@@ -33,8 +33,8 @@ from dew import _cache
 from ..attention_residuals import SpanCarry, SpanReads, SpanState, span_reading
 from ..derivatives import Realization, Statement, bind
 from ..programs import holes
-from ..scoped import applied_in_scope, row_streams
 from ..protocols import fixed_remat
+from ..scoped import applied_in_scope, row_streams
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
 from .decoder_block import RematPolicy, Rematted, local_period_remat, scanned_remat
 
