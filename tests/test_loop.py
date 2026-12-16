@@ -857,19 +857,33 @@ def test_a_counted_first_exit_writes_no_parameters_zero_and_steps_as_a_loop_of_t
 
 
 def test_a_counted_decoders_looped_override_takes_its_stream():
-    """A decoder subclass postprocessing its looped stack's stream (`CausalTransformer.looped`), called at a
+    """A decoder subclass postprocessing its looped stack's stream (`CausalTransformer.looped`), its override
+    declaring the keywords the stack is called with, under a lifted transform of its own (`nn.jit`), at a
     count given per call over a loop scoring its first pass's exit apart: its override takes and returns the
-    stream, the first exit's taps handed to the final norm and head beside it (`run_loop`'s `relay`), and
-    the call answers its tokens' logits (row 17134's review: the override was handed the final pair)."""
+    stream, the first exit's taps relayed to the final norm and head beside it only where its own loop runs
+    in the caller's trace (`pass_rules.relaying`), and the call's logits, exits and every gradient are the
+    same override's over a loop of that many passes (row 17134's review: the override was handed the final
+    pair, then a keyword of the relay's own)."""
     class Doubled(CausalTransformer):
-        def looped(self, x, **stack):
-            return 2 * super().looped(x, **stack)
+        def looped(self, x, *, train, decode, per_layer_input, attention_metadata, passes):
+            def doubled(module, x):
+                return 2 * super(Doubled, module).looped(
+                    x, train=train, decode=decode, per_layer_input=per_layer_input,
+                    attention_metadata=attention_metadata, passes=passes)
+            return nn.jit(doubled)(self, x)
 
-    model = Doubled(**{"vocab_size": VOCAB, **TINY_DECODER, "num_layers": 4, "tie_embeddings": False,
-                       "dtype": "float32", "loop": Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT])})
-    tree, ids, _ = with_logit_cotangent(drawn(model, *COUNTED_TOKENS), VOCAB, 0x7C5)(0)
-    logits, _ = model.apply(tree, ids, train=True, loop_passes=jnp.int32(2), mutable=["exits"])
-    assert logits.shape == (*ids.shape, VOCAB) and bool(jnp.all(jnp.isfinite(logits)))
+    loop = Loop(COUNTED_CAP, **SCORED_FIRST[FIRST_EXIT])
+    capped = Doubled(**{"vocab_size": VOCAB, **TINY_DECODER, "num_layers": 4, "tie_embeddings": False,
+                        "dtype": "float32", "loop": loop})
+    plain = with_logit_cotangent(drawn(capped, *COUNTED_TOKENS), VOCAB, 0x7C5)
+    fixed = capped.clone(loop=dataclasses.replace(loop, steps=2))
+
+    def draw(seed):
+        return (*plain(seed), jnp.int32(2))
+
+    assert_as_exact(_scored(capped, counted=True), _scored(fixed, counted=False), draw,
+                    "a doubling override's loop at 2 of 4 passes", seeds=COUNTED_SEEDS,
+                    truth_fn=_scored(fixed.clone(dtype=jnp.float64), counted=False))
 
 
 @pytest.mark.mesh(devices=4)
