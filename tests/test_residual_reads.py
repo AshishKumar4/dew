@@ -1051,16 +1051,16 @@ def test_a_recomputed_loops_reverse_is_the_derivative_of_the_masks_its_forward_d
     rule = ResidualReads(3, TimeReads(3)) if reads else None
     model = tiny(num_layers=6, dtype="float64", dropout_rate=0.25,
                  loop=Loop(3, layers=(0, 6), step_norm=False, rule=rule, remat=True))
-    variables, ids = drawn(model, 8, 2)(0)
 
     @jax.jit
-    def logits(params):
+    def logits(params, ids):
         masks = {"dropout": jax.random.key(7)}
-        return model.apply({**variables, "params": params}, ids, train=True, rngs=masks)
+        return model.apply({"params": params}, ids, train=True, rngs=masks)
 
     with jax.enable_x64(new_val=True), on_float64_device():
+        variables, ids = drawn(model, 8, 2)(0)
         wide = jax.tree.map(lambda leaf: jnp.asarray(leaf, jnp.float64), variables["params"])
-        check_grads(logits, (wide,), order=1, modes=["rev"])
+        check_grads(lambda params: logits(params, ids), (wide,), order=1, modes=["rev"])
 
 
 @attending("reference")
