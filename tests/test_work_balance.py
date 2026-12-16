@@ -612,7 +612,7 @@ def test_a_ramped_balanced_reads_random_step_before_its_shuffle_draws_at_its_bat
 
     lengths = np.random.default_rng(3).integers(1, 9, 32)
     chain = Memory(rows(32, lengths)).batch(8, balance=WorkBalance(steps=1)).random_map(drawn_per_batch)
-    data = compile(chain.shuffle(5), read="indexed", loading=READ)
+    data = compile(chain.shuffle(5, window=2), read="indexed", loading=READ)
 
     def draws(train) -> dict[int, int]:
         with contextlib.closing(train(DataPartition())) as stream:
@@ -764,7 +764,7 @@ def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows
     twice = Pipeline(Memory(rows(18, lengths)), name="docs").repeat(2)
     for seed in range(6):
         written = Pipeline(Phases((twice, twice), (1, None))).batch(8, balance=WorkBalance(steps=2))
-        data = compile(written.shuffle(seed), read="indexed", seed=0, loading=READ)
+        data = compile(written.shuffle(seed, window=2), read="indexed", seed=0, loading=READ)
         train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
         with contextlib.closing(train(DataPartition())) as stream:
             trained = Counter(index for batch in stream for index in real(batch))

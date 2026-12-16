@@ -359,7 +359,7 @@ class Written(IndexedRows[Batch]):
     place (`staged`, the stage over the batch at each index, `_Slot`)."""
 
     def __init__(self, batches: pygrain.MapDataset, numbers: pygrain.MapDataset,
-                 staged: Callable[[pygrain.MapDataset], pygrain.MapDataset]):
+                 staged: Callable[[pygrain.MapDataset[Batch]], pygrain.MapDataset]):
         super().__init__([batches, numbers])
         self._batches, self._numbers, self._slot = batches, numbers, _Slot()
         self._staged = staged(self._slot)
@@ -386,8 +386,15 @@ def payloads(build: _Build, batches: pygrain.MapDataset, pipeline: Pipeline, par
         if at not in written:
             batches = build.placed(batches, pipeline, partition, (at,))
             continue
-        batches = Written(batches, written[at], functools.partial(
-            build.stage, stage=pipeline.stages[at], pipeline=pipeline, partition=partition, at=at))
+
+        def staged(slot: pygrain.MapDataset[Batch], at: int = at) -> pygrain.MapDataset:
+            made = build.stage(slot, pipeline.stages[at], pipeline, partition, at)
+            if not isinstance(made, pygrain.MapDataset):
+                raise ValueError(f"{type(pipeline.stages[at]).__name__} after the batch of a global order has "
+                                 "no place in it")
+            return made
+
+        batches = Written(batches, written[at], staged)
     return batches
 
 
