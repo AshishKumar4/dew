@@ -209,6 +209,39 @@ def test_a_gated_sites_norm_and_narrowed_read_launch_on_each_shards_rows():
     assert launches(Expected((("data", 2),), (None, rows, rows), frozenset())) == whole
 
 
+def test_a_gated_decoders_step_on_a_split_mesh_takes_every_norms_launch():
+    """The bf16 Qwen4-Exp decoder's training step (its gated sites and its per-layer n-gram embedding's key,
+    query and gated norms, `engram.PLELayer`) lowered for H100s on an automatic data axis splitting its rows,
+    the fused norm chosen: every norm takes the launch on each device's rows, named its rows' axes, where the
+    per-layer embedding's norms named none and the launch refused their placement."""
+    from flax import linen as nn
+    from jax.sharding import PartitionSpec
+    from kernel_compile import Expected, lowered_for
+    from reference_error import with_gradients
+
+    from dew.distributed.placement import Layout
+    from dew.mesh import DEFAULT_RULES
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.generation import Choice
+    from dew.nn.sharding import placing
+
+    model = _loaded("qwen4-exp-tiny").model.clone(dtype=jnp.bfloat16)
+    ids = jax.ShapeDtypeStruct((2, 16), jnp.int32)
+    variables = nn.unbox(jax.eval_shape(model.init, jax.random.key(0), ids))
+    logits = jax.eval_shape(model.apply, variables, ids)
+
+    def step(variables, ids, cotangent):
+        return with_gradients(lambda variables: model.apply(variables, ids))(variables, cotangent)
+
+    rows = PartitionSpec("data")
+    with (nn.logical_axis_rules(DEFAULT_RULES), placing(Layout(min_shard=1)),
+          generation.chosen(rms_norm="pallas"), generation.routes() as taken):
+        lowered_for(step, (variables, ids, logits), "sm90", Expected((("data", 2),), (None, rows, rows),
+                                                                    frozenset()))
+    norms = [(route.site, route.kernel) for route in taken if route.choice == Choice.RMS_NORM]
+    assert norms and all(kernel == "pallas" for _, kernel in norms), norms
+
+
 def test_an_mhc_sites_read_and_its_norm_run_as_one_launch_over_the_streams():
     """A decoder over hyper-connection streams (each site's read its streams summed at the site's weights,
     `HyperConnections`), its training step lowered for an H100 with the fused norm chosen: each sublayer's
