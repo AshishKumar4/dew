@@ -940,12 +940,15 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 @pytest.mark.parametrize("width", [64, 128])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
-    """A training step under attention sinks (gpt-oss's, its heads 64 wide) or a softcap (Gemma 2's) (4 query
-    heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a softcap applied a
-    part at a time, lower and compile with no launch refused and every kernel unspilled. Its pair at 64 key
-    rows a CTA takes a power-of-two step of queries alone, which its collective layout tiles (a width-64
-    walk's 192-query step did not lower), its register model reading its turn whole (a width-128 walk's
-    128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused)."""
+    """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
+    head slopes (BLOOM's), a key's bias, a query's temperature or a softcap, sinks and ALiBi at once (4 query
+    heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook applied and
+    its parameters read a part at a time, lower and compile with no launch refused and every kernel unspilled.
+    Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
+    tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
+    width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ
+    walk under a hook's parameters holds its walked tile's every column (a width-128 ALiBi walk's 96-key step
+    spilled)."""
     from kernel_compile import lowered_for
     from test_attention_mosaic_compile import _gated_hooks
 

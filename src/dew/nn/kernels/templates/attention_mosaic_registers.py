@@ -594,6 +594,11 @@ def backward_registers(family: mosaic.Family, config: BackwardTiles, width: int,
         # key's and a query's vectors along its rows or its part's columns, a key's slopes summed in its rows.
         hooked, vectors = (_hook_live(family, held, part, params, grads="queries") if dq else
                            _hook_live(family, part, held, params, grads="keys", keys_first=True))
+        # A dQ step under a hook's parameters holds its parts' scores, cotangents and slope products to its
+        # end, the walked tile's every column (ptxas's schedule of its unrolled parts; nvdisasm's live
+        # ranges: a width-128 ALiBi walk held 138 registers at 32 keys a step, 248 and 40 bytes spilled at
+        # 96, where its parts' count put both near 80).
+        hooked += [(held, block_k, jnp.float32)] * 3 if dq and params else []
         return (resources.live_registers(family, carried, [(held, part, jnp.float32)] * 4 + hooked) + ided
                 + vectors)
     logits = (block_q, block_k, jnp.float32)
