@@ -2240,6 +2240,8 @@ def _apart_rows(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes,
     them so (`_parts_launched` of `rhs`'s product alone, in fp32 where an epilogue (`hooked`) takes the pair's
     accumulators, else in `dtypes`' first; an fp32 product's formed launch, which forms no pair's parts: a
     decode step's gate and up); else the rows gathered once for every product."""
+    from dew.nn.kernels.gemm_route import _parts_launched
+
     if gather is None:
         return lhs, None
     one = (at_least_fp32(lhs.dtype),) if hooked else dtypes[:1]
