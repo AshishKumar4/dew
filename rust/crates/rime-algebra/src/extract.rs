@@ -1265,7 +1265,7 @@ fn contains_usize(haystack: &[usize], needle: usize) -> bool {
     false
 }
 
-/// Exact lexicographic comparison of precomputed flat level-value slices.
+/// Exact lexicographic comparison of precomputed flat level-value slices over `len` levels.
 #[inline]
 fn cmp_vals_slice(a: &[f64], b: &[f64]) -> Ordering {
     let len = a.len().max(b.len());
@@ -1290,8 +1290,7 @@ fn cmp_vals_slice(a: &[f64], b: &[f64]) -> Ordering {
 
 /// Exact conservative lexicographic lower-bound pruning check on precomputed flat level-value slices.
 #[inline]
-fn strictly_worse_vals_slice(cur: &[f64], lim: &[f64]) -> bool {
-    let len = cur.len().max(lim.len());
+fn strictly_worse_vals_slice(cur: &[f64], lim: &[f64], len: usize) -> bool {
     let mut i = 0usize;
     while i < len {
         let vc = if i < cur.len() { cur[i] } else { 0.0 };
@@ -1424,9 +1423,29 @@ impl FlatGraphCosts {
     }
 
     #[inline]
-    fn node_vals_slice(&self, nid: usize) -> &[f64] {
-        let start = nid * self.num_levels;
-        &self.node_vals[start..start + self.num_levels]
+    fn cmp_nodes(&self, a: usize, b: usize) -> Ordering {
+        let a_base = a * self.num_levels;
+        let b_base = b * self.num_levels;
+        let mut i = 0usize;
+        while i < self.num_levels {
+            let va = self.node_vals[a_base + i];
+            let vb = self.node_vals[b_base + i];
+            if va.is_infinite()
+                && vb.is_infinite()
+                && va.is_sign_positive() == vb.is_sign_positive()
+            {
+                i += 1;
+                continue;
+            }
+            if va < vb {
+                return Ordering::Less;
+            }
+            if va > vb {
+                return Ordering::Greater;
+            }
+            i += 1;
+        }
+        Ordering::Equal
     }
 
     /// Evaluates exact order-independent deduplicated level values directly into `out_vals`
@@ -1486,7 +1505,7 @@ impl FlatGraphCosts {
                 0.0
             };
             let mut si = start;
-            while si < end {
+            while si < self.total_summed && si < end {
                 let v = scratch.summed_acc[si].finish();
                 if v.is_nan() || v > best {
                     best = v;
@@ -1534,9 +1553,10 @@ where
     // branches appear first with zero `Level::valued` re-evaluation.
     let mut sorted_nodes: Vec<Vec<usize>> = graph.class_nodes.clone();
     for (cls, members) in sorted_nodes.iter_mut().enumerate() {
+        let orig_len = members.len();
         let mut write = 0usize;
         let mut read = 0usize;
-        while read < members.len() {
+        while read < orig_len {
             let nid = members[read];
             if !contains_usize(&graph.nodes[nid].unique_children, cls) {
                 members[write] = nid;
@@ -1545,18 +1565,20 @@ where
             read += 1;
         }
         members.truncate(write);
-        if members.len() == 2 {
-            if cmp_vals_slice(
-                flat.node_vals_slice(members[0]),
-                flat.node_vals_slice(members[1]),
-            ) == Ordering::Greater
-            {
-                members.swap(0, 1);
+        if orig_len <= 16 {
+            let mut i = 1usize;
+            while i < orig_len && i < write {
+                let key = members[i];
+                let mut j = i;
+                while j > 0 && flat.cmp_nodes(members[j - 1], key) == Ordering::Greater {
+                    members[j] = members[j - 1];
+                    j -= 1;
+                }
+                members[j] = key;
+                i += 1;
             }
-        } else if members.len() > 2 {
-            members.sort_by(|&a, &b| {
-                cmp_vals_slice(flat.node_vals_slice(a), flat.node_vals_slice(b))
-            });
+        } else {
+            members.sort_by(|&a, &b| flat.cmp_nodes(a, b));
         }
     }
 
@@ -1646,7 +1668,7 @@ where
         let mut evaluated_cur = false;
         if can_prune {
             price_vals(&chosen_buf[..chosen_len], &mut cur_vals);
-            if strictly_worse_vals_slice(&cur_vals, &best_vals) {
+            if strictly_worse_vals_slice(&cur_vals, &best_vals, val_levels) {
                 chosen_len -= 1;
                 chosen[cls] = None;
                 if frames[top_idx].next_cand >= cands.len() {
