@@ -544,8 +544,10 @@ def test_an_fp32_product_of_bf16_rows_splits_its_matrix_alone(matrix, terms):
     def product(kernel, dtype=jnp.float32):
         def run(x, w):
             with generation.assumed("sm100"), generation.chosen(grouped_matmul=kernel):
-                return gemm.gemm(x, w.astype(jnp.promote_types(w.dtype, dtype)), sizes, compute=dtype,
-                                 out_dtype=dtype, precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True)
+                # The matrix in its own dtype; float64's truth widens both.
+                w = w if dtype == jnp.float32 else w.astype(dtype)
+                return gemm.gemm(x, w, sizes, compute=dtype, out_dtype=dtype,
+                                 precision=jax.lax.Precision.HIGHEST, interpret_on_cpu=True)
         return run
 
     with tuning.seen() as launched:
