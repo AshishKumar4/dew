@@ -109,24 +109,6 @@ _REFUSALS = f"{report.refusals_of.__module__}.{report.refusals_of.__qualname__}"
 stored derivation keeps by its identity (`_kept_derivation`)."""
 
 
-def cheapest_bounded[T, P](candidates: Sequence[T], price: Callable[[T], P | None],
-                           bound: Callable[[T], P]) -> T:
-    """The candidate `price` prices least, list order breaking ties and an unpriced one (None) after every
-    priced one, as pricing every candidate chooses it, pricing only those a bound leaves able to: each in the
-    order of its `bound`, a lower bound of its price (`bound(c) <= price(c)` wherever `price` prices `c`, as
-    the price orders), the rest left unpriced once the least of their bounds exceeds the least price found,
-    none of them able to price below it nor to tie it. A derivation's candidates each traced and counted to be
-    priced (a launch's emission count) are traced only where they can win."""
-    bounds = [bound(candidate) for candidate in candidates]
-    best: tuple[P, int] | None = None
-    for at in sorted(range(len(candidates)), key=bounds.__getitem__):
-        if best is not None and bounds[at] > best[0]:
-            break
-        if (priced := price(candidates[at])) is not None and (best is None or (priced, at) < best):
-            best = priced, at
-    return candidates[0 if best is None else best[1]]
-
-
 def _fact(fact: Callable, *question) -> tuple[str, Hashable]:
     """A declared fact's read of `question`, as a recording holds it (`dew._facts.traced_fact`)."""
     return f"{fact.__module__}.{fact.__qualname__}", _facts.stated((question, {}))

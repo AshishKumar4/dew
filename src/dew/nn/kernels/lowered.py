@@ -706,9 +706,11 @@ class _Walk:
         syncs none of its other warps."""
         if operation.name == "gpu.barrier":
             return True
+        # The name first: an operation's view is built only for a barrier.
         if operation.name != nvvm.BarrierOp.OPERATION_NAME:
             return False
-        view = operation.opview
+        if not isinstance(view := operation.opview, nvvm.BarrierOp):
+            return False
         if view.numberOfThreads is None:
             return True
         if view.barrierId is None:
