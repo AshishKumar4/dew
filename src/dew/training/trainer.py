@@ -96,22 +96,10 @@ from dew.objectives.base import (
 )
 from dew.objectives.drawn import Held, OwnedDraws, drawn_once, traced_draw
 from dew.optim import OptimConfig, OptimizerSpec, declaring, layerwise, with_bounds
-from dew.optim_schedules import (
-    ScheduleBase,
-    schedule_states,
-    settable_rates,
-    with_rates,
-)
+from dew.optim_schedules import ScheduleBase, schedule_states, settable_rates, with_rates
 from dew.registry import Unrecordable
 from dew.scores import Summary
-from dew.state import (
-    MODEL_STATE,
-    TrainState,
-    drawn_in,
-    occupied,
-    refuse_unreplayed,
-    rolled_back,
-)
+from dew.state import MODEL_STATE, TrainState, drawn_in, occupied, refuse_unreplayed, rolled_back
 from dew.telemetry.instrumentation import StepFlops
 from dew.telemetry.profile import region
 from dew.telemetry.records import AxisLink, DataRestarted, FitStarted, Record, StepCompiled
