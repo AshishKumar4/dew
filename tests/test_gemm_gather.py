@@ -546,6 +546,67 @@ def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
         assert op.legal(ba, first, target), (needed, first.producers)
 
 
+def _gathered_launch(name: str) -> tuple[grouped_matmul.MosaicGmm, object]:
+    """A gathered product's launch on generation `name` and its bound call: 512 tokens read through a table
+    as 1024 rows of two groups, by `[512, 512]` matrices, into bf16."""
+    bf16 = jnp.bfloat16
+    sizes = jnp.asarray([512, 512], jnp.int32)
+    table = jnp.arange(1024, dtype=jnp.int32) % 512
+
+    def product(tokens, matrices):
+        return gemm.gemm(tokens, matrices, sizes, compute=bf16, out_dtype=bf16, gather=table)
+
+    shapes = (jax.ShapeDtypeStruct((512, 512), bf16), jax.ShapeDtypeStruct((2, 512, 512), bf16))
+    with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(product)(*shapes)
+    [ba] = [observed.arguments for observed in launches
+            if isinstance(observed.arguments.op, grouped_matmul.MosaicGmm)]
+    return ba.op, ba
+
+
+def test_a_b200_gathered_tile_entering_its_roles_at_the_raise_ceiling_walks_no_producer_ladder():
+    """Row 17326: a B200's gathered tcgen05 tile of one consumer, one program a multiprocessor, whose every
+    role enters past the raise ceiling (`resources.role_moves`: its products issued by a warp of their own,
+    no register moves): its producer starts at no cap (`producers.started`) and a compile refusing it
+    spilling walks no setmaxnreg rung (`producers.rungs`), each of which compiled the same program again."""
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+
+    op, ba = _gathered_launch("sm100")
+    with generation.assumed("sm100"), report.refusals():
+        target = generation.gpu_target()
+        tile = tiling.Tiles(128, 128, 64, 4, 1, family="tcgen05")
+        family = pricing.family_of(tile, jnp.bfloat16, target)
+        assert resources.entry_registers(family.warpgroups(1)) >= resources.raise_ceiling()
+        assert producers.started(op, ba, tile, target).producers.of(op.KERNEL) is None
+        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        assert not list(producers.rungs(op, ba, tile, target))
+
+
+def test_an_h100_gathered_tiles_producer_ladder_steps_only_to_rungs_raising_its_consumers():
+    """Row 17326: an H100's gathered pair tile of two consumers a compile refused spilling: each rung its
+    producer's ladder steps down to raises its consumers' registers past the rung above it
+    (`resources.raised_registers`), the setmaxnreg step of a producer each other step of theirs, so no rung
+    is one the last compile ran with its producer's registers fewer."""
+    from dew.nn.activations import gated_hook, rounded_gated
+    from dew.nn.kernels.templates import report, resources
+    from dew.nn.kernels.templates.gemm import producers
+
+    op, ba = _gathered_pair(Hook(rounded_gated(gated_hook("swiglu"), jnp.bfloat16)), 512)
+    with generation.assumed("sm90"), report.refusals():
+        target = generation.gpu_target()
+        derived = op.derived(ba, target)
+        assert derived is not None
+        tile = dataclasses.replace(derived, warpgroups=2, producers=resources.Producers())
+        report.refuse([(report._identity(op, ba, target), tile, frozenset({op.KERNEL}))])
+        consumers = tile.warpgroups + op.rewritten(ba, pricing.family_of(tile, jnp.bfloat16, target))
+        caps = [rung.producers.of(op.KERNEL) for rung in producers.rungs(op, ba, tile, target)]
+        raised = [resources.raised_registers(consumers, tile.programs, producer=cap) for cap in caps]
+    steps = list(zip(caps, raised, strict=True))
+    descents = [(above, below) for above, below in zip(steps, steps[1:]) if below[0] < above[0]]
+    assert len(descents) > 2 and all(below[1] > above[1] for above, below in descents), steps
+
+
 def test_a_gathered_kernel_gradient_keeps_its_cluster_and_walks_a_column_tile_a_band():
     """A kernel gradient whose tokens are gathered (`gemm_t`'s `gather`, a routed gate and up's) reads its
     gathered rows as its steps, both programs of a pair alike, so it keeps its multicast pair (on an H100 at
