@@ -1665,7 +1665,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         columns = tile_columns(tiles, family)
         halves = {'rows': lhs_gmem, **({} if joined is None else {JOINED: joined})}
         # A gathered product's rows where its table says, each CTA its own rows of the pair's tile.
-        gathered = {} if gather_gmem is None else {'rows': (lhs_gmem, lambda j: rings.Rows(
+        gathered_views = {} if gather_gmem is None else {'rows': (lhs_gmem, lambda j: rings.Rows(
             gather_gmem, row_start, (first + j,), 1, tiled=True, slots=gather_slots))}
 
         def paired(j):
@@ -1680,7 +1680,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
-                   for name, gmem in halves.items() if name not in gathered}, **gathered,
+                   for name, gmem in halves.items() if name not in gathered_views}, **gathered_views,
                 **{name: (gmem.columns(group.matrix, column_tile, paired) if isinstance(gmem, BesideRefs)
                           else (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
                                                transpose_rhs=transpose_rhs), paired))
