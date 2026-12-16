@@ -193,8 +193,10 @@ QUERIES_FIRST = (mosaic.Product("keys", placed.SCORES, "queries", transposed=Tru
                  mosaic.Product("keys", placed.DQ, placed.COTANGENTS, accumulate=True))
 
 
-def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots, rows, accumulators):
-    """Placed-role queries-first dQ consumer step over `PART`-wide TMEM slices."""
+def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, params_of, tile, index, slots, rows,
+                    accumulators):
+    """Placed-role queries-first dQ consumer step over `PART`-wide TMEM slices, its hook's parameters read a
+    slice's keys at a time (`_score_params`), their slopes summed in its rows (`gradient.dq_issued`)."""
     family, tiles, empty = placed.walked(walk.program.family), walk.program.tiles, jnp.zeros((), jnp.float32)
     peak, prior, anchor, delta, chosen = stats
     k_first = (index if tile is None else tile(index)) * tiles.block_k
@@ -205,8 +207,9 @@ def _placed_dq_step(walk: _Backward, stats: tuple, coords_of, tile, index, slots
         s = family.read(scores, first=first, columns=PART, layout=mosaic_sm100.TMEM)
         dp = family.read(cotangents, first=first, columns=PART, layout=mosaic_sm100.TMEM)
         coords = coords_of(k_first + first, shape=(tiles.block_q, PART))
-        exponentials, _, scored, slopes, seen = _scores(walk, coords, (), s, dp, peak, prior, anchor, delta,
-                                                        chosen, masked=True)
+        params = params_of(s, k_first=k_first + first)
+        exponentials, _, scored, slopes, seen = _scores(walk, coords, params, s, dp, peak, prior, anchor,
+                                                        delta, chosen, masked=True)
         sums = gradient.DqSums(empty, residual, mass, grads, weighed, empty, keyed_mass, keyed_shift)
         terms, part, _ = gradient.dq_issued(sums, exponentials, scored, slopes, seen, pulled.dtype, prior,
                                             scale=walk.grad_scale, kinds=walk.kinds, summed=walk.summed,
@@ -280,7 +283,7 @@ def _dq_columns(query, key, value, dout, peak, prior, anchor, delta, key_index, 
                 held=held_params(family, score_refs, kinds, row, head, first, block_q),
                 streamed=riding(family, kinds, "keys"), at=(index * block_q, 0))
             relayed = _relayed(walk, relay, index)
-            step = (functools.partial(_placed_dq_step, relayed, stats, base_coords, tile)
+            step = (functools.partial(_placed_dq_step, relayed, stats, base_coords, params_of, tile)
                     if family.places_on_role else functools.partial(
                         _dq_step, relayed, operands, stats,
                         functools.partial(base_coords, shape=(block_q, block_k)),

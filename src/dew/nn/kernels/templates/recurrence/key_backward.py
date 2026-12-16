@@ -828,17 +828,11 @@ def gradients(run, laid_do, dht, tiles, *, clamp=None) -> tuple[tuple, KeyKept]:
     dr_f = [pair_rest.pop(0)] if reads is not None else []
     dg_f = pair_rest.pop(0) if call.decayed else None
     (dbeta_f,) = pair_rest
-    if call.decayed:
-        # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, the reverse walk's
-        # value blocks' sums added: each suffix sum's start in `own_pairs.key_pairs_own`.
-        assert decayed is not None
-        last = tuple(limb.reshape(call.chunks, call.chunk, heads * width)[:, -1] for limb in prefix)
-        ending = decayed.sum(0).reshape(call.chunks, -1) * algebra.raised_decay(last, plain=call.plain_decays)
-        decays = (dg_f, dg_m)
-    else:
-        ending, decays = None, ()
+    # The memory decay's term on each chunk's last token, `sum(h dh) exp2(g_last)`, from the reverse walk's
+    # value blocks' sums: each suffix sum's start, formed in `own_pairs.key_pairs_own`.
+    decays = (dg_f, dg_m) if call.decayed else ()
     dq_p, dk_p, *own_rest = own_pairs.key_pairs_own(
-        *pairs, (dq_f, dk_f), (dq_m, dk_m), decays, ending, call, scale=run.scale, clamp=clamp,
+        *pairs, (dq_f, dk_f), (dq_m, dk_m), decays, decayed, call, scale=run.scale, clamp=clamp,
         reads=reads, read_grads=(*dr_f, *dr_m))
     dr_p = [own_rest.pop(0)] if reads is not None else []
     dg_p = own_rest.pop(0) if call.decayed else None

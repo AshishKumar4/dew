@@ -17,6 +17,9 @@ FIRST_ORDERS = ("primal", "jvp", "vjp")
 
 SPAN_CASES = {"attention layers": (FIRST_ORDERS, "both"),
               "attention layers, their gradient's forward derivative": (("jvp of grad",), "both"),
+              "attention layers, their passes recomputed": (FIRST_ORDERS, "both"),
+              "attention layers, their passes recomputed, their gradient's forward derivative": (
+                  ("jvp of grad",), "local"),
               "experts reading their router's sown scores": (FIRST_ORDERS, "local"),
               "a context read by every layer": (FIRST_ORDERS, "local")}
 """The span contract's models, each by the orders it holds and where (`assert_contract`'s `placement`):
@@ -25,7 +28,10 @@ two sub-blocks of three attention layers a pass, at the orders a seam bound thro
 and on training's mesh of two (every order in one case took 427 s); the same with every layer's
 feed-forward an expert mixture whose router's sown scores the function reads (a balance loss's input), its
 first orders on one device (a grouped product's grad of grad runs in neither arm); and the same with every
-layer reading a cross-attention context, the function's operand too, its first orders on one device."""
+layer reading a cross-attention context, the function's operand too, its first orders on one device. Each
+span keeps its sub-blocks' residuals for its reverse where the run recomputes nothing, and where the loop
+recomputes its passes (`Loop.remat`, `spanned.recomputed_pass`) keeps its endpoints alone, its reverse
+recomputing each sub-block: the first orders on both, the second on one device."""
 
 
 @pytest.mark.parametrize("case", sorted(SPAN_CASES))
@@ -48,7 +54,8 @@ def test_a_residual_read_pass_holds_every_order_through_its_span(case):
                  "cross_attention": CrossAttention(layer_ids=tuple(range(6)), context_length=3,
                                                    context_features=8)}}.get(case, {})
     model = tiny(num_layers=6, dtype="float32", **shape,
-                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3))))
+                 loop=Loop(3, layers=(0, 6), step_norm=False, rule=ResidualReads(3, TimeReads(3)),
+                           remat="recomputed" in case))
     ids = jnp.asarray([[1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1]], jnp.int32)
     crossed = case == "a context read by every layer"
     (context,) = normal_draw(16806, (2, 3, 8))

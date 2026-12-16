@@ -198,9 +198,10 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
     from .templates.recurrence import selective
 
     def launched(x, dt, A, B, C, D, bias, memory, starts, walked):
-        # The template's launch on each shard of rows, from the state it enters (`memory`): its operands,
-        # their placements and `bound(*local)`, the template's arguments from a shard's own; a forked call's
-        # slots a row's (`Forked.walked`).
+        # The template's launch on each shard of rows, from the state it enters (`memory`, None from a zero
+        # state, which its launches lay none of: `selective.Scan.entering`): its operands, their placements
+        # and `bound(*local)`, the template's arguments from a shard's own; a forked call's slots a row's
+        # (`Forked.walked`).
         rows, _ = grouped_heads((*x.shape[:2], 1, x.shape[-1]), 1)
         three = P(rows, None, None)
         # A gradient's call as reverse mode runs it (`launch_report.pulling`), which its derivation reads.
@@ -213,16 +214,18 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
 
             return ((x, dt, A, B, C, D, memory, *walked), (three, three, P(None, None), three, three, P(None),
                     P(rows, None, None, None), *table.specs(rows, None)), opened)
-        biases = (bias,) if biased else ()
-        operands = (x, dt, A, B, C, D, *biases, memory, *([] if starts is None else [starts]))
-        specs = (three, three, P(None, None), three, three, P(None), *(P(None),) * len(biases), three,
-                 P(rows, None))
+        # The step's bias, the state and the starts each an operand where the call gives it.
+        given = {'bias': (bias, P(None)), 'state': (memory, three), 'starts': (starts, P(rows, None))}
+        taken = {name: laid for name, laid in given.items() if laid[0] is not None}
+        operands = (x, dt, A, B, C, D, *(value for value, _ in taken.values()))
+        specs = (three, three, P(None, None), three, three, P(None), *(spec for _, spec in taken.values()))
 
         def bound(x, dt, A, B, C, D, *rest):
-            bias, (state, *given) = (rest[0], rest[1:]) if biased else (None, rest)
-            return (x, dt, A, B, C, D, state, *(given or (None,))), {'dt_bias': bias, **keywords}
+            local = dict.fromkeys(given) | dict(zip(taken, rest, strict=True))
+            return ((x, dt, A, B, C, D, local['state'], local['starts']),
+                    {'dt_bias': local['bias'], **keywords})
 
-        return operands, specs[:len(operands)], bound
+        return operands, specs, bound
 
     def run(kernel, x, dt, A, B, C, D, *rest):
         bias, (state, starts, *walked) = (rest[0], rest[1:]) if biased else (None, rest)
@@ -230,8 +233,7 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
             laid = {} if forked is None else {'forked': forked.carrying(*walked)}
             step = dt if bias is None else algebra.selective_step(dt, bias)
             return portable(x, step, A, B, C, D, state, starts, **laid)
-        memory = jnp.zeros(entering.shape, entering.dtype) if state is None else state
-        operands, specs, bound = launched(x, dt, A, B, C, D, bias, memory, starts, walked)
+        operands, specs, bound = launched(x, dt, A, B, C, D, bias, state, starts, walked)
 
         def template(*local):
             arguments, keywords = bound(*local)
@@ -240,12 +242,10 @@ def selective_scan(x, dt, A, B, C, D, state, starts, *, portable: Callable, load
         return manual_map(template, specs, (specs[0], specs[0]))(*operands)
 
     walked = () if forked is None else forked.walked
-    entering = jax.ShapeDtypeStruct((x.shape[0], x.shape[-1], A.shape[-1]), x.dtype)
 
     def kernel_of(product: str) -> str:
         # The template bound as each shard launches it, so the config its eligibility fits is the call's.
-        memory = entering if state is None else state
-        operands, specs, bound = launched(x, dt, A, B, C, D, dt_bias, memory, starts, walked)
+        operands, specs, bound = launched(x, dt, A, B, C, D, dt_bias, state, starts, walked)
         local = shard_shapes(operands, specs)
         arguments, keywords = bound(*local)
         return selective_kernel(x, A, B, C, base.call((selective.SELECTIVE,), *arguments, **keywords),

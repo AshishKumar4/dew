@@ -55,7 +55,7 @@ dependencies = [
     # public get_json_tspec_write gives, its per-process OCDBT stores, its _sharding record): 0.12.9 on, that
     # spec is its own write's from the array's SaveArgs (0.12.4's set no dtype and let a zero chunk go
     # unwritten); <0.13, as a minor release may change the layout (rows 10833, 15462).
-    "orbax-checkpoint>=0.12.9,<0.13",
+    "orbax-checkpoint>=0.12.13,<0.13",
     # dew.checkpoints.submesh writes those arrays and records through TensorStore; Orbax 0.12's floor.
     "tensorstore>=0.1.84",
     "numpy>=2.0",

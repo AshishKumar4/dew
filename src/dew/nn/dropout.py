@@ -17,9 +17,14 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from dew import _cache
 from dew._records import scoped
 
-_ADAPTER: contextvars.ContextVar[float] = contextvars.ContextVar("dew_adapter_dropout", default=0.0)
+_ADAPTER: contextvars.ContextVar[float] = _cache.outside_pricing(
+    contextvars.ContextVar("dew_adapter_dropout", default=0.0))
+"""The running adapted model's branches' dropout (`adapter_dropout`), set on every adapted call: held in the
+trace's key, which a loop's form reads (`looping._Passes.form`), and read by no kernel's price
+(`_cache.outside_pricing`), so an adapted model's kernels price and lower as the plain model's do."""
 
 
 def adapter_dropout() -> float:

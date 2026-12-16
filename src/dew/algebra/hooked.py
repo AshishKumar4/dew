@@ -134,9 +134,16 @@ def _spanned_pullback(equation: jcore.JaxprEqn) -> _Reached | None:
     given = kind.given([forms.aval(var) for var in variables])
     if len(variables) != len(operands) or given is None:
         return None
-    if LIVE not in dict(kind.statics):
+    statics = dict(kind.statics)
+    if LIVE not in statics:
         raise ValueError("a hooked pullback's live leaves are its span's static argument (nondiff_argnums "
                          f"({LIVE},)), which its call's layout reinserts; its span holds them as an operand")
+    # The hook is on the first operand's cotangent (`Realization.hooked`), the pullback's first result only
+    # where that operand is live: its results are its live operands' cotangents in order (a norm's
+    # reverse for its weight alone returns the weight's gradient first).
+    live = statics[LIVE]
+    if live is not None and not (isinstance(live, tuple) and live[:1] == (0,)):
+        return None
     kept = tuple(range(len(span.outvars))) if kind.kept is None else kind.kept
     placed = [(var, kept[place]) for var, place in zip(equation.outvars, places, strict=True)]
     first = [var for var, place in placed if place == 0]
