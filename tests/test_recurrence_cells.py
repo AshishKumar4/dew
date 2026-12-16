@@ -101,6 +101,36 @@ def test_kimi_delta_attention_on_a_b200_takes_the_template(product):
     assert set(found) == TEMPLATE, found
 
 
+PORTABLE = {('xla', True)}
+"""A selective scan's route where its receipt's cell runs it on the portable math (measured)."""
+
+
+@pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'routes'), [
+    ('sm100', 8, 1, 'forward', PORTABLE),
+    ('sm100', 8, 16, 'training', TEMPLATE | PORTABLE),
+    ('sm100', 8, 8, 'forward', TEMPLATE),
+    ('sm100', 8, 64, 'training', TEMPLATE),
+    ('sm100', 1, 1, 'forward', TEMPLATE),
+    ('sm90', 8, 1, 'forward', TEMPLATE),
+    ('sm103', 8, 16, 'training', TEMPLATE)],
+    ids=['timed decode', 'timed short training', 'longer decode', 'longer training', 'one row', 'on an H100',
+         'on a B300'])
+def test_a_b200s_portable_selective_cells_override_only_what_their_receipt_timed(device, rows, tokens,
+                                                                                product, routes):
+    """Mamba-1 2.8B's bf16 selective scan (8 rows, 5120 channels, 16 states) on a B200, whose decode step's
+    one token and training steps of 1 to 32 tokens a receipt timed faster on the portable math
+    (`recurrence_selective.PORTABLE_CELLS`): the selector runs the portable math there, its route's refusal
+    'measured' (a training step's forward of 16 tokens the template's, as it timed), and the template at
+    more tokens, at other rows and on another generation, the same family's B300 among them."""
+    shapes = (jax.ShapeDtypeStruct((rows, tokens, 5120), jnp.bfloat16),) * 2 + (
+        jax.ShapeDtypeStruct((5120, 16), jnp.float32),
+        *(jax.ShapeDtypeStruct((rows, tokens, 16), jnp.bfloat16),) * 2,
+        jax.ShapeDtypeStruct((5120,), jnp.float32))
+    run = _selective if product == 'forward' else jax.grad(
+        lambda *operands: _selective(*operands).astype(jnp.float32).sum(), argnums=(0, 1))
+    found = _measured_routes(Choice.SELECTIVE_SCAN, device, run, *shapes)
+    assert set(found) == routes, found
+
 
 def test_paired_multiblock_output_prices_triangular_value_products():
     """A paired call walking multiple row blocks (`Call.pair_blocks > 1`, row 14426) lowers and prices only
