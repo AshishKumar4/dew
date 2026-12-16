@@ -301,6 +301,29 @@ def compiling_for(generation: str, mesh: Mesh) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def certifying_aside_afresh(device) -> Iterator[Counter]:
+    """Within the block, launches certify beside its trace on `device` (`report.certifying`,
+    `report.certifying_aside`, settled as it ends) past the verdicts any earlier run kept, each kept in a
+    directory of the block's own (`verdict_store.verdicts_kept_in`); and the lowering workers' and the
+    lowerings' events told meanwhile, counted by name (`workers/shipped`, `lowerings/unshared`, ...). Read
+    from the host's store, an earlier run's verdicts (a CI host's run over main's tree, a test's earlier run)
+    left the block nothing to certify, so it shipped nothing."""
+    told: Counter = Counter()
+
+    def heard(event, *args, **kwargs):
+        if event.startswith(("/dew/mosaic_gpu/workers/", "/dew/mosaic_gpu/lowerings/")):
+            told[event.rsplit("/", 2)[-2] + "/" + event.rsplit("/", 1)[-1]] += 1
+
+    jax.monitoring.register_event_listener(heard)
+    try:
+        with (tempfile.TemporaryDirectory(prefix="dew-verdicts-") as verdicts,
+              verdict_store.verdicts_kept_in(verdicts), report.certifying(device), report.certifying_aside()):
+            yield told
+    finally:
+        jax.monitoring.unregister_event_listener(heard)
+
+
 def refused(record: dict) -> bool:
     """Whether a compiled record failed as a program: its error, or shared bytes past its block's limit
     (a Triton kernel's, or XLA's refusal of a block, which a Mosaic GPU program states only then)."""
