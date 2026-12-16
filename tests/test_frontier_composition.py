@@ -192,19 +192,15 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     deltas = {"/".join(path): bool(np.any(leaf))
               for path, leaf in predicted.items() if path[-1] == "pass_delta"}
     assert deltas and all(deltas.values()), deltas
-    # Each leaf by its name below its layer, a memory lane's update rows by their table (`CrossPassMemory`).
-    # A QSA indexer's weights choose its keys alone, which no derivative reads, and no loss of the objective's
-    # trains them (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
-    tables = ("beta_bias", "mix_bias")
-
-    def named(path) -> str:
-        table = next((table for table in tables if path[-1].startswith(f"{table}_")), None)
-        return "/".join((*path[1:-1], table or path[-1]))
-
+    # Each leaf by its name below its layer, each row of a memory's update tables its own (`CrossPassMemory`:
+    # a row the pass that applies its update reads, row 17067). A QSA indexer's weights choose its keys alone,
+    # which no derivative reads, and no loss of the objective's trains them (`IndexerTraining` takes an MLA
+    # indexer or MSA's selection): every other leaf takes one.
     moved: dict[str, bool] = {}
     for path, leaf in gradients.items():
         if "indexer" not in path:
-            moved[named(path)] = moved.get(named(path), False) or bool(np.any(leaf))
+            name = "/".join(path[1:])
+            moved[name] = moved.get(name, False) or bool(np.any(leaf))
     unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
     infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
     assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
