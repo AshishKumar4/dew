@@ -649,7 +649,7 @@ def test_a_ramped_balanced_read_refusing_a_position_reads_on_as_it_stood(phased)
     """A ramped balanced read three steps in, asked to restore a position whose plan reads by another rule
     (its steps' identity renamed), one a restart shifted where it is phased: it refuses the position before
     any of its reads changes (`RampedStream.set_state`, `PhasedStream.set_state`), so its buffer, its count,
-    its phases' readers and their shifts stand, and it reads on into the steps the uninterrupted read gives."""
+    its phases' readers and their shifts stand, and it reads on into the uninterrupted read's steps."""
     from dew.data.dataset import Ramp
     from dew.data.plan import PlanChanged
     from dew.data.ramp import ramped
