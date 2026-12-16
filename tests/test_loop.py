@@ -876,10 +876,12 @@ its first pass's exit alone runs it after the passes, so its later passes are on
 def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_passes_alone(name):
     """A count of passes given per call under a cut (`Loop.backprop_steps`) runs the passes before the cut
     under one scan that differentiates nothing, every value it reads stopped, and the passes after it under
-    one of no branch (`loop_window`): its step holds one switch, the held scan's, which no backward
-    transposes (row 16817: a loop holding a conditional keeps its all-reduces in its body); and where its
-    passes exit nowhere its compiled temporaries grow by the held passes' rows alone as its cap grows, where
-    a branch of every pass saved its residuals (a held pass's exit runs its coda over every row,
+    one more (`loop_window`): its step holds the held scan's switch, which no backward transposes (row 16817:
+    a loop holding a conditional keeps its all-reduces in its body), and where its window holds several
+    passes the window's, whose skipped steps hand their carry on, the parameters' gradients riding their taps
+    (row 17108); and where its passes exit nowhere its compiled temporaries grow by the held passes' rows
+    alone as its cap grows, where a branch of every pass saved its residuals (a held pass's exit runs its
+    coda over every row,
     `held_exits`)."""
     def scored(cap: int):
         model = tiny(num_layers=4, loop=Loop(cap, **CUT[name]), dtype="float32")
@@ -890,7 +892,7 @@ def test_a_cut_drawn_counts_backward_transposes_no_switch_and_saves_its_windows_
     # A drawn count's switch hands a skipped pass's carry on whole, forward and transposed alike.
     switches = [eqn for eqn in _switches(jax.make_jaxpr(counted)(*given, jnp.int32(2)).jaxpr)
                 if _handing_on(eqn.params["branches"][0].jaxpr)]
-    assert len(switches) == 1, len(switches)
+    assert len(switches) == 1 + (CUT[name]["backprop_steps"] > 1), len(switches)
     if CUT[name].get("exit_gate"):
         return
 
@@ -2191,6 +2193,24 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
     count within its window of two passes skips the window's step before its first later pass by a switch
     (`loop_window.window_passes`), which the region's partial sums let its backward transpose with no
     reduction held inside the passes' loop."""
+    _steps_as_one_device(case, count, gathered=True)
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("count", [1, 2])
+def test_a_window_reading_its_block_where_it_lies_skips_its_steps_before_the_first_later_pass(count):
+    """A loop over FSDP's four devices reading its block where it lies (`Loop.gathered` False), its gradient
+    cut to a window of two passes: at a count within the window, the window's steps before its first later
+    pass run no pass, a switch handing their carry on, the parameters' gradients riding their taps
+    (`loop_window.window_passes`), as a gathered loop's do, and its step is one device's (row 17108: a window
+    read where its block lies ran every step whatever the count)."""
+    _steps_as_one_device(FIRST_EXIT, count, gathered=False)
+
+
+def _steps_as_one_device(case: str, count: int | None, gathered: bool) -> None:
+    """`test_a_gathered_loops_step_over_four_devices_is_one_devices` of a loop reading its block gathered
+    (`gathered`) or where it lies: its step on four devices on par with one device's, and a count within
+    its window of passes skipping the window's steps before its first later pass by a switch."""
     from placement_parity import layouts_agree, x64
 
     from dew.distributed.placement import Layout
@@ -2202,7 +2222,7 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
 
     def model(wide: bool) -> CausalTransformer:
         # Every expert chosen, so no near tie routes a token apart in the arms.
-        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=True),
+        return tiny(num_layers=4, loop=Loop(**{"layers": (1, 3), **GATHERED[case]}, gathered=gathered),
                     mixture=Mixture(experts=4, top_k=4, layers=(1, 2)),
                     dtype="float64" if wide else "float32")
 
@@ -2232,7 +2252,8 @@ def test_a_gathered_loops_step_over_four_devices_is_one_devices(case, count):
             return step(put(tree), ids, cotangent, passes)
 
     draw = with_logit_cotangent(drawn(model(wide=False), *COUNTED_TOKENS), VOCAB, 0x7C3)
-    layouts_agree(run, draw, f"a gathered loop over four devices, {case}", four, ((), 1),
+    read = "a gathered loop" if gathered else "a loop reading its block where it lies"
+    layouts_agree(run, draw, f"{read} over four devices, {case}", four, ((), 1),
                   seeds=GATHERED_SEEDS)
     assert model(wide=False).gathered_span() == (1, 3)
     window = GATHERED[case].get("backprop_steps")
