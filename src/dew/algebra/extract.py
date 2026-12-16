@@ -189,7 +189,6 @@ def resolve_chunk_outcome(
 class _SolvedResult(tuple[float, np.ndarray]):
     """2-tuple `(opt_value, sol)` carrying HiGHS's optional verified `dual_bound`."""
 
-    __slots__ = ("dual_bound",)
     dual_bound: float | None
 
     def __new__(cls, opt_value: float, sol: np.ndarray, dual_bound: float | None) -> _SolvedResult:
