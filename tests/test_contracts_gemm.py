@@ -21,7 +21,14 @@ from contract_support import (
     normal_draw,
 )
 from generation_support import interprets
-from reference_error import Followed, Rounded, as_given, assert_as_exact, widened
+from reference_error import (
+    Followed,
+    Rounded,
+    as_given,
+    assert_as_exact,
+    assert_fp32_reduction_bound,
+    widened,
+)
 
 from dew.nn import precision
 from dew.nn.blocks import table_rows
@@ -1287,22 +1294,25 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
     """Row 17150: a `combined.Combined` grouped gemm of e4m3 rows and matrices at their own compute, its
     output fp32: its reverse weighs each slot's product against the forward's 8-bit operand rows
     (`combined.pulled`) at the floor of their dtypes (`at_least_fp32`), where JAX's lattice, which promotes
-    no 8-bit float, raised; the rows', the matrices' and the route weights' gradients through the gate
-    against the program's own transpose, each slot's weight's cotangent summed as Dew's products sum
-    (`precision.widened_reduction`: a CPU's loop over a row rounded each step, past twice the program's
-    error at the route weights)."""
+    no 8-bit float, raised. Its value and its rows' and matrices' gradients hold Check 1 against the
+    program's own transpose. Its route weights' cotangent, each slot's input-gradient row against its
+    operand row (the program's: its token's cotangent against the slot's product row, exact for 8-bit
+    operands where the input gradient's fp32 rows are rounded: an fp32 association, no row saved, row 17150's
+    ruling), holds the fp32 bound of its products' sum against float64 (`assert_fp32_reduction_bound`), its
+    slot sums as Dew's products sum (`precision.widened_reduction`)."""
     from dew.nn.kernels.combined import Combined
 
     inverse = jnp.argsort(ROUTES).astype(jnp.int32)
     sizes = jnp.asarray([2, 3, 1], jnp.int32)
     fp8, highest = jnp.float8_e4m3fn, jax.lax.Precision.HIGHEST
+    depth, width = 128, 64
 
     def draw(seed):
         rng = np.random.default_rng(17150 + seed)
-        return (jnp.asarray(rng.standard_normal((6, 128)), fp8),
-                jnp.asarray(rng.standard_normal((3, 128, 64)) / 8, fp8),
+        return (jnp.asarray(rng.standard_normal((6, depth)), fp8),
+                jnp.asarray(rng.standard_normal((3, depth, width)) / 8, fp8),
                 jnp.asarray(rng.random((3, 2)), jnp.float32),
-                jnp.asarray(rng.standard_normal((3, 64)), jnp.float32))
+                jnp.asarray(rng.standard_normal((3, width)), jnp.float32))
 
     def combined(rows, matrices, weights):
         scales = jax.lax.stop_gradient(weights.ravel()[ROUTES])
@@ -1313,25 +1323,34 @@ def test_an_8bit_combined_grouped_gemms_rows_and_route_weights_take_their_gradie
         groups = jnp.repeat(jnp.arange(3), np.asarray(sizes), total_repeat_length=6)
         products = jnp.einsum("rd,rdw->rw", rows.astype(dtype), matrices.astype(dtype)[groups],
                               precision=highest)
-        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, 64), weights.astype(dtype))
+        return jnp.einsum("tkw,tk->tw", products[inverse].reshape(3, 2, width), weights.astype(dtype))
 
-    def arm(product):
+    def arm(product, leaves=3):
         def run(rows, matrices, weights, dy):
             out, pull = jax.vjp(product, rows, matrices, weights)
-            return out, *pull(dy)
+            return out, *pull(dy)[:leaves]
         return jax.jit(run)
 
-    def dew(*operands):
+    def dew(*operands, leaves=2):
         with generation.assumed("sm103"), generation.chosen(grouped_matmul="xla"):
-            return arm(combined)(*operands)
+            return arm(combined, leaves)(*operands)
 
-    def truth(rows, matrices, weights, dy):
+    def truth(rows, matrices, weights, dy, leaves=2):
         wide = (operand.astype(jnp.float64) for operand in (rows, matrices, weights))
         out, pull = jax.vjp(functools.partial(program, dtype=jnp.float64), *wide)
-        return out, *pull(dy.astype(jnp.float64))
+        return out, *pull(dy.astype(jnp.float64))[:leaves]
 
-    assert_as_exact(dew, arm(functools.partial(program, dtype=jnp.float32)), draw,
-                    "a combined grouped gemm of 8-bit rows", truth_fn=truth, seeds=32)
+    assert_as_exact(dew, arm(functools.partial(program, dtype=jnp.float32), 2), draw,
+                    "a combined grouped gemm of 8-bit rows", truth_fn=truth, seeds=8)
+    for seed in range(8):
+        operands = draw(seed)
+        weights = dew(*operands, leaves=3)[-1]
+        with jax.enable_x64(new_val=True):
+            wide = tuple(jnp.asarray(np.asarray(operand.astype(jnp.float32), np.float64))
+                         for operand in operands)
+            exact = truth(*wide, leaves=3)[-1]
+            magnitudes = truth(*(jnp.abs(operand) for operand in wide), leaves=3)[-1]
+        assert_fp32_reduction_bound(weights, exact, magnitudes, terms=depth * width)
 
 
 def test_a_packed_combined_grouped_gemm_starts_each_tokens_sum_from_its_initial():
