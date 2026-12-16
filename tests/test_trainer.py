@@ -254,7 +254,9 @@ def test_a_run_goes_on_past_a_cooldown_or_final_evaluation_that_fails(tmp_path):
 
     tracker = RecordingTracker()
     FailingOnce.failed = False
-    state = make_trainer(tmp_path, objective=FailingOnce(), tracker=tracker).fit(
+    # A cooldown scales the rate its optimizer's state holds.
+    rated = optax.inject_hyperparams(optax.sgd)(learning_rate=0.1)
+    state = make_trainer(tmp_path, objective=FailingOnce(), optimizer=rated, tracker=tracker).fit(
         dataset(val=val_batches(3)), steps=4, log_every=1, eval_every=100,
         cooldowns=Cooldowns(at=(2,), length=2))
     assert int(state.step) == 4 and outcome(tracker) == ([(2, 1.0)], [], [4]), outcome(tracker)
