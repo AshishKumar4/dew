@@ -341,10 +341,14 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     from dew.nn.kernels.templates import compiling
     from dew.nn.sparse_selection import selected_bits
 
-    rows, queries, entries = 2, 4096, 1024
-    args = (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
-            *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
-                                                                     (rows, queries))))
+    queries, entries = 4096, 1024
+
+    def selection(rows):
+        return (jax.ShapeDtypeStruct((rows, queries, entries), jnp.bool_),
+                *(jax.ShapeDtypeStruct(shape, jnp.int32) for shape in ((rows, queries), (rows, queries, 2),
+                                                                         (rows, queries))))
+
+    args = selection(2)
 
     def packed(chosen, groups, own, docs):
         return selected_bits(chosen, groups, own, (docs, docs)).words
@@ -357,17 +361,19 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     with nn.logical_axis_rules(DEFAULT_RULES):
         for mesh in (split, heads):
             assert triton_kernels(lowered_for(jax.jit(packed), args, "sm103", mesh)) == {"packed_bits": 1}
-        mixed = Mesh(np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2), ("data", "tensor"),
-                     axis_types=(AxisType.Auto, AxisType.Explicit))
-        whole = NamedSharding(mixed, PartitionSpec())
-        # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
-        # alone, which names no device to lower for.
-        with compiling_for("sm103", mixed), jax.set_mesh(mixed):
-            lowered = jax.jit(packed).trace(*(jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=whole)
-                                              for arg in args)).lower()
-    # Each launch's selection operand (its first) a replica's one batch row of the two.
-    calls = [call for call in custom_calls(lowered) if call.target == TRITON_TARGET]
-    assert [call.operands[0][0] for call in calls] == [1], calls
+        # Two Auto data replicas beside an Explicit tensor axis (each argument replicated, two rows), and
+        # beside an Explicit fsdp axis splitting the batch (four rows): each launch on a device's one row.
+        devices = np.array(compile_only_gpus("sm103", count=4)).reshape(2, 2)
+        for axis, rows, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
+            mixed = Mesh(devices, ("data", axis), axis_types=(AxisType.Auto, AxisType.Explicit))
+            # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
+            # alone, which names no device to lower for.
+            with compiling_for("sm103", mixed), jax.set_mesh(mixed):
+                lowered = jax.jit(packed).trace(*(
+                    jax.ShapeDtypeStruct(arg.shape, arg.dtype, sharding=NamedSharding(mixed, placed))
+                    for arg in selection(rows))).lower()
+            calls = [call for call in custom_calls(lowered) if call.target == TRITON_TARGET]
+            assert [call.operands[0][0] for call in calls] == [1], (axis, calls)
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
 
 
