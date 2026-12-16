@@ -560,8 +560,7 @@ class _Lanes:
         result neither its lanes' place decides (`values`) nor an address up to a uniform term
         (`relative`)."""
         return (any(operand in self.varying for operand in op.operands)
-                and all(self.values.get(result) is None and result not in self.relative
-                        for result in op.results))
+                and all(self.values.get(made) is None and made not in self.relative for made in op.results))
 
 
 # A correctly rounded division (`div.rn.f32`, `inline_forms.quotients`) one float operation, as `emission`
