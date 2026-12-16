@@ -254,9 +254,14 @@ class BoundDraw[Owner](Partial):
         return bound
 
 
-jax.tree_util.register_pytree_node(
-    BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.func),
-    lambda func, children: BoundDraw(func, *children[0], **children[1]))
+def _rebuilt[Owner](func: Weakly[Owner], children: tuple) -> BoundDraw[Owner]:
+    """A `BoundDraw` rebuilt from its structure (its weak `func`) and its children, its owner taken back."""
+    args, keywords = children
+    return BoundDraw(func, *args, **keywords)
+
+
+jax.tree_util.register_pytree_node(BoundDraw, lambda bound: ((bound.args, bound.keywords), bound.func),
+                                   _rebuilt)
 
 
 def bound_draw[Owner](owner: Owner, function: Callable, **keywords) -> BoundDraw[Owner]:
