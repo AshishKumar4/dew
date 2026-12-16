@@ -343,8 +343,17 @@ def _laid_by_uses(jaxpr, found: MutableMapping, elementwise: frozenset, indexed:
     """Each array of `jaxpr` an index's arithmetic alone computes (`indexed`: a mask of a tile's rows and
     columns), which no rule lays, laid as Mosaic GPU's inference lays it from its uses: as an elementwise
     operation's other arrays of its shape, one layout all of them, its readers met before it (a select's of
-    a laid tile lays its mask, the mask its comparison's operands, those their iotas)."""
+    a laid tile lays its mask, the mask its comparison's operands, those their iotas); an operand of a call
+    (a jitted `where`'s) as its callee's input is laid in the call's region (`_nested`)."""
     for equation in reversed(jaxpr.eqns):
+        inner, region = programs.called(equation), found.regions.get(id(equation)) if isinstance(
+            found, Layouts) else None
+        if inner is not None and region is not None:
+            for atom, var in zip(equation.invars, inner.invars, strict=False):
+                if (isinstance(atom, jax_core.Var) and atom in indexed and found.get(atom) is None
+                        and region.get(var) is not None):
+                    found[atom] = region[var]
+            continue
         if equation.primitive not in elementwise and equation.primitive is not lax.select_n_p:
             continue
         shape = getattr(equation.outvars[0].aval, "shape", ())
