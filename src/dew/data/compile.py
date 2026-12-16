@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+import sys
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Literal, NamedTuple, Protocol, runtime_checkable
@@ -108,7 +109,7 @@ from dew.data.lowering import (
 )
 from dew.data.materialize import _materialize, _Memory
 from dew.data.mixing import CorpusCounts, Proportions, mixed_indexed, warn_rejections
-from dew.data.ordering import Places
+from dew.data.ordering import PassWindows, Places
 from dew.data.phase_corpora import (
     _continued,
     _corpora,
@@ -1829,6 +1830,25 @@ def _training_reader(
     return _Host(opened, host) if host else opened
 
 
+def _windowed(build: _Build, pipeline: Pipeline, partition: DataPartition) -> bool:
+    """Whether the read `build` lowers for `partition` windows an order that ends by index, each pass's
+    windows its own (`PassWindows`, `rules.windows`): as its datasets are made, none of them read (a window
+    shuffle of a stream, or of an order that never ends, windows as Grain's does)."""
+    if build.read == "streamed" or not any(isinstance(stage, Shuffle) and stage.window
+                                           for stage in _steps(pipeline)):
+        return False
+    made = dataclasses.replace(build, loading=build.loading.unsized())
+    found, seen = [made.batch_order(pipeline, partition)[0]], set()
+    while found:
+        dataset = found.pop()
+        if isinstance(dataset, PassWindows) and len(dataset) != sys.maxsize:
+            return True
+        if id(dataset) not in seen:
+            seen.add(id(dataset))
+            found.extend(dataset.parents)
+    return False
+
+
 def _training_plan(
     partition: DataPartition, *, pipeline: Pipeline, build: _Build, plan: Plan, host: tuple[HostStep, ...]
 ) -> Plan:
@@ -1861,12 +1881,13 @@ def _training_plan(
     # The topology a balance deals a step's rows over (`dew.data.balance.balanced_order`), the same at a
     # step's end on any (its rows one set) and another inside it.
     dealt = {"balance": [partition.count, partition.row_multiple]} if "balance" in plan.rules else {}
+    windows = {"windows": PassWindows.WINDOWS} if _windowed(build, pipeline, partition) else {}
     if build.global_order:
-        return dataclasses.replace(plan, topology=dealt)
+        return dataclasses.replace(plan, rules={**plan.rules, **windows}, topology=dealt)
     # The plan its positions name: its rules its build's, and Grain's, whose iterator state its position
     # holds (`GRAIN`).
     return dataclasses.replace(
-        plan, rules={**build.rules(pipeline), "grain": GRAIN},
+        plan, rules={**build.rules(pipeline), "grain": GRAIN, **windows},
         # An elastic read's order is one reader's at any count, its position every reader's.
         topology={"elastic": True, **dealt} if build.elastic else {
             **dealt,
