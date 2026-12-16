@@ -529,7 +529,9 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
     found = [binary for binary in assembled.binaries(compiled) if "top_k_mask" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
     if entries == 8192:
-        assert _launched_on_meshes(chosen, (scores, keep), assembled.MOSAIC_TARGET.decode()) == ([1, 1], [1])
+        # One launch a device, each of the mixed mesh's on its replica's 512 rows (a batch row's queries).
+        launched = _launched_on_meshes(chosen, (scores, keep), assembled.MOSAIC_TARGET.decode())
+        assert launched == ([1, 1], [512]), launched
 
 
 @pytest.mark.mesh(devices=4)
