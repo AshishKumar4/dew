@@ -171,10 +171,18 @@ def on_devices(state: TrainState, key: jax.Array, mesh: Mesh
     refuse_past(counted)
 
     def placed(leaf):
-        return leaf if leaf.sharding.device_set <= devices else transfer(leaf, spec_on(mesh)(leaf))
+        return transfer(leaf, spec_on(mesh)(leaf)) if copied_in(leaf.sharding, devices) else leaf
 
     variables, ema = jax.tree.map(placed, weights)
     return dataclasses.replace(state, variables=variables, ema=ema), placed(key), counted
+
+
+def copied_in(sharding: jax.sharding.Sharding, devices: set) -> bool:
+    """Whether a rollout's policy reads a leaf placed by `sharding` as a copy in `devices`' own memory
+    (`on_devices`): one held on other devices (a host run's, on its CPU companion), or in their host memory
+    (an EMA a layout keeps there, `Layout(host=("ema",))`), which a program on the devices reads beside
+    their own arrays in no other space."""
+    return not sharding.device_set <= devices or sharding.memory_kind not in (None, "device")
 
 
 def policy_bytes(weights, shardings, mesh: Mesh) -> Held:
@@ -187,7 +195,7 @@ def policy_bytes(weights, shardings, mesh: Mesh) -> Held:
     devices = set(mesh.devices.flat)
     held = {device: [0, 0] for device in devices}
     for leaf, sharding in zip(jax.tree.leaves(weights), jax.tree.leaves(shardings), strict=True):
-        copied = not sharding.device_set <= devices
+        copied = copied_in(sharding, devices)
         shaped = jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=sharding)
         target = spec_on(mesh)(shaped) if copied else sharding
         if target.memory_kind in (None, "device"):
