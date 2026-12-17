@@ -818,6 +818,8 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
             assert_leaves_equal(read["params"], want["params"], f"{where}, ema={ema}")
             assert np.isfinite(np.asarray(model.apply(jax.device_get(read), ids))).all()
     if groups == 1:
+        from jax.core import Tracer
+
         from dew.inference import TextGeneration
         from dew.sampling import Sampling, generate
 
@@ -825,7 +827,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
 
         def key(seed):
             drawn = made(seed)
-            traced.append(isinstance(drawn, jax.core.Tracer))
+            traced.append(isinstance(drawn, Tracer))
             return drawn
 
         with monkeypatch.context() as patched:
