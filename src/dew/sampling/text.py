@@ -677,8 +677,7 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
             ) -> tuple[DecoderState, jax.Array, jax.Array | None]:
         width = tokens.shape[1]
         layout = _step_layout(state, width, tree)
-        # A shallow call runs the loop's first `passes` passes alone (`DecodeOps.shallow`).
-        counted = {} if passes is None else {"loop_passes": passes}
+        counted = {} if passes is None else {"loop_passes": passes}  # `DecodeOps.shallow`'s first passes
 
         def append(valid):
             # The step's tokens laid out once (`Coordinates`), a staged call's states kept apart (`staged`).

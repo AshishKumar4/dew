@@ -111,11 +111,12 @@ class Verify(Protocol):
     the program carries no rebuild. A `tree` block's tokens are a tree's root and nodes, each reading
     the row's prefix and its ancestors (`dew.sampling.trees.TreeBlock`). A `staging` call keeps every
     state it overwrites after each token it feeds (`dew.nn.kv_cache.staged`), so `DecodeOps.commit` keeps
-    any prefix of its tokens."""
+    any prefix of its tokens. A call of `passes` runs a looped model's first passes alone
+    (`DecodeOps.shallow`), every pass where None."""
 
     def __call__(self, state: DecoderState, tokens: jax.Array, valid: jax.Array, /, *,
-                 rebuilds: bool = True, tree: TreeBlock | None = None, staging: bool = False
-                 ) -> tuple[DecoderState, jax.Array, jax.Array | None]: ...
+                 rebuilds: bool = True, tree: TreeBlock | None = None, staging: bool = False,
+                 passes: int | None = None) -> tuple[DecoderState, jax.Array, jax.Array | None]: ...
 
 
 Propose = Callable[[DecoderState, jax.Array, jax.Array | None, jax.Array | None, jax.Array,
