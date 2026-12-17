@@ -45,3 +45,56 @@ def test_a_journaled_cohort_asked_at_another_count_of_its_policys_passes_is_refu
     with pytest.raises(ValueError):
         collector.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
     assert collect(collector, state) == episodes
+
+
+class _Drawn:
+    """A policy's draws as the protocol before a looped model's counts stated them (`EpisodeInference`, no
+    `loop_passes`), each call the bound policy's own."""
+
+    def __init__(self, bound):
+        self.bound = bound
+
+    def __call__(self, inputs, max_new_tokens, /, *, key, sampling):
+        return self.bound(inputs, max_new_tokens, key=key, sampling=sampling)
+
+    def __getattr__(self, name):
+        return getattr(self.bound, name)
+
+
+class _Policy:
+    """A policy whose draws are the protocol's before counts (`_Drawn`)."""
+
+    def __init__(self, policy):
+        self.policy = policy
+
+    def bind(self, variables, progress):
+        return _Drawn(self.policy.bind(variables, progress))
+
+    def __getattr__(self, name):
+        return getattr(self.policy, name)
+
+
+def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_refused_a_counted_one():
+    """A policy whose draws take no `loop_passes` (the `EpisodeInference` protocol before a looped model's
+    counts) draws a cohort at no count as Dew's own policy draws it, each draw called as the protocol states
+    it, and a cohort asked at a count of passes is refused before any environment opens
+    (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused); a count is
+    asked of a call that takes it, by name or by its keywords, alone."""
+    from dew.inference.rollouts import counted
+
+    trainer, collector = build(environment())
+    state = trainer.initial_state()
+    episodes = collect(collector, state)
+    before = replace(collector, policy=_Policy(collector.policy))
+    assert collect(before, state) == episodes
+    with pytest.raises(TypeError):
+        before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
+
+    def named(*, key, loop_passes=None):
+        del key, loop_passes
+
+    def keywords(**given):
+        del given
+
+    assert counted(_Drawn.__call__, None, "a policy") == {}
+    assert counted(named, 2, "a policy") == counted(keywords, 2, "a policy") == {"loop_passes": 2}

@@ -674,18 +674,15 @@ class EpisodeCollector:
 
     def _turns(self, slots: list[EpisodeProgress], policy: EpisodeInference, key: jax.Array,
                run: JournalRun | None, policy_step: int, binding_id: str, sampling: Sampling,
-               passes: int | None = None) -> None:
+               counted_by: Mapping[str, int]) -> None:
         """Run the cohort turn by turn until every rank's slots are finished, each generation at a looped
-        model's `passes` where given (`Snapshot.loop_passes`).
+        model's count of passes where one is set (`counted_by`, `rollouts.counted`'s keywords).
 
         A turn packs the contexts, agrees on whether any slot is still
         running, generates for the whole cohort and steps the environments.
         Every environment entered here is released before returning, and
         the slots are verified once the loop ends.
         """
-        # A count asked of the policy alone where one is set (`rollouts.counted`, row 17569), refused before
-        # any environment opens where the policy takes none.
-        keywords = counted(policy, passes, "an episode policy")
         with ExitStack() as stack:
             agreed("episode reset", lambda: self._open(slots, stack, run, policy_step, binding_id))
             for turn in range(self.max_turns):
@@ -696,7 +693,7 @@ class EpisodeCollector:
                     break
                 generation = agreed("episode generation", lambda inputs=inputs, turn=turn: policy(
                     inputs, self.max_new_tokens,
-                    key=jax.random.fold_in(key, turn), sampling=sampling, **keywords))
+                    key=jax.random.fold_in(key, turn), sampling=sampling, **counted_by))
                 agreed("episode tool step", lambda generation=generation, turn=turn: self._advance(
                     slots, generation, policy_step, binding_id, turn, run, sampling))
             agreed("episode verification", lambda: self._verify(slots, policy_step, binding_id, run))
@@ -754,6 +751,9 @@ class EpisodeCollector:
                                     lambda: described)
             if self.cache is not None:
                 policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
+            # A count asked of the policy that draws alone where one is set, refused before any environment
+            # opens where it takes none (`rollouts.counted`, row 17569).
+            counted_by = counted(policy, snapshot.loop_passes, "an episode policy")
         except BaseException:
             # Every process meets a failed or differing preparation or server: none holds a server for a
             # later cohort, which every process then makes alike.
@@ -771,8 +771,7 @@ class EpisodeCollector:
                 if self.journal is not None:
                     run, binding_id = self._bound_journal(
                         journal_stack, snapshot, ids, signature, processes, rank, binding_id)
-                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling,
-                            snapshot.loop_passes)
+                self._turns(slots, policy, snapshot.key, run, policy_step, binding_id, sampling, counted_by)
         except BaseException as failure:
             error = failure
         try:
