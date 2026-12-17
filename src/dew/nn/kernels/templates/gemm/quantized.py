@@ -10,7 +10,7 @@ import contextvars
 import dataclasses
 import functools
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import jax
@@ -78,30 +78,57 @@ def _block_max(acc: jax.Array, block: int) -> jax.Array:
     if _EPILOGUE_LAYOUT.get() is None and columns % block == 0:
         return jnp.repeat(largest_magnitude(acc.reshape(rows, columns // block, block), -1), block, axis=1)
     words = magnitude_words(acc)
-    block_id = _block_ids(acc.shape, block)
     peaks = jnp.zeros_like(words)
-    for group, peak in enumerate(_blocks_reduced(words, block, words.dtype.type(0))):
-        peaks = jnp.where(block_id == group, jax.lax.broadcast_in_dim(peak, acc.shape, (0,)), peaks)
+    for start, peak in zip(range(0, columns, block), _blocks_reduced(words, block, words.dtype.type(0)),
+                           strict=True):
+        peaks = jnp.where(_in_columns(acc.shape, start, start + block),
+                          jax.lax.broadcast_in_dim(peak, acc.shape, (0,)), peaks)
     return jax.lax.bitcast_convert_type(peaks, acc.dtype)
 
 
-def _block_ids(shape: tuple[int, ...], block: int) -> jax.Array:
-    """Each column's `block`-column group (`block` a power of two) of a tile of `shape`: its column's iota
-    shifted, as a warpgroup's accumulator layouts lower it."""
-    return jax.lax.broadcasted_iota(jnp.int32, shape, 1) >> jnp.int32(block.bit_length() - 1)
+def _in_columns(shape: tuple[int, ...], start: int, stop: int) -> jax.Array:
+    """Whether each column of a tile of `shape` is in `[start, stop)`: its column's iota against constants of
+    the trace, as a warpgroup's accumulator layouts lower it."""
+    column = jax.lax.broadcasted_iota(jnp.int32, shape, 1)
+    return (column >= start) & (column < stop)
 
 
-def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.max) -> list[jax.Array]:
+def block_spans(columns: int, block: int, sliced: int) -> Iterator[tuple[int, int, int, int]]:
+    """Each `block`-column group of a `columns`-wide chunk as `(start, stop, low, high)`: its columns
+    `[start, stop)`, within the slices of the accumulator they touch, `[low, high)`, whole `sliced` columns
+    (`Issuer.sliced_columns`: its register fragments', a selection of the registers holding them), its
+    boundary fragments with it (a three-column block's 8-column fragment, or two where it crosses one)."""
+    for start in range(0, columns, block):
+        stop = start + block
+        yield start, stop, start - start % sliced, min(columns, -(-stop // sliced) * sliced)
+
+
+def _blocks_reduced(values: jax.Array, block: int, fill: jax.Array, reduce=jnp.max,
+                    sliced: int | None = None) -> Iterator[jax.Array]:
     """Each `block`-column group's row reduction (`reduce`: maxima, or sums with a `fill` of zero) of `values`
-    (`[rows, columns]`): one row reduction a group, its columns selected by their group (`_block_ids`), the
-    others `fill`, the form Mosaic GPU lowers in a warpgroup's accumulator layouts (tcgen05's and WGMMA's),
-    where a reshape to the blocks and its transpose has no lowering (row 12721); one group's, its row
-    reduction alone."""
-    groups = values.shape[1] // block
-    if groups == 1:
-        return [reduce(values, axis=1)]
-    block_id = _block_ids(values.shape, block)
-    return [reduce(jnp.where(block_id == group, values, fill), axis=1) for group in range(groups)]
+    (`[rows, columns]`), in turn: one row reduction a group over the slices its columns touch (`block_spans`,
+    of `sliced` columns: the whole chunk where None), a slice's columns outside its range `fill`
+    (`_in_columns`), the form Mosaic GPU lowers in a warpgroup's accumulator layouts (tcgen05's and
+    WGMMA's), where a reshape to the blocks and its transpose has no lowering (row 12721); a group of whole
+    slices, their reduction alone. Yielded a group at a time, so a writer stores each as it comes and holds
+    one group's slices and reduction, not every group's (`BlockRows`): a mask over the whole chunk a group
+    held a chunk a group (a B200's three-head indexer sums spilled 5 KB a thread at every tile)."""
+    columns = values.shape[1]
+    for start, stop, low, high in block_spans(columns, block, sliced or columns):
+        span = values if (low, high) == (0, columns) else values[:, low:high]
+        if (low, high) != (start, stop):
+            span = jnp.where(_in_columns(span.shape, start - low, stop - low), span, fill)
+        yield reduce(span, axis=1)
+
+
+def written_registers(outputs: tuple, share: int, chunk: int) -> int:
+    """The fp32 registers a consumer thread holds past its chunk's values while its staged `outputs`
+    (`outputs`'s) are written, at a `share` of rows by `chunk` columns staged at once: the most any block
+    rows' writer forms (`BlockRows.registers`), none for another output."""
+    from dew.nn.kernels.templates import stores
+
+    return max((output.write.registers(share, chunk, output.divisor) for output in outputs
+                if isinstance(output, stores.Output) and isinstance(output.write, BlockRows)), default=0)
 
 
 def _divided(numerator: jax.Array | float, denominator: jax.Array | float) -> jax.Array:
@@ -361,7 +388,7 @@ def _rounding_as_traced():
 class Form(NamedTuple):
     """How a several-output call stores one of its outputs (`Hooks.out_forms`; a tile of its own where None):
     `divisor` of its tile's columns a stored value. Reduced (the default): the value its epilogue broadcast
-    across each `divisor`-column block, one a row a block (a next product's block scales, `reduced`),
+    across each `divisor`-column block, one a row a block (a next product's block scales, `BlockRows`),
     `transposed` its rows contiguous (`[columns // divisor, rows]`, as a block-scaled product reads them).
     `packed`: two 4-bit codes a byte (`divisor` 2, row-major), the even column's in its low nibble, as a
     sub-byte array packs them (NVFP4's E2M1 codes, `paired`; row 12743). `narrowed`, where nonzero: its
@@ -369,7 +396,7 @@ class Form(NamedTuple):
     whole runs of `narrowed` columns, `divisor` of them a stored run (a wide gated product's hidden
     activation, one of each gate and up run, `templates.gemm.wide.GROUP`), stored as computed; a tile, and
     every piece its issuer reads out at once, holds whole `unit`s. `summed`: each block's row sum of the
-    epilogue's own values (`summed_blocks`), fp32 and transposed, `[columns // divisor, rows]`: a row's
+    epilogue's own values (`BlockRows`), fp32 and transposed, `[columns // divisor, rows]`: a row's
     partial sums, whose sum over the blocks (a finishing reduction past the launch) is its sum over the
     product's columns, so no `[rows, columns]` value is stored for a row reduction."""
 
@@ -489,28 +516,37 @@ def _form(form: Form | tuple) -> Form:
     return form if isinstance(form, Form) else Form(*form)
 
 
-def reduced(buffer, piece: jax.Array) -> None:
-    """A reduced output's chunk written (`stores.Output.write`): `piece`, a consumer's rows by the chunk's
-    columns (its staging's, whole blocks: `formed`), each block's value broadcast across its columns by its
-    epilogue, into `buffer` (`[blocks, rows]`, transposed: `forms_refusal`) as each row's maximum over each
-    block, a buffer row a block: one row reduction a block of the accumulator's layout (`_blocks_reduced`),
-    which Mosaic GPU lowers where a strided read of every `divisor`-th column, or a reshape to the blocks and
-    its transpose, does not (on sm90 and sm100). A chunk of
-    tcgen05's 64 columns holds four NVFP4 blocks (row 12721), a Hopper one a block."""
-    blocks = buffer.shape[0]
-    maxima = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(-jnp.inf))
-    for block, peak in enumerate(maxima):
-        buffer[block, :] = peak.astype(buffer.dtype)
+@dataclasses.dataclass(frozen=True)
+class BlockRows:
+    """A reduced or summed output's chunk written (`stores.Output.write`): `piece`, a consumer's rows by the
+    chunk's columns (its staging's, whole blocks: `formed`), into `buffer` (`[blocks, rows]`, transposed:
+    `forms_refusal`) as each row's fp32 sum over each block where `summed` (its epilogue's own values), else
+    its maximum (each block's value broadcast across its columns by its epilogue: a block scale's), a buffer
+    row a block: one row reduction a block over the `sliced`-column slices of the accumulator its columns
+    touch (`_blocks_reduced`, `Issuer.sliced_columns`), which Mosaic GPU lowers where a strided read of
+    every `divisor`-th column, or a reshape to the blocks and its transpose, does not (on sm90 and sm100). A
+    chunk of tcgen05's 64 columns holds four NVFP4 blocks (row 12721), a Hopper one a block."""
 
+    summed: bool
+    sliced: int
 
-def summed_blocks(buffer, piece: jax.Array) -> None:
-    """A summed output's chunk written (`stores.Output.write`): `piece`, a consumer's rows by the chunk's
-    columns of its epilogue's own values, into `buffer` (`[blocks, rows]`) as each row's fp32 sum over each
-    block, a buffer row a block (`_blocks_reduced`'s row reductions, as `reduced` writes its maxima)."""
-    blocks = buffer.shape[0]
-    sums = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // blocks, jnp.float32(0), jnp.sum)
-    for block, total in enumerate(sums):
-        buffer[block, :] = total.astype(buffer.dtype)
+    def registers(self, share: int, chunk: int, block: int) -> int:
+        """The fp32 registers a consumer thread holds past its chunk's values as it writes a `share` of rows
+        by `chunk` columns of `block`-column blocks: a block filling no whole slices (`block_spans`) masks
+        the slices its columns touch, a tile of their columns formed, where a block of whole slices reads
+        its registers as they are."""
+        from dew.nn.kernels.templates import resources
+
+        masked = [high - low for start, stop, low, high in block_spans(chunk, block, self.sliced)
+                  if (low, high) != (start, stop)]
+        return -(-share * max(masked, default=0) // resources.THREADS)
+
+    def __call__(self, buffer, piece: jax.Array) -> None:
+        fill, reduce = (jnp.float32(0), jnp.sum) if self.summed else (jnp.float32(-jnp.inf), jnp.max)
+        rows = _blocks_reduced(piece.astype(jnp.float32), piece.shape[1] // buffer.shape[0], fill, reduce,
+                               self.sliced)
+        for block, row in enumerate(rows):  # each block's row stored as it comes
+            buffer[block, :] = row.astype(buffer.dtype)
 
 
 def paired(buffer, piece: jax.Array) -> None:
@@ -532,10 +568,11 @@ def _pairs(codes: jax.Array) -> jax.Array:
     return both[..., 0] | (both[..., 1] << jnp.uint8(4))
 
 
-def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
+def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple, sliced: int) -> tuple:
     """A consumer's share `part` of each output as its family stages it: `(shape, dtype)` for a tile,
-    `stores.Output` for one a form stores (`forms_of`), written by `paired` where packed, `summed_blocks`
-    where summed, else `reduced`."""
+    `stores.Output` for one a form stores (`forms_of`), written by `paired` where packed, else by its blocks'
+    rows (`BlockRows`) over the `sliced` columns its family's accumulator slices come in
+    (`Issuer.sliced_columns`), which reserve its family's reduction scratch (`stores.Output.reduces`)."""
     from dew.nn.kernels.templates import stores
 
     if not forms:
@@ -546,9 +583,9 @@ def outputs(part: tuple[int, int], dtypes: tuple, forms: tuple) -> tuple:
             return part, jnp.dtype(dtype)
         if form.narrowed:
             return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, narrowed=True)
-        write = paired if form.packed else summed_blocks if form.summed else reduced
+        write = paired if form.packed else BlockRows(form.summed, sliced)
         return stores.Output(part, jnp.dtype(dtype), divisor=form.divisor, write=write,
-                             transposed=form.transposed)
+                             transposed=form.transposed, reduces=not form.packed)
 
     return tuple(output(dtype, form) for dtype, form in zip(dtypes, _formed(forms), strict=True))
 
@@ -575,7 +612,7 @@ def _chunk_unit(out_forms: tuple | None) -> int | None:
 def formed(config, out_forms: tuple | None):
     """`config` (a GEMM tile) staging its outputs whole units of its forms' columns at a time where the call
     stores outputs in forms (`Hooks.out_forms`; two buffers, `_block_chunk`'s columns), so each chunk a form's
-    `write` takes is whole blocks and pairs (`reduced`, `paired`); `config` as it is elsewhere, where it
+    `write` takes is whole blocks and pairs (`BlockRows`, `paired`); `config` as it is elsewhere, where it
     states its staging, or where it stages no such chunk (a tcgen05 tile's 128-column FP8 blocks, wider than
     the 64 columns its issuer reads out at once: `Tiles.chunked_refusal`), which `forms_refusal` refuses, so
     its family declines."""
@@ -586,31 +623,35 @@ def formed(config, out_forms: tuple | None):
     unit = _chunk_unit(out_forms)
     if unit is None or config.staging is not None:
         return config
-    staging = (_block_chunk(config.issued(bundles.named(config.family, jnp.bfloat16, None)), unit),
+    family = bundles.named(config.family, jnp.bfloat16, None)
+    issued = config.issued(family)
+    staging = (_block_chunk(issued, unit, family.specialized(config.share, issued[0]).sliced_columns),
                stores.OUTPUT_BUFFERS)
     if config.chunked_refusal(staging) is not None:
         return config
     return dataclasses.replace(config, staging=staging)
 
 
-def _block_chunk(issued: tuple[int, int], unit: int) -> int:
+def _block_chunk(issued: tuple[int, int], unit: int, sliced: int) -> int:
     """The columns a chunk of outputs in forms stages, its tile's `issued` columns and pieces
     (`Tiles.issued`): a piece its issuer reads out narrower than the tile, where whole `unit`s (tcgen05's 64
-    columns of tensor memory, four NVFP4 blocks), so no piece is sliced in registers; else one unit, a slice
-    of a register accumulator's (row 12721)."""
+    columns of tensor memory, four NVFP4 blocks), so no piece is sliced in registers; else the least whole
+    units a slice of a register accumulator takes whole (`sliced`, `Issuer.sliced_columns`: mma.sync's 32
+    columns at two row warps, an 8-column unit four of them; row 12721)."""
     columns, piece = issued
-    return piece if piece < columns and piece % unit == 0 else unit
+    return piece if piece < columns and piece % unit == 0 else math.lcm(unit, sliced)
 
 
-def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None:
+def forms_refusal(out_forms: tuple | None, config, *, whole: bool) -> str | None:
     """Why a GEMM launch at `config` stores no output in its form (`Hooks.out_forms`), None where it does or
-    the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `reduced`,
-    `summed_blocks` and `paired` write), each reduced output transposed (`reduced` writes a block's maxima,
-    `summed_blocks` its sums, as its buffer's row, no strided column), and its call dense (a transposed store
-    takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a share's from its first,
-    `stores._aligned_ladder`: a grouped tile's share starts mid-tile); a narrowed output (`Form.narrowed`)
-    where the tile's family stores one (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples
-    of its divisor."""
+    the call states none: its staging whole units of the forms' columns a chunk (`formed`, which `BlockRows`
+    and `paired` write), each reduced output transposed (`BlockRows` writes a block's maxima or sums as its
+    buffer's row, no strided column), and its tiles' shares stored `whole`
+    (a transposed store takes a share's whole rows, `stores.transposed_rows`, and a packed row's store a
+    share's from its first, `stores._aligned_ladder`): a dense call's, or a grouped one's whose groups are
+    whole tiles (`row_tiles.whole_tiles`: a vmapped batch's groups of its sequence's length), not one whose
+    tile's share starts mid-tile; a narrowed output (`Form.narrowed`) where the tile's family stores one
+    (`mosaic.Transport.stores_narrowed`), its stated chunk whole multiples of its divisor."""
     from dew.nn.kernels.templates import bundles
 
     narrowed = [form for form in _formed(out_forms) if form is not None and form.narrowed]
@@ -618,9 +659,9 @@ def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None
         family = bundles.named(config.family, jnp.bfloat16, None)
         if not family.stores_narrowed:
             return f"a {config.family} launch stores no output narrower than its tile"
-        if not dense:
-            return ("a narrowed output is a dense call's (a scattered one's rows land a row at a time, none "
-                    "narrowed)")
+        if not whole:
+            return ("a narrowed output is a whole-tile call's (a scattered one's rows land a row at a time, "
+                    "none narrowed)")
         # Its epilogue narrows whole runs (`Form.unit`): every tile's and every piece its issuer reads out at
         # once (tcgen05's 64 columns), and its stated chunk whole stored columns.
         unit = math.lcm(*(form.unit for form in narrowed))
@@ -637,8 +678,8 @@ def forms_refusal(out_forms: tuple | None, config, *, dense: bool) -> str | None
     if any(form is not None and not (form.packed or form.transposed or form.narrowed)
            for form in _formed(out_forms)):
         return "a launch stores a reduced output transposed, a buffer row a block"
-    if not dense:
-        return "an output in a form is a dense call's"
+    if not whole:
+        return "an output in a form is a call's whose tiles store whole shares (dense, or whole-tile groups)"
     return None
 
 
@@ -675,12 +716,12 @@ def trimmed(outs: tuple, forms: tuple, rows: int | None, columns: int | None = N
     return tuple(one(out, form) for out, form in zip(outs, held, strict=True))
 
 
-def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, dense: bool) -> tuple[tuple, tuple]:
+def typed_outputs(dtypes: tuple, out_forms: tuple | None, config, *, whole: bool) -> tuple[tuple, tuple]:
     """A `gmm` call's outputs' dtypes and forms (`forms_of`), refused where its tile stores none of them
     (`forms_refusal`): a direct call's as a launch's planning refuses it."""
     typed = tuple(jnp.dtype(dtype) for dtype in dtypes)
     forms = forms_of(out_forms, typed)
-    if (refusal := forms_refusal(forms, config, dense=dense)) is not None:
+    if (refusal := forms_refusal(forms, config, whole=whole)) is not None:
         raise ValueError(f"{config}: {refusal}")
     return typed, forms
 
