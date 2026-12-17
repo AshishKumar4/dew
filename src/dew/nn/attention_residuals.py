@@ -60,7 +60,6 @@ from flax import linen as nn, struct
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
-from .kernels.mixed_sources import mixed_sources
 from .norms import residual_rmsnorm
 from .precision import at_least_fp32, computed_einsum
 from .sharding import constrained, declared, residual_axes
@@ -762,6 +761,7 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     pass's sub-blocks, `PeriodReads`, its sources padded to the last sub-block's count, each one it does not
     read zero and weighed zero): one it does not read takes no share and is no term of the softmax, its mean
     over the ones it reads."""
+    from .kernels.mixed_sources import mixed_sources
     from .pass_rules import over_streams
 
     values = tuple(values)
