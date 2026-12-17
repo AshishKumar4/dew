@@ -194,6 +194,11 @@ def test_a_bf16_layer_trains_on_the_template():
         assert kernels == {"mosaic_gpu"}, found
 
 
+BACKWARD_LAUNCHES = ("recurrence_scores_back", "recurrence_reverse", "recurrence_local_back",
+                     "recurrence_query_key")
+"""The template's fast backward's launches a layer's gradient compiles (`mainloop_backward.gradients`)."""
+
+
 @COMPILES_ON_CPU
 @lowers("sm80")
 def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
@@ -204,7 +209,7 @@ def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
     the compensated value sum's running total, carry and partial, and spilled at every value block, and the
     template refused the training call (row 17164)."""
     from fla_gdn_support import KernelCase
-    from kernel_compile import compile_mosaic_kernels, failures, spills
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
 
     from dew.nn.kernels import generation
 
@@ -213,7 +218,10 @@ def test_an_a100s_bf16_layer_trains_on_the_template_spilling_nothing():
     case = KernelCase("an A100's bf16 Mamba-3 training", lambda: (trained, operands))
     with generation.chosen(gated_delta_rule="mosaic_gpu"):
         found = compile_mosaic_kernels([case], "sm80")
-    assert not failures(found) and not spills(found), (failures(found), spills(found))
+    assert not (failed := mosaic_failures(found)), "\n".join(failed)
+    # Its fast backward's launches compiled, not the portable math's gradient beside a Mosaic forward.
+    compiled = {kernel["kernel"] for record in found for kernel in record.get("kernels", ())}
+    assert all(any(name.startswith(launch) for name in compiled) for launch in BACKWARD_LAUNCHES), compiled
 
 
 def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template():
