@@ -408,7 +408,8 @@ def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys(
 
     def packed(params, ids):
         cache = allocated_cache(model, params, ids.shape[0])
-        out, _ = model.apply({**params, "cache": cache}, ids, decode=True, coordinates=laid, mutable=["cache"])
+        out, _ = model.apply({**params, "cache": cache}, ids, decode=True, coordinates=laid,
+                             mutable=["cache"])
         return out[:, 3:]
 
     def alone(model):
