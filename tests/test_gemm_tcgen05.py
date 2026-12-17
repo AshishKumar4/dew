@@ -195,8 +195,8 @@ def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_g
     rng = np.random.default_rng(41)
     x = jnp.asarray(rng.integers(-3, 4, size=(rows, 128)), jnp.bfloat16)
     w = jnp.asarray(rng.integers(-3, 4, size=(len(sizes), 128, 64)), jnp.bfloat16)
-    product = functools.partial(mosaic_gpu.gmm, tiles=tiles, out_dtype=jnp.float32, multiprocessors=2,
-                                interpret=grouped_launch.INTERPRETED)
+    product = functools.partial(mosaic_gpu.gmm, tiles=tiles, transpose_rhs=False, out_dtype=jnp.float32,
+                                multiprocessors=2, interpret=grouped_launch.INTERPRETED)
     with generation.assumed(generation_name):
         got = jax.jit(product)(x, w, jnp.asarray(sizes, jnp.int32))
     expected = np.zeros((rows, 64))

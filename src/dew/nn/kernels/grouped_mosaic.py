@@ -1865,7 +1865,8 @@ class MosaicGmm(_Mosaic):
                 # (`mosaic_gpu.reads_live_rows`), each group an even share of the call's rows; else the tile.
                 live = mosaic_gpu.reads_live_rows(
                     family, unswapped, dense=dense, packed_rows=bool(ba.arguments.get('packed_rows')),
-                    transpose_lhs=bool(ba.arguments.get('transpose_lhs')), chained=bool(chained))
+                    transpose_lhs=bool(ba.arguments.get('transpose_lhs')), chained=bool(chained), rows=rows,
+                    groups=groups)
                 read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
                 operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.

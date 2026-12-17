@@ -824,8 +824,11 @@ def _gathers(self: _Interpreter, body: gathered.Gathers, values, located, extent
     if live is not None:
         rows = int(np.asarray(_governing(live, "a step's live rows")))
         tiles = min(tiles, -(-rows // values[2].shape[3]))
+    # Every load warp arrives a step, the first expecting its tiles' copies.
     if body.expects:
         self.emit("expect", barrier, tiles)
+    else:
+        self.emit("arrive", barrier)
     if body.ahead:
         entries, parity = ahead
         parity = int(np.asarray(_governing(parity, "an entry's parity")))

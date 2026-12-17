@@ -611,15 +611,17 @@ def _moe_decode(tokens: int) -> tuple:
 
 
 @COMPILES_ON_CPU
-@pytest.mark.parametrize("name", [pytest.param("sm100", marks=lowers("sm100")),
+@pytest.mark.parametrize("name", [pytest.param("sm90", marks=lowers("sm90")),
+                                  pytest.param("sm100", marks=lowers("sm100")),
                                   pytest.param("sm103", marks=lowers("sm103"))])
 @pytest.mark.parametrize("tokens", [32, 64])
 def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens):
     """Row 17329: a 256-expert top-8 MoE decode step of 32 or 64 tokens (`_moe_decode`: one or two rows an
-    expert) on a Blackwell: its gathered gate and up and its scattered down projection each take a tile
-    whose launch reads a group's live rows alone (`mosaic_gpu.reads_live_rows`: one CTA's, a rung of whole
-    8-row tiles, `rings.live_rungs`), where every tile read its 128 rows, mostly other experts', over each
-    column tile, and each compiles within the part's resources as its model plans it."""
+    expert) on an H100, a B200 and a B300: its gathered gate and up and its scattered down projection each
+    take a tile whose launch reads a group's live rows alone (`mosaic_gpu.reads_live_rows`: one CTA's, a
+    rung of whole 8-row tiles, `rings.live_rungs`; a Hopper gather's rows past them zeroed), where every
+    tile read its rows, mostly other experts', over each column tile, and each compiles within the part's
+    resources as its model plans it."""
     from test_kernel_configs import _compile_tiles
 
     for fn, shapes in _moe_decode(tokens):
@@ -630,7 +632,9 @@ def test_a_moe_decodes_gate_up_and_down_read_their_groups_live_rows(name, tokens
         assert isinstance(tile, tiling.Tiles), tile
         with generation.assumed(name):
             family = pricing.family_of(tile, jnp.bfloat16, generation.gpu_target())
-        assert mosaic_gpu.reads_live_rows(family, tile, dense=False), (fn.__name__, tile)
+        groups = launch.arguments.arguments["sizes"].shape[0]
+        assert mosaic_gpu.reads_live_rows(family, tile, dense=False, rows=8 * tokens, groups=groups), (
+            fn.__name__, tile)
         _compile_tiles(name, launch.op, launch.arguments, [(f"{fn.__name__} of {tokens} tokens", tile)])
 
 

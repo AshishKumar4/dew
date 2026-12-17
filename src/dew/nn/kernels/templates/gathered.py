@@ -25,7 +25,7 @@ from jax.extend.mlir.dialects import arith as mgpu_arith, memref as mgpu_memref,
 from dew.nn.kernels import launches
 from dew.nn.kernels.templates import across, mosaic, rings, stores, swizzling
 from dew.nn.kernels.templates.mosaic import READ
-from dew.nn.kernels.templates.mosaic_sm100 import SINGLE, Topology
+from dew.nn.kernels.templates.mosaic_sm100 import ISSUING, SINGLE, Topology
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,8 +96,10 @@ class Committed(Ring):
     """A gathered ring tcgen05's load warps fill and its products give back (`mosaic_sm100.CommittedRing`'s
     release, their commit arriving at the slot's): each step's rows by TMA's four-row gathers (`Gathers`,
     `cp.async.bulk.tensor.2d...tile::gather4`), its 8-row tiles spread over the load warps (`share`,
-    `issued_by`: tile t the warp t mod their count's), each warp's first thread issuing its tiles' and the
-    first warp's alone arriving once at the slot's load mbarrier, expecting every tile's bytes. Gathers stay
+    `issued_by`: tile t the warp t mod their count's), each warp's first thread issuing its tiles' and every
+    load warp arriving once a step at the slot's load mbarrier, the first expecting every tile's bytes, so
+    no warp copying none of a step's tiles (a bounded step's past its live rows) falls a phase behind the
+    slot's barriers, which its parity waits would then misread (row 17329). Gathers stay
     spread over warps: each gather4 moves its row indices into uniform registers (R2UR), which like issue
     slots are per warp, so one thread issuing every gather spills them and holds the step on that thread.
     A pair's (`topology`, the ordinary rings' `mosaic_sm100.Topology`): each CTA's load warps gather its
@@ -113,11 +115,15 @@ class Committed(Ring):
     """The CTAs its slots are each one's own rows of (`mosaic_sm100.PAIRED`: a pair's tile's)."""
 
     def issued_by(self, index: int, count: int) -> "Committed":
+        # Its load barriers count every load warp's arrival (`initialized`): all of them share its steps.
+        if count != ISSUING[0].count:
+            raise ValueError(f"a gathered ring's steps are its {ISSUING[0].count} load warps', not {count}")
         return dataclasses.replace(self, share=(index, count))
 
     def initialized(self) -> None:
-        # A pair's barriers published to the cluster before its other CTA's gathers reach them.
-        initialized = Initialized(self.stages, cluster=self.topology.paired)
+        # Every load warp's arrival a step (`Gathers`); a pair's barriers published to the cluster before its
+        # other CTA's gathers reach them.
+        initialized = Initialized(self.stages, ISSUING[0].count, cluster=self.topology.paired)
         plgpu.inline_mgpu(arg_types=(plgpu.RefType(),))(initialized)(self.full)
 
     def started(self, turn: rings.Turn, view, ahead: rings.Ahead | None = None) -> None:
@@ -210,8 +216,9 @@ def splat_value(array):
 class Initialized:
     """`Ring.initialized`'s body (`plgpu.inline_mgpu`'s): a ring's `stages` load mbarriers (shared `uint64`),
     each initialized to `arrivals` arrivals a phase by one thread of the block, the block meeting after so
-    none is waited on or arrived at first. One a phase: the producer warpgroup's once its cp.async copies are
-    issued (`gathered_copies`), or the first load warp's expecting every gather's bytes (`Gathers`). A pair's
+    none is waited on or arrived at first. One a phase, the producer warpgroup's once its cp.async copies are
+    issued (`gathered_copies`); or every load warp's, the first's expecting every gather's bytes (`Gathers`,
+    `Committed.initialized`). A pair's
     (`cluster`, `Committed`'s pair `topology`): the other CTA's partitioned gathers complete at the leader's
     barriers, so their initialization is released to the cluster (`fence.mbarrier_init.release.cluster`)
     and both CTAs meet at the cluster's barrier before either copies, as Mosaic GPU publishes its own
@@ -541,8 +548,8 @@ class Gathers:
 
     @property
     def expects(self) -> bool:
-        """Whether the warp arrives at the slot's load barrier expecting every tile's bytes: the first's
-        alone (a pair's leader's alone, `arrives`)."""
+        """Whether the warp's arrival at the slot's load barrier expects every tile's bytes: the first's
+        alone, every other's a plain arrival (a pair's leader's alone, `arrives`)."""
         return self.share[0] == 0
 
     def arrives(self, leads):
@@ -578,8 +585,11 @@ class Gathers:
             mgpu_utils.c(shape[0], i32))
         total = (mgpu_utils.c(shape[0] * tile_bytes * self.topology.ctas, i32) if live_tiles is None
                  else mgpu_arith.muli(live_tiles, mgpu_utils.c(tile_bytes, i32)))
+        # Every load warp arrives a step (`Committed.initialized`), the first expecting the step's bytes.
         if self.expects:
             mgpu_nvvm.mbarrier_arrive_expect_tx(tracked.get_ptr(), total, predicate=self.arrives(leads))
+        else:
+            tracked.arrive(predicate=self.arrives(leads))
         # The step's column as the warp holds it uniformly, as its rows' entries are (`_entries`).
         start = mgpu_arith.index_cast(index, across.lane_value(splat_value(column), 0))
         issuer = mgpu_utils.single_thread_predicate(mgpu_utils.ThreadSubset.WARP)
