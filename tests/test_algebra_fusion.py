@@ -662,7 +662,6 @@ def test_an_updates_maps_alike_over_its_leaves_run_as_one_launch(devices):
 
 
 @lowers("sm90")
-@lowers("sm90")
 def test_an_updates_leaves_past_one_launchs_parameters_run_as_the_fewest_launches_holding_them():
     """An update over more leaves than one launch's parameters hold (`leaves.LAUNCH_PARAMETER_BYTES`, CUDA's
     kernel parameter space, which ptxas enforces: a step's update of a 40-layer MoE's leaves under expert and
