@@ -752,7 +752,7 @@ def _laid_rows(arrays: list, roles: tuple[str | None, ...], parts: int,
     sides = 0 if formed is None else formed[1]
     if len(roles) != len(arrays) or (
             formed is None and roles[0] != "rows" and (parts != 1 or any(roles))) or (
-            formed is not None and (parts < 2 or not 0 < sides <= len(arrays))):
+            formed is not None and (parts < 1 or not 0 < sides <= len(arrays))):
         raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows' "
                          f"(or a formed operand's {sides} sides, of parts): {roles}")
     if formed is None:

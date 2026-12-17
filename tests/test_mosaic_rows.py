@@ -195,14 +195,14 @@ def test_a_row_reduction_precedes_the_map_and_partials_keep_their_residue(width)
     _check(launch, (x, weight), (x + total, dx, x + total, x[:6] + x[6:]))
 
 
-@pytest.mark.parametrize("width", [128, 2560])
-def test_a_row_reductions_formed_operand_is_formed_from_its_sides_at_each_tile(width):
+@pytest.mark.parametrize(("width", "parts"), [(128, 4), (2560, 4), (128, 1)])
+def test_a_row_reductions_formed_operand_is_formed_from_its_sides_at_each_tile(width, parts):
     """A row reduction's first operand formed in the kernel from its sides (`reduce_rows`' `formed`), never
     read: a hyper-connection's mixed streams, each `bf16(post[k] * out) + bf16(sum_j comb[j, k] * old[j])` in
     fp32, formed from the streams it mixes (a row's parts side by side), the branch, each part's weight and
     the mixing matrix a row (its rows `parts` values operands), summed whole and mapped back, the formed
-    streams written as a row's parts (`Parted`), as its sum and map both read them."""
-    parts = 4
+    streams written as a row's parts (`Parted`), as its sum and map both read them; one stream's too (a
+    hyper-connection of one, its residual weighted)."""
 
     def rounded(value):
         return value.astype(jnp.bfloat16).astype(jnp.float32)
