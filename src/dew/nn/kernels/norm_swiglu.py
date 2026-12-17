@@ -946,13 +946,8 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
                 return (dstreams, dgate), dy * normalized, tuple(stream * dx for stream in streams)
             # The streams' cotangents' consumers, each output a tile a stream, summed over the streams or, as
             # the rows' sums are, along the row (`stored_as`), the streams' own cotangent not stored.
-            made = formed_rows.streams_consumed(cotangent, parted, dstreams, held, dx_dtype)
-            stored = [functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
-                      if isinstance(layout, formed_rows.Row) else tiles
-                      for tiles, layout in zip(made, stored_as, strict=True)
-                      if not isinstance(layout, formed_rows.RowSums)]
-            summed = [tile for tiles, layout in zip(made, stored_as, strict=True)
-                      if isinstance(layout, formed_rows.RowSums) for tile in tiles]
+            stored, summed = formed_rows.laid_outputs(
+                formed_rows.streams_consumed(cotangent, parted, dstreams, held, dx_dtype), stored_as)
             return (None, *stored, dgate), dy * normalized, (*(stream * dx for stream in streams), *summed)
         # The cotangent's fused consumers' outputs, each side spread over its tile (`formed_rows.Cotangent`).
         fused = () if cotangent is None else tuple(cotangent(dx.astype(dx_dtype), *(
@@ -962,12 +957,9 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         # The injection's cotangent's summands: the input's, unrounded, times the branch it was written with.
         return (dx, *fused, dgate), dy * normalized, (dx * branch,)
 
-    # A collapsed row's outputs a stream a part, or one tile a row summed over them; its rows' sums along
-    # the row (`along`); its streams' own cotangent not stored where its consumers are fused (`finish`).
-    stored_dtypes = tuple(jnp.dtype(layout.dtype) if isinstance(layout, formed_rows.Row)
-                          else rows.Parted(jnp.dtype(layout)) if collapsed else jnp.dtype(layout)
-                          for layout in stored_as if not isinstance(layout, formed_rows.RowSums))
-    sums = sum(isinstance(layout, formed_rows.RowSums) for layout in stored_as)
+    # Its consumers' outputs as it writes them, its rows' sums along the row (`along`); its streams' own
+    # cotangent not stored where its consumers are fused (`finish`).
+    stored_dtypes, sums = formed_rows.stored_dtypes(stored_as, parted=collapsed)
     own = None if collapsed and cotangent is not None else rows.Parted(x_dtype) if collapsed else x_dtype
     dx, *made = rows.reduce_rows(
         (*sources, gate, dy, ds, branch, collapse, *sides), terms, finish, name="rms_norm_backward",
@@ -976,14 +968,10 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         programs=programs, mosaic=_warpgroup_lowers(epilogue, reverse=True, interpret=interpret),
         along=parts * (1 + sums) if collapsed else int(branch is not None), parts=parts,
         parted=(*first, None, None, None, None, "values", *side_parts) if collapsed else (), formed=engine)
-    count = len(stored_dtypes)
-    written, (dgate, *summed, partial) = iter(made[:count]), made[count:]
-    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`); a rows'
-    # sums' output each part's (`RowSums`), rounded once to its dtype.
+    written, (dgate, *summed, partial) = made[:len(stored_dtypes)], made[len(stored_dtypes):]
+    # A branch's injection's cotangent a value a row, or each stream's weight's (`[rows, parts]`).
     injected = jnp.stack(summed[:parts], axis=-1) if collapsed else summed[0] if summed else None
-    rowed = iter(jnp.stack(summed[at:at + parts], axis=-1) for at in range(parts, parts * (1 + sums), parts))
-    fused = tuple(next(rowed).astype(layout.dtype) if isinstance(layout, formed_rows.RowSums)
-                  else next(written) for layout in stored_as)
+    fused = formed_rows.stored_outputs(written, summed[parts:] if collapsed else (), stored_as, parts)
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 

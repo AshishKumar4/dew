@@ -8,6 +8,7 @@ cotangent fused in its launch (`Cotangent`), their outputs stored a part each or
 along the rows (`Stored`: a hyper-connection write's transpose)."""
 
 import dataclasses
+import functools
 import itertools
 import math
 from collections.abc import Callable, Sequence
@@ -110,6 +111,39 @@ class RowSums:
 type Stored = str | Row | RowSums
 """How a hooked row launch stores one of its consumers' outputs: a dtype's tile a part, or a `Row`'s or
 a `RowSums`' reduction of the hook's tiles a part."""
+
+
+def stored_dtypes(stored_as: Sequence[Stored], *, parted: bool) -> tuple[tuple, int]:
+    """A hooked row launch's stored outputs' dtypes as it writes them (`rows.reduce_rows`' `dtypes`): a
+    dtype's tile a part (`rows.Parted`) where its rows are `parted`, a `Row`'s one tile, none of a `RowSums`',
+    and how many `RowSums` it sums along the row."""
+    from .templates import rows
+
+    dtypes = tuple(jnp.dtype(layout.dtype) if isinstance(layout, Row)
+                   else rows.Parted(jnp.dtype(layout)) if parted else jnp.dtype(layout)
+                   for layout in stored_as if not isinstance(layout, RowSums))
+    return dtypes, sum(isinstance(layout, RowSums) for layout in stored_as)
+
+
+def laid_outputs(made: tuple, stored_as: Sequence[Stored]) -> tuple[list, list]:
+    """A hook's outputs at a tile (`made`, each a tuple of its tiles a part) as the launch writes them: those
+    it stores (a part's tiles, or a `Row`'s summed over the parts in fp32) and the summands it sums along
+    the row (each `RowSums`' tiles), in their order."""
+    stored = [functools.reduce(jnp.add, (tile.astype(jnp.float32) for tile in tiles))
+              if isinstance(layout, Row) else tiles
+              for tiles, layout in zip(made, stored_as, strict=True) if not isinstance(layout, RowSums)]
+    summed = [tile for tiles, layout in zip(made, stored_as, strict=True) if isinstance(layout, RowSums)
+              for tile in tiles]
+    return stored, summed
+
+
+def stored_outputs(written: Sequence, summed: Sequence, stored_as: Sequence[Stored], parts: int) -> tuple:
+    """A hooked launch's outputs in `stored_as`' order: each written one as it is (`written`), each
+    `RowSums`' its parts' sums along the row (`summed`, `parts` of them an output) side by side, `[rows,
+    parts]`, rounded once to its dtype."""
+    written, sums = iter(written), iter(summed)
+    return tuple(jnp.stack([next(sums) for _ in range(parts)], axis=-1).astype(layout.dtype)
+                 if isinstance(layout, RowSums) else next(written) for layout in stored_as)
 
 
 @dataclasses.dataclass(frozen=True)

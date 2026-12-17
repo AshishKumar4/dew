@@ -527,10 +527,7 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
     the next streams' cotangent mixed by its weights (`d prev[k] = sum_j comb[j, k] d next[j]`) formed in the
     launch and added to each stream's own, the mix never written, each side read across the parts (a pair's
     weights, a stream's parts, a row's columns, a value a row); one mixing named sides and dimensions
-    refused. A write's transpose's hook (`formed_rows.Row`, `RowSums`): its outputs summed over the streams
-    in fp32, bitwise, and along each stream's row, within its fp32 bound, each rounded once to bf16."""
-    from dew._accuracy import reduction_bound
-    from dew.nn.kernels import formed_rows
+    refused."""
     from dew.nn.kernels.selection import KernelRefused
     from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -622,25 +619,41 @@ def test_a_norms_reverse_forms_its_cotangents_consumers_in_its_launch():
         with pytest.raises(KernelRefused):
             reverse(hook=Hook(consumers, refused), stored_as=("float32",))
 
-    # A write's transpose: its branch's cotangent, each stream's times its weight summed over the streams,
-    # and each weight's, its stream's against the branch along the row, both rounded once to bf16.
+
+def test_a_write_transposes_hook_sums_its_outputs_over_the_streams_and_along_each_streams_row():
+    """A hyper-connection write's transpose fused in a collapsed read's reverse (`_collapsed_backward_call`'s
+    hook of named sides, its outputs `formed_rows.Row` and `RowSums`): the branch's cotangent, each stream's
+    times its weight summed over the streams in fp32 and rounded once to bf16, bitwise; each weight's, its
+    stream's against the branch summed along the row in fp32, within that sum's reassociation bound."""
+    from dew.nn.kernels import formed_rows
+    from dew.nn.kernels.templates.hooks import Hook, Side
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+    (streams, pre, scale), _ = collapsed_operands((2, 3, 4, 256), bf16)
+    norm = norm_swiglu._norm(1e-6, bf16, offset=True, after_cast=False, scale=scale)
+    _, mean_square = norm_swiglu._collapsed_with_mean_square(streams, pre, scale, norm)
+    keys = jax.random.split(jax.random.key(17549), 4)
+    dread, dy, branch = (jax.random.normal(key, (2, 3, 256), bf16) for key in keys[:3])
+    post = jax.random.normal(keys[3], (2, 3, 4), f32)
+    reverse = functools.partial(norm_swiglu._collapsed_backward_call, streams, pre, scale, mean_square, dy,
+                                dread, norm)
+    dstreams, *_ = reverse()
+    parts = range(streams.shape[-2])
+
     def written(dstreams, post, branch):
         return (tuple((post[k] * dstreams[k].astype(f32)).astype(bf16) for k in parts),
                 tuple(dstreams[k].astype(f32) * branch for k in parts))
 
-    post = jax.random.normal(mixing[0], (2, 3, 4), f32)
     *_, (dbranch, dpost) = reverse(hook=Hook(written, (Side(post, ("rows", "parts")),
                                                       Side(branch, ("rows", "columns")))),
-                                   stored_as=(formed_rows.Row("bfloat16"), formed_rows.RowSums("bfloat16")))
+                                   stored_as=(formed_rows.Row("bfloat16"), formed_rows.RowSums("float32")))
     terms, sums = written(tuple(dstreams[..., k, :] for k in parts), tuple(post[..., k, None] for k in parts),
                           branch.astype(f32))
     np.testing.assert_array_equal(np.asarray(dbranch), np.asarray(functools.reduce(
         jnp.add, (each.astype(f32) for each in terms)).astype(bf16)))
     exact = np.stack([np.sum(np.asarray(each, np.float64), axis=-1) for each in sums], axis=-1)
     magnitudes = np.stack([np.sum(np.abs(np.asarray(each, np.float64)), axis=-1) for each in sums], axis=-1)
-    error = np.abs(np.asarray(dpost, np.float64) - exact)
-    # The row's fp32 sum within its reassociation bound, then one bf16 rounding, half an ulp of 2^-8.
-    assert np.all(error <= reduction_bound(magnitudes, branch.shape[-1]) + np.abs(exact) * 2.0 ** -8), error
+    assert_fp32_reduction_bound(dpost, exact, magnitudes, terms=branch.shape[-1])
 
 
 def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_mixed_streams():
