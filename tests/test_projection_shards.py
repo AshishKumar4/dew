@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 from flax import linen as nn
 from jax.sharding import Mesh, PartitionSpec
-from reference_error import with_gradients
+from reference_error import equations, with_gradients
 from sharded import MOVES, collectives
 
 from dew.distributed.placement import Layout
@@ -178,9 +178,10 @@ def test_each_pass_uses_local_rows_and_leaves_its_reduced_matrix_gradient_partia
 
     def step(x, matrix, bias):
         held = gathered_over(matrix, split, {"fsdp"})
-        assert shard_placement(x, (matrix,), ((),)) is None
+        # An ordinary FSDP matrix keeps its Explicit partition, which the map gathers (row 17369).
+        ordinary = shard_placement(x, (matrix,), ((),))
+        assert ordinary is not None and ordinary[1][1] == PartitionSpec(*split, None), ordinary
         assert shard_placement(x.T, (held,), ((),)) is None
-        assert shard_placement(x, (held, matrix), ((), ())) is None
         placement = shard_placement(x, (held,), ((),))
         assert placement is not None
         rows, weights, local = placement
@@ -320,11 +321,41 @@ def test_a_projections_weight_gradient_leaves_its_map_as_its_placement_states(ax
     assert step.memory_analysis().temp_size_in_bytes <= partitioner
 
 
+def test_a_projection_on_an_explicit_data_axis_beside_an_auto_fsdp_one_runs_per_shard():
+    """Row 17369: an up projection on four compile-only H100s, an Explicit data axis beside an Auto fsdp one
+    (`MeshSpec(fsdp=2, explicit=("data",))`'s), its rows on both and its weight replicated over data and split
+    over fsdp where the layout places it (no gathered loop's reduction): it runs per shard
+    (`projections.shard_placement`: each Explicit axis its type's, partition and sums kept, each Auto axis the
+    layout's), its trace mapping its rows' shards and its gradients typed as its operands, where any Explicit
+    axis demanded a gathered loop's reduced weight and the product fell to the partitioner. An Explicit fsdp
+    axis the layout's rules name holds no parameter (`Layout.leaf_spec` refuses it); an ordinary FSDP
+    matrix's Explicit partition, kept, is the gathered loop's test's (its local rows' passes)."""
+    from jax.sharding import AxisType, NamedSharding
+
+    from dew.nn.kernels.generation import compile_only_gpus
+
+    shapes = ((8, 4096, 2560), (2560, 9728), (9728,))
+    mesh = Mesh(np.asarray(compile_only_gpus("sm90", count=4)).reshape(2, 2), ("data", "fsdp"),
+                axis_types=(AxisType.Explicit, AxisType.Auto))
+    with (jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          _declared()):
+        weight = _kernel("first", shapes[1], jnp.bfloat16)
+    specs = (PartitionSpec("data"), weight, PartitionSpec())
+    placed = [jax.ShapeDtypeStruct(shape, jnp.bfloat16, sharding=NamedSharding(mesh, spec))
+              for shape, spec in zip(shapes, specs, strict=True)]
+    with (generation.assumed("sm90"), generation.chosen(grouped_matmul="mosaic"),
+          jax.sharding.use_abstract_mesh(mesh.abstract_mesh), nn.logical_axis_rules(DEFAULT_RULES),
+          placing(LAYOUT), _declared()):
+        traced = jax.jit(_call({"axis": "data"})).trace(*placed)
+        # Its gradients typed as its operands are (the map's transpose: the weight's summed over data).
+        jax.jit(with_gradients(_call({"axis": "data"}))).trace(
+            *placed, jax.ShapeDtypeStruct((8, 4096, 9728), jnp.bfloat16, sharding=placed[0].sharding))
+    assert any(eq.primitive.name == "shard_map" for eq in equations(traced.jaxpr.jaxpr)), weight
+
+
 def _unlaunched(*, tied=False, split=True):
     """Count maps in the differentiated program and read the transfers left by the compiler."""
     import contextlib
-
-    from reference_error import equations
 
     from dew.nn.sharding import tied_at_layer
 

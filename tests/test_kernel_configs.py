@@ -1096,7 +1096,7 @@ def test_a_compile_only_tpu_is_its_generations_target_and_holds_its_stated_vmem(
     from jax.experimental.pallas import tpu as pltpu
     from jax.sharding import Mesh, NamedSharding, PartitionSpec
 
-    from dew.training.ahead import compile_only_tpus
+    from dew.nn.kernels.generation import compile_only_tpus
 
     device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]
     target = generation.gpu_target(device.device_kind)
@@ -1173,7 +1173,7 @@ def test_a_tpu_gemm_tile_compiles_within_the_vmem_its_derivation_states(case):
     neighbours' rows a slab at a time (row 14327)."""
     from jax.sharding import Mesh, make_single_device_sharding
 
-    from dew.training.ahead import compile_only_tpus
+    from dew.nn.kernels.generation import compile_only_tpus
 
     tpu, role, depth, width, pinned, groups = TPU_STATED[case]
     device = compile_only_tpus(TPU_TOPOLOGIES[tpu])[0]

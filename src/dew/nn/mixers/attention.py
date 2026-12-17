@@ -91,6 +91,7 @@ from dew.nn.kv_cache import (
     mixed_positions,
     open_kv_cache,
     rotated,
+    write_cache,
     written_as,
 )
 from dew.nn.local_attention import local_attention
@@ -99,7 +100,16 @@ from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
-from dew.nn.qsa import QSA, QSAIndexer, qsa_bits, qsa_selection
+from dew.nn.qsa import (
+    QSA,
+    QSAIndexer,
+    cached_windows,
+    call_starts,
+    decode_slots,
+    qsa_bits,
+    qsa_selection,
+    traced_windows,
+)
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
 from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
@@ -230,6 +240,34 @@ class CallVisibility(NamedTuple):
     valid: jax.Array | None = None
 
 
+def cached_documents(positions, kept, held) -> CrossDocuments:
+    """A multi-token cached call's documents: its tokens' at their slots `positions` `[B, S]` (-1 padding, 0)
+    of the cache's `kept` `[B, T]` (`kv_cache.DOCUMENTS`, the call's written: a call naming none continues
+    its row's last), and its keys' where `held` `[B, T]`, 0 past them, the call's documents numbered from 2
+    and the row's earlier ones all 1: ascending over a row's slots with its padding last, as a packed
+    sequences' kernel reads them (`CrossDocuments`), whether or not the call names its documents (row 17325:
+    an unnamed call's keys of earlier documents read as padding before its own), a row's documents bounded
+    by the call's (`cached_segments`, which FlashAttention's packed sequences need)."""
+    held = jnp.asarray(held, bool)
+    slots = jnp.asarray(positions, jnp.int32).reshape(kept.shape[0], -1)
+    own = jnp.where(slots >= 0, jnp.take_along_axis(kept, jnp.maximum(slots, 0), axis=1), 0)
+    # The call's documents numbered from 2 and every earlier one of its row 1: no query reads an earlier
+    # document, so its keys stay one document of their own, before the call's (ascending, padding last),
+    # and the call's row holds its own documents and one more (`cached_segments`).
+    first = jnp.min(jnp.where(own > 0, own, jnp.iinfo(jnp.int32).max), axis=-1, keepdims=True)
+
+    def numbered(ids):
+        return jnp.where(ids >= first, ids - first + 2, jnp.minimum(ids, 1))
+
+    return CrossDocuments(numbered(own), jnp.where(held, numbered(kept), 0))
+
+
+def cached_segments(calls: int | None) -> int | None:
+    """The documents a cached call's row holds (`cached_documents`) of a call of at most `calls` a row (one
+    where it names none): its own and its row's earlier ones, one; None where its own are unbounded."""
+    return None if calls is None else calls + 1
+
+
 def call_visibility(metadata: AttentionMetadata, rotary_positions, *, batch: int, queries: int, keys: int,
                     key_places, sliding_window: int | None, cached: bool = False,
                     anchor: tuple[jax.Array, jax.Array] | None = None,
@@ -339,9 +377,15 @@ class _Masking(NamedTuple):
     runs: jax.Array | KeyBits | None
     query_places: jax.Array | None
     query_slots: jax.Array | None = None
+    reads: jax.Array | None = None
+    """A decode step's count of its keys `[B]` where they are the keys it reads alone, in their slots' order
+    (a QSA step's kept keys, `_gathered`), which its decode route reads as a cache's lengths."""
 
 
 INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
+INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS = "index_windows", "index_firsts", "index_starts"
+"""A QSA cache's window keys and their first slots (`dew.nn.qsa.cached_windows`), and each slot's document's
+first slot (`dew.nn.qsa.call_starts`)."""
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
@@ -772,8 +816,9 @@ class CausalSelfAttention(nn.Module):
                         else scale[None, :, None, None]).astype(heads.dtype)
 
     def _rotary_angles(self, rotary_positions, heads: jax.Array, tokens: Coordinates | None = None,
-                       places=None):
-        """Rotary `(cos, sin)` in `at_least_fp32(heads.dtype)`, optionally rounded to `heads.dtype`."""
+                       places=None, *, reach=None):
+        """Rotary `(cos, sin)` in `at_least_fp32(heads.dtype)`, optionally rounded to `heads.dtype`;
+        LongRoPE's factors by `reach` where given (`_phase_reach`), else by its tokens' documents or rows."""
         dtype = at_least_fp32(heads.dtype)
         if self.rotary_axes is not None:
             if rotary_positions is None or rotary_positions.ndim != 3:
@@ -796,8 +841,9 @@ class CausalSelfAttention(nn.Module):
                     raise ValueError("M-RoPE requires default partial rotary")
                 section = self.mrope_section
             longrope = isinstance(self.ctx.rope_scaling, LongRopeScaling)
-            reach = (None if not longrope or tokens is None or tokens.segments is None
-                     else document_reach(tokens.segments, tokens.valid, places))
+            if reach is None:
+                reach = (None if not longrope or tokens is None or tokens.segments is None
+                         else document_reach(tokens.segments, tokens.valid, places))
             tables = rotary_freqs(
                 rotary_positions, self.ctx.head_dim, self.ctx.rope_theta, rot_dim=rot_dim,
                 partial_rotary_type=self.ctx.partial_rotary_type, rope_scaling=self.ctx.rope_scaling,
@@ -805,6 +851,20 @@ class CausalSelfAttention(nn.Module):
         if not self.ctx.narrow_rotary_tables:
             return tables
         return rounded_to(tables[0], heads.dtype), rounded_to(tables[1], heads.dtype)
+
+    def _phase_reach(self, rotary_positions, tokens: Coordinates | None, places) -> jax.Array | None:
+        """The reach LongRoPE picks a call's factors by, as its attention picks them (`_rotary_angles`): each
+        token's document's furthest place where the call lays its documents out (`document_reach`), else its
+        rows' furthest position `[B, 1]` (`[1, 1]` of one row of places every row shares, an uncached call's
+        `arange(S)`); None where the layer takes no LongRoPE or turns M-RoPE's axes. What QSA turns its
+        indexer's queries and windows by, written or read, so its windows take the factors its keys take (a
+        pass's complete windows short of its last place, a row's whole-prompt rebuild past the switch)."""
+        positions = jnp.asarray(rotary_positions, jnp.int32)
+        if not isinstance(self.ctx.rope_scaling, LongRopeScaling) or positions.ndim > 2:
+            return None
+        if tokens is not None and tokens.segments is not None:
+            return document_reach(tokens.segments, tokens.valid, places)
+        return jnp.max(jnp.atleast_2d(positions), axis=1, keepdims=True)
 
     @nn.nowrap
     def _kv_spec(self, rows: int) -> KVSpec:
@@ -819,8 +879,16 @@ class CausalSelfAttention(nn.Module):
         capacity, width = self.ctx.max_seq_len, self.qsa.indexer_head_dim
         axes = ((3,) if self.mrope_section is not None else
                 (len(self.rotary_axes),) if self.rotary_axes is not None else ())
-        return {INDEX_KEYS: Opened((rows, capacity, width), compute_dtype(self, self.ctx.dtype)),
-                INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32)}
+        dtype, windows = compute_dtype(self, self.ctx.dtype), capacity // self.qsa.indexer_compress_ratio
+        # Each window's key kept as its keys close it, at every capacity: a cache whose queries see all
+        # their windows (no more than they keep) holds the leaves of one they discard, so a server's prompt,
+        # prefilled at its own width, merges its rows into its resident cache (`serving_kernel._placed`)
+        # with the windows its prompt closed.
+        return {INDEX_KEYS: Opened((rows, capacity, width), dtype),
+                INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32),
+                INDEX_WINDOWS: Opened((rows, windows, width), dtype),
+                INDEX_FIRSTS: Opened((rows, windows), jnp.int32, -1),
+                INDEX_STARTS: Opened((rows, capacity), jnp.int32)}
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
@@ -931,8 +999,16 @@ class CausalSelfAttention(nn.Module):
         masking = self._masking(query, key, value, positions, counted, held, rotary_positions, append,
                                 prefix, kv_store, segment_ids, attention_metadata, decode)
         if self.qsa is not None:
+            # A decode step reads its kept keys alone where its attention reads nothing beside them: no bias
+            # over the cache's keys, sown logits, reference or dropout (a query's own sinks it takes).
+            gathers = (not self.alibi and self.relative_bias is None
+                       and reference is None and not self._sows
+                       and not (self.ctx.attention_dropout_rate and train)
+                       and (attention_metadata is None or attention_metadata.position_bias is None))
             masking = self._selected(masking, x, rotary_positions, counted, append, decode,
-                                     key_input=(call.site_inputs or {}).get('k'))
+                                     key_input=(call.site_inputs or {}).get('k'), gathers=gathers,
+                                     reach=self._phase_reach(rotary_positions, None if decode else tokens,
+                                                             places))
         bias = self._logit_bias(x, masking, positions, places, counted, attention_metadata, decode, indexed,
                                 paired=reference is not None)
         # A gate the attention's epilogue applies per head reads its own heads, which a reference's pairs
@@ -1243,8 +1319,7 @@ class CausalSelfAttention(nn.Module):
             else:
                 last = jnp.max(jnp.asarray(positions).reshape(B, S), axis=-1, keepdims=True)
                 documents, causal, window = self._cached_call(
-                    positions, history, jnp.arange(key.shape[-3])[None, :] <= last,
-                    named=segment_ids is not None)
+                    positions, history, jnp.arange(key.shape[-3])[None, :] <= last)
             if (rotation := self.ctx.kv_cache.key_rotation(self.ctx.head_dim)) is not None:
                 query = rotated(query, rotation)
         elif append is not None:
@@ -1308,9 +1383,9 @@ class CausalSelfAttention(nn.Module):
                                     query_slots=query_slots)
             causal, window, documents, groups, valid, runs = False, None, None, _Groups(), None, None
             implementation = masked()
-        max_segments = (None if documents is None or (isinstance(documents, CrossDocuments)
-                                                      and segment_ids is not None)
-                        else 1 if isinstance(documents, CrossDocuments)
+        max_segments = (None if documents is None
+                        else cached_segments(1 if segment_ids is None else coordinates_of(
+                            attention_metadata, B, S).max_segments) if isinstance(documents, CrossDocuments)
                         else coordinates_of(attention_metadata, B, S).max_segments)
         return _Masking(query, key, value, causal, window, mask, documents, max_segments, implementation,
                         cursor, starts, key_places, groups, valid, runs, query_places, query_slots)
@@ -1333,47 +1408,50 @@ class CausalSelfAttention(nn.Module):
             cursor = mask
         else:
             documents, causal, window = self._cached_call(positions, history,
-                                                          cached_validity(self, key.shape[-3]),
-                                                          named=segment_ids is not None)
+                                                          cached_validity(self, key.shape[-3]))
         key_places = append.places(places) if self._reads_places else jnp.arange(key.shape[-3])
         if kv_store is not None and self.ctx.kv_store_key is not None:
             kv_store[self.ctx.kv_store_key] = (key, value, positions, key_places, history)
         return query, key, value, history, key_places, mask, starts, cursor, documents, causal, window
 
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
-                  key_input: jax.Array | None = None) -> _Masking:
+                  key_input: jax.Array | None = None, gathers: bool = False, reach=None) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
-        A cache keeps raw keys and their rotary places and selects among its visible slots. Its indexer's
-        keys read the input its layer's keys do (`key_input`, their site's where they read one of their
-        own: `input_sites`), its queries `x`.
+        A cache keeps raw keys and their rotary places and selects among its visible slots, and at every
+        capacity (one whose queries see all their windows too, `_indexed`) each slot's document's first slot
+        (`call_starts`) and each window's key as its document's keys close it (`cached_windows`, normed by
+        the norm's arithmetic alone), whatever the call sees or observes: a decode step whose attention
+        reads its keys alone (`gathers`) scores those and reads its kept keys' slots (`_gathered`), no pass
+        over the cache's capacity; one observing or
+        replacing the indexer's norm scores its own windows, from their raw keys (`traced_windows`). Its
+        indexer's keys read the input its layer's keys do (`key_input`, their site's where they read one of
+        their own: `input_sites`), its queries `x`.
         """
         B, S = x.shape[:2]
         query, raw = self.indexer(x, key_input)
         # A token's rotary place, or under M-RoPE its place on each axis `[B, S, 3]`.
         rotary = jnp.asarray(rotary_positions, jnp.int32)
         rotary = jnp.broadcast_to(rotary, (B, S, *rotary.shape[2:]) if rotary.ndim == 3 else (B, S))
-        keys, key_places = raw, rotary
+        keys, key_places, held = raw, rotary, {}
         if append is not None:
             held = cache_variables(self, self._indexed(B))
-            total = held[INDEX_KEYS].value.shape[1]
-            rows = jnp.arange(B)[:, None]
-            slots = jnp.where(append.positions >= 0, append.positions, total)
             written_as(INDEX_KEYS, held[INDEX_KEYS].value.dtype, raw.dtype)
             # A text token's M-RoPE place is the same on each axis the cache keeps.
             axes = held[INDEX_PLACES].value.shape[2:]
             placed = jnp.broadcast_to(rotary[..., None] if rotary.ndim == 2 and axes else rotary,
                                       (B, S, *axes))
-            kept(held[INDEX_KEYS], held[INDEX_KEYS].value.at[rows, slots].set(raw, mode='drop'), INDEX_KEYS,
-                 positioned=True)
-            kept(held[INDEX_PLACES], held[INDEX_PLACES].value.at[rows, slots].set(placed, mode='drop'),
-                 INDEX_PLACES, positioned=True)
-            keys, key_places = held[INDEX_KEYS].value, held[INDEX_PLACES].value
+            # Each row's tokens at its own slots (`write_cache`, a scatter the rows batch, which a split of
+            # the rows splits with no gather), keyed by their places (`kept`'s `positioned`).
+            keys = write_cache(held[INDEX_KEYS].value, raw, append.positions)
+            key_places = write_cache(held[INDEX_PLACES].value, placed, append.positions)
+            kept(held[INDEX_KEYS], keys, INDEX_KEYS, positioned=True)
+            kept(held[INDEX_PLACES], key_places, INDEX_PLACES, positioned=True)
         # Every complete block consumes a disjoint set of slots, and QSA always
         # keeps the tail. A decode query sees the cache's extent, not its own.
         assert self.qsa is not None
         # The indexer's heads turn by the layer's own rotary (`dew.nn.qsa`), its first dims and the rest
         # passed through (`rotate`), so a layer turning more dims than an indexer head holds builds none.
-        cos, sin = self._rotary_angles(rotary_positions, query)
+        cos, sin = self._rotary_angles(rotary_positions, query, reach=reach)
         if 2 * cos.shape[-1] > query.shape[-1]:
             raise ValueError(f"QSA's indexer turns its heads by the layer's own rotary, whose "
                              f"{2 * cos.shape[-1]} dims are past its indexer_head_dim of {query.shape[-1]}: "
@@ -1381,17 +1459,36 @@ class CausalSelfAttention(nn.Module):
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
                   or intercepting(self.indexer.k_layernorm))
+
+        def turn(blocks, first):
+            # A window turned by its first key's place, at the factors its call's attention reads
+            # (`_phase_reach`): its document's, or its row's.
+            at = first.reshape(*first.shape, *(1,) * (key_places.ndim - 2))
+            reached = (None if reach is None else jnp.broadcast_to(reach, first.shape) if reach.shape[1] == 1
+                       else jnp.take_along_axis(reach, jnp.clip(first, 0, reach.shape[1] - 1), axis=1))
+            cos, sin = self._rotary_angles(jnp.take_along_axis(key_places, at, axis=1), blocks, reach=reached)
+            return rotate(blocks, cos, sin)
+
+        closed = None
+        if INDEX_WINDOWS in held:
+            # The cache keeps the windows its keys' documents close, whatever this call sees or observes,
+            # and however few its capacity holds: a server's prompt prefilled at its own width carries them
+            # into the resident cache its rows decode in (`_indexed`).
+            starts = self._starts_written(held, append)
+            closed = (starts, *self._windows_closed(held, keys, append.positions, starts, turn))
         if all_visible and not traced:
             if self.is_initializing():
                 self.indexer.pooled(keys[:, :1])
             return masking
 
         query = rotate(query, cos, sin)
-        def turn(blocks, first):
-            at = first.reshape(*first.shape, *(1,) * (key_places.ndim - 2))
-            cos, sin = self._rotary_angles(jnp.take_along_axis(key_places, at, axis=1), blocks)
-            return rotate(blocks, cos, sin)
-
+        if closed is not None and gathers and S == 1 and masking.mask is masking.cursor:
+            starts, windows, firsts = closed
+            # A call observing or replacing the indexer's norm scores its own windows, from their raw keys
+            # (`traced_windows`); every other step the cache's (`cached_windows`).
+            if traced:
+                windows = traced_windows(self.qsa, keys, firsts, turn, self.indexer)
+            return self._gathered(masking, query, windows, firsts, starts[:, 0], append)
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
@@ -1412,6 +1509,46 @@ class CausalSelfAttention(nn.Module):
                                 max_segments=None, valid=None, runs=None, groups=_Groups(), cursor=None,
                                 starts=None, implementation=kernel, query_places=None)
 
+    def _starts_written(self, held, append) -> jax.Array:
+        """The call's keys' documents' first slots `[B, S]` (`call_starts`), kept at their slots."""
+        starts = call_starts(append.store.read_slots(DOCUMENTS), append.positions, held[INDEX_STARTS].value)
+        written = write_cache(held[INDEX_STARTS].value, starts, append.positions)
+        kept(held[INDEX_STARTS], written, INDEX_STARTS, positioned=True)
+        return starts
+
+    def _windows_closed(self, held, keys, slots, starts, turn) -> tuple[jax.Array, jax.Array]:
+        """The cache's window keys and first slots with each window the call's keys at `slots` close written
+        (`cached_windows`, their documents' first slots `starts`, turned by `turn`)."""
+        assert self.qsa is not None
+        windows, firsts = cached_windows(self.qsa, held[INDEX_WINDOWS].value, held[INDEX_FIRSTS].value, keys,
+                                         slots, starts, turn, self.indexer)
+        # Keyed by their first slots: a window a rejected token closed is read by no step before a token at
+        # its last slot closes it again (`decode_slots` reads the windows it sees whole), so the staged
+        # commit's cursor sets them back (`kept`).
+        kept(held[INDEX_WINDOWS], windows, INDEX_WINDOWS, positioned=True)
+        kept(held[INDEX_FIRSTS], firsts, INDEX_FIRSTS, positioned=True)
+        return windows, firsts
+
+    def _gathered(self, masking: _Masking, query, windows, firsts, start, append) -> _Masking:
+        """A decode step's attention over its kept keys alone (`decode_slots` over the windows `windows`
+        from `firsts`): its cache's keys and values at their slots, their count its reads (`_attended`), the
+        decode route's over them (Mosaic GPU's FlashDecode split where it runs), so neither its selection nor
+        its attention passes over the cache's capacity."""
+        assert self.qsa is not None
+        place = append.positions[:, 0]
+        # A padding row (its slot -1) keeps nothing past its slot 0.
+        start = jnp.where(place >= 0, start, 0)
+        slots, count = decode_slots(self.qsa, query, windows, firsts, start, place, self.indexer)
+
+        def read(cache):
+            return jnp.take_along_axis(cache, slots[:, :, None, None], axis=1)
+
+        # A padding row reads its slot 0, so its (unused) output stays finite.
+        return masking._replace(key=read(masking.key), value=read(masking.value), causal=False, window=None,
+                                mask=None, documents=None, max_segments=None, cursor=None, starts=None,
+                                groups=_Groups(), valid=None, runs=None, query_places=None,
+                                reads=jnp.maximum(count, 1))
+
     @property
     def _reads_places(self) -> bool:
         return self.ctx.attention_chunk is not None or self.alibi
@@ -1422,7 +1559,9 @@ class CausalSelfAttention(nn.Module):
         query_prologue, key_prologue = (None, None) if prologues is None else prologues
         output_hook = self._gated_hook(gate)
         (query, key, value, causal, window, mask, documents, max_segments, implementation, cursor, starts,
-         key_places, groups, valid, runs, query_places, query_slots) = masking
+         key_places, groups, valid, runs, query_places, query_slots, reads) = masking
+        if reads is not None:
+            return self._decode_attention(query, key, value, reads, None, sinks, gate=gate)
         B, S = query.shape[:2]
         blocks, images = groups.block_groups, groups.image_groups
         held = (None if (valid is None and runs is None) or window is None
@@ -1673,22 +1812,13 @@ class CausalSelfAttention(nn.Module):
         first = spans.start[:, 0]
         return seen, first if own_start is None else jnp.maximum(first, own_start)
 
-    def _cached_call(self, positions, history: dict[str, jax.Array], held, *, named: bool
+    def _cached_call(self, positions, history: dict[str, jax.Array], held
                      ) -> tuple[CrossDocuments, bool, int | None]:
-        """Resolve `(CrossDocuments, causal=True, window)` for a multi-token cached call."""
+        """Resolve `(CrossDocuments, causal=True, window)` for a multi-token cached call
+        (`cached_documents`)."""
         window = self.ctx.sliding_window
-        held = jnp.asarray(held, bool)
-        kept = history[DOCUMENTS]
-        slots = jnp.asarray(positions, jnp.int32).reshape(kept.shape[0], -1)
-        own = jnp.where(slots >= 0, jnp.take_along_axis(kept, jnp.maximum(slots, 0), axis=1), 0)
-        if named:
-            documents = CrossDocuments(own, jnp.where(held, kept, 0))
-        else:
-            # The call's one document, its row's last: its tokens' and its keys', every other key none.
-            last = jnp.max(own, axis=-1, keepdims=True)
-            documents = CrossDocuments(jnp.asarray(slots >= 0, jnp.int32),
-                                       jnp.asarray(held & (kept == last), jnp.int32))
-        return documents, True, None if window is None or window >= held.shape[-1] else window
+        documents = cached_documents(positions, history[DOCUMENTS], held)
+        return documents, True, None if window is None or window >= documents.key.shape[-1] else window
 
     def _runs_local(self, metadata: AttentionMetadata | None, decode: bool) -> bool:
         """Whether this causal local/chunked call runs `local_attention` without materializing `[S, S]`."""

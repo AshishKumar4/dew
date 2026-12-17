@@ -638,52 +638,56 @@ pub enum ValidationError {
     },
 }
 
-fn validate_csr_and_topology(dag: &CheckedDag) -> Result<(), ValidationError> {
-    let n = dag.ops.len();
+fn validate_csr_and_topology_slices(
+    ops: &[CheckedOp],
+    child_indptr: &[usize],
+    child_indices: &[usize],
+    str_bytes_len: usize,
+    str_indptr: &[usize],
+    root: usize,
+) -> Result<(), ValidationError> {
+    let n = ops.len();
     if n == 0 {
         return Err(ValidationError::EmptyArena);
     }
-    if dag.root >= n {
-        return Err(ValidationError::RootOutOfBounds {
-            root: dag.root,
-            len: n,
-        });
+    if root >= n {
+        return Err(ValidationError::RootOutOfBounds { root, len: n });
     }
-    if dag.child_indptr.len() != n + 1 {
+    if child_indptr.len() != n + 1 {
         return Err(ValidationError::MalformedCsr);
     }
-    if dag.child_indptr[0] != 0 || dag.child_indptr[n] != dag.child_indices.len() {
+    if child_indptr[0] != 0 || child_indptr[n] != child_indices.len() {
         return Err(ValidationError::MalformedCsr);
     }
-    if dag.str_indptr.is_empty()
-        || dag.str_indptr[0] != 0
-        || dag.str_indptr[dag.str_indptr.len() - 1] != dag.str_bytes.len()
+    if str_indptr.is_empty()
+        || str_indptr[0] != 0
+        || str_indptr[str_indptr.len() - 1] != str_bytes_len
     {
         return Err(ValidationError::MalformedCsr);
     }
-    let str_count = dag.str_indptr.len() - 1;
+    let str_count = str_indptr.len() - 1;
     let mut sidx = 0usize;
     while sidx < str_count {
-        if dag.str_indptr[sidx] > dag.str_indptr[sidx + 1] {
+        if str_indptr[sidx] > str_indptr[sidx + 1] {
             return Err(ValidationError::MalformedCsr);
         }
         sidx += 1;
     }
     let mut idx = 0usize;
     while idx < n {
-        if let CheckedOp::StrLit(sid) = dag.ops[idx]
+        if let CheckedOp::StrLit(sid) = ops[idx]
             && (sid as usize) >= str_count
         {
             return Err(ValidationError::MalformedCsr);
         }
-        let start = dag.child_indptr[idx];
-        let end = dag.child_indptr[idx + 1];
-        if start > end || end > dag.child_indices.len() {
+        let start = child_indptr[idx];
+        let end = child_indptr[idx + 1];
+        if start > end || end > child_indices.len() {
             return Err(ValidationError::MalformedCsr);
         }
         let mut k = start;
         while k < end {
-            let ch = dag.child_indices[k];
+            let ch = child_indices[k];
             if ch >= idx {
                 return Err(ValidationError::NonTopologicalChild {
                     node: idx,
@@ -695,6 +699,17 @@ fn validate_csr_and_topology(dag: &CheckedDag) -> Result<(), ValidationError> {
         idx += 1;
     }
     Ok(())
+}
+
+fn validate_csr_and_topology(dag: &CheckedDag) -> Result<(), ValidationError> {
+    validate_csr_and_topology_slices(
+        &dag.ops,
+        &dag.child_indptr,
+        &dag.child_indices,
+        dag.str_bytes.len(),
+        &dag.str_indptr,
+        dag.root,
+    )
 }
 
 fn expect_arity(node: usize, children: &[usize], expected: usize) -> Result<(), ValidationError> {
@@ -3635,58 +3650,44 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::solver(cadical)]
     #[kani::unwind(6)]
     fn kani_validate_csr_and_topology_sound_and_panic_free() {
         let n: usize = kani::any();
         kani::assume(n <= 3);
         let m: usize = kani::any();
         kani::assume(m <= 4);
-        let ops = vec![CheckedOp::IntLit(0); n];
+        let ops_buf = [CheckedOp::IntLit(0); 3];
+        let ops = &ops_buf[..n];
         let p0: usize = kani::any();
         let p1: usize = kani::any();
         let p2: usize = kani::any();
         let p3: usize = kani::any();
         kani::assume(p0 <= 5 && p1 <= 5 && p2 <= 5 && p3 <= 5);
-        let indptr = match n {
-            0 => vec![p0],
-            1 => vec![p0, p1],
-            2 => vec![p0, p1, p2],
-            _ => vec![p0, p1, p2, p3],
-        };
+        let indptr_buf = [p0, p1, p2, p3];
+        let indptr = &indptr_buf[..=n];
         let c0: usize = kani::any();
         let c1: usize = kani::any();
         let c2: usize = kani::any();
         let c3: usize = kani::any();
         kani::assume(c0 <= 4 && c1 <= 4 && c2 <= 4 && c3 <= 4);
-        let indices = match m {
-            0 => vec![],
-            1 => vec![c0],
-            2 => vec![c0, c1],
-            3 => vec![c0, c1, c2],
-            _ => vec![c0, c1, c2, c3],
-        };
+        let indices_buf = [c0, c1, c2, c3];
+        let indices = &indices_buf[..m];
+        let str_indptr = [0usize];
         let root: usize = kani::any();
         kani::assume(root <= 4);
-        let dag = CheckedDag {
-            ops,
-            child_indptr: indptr,
-            child_indices: indices,
-            str_bytes: vec![],
-            str_indptr: vec![0],
-            root,
-        };
-        if validate_csr_and_topology(&dag).is_ok() {
-            assert!(dag.root < n);
-            assert!(dag.child_indptr[0] == 0);
-            assert!(dag.child_indptr[n] == dag.child_indices.len());
+        if validate_csr_and_topology_slices(ops, indptr, indices, 0, &str_indptr, root).is_ok() {
+            assert!(root < n);
+            assert!(indptr[0] == 0);
+            assert!(indptr[n] == m);
             let mut u = 0usize;
             while u < n {
-                let s = dag.child_indptr[u];
-                let e = dag.child_indptr[u + 1];
-                assert!(s <= e && e <= dag.child_indices.len());
+                let s = indptr[u];
+                let e = indptr[u + 1];
+                assert!(s <= e && e <= m);
                 let mut eidx = s;
                 while eidx < e {
-                    assert!(dag.child_indices[eidx] < u);
+                    assert!(indices[eidx] < u);
                     eidx += 1;
                 }
                 u += 1;

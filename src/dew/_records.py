@@ -504,19 +504,22 @@ def moved_record(record: Mapping[str, object]) -> Mapping[str, object]:
 
 
 def earlier_spelled(value: JSON, under: str | None = None,
-                    made: Mapping[int, int] = types.MappingProxyType({})) -> JSON:
+                    made: Mapping[int, int] = types.MappingProxyType({}), *, tokenizers: bool) -> JSON:
     """`value`, a data plan's part, the one its record holds `under` its key (a manifest's steps, tokenizers
     or sources) or, where None, a whole record of a plan (a mix member's), with each moved class its typed
     parts name spelled as an earlier Dew wrote it (`earlier_described_fields`' walk, its stores' facts as
     written but those the live plan's `made` names Dew's): what a data plan's digests of them hash
     (`dew.data.plan.Member.digest`, `Plan.parts`), so a position saved before a class moved, which holds its
-    members' and its parts' digests alone, compares equal to the same plan's now. `value` itself where it
-    names no moved class."""
+    members' and its parts' digests alone, compares equal to the same plan's now; its tokenizers' classes
+    so too where `tokenizers`, as written where not, as Dew hashed them once they had moved and before it
+    spelled them (`dew.data.plan.tokenizers_as_earlier`, row 17465). `value` itself where it names no moved
+    class."""
     if _NAMES_NOW.search(json.dumps(value)) is None:
         return value
     if under is None:
-        return earlier_described_fields(value, spelled=_EARLIER_PATHS.get, made=made)
-    held = earlier_described_fields({under: value}, spelled=_EARLIER_PATHS.get, made=made)
+        return earlier_described_fields(value, spelled=_EARLIER_PATHS.get, made=made, tokenizers=tokenizers)
+    held = earlier_described_fields({under: value}, spelled=_EARLIER_PATHS.get, made=made,
+                                    tokenizers=tokenizers)
     assert isinstance(held, dict), "a plan's record stays a mapping"
     return held[under]
 
@@ -606,7 +609,8 @@ keys alone, which any store's facts may hold."""
 
 def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[str], JSON]] | None = None,
                              spelled: Callable[[str], str | None] | None = None,
-                             made: Mapping[int, int] = types.MappingProxyType({})) -> JSON:
+                             made: Mapping[int, int] = types.MappingProxyType({}),
+                             tokenizers: bool = True) -> JSON:
     """`value`, a data plan an earlier Dew saved, with each step description's fields its class lost since
     (`REMOVED_FIELDS`) left out: a description names its class by its dotted path beside its fields
     (`dew.data.plan.structured`), wherever it nests, a plan's step's configuration (`StepIdentity.config`,
@@ -618,12 +622,12 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
 
     With `spelled`, each class those typed parts name spelled as it spells it (`MOVED_PATHS`' readers, row
     17341): a description's class, enum, function and bound method (`structured`), a step identity's name
-    and a step of no fields' configuration, its dependencies' class records and a plan's tokenizers'
-    (`dew.registry.to_record`'s, `_registry_spelled`), and the steps the memory reads that made a store ran
-    into it, where the live plan's own store is one Dew's memory reads made (`made`: its place among the
-    facts of the stores `value` names at its root, a manifest's or a member's, and the memory reads around
-    the store's own facts, `dew.data.compile._made`); a declared identity, every other store's facts
-    (`STORE_FACTS`), whatever keys they hold, and every other string as written."""
+    and a step of no fields' configuration, its dependencies' class records and, where `tokenizers`, a
+    plan's tokenizers' (`dew.registry.to_record`'s, `_registry_spelled`), and the steps the memory reads
+    that made a store ran into it, where the live plan's own store is one Dew's memory reads made (`made`:
+    its place among the facts of the stores `value` names at its root, a manifest's or a member's, and the
+    memory reads around the store's own facts, `dew.data.compile._made`); a declared identity, every other
+    store's facts (`STORE_FACTS`), whatever keys they hold, and every other string as written."""
     removed = {path.replace(":", "."): fields for path, fields in REMOVED_FIELDS.items()}
     named = {field for fields in removed.values() for field in fields}
 
@@ -684,7 +688,8 @@ def earlier_described_fields(value: JSON, *, scalar_class: tuple[str, Callable[[
         if isinstance(held, Mapping):
             return {key: (stores(entry, places) if key in STORE_FACTS
                           else planned(entry, made) if key == "manifest" and held is value
-                          else _registry_spelled(entry, spelled) if key == "tokenizer" and spelled is not None
+                          else _registry_spelled(entry, spelled)
+                          if key == "tokenizer" and spelled is not None and tokenizers
                           else [identity(step) for step in entry]
                           if key in ("steps", "ran") and isinstance(entry, list)
                           else described(entry) if key == "stages" and isinstance(entry, list)

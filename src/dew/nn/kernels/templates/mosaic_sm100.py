@@ -601,15 +601,13 @@ def spanned_scales(scales: tuple, spans: mosaic.ScaleSpans, step: int, *, past: 
     return tuple(split(each, span) for each, span in zip(scales, streams, strict=True))
 
 
-def scale_spans(steps: int, *, whole: bool = True) -> tuple[int, ...]:
-    """The scale spans a walk of `steps` steps a tile takes (`Tiles.scale_span`), widest first, its span axis
-    at most a tensor map box's (`copies.BOX_ELEMENTS`: a slot's box `[1, span, step, 32, 16]`,
+def scale_spans(steps: int) -> tuple[int, ...]:
+    """The scale spans a walk of `steps` steps every tile takes alike (`Tiles.scale_span`), widest first, its
+    span axis at most a tensor map box's (`copies.BOX_ELEMENTS`: a slot's box `[1, span, step, 32, 16]`,
     `spanned_scales`), the launch's resources bounding it further (`grouped_mosaic._Mosaic._spanned`): each a
-    whole divisor of its steps, so no slot holds two walks' steps (`whole`); or, its walks' slots ragged
-    (`mosaic.ScaleSpans.ragged`), none needing to divide them, the powers of two up to the widest."""
+    whole divisor of its steps, so no slot holds two walks' steps. Walks whose slots are each their own
+    (`mosaic.ScaleSpans.ragged`) take the spans their boxes do (`grouped_mosaic.SpanWalks.spans`)."""
     widest = min(steps, copies.BOX_ELEMENTS)
-    if not whole:
-        return tuple(1 << power for power in range(widest.bit_length() - 1, -1, -1))
     return tuple(span for span in range(widest, 0, -1) if steps % span == 0)
 
 

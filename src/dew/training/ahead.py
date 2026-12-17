@@ -79,6 +79,7 @@ from dew.nn.kernels.generation import (
     assumed,
     built_target,
     compile_only_gpus,
+    compile_only_tpus,
     device_target,
     gpu_target,
     positive_memory,
@@ -133,13 +134,6 @@ AT_RUN = ("this step was compiled ahead into a file for %s GPUs without them, le
           "algorithm to run time (dew.nn.kernels.templates.compiling.DEVICELESS_CONVOLUTION_PICKS): a run "
           "handed it compiles its step on its GPUs as a run without a file does")
 """What a step file leaving a choice to run time (`AheadOfTime.at_run`) is said as, where a run takes it."""
-
-@functools.cache
-def compile_only_tpus(topology: str) -> tuple:
-    """The devices of the TPU `topology` ('v5e:4x4', as `jax.experimental.topologies` names one), none
-    attached: libtpu compiles a program over them on any host that holds it, as MaxText's train_compile
-    does, a mesh's collectives included, as for that topology's TPUs."""
-    return tuple(topologies.get_topology_desc(topology, "tpu").devices)
 
 
 @contextlib.contextmanager

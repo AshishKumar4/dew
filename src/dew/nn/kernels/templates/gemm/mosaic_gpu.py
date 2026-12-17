@@ -1304,13 +1304,14 @@ def spanned_mx_scales(family: mosaic.Family, tiles: Tiles, mx_scales, dtype, *, 
                                        tiles.block_k // per // mosaic_sm100.SCALES_A_ROW, past=past)
 
 
-def _matrix_scales(scales, matrix, first, count: int, groups: int, spanned: bool):
-    """Dew: matrix `matrix`'s block-scale tiles `count` from tile `first` of its columns' (`[groups, columns /
-    128, ...]`), or, `spanned`, of a spanned stream's, its groups' tiles one axis
-    (`mosaic_sm100.spanned_scales`)."""
+def _matrix_scales(scales, matrix, first, count: int, matrices: int, spanned: bool):
+    """Dew: matrix `matrix`'s block-scale tiles `count` from tile `first` of its columns' (`[matrices,
+    columns / 128, ...]`), or, `spanned`, of a spanned stream's, its bank's `matrices` matrices' tiles one
+    axis (`mosaic_sm100.spanned_scales`), each matrix's column tiles in turn: a bank's matrix stride, not
+    its call's groups' (a call reading 2 of 8 matrices from its first, row 17455)."""
     if not spanned:
         return scales.at[matrix, pl.ds(first, count)]
-    return scales.at[pl.ds(matrix * (scales.shape[0] // groups) + first, count)]
+    return scales.at[pl.ds(matrix * (scales.shape[0] // matrices) + first, count)]
 
 
 def _body_reads(tables: tuple, when, into, flagged: bool) -> tuple[tuple, tuple[bool, bool, bool]]:
@@ -1729,8 +1730,8 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         # its own 128-row tile's, and its matrix's the pair's column tiles', each CTA loading them all.
         scale_views = {} if mx_gmems is None else mosaic_sm100.block_scale_views(
             mx_gmems[0].at[pl.ds(group.block_start // 128, pair_rows.size // 128)],
-            _matrix_scales(mx_gmems[1], group.matrix, column_tile * (columns // 128), columns // 128, groups,
-                           family.scale_spans.b_scales > 1),
+            _matrix_scales(mx_gmems[1], group.matrix, column_tile * (columns // 128), columns // 128,
+                           matrix_gmems['matrix'].shape[0], family.scale_spans.b_scales > 1),
             lambda j: first + j, paired=True, spans=family.scale_spans)
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
@@ -1789,10 +1790,11 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         # An MX product's scale tiles at step j: its rows' 128-row tiles from the tile's (whole tiles: a
         # group's rows are whole 128s) and its matrix's at the tile's columns.
         row_scales, matrix_scales = mx_gmems
+        tile_scales = tiles.block_n // 128
         matrices |= mosaic_sm100.block_scale_views(
             row_scales.at[pl.ds(row_start // 128, tiles.block_m // 128)],
-            _matrix_scales(matrix_scales, group.matrix, column_tile * (tiles.block_n // 128),
-                           tiles.block_n // 128, groups, family.scale_spans.b_scales > 1),
+            _matrix_scales(matrix_scales, group.matrix, column_tile * tile_scales, tile_scales,
+                           matrix_gmems['matrix'].shape[0], family.scale_spans.b_scales > 1),
             lambda j: first + j, spans=family.scale_spans)
     # A side operand by group at the tile's group (`axes.at_group`), its groups' axis indexed away; a
     # gathered range's rows the rows' (`GatheredRange`).
