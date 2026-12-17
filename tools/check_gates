@@ -46,3 +46,22 @@ tool-types-6	"$PYTHON" -m tools.check_tool_types --shard 6/6
 # whose history a shallow checkout fetches first; main holds no text copy, so any fails.
 duplicate-text	"$PYTHON" -m tools.duplicates --reading=text $duplicate_roots
 duplicate-structure	sh tools/base_history.sh && "$PYTHON" -m tools.duplicates --reading=structure --base="$BASE" $duplicate_roots
+# Rime's Rust (rust/), each gate's green kept by what it reads (tools/rust_gates.py), so a commit that leaves
+# rust/ and its tools alone runs none: the crates' tests, warnings denied; Miri over the crate whose unsafe code
+# it can run (rime-py's is calls into CPython), its file system open to the registry's persistence tests; the
+# Lean proofs of Aeneas's extraction; Kani's harnesses in twelve shares.
+rust-test	"$PYTHON" tools/rust_gates.py test
+rust-miri	"$PYTHON" tools/rust_gates.py miri -p rime-ffi --miriflags=-Zmiri-disable-isolation
+rust-lean	"$PYTHON" tools/rust_gates.py lean
+rust-kani-1	"$PYTHON" tools/rust_gates.py kani --shard 1/12
+rust-kani-2	"$PYTHON" tools/rust_gates.py kani --shard 2/12
+rust-kani-3	"$PYTHON" tools/rust_gates.py kani --shard 3/12
+rust-kani-4	"$PYTHON" tools/rust_gates.py kani --shard 4/12
+rust-kani-5	"$PYTHON" tools/rust_gates.py kani --shard 5/12
+rust-kani-6	"$PYTHON" tools/rust_gates.py kani --shard 6/12
+rust-kani-7	"$PYTHON" tools/rust_gates.py kani --shard 7/12
+rust-kani-8	"$PYTHON" tools/rust_gates.py kani --shard 8/12
+rust-kani-9	"$PYTHON" tools/rust_gates.py kani --shard 9/12
+rust-kani-10	"$PYTHON" tools/rust_gates.py kani --shard 10/12
+rust-kani-11	"$PYTHON" tools/rust_gates.py kani --shard 11/12
+rust-kani-12	"$PYTHON" tools/rust_gates.py kani --shard 12/12
