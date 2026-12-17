@@ -19,9 +19,8 @@ from test_recurrence_chunk import (
     unit,
 )
 
-from dew.nn.kernels import generation, recurrence
+from dew.nn.kernels import recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.numerics import Numerics
 
 ROWS, LENGTH, HEADS, KEYS, VALUES, CHUNK = 2, 40, 2, 16, 8, 16
 """Two whole chunks of 16 tokens and a part one, keys wider than values."""
@@ -120,15 +119,6 @@ def test_the_chunked_momentum_is_as_exact_as_the_recurrence_a_token_at_a_time(un
     label = f"chunked momentum, {'own' if untied else 'tied'} erase keys, {jnp.dtype(dtype).name}"
     assert_packed_on_par(dew, reference, operands(dtype, untied), label, packed=packed, documents=DOCUMENTS,
                          length=LENGTH, seeds=SEEDS)
-
-
-@pytest.fixture
-def accurate_forms():
-    """The run's accurate forms (`numerics.Numerics.forms`): the chunk's sums in scaled arithmetic
-    (`dew.algebra.coupled_scan`), kept past float32's range as the token walk keeps them, where the fast forms
-    overflow there as fla's chunked momentum does."""
-    with generation.run_precision(Numerics(forms="accurate")):
-        yield
 
 
 def _compare_steps(hooks, operands):
