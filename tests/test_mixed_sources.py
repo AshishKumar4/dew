@@ -113,6 +113,9 @@ READS = {
     # A core read's seventeen sources of sixteen table rows: its walks take its sources a group at a time.
     "anchored, seventeen sources of sixteen table rows": {"kind": "anchored", "stream": True, "sources": 17,
                                                            "rows": 16, "lead": (2, 4)},
+    # Sixty-four table rows: even one source's reverse holds them a share at a time.
+    "anchored, sixty-four table rows": {"kind": "anchored", "stream": True, "rows": 64, "lead": (2, 4)},
+    "mixture, sixty-four table rows": {"kind": "mixture", "rows": 64, "lead": (2, 4)},
 }
 
 
@@ -122,8 +125,8 @@ def test_a_mixed_reads_forward_and_reverse_hold_to_its_float64_truth(case):
     batch row's or every row's, interpreted on Mosaic GPU's warpgroups (or the masked launch): its departure
     (and the stream its starts weigh), each source's cotangent and the queries', starts', bias's and identity
     table's within a float32 sum's rounding of the read's float64 truth (XLA's arithmetic on float64
-    operands); a source it does not read no term of any (`valid`); its sources a group at a time where a
-    walk's tiles exceed a thread's registers (`_groups`)."""
+    operands); a source it does not read no term of any (`valid`); its sources and table rows a share at a
+    time where a walk's tiles exceed a thread's registers (`_tiles`)."""
     _held_to_truth(**READS[case])
 
 
@@ -173,16 +176,19 @@ LAUNCHES = {"mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sum
 """An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
 
 
-@pytest.mark.parametrize(("chip", "sources", "rows"), [("sm100", 6, 8), ("sm103", 6, 8), ("sm103", 17, 16)],
+@pytest.mark.parametrize(("chip", "sources", "rows"), [("sm100", 6, 8), ("sm103", 6, 8), ("sm103", 17, 16),
+                                                      ("sm103", 3, 64)],
                          ids=["a B200's six sources of eight rows", "a B300's six sources of eight rows",
-                              "a B300's core read, seventeen sources of sixteen rows"])
+                              "a B300's core read, seventeen sources of sixteen rows",
+                              "a B300's three sources of sixty-four rows"])
 def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_once_a_pass(chip, sources,
                                                                                           rows):
     """A looped model's anchored read at its widths (sources of 2048, a batch row's weights, four streams a
-    token): six sources of eight table rows, and a core read's seventeen of sixteen (`ResidualReads(2,
-    TimeReads(8, shortcut=True), core_read=True)` over sixteen layers), its forward and reverse compiled for
-    a compile-only B200 and B300: its four walks, the core read's each a group of its sources at a time,
-    each source an operand of each once, none spilling a register."""
+    token): six sources of eight table rows, a core read's seventeen of sixteen (`ResidualReads(2,
+    TimeReads(8, shortcut=True), core_read=True)` over sixteen layers) and a read of sixty-four
+    (`TimeReads(32, shortcut=True)`), its forward and reverse compiled for a compile-only B200 and B300: its
+    four walks, the wider ones' each a share of the sources and table rows at a time (`_tiles`), none
+    spilling a register."""
     with generation.assumed(chip), refusals.scope():
         def lower():
             return lowered_for(_anchored_step, _looped((2, 64, 4), sources, rows), chip)
