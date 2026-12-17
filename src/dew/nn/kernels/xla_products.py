@@ -97,8 +97,23 @@ def committed_context(operands):
 def dispatched(kernel, portable, interpret_on_cpu: bool, *operands):
     """`kernel` where the call lowers for CUDA, interpreted on the CPU where asked, `portable` elsewhere
     (`_on_platform`). Resolves concrete committed placement before `_on_platform`, traces abstractly so every
-    branch selects, then runs eagerly on the committed device (row 11887)."""
+    branch selects, then runs eagerly on the committed device (row 11887). Host constants among `operands`
+    (NumPy arrays: a call's stated group sizes) reach each branch as they are, the rest traced through the
+    dispatch: a launch's tile reads stated sizes (`row_tiles.whole_tiles`) and makes its tables of them on
+    the host, where traced through the dispatch they read as no sizes the call states."""
     from jax.core import Tracer
+
+    held = {at: each for at, each in enumerate(operands) if isinstance(each, np.ndarray)}
+    if held:
+        def bound(function):
+            def call(*traced, **named):
+                given = iter(traced)
+                return function(*(held[at] if at in held else next(given) for at in range(len(operands))),
+                                **named)
+            return call
+
+        return dispatched(bound(kernel), bound(portable), interpret_on_cpu,
+                          *(each for at, each in enumerate(operands) if at not in held))
 
     def run():
         branches, default = _on_platform(kernel, portable, interpret_on_cpu)

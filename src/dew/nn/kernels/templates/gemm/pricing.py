@@ -736,7 +736,7 @@ peak measured; an epilogue of no side tile holds its own chunk's at two."""
 def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: tuple, *,
                        vectors: int = 0, tiles: tuple = (), has_hook: bool = False,
                        staging: tuple[int, int] | None = None, hooked: int | None = None,
-                       traced: int = 0) -> int:
+                       traced: int = 0, written: int = 0) -> int:
     """Extra consumer-thread registers held across epilogue hook evaluation and staged stores:
     the single owner shared by `_Mosaic._epilogue_registers` and `syrk_registers` (row 11982). `tiles`,
     the dtypes of the `[rows, columns]` tiles beside the accumulator's chunk while its hook runs, each at the
@@ -745,7 +745,9 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     elsewhere, beside the accumulator the mainloop's model holds whole. `traced`, the fp32 registers the
     hook's program holds at once past its accumulators as Mosaic emits it, a chunk's
     (`hooks.epilogue_live_registers`), a share of which ptxas keeps live (`TRACED_HELD`), two chunks' where
-    `tiles` are read beside them (`READ_OUTS_HELD`): no fewer than the tiles it states."""
+    `tiles` are read beside them (`READ_OUTS_HELD`): no fewer than the tiles it states. `written`, the
+    registers a reduced or summed output's write forms beside its stored values (the slices a block's
+    columns touch, masked: `quantized.written_registers`)."""
     from dew.nn.kernels.templates import resources, stores
 
     scalar = family.scalar_registers()
@@ -762,7 +764,7 @@ def epilogue_registers(family: mosaic.Family, share: int, columns: int, stored: 
     accumulator = -(-share * chunk // resources.THREADS)
     held = sum(-(-accumulator * family.side_bytes(dtype) // 4) for dtype in tiles)
     live = [-(-accumulator * jnp.dtype(dtype).itemsize // 4) for dtype in stored]
-    stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:])
+    stated = max(0, resources.CONTROL_REGISTERS + vectors + held - scalar) + sum(live[1:]) + written
     read_outs = min(-(-columns // chunk), READ_OUTS_HELD) if tiles else 1
     hook = max(stated, resources.CONTROL_REGISTERS - scalar + math.ceil(traced * read_outs * TRACED_HELD))
     staged = max((max(0, _staging(dtype) - scalar) + sum(live[i + 1:])

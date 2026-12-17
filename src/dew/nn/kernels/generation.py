@@ -173,6 +173,9 @@ class Choice(enum.StrEnum):
     NVFP4_BLOCK = 'nvfp4_block'
     NVFP4_QUANTIZE = 'nvfp4_quantize'
     PAGED_DECODE = 'paged_decode'
+    PROLOGUE_PULLBACK = 'prologue_pullback'
+    """An entrywise GEMM prologue's pullback where no product's epilogue carries it: the rows' launch or XLA's
+    fusion (`dew.nn.kernels.templates.gemm.pulled.PULLED`)."""
     QKV = 'qkv'
     RMS_NORM = 'rms_norm'
     ROUTED_SUM = 'routed_sum'
@@ -266,6 +269,16 @@ def numerics() -> Numerics:
 
     held = _cache.NUMERICS.value
     return Numerics() if held is None else held
+
+
+def exact_sums() -> bool:
+    """Whether a recurrence's sums take their exact forms (`dew.nn.aligned.aligned_sum`,
+    `precision.compensated_sum`, `two_sum`'s pairs): under the run's accurate forms alone (`numerics`), whose
+    gate holds past fp32's range, a product of 2^127's terms or a cancellation across exponent bands. Under
+    its fast forms, the default, each sum is its reference's fp32 one, as fla's and mamba_ssm's kernels sum,
+    finite within fp32's range: sums past it are the accurate forms' alone (docs/design/kernel-templates.md,
+    fast by default)."""
+    return numerics().forms == 'accurate'
 
 
 @contextlib.contextmanager

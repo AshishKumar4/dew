@@ -42,11 +42,11 @@ from dew.nn.kernels.templates.stores import (
     PartialBuffers,
     Scattered,
     Stores,
+    chunk_staging,
     chunked,
     column_chunks,
     exchange_barriers,
     exchanged_staging,
-    output_staging,
     staged_chunks,
     stored,
 )
@@ -222,16 +222,8 @@ class RingFamily[Accumulator](Family[dict, dict[str, Ring], Accumulator]):
         # a packed one's its chunk's stored columns (`stores.Output`), a transposed one's `[columns, rows]`;
         # no window read back, so whole stores or not alike.
         del whole
-        buffers = []
-        for output in map(Output.of, outputs):
-            (rows, columns) = output.shape
-            packed = (output,) if output.divisor > 1 or output.transposed else ()
-            chunk, count = output_staging(columns, (output.dtype,), chunks, piece=self.chunk_columns(columns),
-                                          packed=packed)
-            stored = chunk // output.divisor
-            block = (stored, rows) if output.transposed else (rows, stored)
-            buffers.append(plgpu.SMEM((consumers, count, *block), output.dtype))
-        return buffers
+        return [chunk_staging(output, consumers, chunks, piece=self.chunk_columns(output.shape[1]))
+                for output in map(Output.of, outputs)]
 
     def persist(self, streams, tiles: tuple[int, ...], schedule: Callable, issue: Callable, finish: Callable,
                 *, consumers: int, axis: str, outputs: tuple, interpret: bool, in_flight: int = 0,
