@@ -13,7 +13,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Family toolkit: resources derived and checked against ptxas, one planner, one traversal. [5665, 12699, 12889, 2987, 6010, 14189, 14190, 14210, 14493, 17056, 17057, 17175, 17177, 17302]
 - The kernel challenge's lessons in the templates. [5271]
 - Carried JAX fixes upstream. [5486, 10742]
-- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16564, 16566, 17325, 17329, 17389, 17438]
+- Default-mode performance, reference-aligned precision, unnecessary guards, and Blackwell low-precision throughput. [16500, 16506, 16564, 16566, 17329]
 - P0 findings. [16706]
 - Cached and block visibility on the template's spans. [245]
 - Low-precision and decode-size GEMMs. [483, 4518]
@@ -68,7 +68,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290, 17376]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17291]
 - Serving and RL measured where users run them. [5315, 5568]
 - RL: lossless records, composed methods and real publication. [579, 729, 605]
@@ -77,7 +76,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- algebra.md and the engine agree. [17447, 17448]
+- algebra.md and the engine agree. [17447]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
 - Dory: the release qualified and its tests' oracles. [638]
@@ -93,7 +92,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## CI and tooling
 
 - The JAX fork, releases and installs. [15335, 15342, 15343, 15345, 15346, 3569, 4092, 16578, 16580]
-- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17435, 17437]
+- Runtime, planning, and recovery reliability, every item answered at its cause. [12352, 16545, 17435]
 - XLA:CPU edges. [14456, 14606]
 - dew-ops: the land queue, the GPU fleet and its tier. [15773, 15400, 15403, 15404, 15406]
 - P0 findings. [16588]
