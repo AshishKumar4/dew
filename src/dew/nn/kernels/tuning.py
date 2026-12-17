@@ -90,8 +90,9 @@ class Timings(dict):
         return Timings({config: self[config]})
 
 
-type Rebuilt = Hashable | list | dict
-"""What `decoded` rebuilds: an op's field, a launch's argument or a config."""
+type Rebuilt = Hashable | list | dict | np.ndarray
+"""What `decoded` rebuilds: an op's field, a launch's argument (a host constant's array among them) or a
+config."""
 
 
 class Unpinnable(ValueError):
@@ -1373,22 +1374,17 @@ def shapes(value):
 
 @dataclasses.dataclass(frozen=True)
 class Stated:
-    """A host constant as a launch's key holds it (`KernelOp._get_autotuning_cache_key`): its shape, its dtype
-    and a digest of its values (`stated_digest`), which its launch's legality and walks read, so a pick is
-    held for the values it was measured at."""
+    """A host constant as a launch's key and identity hold it (`KernelOp._get_autotuning_cache_key`,
+    `refusals._identity`): its shape, its dtype and a digest of its values, which its launch's legality and
+    walks read, so a pick and a kernel are held for the values they were made at."""
 
     shape: tuple[int, ...]
     dtype: str
     digest: str
 
     @classmethod
-    def of(cls, array: np.ndarray) -> "Stated":
-        return cls(tuple(array.shape), str(array.dtype), stated_digest(array))
-
-
-def stated_digest(array: np.ndarray) -> str:
-    """A host constant's values as a key names them (`Stated`, a launch's identity: `refusals._identity`)."""
-    return hashlib.sha256(array.tobytes()).hexdigest()[:16]
+    def of(cls, array: np.ndarray) -> Stated:
+        return cls(tuple(array.shape), str(array.dtype), hashlib.sha256(array.tobytes()).hexdigest()[:16])
 
 
 class Observed(NamedTuple):
