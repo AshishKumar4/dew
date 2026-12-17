@@ -1053,6 +1053,16 @@ class _Reduction:
                                    mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
 
+    def walked(self, first, residue) -> tuple:
+        """The row a step's program walks from `first`, and its weight in the program's partial: on an
+        uneven walk's last trip, a program past its residue's rows walks its residue's first row again, its
+        outputs written again as they are (no predicate around its stores, which held a gated norm's
+        reverse's whole row live and spilled it), nothing of it added to its partial."""
+        if not self.uneven:
+            return first, 1.0
+        walks = first < self.size
+        return jnp.where(walks, first, residue), jnp.where(walks, 1.0, 0.0)
+
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
         scratch = refs[len(refs) - self.scratched:]
@@ -1079,14 +1089,7 @@ class _Reduction:
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
-            # On an uneven walk's last trip, a program past its residue's rows walks its residue's first row
-            # again: its outputs written again as they are (no predicate around its stores, which held a
-            # gated norm's reverse's whole row live and spilled it), nothing of it added to its partial.
-            weighed = 1.0
-            if self.uneven:
-                walks = first < self.size
-                first = jnp.where(walks, first, residue)
-                weighed = jnp.where(walks, 1.0, 0.0)
+            first, weighed = self.walked(first, residue)
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
                                      held_from=held_from, weights=weights)
