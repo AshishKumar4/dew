@@ -346,7 +346,8 @@ def _operand(index: Index, place: int, pullback: _Reached, held: set[int]) -> pa
     shape = () if pullback.formed is None else shape_of(pullback.formed)
     if len(shape) < 3:
         return None
-    return parted.forming(index, pullback.formed, {place}, len(shape) - 2, *shape[-2:], held)
+    parts, columns = shape[-2:]
+    return parted.forming(index, pullback.formed, {place}, len(shape) - 2, parts, columns, held)
 
 
 def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[int, tuple[_Side, ...]]],
@@ -486,17 +487,18 @@ def _call(kind: KernelGlue, kept: Sequence[int], given: Sequence[int], unread: i
     plain, leaves = values[start:start + len(sides)], values[start + len(sides):]
     owned = len(operand.sides) if operand is not None else 0
     leaves, made = (leaves[:len(leaves) - owned], leaves[len(leaves) - owned:]) if owned else (leaves, ())
-    hooked, layout, pulled = kind.hooked, kind.layout, kind.formed
-    if layout is None or (chain and hooked is None) or (operand is not None and pulled is None):
+    # The span's call with its hook where it has a chain, else with its operand formed alone.
+    layout, called = kind.layout, kind.hooked if chain else kind.formed
+    if layout is None or called is None or (operand is not None and kind.formed is None):
         raise ValueError("a hooked region's span states its call with a hook or a formed operand and its "
                          "layout (`_spanned_pullback`)")
     forming = {} if operand is None else {"formed": Hook(operand.program, operand.laid(made))}
     if not chain:
-        results = layout(functools.partial(pulled, **forming), *arrays)
-        return (results[0], *(results[place] for place in kept))
+        cotangents = layout(functools.partial(called, **forming), *arrays)
+        return (cotangents[0], *(cotangents[place] for place in kept))
     laid = (_parted_hook(chain, first, outputs, formed, plain, leaves) if formed is not None else Hook(
         hook, tuple(Side(side.laid(value), side.dims) for value, side in zip(plain, sides, strict=True))))
-    fused, rest = layout(functools.partial(hooked, hook=laid, stored_as=stored, **forming), *arrays)
+    fused, rest = layout(functools.partial(called, hook=laid, stored_as=stored, **forming), *arrays)
     return (*fused, *(rest[place - 1] for place in kept))
 
 
@@ -596,7 +598,7 @@ def _held_call(equation: jcore.JaxprEqn, body: jcore.Jaxpr, place: int, inner: _
     split += tuple(PartitionSpec(*entries[:forming.rows], *(None,) * (len(shape_of(var)) - forming.rows))
                    for forming in (() if formed is None else formed.formed) for var in forming.sides)
     specs = list(params["in_specs"])
-    if operand is not None:
+    if operand is not None and formed_at is not None:
         rows = (*specs.pop(formed_at), *(None,) * operand.rows)[:operand.rows]
         split += tuple(PartitionSpec(*rows, *(None,) * (len(shape_of(var)) - operand.rows))
                        for var in operand.sides)
