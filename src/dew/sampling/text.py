@@ -1268,9 +1268,10 @@ def generate(model: nn.Module, params: Variables,
     storage, packing = decoding_storage(model, params), pending(model, params)
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
-        # A count of a looped model's passes a row's own, traced: one program for every count.
+        # A count of a looped model's passes a row's own, traced: one program for every count, each row's
+        # laid out on the host, as the request's other inputs are.
         passes = (None if loop_passes is None
-                  else jnp.broadcast_to(jnp.asarray(loop_passes, jnp.int32), rows.tokens.shape[:1]))
+                  else np.broadcast_to(np.asarray(loop_passes, np.int32), rows.tokens.shape[:1]))
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
                                    progress, passes, packing, sampling.head)
     # The error's flags are the one read a request waits on.
