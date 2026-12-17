@@ -737,6 +737,14 @@ class Server:
     `reload` casts the weights it is handed.
     """
 
+    arrived: Callable[[], None]
+    """Called after each submission: an `Engine` serving this kind wakes to it
+    (`dew.inference.engine.Kind`)."""
+    admitting: Callable[[], contextlib.AbstractContextManager[None]]
+    """What a submission queues its request's rows under (`dew.inference.engine.Kind.admitting`): an engine's
+    fence where one serves the server, none otherwise; each an instance's own, set as it is made, as a
+    class's callable would be bound as a method."""
+
     def __init__(self, model: nn.Module, variables: Variables, processor: Processor | None, *,
                  sampling: Sampling, transforms: tuple[LogitsTransform, ...], stopping: Finishing,
                  grammar: Grammar | None, rows: Rows, slots: int, capacity: int, admission: int,
@@ -792,13 +800,7 @@ class Server:
                                                                       _cache.carried())
         self._waiting: Waiting[_Row] = Waiting("the server stopped after a device check failed")
         """The requests waiting for a slot."""
-        self.arrived: Callable[[], None] = _nothing
-        """Called after each submission: an `Engine` serving this kind wakes to it
-        (`dew.inference.engine.Kind`)."""
-        self.admitting: Callable[[], contextlib.AbstractContextManager[None]] = contextlib.nullcontext
-        """What a submission queues its request's rows under (`dew.inference.engine.Kind.admitting`): an
-        engine's fence where one serves the server, none otherwise; an instance's own, as a class's callable
-        would be bound as a method."""
+        self.arrived, self.admitting = _nothing, contextlib.nullcontext
         self._rows: dict[int, _Row] = {}
         self._pending: tuple[checkify.Error, Draws] | None = None
         self.rows = rows
