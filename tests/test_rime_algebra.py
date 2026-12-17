@@ -850,6 +850,7 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
     import json
     import os
+    import subprocess
 
     env = {**os.environ, "JAX_PLATFORMS": "cpu"}
     probe_code = (
