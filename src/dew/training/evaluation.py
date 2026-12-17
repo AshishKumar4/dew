@@ -559,12 +559,12 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    def share() -> DataPartition:
+    def partition() -> DataPartition:
         nonlocal mesh
         mesh = MeshSpec().build() if mesh is None else mesh
         return DataPartition.of(mesh)
 
-    with _validation_read(batches, share, "iterator construction", microbatches(microbatch)) as iterator:
+    with _validation_read(batches, partition, "iterator construction", microbatches(microbatch)) as iterator:
         assert mesh is not None
         # A pass that writes its scoring artifacts evaluates its batches, whatever metrics it scores.
         evaluating = bool(metrics) or kept
