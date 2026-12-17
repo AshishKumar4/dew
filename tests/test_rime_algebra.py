@@ -131,9 +131,9 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     )
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     target_h100 = setting.target("sm90")
-    leaves, params = cost.region_payload(region, target_h100)
     builder = TypedJobBuilder()
     _, roots = engine.emit_bundle(builder, region, root_name="main")
+    leaves, params = cost.region_payload(region, target_h100)
     literals, expected = cost.region_contract(region, roots=roots)
     nodes, seeds, root_refs = builder.build()
 
@@ -258,9 +258,9 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
 def _pack_traced_region(fn, avals, target):
     closed = jax.make_jaxpr(fn)(*avals)
     reg = terms.region(closed)
-    leaves, params = cost.region_payload(reg, target)
     tb = TypedJobBuilder()
     _, roots = engine.emit_bundle(tb, reg, root_name="main")
+    leaves, params = cost.region_payload(reg, target)
     lits, exp = cost.region_contract(reg, roots=roots)
     nodes, seeds, root_bindings = tb.build()
     return reg, roots, leaves, params, lits, exp, nodes, seeds, root_bindings
