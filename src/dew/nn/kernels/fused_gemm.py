@@ -62,7 +62,7 @@ from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import gemm, generation, grouped_matmul, launches, targets, tuning, xla_products
 from dew.nn.kernels.generation import Choice
 from dew.nn.kernels.selection import Kernel, KernelRefused, Op, Refusal, analysed, select
-from dew.nn.kernels.templates import base, emission
+from dew.nn.kernels.templates import emission
 from dew.nn.kernels.templates.gemm import (
     gather_rows,
     locality,

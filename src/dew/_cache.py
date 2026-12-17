@@ -20,7 +20,7 @@ import os
 import sys
 import tempfile
 import threading
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
 from typing import NamedTuple
 
@@ -683,12 +683,14 @@ into: JAX keys its trace caches on their identities, as on `KERNEL_SEEN`'s, so a
 traces, and reports its routes, again."""
 
 class Collecting(NamedTuple):
-    """How a context collects (`collecting`): the attribute of its collection holding the list it collects
-    (None: the collection itself, `_listed`) and the receipt a held trace keeps of each entry (`receipt`,
-    None where an entry holds plain data alone): what the entry states, no array of the trace that made it."""
+    """How a context collects (`collecting`): the attribute of its collection holding the list a held trace
+    keeps and collects again wherever it is taken (None: the collection itself, `_listed`), its entries data
+    alone; and the attribute of the list of entries holding the trace's own values (a weighing's bound calls,
+    their hooks and closures), handed to the block that traced it alone and kept by no held trace (`live`;
+    None for none)."""
 
     attribute: str | None
-    receipt: Callable | None
+    live: str | None
 
 
 COLLECTING: dict[Hashable, Collecting] = {}
@@ -697,19 +699,20 @@ regions, a discovery's fusible products), each beside how it collects (`Collecti
 from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects, never on
 its collection (`collecting_as_stated`), and collects apart (`collected_apart`), each entry's receipt
 collected again wherever its held trace is taken (`collect_again`, `dew.algebra.fusion.Recorded.replay`),
-its first time too: no held trace keeps another trace's arrays."""
+its first time too, its live entries to the block that traced it alone: no held trace keeps another trace's
+values."""
 
 COLLECTS = "collecting"
 """What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
 
 
 def collecting[Context: Hashable](context: Context, attribute: str | None = None, *,
-                                  receipt: Callable | None = None) -> Context:
+                                  live: str | None = None) -> Context:
     """`context`, a JAX user context of Dew's or a context variable a trace collects into while it holds a
     collection (its list the collection's `attribute`, or the collection itself; a fresh one of its type
-    collecting apart; None, nothing), registered (`COLLECTING`), with the `receipt` a held trace keeps of
-    each entry it collected where an entry holds its trace's arrays (`Collecting`)."""
-    COLLECTING[context] = Collecting(attribute, receipt)
+    collecting apart; None, nothing), registered (`COLLECTING`), with the attribute of the list of its
+    entries holding a trace's own values that no held trace keeps (`live`, `Collecting`)."""
+    COLLECTING[context] = Collecting(attribute, live)
     return context
 
 
@@ -717,12 +720,6 @@ def _listed(context: Hashable, collection) -> list:
     """The list `collection`, `context`'s, collects into (`collecting`'s attribute of it, or itself)."""
     attribute = COLLECTING[context].attribute
     return collection if attribute is None else getattr(collection, attribute)
-
-
-def _received(context: Hashable, entries: Iterable) -> tuple:
-    """`entries` of `context`'s collection as a held trace keeps them (`Collecting.receipt`)."""
-    receipt = COLLECTING[context].receipt
-    return tuple(entries) if receipt is None else tuple(map(receipt, entries))
 
 
 def _held_by(context):
@@ -757,14 +754,19 @@ def collecting_as_stated() -> Iterator[None]:
 def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     """A block whose traces collect apart from the block around it: each collecting context holding a
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
-    into the block around it only where its trace is taken (`collect_again`), its first time too."""
+    into the block around it only where its trace is taken (`collect_again`), its first time too; its live
+    entries (`Collecting.live`) into the block around it at once, and kept nowhere."""
     found: list[tuple[Hashable, tuple]] = []
-    fresh = [(context, type(held)()) for context in COLLECTING if (held := _held_by(context)) is not None]
+    fresh = [(context, held, type(held)()) for context in COLLECTING
+             if (held := _held_by(context)) is not None]
     with contextlib.ExitStack() as stack:
-        for context, made in fresh:
+        for context, _, made in fresh:
             stack.enter_context(_holding(context, made))
         yield found
-    found.extend((context, _received(context, _listed(context, made))) for context, made in fresh)
+    for context, held, made in fresh:
+        found.append((context, tuple(_listed(context, made))))
+        if (live := COLLECTING[context].live) is not None:
+            getattr(held, live).extend(getattr(made, live))
 
 
 def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:

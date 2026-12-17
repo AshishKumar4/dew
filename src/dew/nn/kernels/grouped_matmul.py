@@ -552,7 +552,7 @@ def _weighed(call: base.Call, kernel: str) -> Weighed:
                    jnp.dtype(ba.arguments["tokens"].dtype))
 
 
-_cache.collecting(_cache.KERNEL_WEIGHED, "facts")
+_cache.collecting(_cache.KERNEL_WEIGHED, "facts", live="found")
 
 
 @contextlib.contextmanager
@@ -570,7 +570,8 @@ def _weighing() -> Iterator[_Weighed]:
 def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
     (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
-    built (`_weighing`): the block's own traces' calls, a held trace's none (`weighed_facts`)."""
+    built (`_weighing`): the calls the block's traces made, a held trace's where the block traced it alone
+    (`_cache.Collecting.live`; `weighed_facts` reads every one)."""
     with _weighing() as collected:
         try:
             yield collected.found
