@@ -357,7 +357,8 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
     tokens it draws over a dense cache: each row's last pass's keys and values kept at its tokens' slots,
     through the pages its table names (`kv_cache.kept_rows`), which a later pass entering the cache as the
     first pass found it writes no row past its count of (row 17480: a pool of pages kept no row's own, and
-    the count was refused over one)."""
+    the count was refused over one); and so does one over a pool in host memory under a scan of its layers
+    (`KVCache.offloaded`), each token's page moved alone (its review: every pool crossed whole)."""
     from dew.nn.kernels import generation
     from dew.nn.kv_cache import KVCache
     from dew.sampling import Sampling, generate
@@ -366,11 +367,13 @@ def test_a_count_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_ca
                               loop=Loop(3, layers=(0, 2), step_norm=False, shared_cache=True))
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
     params = jax.jit(model.init)(jax.random.key(0), prompts)
-    paged = model.with_kv_cache(KVCache(page_size=4))
-    # The paged decode reads its gathered rows through the layer's attention, the dense cache's arithmetic.
-    with generation.chosen(paged_decode="gathered"):
-        for counts in ([1, 3], [2, 1]):
-            drawn = [np.asarray(generate(held, params, prompts, 6, key=jax.random.key(0),
-                                         sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
-                     for held in (model, paged)]
-            np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=str(counts))
+    for offloaded in (False, True):
+        paged = model.with_kv_cache(KVCache(page_size=4, offloaded=offloaded))
+        # The paged decode reads its gathered rows through the layer's attention, the dense cache's
+        # arithmetic; the offloaded pool lies in its run's bank.
+        with generation.chosen(paged_decode="gathered", layer_scan="scanned" if offloaded else "plain"):
+            for counts in ([1, 3], [2, 1]):
+                drawn = [np.asarray(generate(held, params, prompts, 6, key=jax.random.key(0),
+                                             sampling=Sampling(temperature=0.0), loop_passes=counts).tokens)
+                         for held in (model, paged)]
+                np.testing.assert_array_equal(drawn[1], drawn[0], err_msg=f"{counts}, offloaded={offloaded}")

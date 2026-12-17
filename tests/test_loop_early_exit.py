@@ -176,19 +176,22 @@ def test_a_row_exit_over_cross_attention_stops_its_passes_over_every_row():
 
 
 def test_an_exit_over_a_paged_pool_its_passes_share_generates_as_over_a_dense_cache():
-    """A looped decoder exiting each row at its gate's threshold over one cache its passes share
-    (`Loop.shared_cache`), its weights drawn off their initialization so its rows exit at other passes,
-    generating over a pool of pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache:
-    each row's exiting pass's keys and values kept at its tokens' slots, through the pages its table names
-    (`kv_cache.kept_rows`), its recurrent states by its row (row 17480: a pool of pages kept no row's own,
-    and the exit was refused over one)."""
+    """A looped decoder exiting each token at its gate's threshold over one cache its passes share
+    (`Loop.shared_cache`), its loop over Qwen 3.5's last two layers (a gated delta net, then full attention),
+    its weights drawn off their initialization so its rows exit at other passes, generating over a pool of
+    pages (`KVCache(page_size=...)`) draws the tokens it draws over a dense cache: each row's exiting pass's
+    keys and values kept at its tokens' slots, through the pages its table names (`kv_cache.kept_rows`), its
+    recurrent state by its row (row 17480: a pool of pages kept no row's own, and the exit was refused over
+    one; its review: a loop over the linear layers alone kept no pool)."""
     from test_confidence_exit import _perturbed
 
     from dew.nn.kernels import generation
     from dew.nn.kv_cache import KVCache
     from dew.sampling import Sampling, generate
 
-    model = _tokens_exiting(shared_cache=True, exit_threshold=0.5)
+    looped = _decoder("qwen35-tiny").with_passes(3, (2, 4), exit_gate=True, exit_threshold=0.5)
+    model = looped.clone(loop=dataclasses.replace(looped.loop, exit_at="block", shared_cache=True))
+    assert model.per_layer_types[2:4] == ("linear_attention", "full_attention")
     variables, ids = model_draw(model, (2, 4), model.vocab_size)(0)
     variables = _perturbed(variables, jax.random.key(17480))
     paged = model.with_kv_cache(KVCache(page_size=4))

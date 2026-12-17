@@ -76,6 +76,7 @@ from dew.nn.kv_cache import (
     CURSOR,
     DOCUMENTS,
     TABLE,
+    AdmittedRows,
     CacheSpec,
     KVCache,
     KVSpec,
@@ -1522,7 +1523,7 @@ class CausalSelfAttention(nn.Module):
             # A paged row reads and writes through the pages its admission assigned.
             self.put_variable("cache", TABLE, self.get_variable("cache", TABLE).at[admitted.slots].set(
                 admitted.tables, mode="drop"))
-        token_rows = jnp.concatenate([jnp.arange(rows), jnp.repeat(admitted.slots, width)])
+        token_rows = AdmittedRows(admitted, rows, width).token_rows()
         # The call's tokens' groups of the fields the layer reads whole, kept beside their keys (`GROUPS`).
         groups = {name: jnp.asarray(getattr(metadata, name), jnp.int32)[0] for name in self._group_fields()
                   if getattr(metadata, name) is not None}

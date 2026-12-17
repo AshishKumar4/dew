@@ -701,6 +701,31 @@ def grouped(array: jax.Array, axis: int, groups: int) -> jax.Array:
     return array.reshape(*array.shape[:axis], groups, array.shape[axis] // groups, *array.shape[axis + 1:])
 
 
+def paged_places(table: jax.Array, rows: jax.Array, positions: jax.Array, size: int, *, per: int = 1
+                 ) -> tuple[jax.Array, jax.Array]:
+    """Each token's page and its offset in the page of a paged pool of pages `size` slots long, at its row
+    `rows` and slot `positions` (alike): the page its row's `table` names, `table[row, slot // size]`, in
+    its group's part (`in_groups`), `DROPPED` for a slot at -1, past the row's pages, or a row past the
+    table's, whose write drops; `slot % size`, or for an entry of a run of `per` slots, the run's last slot
+    its `positions`, `slot % size // per`. Where every write of a token to a pool goes (`KVStore._paged`)
+    and a retention restores it from (`kept_rows`)."""
+    safe = jnp.maximum(positions, 0)
+    inside = (positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
+    column = jnp.where(inside, safe // size, 0)
+    return jnp.where(inside, table[jnp.where(inside, rows, 0), column], DROPPED), safe % size // per
+
+
+def in_groups(fn: Callable[..., jax.Array], pools: tuple[jax.Array, ...], tokens: tuple[jax.Array, ...],
+              groups: int, axis: int) -> jax.Array:
+    """`fn(*parts, *held)` over each of `groups` parts of `pools` (alike, their pages on `axis`), each with
+    the tokens its group holds (`tokens`, split evenly along their first axis, `grouped`), the first pool's
+    parts it writes joined: a grouped pool's tables index their group's part (`paged_places`), which a mesh
+    sharding the pages by row group holds where its rows are."""
+    return jax.vmap(fn, in_axes=(axis,) * len(pools) + (0,) * len(tokens), out_axes=axis)(
+        *(grouped(pool, axis, groups) for pool in pools),
+        *(grouped(held, 0, groups) for held in tokens)).reshape(pools[0].shape)
+
+
 class Banked(struct.PyTreeNode):
     """One layer's key and value storage leaf (`POOLED`) as it lies in its scanned run's bank: the bank
     `[layers, ...]` and the layer, which `KVStore` reads at the layer and writes in place, a step's tokens
@@ -1090,11 +1115,7 @@ class KVStore:
         first axis, each group scattered into its part of the pool; `size` is the layout's page size.
         With `layer`, `pool` is the run's bank `[layers, heads, pages, ...]`, written at the layer in
         place."""
-        table = self._get(TABLE)
-        safe = jnp.maximum(positions, 0)
-        inside = (positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
-        column = jnp.where(inside, safe // size, 0)
-        page = jnp.where(inside, table[jnp.where(inside, rows, 0), column], DROPPED)
+        page, offset = paged_places(self._get(TABLE), rows, positions, size)
         heads = positions.ndim
 
         def stored(pool: jax.Array, page: jax.Array, offset: jax.Array, incoming: jax.Array) -> jax.Array:
@@ -1105,10 +1126,8 @@ class KVStore:
             # axes first, as NumPy places indices a slice parts: the values as they come.
             return pool.at[layer, :, page, offset].set(incoming, mode="drop")
 
-        pages = 1 if layer is None else 2
-        return jax.vmap(stored, in_axes=(pages, 0, 0, 0), out_axes=pages)(
-            grouped(pool, pages, groups), grouped(page, 0, groups), grouped(safe % size, 0, groups),
-            grouped(values.astype(pool.dtype), 0, groups)).reshape(pool.shape)
+        return in_groups(stored, (pool,), (page, offset, values.astype(pool.dtype)), groups,
+                         1 if layer is None else 2)
 
     def plain(self, keys: jax.Array) -> jax.Array:
         """Return keys read back in the store's rotation `[..., head_dim]` in their own basis: for keys a
@@ -2029,8 +2048,7 @@ def written_slots(index: jax.Array, call: CallTokens) -> tuple[jax.Array, jax.Ar
     if call.admitted is None:
         owners = jnp.broadcast_to(jnp.arange(rows)[:, None], call.shape)
         return owners.reshape(-1), _appended(index, valid).reshape(-1)
-    pieces = AdmittedRows.of(call.admitted, rows, call.shape[1])
-    owners = jnp.concatenate([jnp.arange(rows), jnp.repeat(call.admitted.slots, pieces.width)])
+    owners = AdmittedRows.of(call.admitted, rows, call.shape[1]).token_rows()
     return owners, mixed_positions(index, call.admitted, valid)[0]
 
 
@@ -2079,22 +2097,57 @@ def _row_kept(last: jax.Array, held: jax.Array, exited: jax.Array, axis: int) ->
 def _slots_kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array, exited: jax.Array,
                 call: CallTokens, *, banked: bool) -> jax.Array:
     """The pool leaf `last` `[heads, pages, page_size, ...]` (its layers first under a run's bank) with each
-    of `call`'s tokens of an `exited` row at its slot as `held` holds it: the page its row's `table`
-    names, `table[row, slot // page_size]` in its group's part, at `slot % page_size` (`KVStore._paged`'s
-    place), its slot after the row's cursor `index` (`written_slots`) (`kept_rows`)."""
-    def kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array) -> jax.Array:
+    of `call`'s tokens of an `exited` row at its slot as `held` holds it (`kept_rows`): its slot after its
+    row's cursor `index` (`written_slots`), placed as its write placed it (`paged_places`, `in_groups`).
+    An offloaded pool's (`KVCache.offloaded`) a token's page at a time where it lies, so no other page
+    crosses to the device (`_host_slots_kept`)."""
+    axis = 2 if banked else 1
+    size = last.shape[axis + 1]
+
+    def places(table: jax.Array, index: jax.Array) -> tuple[jax.Array, jax.Array]:
         rows, positions = written_slots(index, call)
-        pages, size = last.shape[1], last.shape[2]
-        safe = jnp.maximum(positions, 0)
-        inside = ((positions >= 0) & (rows < table.shape[0]) & (safe // size < table.shape[1])
-                  & exited[jnp.minimum(rows, exited.shape[0] - 1)])
-        row = jnp.where(inside, rows, 0)
-        # A grouped pool's table indexes its group's part (`grouped`).
-        page = table[row, jnp.where(inside, safe // size, 0)] + row // (table.shape[0] // call.groups) * (
-            pages // call.groups)
-        at = (slice(None), jnp.where(inside, page, DROPPED), safe % size)
+        exiting = exited[jnp.minimum(rows, exited.shape[0] - 1)]
+        return paged_places(table, rows, jnp.where(exiting, positions, -1), size)
+
+    def restored(last: jax.Array, held: jax.Array, page: jax.Array, offset: jax.Array) -> jax.Array:
+        at = (slice(None), page, offset)
         return last.at[at].set(held.at[at].get(mode="clip"), mode="drop")
+
+    if on_host(last):
+        page, offset = jax.vmap(places)(table, index) if banked else places(table, index)
+        return _host_slots_kept(last, held, page, offset, call.groups, axis)
+
+    def kept(last: jax.Array, held: jax.Array, table: jax.Array, index: jax.Array) -> jax.Array:
+        return in_groups(restored, (last, held), places(table, index), call.groups, 1)
     return on_device(kept, last, held, table, index, banked=banked)
+
+
+def _host_slots_kept(last: jax.Array, held: jax.Array, page: jax.Array, offset: jax.Array, groups: int,
+                     axis: int) -> jax.Array:
+    """`_slots_kept` of an offloaded pool `last` (its pages on `axis`, after its layers under a run's bank):
+    each token's page (`page`, `offset`, `[tokens]`, a layer's `[layers, tokens]`), its group's part's in
+    the whole pool (`in_groups`), read from `last` and `held` where they lie, its slot set from `held`'s,
+    and written back, a token at a time, so tokens sharing a page each keep the slot they set (`stored_at`'s
+    `kept`; `_banked_page_copies`)."""
+    part, last_page = last.shape[axis] // groups, last.shape[axis] - 1
+    starts = jnp.arange(groups, dtype=page.dtype)[:, None] * part
+    page = jnp.where(page == DROPPED, DROPPED, (grouped(page, page.ndim - 1, groups) + starts).reshape(
+        page.shape))
+    banked = axis == 2
+
+    def layer_kept(layer: jax.Array, pool: jax.Array) -> jax.Array:
+        pages, offsets = (page[layer], offset[layer]) if banked else (page, offset)
+
+        def token(index: jax.Array, pool: jax.Array) -> jax.Array:
+            place = jnp.minimum(pages[index], last_page)
+            at, axes = ((layer, place), (0, 2)) if banked else (place, 1)
+            source = fetched_at(held, at, axes)
+            merged = fetched_at(pool, at, axes).at[:, offsets[index]].set(source[:, offsets[index]])
+            return stored_at(pool, merged, at, axes, kept=pages[index] <= last_page)
+
+        return jax.lax.fori_loop(0, pages.shape[0], token, pool)
+
+    return jax.lax.fori_loop(0, page.shape[0] if banked else 1, layer_kept, last)
 
 
 def mixed_positions(index: jax.Array, admitted: Admitted, valid) -> jax.Array:
@@ -2151,6 +2204,12 @@ class AdmittedRows:
     def pieces(self) -> int:
         """The admitted pieces, a row each."""
         return self.admitted.slots.shape[0]
+
+    def token_rows(self) -> jax.Array:
+        """Each of the call's tokens' cache row `[rows + A * W]`: a decoding row's own, a piece's its slot
+        (`Admitted.slots`), where its writes go (`KVStore.write_tokens`) and a retention restores them
+        from (`written_slots`)."""
+        return jnp.concatenate([jnp.arange(self.rows), jnp.repeat(self.admitted.slots, self.width)])
 
     def apart(self, x: jax.Array) -> tuple[jax.Array, jax.Array]:
         """`x` `[1, rows + A * W, ...]`, a token's each, as the decoding rows' `[rows, 1, ...]` and the
