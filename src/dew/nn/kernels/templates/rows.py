@@ -1289,14 +1289,14 @@ class _Columns:
     def _mask(self, row):
         return (row < self.size)[:, None] & (self.cols < self.width)[None, :]
 
-    def row(self, ref, row, shift: int) -> jax.Array:
+    def row(self, ref, row, shift: int | jax.Array) -> jax.Array:
         if self.direct:
             return gpu.load(ref.at[row, pl.ds(shift + self.start, self.columns)],
                             layout=scan.blocked(self.columns), optimized=False).astype(jnp.float32)
         place = row[:, None], (shift + self.cols)[None, :]
         return triton.load(ref.at[place], mask=self._mask(row), other=0).astype(jnp.float32)
 
-    def table(self, ref, t: int) -> jax.Array:
+    def table(self, ref, t: int | jax.Array) -> jax.Array:
         if self.direct:
             return gpu.load(ref.at[t, pl.ds(self.start, self.columns)], layout=scan.blocked(self.columns),
                             optimized=False).astype(jnp.float32)
@@ -1310,7 +1310,7 @@ class _Columns:
             return ref[row // per, k].astype(jnp.float32)
         return triton.load(ref.at[row // per, k], mask=row < self.size, other=0).astype(jnp.float32)[:, None]
 
-    def store(self, ref, row, shift: int, value) -> None:
+    def store(self, ref, row, shift: int | jax.Array, value) -> None:
         if self.direct:
             gpu.store(ref.at[row, pl.ds(shift + self.start, self.columns)], value.astype(ref.dtype),
                       optimized=False)
@@ -1333,7 +1333,7 @@ class _Columns:
             return contribution
         return jnp.sum(jnp.where((row < self.size)[:, None], contribution, 0), axis=0)
 
-    def partial(self, ref, program, t: int, value) -> None:
+    def partial(self, ref, program, t: int | jax.Array, value) -> None:
         if self.direct:
             gpu.store(ref.at[program, t, pl.ds(self.start, self.columns)], value, optimized=False)
         else:

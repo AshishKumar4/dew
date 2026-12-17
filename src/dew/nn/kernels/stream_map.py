@@ -36,7 +36,7 @@ def mixes_reverse(streams, scaled, coeff, table, *, dtype=None, axes=None, inter
     docstring's); `table` `[mixes, parts * width]`. On a GPU one launch (`rows.column_walk`) where its walk
     fits (`fits`), elsewhere XLA's arithmetic of the same. `axes`, the streams' logical axes, which place
     each shard's whole rows where a mesh splits them (`norm_swiglu.whole_rows`)."""
-    *lead, parts, width = streams.shape
+    parts, width = streams.shape[-2:]
     out = jnp.dtype(streams.dtype if dtype is None else dtype)
     walked = interpret is not None or generation.backend() == "gpu"
     if walked and not fits(parts, table.shape[0]):

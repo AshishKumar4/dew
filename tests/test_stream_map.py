@@ -57,7 +57,7 @@ def _held_to_truth(lead, parts: int, width: int, mixes: int, *, mesh=None):
 @pytest.mark.parametrize(("lead", "parts", "width", "mixes"), [
     ((2, 8), 4, 256, 24),  # four streams, the map's 2 * 4 + 4 * 4 mixes: one share of the parts
     ((1031,), 4, 128, 24),  # a prime count of tokens past the programs: each program's own bound
-    ((3, 5), 8, 128, 80),  # eight streams' 80 mixes: their parts a share at a time
+    ((3, 5), 8, 128, 40),  # eight streams' table and gradient rows past the registers: parts in shares
 ], ids=["four streams", "a prime count of tokens", "eight streams, parts in shares"])
 def test_a_maps_reverse_holds_to_its_float64_truth(lead, parts, width, mixes):
     """A hyper-connection's map's reverse interpreted on Mosaic GPU's warpgroups: the streams' cotangent and
