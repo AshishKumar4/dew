@@ -26,6 +26,7 @@ import functools
 import math
 from typing import ClassVar
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
@@ -38,7 +39,7 @@ from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence import CHUNK_SIZE
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, admitted_rows, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import Heads, fork_start, forked_scan, over_sequence, sequence_entered, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.norms import RMSNorm
@@ -195,6 +196,20 @@ class LightningAttention(nn.Module):
             def recur(heads, valid, state):
                 # A decoding row's token stepped, a sequence's tokens chunked, from `state` where held.
                 query, key, value, log_decay = heads
+                if state is not None and is_staged() and admitted is None:
+                    # A staged call's few tokens (`kv_cache.staged`, row 17289), each a decode token's step:
+                    # its output, and the memory after each token, from that one pass.
+                    def one(state, given):
+                        query, key, value, log_decay, active = given
+                        out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
+                            state=state, query=query, key=key, value=value, log_decay=log_decay,
+                            active=active))
+                        return final, (out, final)
+
+                    stepped = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0),
+                                           (query, key, value, log_decay, valid))
+                    out, final = jax.lax.scan(one, state, stepped)[1]
+                    return jnp.moveaxis(out, 0, 1), final
                 if state is not None and query.shape[1] == 1:
                     out, _, final = recurrence.step_reference(LIGHTNING, recurrence.Step(
                         state=state, query=query[:, 0], key=key[:, 0], value=value[:, 0],

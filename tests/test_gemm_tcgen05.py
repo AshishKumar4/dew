@@ -346,7 +346,7 @@ def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_
     as [384, 384] or [256, 512] (host constants, whose walks its span's candidates read,
     `MosaicTgmm._stated_walks`: walks of 3 and 3 steps span at most 2, of 2 and 4 up to 4), the stated two
     deriving different tiles alone: each derives in either order the tile it derives alone
-    (`report._identity`: a stated size keyed by its values, a traced one by its shape), no derivation held
+    (`refusals._identity`: a stated size keyed by its values, a traced one by its shape), no derivation held
     for one another's."""
     from dew.nn.kernels import formats, grouped_quantized, verdict_store
     from dew.nn.kernels.templates import base

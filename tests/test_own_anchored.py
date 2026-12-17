@@ -124,6 +124,11 @@ CANCELLING_HEADS = 2
 head's the same arithmetic, so two hold it on each draw (the stability suite's 16 a gradient's, whose heads'
 own parameters need them, took a draw 140 s interpreted, train-20261205T071055Z's tasks)."""
 
+CANCELLING_SHAPE = {'rows': 1, 'length': 38}
+"""The cancelling draws' rows and tokens: their loss lies in the first chunk's third token, every other
+token's score cotangents zero, so one row's one ragged chunk holds it (the suite's two rows of 70 tokens,
+two chunks each, walked the interpreted launches over four times the programs)."""
+
 
 def _cancelling(seed):
     """A draw whose third token's score cotangents cancel to their 24th bit (`(operands, cotangents)`): zero
@@ -132,7 +137,8 @@ def _cancelling(seed):
     `(a, 2^-9 b, 2^-20 m)` and `(a, 2^-9 b, 0)`, and a unit cotangent on the third token's three value
     columns: its score cotangents `a + 2^-9 b + 2^-20 m` and `a + 2^-9 b`, its query's first channel
     `scale 2^-20 m` a value head (`CANCELLING_HEADS`)."""
-    (operands,) = stressed(UNBOUND_QUERIES, 'the decay bound', 0, value_heads=CANCELLING_HEADS)
+    (operands,) = stressed(UNBOUND_QUERIES, 'the decay bound', 0, value_heads=CANCELLING_HEADS,
+                           shape=CANCELLING_SHAPE)
     out, final = cotangents(operands, 0)
     operands = dataclasses.replace(operands, starts=None)
     a, b, m = (1.0 + np.random.default_rng([13497, seed]).integers(0, 128, 3) / 128.0)

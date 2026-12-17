@@ -12,20 +12,22 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import Callable, Hashable, Iterator
 from typing import TYPE_CHECKING
 
 import jax
 
-from dew import _cache, _records
+from dew import _builds, _cache, _records
+from dew._code import provenance_code
 from dew._files import is_uri, written_once
 from dew._records import JSON
 
 from . import tuning
-from .templates import assembled
 
 if TYPE_CHECKING:
+    from .templates import assembled
     from .tuning import Rebuilt
 
 _log = logging.getLogger(__name__)
@@ -132,6 +134,8 @@ def _verdict(target: str, key: str, measured: _Verdict | None = None) -> _Verdic
                 continue
             if kind == outcome and raw == payload:
                 return measured
+            from .templates import assembled
+
             kernels = tuning.decoded(raw)
             if not isinstance(kernels, dict) or not all(
                     isinstance(name, str) and isinstance(pair, tuple) and len(pair) == 2
@@ -292,3 +296,81 @@ def store_choice(target: str, key: str, choice: Hashable) -> None:
         batch.setdefault((target, directory), {})[key] = envelope
     else:
         _queued_choices(target, directory, {key: envelope})
+
+
+CERTIFICATION = ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled")
+"""The code a certification runs: a launch's kernels compiled alone and judged (`report`), their binaries
+read (`assembled`). A stored kernel record reads what it decides only as the values its key holds (a
+derivation's configs refused, `base._derivation_key`), so its code keys none of them (`record_code`)."""
+
+
+def record_code(root: str, provenance: frozenset[str] | None) -> list[str]:
+    """The code a stored kernel record of `root`'s keys on, of values whose `provenance` it names
+    (`dew._code.provenance_code`): theirs but certification's and what only it imports (`CERTIFICATION`,
+    `code_digest`'s `apart`), so an edit of certification keeps every lowering
+    (`launch_names.kernel_identity`), derivation and count (`stored_key`) its records hold, and one of the
+    code that makes them moves them."""
+    return provenance_code(root, provenance, apart=CERTIFICATION)
+
+
+def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
+    """What decides a stored launch decision (`base._derivation_key`, a launch's derived config;
+    `emission._kept_key`, a kernel's count) for a compile target before it traces: its code (`record_code`:
+    an edit of it invalidates the stored entry, one of certification's none), the installed JAX, jaxlib and
+    CUDA plugins, whose Mosaic GPU and XLA lower and compile it (`dew._builds.installation`),
+    caller-specific `fields`, and the environment a kernel's lowering and compile read (`_keyed_environment`).
+    None where the installation has no identity (an edited or source JAX install, whose code no key states):
+    decisions are not stored."""
+    return sealed_key(lambda: (record_code(__name__, provenance), *fields))
+
+
+def sealed_key(stated: Callable[[], tuple | None]) -> str | None:
+    """A stored decision's key in the installation's sealed frame, its one owner (`stored_key`'s, a
+    verdict's, `report._verdict_key`): what `stated()` gives (head, code provenance or kind name, fields)
+    beside the installed JAX, jaxlib and CUDA plugins (`dew._builds.installation`) and the environment a
+    kernel's lowering and compile read (`_keyed_environment`); None without an installation's identity
+    (`stated` then uncalled, row 12009) or where `stated` gives None."""
+    installed = _builds.installation()
+    if installed is None or (state := stated()) is None:
+        return None
+    head, *fields = state
+    keyed = [head, installed, *fields, _keyed_environment()]
+    return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
+
+
+_KEYED_VARIABLES = re.compile(r"^(JAX|XLA|MOSAIC|NVSHMEM|CUDA|TRITON)")
+"""The environment variables naming a backend or a compiler, which a kernel's lowering and compile may
+read."""
+
+
+_UNREAD_VARIABLES = re.compile(
+    # Where a process keeps its compiled programs and how its client allocates device memory, each a process's
+    # own (a test runner's share of one GPU, its job's cache directory).
+    r"^(XLA_PYTHON_CLIENT_|JAX_COMPILATION_CACHE_|JAX_PERSISTENT_CACHE_"
+    # A profiler's injection libraries (Nsight Systems', CUPTI's), which observe a run.
+    r"|CUDA_INJECTION64_PATH$|NVTX_INJECTION64_PATH$"
+    # Which devices a process sees: a compile-only target is lowered for alike on a host with none.
+    r"|JAX_PLATFORMS$|JAX_PLATFORM_NAME$|CUDA_VISIBLE_DEVICES$|CUDA_DEVICE_ORDER$"
+    # Where and what JAX and Mosaic GPU dump of a compile, which change none of it.
+    r"|JAX_DUMP_IR_|MOSAIC_GPU_DUMP)")
+"""Of `_KEYED_VARIABLES`, those that change no kernel's lowering or compile."""
+
+
+_UNREAD_XLA_FLAGS = re.compile(
+    r"--xla_gpu_per_fusion_autotune_cache_dir=\S*|--xla_gpu_kernel_cache_file=\S*|--xla_dump_\S*")
+"""Of XLA's flags, its cache files, each its job's own, and its dumps: every other one a compile may read."""
+
+
+def _keyed_environment() -> dict[str, str]:
+    """The environment a stored decision is keyed by (`_sealed_key`): each variable naming a backend or a
+    compiler (`_KEYED_VARIABLES`) but those no lowering or compile reads (`_UNREAD_VARIABLES`), XLA's flags
+    but its cache files and dumps (`_UNREAD_XLA_FLAGS`), so processes alike in all a compile reads share a
+    stored decision whatever their jobs' directories, GPU shares and dumps."""
+    keyed = {}
+    for name, value in os.environ.items():
+        if not _KEYED_VARIABLES.match(name) or _UNREAD_VARIABLES.match(name):
+            continue
+        if name == "XLA_FLAGS" and not (value := " ".join(_UNREAD_XLA_FLAGS.sub("", value).split())):
+            continue
+        keyed[name] = value
+    return keyed

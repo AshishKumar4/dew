@@ -12,7 +12,7 @@ from kernel_compile import lowered_for
 from dew.nn import programs
 from dew.nn.kernels import generation, launches, tuning
 from dew.nn.kernels.lowered import kernel_calls, mosaic_grid
-from dew.nn.kernels.templates import assembled, emission, outputs, report, rows
+from dew.nn.kernels.templates import assembled, compiling, emission, outputs, refusals, rows
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
@@ -23,7 +23,7 @@ def _check(call, args, expected, chip="sm90"):
     assert jax.tree.structure(got) == jax.tree.structure(expected)
     for a, b in zip(jax.tree.leaves(got), jax.tree.leaves(expected), strict=True):
         np.testing.assert_array_equal(a, b, strict=True)
-    with generation.assumed(chip), report.refusals():
+    with generation.assumed(chip), refusals.scope():
         def lower():
             return lowered_for(lambda *xs: call(*xs, interpret=False), tuning.shapes(args), chip)
 
@@ -31,8 +31,8 @@ def _check(call, args, expected, chip="sm90"):
         # Each Mosaic GPU launch states its cost to XLA's analysis (its `cost_estimate_json`).
         assert all(call.flops is not None for call in kernel_calls(lowered, unrun=True)
                    if call.kind == "mosaic_gpu")
-        executable = report.compiled(lowered, relower=lower)
-        assert not report.misses()
+        executable = compiling.compiled(lowered, relower=lower)
+        assert not refusals.misses()
         return assembled.binaries(executable)
 
 
@@ -448,7 +448,7 @@ def test_a_gathered_sum_over_more_tokens_than_a_grids_y_takes_launches_them_alon
     def combined(*operands):
         return rows.gather_sum(*operands, name="combine", interpret=False)
 
-    with generation.assumed("sm100"), report.refusals():
+    with generation.assumed("sm100"), refusals.scope():
         lowered = lowered_for(combined, args, "sm100")
     grids = [mosaic_grid(call.ir) for call in kernel_calls(lowered, unrun=True) if call.kind == "mosaic_gpu"]
     assert grids and all(x >= tokens and y <= launches.CUDA_GRID[1] and z <= launches.CUDA_GRID[2]

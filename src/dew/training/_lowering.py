@@ -34,7 +34,7 @@ from dew._records import JSON, listed, record as read_record
 from dew.nn.kernels import generation, targets
 from dew.nn.kernels.generation import Route
 from dew.nn.kernels.lowered import KernelCall, kernel_launches
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 from dew.telemetry.instrumentation import sizes
 
 _log = logging.getLogger(__name__)
@@ -56,7 +56,7 @@ class KernelReport:
     def record(self) -> KernelRecord:
         """Its JSON: each distinct route with its count, each kernel's launches, configs, stated FLOPs
         (None where any of its launches states none) and `padded`, the share of its launches' tile grids
-        their tails pad, over its calls (`report.Launch.padded`; None where any states none), and
+        their tails pad, over its calls (`refusals.Launch.padded`; None where any states none), and
         `unsized`, the launches whose work the FLOP count cannot size (`instrumentation.sizes`); a count
         a loop of no static trip count leaves unknown is None, as the FLOP count's is."""
         routes = Counter(self.routes)
@@ -70,7 +70,7 @@ class KernelReport:
                 entry["configs"].append(call.config)
             stated, flops = entry["flops"], call.flops
             entry["flops"] = stated + flops * runs if stated is not None and flops is not None else None
-            traced = report.called(call)
+            traced = refusals.called(call)
             share = None if traced is None else traced.padded
             held = entry["padded"]
             entry["padded"] = None if held is None or share is None else held + share * runs
@@ -140,7 +140,7 @@ def routed[Made, *Arguments](lower: Callable[[*Arguments], Made], *arguments: *A
 
 class Routed:
     """A step's lowering, `lower()`, that keeps the routes and program of its last call (`routed`): a
-    tuning run lowers again where a config moved (`tuning.tune`), and the last is the one compiled."""
+    tuning run lowers again where a config moved (`tuning_run.tune`), and the last is the one compiled."""
 
     def __init__(self, lower: Callable[[], jax.stages.Lowered]):
         self._lower = lower
