@@ -16,7 +16,7 @@ from jax.experimental import pallas as pl
 
 from dew._rime import facts as cost
 from dew.nn import derivative_kinds, derivatives
-from dew.nn.kernels import recurrence_algebra as algebra, tables
+from dew.nn.kernels import generation, recurrence_algebra as algebra, tables
 from dew.nn.kernels.chunked_launch import zero_padded
 from dew.nn.kernels.templates import mosaic, operands, product, resources
 from dew.nn.kernels.templates.operands import Issuer, Parts
@@ -1250,7 +1250,9 @@ def _scores_summed(call: Call, issue, ds, keys, queries, *, sums: dict, landing:
     into the output (`Family.added`)."""
     family = call.family
     for kind in ("dq", "dk"):
-        if scored is None:
+        if scored is None and kind == "dk" and _descending():
+            product_sum = issue.summed([product.Descending("scores_dq", ds.T, queries)])
+        elif scored is None:
             product_sum = issue("scores_dq", *((ds, keys) if kind == "dq" else (ds.T, queries)))
         else:
             product_sum = issue.summed(scored[kind == "dk"])
@@ -1720,7 +1722,7 @@ def _query_key(q, k, corrected, do, dv, h, dh, ds, prefix: tuple, taken, beta, c
                     scale, issue.summed, emit=stored,
                     row_scale=family.rows_of(beta_ref.at[h, span]) if call.gated_keys else None,
                     summed_all=issue.summed_together, scored=scored, ranged=call.decayed,
-                    memory_scale=load_scale, plain=call.plain_decays)
+                    memory_scale=load_scale, plain=call.plain_decays, descending=_descending())
                 if splits > 1 and block_ds is not None:
                     # The scores' gradient's products the first split's alone, after its memory products.
                     pl.when(marks.split_first)(functools.partial(
@@ -1813,8 +1815,19 @@ def _scored_products(call: Call, slots, r: int | jax.Array) -> tuple:
         return stream_tile(slots, "ds", grads, rows=pl.ds((r + b) * pair, pair),
                            columns=pl.ds(r * pair, pair)).T
 
+    later = call.pair_blocks - r
     return ([product.Blocks("scores_dq", row, keys, r + 1)],
-            [product.Blocks("scores_dq", column, queries, call.pair_blocks - r)])
+            [product.Blocks("scores_dq", column, queries, later, descending=_descending())])
+
+
+def _descending() -> bool:
+    """Whether the keys' scores' gradient product sums its queries from the chunk's last
+    (`product.Descending`): under the run's accurate forms (`generation.numerics`, which JAX keys its traces
+    on), whose bar is the recurrence's own distance from float64; under its fast forms they sum as fla's and
+    mamba_ssm's do, whatever the call's rounding: Mamba-3's bf16 layer keeps fp32's parts there
+    (`recurrence_chunk.chunk_rounding`, `Call.rounded` false) and summed descending, a warpgroup MMA's group a
+    step (`issuer.Issuer.descended`), on a Hopper's default training (row 17319)."""
+    return generation.numerics().forms == 'accurate'
 
 
 class _StepMarks(NamedTuple):

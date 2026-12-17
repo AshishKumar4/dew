@@ -32,7 +32,7 @@ from dew.nn import derivatives, float_bits
 from dew.nn.float_bits import TWO_FACTOR_REACH, exact_power2
 from dew.nn.kernels.generation import linear_map
 from dew.nn.kernels.options import program
-from dew.nn.kernels.templates.product import Blocks, Exact, Support, Transposed
+from dew.nn.kernels.templates.product import Blocks, Descending, Exact, Support, Transposed
 from dew.nn.precision import (
     accurate_exp,
     at_least_fp32,
@@ -1613,7 +1613,8 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
                      summed: Callable[[list], jax.Array], emit: Callable[[str, int, jax.Array], None],
                      row_scale=None, summed_all: Callable[[list], tuple] | None = None,
                      scored: tuple | None = None, ranged: bool = True,
-                     memory_scale=None, plain: bool = False) -> tuple[jax.Array | None, jax.Array | None]:
+                     memory_scale=None, plain: bool = False, descending: bool = False
+                     ) -> tuple[jax.Array | None, jax.Array | None]:
     """The queries', keys' and weights' gradients of a chunk and value head (fla's dqkwg's memory products)
     under a decay a head, given its scores' gradient `ds` (`scores_gradient`'s, a tile its products read as
     they are, in the operands' dtype): over the value blocks `j`, `dq = do S^T`, `dk = v dS^T` and
@@ -1636,7 +1637,10 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
     from its own on, `mainloop_backward._query_key`'s), each sum one accumulator's. Without `ranged` (no
     decay gradient, `mainloop.Call.decayed`) no range terms: `(None, None)`. `prefix` is the rows' prefix's
     limbs and `last` the chunk's last token's (`mainloop.Call.prefix_limbs`), each decay of them one fp32
-    exponent where `plain` (`raised_decay`, `range_decay`)."""
+    exponent where `plain` (`raised_decay`, `range_decay`). Where `descending` (the accurate forms'), `dk +=
+    ds^T q` sums its queries from the chunk's last to the pair's own (`product.Descending`; `scored`'s
+    blocks so given), its terms falling with their decay from the pair's own: summed from the pair's own,
+    each later term rounds at its size."""
     raised_rows = raised_decay(prefix, plain=plain)
     row_decay = (raised_rows if memory_scale is None else raised_rows * memory_scale)[:, None]
     gathered = summed_all or (lambda groups: tuple(functools.partial(summed, group) for group in groups))
@@ -1648,7 +1652,8 @@ def memory_gradients(queries: TileLoad, keys: TileLoad, columns: int, values: Ti
         if value_grads is not None:
             groups.append([("memory_dw", value_grads(j), entered(c, j).T) for j in range(blocks)])
         if ds is not None and scored is None:
-            groups += [[("scores_dq", ds, keys(c))], [("scores_dq", Transposed(ds), queries(c))]]
+            keyed = ("scores_dq", Transposed(ds), queries(c))
+            groups += [[("scores_dq", ds, keys(c))], [Descending(*keyed) if descending else keyed]]
         elif ds is not None and scored is not None:
             groups += [list(scored[0]), list(scored[1])]
         read_dq, read_dk, *reads = gathered(groups)

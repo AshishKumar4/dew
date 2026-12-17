@@ -76,7 +76,8 @@ from jax._src import core as jax_core
 from jax.custom_derivatives import SymbolicZero
 
 from dew._cache import INTERCEPTED, QUANTIZED_TRACE
-from dew.batch import Coordinates, merge, unboxed
+from dew.batch import merge, unboxed
+from dew.layout import Coordinates
 from dew.nn.dense import (
     QUANTIZATION,
     STORED_COLUMNS,

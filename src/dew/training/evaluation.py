@@ -10,7 +10,6 @@ import itertools
 import logging
 import operator
 import os
-import sys
 import time
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -26,6 +25,7 @@ from typing_extensions import TypeIs
 from dew._coordination import (
     agree_process_phase,
     agreed,
+    agreed_outcome,
     agreed_same,
     broadcast_from_process_zero,
     from_every_process,
@@ -558,7 +558,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    try:
+    with _closing(lambda: iterator if iterator is not None else source):
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
             # through still leaves the cleanup below what to close.
@@ -647,8 +647,6 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                 pass_loss = sums.value(objective, mesh)
                 if pass_loss is not None:
                     scores[f"{named}/loss"] = pass_loss
-    finally:
-        _close_source(iterator if iterator is not None else source)
     share = None if tokens is None or not tokens[1] else tokens[0] / tokens[1]
     return scores, previews, scored, records, share
 
@@ -716,7 +714,7 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
     source = iterator = None
-    try:
+    with _closing(lambda: iterator if iterator is not None else source):
         def opened() -> None:
             nonlocal source, iterator
             source = batches(DataPartition.of(mesh))
@@ -736,8 +734,6 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
                 _metrics_read(metrics, batch, split)
             if warming:
                 shapes.append(split_fields(batch)[0])
-    finally:
-        _close_source(iterator if iterator is not None else source)
     return shapes
 
 
@@ -771,11 +767,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         return
     partition = DataPartition.of(mesh)
     iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
-    try:
+    with _closing(lambda: iterator):
         prefix = itertools.islice(iterator, WARM_BATCHES)
         prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
-    finally:
-        _close_source(iterator)
 
 
 class _Microbatches:
@@ -1096,22 +1090,42 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
     return scores
 
 
-def _close_source(held) -> None:
+@contextlib.contextmanager
+def _closing[Held](held: Callable[[], Held]) -> Iterator[None]:
+    """The block's validation source (`held()`, as the block leaves it) closed as the block ends, the
+    block's own failure handed to its cleanup (`_close_source`), never one an enclosing handler holds."""
+    failed: BaseException | None = None
+    try:
+        yield
+    except BaseException as raised:
+        failed = raised
+        raise
+    finally:
+        _close_source(held(), failed)
+
+
+def _close_source(held, primary: BaseException | None) -> None:
     """Close the validation iterator, agreeing a failure the pass itself had not.
 
-    A cleanup failure on top of a failing pass becomes a note on that
-    failure: the pass's own error is the one worth raising, and the peers
-    are already unwinding with it.
+    A cleanup failure on top of a failing pass (`primary`, the pass's own
+    failure, handed over by its caller, never an exception an enclosing
+    handler holds) becomes a note on that failure: the pass's own error is
+    the one worth raising, and the peers are already unwinding with it. A
+    fatal cleanup failure (an interrupt) on top of a recoverable one is the
+    one raised instead, the pass's noted on it, so the evaluation's agreed
+    outcome is fatal (`Evaluator.survived`) and no run trains past it.
     """
-    primary = sys.exception()
     error = None
     try:
         closed(held)
     except BaseException as failure:
-        if primary is not None:
+        if primary is None:
+            error = failure
+        elif isinstance(failure, Exception) or not isinstance(primary, Exception):
             primary.add_note(f"Validation iterator cleanup failed: {failure!r}")
         else:
-            error = failure
+            failure.add_note(f"Closing the validation iterator after the pass failed: {primary!r}")
+            raise
     if primary is None:
         agree_process_phase(error, phase="iterator cleanup")
 
@@ -1252,18 +1266,42 @@ class Evaluator[L, E]:
               ) -> tuple[Evaluation | None, TrainState]:
         """`score` of the state an evaluation scores (`evicted`), gone on past where it fails (`survived`):
         what it made, None past its failure, and the run's state back, its live weights on its devices again
-        however the evaluation ended, wherever it failed (`restored`). Where `charged`, the whole span, the
+        however the evaluation ended, wherever it failed, every rank agreeing they are (`rejoined`). Where
+        `charged`, the whole span, the
         weights' moves with the scoring, is the run's outside its steps (`FitRun.other`, row 17013; a cooldown
         branch charges its own)."""
-        began, hosted = time.perf_counter(), []
+        began, hosted, failed = time.perf_counter(), [], None
         try:
             evaluated = self.survived(run, int(state.step), phase,
                                       lambda: score(self.evicted(state, shardings, hosted)))
+        except BaseException as raised:
+            failed = raised
+            raise
         finally:
-            back = self.restored(state, shardings, hosted)
+            back = self.rejoined(phase, state, shardings, hosted, failed)
             if charged:
                 run.other += time.perf_counter() - began
         return evaluated, back
+
+    def rejoined(self, phase: Phase, state: TrainState, shardings: Placement[TrainState],
+                 hosted: list[Variables], primary: BaseException | None) -> TrainState:
+        """`state`'s live weights back on every rank's devices after its `phase` evaluation (`restored`),
+        every rank agreeing they are before any trains on: a rank that cannot put them back ends the run on
+        every rank, none training past it into a collective it left. Where the evaluation's own failure is
+        already ending the run (`primary`, a fatal one every rank agreed, an interrupt, handed over by
+        `apart`, never one an enclosing handler holds), every rank still takes part in the agreement, and a
+        rollback that fails is noted on that failure, the one the run ends with, as a source's cleanup is
+        (`_close_source`)."""
+        if not self._evicts(state):
+            return state
+        try:
+            return agreed(f"the {phase} evaluation's live weights restored",
+                          lambda: self.restored(state, shardings, hosted))
+        except BaseException as failure:
+            if primary is None:
+                raise
+            primary.add_note(f"Putting the live weights back after it failed too: {failure!r}")
+            return state
 
     def evicted(self, state: TrainState, shardings: Placement[TrainState], hosted: list[Variables]
                 ) -> TrainState:
@@ -1316,15 +1354,22 @@ class Evaluator[L, E]:
 
     def survived[T](self, run: FitRun, step: int, phase: Phase, evaluate: Callable[[], T]) -> T | None:
         """`evaluate`, one of the run's evaluations (`phase`) at `step`: what it returns, or None where it
-        failed (`Exception`, which every process meets alike, as each of an evaluation's failures is agreed
-        before its next collective) and the run goes on past it (`survives`, `_survived`)."""
+        failed (`Exception`) and the run goes on past it (`survives`, `_survived`). Every process agrees its
+        outcome before any goes on, tagged by the evaluation and its step (`agreed_outcome`): a failure one
+        process met past the evaluation's last collective (a metric finishing on the host, its read's cleanup)
+        fails it on every process alike, each going on past its own failure or its peer's; a fatal one (an
+        interrupt, an exit, or any where the run does not go on past one) is raised on every process, never
+        one process training on while another stops or scores."""
+        failure: BaseException | None = None
         try:
-            return evaluate()
-        except Exception as failure:
-            if not self.survives:
-                raise
-            self._survived(failure, run, step, phase)
-            return None
+            evaluated = evaluate()
+        except BaseException as raised:
+            failure, evaluated = raised, None
+        outcome = f"the {phase} evaluation at step {step}"
+        if (gone_past := agreed_outcome(failure, phase=outcome, survives=self.survives)) is None:
+            return evaluated
+        self._survived(gone_past, run, step, phase)
+        return None
 
     def warmed(self, run: FitRun, plan: FitPlan, state: TrainState, shardings: Placement[TrainState],
                links: Mapping[str, Link], batches: Mapping[str, list[Batch]]) -> None:

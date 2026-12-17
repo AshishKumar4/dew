@@ -36,6 +36,7 @@ from dew.nn.kernels.templates import (
     emission,
     exponentials,
     handoffs,
+    issuer,
     mosaic,
     outputs as stated_outputs,
     persistent,
@@ -463,6 +464,12 @@ class MxuIssuer(mosaic.Issuer[jax.Array]):
     def products(self, acc: jax.Array, lhs, rhs, *, accumulate: bool = True, support=None) -> jax.Array:
         mosaic.whole_products(self, support)
         return acc + _product(lhs, rhs) if accumulate else _product(lhs, rhs)
+
+    def descended(self, acc: jax.Array, lhs, rhs, *, support=None) -> jax.Array:
+        # One product over the operands' contraction tiles last first (`_product`'s `descending`): the MXU
+        # reads a product's whole depth, where a step a product would take a pass each.
+        mosaic.whole_products(self, support)
+        return acc + _product(lhs, rhs, descending=True)
 
     def settled(self, pending: int = 0) -> None:
         # Its products are synchronous: none is pending.
@@ -1115,22 +1122,31 @@ def _operand(operand) -> tuple[jax.Array, bool]:
     transpose, which the product contracts over rather than moving."""
     if isinstance(operand, jax.Array):
         return operand, False
-    transforms = operand.transforms if isinstance(operand, state_types.TransformedRef) else ()
-    if transforms and isinstance(transforms[-1], state_types.TransposeTransform):
-        if transforms[-1].permutation != (1, 0):
-            raise NotImplementedError(f"a TPU product reads a block or its transpose, not {transforms[-1]}")
-        return state_types.TransformedRef(operand.ref, transforms[:-1])[...], True
-    return operand[...], False
+    stored, transposed = issuer.stored_view(operand)
+    return stored[...], transposed
 
 
-def _product(lhs, rhs) -> jax.Array:
+def _tiles_reversed(value: jax.Array, axis: int) -> jax.Array:
+    """`value`'s tiles along `axis` last first (a vreg's: its sublanes' rows, 32 bits each, along its rows;
+    its 128 lanes along its columns), each as it is: whole vregs renamed, no sublane or lane moved."""
+    tile = 8 * 4 // jnp.dtype(value.dtype).itemsize if axis == 0 else 128
+    return jnp.concatenate([lax.slice_in_dim(value, start, start + tile, axis=axis)
+                            for start in range(value.shape[axis] - tile, -1, -tile)], axis=axis)
+
+
+def _product(lhs, rhs, *, descending: bool = False) -> jax.Array:
     """`lhs @ rhs` in fp32 on the MXU, either operand read as the transpose of its stored block where it is
-    one (a contraction over its stored block's rows or columns, as the MXU takes it)."""
+    one (a contraction over its stored block's rows or columns, as the MXU takes it); where `descending`
+    (`product.Descending`), its contraction read from its last tiles (`_tiles_reversed`), a tile's own rows
+    in their order."""
     from dew.algebra.error import mosaic_tpu_dot_precision
 
     left, left_transposed = _operand(lhs)
     right, right_transposed = _operand(rhs)
     contracting = ((0 if left_transposed else 1,), (1 if right_transposed else 0,))
+    if descending:
+        left = _tiles_reversed(left, contracting[0][0])
+        right = _tiles_reversed(right, contracting[1][0])
     precision = mosaic_tpu_dot_precision(
         left.dtype, right.dtype,
         left.shape[1 if left_transposed else 0], left.shape[0 if left_transposed else 1],

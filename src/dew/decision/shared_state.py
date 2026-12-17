@@ -3,7 +3,7 @@
 Each question's own row (`SegmentLayout._written`) writes the state and what precedes the question, then the
 question's own part: its instructions, options and cue. A row over one state writes that shared part once,
 its document 1, and each question's own part after it as a document continuing it (`Encoded.forked`,
-`dew.batch.Forks`), each token at the position its own row lays it at, so each question reads the shared
+`dew.layout.Forks`), each token at the position its own row lays it at, so each question reads the shared
 part and itself as its own row does, a recurrent layer from the state the shared part leaves.
 """
 
@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from dew.batch import Forks
 from dew.data.forked_rows import over_prefix
 from dew.decision.layout import (
     HOWS,
@@ -30,6 +29,7 @@ from dew.decision.layout import (
     State,
     per_question,
 )
+from dew.layout import Forks
 from dew.nn.protocols import ForkedCalls
 
 if TYPE_CHECKING:

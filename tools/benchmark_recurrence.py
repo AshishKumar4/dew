@@ -7,7 +7,7 @@ Arms, each on the same operands:
 - `template`: `recurrence_chunk.chunk`, its route as the GPU's row picks it (the short conv's is `hand`'s,
   `linear.causal_conv1d`, the template's conv; log-linear attention's `log_linear.log_linear_attention`);
 - `mosaic`: the same call with the recurrence template named (`generation.chosen`), on the cells whose route
-  takes a port (`recurrence_chunk.PORT_CELLS`) as on the rest;
+  takes another kernel (a measured cell, `recurrence_selective.PORTABLE_CELLS`) as on the rest;
 - `hand`: the kernel the template replaces, called directly: the delta rule's port (`fla_rule`,
   `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
   the shape), the short conv's kernel (`linear.causal_conv1d`);
@@ -131,13 +131,16 @@ class Unselected(ValueError):
 def selected(mode: str, shape: str, arm: str | None) -> list[tuple[str, tuple[str, ...]]]:
     """The shapes `mode` runs for `--shape shape` and `--arm arm`, each beside the arms it runs there: its
     `ARMS` that are the mode's (`MODE_ARMS`), `arm` alone where one is named. Every shape for 'all', each
-    listing none of them left out; a named shape listing none (`jax --shape mamba3-siso --arm hand`), an
-    unknown shape, or torch mode without an arm, which names one, refused (`Unselected`), naming the valid
-    choices, before anything is imported or allocated: such a command ran nothing and exited 0."""
+    listing none of them left out; a command that runs none refused (`Unselected`), naming the valid
+    choices, before anything is imported or allocated: an unknown shape, torch mode without an arm, which
+    names one, an arm of the other mode (`jax --arm fla`, `torch --arm xla`), and a shape listing none of the
+    mode's arms or not the one named (`jax --shape mamba3-siso --arm hand`). Each ran nothing and exited 0."""
     if shape != 'all' and shape not in SHAPES:
         raise Unselected(f"no shape {shape!r}: one of {sorted(SHAPES)} or 'all'")
     if mode == 'torch' and arm is None:
         raise Unselected(f"torch mode names its arm: one of {list(TORCH_ARMS)}")
+    if arm is not None and arm not in MODE_ARMS[mode]:
+        raise Unselected(f"{mode} mode runs no arm {arm!r}: its arms are {list(MODE_ARMS[mode])}")
     runs = []
     for name in sorted(SHAPES) if shape == 'all' else [shape]:
         valid = tuple(each for each in ARMS[SHAPES[name].kind] if each in MODE_ARMS[mode])
@@ -145,6 +148,8 @@ def selected(mode: str, shape: str, arm: str | None) -> list[tuple[str, tuple[st
             runs.append((name, arms))
         elif shape != 'all':
             raise Unselected(f"{mode} mode runs no arm {arm!r} on {name}: its arms there are {list(valid)}")
+    if not runs:
+        raise Unselected(f"{mode} mode runs no arm {arm!r} on any shape")
     return runs
 
 
@@ -290,7 +295,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
                 return template(*args)
 
         def mosaic(*args):
-            # The template named, on the cells its route gives a port (`recurrence_chunk.PORT_CELLS`).
+            # The template named, on the cells its route gives another kernel.
             with generation.chosen(gated_delta_rule='mosaic_gpu', ssd='mosaic_gpu',
                                    selective_scan='mosaic_gpu'):
                 return template(*args)
@@ -377,7 +382,8 @@ def _mamba3_parts(shape: Shape, given: dict) -> tuple:
     state's key pairs turned a token, `Hooks.turns`), `x`, `B` and `C` in bf16 and the rest fp32, its output
     (fp32, as the call returns it) and final state differentiated. No kernel of its own beside the
     template's, which the delta rule's selector routes it to on a GPU (`recurrence_chunk.GATED_DELTA`), and
-    on a TPU the TPU's Pallas scan (`recurrence_chunk.TPU_PORT`), its automatic route there (row 7940)."""
+    on a TPU its training (row 17160), its forward alone the TPU's Pallas scan's (`recurrence_chunk.TPU_PORT`,
+    row 7940)."""
     import jax.numpy as jnp
 
     from dew.nn.mixers.mamba3 import chunk_mamba3

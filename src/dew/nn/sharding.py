@@ -556,12 +556,15 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     Off a mesh, and inside a map that already holds every axis manual (the
     sequence exchanges), the arrays are local already, and this is `local`.
 
-    Where every axis it takes manual is Explicit, JAX's map takes an operand
-    only where its type places it as its spec does, so each operand placed
-    otherwise (a replicated query whose rows the spec splits) is resharded to
-    its spec first, as the partitioner places an Auto operand; where any is
-    Auto, JAX leaves its operands' placement to the partitioner, and so does
-    this.
+    Where an axis it takes manual is Explicit, JAX's map takes an operand
+    only where its type places it on those axes as its spec does, its
+    cotangent leaving the map placed so: each operand placed otherwise (a
+    replicated query whose rows the spec splits, a norm's side operand given
+    whole) is resharded to its spec on the mesh's Explicit axes first, as the
+    partitioner places an Auto operand, so its cotangent returns placed as its
+    type is (`placed_for_map`, the reshard's transpose); its Auto axes are the
+    partitioner's (a mixed mesh's side operand's cotangent left the map split
+    against its replicated type).
     """
     mesh = jax.sharding.get_abstract_mesh()
     manual = {axis for axis in mesh.axis_names if axis not in mesh.manual_axes}
@@ -570,12 +573,12 @@ def manual_map[**Arguments, Result](local: Callable[Arguments, Result], in_specs
     mapped = jax.shard_map(local, in_specs=in_specs, out_specs=out_specs, axis_names=manual,
                            check_vma=False)
     # Specs JAX infers from its operands (`Infer`) left to it: none to place them as.
-    if not manual <= set(mesh.explicit_axes) or not (_is_spec(in_specs) or isinstance(in_specs, tuple)):
+    if not manual & set(mesh.explicit_axes) or not (_is_spec(in_specs) or isinstance(in_specs, tuple)):
         return mapped
 
     def placed(*operands: Arguments.args, **keywords: Arguments.kwargs) -> Result:
         specs = (in_specs,) * len(operands) if _is_spec(in_specs) else in_specs
-        return mapped(*jax.tree.map(resharded_as, specs, operands, is_leaf=_is_spec), **keywords)
+        return mapped(*placed_for_map(specs, operands, manual), **keywords)
 
     return placed
 
@@ -598,6 +601,59 @@ def _summed_over(spec: jax.sharding.PartitionSpec, axes: frozenset[str]) -> jax.
     unreduced = spec.unreduced & axes
     return spec.update(reduced=spec.reduced & axes, unreduced=unreduced,
                        unreduced_kind=spec.unreduced_kind if unreduced else None)
+
+
+def placed_for_map[Operands](specs, operands: Operands, manual: Collection[str]) -> Operands:
+    """`operands` placed as a map holding the `manual` axes takes them under `specs` (a spec, or None, at
+    each operand's node; `manual_map`'s, `dew.nn.moe`'s dispatch's): where an axis it holds manual is
+    Explicit, JAX's map takes an operand only where its type places it on those axes as its spec does, its
+    cotangent leaving the map placed so, so each is resharded to its spec's partitions over the manual
+    axes but the Auto ones (`resharded_as`), as the partitioner places an Auto operand, its cotangent
+    returning placed as its type is (the reshard's transpose; a mixed mesh's operand given whole beside a
+    split one took a split cotangent against its replicated type), and kept where its type places it on
+    every Explicit axis the map leaves alone (`_for_map`: an expert bank's tensor split under an expert
+    map, which the spec names none of, gathered before every dispatch otherwise). Where none is Explicit,
+    each as it is."""
+    mesh = jax.sharding.get_abstract_mesh()
+    held = frozenset(manual)
+    if not held & set(mesh.explicit_axes):
+        return operands
+    auto = frozenset(mesh.auto_axes)
+
+    def placed(spec: jax.sharding.PartitionSpec | None, operand):
+        if spec is None:
+            return operand
+        own = kept_axes(spec, lambda axis: axis not in auto)
+        return jax.tree.map(lambda leaf: resharded_as(_for_map(own, leaf, held), leaf), operand)
+
+    return jax.tree.map(placed, specs, operands, is_leaf=_is_spec)
+
+
+def _for_map(spec: jax.sharding.PartitionSpec, leaf, manual: frozenset[str]) -> jax.sharding.PartitionSpec:
+    """Where a map holding the `manual` axes takes `leaf` under `spec` (its partitions over those axes,
+    `placed_for_map`'s): each dimension on the spec's manual axes and the leaf's own others, its type's whole
+    placement there where its manual part is the spec's already; its sums over the axes the map leaves alone
+    its type's."""
+    placed = explicit_placement(jax.typeof(leaf)) if isinstance(leaf, jax.Array) else None
+    if placed is None:
+        return spec
+    def padded(each: jax.sharding.PartitionSpec) -> jax.sharding.PartitionSpec:
+        return each.update(partitions=(*each.partitions, *(None,) * (leaf.ndim - len(each.partitions))))
+
+    given, own = padded(placed.spec), padded(spec)
+
+    def entry(mine, theirs):
+        if mine is jax.sharding.PartitionSpec.UNCONSTRAINED:
+            return mine
+        held = mesh_axes(theirs)
+        if tuple(axis for axis in held if axis in manual) == mesh_axes(mine):
+            return held or None
+        return (*mesh_axes(mine), *(axis for axis in held if axis not in manual)) or None
+
+    unreduced = own.unreduced | (given.unreduced - manual)
+    return own.update(partitions=tuple(map(entry, own.partitions, given.partitions)),
+                      reduced=own.reduced | (given.reduced - manual), unreduced=unreduced,
+                      unreduced_kind=(own.unreduced_kind or given.unreduced_kind) if unreduced else None)
 
 
 def resharded_as(spec: jax.sharding.PartitionSpec | None, operands):
@@ -1655,6 +1711,9 @@ _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_pricing(
     contextvars.ContextVar("stored_at", default=()))
 _SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_pricing(
     contextvars.ContextVar("scanned_runs", default=()))
+STORING = frozenset({_STORED_AT, _SCANNED_RUNS})
+"""Where a module's parameters are stored (`stored_at`, `scanned_run`): an outer trace's state, which no
+kernel launch's trace reads (`options.launch_context` leaves it out)."""
 
 
 @contextlib.contextmanager

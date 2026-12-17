@@ -25,7 +25,8 @@ from jax import lax
 from jax.experimental import checkify
 
 from dew._distributions import counted, row_draw, wellformed
-from dew.batch import Variables, prefix_sum
+from dew.batch import Variables
+from dew.layout import prefix_sum
 from dew.nn import categorical
 from dew.nn.inputs import PredictionPhase, continuation_keys, prompt_major
 from dew.nn.scatter import DROPPED, gather_positions

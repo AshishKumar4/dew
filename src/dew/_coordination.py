@@ -312,6 +312,60 @@ def agree_process_phase(error: BaseException | None, *, phase: str,
     return _agree(phase, error, str(int(available))).count("1")
 
 
+OUTCOME = "outcome of"
+"""What an outcome's words name their agreement by (`agreed_outcome`), so a round crossing another is told."""
+
+
+def agreed_outcome(error: BaseException | None, *, phase: str, survives: bool = True) -> Exception | None:
+    """Every rank's outcome of the work `phase` names, `error` this rank's failure in it (None where it
+    passed), a failure a caller goes on past told apart from a fatal one: an `Exception` where it `survives`
+    such, any other (an interrupt, an exit) never. None where no rank failed. Where any rank's failure is
+    fatal, it is raised on every rank: the rank's own error where it met one (noted with the fatal rank's),
+    else a `PeerFailure` naming it. Else the failure each rank goes on past: its own, or a `PeerFailure`
+    naming the first rank's, every rank going on alike.
+
+    A rank that failed before an agreement inside the work meets its peers there, at the agreement's round:
+    its word a failure's, as an agreement's (`_agree`) reads one, so each peer raises there and comes to the
+    outcome next, where this rank, its outcome's round crossed by theirs (each word names the agreement it
+    is of, `OUTCOME`), meets them again; its failure published (`publish_failure`) while it waits, so a peer
+    that reaches no agreement, held in a collective, ends the pool within `FAILURE_GRACE_SECONDS`. A peer's
+    word of any other agreement is a fatal failure: the ranks' agreements no longer pair."""
+    fatal = error is not None and not (isinstance(error, Exception) and survives)
+    if jax.process_count() == 1:
+        if error is not None and fatal:
+            raise error
+        return error if isinstance(error, Exception) else None
+    tag = f" ({OUTCOME} {phase})"
+    word = f"= {tag}" if error is None else (
+        f"! {'fatal' if fatal else 'recoverable'}: {_shown(f'{type(error).__name__}: {error}')}{tag}")
+    while True:
+        published = error is not None and publish_failure(error, f"phase {phase}")
+        words = _round(word, phase)
+        if published:
+            withdraw_failure()
+        if error is None or all(said.endswith(tag) for said in words):
+            break
+    failed = {rank: said for rank, said in enumerate(words) if said != f"= {tag}"}
+    if not failed:
+        return None
+
+    def ends(said: str) -> bool:
+        return not said.endswith(tag) or said.startswith("! fatal: ")
+
+    # The failure every rank names: the first fatal one, else the first.
+    rank = min(failed, key=lambda held: (not ends(failed[held]), held))
+    ending, named = ends(failed[rank]), failed[rank][2:].removesuffix(tag)
+    peer = PeerFailure(f"Process phase {phase} failed on rank {rank}: {named}", phase=phase, rank=rank)
+    if error is not None and (fatal or ending):
+        if not fatal:
+            error.add_note(peer.args[0])
+        vars(error)[HEARD] = True
+        raise error
+    if ending:
+        raise peer
+    return error if isinstance(error, Exception) else peer
+
+
 def _agree(phase: str, error: BaseException | None, word: str) -> list[str]:
     """Every rank's `word`, in rank order, once no rank failed at `phase`.
 

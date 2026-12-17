@@ -12,9 +12,10 @@ import numpy as np
 from flax import linen as nn, struct
 
 from dew._coordination import agreed, from_every_process
-from dew.batch import Batch, Coordinates, Variables, part, token_coordinates
+from dew.batch import Batch, Variables, part
 from dew.distributed.batches import shard_batch
 from dew.inference.tasks import Processor, TextGeneration, TextSettings
+from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.decoder_stack import DecoderBank, nested_sites, part_stage_sites
 from dew.nn.dense import Dense
 from dew.nn.inputs import ModelInputs, local_rows, mesh_of
@@ -160,7 +161,7 @@ class PPOObjective(Objective[PPOStatistics | Ratio, Variables]):
     `value_clip` is that error's clip range.
 
     `critic` reads packed token rows laid out by their `coordinates`
-    (`dew.batch.Coordinates`) and returns `[B, T]` values; `ValueHead` gives a
+    (`dew.layout.Coordinates`) and returns `[B, T]` values; `ValueHead` gives a
     decoder that interface, and takes flat `segment_ids` and `positions` too.
     """
 

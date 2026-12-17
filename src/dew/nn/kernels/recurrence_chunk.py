@@ -14,11 +14,11 @@ SSD and the gated linear attentions) the inverse is the identity and nothing is 
 The recurrence template's plain-JAX mainloop (`xla_mainloop`, those forms in XLA) computes every hook: Dew's
 float32 reference and the CPU path. Kernels take the rest, by what each takes and in order, no GPU named: the
 delta rule with one decay a head or one per key dimension runs on the recurrence template
-(`template.mosaic_rule`) where its launches take the call and the cell is not a declared port cell
-(`PORT_CELLS`), else on the port of fla 0.5.2's kernels (`fla_rule`, `fla_gdn` and `fla_kda`) on any GPU Dew's
-Triton kernels run on (`GATED_DELTA`); without the delta rule, a rated decay (Mamba2's SSD) runs on the port
-of mamba_ssm's kernels (`dew.nn.kernels.mamba_ssd`) on such a GPU, or on a TPU's Pallas scan
-(`dew.nn.kernels.ssd`) (`SCAN`). `chunk` picks one per call and applies the hooks around it.
+(`template.mosaic_rule`) where its launches take the call, else on the port of fla 0.5.2's kernels
+(`fla_rule`, `fla_gdn` and `fla_kda`) on any GPU Dew's Triton kernels run on (`GATED_DELTA`); without the
+delta rule, a rated decay (Mamba2's SSD) runs on the port of mamba_ssm's kernels (`dew.nn.kernels.mamba_ssd`)
+on such a GPU, or on a TPU's Pallas scan (`dew.nn.kernels.ssd`) (`SCAN`). `chunk` picks one per call and
+applies the hooks around it.
 """
 
 import contextlib
@@ -145,7 +145,7 @@ class Chunk(recurrence.Gated):
     epilogue's, `rate` `[Hv]` a rated decay's, at most zero (`recurrence.Hooks.rated`). `state`
     `[B, Hv, Dk, Dv]` is the memory entering, zero where None, and `starts` `[B, S]` marks packed
     documents' first tokens, each from a zero memory, `firsts` their rows' documents' first slots as the
-    batch built them (`dew.batch.Coordinates.firsts`; the kernels sort them from `starts` where None).
+    batch built them (`dew.layout.Coordinates.firsts`; the kernels sort them from `starts` where None).
     Under `Hooks.substeps` (DeltaProduct's) `key`, `value` and `beta` hold a token's `m` updates in turn,
     `[B, S m, ...]`, and every other operand its `S` tokens.
     Under Oja's rule (`recurrence.Hooks.erase` 'values') `log_decay` is `[B, S, Hv, Dv]`, a decay along the
@@ -155,9 +155,9 @@ class Chunk(recurrence.Gated):
     (`Hooks.value_decay`); under Oja's rule (`Hooks.erase` 'values') `log_decay` is `[B, S, Hv, Dv]`, a
     decay along the values.
 
-    A forked call (`dew.batch.Forks`, `dew.nn.linear.forked_scan`) gives `loads` and `stores` `[B, D]` int,
+    A forked call (`dew.layout.Forks`, `dew.nn.linear.forked_scan`) gives `loads` and `stores` `[B, D]` int,
     each of a row's documents in the order of their first slots (`firsts`, else `starts`'s,
-    `dew.batch.document_firsts`), and `held`, the most of a row's documents another enters: the walk keeps
+    `dew.layout.document_firsts`), and `held`, the most of a row's documents another enters: the walk keeps
     a table of memories, `state`'s `[B, S', Hv, Dk, Dv]` given ones first (a row's start, a cache), then
     `held` it stores, and a document enters table slot `loads[d]` (one-based; zero, a zero memory) and, where
     `stores[d]` is past zero, leaves its final memory in stored slot `stores[d]` (the table's `S' +
@@ -741,14 +741,12 @@ class PortCase:
     decay along the keys (`transition`: `Hooks.erase` past 'tied', or `Hooks.value_decay`), and whether its
     keys erase along reads of their own (`reads`: `Hooks.erase` 'read' under a decay a head, the template's
     alone, `chunk_forward.forward`'s `reads`); its heads' shape
-    and its extent on a launch's shard (`heads`: key heads, value heads and the values' width; `extent`),
-    which a declared cell's receipt timed (`TIMED`)."""
+    on a launch's shard (`heads`: key heads, value heads and the values' width)."""
 
     varying: bool
     dtype: np.dtype
     key_width: int
     heads: tuple[int, int, int]
-    extent: "Extent"
     call: base.Call | None = None
     family: str | None = None
     device: str | None = None
@@ -766,21 +764,6 @@ class PortCase:
     tpu_device: bool = False
     tpu_geometry: bool = False
     chunk_size: int = recurrence.CHUNK_SIZE
-
-    @property
-    def cell(self) -> tuple[str | None, "PortCell | None"]:
-        """The call's cell (`selection.Celled`, `PORT_CELLS`): its device's generation and what a launch's
-        shard computes (`PortCell`): a receipt routes the shapes it timed on the generation it timed them
-        on, never its family's others (docs/design/kernel-templates.md: one family's generations part in
-        speed against their references): the fastest measured route
-        remains until the template catches up."""
-        if self.transition or self.reads:
-            # A transition of its own, or an erase along reads of its own, no receipt's workload
-            # (`TRANSITION_HANDOFF`, `READS_HANDOFF`).
-            return self.device, None
-        keys, values, width = self.heads
-        return self.device, PortCell(self.dtype.name, self.product, self.per_key, (keys, self.key_width),
-                                     (values, width), self.extent)
 
     @property
     def widest(self) -> int:
@@ -940,63 +923,6 @@ pass, as many as the tokens' chunks, a row's and one, whatever the bound (`chunk
 FLA_PORT = Kernel[PortCase]('fla', PORT_SUPPORTS)
 """Dew's port of fla's kernels (`fla_rule`)."""
 
-class Extent(NamedTuple):
-    """A launch's rows and tokens on its shard and whether its rows pack documents (`Chunk.starts`)."""
-
-    rows: int
-    tokens: int
-    packed: bool
-
-
-TIMED = Extent(1, 4096, packed=False)
-"""The extent every declared cell's receipt timed (`PORT_CELLS`): one unpacked row of 4096 tokens,
-tools/benchmark_recurrence.py's `Shape` at its default batch and length, as the B200 cells' rows ran it. A
-call of another is no declared cell's, and its kernels take it in their order (row 8991)."""
-
-
-class PortCell(NamedTuple):
-    """A delta rule's cell a receipt declares (`PortCase.cell`): its operands' common dtype, its product,
-    whether its decay is a key dimension's, its key heads and width and its value heads and width on a
-    launch's shard, and its extent."""
-
-    dtype: str
-    product: str
-    per_key: bool
-    keys: tuple[int, int]
-    values: tuple[int, int]
-    extent: Extent
-
-
-B200 = "on a B200, by device time"
-"""Where the sm100 cells' receipts measured."""
-
-PORT_CELLS: dict[tuple[str | None, PortCell], tuple[Kernel[PortCase], str]] = {
-    ('sm100', PortCell('bfloat16', 'forward', per_key=False, keys=(16, 128), values=(48, 128),
-                         extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward faster than the template's on Qwen3.5-27B's gated delta net"),
-    ('sm100', PortCell('bfloat16', 'forward', per_key=False, keys=(16, 128), values=(32, 128),
-                         extent=TIMED)): (
-        FLA_PORT, f"{B200}, the port's forward faster than the template's on Qwen3-Next's gated delta net"),
-}
-"""The cells, each a device generation and what a launch's shard computes (`PortCase.cell`: a receipt
-routes the shapes it timed on the generation it timed them on), where a receipt shows Dew's port of fla's
-kernels (`fla_rule`; "the port" below) faster than the recurrence template, each its old route's kernel
-and that receipt; every comparison below sets the template against that port, not against upstream fla's
-own kernels or FlashQLA's (tools/benchmark_recurrence.py's `fla` and `flashqla` arms): the delta rule's
-selector runs the port on them where it takes the call (`Op.declared`); the list shrinks as the template
-wins its cells, and no cell is picked or ranked at run time. A Blackwell's forward at each timed gated delta
-net is the port's; its training the template's at Qwen3-Next's and at Qwen3.5-27B's, whose port's
-dq/dk/dw/dg launch asked 960 columns of a B200's 512 of tensor memory and failed to run (the recurrence's
-B200 timing of attempt 4). Every other cell is the template's, each timed faster than the port: a B200's
-forward and training of Kimi delta attention (0.61 and 2.31 ms against the port's 1.10 and 4.84,
-REC-b200-port-cells-162e05ab), warpgroup MMA's forward and training of Kimi delta attention
-on an H100 and a GH200 (exclusive, two rounds alternating the arms), an A100's forward and training of
-Kimi delta attention, a gated delta net's training on an H100 and an A100 (its keys launch a key block a
-program and its query/key launch's memory sum a product), an A100's forward (its walks' 16-bit stores
-coalesced, `swizzling.coalesced`, each in a process of its own, three rounds) and an H100's (its solve
-launch two programs a multiprocessor on warpgroup MMA's layout without a producer,
-`mainloop.widest_layout`) on Qwen3.5-27B's and Qwen3-Next's gated delta nets."""
-
 def _trains(call: base.Call | None) -> bool:
     """Whether the recurrence template's gradient runs the call (`Mosaic.trains`)."""
     from .templates.recurrence import template
@@ -1048,14 +974,14 @@ TEMPLATE_SUPPORTS: tuple[Requirement[Templated], ...] = (
     Requirement('launch', lambda case: case.call is not None and case.call.eligible('mosaic_gpu'),
                 "the recurrence template's launches take no call of these dtypes or widths, or no config "
                 "fits this device or holds in its compiles (each spilling, the start's misses name them), "
-                "or no Mosaic bundle claims its instruction family", row=INHERENT),
+                "or no Mosaic bundle claims its instruction family", row='ledger 17163'),
     Requirement('backward', lambda case: case.product != 'training' or _trains(case.call),
                 "a gradient the template's fast backward leaves to the portable math, no recording holding "
                 "its form (`mainloop_backward.fast_backward_form`): an fp32 decay a key dimension in three "
                 "bf16 parts, an fp16 call without the delta rule, a decay a key dimension without it (but "
                 "RWKV6's, `chunk_forward.erased`), or a bf16 unrounded call with a wide fp32 output; or "
                 "launches past the device's registers or shared memory at its tiles "
-                "(`template.backward_holds`)", row=INHERENT),
+                "(`template.backward_holds`)", row='ledger 17164'),
     Requirement('precision', lambda case: exact_products(None, case.dtype),
                 "a dot algorithm the run declares that narrows the operands' products (TF32's, bf16 parts of "
                 "an fp32 product), which the template's whole products (its accurate parts, or a 16-bit "
@@ -1077,19 +1003,21 @@ def _unrated(case: PortCase) -> bool:
 
 MOSAIC_SUPPORTS: tuple[Requirement[PortCase], ...] = (
     TRANSITION, _varying(),
-    # On a TPU the Pallas scan keeps the unrated scans it takes, each of its requirements read (its chunk's
-    # too, row 16596): the template on a TPU core is timed against the portable math on the gated delta rule,
-    # not against the scan.
-    Requirement('tpu scan', lambda case: TPU_PORT.refused(case) is not None,
-                "an unrated scalar-decay scan on a TPU (Mamba-3's) the TPU's Pallas scan takes (`TPU_PORT`): "
-                "the template on a TPU core is unmeasured against it", row='ledger 7940', kind='measured'),
+    # On a TPU the Pallas scan keeps the unrated scans' forwards it takes, each of its requirements read (its
+    # chunk's too, row 16596), and the template trains them: a v5e forwarded Mamba-3's SISO layer (mamba_ssm's
+    # defaults, 64 heads of 64, state 128, 2048 tokens) on the scan in 6.33 ms against the template's 6.46,
+    # and trained it on the template in 19.17 ms against the scan's 101.85, whose gradient is the portable
+    # math's (REC-tputheme-v5e1-081dcb1f, row 17160).
+    Requirement('tpu scan', lambda case: case.product == 'training' or TPU_PORT.refused(case) is not None,
+                "an unrated scalar-decay scan's forward on a TPU (Mamba-3's) the TPU's Pallas scan takes "
+                "(`TPU_PORT`): it forwarded Mamba-3's SISO layer on a v5e in 6.33 ms against the template's "
+                "6.46", row='ledger 7940', kind='measured'),
     *TEMPLATE_SUPPORTS)
 """What the recurrence template needs of a delta rule's call: the port's placement (a Pallas call's results),
 and `TEMPLATE_SUPPORTS`, a forked call's (`Chunk.loads`) as another's, its walk keeping the call's table, in
 every form its mainloop implements, the delta rule with a decay or without one and the forms without the
-delta rule alike (row 1963: the port's 'gated' form was the template's too), but on a TPU an unrated scan
-the TPU's Pallas scan takes. A declared port cell runs the port first where the port takes the call
-(`PORT_CELLS`, `GATED_DELTA`'s declared cells)."""
+delta rule alike (row 1963: the port's 'gated' form was the template's too), but on a TPU the forward of an
+unrated scan the TPU's Pallas scan takes, whose training it takes."""
 
 MOSAIC = Kernel('mosaic_gpu', MOSAIC_SUPPORTS)
 
@@ -1125,13 +1053,14 @@ TPU_PORT = Kernel('tpu', TPU_PORT_SUPPORTS)
 """The TPU Pallas scan of a non-delta scalar-decay call (`TPU_PORT_SUPPORTS`)."""
 
 GATED_DELTA: Op[PortCase] = Op(Choice.GATED_DELTA_RULE,
-                               (MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)),
-                               declared=PORT_CELLS)
-"""The delta rule's selector: on a declared port cell (`PORT_CELLS`) the port where it takes the call;
-otherwise the first of its kernels that takes the call, by what each takes (no table of GPUs): the
+                               (MOSAIC, FLA_PORT, TPU_PORT, Kernel('xla', (), generic=True)))
+"""The delta rule's selector: the first of its kernels that takes the call, by what each takes (no table of
+GPUs or cells: the B200's two gated delta net forward cells, the last a receipt gave the port, retired once
+the template's forward launches ran Qwen3.5-27B's in 322 us against the port's 390, row 17163): the
 recurrence template at its derived tiles, on a GPU or a TPU core (`_template_device`), else the port on any
-GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls (Mamba-3 turned
-calls on TPU, row 7940, which the template leaves it there), else the template's plain-JAX mainloop
+GPU Dew's Triton kernels run on, else the TPU Pallas scan for unrated scalar-decay calls' forwards (Mamba-3
+turned calls on TPU, row 7940, which the template leaves it there, training them itself: row 17160), else
+the template's plain-JAX mainloop
 (`xla_mainloop`), the forms derived from the token update."""
 
 RESET = "first"
@@ -1591,8 +1520,6 @@ def port_case(query, key, value, g, beta, state=None, starts=None, *, max_segmen
     varying = bool(jax.typeof(value).mat.varying) if varying is None else varying
     return PortCase(bound=bound, varying=varying, dtype=dtype,
                     key_width=key.shape[-1], heads=(shard_key.shape[-2], *shard_value.shape[-2:]),
-                    extent=Extent(shard_value.shape[0], shard_value.shape[1],
-                                  starts is not None or firsts is not None),
                     call=call, family=family, device=device, product=product, delta=delta,
                     decayed=decayed, per_key=g.ndim == 4, forked=forked is not None, readout=readout,
                     apart=apart, turns=turns, transition=transition, reads=reads is not None,
@@ -1683,8 +1610,8 @@ def _per_product(kernel_of: Callable[..., str], run, *operands, parameters: tupl
     forward and its own pullback in reverse mode, and the portable tangent, in the kernels' dtypes, in
     forward mode however a jit, a scan or a remat staged the call, where a kernel's custom VJP gives none
     (row 2395). The training kernel's forward runs as it is (not `nested`), so the residuals its port names
-    (`dew.nn.residuals.DELTA_RESIDUALS`) are a remat policy's to keep. The cells' products differ
-    (`PORT_CELLS`, or a template that trains no such call), and a trace cannot tell them apart
+    (`dew.nn.residuals.DELTA_RESIDUALS`) are a remat policy's to keep. The products differ where a template
+    trains no such call, and a trace cannot tell them apart
     before its gradient is asked. A training kernel that refused the call refuses where a gradient is
     traced, not a forward alone. Where both products are the portable math's (a CPU's, or a device no
     kernel takes), the call is the portable math itself, whose own derivatives hold every order: traced
@@ -1908,7 +1835,7 @@ def template_bind(query, key, value, g, beta, state=None, starts=None, firsts=No
     its launch on each shard (`_template_launch`): each shard's shapes, its documents' firsts and its
     forked call's carried tables, so the launch its eligibility certifies (`Template.holds`) is the one the
     call runs; and the operands as each shard holds them (`shard_shapes`, the queries, keys and values
-    first), as the ports lay theirs too (`_shard_specs`, `_ssd_ported`), which a declared cell keys on; not
+    first), as the ports lay theirs too (`_shard_specs`, `_ssd_ported`); not
     the whole batch, without its firsts and with the whole fork, a launch no step runs."""
     from .templates.recurrence import template
 

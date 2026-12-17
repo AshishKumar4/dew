@@ -49,9 +49,10 @@ import numpy as np
 from jax.typing import ArrayLike
 
 from dew._records import JSON, finite, json_value, record as section, text
-from dew.batch import Coordinates, Forks, Variables, coordinates
+from dew.batch import Variables
 from dew.data.forked_rows import ForkedRows, token_keys, windows_needed
 from dew.inference.rollouts import Draw, Routing, routing_rows
+from dew.layout import Coordinates, Forks, coordinates
 from dew.nn.inputs import local_rows
 from dew.objectives.base import joined_moments
 from dew.rl import group_advantage, rloo_advantage
@@ -82,7 +83,7 @@ SEGMENT_IDS_KEY = "text_segment_ids"
 POSITIONS_KEY = "text_positions"
 """Each token's position inside its chain, from 0."""
 FORK_PARENTS_KEY = "fork_parents"
-"""`[rows, documents]`: the document each of a row's documents continues, 0 for none (`dew.batch.Forks`), its
+"""`[rows, documents]`: the document each of a row's documents continues, 0 for none (`dew.layout.Forks`), its
 `documents` the most a row holds; present wherever `pack` shares its chains' prompts (`share`), whether or
 not its rows share one, so every share of a rollout packs one schema, its documents the pool's agreed most
 (`agreed_records`)."""

@@ -64,7 +64,7 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.dropout import Dropout
 from dew.nn.inspection import QK
 from dew.nn.progress import END, Progress, progressed
