@@ -1823,10 +1823,12 @@ class Append:
         later call reads its own document's keys alone (`dew.nn.mixers.attention`), and a call never names
         a document before the row's last: one whose state a recurrent layer no longer holds."""
         held = self.store.read_slots(DOCUMENTS)
-        slots = jnp.arange(held.shape[-1])[None, :]
         first = jnp.min(jnp.where(self.positions >= 0, self.positions, held.shape[-1]), axis=-1,
                         keepdims=True)
-        last = jnp.max(jnp.where(slots < first, held, 0), axis=-1, keepdims=True)
+        # A row's slots fill in order and its documents ascend over them, so its last before the call is its
+        # slot's before the call's first (none at slot 0): one read a row, no pass over its slots.
+        before = jnp.take_along_axis(held, jnp.clip(first - 1, 0, held.shape[-1] - 1), axis=-1)
+        last = jnp.where(first > 0, before, 0)
         own = jnp.asarray(self.positions >= 0 if segments is None else segments, jnp.int32)
         numbered = jnp.where(own > 0, jnp.maximum(last, 1) + own - 1, 0)
         self.store.write_slots(DOCUMENTS, numbered, self.positions)

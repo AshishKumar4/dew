@@ -1100,10 +1100,10 @@ def a_long_sequence_is_on_par_with_the_reference_path(length, dtype):
 def test_an_unnamed_cached_calls_documents_read_each_query_its_own_documents_keys_in_order():
     """A multi-token cached call naming no documents continues its row's last (row 17325): over a row whose
     cache holds three documents (slots 0-2, 3-5, 6-9, the call's own keys at 8 and 9, two slots unfilled),
-    its documents (`cached_documents`) keep the cache's ascending ids with its padding last, as a packed
-    sequences' kernel reads them, so each of its queries sees its own document's keys up to its own slot
-    and none of the earlier documents' (`cross_document_mask`), where its earlier documents' keys read as
-    padding ahead of its own."""
+    its documents (`cached_documents`) are ascending ids with its padding last, as a packed sequences'
+    kernel reads them (the call's from 2, the earlier ones' all 1), so each of its queries sees its own
+    document's keys up to its own slot and none of the earlier documents' (`cross_document_mask`), where its
+    earlier documents' keys read as padding ahead of its own."""
     from dew.nn.documents import cross_document_mask
     from dew.nn.mixers.attention import cached_documents
 
