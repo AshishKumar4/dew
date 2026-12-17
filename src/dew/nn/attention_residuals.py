@@ -257,10 +257,8 @@ class ReadTables(NamedTuple):
 class DepthAttention(nn.Module):
     """Mix `[B, S, n, D]` sources into `[B, S, D]` by one learned pseudo-query.
 
-    Its scores and its mixture take float32 whatever the run's precision,
-    in one pass over the sources on a GPU (`kernels.mixed_sources`): a bf16
-    run's are float32's, no longer its Tensor Cores' bf16 products, and an
-    `ACCURATE` run's are as they were.
+    Both contractions run in the sources' compute dtype under the run's
+    precision (`depth_read`), their softmax and the keys' statistics in fp32.
     With `normalize_values` the mixture sums the sources as their keys read
     them, each at unit RMS, rather than as they are (Inkling 2 Mini's
     `attn_res_normalize_values`). Its parameters are declared in `setup`, so
@@ -674,31 +672,29 @@ def shifted_input(state, departure) -> AppliedShift:
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
                    normalize_values: bool, scaled: bool = False) -> jax.Array:
     """`DepthAttention`'s mixture of `values` `[B, S, n, D]` by its query's `scale` `[D]` and `kernel`
-    `[D, 1]`, in `values`' dtype: the softmax over the sources of their keys' scores (each source at unit
-    RMS against the query, over the root of the width where `scaled`), the sources (their keys where
-    `normalize_values`) summed by it, every value in at least float32 (`kernels.mixed_sources`' softmax
-    read, one pass over the sources on a GPU)."""
-    wide = at_least_fp32(values.dtype)
-    query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    (mixed,) = mixed_sources(values, jnp.ones((1,), wide), query[None], kind="softmax", norm_eps=norm_eps,
-                             scaled=scaled, normalize_values=normalize_values, axes=residual_axes(values))
-    return mixed.astype(values.dtype)
+    `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
+    query = scale.astype(at_least_fp32(values.dtype)) * kernel[:, 0].astype(at_least_fp32(values.dtype))
+    return depth_read(values, query[:, None], norm_eps=norm_eps, normalize_values=normalize_values,
+                      scaled=scaled)[:, :, 0]
 
 
 def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias: jax.Array, *,
                     norm_eps: float, normalize_values: bool, scaled: bool = False) -> jax.Array:
     """A rectified site's read of `values` `[B, S, n, D]` (DCA's GRN-v3, Fig. 3): each source's keys at
-    unit RMS scored against the query `scale * kernel` `[D]` (over the root of the width where `scaled`),
-    each source weighed feature by feature by the rectified sum of its score and its row of `bias` `[n, D]`,
-    and the weighted sources (their keys where `normalize_values`) summed, every value in at least float32
-    (`kernels.mixed_sources`' rectified read, one pass over the sources on a GPU), in `values`' dtype. A
-    zero kernel with a unit bias sums the sources as they are."""
+    unit RMS scored against the query `scale * kernel` `[D]` (the contraction `computed_einsum`'s, in the
+    sources' compute dtype under the run's precision, over the root of the width where `scaled`), each
+    source weighed feature by feature by the rectified sum of its score and its row of `bias` `[n, D]`, in
+    at least fp32, and the weighted sources (their keys where `normalize_values`) summed, in `values`'
+    dtype. A zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    (mixed,) = mixed_sources(values, jnp.ones((1,), wide), query[None], kind="rectified", bias=bias,
-                             norm_eps=norm_eps, scaled=scaled, normalize_values=normalize_values,
-                             axes=residual_axes(values))
-    return mixed.astype(values.dtype)
+    keys = residual_rmsnorm(values, norm_eps)
+    scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
+    if scaled:
+        scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
+    weights = jax.nn.relu(scores[..., None] + bias.astype(wide))
+    summed = (keys if normalize_values else values).astype(wide)
+    return jnp.sum(summed * weights, axis=2).astype(values.dtype)
 
 
 def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,

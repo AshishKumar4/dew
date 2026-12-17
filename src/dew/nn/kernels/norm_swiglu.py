@@ -334,7 +334,7 @@ def _warpgroup_lowers(epilogue, reverse: bool, interpret: bool) -> bool:
 def _placed(operands, spec: jax.sharding.PartitionSpec | None) -> bool:
     """Whether the kernel can run on its `operands`' shards: on a split mesh
     `spec` places them (`shard_spec` or `_packed_specs`), each map's shard its
-    whole rows however the mesh splits them (`_whole_rows`). In a `shard_map`
+    whole rows however the mesh splits them (`whole_rows`). In a `shard_map`
     checking varying axes, each shard its own, the launch states its outputs'
     varying type (`sharding.varied_alike`) where a GPU compiles it; Pallas's
     interpreter evaluates the kernel's body on the shards' varying values, whose
@@ -379,7 +379,7 @@ def _packed_specs(axes, gate_up) -> tuple[jax.sharding.PartitionSpec, jax.shardi
     return in_spec, jax.sharding.PartitionSpec(*entries[:-2], entries[-1])
 
 
-def _whole_rows(first, axes, whole: int) -> tuple:
+def whole_rows(first, axes, whole: int) -> tuple:
     """`(first, entries, placed)`: `first` with its last `whole` dimensions whole on every device (a row's
     features its mean square reads, a token's streams, a matrix of Sinkhorn's), the spec entries of its
     leading ones (its rows) each shard of a map holds, and its own Explicit placement (None where no
@@ -423,7 +423,7 @@ def _whole_rows(first, axes, whole: int) -> tuple:
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | None = None):
     """`local(*operands)` as it runs: whole where no mesh axis splits, else on
     each shard (`on_shards`) of whole rows, the first operand's last `whole`
-    dimensions whole on every device (`_whole_rows`), the others placed as its
+    dimensions whole on every device (`whole_rows`), the others placed as its
     rows and those marked `replicated` (a norm's weight) whole on every shard,
     widened (`_widened`), so the weight's gradient sums over the shards before
     it is rounded to its own dtype. Every output takes the first operand's
@@ -432,7 +432,7 @@ def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | No
     its streams')."""
     if not automatic_axes():
         return local(*operands)
-    first, entries, placed = _whole_rows(operands[0], axes, whole)
+    first, entries, placed = whole_rows(operands[0], axes, whole)
     kept = whole if kept is None else kept
     weights = {index for index, replicated in enumerate(replicated) if replicated}
     outputs = on_shards(local, jax.sharding.PartitionSpec(*entries, *(None,) * whole),
@@ -2353,9 +2353,9 @@ def memory_blend(lanes, mixing, rate, total, portable, *, axes=None):
                  _realized(forward, _typed(backward)))
     if not automatic_axes():
         return local(lanes, mixing, rate, total)
-    # Each operand placed by the total's rows (`_whole_rows`: a split of its features moved onto them), the
+    # Each operand placed by the total's rows (`whole_rows`: a split of its features moved onto them), the
     # lanes' own axis and the features whole; the blend placed back as its lanes were given.
-    total, leading, _ = _whole_rows(total, axes, 1)
+    total, leading, _ = whole_rows(total, axes, 1)
     P = jax.sharding.PartitionSpec
     specs = (P(None, *leading, None), P(*leading, None, None), P(*leading, None), P(*leading, None))
     blended = manual_map(local, specs, specs[0])(lanes, mixing, rate, total)

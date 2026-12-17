@@ -1129,8 +1129,9 @@ class ColumnWalk:
     each (`[R, parts * width]`, its parts side by side); its `scalars`' values, a row's own (`[R_a, k]`,
     each of its rows serving `R // R_a` rows in turn); its `tables`' rows, each a column tile the program
     reads once (`[t, width]`); its outputs' parts (`outputs`, `[R, parts * width]` in their dtypes); its
-    `sums`, each a value a row a column tile summed from the body's summands; and its `accumulated` tables'
-    rows (`[t, width]` each), each the program's sum over its rows of the body's contributions."""
+    `sums`, each a value a row a column tile summed from the body's summands; its `accumulated` tables'
+    rows (`[t, width]` each), each the program's sum over its rows of the body's contributions; and the
+    tiles its body `held` of its own beside its outputs (each a column tile of fp32, past its two)."""
 
     rowed: tuple[int, ...]
     scalars: tuple[int, ...]
@@ -1138,13 +1139,21 @@ class ColumnWalk:
     outputs: tuple[tuple[int, Any], ...]
     sums: int
     accumulated: tuple[int, ...]
+    held: int = 0
 
     @property
     def live(self) -> int:
         """The tiles a row's step holds at once, each a column tile of fp32: its rowed parts, its tables'
-        rows, its accumulators' rows and its outputs' parts, and the body's two of its own."""
+        rows, its accumulators' rows, its outputs' parts and its body's own (`held`, and two besides)."""
         return (sum(self.rowed) + sum(self.tables) + sum(self.accumulated)
-                + sum(parts for parts, _ in self.outputs) + 2)
+                + sum(parts for parts, _ in self.outputs) + self.held + 2)
+
+
+def column_tiles() -> int:
+    """The most fp32 tiles a column walk's step holds in a thread's registers at its narrowest tile (a
+    value a thread each, `scan.THREADS` columns): a walk whose `ColumnWalk.live` exceeds them takes its
+    operands a part at a time (`dew.nn.kernels.mixed_sources`' groups)."""
+    return _held(_target(), scan.THREADS)
 
 
 @dataclasses.dataclass(frozen=True)
