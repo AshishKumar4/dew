@@ -235,14 +235,24 @@ class RampedStream(Forwarding, Cursored):
         # again past (`restarted`, from the run's progress) and an exact one refuses (row 17437: a plain
         # error ended a relaxed resume a source or ramp changed under).
         elastic = _position.ramped(state)
-        if (elastic is None) == self._elastic:
-            # A ramp over an elastic read's position resumed over a global order, or the reverse: another
-            # lowering's (row 17437: read as a global count, the elastic one was refused plainly).
-            read = ("an elastic read, and the saved position is no ramp's over one" if self._elastic
-                    else "a global order, and the saved position is a ramp's over an elastic read")
-            raise _position.PlanChanged(("lowering",), f"this batch ramp reads {read}; resume it with the "
-                                        "chain and ramp that saved it")
-        place = elastic if elastic is not None else _position.read(state)
+        counted = None if elastic is not None else _position.decode(state)
+        reads = "an elastic read" if self._elastic else "a global order"
+        if elastic is None and counted is None and _position.replicated(state) is None:
+            # No position a Dew read writes (a stream's own offset into its shard, or damaged bytes): no
+            # plan's change, which a relaxed resume would start the data again past, but a hard error.
+            raise ValueError(f"the saved data position is no Dew read's (a stream's own offset into its "
+                             f"shard, or damaged bytes), which this batch ramp over {reads} cannot resume "
+                             "from; resume the run that wrote it with the dataset that wrote it")
+        place = elastic if self._elastic else counted
+        if place is None:
+            # Another read's position (row 17437: a ramp's over an elastic read resumed over a global order
+            # was read as a global count and refused plainly): another lowering's, or, over an elastic
+            # read, an elastic read's that no ramp read, another ramp's.
+            saved = ("a ramp's over an elastic read" if elastic is not None else "a global record count"
+                     if counted is not None else "an elastic read's that no ramp read")
+            differs = ("ramp",) if self._elastic and counted is None else ("lowering",)
+            raise _position.PlanChanged(differs, f"this batch ramp reads {reads}, and the saved position is "
+                                        f"{saved}; resume it with the chain and ramp that saved it")
         stage = self._stage(place.records)
         if (place.records - stage.records) % stage.batch:
             raise _position.PlanChanged(

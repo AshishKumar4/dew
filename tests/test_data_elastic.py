@@ -759,3 +759,22 @@ def test_an_elastic_read_of_a_volatile_source_over_several_shares_is_refused(kin
     with pytest.raises(ValueError):
         reader(chain, 0, 2)
     assert len(listed(reader(chain, 0, 1), 2)) == 2
+
+
+@pytest.mark.parametrize("damage", ["truncated", "foreign"])
+def test_a_ramped_elastic_read_refuses_a_damaged_position_as_no_plans_change(damage):
+    """A ramp over an elastic read handed its own position cut short, or bytes no Dew read writes, refuses
+    it as a damaged position, not another plan's (`PlanChanged`), which a relaxed resume would start the
+    data again past, the run's place lost (row 17437: an elastic ramp took every position not its own kind
+    for another lowering's)."""
+    from dew.data.plan import PlanChanged
+
+    ramp = Ramp(start=4, increment=4, samples=16)
+    train = ramped(compile(stream(), loading=READ, seed=3), ramp).train
+    with contextlib.closing(train(DataPartition())) as read:
+        next(read)
+        state = read.get_state()
+        damaged = state[: len(state) // 2] if damage == "truncated" else b"\x00shard offset 7"
+        with pytest.raises(ValueError) as refused:
+            read.set_state(damaged)
+    assert not isinstance(refused.value, PlanChanged)
