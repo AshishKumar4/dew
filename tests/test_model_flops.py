@@ -36,11 +36,10 @@ def test_a_sampled_pass_runs_rows_each_carry_their_own_share_of_its_batchs_work(
     batch's mean."""
     from reference_error import assert_within_roundings
 
-    from dew.batch import TEXT_KEY
+    from dew.batch import TEXT_KEY, TRAINING_FLOPS
     from dew.data.dataset import take_batch
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm import LMObjective
-    from dew.batch import TRAINING_FLOPS
     from dew.training.model_flops import prepare_counts
 
     model = CausalTransformer(vocab_size=64, emb_features=16, num_layers=2, num_heads=2, head_dim=8,
