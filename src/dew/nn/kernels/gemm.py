@@ -2075,8 +2075,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396). With `consumers` (`(epilogue, sides, axes, dtypes)`, a plain call's:
     `_pulled`'s hook), their results in `dtypes` are returned first: the product's epilogue's, `lhs`'s
-    cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`), else theirs of
-    the plain product as written."""
+    cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`); else refused
+    (`KernelRefused`), the program kept as written: its pullback as it runs unhooked (a product XLA runs, or
+    one over a mesh its realization runs a device's rows of), its consumers after."""
     from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch, consumed, prologue_pulled
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
@@ -2091,9 +2092,8 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
-    if consumers is not None and (made := consumed(consumers, *reached[0], group_sizes, stored, operand_dtype,
-                                                   options)) is not None:
-        return made, (), None
+    if consumers is not None:
+        return consumed(consumers, *reached[0], group_sizes, stored, operand_dtype, options), (), None
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
              else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
@@ -2135,7 +2135,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                                       for a in prologue_arrays), None
     if prologue is None:
         d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
-        return d_lhs if consumers is None else _written(consumers, d_lhs), (), None
+        return d_lhs, (), None
     # A gathered call's rows taken wide (exactly) into the prologue, run at its own dtype as the forward ran
     # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
     # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
@@ -2145,12 +2145,6 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                              d_operand, compute, plain)
     sides = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
-
-
-def _written(consumers: tuple, d_lhs) -> tuple:
-    """A rows' cotangent's consumers (`_input_cotangents`') of its stored cotangent, as written."""
-    hook, sides, _, dtypes = consumers
-    return tuple(out.astype(dt) for out, dt in zip(as_tuple(hook(d_lhs, *sides)), dtypes, strict=True))
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:

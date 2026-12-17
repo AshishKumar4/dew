@@ -130,17 +130,20 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
 
 
-def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple | None:
+def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
     """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
     with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their
     axes and its outputs' dtypes): their results, where the plain product runs on a template's launch and the
-    hooked one keeps it (`_keeps_tile`); else None, the plain product and its consumers run as written (a
-    product XLA runs, its own dot in its own dtype, gains nothing of a hook)."""
+    hooked one keeps it (`_keeps_tile`); else refused (`KernelRefused`), the program kept as written (a
+    product XLA runs, its own dot in its own dtype, gains nothing of a hook; one whose rows a mesh splits,
+    met whole here, runs a device's rows of them as written)."""
     hook, sides, axes, dtypes = consumers
     found = _launched(d, matrix, group_sizes, hook, sides, ((stored,), dtypes), (summed,), options,
                       side_axes=axes)
     if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2 or not _keeps_tile(*found[1]):
-        return None
+        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+            "cotangent_side", "a rows' cotangent's consumers fuse in a plain call's input gradient where "
+            "both run on a template's launch, its tile kept"), iter(()))
     made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
                  summed_as=(summed,), **options)
     return tuple(made) if len(dtypes) > 1 else (made,)
