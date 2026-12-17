@@ -111,3 +111,103 @@ def test_prompt_repetition_penalty_reads_only_the_prompt(penalty):
 
 
 PENALTIES = recording(Path(__file__).resolve().parent / "fixtures" / "decoding" / "penalties.npz")
+
+
+def _in_turn(logits, k: int, p: float):
+    """`logits` filtered by `TopK` of `k` and then `TopP` of `p`, each as it filters alone."""
+    kept = decoding.TopK(k)(None, logits).astype(jnp.float32)
+    return decoding.TopP.apply(1.0 - p, None, kept)
+
+
+def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
+    """Each entry whose cumulative mass, as `TopP` sums it after `TopK`, straddles the mass `TopP` leaves
+    out within the bound two float32 sums of it in other orders differ by (`reduction_straddles`): an entry
+    the fused filter, which sums the kept entries alone, may decide otherwise, every other alike."""
+    from reference_error import reduction_straddles
+
+    kept = np.asarray(decoding.TopK(k)(None, logits).astype(jnp.float32))
+    order = np.argsort(kept, axis=-1, kind="stable")
+    ascending = np.take_along_axis(kept, order, axis=-1).astype(np.float64)
+    shares = np.exp(ascending - ascending.max(axis=-1, keepdims=True))
+    mass = np.cumsum(shares / shares.sum(axis=-1, keepdims=True), axis=-1)
+    near = np.zeros(kept.shape, bool)
+    # An entry the top-k filtered, of no mass, filtered by both.
+    straddles = reduction_straddles(mass, 1.0 - p, kept.shape[-1]) & np.isfinite(ascending)
+    np.put_along_axis(near, order, straddles, axis=-1)
+    return near
+
+
+def _assert_as_in_turn(got, logits, k: int, p: float, where: str) -> None:
+    """`got` the fused filter of `logits` as `TopK` then `TopP` filter it in turn, entry for entry, but where
+    an entry's cumulative mass lies within a rounding of the bound (`_near_the_bound`), those few."""
+    want = np.asarray(jax.jit(_in_turn, static_argnums=(1, 2))(logits, k, p))
+    near = _near_the_bound(logits, k, p)
+    assert np.count_nonzero(near) <= near.shape[0], where
+    np.testing.assert_array_equal(np.asarray(got)[~near], want[~near], err_msg=where)
+    assert np.isfinite(np.asarray(got)).any(axis=-1).all(), where
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float64"])
+@pytest.mark.parametrize("tied", [False, True], ids=["drawn", "tied"])
+def test_a_top_k_followed_by_a_top_p_filters_as_one_as_the_two_filter_in_turn(tied, dtype):
+    """A chain whose top-k a top-p follows (`decoding.LogitsChain`, `top_k_top_p_kept`) keeps every entry the
+    two keep in turn (`TopK` then `TopP`'s sort of the whole row), its entries their own and every other
+    filtered, but where an entry's cumulative mass lies within a rounding of the bound: over drawn rows, and
+    over rows of few values, ties at the `k`th kept by top-k and the tail's ties left out from the lowest
+    index, at a top-k past the row's width and a top-p of one among the choices; in float64, scores a float32
+    rounds alike kept or filtered as top-k compares them, in their own dtype (row 17288's review: they were
+    cast first, so more ties at the cutoff survived); no sort of the row (row 17288: the top-p sorted every
+    entry, the `k` kept and every filtered one). A subclass of either keeps its own call, in turn."""
+    rng = np.random.default_rng(17288)
+    width = 97
+    drawn = rng.integers(-3, 4, (64, width)) if tied else rng.normal(scale=2.0, size=(64, width))
+    with jax.enable_x64(dtype == "float64"):
+        if dtype == "float64":
+            # Scores a float32 rounds alike: their own dtype tells them apart.
+            drawn = drawn + rng.integers(0, 3, drawn.shape) * 2.0 ** -40
+        logits = jnp.asarray(drawn, dtype)
+        for k in (1, 4, 13, width + 3):
+            for p in (0.15, 0.6, 0.93, 1.0):
+                chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(p))))
+                _assert_as_in_turn(jax.jit(chained)(None, logits), logits, k, p, f"k {k}, p {p}")
+
+    class Own(decoding.TopK):
+        def __call__(self, state, logits):
+            return jnp.where(jnp.arange(logits.shape[-1]) % 2 == 0, decoding.FILTER, logits)
+
+    chained = decoding.chain((Own(4), decoding.TopP(0.6)))
+    odd = np.asarray(jax.jit(chained)(None, jnp.asarray(rng.normal(size=(4, width)), jnp.float32)))
+    assert np.isneginf(odd[:, ::2]).all()
+
+
+@pytest.mark.mesh(devices=4)
+def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_where_it_lies():
+    """A chain whose top-k a top-p follows (`top_k_top_p_kept`) over logits two Explicit axes split, a served
+    batch's rows and its vocabulary, filters each entry where it lies, as the two in turn filter the whole
+    row off the mesh: over drawn rows, and rows whose ties at the cutoff span both vocabulary shards, the
+    tail's left out by their places across the shards; its collectives gather no row's vocabulary, only the
+    shards' `k` candidates and their counts (row 17288's review: a map over the rows alone gathered every
+    row's vocabulary onto each device)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.telemetry import hlo
+
+    rng = np.random.default_rng(17289)
+    width, k = 212, 9
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    chained = decoding.chain((decoding.TopK(k), decoding.as_pytree(decoding.TopP(0.8))))
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType.Explicit,) * 2,
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
+        step = jax.jit(lambda logits: chained(None, logits))
+        compiled = step.lower(rows).compile()
+        got = step(rows)
+    _assert_as_in_turn(jax.device_get(got), logits, k, 0.8, "split")
+    def widest(shape) -> int:
+        return max([*shape.dimensions, *(widest(part) for part in shape.tuple_shapes)], default=0)
+
+    gathered = [(each.opcode, widest(each.proto.shape)) for module in hlo.compiled_modules(compiled)
+                for each in hlo.instructions(module) if each.opcode.startswith("all-gather")]
+    assert gathered and all(size < width // 2 for _, size in gathered), gathered

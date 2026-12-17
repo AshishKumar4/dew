@@ -52,6 +52,50 @@ def test_a_packed_prompts_continuation_reads_its_last_document_alone(kind):
         assert ours.tobytes() == theirs.tobytes()
 
 
+def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
+    """A looped decoder's decode step (`Loop(3)` over its middle layers, and a residual-read loop of five
+    evaluations walked by Heun's sampler) holds no buffer of two passes' cache entries in its compiled
+    program, each pass reading and writing its own entries where they lie, and traces its looped layers in
+    their first pass and once for every later one, one program's calls (`looping._Passes.form`'s `once`,
+    `sampled`'s walk carrying its point and slope through them): the same count for either loop (row 17288:
+    a scan of the passes stacked every pass's cache into one buffer and back each token, most of a decode
+    step; its review: the sampled walk traced each evaluation apart)."""
+    from flax import linen as nn
+    from model_support import decode_steps
+
+    from dew.nn.backbones.decoder_block import DecoderBlock
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.pass_rules import ResidualReads, TimeReads
+    from dew.telemetry import hlo
+
+    traced = {}
+    for name, loop in (("fixed", Loop(3, layers=(1, 3))),
+                       ("heun", Loop(5, layers=(1, 3), step_norm=False, sampler="heun",
+                                     rule=ResidualReads(1, TimeReads(3))))):
+        decoder = CausalTransformer(vocab_size=PACKED_VOCAB, **{**TINY_DECODER, "num_layers": 4},
+                                    dtype="float32", tie_embeddings=False, loop=loop)
+        # Three rows, so no row count reads as the two later passes a stack of them would hold.
+        ids = jax.random.randint(jax.random.key(4), (3, 9), 0, PACKED_VOCAB)
+        params = decoder.init(jax.random.key(0), ids)
+        made, step = decode_steps(decoder)
+        cache = made(params, 3)
+        held = {tuple(leaf.shape) for leaf in jax.tree.leaves(cache) if leaf.ndim >= 3}
+        calls = traced.setdefault(name, [])
+
+        def counted(next_fun, args, kwargs, context, calls=calls):
+            calls.append(isinstance(context.module, DecoderBlock) and context.method_name == "__call__")
+            return next_fun(*args, **kwargs)
+
+        with nn.intercept_methods(counted):
+            compiled = jax.jit(step, donate_argnums=1).lower(params, cache, ids[:, :1]).compile()
+        stacked = [each.name for module in hlo.compiled_modules(compiled) for each in hlo.instructions(module)
+                   if len(each.proto.shape.dimensions) > 1 and each.proto.shape.dimensions[0] == 2
+                   and tuple(each.proto.shape.dimensions[1:]) in held]
+        assert held and not stacked, (name, stacked)
+    counts = {name: sum(calls) for name, calls in traced.items()}
+    assert counts["fixed"] and counts["heun"] == counts["fixed"], counts
+
+
 def _kernels_branched(jaxpr) -> tuple[int, int]:
     """How many native Pallas kernels (`programs.NATIVE_KERNELS`) `jaxpr` stages, at any depth outside the
     kernels' own bodies (`programs.bodies`), and how many of those sit in the branches of a `cond` the
