@@ -20,7 +20,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 - Performance measurements. [569, 1378]
 - One attention algebra: state, visibility, hooks. [1293]
 - The template beats FA2 and FA3, its resources the model's. [7190, 1299, 13509, 6216, 5284, 5285, 5293]
-- Model consumers fused through the template's hooks. [1376, 3422, 14084, 16683, 17176]
+- Model consumers fused through the template's hooks. [1376, 3422, 14084, 16683]
 - Inference through the templates. [3424, 2031, 3602, 4044, 4045, 5385]
 - The recurrence suite's wall: every case within CI's group target. [15232, 15261]
 - Further attention variants. [1461, 1462, 1465, 1317, 4860, 6301]
