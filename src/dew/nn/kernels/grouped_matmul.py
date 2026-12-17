@@ -505,8 +505,9 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
         selected, finish = _output_launch(case.call, selected, arguments, options)
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:
-        collected.found.append((case.call, route.kernel))
         collected.facts.append(_weighed(case.call, route.kernel))
+    if (bound := _cache.KERNEL_BOUND.value) is not None:
+        bound.found.append((case.call, route.kernel))
     if finish is not None:
         return finish
     if route.kernel == APART.name:
@@ -533,13 +534,19 @@ class Weighed(NamedTuple):
 
 
 class _Weighed:
-    """The calls a weighing block collected; hashed by identity, as `dew._cache.KERNEL_WEIGHED` keys on it:
-    this block's own traces' calls as they were bound (`found`, `weighed`'s), and every call as data
-    (`facts`, `Weighed`), a held trace's taken here too."""
+    """The calls a weighing block collected as data (`facts`, `Weighed`), a held trace's too; hashed by
+    identity, as `dew._cache.KERNEL_WEIGHED` keys on it."""
+
+    def __init__(self) -> None:
+        self.facts: list[Weighed] = []
+
+
+class _Bound:
+    """The calls a `weighed` block's traces bound (`found`); hashed by identity, as `dew._cache.KERNEL_BOUND`
+    keys on it, so the block traces afresh."""
 
     def __init__(self) -> None:
         self.found: list[tuple[base.Call, str]] = []
-        self.facts: list[Weighed] = []
 
 
 def _weighed(call: base.Call, kernel: str) -> Weighed:
@@ -551,41 +558,35 @@ def _weighed(call: base.Call, kernel: str) -> Weighed:
                    jnp.dtype(ba.arguments["tokens"].dtype))
 
 
-_cache.collecting(_cache.KERNEL_WEIGHED, "facts", live="found")
-
-
-@contextlib.contextmanager
-def _weighing() -> Iterator[_Weighed]:
-    """A fresh collection JAX keys its traces on (`dew._cache.KERNEL_WEIGHED`), so a product traced before
-    traces, and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its
-    first trace, weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a
-    program)."""
-    collected = _Weighed()
-    with _cache.KERNEL_WEIGHED(collected):
-        yield collected
-
-
-@contextlib.contextmanager
-def weighed() -> Iterator[list[tuple[base.Call, str]]]:
-    """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
-    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
-    built (`_weighing`): the calls the block's traces made, a held trace's where the block traced it alone
-    (`_cache.Collecting.live`; `weighed_facts` reads every one)."""
-    with _weighing() as collected:
-        try:
-            yield collected.found
-        finally:
-            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
-            collected.found = []
+_cache.collecting(_cache.KERNEL_WEIGHED, "facts")
 
 
 @contextlib.contextmanager
 def weighed_facts() -> Iterator[list[Weighed]]:
     """Each call traced in the block that `launched` selects for, in order, as data (`Weighed`), a held
     trace's too (`_cache.collect_again`): what a pass weighing a region reads of the launches it would make
-    (`fused_gemm.analysis`), whether or not they are built (`_weighing`)."""
-    with _weighing() as collected:
+    (`fused_gemm.analysis`), whether or not they are built. A fresh collection JAX keys its traces on
+    (`dew._cache.KERNEL_WEIGHED`), so a product traced before traces, and is weighed, again: under JAX
+    0.12.1.post8 a fusion pass's bare product, cached from its first trace, weighed nothing, its residency
+    left unjudged (test_algebra_fusion's neighbour costing a program)."""
+    collected = _Weighed()
+    with _cache.KERNEL_WEIGHED(collected):
         yield collected.facts
+
+
+@contextlib.contextmanager
+def weighed() -> Iterator[list[tuple[base.Call, str]]]:
+    """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
+    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
+    built: a collection JAX keys every trace on by its identity (`dew._cache.KERNEL_BOUND`), a held one's too,
+    so the block traces each afresh and reads its own trace's calls."""
+    bound = _Bound()
+    with weighed_facts(), _cache.KERNEL_BOUND(bound):
+        try:
+            yield bound.found
+        finally:
+            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+            bound.found = []
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
