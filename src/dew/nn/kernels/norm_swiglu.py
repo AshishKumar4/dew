@@ -423,13 +423,12 @@ def whole_rows(first, axes, whole: int) -> tuple:
 
 
 @overload
-def _per_shard[R](local: Callable[..., R], axes, operands, replicated, whole: int = 0,
-                  kept: int | None = None) -> R: ...
+def _per_shard[T](local: Callable[..., T], axes, operands, replicated, whole: int = 0, kept: int | None = None
+                  ) -> T: ...
 
 
 @overload
-def _per_shard(local: Callable[..., tuple], axes, operands, replicated, whole: int,
-               kept: tuple[int, ...]) -> tuple: ...
+def _per_shard(local, axes, operands, replicated, whole: int, kept: tuple[int, ...]) -> tuple: ...
 
 
 def _per_shard(local, axes, operands, replicated, whole: int = 0, kept: int | tuple[int, ...] | None = None):
