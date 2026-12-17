@@ -977,9 +977,8 @@ def _piece(model, x, piece: LoopPiece, driven: Driven | None, inputs: dict):
 
 def _refuse_count(model, passes, *, decode: bool) -> None:
     """Refuse a count of passes given per call (`run_loop`'s `passes`) where its one scan of every pass the
-    loop allows cannot run them (`_Passes.counted_step`), or a cached call's, which runs the first passes
-    of a count it knows as it traces (a speculative draft's, `Speculative.draft_passes`), where they cannot:
-    a traced count, one past the loop's passes, or a loop whose passes a threshold stops."""
+    loop allows cannot run them (`_Passes.counted_step`), or a cached call's, the first passes of a count it
+    knows as it traces (a speculative draft's, `Speculative.draft_passes`), where they cannot."""
     loop = model.loop
     if loop.euler:
         raise ValueError("an Euler loop moves its state by a share of its steps every pass (`Loop.euler`), "
@@ -995,8 +994,7 @@ def _refuse_count(model, passes, *, decode: bool) -> None:
     if model.block_draft is not None and model.is_mutable_collection('prediction_inputs'):
         raise ValueError("a count of passes given per call skips visits a block drafter's taps name in the "
                          "loop's order (`CausalTransformer.visits`): record its context over every pass")
-    if known:
-        # Its first passes run as every pass of the loop does (`_Passes.fixed`), no scan of them all.
+    if known:  # Its first passes run as every pass does (`_Passes.fixed`), no scan of them all.
         return
     if captures_any_method(model):
         raise ValueError("a count of passes given per call runs every pass under one scan, which stacks no "
@@ -1892,8 +1890,7 @@ class _Passes:
     def fixed(self, x, bank, count: int | None = None):
         """Run later passes with a static gradient cut. Split at the cut and isolate the last pass
         when it owns the shared cache or publishes values to the coda. A cached call's `count` (a
-        speculative draft's) runs the first passes alone, the last of them as the loop's last; every other
-        pass's cache entry, which it neither reads nor writes, stays as it stands."""
+        speculative draft's) runs the first passes alone, every other pass's cache as it stands."""
         if self.stops and (not self.decode or x.shape[1] == 1):
             # A cached call of several tokens runs every pass (`Loop`'s doc); a capture of any method keeps
             # what no switch returns (a method's non-array return), each pass unrolled, where no cache keeps
@@ -1905,9 +1902,9 @@ class _Passes:
                                  "return no method's non-array: capture the modules' calls "
                                  "(capture_intermediates=True)")
         loop, last_apart = self.loop, self.last_apart
-        steps = loop.steps if count is None else count
+        total = loop.steps if count is None else count
         cut = None if loop.backprop_steps is None else loop.steps - loop.backprop_steps
-        scanned = range(1, steps - last_apart)
+        scanned = range(1, total - last_apart)
         segments = ((scanned,) if cut is None or cut not in scanned else
                     (range(scanned.start, cut), range(cut, cut + 1), range(cut + 1, scanned.stop)))
         for steps, exits in (run for segment in segments for run in self.exit_runs(segment)):
@@ -1923,9 +1920,9 @@ class _Passes:
             else:
                 x, bank = self.scanned(x, bank, steps, exit_stop=exit_stop, enter_stop=enter_stop,
                                        exits=exits)
-        if last_apart and steps > 1:
+        if last_apart and total > 1:
             # The last pass apart, cut as its segment of the scan would be.
-            last = steps - 1
+            last = total - 1
             x, bank = self.unrolled(x, bank, last, self.own_view(last),
                                     exit_stop=cut is not None and last <= cut, enter_stop=last == cut)
         return x, bank

@@ -738,16 +738,6 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     def advance(state: DecoderState, token: jax.Array, active: jax.Array) -> DecoderState:
         return run(state, token[:, None], active[:, None])[0]
 
-    def shallow(state: DecoderState, token: jax.Array, active: jax.Array, passes: int
-                ) -> tuple[DecoderState, jax.Array]:
-        # A draft's step through the loop's first `passes` passes (`DecodeOps.shallow`), over a cache no
-        # verify reads after it: no rebuild, the full loop's verify holding the one a block takes.
-        steps = loop.steps
-        if not 1 <= passes < steps:
-            raise ValueError(f"a draft runs fewer of the loop's passes than its {steps}, one at least: "
-                             f"draft_passes={passes}")
-        drafted, logits, _ = run(state, token[:, None], active[:, None], rebuilds=False, passes=passes)
-        return drafted, logits[:, -1]
 
     def reindex(state: DecoderState, rows: jax.Array) -> DecoderState:
         return _reindexed(state, rows)
@@ -759,7 +749,8 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
     # `run`'s rebuild reseeds the depths through these ops, bound once they are made.
     crossed = None if original is None else functools.partial(crosses, original)
     ops = functools.partial(DecodeOps, advance, reindex, run, crosses=crossed, capacity=capacity,
-                            regrouped=regrouped, commit=_commit, shallow=None if loop is None else shallow)
+                            regrouped=regrouped, commit=_commit,
+                            shallow=None if loop is None else functools.partial(_shallow, run, loop.steps))
     if blocks is not None:
         made = ops(record=blocks[0], draft=blocks[1])
     elif not depths or not exposed:
@@ -768,6 +759,18 @@ def decode_ops(model: nn.Module, params: Variables, pad_id: int, depths: int | N
         made = ops(*_drafting(model, params, pad_id), depths)
     # A model that drafts chains drafts trees of their picks (`chain_tree`).
     return dataclasses.replace(made, draft_tree=strategies.chain_tree(made))
+
+
+def _shallow(run: strategies.Verify, steps: int, state: DecoderState, token: jax.Array, active: jax.Array,
+             passes: int) -> tuple[DecoderState, jax.Array]:
+    """`DecodeOps.shallow`: `token` fed through the first `passes` of a loop's `steps` passes by `run`
+    (`decode_ops`' call), its state and logits, over a cache no verify reads after it: no rebuild, the full
+    loop's verify holding the one a block takes."""
+    if not 1 <= passes < steps:
+        raise ValueError(f"a draft runs fewer of the loop's passes than its {steps}, one at least: "
+                         f"draft_passes={passes}")
+    drafted, logits, _ = run(state, token[:, None], active[:, None], rebuilds=False, passes=passes)
+    return drafted, logits[:, -1]
 
 
 def _commit(before: DecoderState, after: DecoderState, kept: jax.Array) -> DecoderState:

@@ -69,7 +69,6 @@ from dew.sampling.text import (
     decode_ops,
     drafting_depths,
     empty_cache,
-    prediction_depths,
     prefill_state,
     rounding_keys,
 )
