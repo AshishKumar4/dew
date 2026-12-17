@@ -262,7 +262,7 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
     assert traced > before and held == traced and set(derivatives._SPANS.held) > held
     assert not [leaf for leaf in bindings(first) + bindings(second) if isinstance(leaf, (Tracer, jax.Array))]
     def typed(found: list) -> list:
-        return [(leaf.shape, leaf.dtype) for leaf in bindings(found) if isinstance(leaf, jax.ShapeDtypeStruct)]
+        return [(each.shape, each.dtype) for each in bindings(found) if isinstance(each, jax.ShapeDtypeStruct)]
 
     assert typed(first) == typed(second) != []
     assert unweighed == []
