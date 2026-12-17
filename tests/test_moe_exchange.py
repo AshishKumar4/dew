@@ -296,6 +296,66 @@ def test_an_exchange_takes_the_rounds_its_routing_needs_and_lands_every_slot(rou
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
 
 
+COMBINED_ROUTINGS = {
+    # Eight tokens a device, two slots each of eight experts over four shards: a token's two on one shard
+    # (reaching it once) or on two; one round.
+    "shared shards": ([[0, 1], [0, 2], [2, 3], [4, 7], [6, 7], [1, 5], [3, 6], [4, 5]], 1),
+    # Device 0's every slot on shard 1: sixteen slots past a balanced share of four, four rounds of slots
+    # over the eight tokens its rows reach shard 1 with once.
+    "skewed": ([[2, 3]] * 8, 4),
+}
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("routing", sorted(COMBINED_ROUTINGS))
+def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there(routing):
+    """A combined exchange (`moe._exchange_combined`, an expert dispatch whose tokens sum their slots by their
+    weights): each token's row sent once to each shard holding any of its experts, its slots projected and
+    summed there, one row back a token; each token's output its initial term plus its slots' weighted rows,
+    and the gradients of its tokens, the experts' scales, the weights and the initial term those of that
+    sum, exactly (small integers, whose float32 sums are exact in any order), the rounds its slots need taken
+    (row 17329's EP theme: a token's row crossed the wire once a slot)."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.moe import _exchange_combined
+
+    mesh = _exchange_mesh()
+    routed, rounds = COMBINED_ROUTINGS[routing]
+    calls = []
+    rng = np.random.default_rng(17329)
+    x, initial, cotangent = (jnp.asarray(rng.integers(-3, 4, (32, 8)), jnp.float32) for _ in range(3))
+    scales = jnp.asarray(rng.integers(1, 4, (8,)), jnp.float32)
+    weights = jnp.asarray(rng.integers(1, 3, (32, 2)), jnp.float32)
+    others = np.asarray(COMBINED_ROUTINGS["shared shards"][0], np.int32)
+    indices = jnp.asarray(np.concatenate([np.asarray(routed, np.int32), *([others] * 3)]))
+
+    def project(rows, sizes, ids, scales):
+        jax.debug.callback(lambda: calls.append(1))
+        return rows * scales[jnp.minimum(ids, scales.shape[0] - 1)][:, None], ()
+
+    def combined(x, indices, scales, weights, initial):
+        return _exchange_combined(project, x, indices, scales, weights, initial, num_experts=8, shards=4,
+                                  output_dtype=x.dtype, capacity=None)[0]
+
+    placed = jax.sharding.NamedSharding(mesh, P("expert"))
+    mapped = jax.jit(jax.shard_map(combined, mesh=mesh, in_specs=P("expert"), out_specs=P("expert")))
+    given = [jax.device_put(value, placed) for value in (x, indices, scales, weights, initial)]
+    out = mapped(*given)
+    jax.effects_barrier()
+    assert len(calls) == 4 * rounds, len(calls)
+
+    def summed(x, scales, weights, initial):
+        return initial + jnp.einsum("tk,tf->tf", weights * scales[indices], x)
+
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(summed(x, scales, weights, initial)))
+    _, pulled = jax.vjp(lambda x, scales, weights, initial: mapped(x, given[1], scales, weights, initial),
+                        given[0], given[2], given[3], given[4])
+    _, oracle = jax.vjp(summed, x, scales, weights, initial)
+    for name, got, want in zip(("tokens", "scales", "weights", "initial"),
+                               pulled(jax.device_put(cotangent, placed)), oracle(cotangent), strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=name)
+
+
 @pytest.mark.mesh(devices=4)
 def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_once():
     """Every device's six slots to shard 1, three rounds of two a device (`exchange_share`), its expert
