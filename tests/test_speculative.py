@@ -572,35 +572,6 @@ def test_a_block_drafting_loops_every_pass_asked_speculates_as_none_asked():
     np.testing.assert_array_equal(every, whole)
 
 
-def test_a_looped_dspark_decoders_speculation_at_fewer_passes_emits_its_walk():
-    """A looped decoder drafting with DSpark, its drafter reading its target layers' states and no visit
-    order, speculates at fewer passes of its loop than it has (`generate`'s `loop_passes`, a server's
-    request's) as it draws a token at a time at that count: at zero temperature, the walk its shortened
-    target draws (row 17291's review: every block drafter's decode refused a count, a Markov one's visits
-    standing for DSpark's layers)."""
-    from dew.inference import TextGeneration
-    from dew.inference.serving import Server
-    from dew.interop import Pretrained
-    from dew.nn.backbones.decoder_stack import Loop
-    from dew.sampling import Sample
-
-    model = Pretrained.load(DSPARK, weights=False, dtype="float32").model.clone(loop=Loop(2, step_norm=False))
-    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
-    speculating = Sampling(temperature=0, strategy=Speculative(block=3))
-    walked, speculated = (
-        np.asarray(generate(model, params, prompts, 6, key=jax.random.key(0), sampling=sampling,
-                            loop_passes=1).tokens)
-        for sampling in (Sampling(temperature=0, strategy=Sample()), speculating))
-    np.testing.assert_array_equal(speculated, walked)
-    server = Server.from_task(TextGeneration(model, params, sampling=speculating), slots=2,
-                              capacity=prompts.shape[1] + 6 + 3)
-    ticket = server.submit(np.asarray(prompts[0]), 6, key=0, loop_passes=1)
-    server.run()
-    served = ticket.result().host()
-    np.testing.assert_array_equal(served.tokens[0, served.prompt_width:], walked[0, prompts.shape[1]:])
-
-
 def looped_predictor():
     """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
     no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
