@@ -12,7 +12,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import linen as nn
-from model_support import TINY_DECODER, attending, decode_steps, model_draw, prefixes_forward
+from model_support import (
+    TINY_DECODER,
+    assert_leaves_equal,
+    attending,
+    decode_steps,
+    model_draw,
+    prefixes_forward,
+)
 from reference_error import as_given, assert_as_exact, dew_path
 
 from dew.nn.attention_blocks import BasicTransformerBlock, Stage
@@ -495,7 +502,34 @@ def test_a_loop_memorys_every_table_trains(case):
     assert not still, still
 
 
-@pytest.mark.parametrize("held", ["a mapping", "a train state"])
+def _earlier(node):
+    """`node` (a state, a mapping, an optimizer's tuple) with a loop memory's tables as an earlier Dew named
+    them, while the update took the writing pass's row: a shortcut's knot `k` at its iterative row `2k`, its
+    jump row beside it."""
+    from dew.state import TrainState
+
+    if isinstance(node, Mapping):
+        held = {}
+        for key, value in node.items():
+            found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
+            if found is None:
+                held[key] = _earlier(value)
+                continue
+            kind, row, lane = found.groups()
+            name = "beta_bias" if kind == "rate" else "mix_bias"
+            held[f"{name}_{2 * int(row)}{lane or ''}"] = value
+            held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
+        return held
+    if isinstance(node, tuple):
+        children = [_earlier(child) for child in node]
+        return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
+    if isinstance(node, TrainState):
+        return dataclasses.replace(node, variables=_earlier(node.variables),
+                                   opt_state=_earlier(node.opt_state), ema=_earlier(node.ema))
+    return node
+
+
+@pytest.mark.parametrize("held", ["a mapping", "a train state", "a train state, its tables frozen too"])
 @pytest.mark.parametrize("written", ["as a run writes it", "before the rename"])
 def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path, written, held):
     """A loop memory's tables (`pass_rules.CrossPassMemory`) and an optimizer's moments of them, saved as a
@@ -504,9 +538,12 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     row `2k`, its jump row beside it), restore through the run's template, each table and each moment of it
     the one the checkpoint holds for its knot (row 17119: a resume refused the earlier layout's tables, which
     the template no longer named). A train state's average of them too, which a save writes as byte planes of
-    its difference from the weights, read and decoded under the names the step holds them by."""
+    its difference from the weights, read and decoded under the names the step holds them by; and a frozen
+    collection of them (a LoRA run's base), which the store holds apart under its own record (row 17203: the
+    resume asked the store's collection by the template's names)."""
     import optax
 
+    from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints
     from dew.state import TrainState
 
@@ -518,35 +555,14 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     grads = jax.tree.map(lambda leaf: jnp.full_like(leaf, 0.5), params)
     _, moments = optimizer.update(grads, optimizer.init(params), params)
     state = {"params": params, "opt_state": moments}
-    if held == "a train state":
+    if held != "a mapping":
         zero = jnp.zeros((), jnp.int32)
         average = {"params": jax.tree.map(lambda leaf: 0.75 * leaf + 0.125, params)}
+        weights = {"params": params, **({FROZEN: params} if held.endswith("frozen too") else {})}
         # At the step it is saved as.
-        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero,
-                           variables={"params": params}, opt_state=moments, ema=average,
-                           key=jax.random.key(0), scale=None, window_size=jnp.ones((), jnp.int32))
-
-    def earlier(node):
-        # As the earlier Dew named the tables: a knot's at its iterative row, its jump row beside it.
-        if isinstance(node, Mapping):
-            held = {}
-            for key, value in node.items():
-                found = re.fullmatch(r"update_(rate|mix)_(\d+)(_\d+)?", key)
-                if found is None:
-                    held[key] = earlier(value)
-                    continue
-                kind, row, lane = found.groups()
-                name = "beta_bias" if kind == "rate" else "mix_bias"
-                held[f"{name}_{2 * int(row)}{lane or ''}"] = value
-                held[f"{name}_{2 * int(row) + 1}{lane or ''}"] = value + 3
-            return held
-        if isinstance(node, tuple):
-            children = [earlier(child) for child in node]
-            return type(node)(*children) if hasattr(node, "_fields") else tuple(children)
-        if isinstance(node, TrainState):
-            return dataclasses.replace(node, variables=earlier(node.variables),
-                                       opt_state=earlier(node.opt_state), ema=earlier(node.ema))
-        return node
+        state = TrainState(step=jnp.ones((), jnp.int32), microstep=zero, updates=zero, variables=weights,
+                           opt_state=moments, ema=average, key=jax.random.key(0), scale=None,
+                           window_size=jnp.ones((), jnp.int32))
 
     def trees(state):
         # What a resume reads of the tables: the weights and the moments, and a train state's average.
@@ -557,12 +573,74 @@ def test_a_memorys_tables_resume_from_either_layout_a_checkpoint_holds(tmp_path,
     template = (jax.tree.map(jnp.zeros_like, state) if held == "a mapping" else jax.tree.map(
         lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state))
     with Checkpoints(str(tmp_path / "run")) as checkpoints:
-        checkpoints.save(1, state if written == "as a run writes it" else earlier(state))
+        checkpoints.save(1, state if written == "as a run writes it" else _earlier(state))
         checkpoints.wait()
         restored, _ = checkpoints.restore(template)
     for (path, want), got in zip(jax.tree_util.tree_leaves_with_path(trees(state)),
                                  jax.tree.leaves(trees(restored)), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want), err_msg=jax.tree_util.keystr(path))
+
+
+def test_a_saved_run_an_earlier_dew_wrote_reads_its_memorys_tables_by_its_models_names(tmp_path):
+    """A saved run (`SavedRun`) whose step an earlier Dew wrote, its loop memory's tables under their earlier
+    names (`_earlier`), reads its model's variables, placed and on the host alike, under the names its model
+    gives them, as its resume restores them, so the decoder it rebuilds applies to them, and a task served
+    narrower than the run stored it, over a mesh, places its host weights by the step's placement named so
+    too (row 17204: both reads handed it the earlier names, `update_rate_0` missing, and the placement the
+    task places them by kept them)."""
+    import optax
+
+    from dew.checkpoints import Checkpoints
+    from dew.data import Loading, Memory
+    from dew.data.compile import compile
+    from dew.inference import TextGeneration
+    from dew.inference.tasks import SavedRun
+    from dew.objectives.lm import LMObjective
+    from dew.training import MeshSpec, Trainer
+
+    rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2)
+    looped = decoder(Loop(3, step_norm=False, rule=rule))
+    tokens = ids()
+    rows = [{"text": np.asarray(np.concatenate([tokens[0], tokens[0][:1]]) + index) % looped.vocab_size}
+            for index in range(16)]
+    # A row a device of the eight.
+    data = compile(Memory(rows).repeat().batch(8), read="memory",
+                   loading=Loading(workers=0, threads=1, read_buffer=1))
+    class Earlier(Checkpoints):
+        # Its steps written as the earlier Dew wrote them.
+        def save(self, step, state, *args, **kwargs):
+            return super().save(step, _earlier(state), *args, **kwargs)
+
+    directory = str(tmp_path / "run")
+    state = Trainer(LMObjective(looped, seq_len=tokens.shape[1]), optax.sgd(0.1), key=0,
+                    checkpoints=Earlier(directory, keep=1), mesh=MeshSpec()).fit(
+        data, steps=1, checkpoint_every=1, log_every=100)
+    saved = SavedRun.pinned(directory)
+    for on_host in (False, True):
+        read = saved.variables(ema=False, on_host=on_host)
+        assert_leaves_equal(read["params"], state.variables["params"], f"on_host={on_host}")
+        assert np.isfinite(np.asarray(looped.apply(read, tokens))).all()
+    task = TextGeneration.from_saved(saved, ema=False, mesh=MeshSpec(), dtype=jnp.bfloat16)
+    placed = [jax.tree_util.keystr(path) for path, _ in jax.tree_util.tree_leaves_with_path(task.placed)]
+    assert any("update_rate_0" in path for path in placed), placed
+    assert not any("beta_bias" in path for path in placed), placed
+
+
+def test_a_leaf_an_earlier_memorys_name_names_elsewhere_is_kept_where_no_memory_migrates():
+    """A step holding a loop memory's tables under an earlier Dew's names (`pass_rules.legacy_tables`) beside
+    another module's own parameter that happens to bear such a name, read as the template holds it
+    (`checkpoints._legacy.migration`): the memory's tables renamed and its jump rows, which no table reads,
+    left out, the other module's parameter kept, its mapping migrating nothing (row 17204's review: every
+    leaf of an earlier name was left out, wherever it lay)."""
+    from dew.checkpoints._legacy import migrated, migration
+
+    template = {"loop_memory": {"update_rate_0": jnp.zeros(2)}, "custom": {"beta_bias_0": jnp.zeros(3)}}
+    stored = {"loop_memory": {"beta_bias_0": jnp.full(2, 1.0), "beta_bias_1": jnp.full(2, 4.0)},
+              "custom": {"beta_bias_0": jnp.arange(3.0)}}
+    read = migrated(stored, migration(template, stored))
+    assert jax.tree.structure(read) == jax.tree.structure(template)
+    np.testing.assert_array_equal(np.asarray(read["loop_memory"]["update_rate_0"]), np.full(2, 1.0))
+    np.testing.assert_array_equal(np.asarray(read["custom"]["beta_bias_0"]), np.arange(3.0))
 
 
 def test_a_one_lane_memory_is_a_gated_running_mean():
