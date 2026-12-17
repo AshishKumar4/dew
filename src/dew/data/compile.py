@@ -1875,8 +1875,8 @@ def _training_plan(
     where its share cannot read it: the order's, read in a global order; else with its build's rules and
     its share's topology, which its positions name. A read a batch ramp steps names its steps (a balance's
     `derived.balance_steps`, `dew.data.balance.Dealing`, else `RAMP_STEPS`): a position saved by a read that
-    stepped or dealt others is refused, its rows read into other steps. Read as its reader is made (`_training_reader`)
-    and before, where no reader is made (`_training_stated`)."""
+    stepped or dealt others is refused, its rows read into other steps. Read as its reader is made
+    (`_training_reader`) and before, where no reader is made (`_training_stated`)."""
     partition.rows(build.batch)
     if plan.volatile and partition.readers > 1:
         raise ValueError("volatile pipeline requires one reader per share until its bytes are persisted")
@@ -1905,8 +1905,8 @@ def _training_plan(
         plan = dataclasses.replace(plan, derived={**plan.derived, BALANCE_SHARES: str(partition.count)})
     if partition.ramp:
         from dew.data.balance import DELIVERED, delivers
-        # The steps a ramp takes (`DataPartition.ramp`), each its batch from a record: a balance's dealt by its
-        # rule (`balance_steps`; where a stage after its batch moves them, in their delivery order,
+        # The steps a ramp takes (`DataPartition.ramp`), each its batch from a record: a balance's dealt by
+        # its rule (`balance_steps`; where a stage after its batch moves them, in their delivery order,
         # `dew.data.balance.delivered`), any other read's stated since (`RAMP_STEPS`, row 17581).
         dealt = ",".join(f"{stage.batch}@{stage.records}" for stage in partition.ramp)
         derived = ({"balance_steps": dealt} | ({"balance_order": DELIVERED} if delivers(pipeline) else {})
