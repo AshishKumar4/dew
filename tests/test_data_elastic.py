@@ -813,6 +813,22 @@ def test_a_global_ramp_takes_an_elastic_ramps_position_of_an_older_plan_for_anot
         restored_over("global", damaged(written_by("ramped"), "older"))
 
 
+@pytest.mark.parametrize("damage", ["emptied", "unversioned", "older"])
+def test_a_per_share_read_refuses_a_damaged_elastic_position_and_takes_a_whole_one_as_its_change(damage):
+    """An elastic read's position past its first step restored by the same chain read per share, with no
+    ramp: its iterator emptied or its plan's version dropped, it is damage (`ValueError`), never the
+    topology's change (`PlanChanged`) a relaxed resume starts the data again past; whole, its plan an older
+    version, it is that change (row 17475: the per-share read compared its kind before reading it whole)."""
+    from dew.data.plan import PlanChanged
+
+    state = damaged(written_by("bare"), damage)
+    shared = compile(stream(elastic=False), loading=READ, seed=3)
+    with (contextlib.closing(shared.train(DataPartition())) as read,
+          pytest.raises(PlanChanged if damage == "older" else ValueError) as refused):
+        read.set_state(state)
+    assert isinstance(refused.value, PlanChanged) == (damage == "older")
+
+
 RAMP = Ramp(start=4, increment=4, samples=16)
 """The ramp of the damaged-position witnesses' reads."""
 
