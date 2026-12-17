@@ -1688,14 +1688,12 @@ class _Narrowing(NamedTuple):
 
 
 def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region) -> Region | None:
-    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages after it where they split its
-    product's columns into whole runs of streams and sum the streams (`_Narrowing`): a dense product of one
-    dtype (`FORWARD`), its value read only through its rounding; between the rounding and the split, stages
-    entrywise of it alone; from the split, stages entrywise over the split shape whose operands from
-    outside are of that shape (`_Narrowing.sides`), then a sum over the streams' axis, then stages
-    entrywise over the sum's shape; read past it only its last value, and its rounding or a stage of the
-    chain, whose values the call forms again from the rounding it returns; `plain` the region weighed where
-    it is not taken (`_fewer`). None where any of that fails."""
+    """`region` (`_epilogued_region`'s, ended at a reshape) with the stages after it splitting its product's
+    columns into whole runs of streams and summing them (`_Narrowing`): a dense product of one dtype
+    (`FORWARD`) read only through its rounding; entrywise stages of it alone to the split, then over the split
+    shape (outside operands of that shape, `_Narrowing.sides`), a sum over the streams, entrywise ones over
+    the sum; read past it only its last value and its rounding or a chain's stage, which the call forms again
+    from its rounding; `plain` the region weighed where it is not taken (`_fewer`). None where that fails."""
     from dew.nn.kernels.templates.gemm import wide
 
     if region.form != FORWARD:
@@ -1752,17 +1750,22 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
     if source not in known or (streamed := _narrowed_tail(index, at, shape, made, claimed)) is None:
         return None
     tail, sides, total = streamed
-    # A side the program lays out to the split shape from another value (the streams' normed rows, which a
-    # reverse reads too): laid again in the region from that value, the program's layout kept for its other
-    # readers, so the region is written where its rounding is first read whatever comes between.
     places = sorted({region.product, *rounds, *chain, *tail})
-    # Only a layout of a value made outside the region: one of the region's own (a read gated by its own
-    # rounding) is read after the launch makes it, an input the region cannot take.
+    # A side laid out from a value made outside (the normed rows) is laid again in the region; on split rows,
+    # only one its map places as all that value's layouts alike do (`shards.placement`), else kept outside.
     inside = {var for place in places for var in jaxpr.eqns[place].outvars}
-    laid = [index.producer[var] for var in sides
-            if var in index.producer and jaxpr.eqns[index.producer[var]].primitive in CAPTURED
-            and not any(atom in inside for atom in jaxpr.eqns[index.producer[var]].invars
-                        if isinstance(atom, jcore.Var))]
+    (lhs, matrix), divided = product.invars[:2], shards.row_split(product) is not None
+    rows = shape_of(lhs)[:-1]
+    found = [index.producer[var] for var in sides if var in index.producer
+             and (layout := jaxpr.eqns[index.producer[var]]).primitive in CAPTURED
+             and not any(atom in inside for atom in layout.invars if isinstance(atom, jcore.Var))]
+    placed: dict[Hashable, set[bool | None]] = {lhs: {True}, matrix: {False}}  # The product's own.
+    for one in found:  # A literal's layout whole (read by value).
+        if isinstance(given := jaxpr.eqns[one].invars[0], jcore.Var):
+            placed.setdefault(given, set()).add(shards.placement(jaxpr.eqns[one], rows))
+    laid = [one for one in found if not divided
+            or not isinstance(given := jaxpr.eqns[one].invars[0], jcore.Var)
+            or placed[given] in ({True}, {False})]
     covered = set(places)
 
     def read_past(var) -> bool:
@@ -1789,11 +1792,9 @@ def _narrowed(index: Index, region: Region, claimed: set[int], *, plain: Region)
         return None
     plan = _Narrowing(ways, width, rounding, tuple(chain), at, tuple(tail), total, tuple(sides), tuple(laid),
                       plain)
-    # Its row values (its rows, its sides' and its sum's terms), each past every row axis.
-    lhs, matrix = jaxpr.eqns[region.product].invars[:2]
-    rows = shape_of(lhs)[:-1]
-    led = (var for var in inputs if var is not matrix and len(shape_of(var)) > len(rows) >= 1)
-    held = LaidRows(rows, frozenset(var for var in led if shape_of(var)[:len(rows)] == rows), flattened=False)
+    rowed = {var for var in inputs if rows and shape_of(var)[:len(rows)] == rows != shape_of(var)}
+    held = LaidRows(rows, frozenset(var for var in inputs if var is lhs or (var is not matrix and (
+        placed[var] == {True} if var in placed else var in rowed))), flattened=False)
     return Region(tuple(places), inputs, outputs, written, region.product, region.form, laid=held,
                   narrowed=plan)
 
@@ -1831,10 +1832,9 @@ def _narrowed_tail(index: Index, at: int, shape: tuple[int, ...], made: set[jcor
 
 def stages_bound(equations: Sequence[jcore.JaxprEqn], values: dict, tile: tuple[int, ...] | None = None, *,
                  issue: Callable = bound) -> dict:
-    """`values` with each of `equations` bound in order over the values it reads (`issue`, a plan's on each
-    device's rows), a literal by its own value: a narrowed read's stages, over a tile or a whole value
-    alike. Over a launch's tiles of shape `tile`, nothing states the whole value's shape: an epilogue's call
-    (`_called_body`) runs its body's equations so, a scalar's spread (`spread_scalar`) lays it on the tile."""
+    """`values` with each of `equations` bound in order (`issue`, a plan's on each device's rows), a literal
+    by its value: a narrowed read's stages, over a tile (of shape `tile`: an epilogue's call runs its body's
+    equations so, `_called_body`; a scalar's spread lays it on the tile, `spread_scalar`) or a value."""
     for equation in equations:
         operands = [atom.val if isinstance(atom, jcore.Literal) else values[atom] for atom in equation.invars]
         if tile is None:

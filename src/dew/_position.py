@@ -21,9 +21,9 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
-from dew._records import JSON, integer, json_value, listed, record, text
+from dew._records import JSON, boolean, integer, json_value, listed, record, text
 
 ENVELOPE = "dew_global_position"
 """The key a global position is written under.
@@ -125,8 +125,11 @@ def decode(position: bytes) -> Global | None:
     likes, and only this envelope carries the promise that no shard is in it.
     """
     envelope = _enveloped(position, ENVELOPE)
-    if envelope is None:
-        return None
+    return None if envelope is None else _global(envelope)
+
+
+def _global(envelope: dict) -> Global:
+    """The global position `envelope` holds (`ENVELOPE`'s record), damaged ones refused."""
     fields = {"records", "order", "completed"}
     if fields - set(envelope):
         raise ValueError(
@@ -190,10 +193,22 @@ def replicated(position: bytes) -> Mapping[str, object] | None:
 
 
 def share_parts(held: Mapping[str, object]) -> tuple[Mapping[str, object], Mapping[str, object]]:
-    """A per-share or elastic read's saved position's data plan record (`PLAN`) and Grain iterator, each
-    refused where it is no record: the one parse its reader restores by (`dew.data.readers`), by which an
-    elastic read's position is told whole from a damaged one (`elastic_read`)."""
-    return record(held.get(PLAN), "saved data plan"), record(held.get("iterator"), "saved Grain iterator")
+    """A per-share or elastic read's saved position's data plan record (`PLAN`) and Grain iterator, the
+    fields Dew writes there checked as written: the plan a record of an integer version (one this Dew reads
+    none of is the plan's change, `dew.data.plan.Plan.check`), its counters' format an integer where held,
+    and the iterator a record holding its read's frame, never empty (row 17475: an empty one was taken for
+    another lowering's position). The one parse its reader restores by (`dew.data.readers`), by which an
+    elastic read's position is told whole from a damaged one (`elastic_read`); the iterator's values are
+    its read's own, which only a read of its lowering restores."""
+    plan = record(held.get(PLAN), "saved data plan")
+    integer(plan.get("version"), "saved data plan version")
+    if "counters" in held:
+        integer(held["counters"], "saved counters' format")
+    iterator = record(held.get("iterator"), "saved Grain iterator")
+    if not iterator:
+        raise ValueError("the saved position's Grain iterator holds nothing, where its read writes its "
+                         "frame: it is damaged; resume the run that wrote it with the dataset that wrote it")
+    return plan, iterator
 
 
 def elastic_read(position: bytes) -> Mapping[str, object] | None:
@@ -264,8 +279,11 @@ def encode_ramped(place: Ramped) -> bytes:
 def ramped(position: bytes) -> Ramped | None:
     """The ramp's place `position` holds (`RAMPED`), or None for any other kind."""
     held = _enveloped(position, RAMPED)
-    if held is None:
-        return None
+    return None if held is None else _ramped(held)
+
+
+def _ramped(held: Mapping[str, object]) -> Ramped:
+    """The ramp's place `held` states (`RAMPED`'s record), its read's position whole, damaged ones refused."""
     source = json.dumps(record(held.get("source"), "ramped read's position")).encode()
     # Its read's position an elastic read's, whole (`elastic_read`): a damaged one refused here, where a
     # read of another kind would take it for another lowering's (row 17437).
@@ -282,25 +300,82 @@ the phase it stands in, the steps it has read, the phases it finished and how, a
 reader's position (`position`, base64), which is what a process count reads."""
 
 
+@dataclasses.dataclass(frozen=True)
+class Phased:
+    """A read of phases' saved place (`STEP_PHASES`, `dew.data.dataset.StepPhases`): the phase it stands in,
+    the steps each phase it finished ended at (`ends`), each finished phase's plan identity as saved
+    (`identities`), its phase's own reader's position (None for a phase it has read nothing of) and whether
+    that position is its reader's bytes as they are (`encoded`) or their JSON, the steps it has read and the
+    committed tokens each finished phase ended at (`tokens`)."""
+
+    phase: int
+    ends: tuple[int, ...]
+    identities: tuple[str, ...]
+    position: bytes | None
+    encoded: bool
+    steps: int
+    tokens: tuple[int, ...]
+
+
+def phased(held: Mapping[str, object]) -> Phased:
+    """The place a read of phases saved (`STEP_PHASES`'s record), read whole, a damaged one refused: the one
+    structure its own restore (`StepPhases.set_state`) and a read of another kind (`per_share_read`) read."""
+    phase = integer(held.get("phase"), "the saved phase")
+    ends = tuple(listed(held.get("ends"), "saved phase ends", read=integer, what="a list of steps"))
+    identities = tuple(listed(held.get("identities"), "saved phase identities", read=text,
+                              what="a list of plan identities"))
+    if "position" not in held:
+        raise MalformedPosition("a saved phases' position names no position of its phase's reader, none or "
+                                "one: it was written by dew and is damaged")
+    position = held["position"]
+    own = None if position is None else base64.b64decode(text(position, "the saved phase's position"))
+    encoded = own is not None and boolean(held.get("encoded"), "the saved position's encoding")
+    steps = integer(held.get("steps"), "the saved steps")
+    tokens = tuple(listed(held.get("tokens", []), "saved phase tokens", read=integer,
+                          what="a list of committed tokens"))
+    if own is None and not (0 < phase == len(ends) == len(identities) == len(tokens) and steps == ends[-1]):
+        # No reader's position stands only for a phase on the committed-token clock the run had read
+        # nothing of, saved at the step that opened it, its identities the finished phases' (`get_state`).
+        raise MalformedPosition(f"a saved position of phase {phase} at step {steps} holds no position of its "
+                                "reader: it was written by dew and is damaged")
+    return Phased(phase, ends, identities, own, encoded, steps, tokens)
+
+
 def per_share(position: bytes) -> Mapping[str, object]:
     """A per-share read's saved position (`dew.data.readers`): its data plan's record (`PLAN`) and its
-    iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it."""
-    return per_share_read(position)[1]()
+    iterator, under an elastic read's envelope (`REPLICATED`) or bare, as the share wrote it; nothing for a
+    position of another kind (`per_share_read`)."""
+    read = per_share_read(position)
+    return {} if read is None else read[1]
 
 
-def per_share_read(position: bytes) -> tuple[bool, Callable[[], Mapping[str, object]]]:
-    """Whether a per-share read's saved `position` is an elastic read's (`REPLICATED`), and what it holds
-    (`per_share`), its bytes parsed once for both: bytes that are not JSON, or JSON of no object, refused
-    as `per_share` refuses them where what it holds is asked, after a reader of the other kind is refused
-    its topology (`dew.data.readers`)."""
+OTHER_READS = (ENVELOPE, RAMPED, STEP_PHASES)
+"""The keys of the positions Dew writes of reads other than a per-share one: a global order's (`decode`), a
+ramp's over an elastic read (`ramped`) and phases' (`phase_position`)."""
+
+
+def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
+    """A per-share read's saved `position`, its bytes parsed once: whether it is an elastic read's
+    (`REPLICATED`), and what it holds (its plan's record and iterator, which `share_parts` reads whole); None
+    for a position of another read Dew writes (`OTHER_READS`), read whole by its own parser, a damaged one
+    refused, which a per-share read takes for another lowering's (`dew.data.readers`). Bytes of no JSON
+    object are no position a Dew read writes, refused (row 17475's review: any other kind was taken for a
+    share's own)."""
     try:
-        stored = json.loads(position)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return False, lambda: record(json.loads(position), "saved per-share position")
-    held = stored.get(REPLICATED) if isinstance(stored, dict) else None
-    if isinstance(held, dict):
-        return True, lambda: held
-    return False, lambda: record(stored, "saved per-share position")
+        stored = record(json.loads(position), "saved per-share position")
+    except (UnicodeDecodeError, json.JSONDecodeError) as unread:
+        raise ValueError("the saved data position is no JSON a Dew read writes: it is damaged; resume the "
+                         "run that wrote it with the dataset that wrote it") from unread
+    if ENVELOPE in stored:
+        _global(dict(record(stored[ENVELOPE], "saved global data position")))
+    elif RAMPED in stored:
+        _ramped(record(stored[RAMPED], "saved ramp's position"))
+    elif STEP_PHASES in stored:
+        phased(record(stored[STEP_PHASES], "saved phases' position"))
+    else:
+        held = stored.get(REPLICATED)
+        return (False, stored) if held is None else (True, record(held, "saved elastic position"))
+    return None
 
 
 def saved_plan(position: bytes) -> Mapping[str, object] | None:

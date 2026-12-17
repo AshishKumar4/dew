@@ -1778,38 +1778,52 @@ def test_a_b300s_solve_runs_two_programs_a_multiprocessor_unspilled():
     assert solved and not mosaic_failures([{**record, "kernels": solved}]), solved
 
 
+GDN_LAYER = (8, 1536, 16, 32, 128)
+"""Qwen3.5-4B's gated delta net layer, `(batch, tokens, key heads, value heads, head width)`."""
+
+
+def _gdn_layer_bound() -> tuple:
+    """`GDN_LAYER`'s bf16 operands, abstract, and the template's call of them."""
+    batch, length, keyed, heads, width = GDN_LAYER
+    dtype, f32, name = jnp.bfloat16, jnp.float32, 'qwen3.5-27b-gdn'
+    shaped = jax.ShapeDtypeStruct
+    args = [*(shaped((batch, length, count, width), dtype) for count in (keyed, keyed, heads)),
+            shaped((batch, length, heads), f32), shaped((batch, length, heads), dtype),
+            shaped((batch, heads, width, width), f32)]
+    return args, template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
+                                      **_skipped(name))
+
+
+def _training_call(args: list, tiles: mainloop.Tiles, family) -> mainloop.Call:
+    """The training call of `args` as the forward constructs it at `tiles` (`chunk_forward.observed`),
+    abstract."""
+    def prepare(*arrays):
+        chunk_forward.prepared(*arrays, starts=None, max_segments=None, scale=None, delta=True, tiles=tiles,
+                               family=family, interpret=False, rounded=True)
+        return ()
+
+    with chunk_forward.observed() as calls:
+        jax.eval_shape(prepare, *args)
+    return calls[0]
+
+
 @pytest.mark.parametrize('target', ['sm90', 'sm103'])
 def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under_a_residency_cap(target):
     """Qwen3.5-4B's gated delta net layer's training on an H100 and a B300, planned at its derived tiles: its
     query/key gradient launch's value split (`mainloop_backward._query_key_split`) plans bytes loading and
     holds programs a multiprocessor, at its derived tiles and with its residents capped at one (a compile's
     step down, `mainloop.Residents`), the cap held."""
-    dtype, f32 = jnp.bfloat16, jnp.float32
-    shapes = (8, 1536, 16, 128), (8, 1536, 16, 128), (8, 1536, 32, 128)
-    args = [*(jax.ShapeDtypeStruct(shape, dtype) for shape in shapes),
-            jax.ShapeDtypeStruct((8, 1536, 32), f32), jax.ShapeDtypeStruct((8, 1536, 32), dtype),
-            jax.ShapeDtypeStruct((8, 32, 128, 128), f32)]
-    name = 'qwen3.5-27b-gdn'
+    args, bound = _gdn_layer_bound()
     facts = generation.gpu_target(target)
-    bound = template.MOSAIC.bind(*args, None, max_segments=None, bound=1.0, **_form(name, dtype),
-                                 **_skipped(name))
     with generation.assumed(facts):
         tiles = template.MOSAIC.derived(bound, facts)
-        family = template.bundle(facts, dtype)
-        # The training call as the forward constructs it (`chunk_forward.observed`), abstract.
-        def prepare(*arrays):
-            chunk_forward.prepared(*arrays, starts=None, max_segments=None, scale=None, delta=True,
-                                   tiles=tiles, family=family, interpret=False, rounded=True)
-            return ()
-
-        with chunk_forward.observed() as calls:
-            jax.eval_shape(prepare, *args)
+        observed = _training_call(args, tiles, template.bundle(facts, jnp.bfloat16))
         capped = dataclasses.replace(tiles, residents=resources.Residents((("recurrence_query_key", 1),)))
         for config in (tiles, capped):
             (launch,) = [launch for launch in template.MOSAIC.launches(bound, config, facts, backward=True)
                          if launch.name == "recurrence_query_key"]
             # Under each cap the launch's plan holds programs at its split, and the cap holds.
-            call = mainloop_backward.query_key_call(dataclasses.replace(calls[0], residents=config.residents))
+            call = mainloop_backward.query_key_call(dataclasses.replace(observed, residents=config.residents))
             launched = {split: mainloop_backward.query_key_launch(call, split, vb)
                         for split, vb in mainloop_backward.query_key_splits(call).items()}
             plans = {split: mainloop.laid_launch(call, "recurrence_query_key", **given.arguments)[0]
@@ -1820,6 +1834,34 @@ def test_the_query_key_launchs_value_split_holds_programs_at_its_tiles_and_under
             assert ranks[taken][0] > 0, (target, config.residents, ranks)
             cap = call.residents.of(mainloop.named("recurrence_query_key", call))
             assert cap is None or launch.resident <= cap, (cap, launch)
+
+
+def test_a_claiming_blackwells_query_key_launch_is_planned_as_it_launches():
+    """Qwen3.5-4B's gated delta net layer's training on a B200 pinned to claim its persistent launches' tiles
+    as they run (`Tiles.claims`, the cluster launch control's): its query/key gradient launch, chosen by the
+    plans its caller lays (`mainloop_backward._query_key_chosen`, `mainloop.laid_launch`), is planned as it
+    launches, at the registers its claiming producer lowers to (`persistent.CLAIMING_REGISTERS` up, its
+    record's) and beside its claims' scratch (`Family.persist_scratch`): more bytes at its depth than the same
+    call's unclaimed launch. Planned without them, the block it ranked and the residency its record stated
+    were another launch's than the one it emitted."""
+    from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS
+
+    args, bound = _gdn_layer_bound()
+    facts, tiles = generation.gpu_target('sm100'), mainloop.Tiles(32, 1, chunk=64, claims=True)
+    with generation.assumed(facts):
+        (record,) = [launch for launch in template.MOSAIC.launches(bound, tiles, facts, backward=True)
+                     if launch.name == "recurrence_query_key"]
+        trained = _training_call(args, tiles, template.bundle(facts, jnp.bfloat16))
+        call = mainloop_backward.query_key_call(trained)
+        claimed = mainloop_backward._query_key_chosen(call)[2].laid
+        unclaimed = mainloop_backward._query_key_chosen(dataclasses.replace(call, claims=False))[2].laid
+        assert claimed is not None and unclaimed is not None, (claimed, unclaimed)
+        assert claimed.claimed and not unclaimed.claimed, (claimed.claimed, unclaimed.claimed)
+        assert record.producer is not None and record.producer >= CLAIMING_REGISTERS, record
+        assert claimed.planning.producer == record.producer, (claimed.planning, record)
+        scratch = (resources.shared_bytes(call.family, claimed.scope(record.stages))
+                   - resources.shared_bytes(call.family, unclaimed.scope(record.stages)))
+        assert scratch > 0, (record, scratch)
 
 
 def test_the_query_key_gradients_count_the_reductions_their_walk_adds():
