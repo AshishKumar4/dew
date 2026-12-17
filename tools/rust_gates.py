@@ -6,6 +6,9 @@ root:
     python3 tools/rust_gates.py lean               # tools/aeneas_lean.sh: extraction compared, proofs built
     python3 tools/rust_gates.py kani --shard 3/12  # the third of twelve shares of every Kani harness
     python3 tools/rust_gates.py keys               # each rust gate of tools/check_gates, its key and family
+    python3 tools/rust_gates.py verdicts --runner Linux --kept KEPT --keys KEYS  # each gate of KEYS (a
+        # checkout's keys), its GitHub cache and whether main kept it green (KEPT: main's caches, one a line)
+    python3 tools/rust_gates.py caches --runner Linux  # the prefix every such cache begins with
 
 A gate's green is kept by its key (`key`): rust/, rust-toolchain.toml, tools/rust_toolchain.sh, this file and
 the gate's own tool script as git reads them in the checkout, with the gate's arguments and the machine's
@@ -19,16 +22,17 @@ and a fleet machine both hold across runs.
 
 import argparse
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import platform
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import types
@@ -55,8 +59,6 @@ OOM_FIRST = 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$@"'
 """A command's prefix (`sh -c OOM_FIRST sh ARGV...`) that makes it, and every process it starts, the kernel's
 first choice out of memory (oom_score_adj 1000, which any process may raise on itself; where /proc has none,
 the command runs as it is), then runs it."""
-LISTING = Path.home() / ".cache/dew/kani-list.lock"
-"""The lock one Kani list at a time on this machine holds (`listed`): Kani writes its list where it runs."""
 INSTALLS = {"test": ("sh", "tools/rust_toolchain.sh", "true"), "miri": ("sh", "tools/miri.sh", "--version"),
             "lean": ("sh", "tools/aeneas_lean.sh", "--setup"),
             "kani": ("sh", "tools/kani.sh", "--version")}
@@ -69,6 +71,9 @@ OFFLINE = {"CARGO_NET_OFFLINE": "true"}
 INSTALL_TRIES = 3
 """How many times a gate's install is tried, a minute apart then two, before the gate is infrastructure's."""
 INFRA = 75
+REFUSED = 3
+"""What an install exits where it refuses the commit's own inputs (tools/aeneas_lean.sh's): a red, never
+retried nor infra (`installed`)."""
 """A gate's exit where its tools could not be installed: EX_TEMPFAIL, infrastructure's, as Dew's gates say."""
 KANI_SECONDS = 50 * 60
 """A Kani shard's time, its build and every harness of its share: within train CI's hour for the job."""
@@ -147,21 +152,26 @@ def ran(argv: Sequence[str], **given: str) -> int:
     return subprocess.run(argv, cwd=ROOT, env=environment(**given)).returncode
 
 
-def installed(gate: str) -> bool:
-    """Whether `gate`'s tools are installed (`INSTALLS`), tried `INSTALL_TRIES` times: a download a release
-    server failed (a GitHub 504 for Kani's bundle) is no red of the commit's."""
+def installed(gate: str) -> int | None:
+    """None where `gate`'s tools are installed (`INSTALLS`), tried `INSTALL_TRIES` times: a download a release
+    server failed (a GitHub 504 for Kani's bundle) is no red of the commit's, and exits `INFRA` once no try
+    installed them; but an install that refuses the commit's own inputs (`REFUSED`: aeneas_lean.sh's of a
+    lake-manifest.json resolving another Aeneas than its lakefile pins) is the commit's red, at once."""
     for attempt in range(INSTALL_TRIES):
         if attempt:
             time.sleep(60 * attempt)
-        if ran(INSTALLS[gate]) == 0 and (gate == "lean" or ran(FETCH) == 0):
-            return True
+        if (code := ran(INSTALLS[gate])) == REFUSED:
+            print(f"red: {gate}'s install refused the commit's own inputs", flush=True)
+            return 1
+        if code == 0 and (gate == "lean" or ran(FETCH) == 0):
+            return None
     print(f"infra: {gate}'s tools were not installed in {INSTALL_TRIES} tries", flush=True)
-    return False
+    return INFRA
 
 
 def checked(gate: str, check: Callable[[], int]) -> int:
-    """`check`'s exit once `gate`'s tools are installed, or `INFRA` where they could not be."""
-    return check() if installed(gate) else INFRA
+    """`check`'s exit once `gate`'s tools are installed, else the install's (`installed`)."""
+    return check() if (failed := installed(gate)) is None else failed
 
 
 def crates() -> list[tuple[str, Path, bool]]:
@@ -204,30 +214,34 @@ def bounded(argv: Sequence[str], cwd: Path, until: float) -> int | None:
         process.wait()
 
 
-def listed(crate: Path, until: float) -> list[str] | None:
-    """Every Kani harness of the crate at `crate`, contracts' among them, as Kani's own compiler finds them
-    (`cargo kani list --format json`, which takes no package, features or manifest but the crate's where it
-    runs, and writes its kani-list.json there: one list at a time on this machine, `LISTING` held, the file
-    read and gone before the next, so shards run at once each read their own), with the unstable features
-    the workspace's Kani metadata enables (`[workspace.metadata.kani.unstable]`, which a run over the
-    crate's own manifest does not read: a `kani::stub` needs `stubbing`); None where Kani could not list
-    them by `until`."""
+def selected(name: str, pure: bool) -> list[str]:
+    """Kani's words for the workspace's crate `name`, listed or verified: the package, then the workspace's
+    manifest (whose `workspace.metadata.kani` Kani reads) by its absolute path, which ends the package's
+    values (Kani's -p takes every word up to the next option, a `list` subcommand among them), and the
+    crate's `kani-pure` feature where it declares one (`crates`)."""
+    return ["-p", name, "--manifest-path", str(ROOT / "rust/Cargo.toml"),
+            *(["--features", "kani-pure"] if pure else [])]
+
+
+def listed(name: str, pure: bool, until: float) -> list[str] | None:
+    """Every Kani harness of the workspace's crate `name`, contracts' among them, as Kani's own compiler finds
+    them (`cargo kani list --format json`, built as `verified` builds it: `selected`), with the unstable
+    features the workspace's Kani metadata enables (`[workspace.metadata.kani.unstable]`, which the list's own
+    arguments replace: a `kani::stub` needs `stubbing`); None where Kani could not list them by `until`. Kani
+    writes the list (kani-list.json) where it runs: a directory of the call's own outside the checkout,
+    holding only the checkout's rust-toolchain.toml (the toolchain rustup runs Cargo with there), so lists
+    run at once each read their own and no gate's key reads one."""
     metadata = tomllib.loads((ROOT / "rust/Cargo.toml").read_text()).get("workspace", {}).get("metadata", {})
-    unstable = [word for name, on in metadata.get("kani", {}).get("unstable", {}).items() if on
-                for word in ("-Z", name)]
-    LISTING.parent.mkdir(parents=True, exist_ok=True)
-    out = crate / "kani-list.json"
-    with LISTING.open("a") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        try:
-            kani = ["sh", str(ROOT / "tools/kani.sh"), "list", "--format", "json", *unstable]
-            if bounded(kani, crate, until) != 0:
-                return None
-            found = json.loads(out.read_text())
-        finally:
-            out.unlink(missing_ok=True)
-    return [name for kind in ("standard-harnesses", "contract-harnesses")
-            for names in found[kind].values() for name in names]
+    unstable = [word for flag, on in metadata.get("kani", {}).get("unstable", {}).items() if on
+                for word in ("-Z", flag)]
+    with tempfile.TemporaryDirectory(prefix="kani-list-") as where:
+        shutil.copy(ROOT / "rust-toolchain.toml", where)
+        kani = ["sh", str(ROOT / "tools/kani.sh"), *selected(name, pure), "list", "--format", "json"]
+        if bounded([*kani, *unstable], Path(where), until) != 0:
+            return None
+        found = json.loads((Path(where) / "kani-list.json").read_text())
+    return [harness for kind in ("standard-harnesses", "contract-harnesses")
+            for names in found[kind].values() for harness in names]
 
 
 def verified(index: int, count: int) -> int:
@@ -240,11 +254,11 @@ def verified(index: int, count: int) -> int:
     until = time.monotonic() + KANI_SECONDS
     if deadline := os.environ.get("DEW_SUITE_DEADLINE"):
         until = min(until, time.monotonic() + float(deadline) - time.time() - 60)
-    if not installed("kani"):
-        return INFRA
+    if (failed := installed("kani")) is not None:
+        return failed
     every = []
     for crate in crates():
-        if (names := listed(crate[1], until)) is None:
+        if (names := listed(crate[0], crate[2], until)) is None:
             print(f"{crate[0]}: Kani could not list its harnesses", flush=True)
             return 1
         every += [(crate, name) for name in names]
@@ -253,8 +267,7 @@ def verified(index: int, count: int) -> int:
     for name, _, pure in dict.fromkeys(crate for crate, _ in share):
         wanted = [harness for crate, harness in share if crate[0] == name]
         print(f"kani: {name}: verifying {', '.join(wanted)}", flush=True)
-        code = bounded(["sh", "tools/kani.sh", "--manifest-path", "rust/Cargo.toml", "-p", name,
-                        *(["--features", "kani-pure"] if pure else []), "--exact",
+        code = bounded(["sh", "tools/kani.sh", *selected(name, pure), "--exact",
                         *[word for harness in wanted for word in ("--harness", harness)]], ROOT, until)
         if code is None:
             print(f"{name}: Kani ran past the shard's time verifying {', '.join(wanted)}", flush=True)
@@ -262,6 +275,22 @@ def verified(index: int, count: int) -> int:
         if code != 0:
             return 1
     return 0
+
+
+def cached(runner: str, gate_key: str = "") -> str:
+    """The cache a gate green at `gate_key` saves on `runner` (GitHub's RUNNER_OS); with no key, the prefix
+    every such cache of the runner's begins with."""
+    return f"rust-verdict-{runner}-{gate_key}"
+
+
+def classified(held: dict[str, dict[str, str]], runner: str, on_main: set[str]) -> dict[str, dict]:
+    """Each gate of `held` (`keys`, a checkout's) with its verdict's cache on `runner` (`cached`, what a green
+    run saves) and whether main kept it green (`kept`: that cache among `on_main`, main's caches): the one
+    reading of a gate's verdict for every job of the workflow, which adds only its matrix's fields, and which
+    runs it from its own commit (any checkout's `keys` read alike)."""
+    return {gate: {**fields, "cache": cached(runner, fields["key"]),
+                   "kept": cached(runner, fields["key"]) in on_main}
+            for gate, fields in held.items()}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -277,10 +306,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     gates.add_parser("kani", help="a shard of every Kani harness").add_argument(
         "--shard", type=shard_of, required=True, help="K/N: the K-th of N shards")
     gates.add_parser("keys", help="each rust gate of tools/check_gates, its key and family, as JSON")
+    kept = gates.add_parser("verdicts",
+                            help="each gate of a checkout's keys, its cache and whether main kept it green")
+    kept.add_argument("--runner", required=True, help="the GitHub runner's OS (RUNNER_OS)")
+    kept.add_argument("--kept", type=Path, required=True,
+                      help="the cache keys main holds (GitHub's caches API), one a line")
+    kept.add_argument("--keys", type=Path, required=True, help="a checkout's `keys`, as JSON")
+    gates.add_parser("caches", help="the prefix of every Rust verdict cache on a runner").add_argument(
+        "--runner", required=True, help="the GitHub runner's OS (RUNNER_OS)")
     given = sys.argv[1:] if argv is None else list(argv)
     args = parser.parse_args(given)
+    if args.gate == "caches":
+        print(cached(args.runner))
+        return 0
     if args.gate == "keys":
         print(json.dumps(keys(ROOT)))
+        return 0
+    if args.gate == "verdicts":
+        print(json.dumps(classified(json.loads(args.keys.read_text()), args.runner,
+                                    set(args.kept.read_text().split()))))
         return 0
     checks: dict[str, Callable[[], int]] = {
         "test": lambda: checked("test", lambda: ran(
