@@ -1177,7 +1177,9 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
     verdicts_dir = tmp_path / stored.VERDICTS
     good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
     good_path = verdicts_dir / f"{good_name}.json"
-    good_raw = stored._framed(good_name, {"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25})
+    good_raw = stored._framed(
+        good_name, {"format": fmt, "optimum": 1.5, "chosen": [0.0, 1.0], "dual_bound": 1.25},
+    )
     good_path.write_bytes(good_raw)
     assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
     assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
