@@ -131,7 +131,9 @@ def _near_the_bound(logits, k: int, p: float) -> np.ndarray:
     shares = np.exp(ascending - ascending.max(axis=-1, keepdims=True))
     mass = np.cumsum(shares / shares.sum(axis=-1, keepdims=True), axis=-1)
     near = np.zeros(kept.shape, bool)
-    np.put_along_axis(near, order, reduction_straddles(mass, 1.0 - p, kept.shape[-1]), axis=-1)
+    # An entry the top-k filtered, of no mass, filtered by both.
+    straddles = reduction_straddles(mass, 1.0 - p, kept.shape[-1]) & np.isfinite(ascending)
+    np.put_along_axis(near, order, straddles, axis=-1)
     return near
 
 
