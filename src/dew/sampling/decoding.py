@@ -452,7 +452,7 @@ def _ordered(values: jax.Array, dtype, *, back: bool = False) -> jax.Array:
     every bit where it is set."""
     width = 8 * jnp.dtype(dtype).itemsize
     unsigned, held = jnp.dtype(f"uint{width}"), jnp.dtype(f"uint{max(width, 32)}")
-    sign = 1 << (width - 1)
+    sign = unsigned.type(1 << (width - 1))
     if back:
         bits = values.astype(unsigned)
         return lax.bitcast_convert_type(jnp.where((bits & sign) != 0, bits ^ sign, ~bits), dtype)
