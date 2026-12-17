@@ -238,6 +238,21 @@ pub fn write_framed_file(
     Ok(())
 }
 
+/// Writes one `RIMEDER1` frame atomically if its framed size is within `max_bytes`, returning
+/// `Ok(true)` when written and `Ok(false)` without touching disk when it exceeds `max_bytes`.
+pub fn write_bounded_framed_file(
+    path: &Path,
+    key_digest: &[u8; 32],
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<bool, StoreError> {
+    if payload.len().saturating_add(HEADER_BYTES + CHECKSUM_BYTES) > max_bytes {
+        return Ok(false);
+    }
+    write_framed_file(path, key_digest, payload)?;
+    Ok(true)
+}
+
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` (returning `StoreError::NotFound` if
 /// absent and `StoreError::Torn` if truncated/corrupted/wrong-key).
 pub fn read_framed_file(path: &Path, key_digest: &[u8; 32]) -> Result<Vec<u8>, StoreError> {
@@ -371,11 +386,19 @@ mod tests {
             read_bounded_regular_framed_file(f_small, &derived, 16),
             Err(StoreError::Torn(_))
         ));
-        let f_dir = std::fs::File::open(&dir_a).unwrap();
-        assert!(matches!(
-            read_bounded_regular_framed_file(f_dir, &derived, MAX_VERDICT_BYTES),
-            Err(StoreError::Torn(_))
-        ));
+        #[cfg(unix)]
+        {
+            let f_dir = std::fs::File::open(&dir_a).unwrap();
+            assert!(matches!(
+                read_bounded_regular_framed_file(f_dir, &derived, MAX_VERDICT_BYTES),
+                Err(StoreError::Torn(_))
+            ));
+        }
+        assert_eq!(
+            write_bounded_framed_file(&dir_a.join("too_big.json"), &derived, payload, 16).unwrap(),
+            false
+        );
+        assert!(!dir_a.join("too_big.json").exists());
         assert!(matches!(
             decode_bounded_entry(&key, &encoded, encoded.len() - 1),
             Err(StoreError::Torn(_))

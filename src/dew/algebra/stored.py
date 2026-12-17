@@ -454,6 +454,8 @@ def keep_verdict(
     `verdict`); none where it is the read-only store or cannot be written, the program solved again where
     next asked."""
     try:
+        if _one_directory(directory(), shipped()):
+            raise Unstated("Dew's cache is the read-only store (`DEW_DERIVATIONS`), never written")
         record: dict[str, object] = {
             "format": VERDICT_FORMAT,
             "optimum": float(optimum),
@@ -461,7 +463,13 @@ def keep_verdict(
         }
         if dual_bound is not None:
             record["dual_bound"] = float(dual_bound)
-        _write_framed(_verdict_path(name), name, record)
+        body = json.dumps(record, sort_keys=True).encode("utf-8")
+        if not _rime.algebra_store_write_verdict_file(name, _verdict_path(name), body):
+            _log.debug(
+                "the oracle's verdict %s exceeds %d bytes; not kept",
+                name,
+                _rime.ALGEBRA_MAX_VERDICT_BYTES,
+            )
     except (OSError, Unstated) as error:
         _log.debug("the oracle's verdict %s not kept: %s", name, error)
 

@@ -53,6 +53,9 @@ fn val_err(msg: impl ToString) -> PyErr {
 fn store_err(err: StoreError) -> PyErr {
     match err {
         StoreError::Torn(msg) => StoreTornError::new_err(msg),
+        StoreError::UnsupportedVersion { .. } | StoreError::PayloadLengthMismatch { .. } => {
+            StoreTornError::new_err(err.to_string())
+        }
         StoreError::Io(msg) => PyOSError::new_err(msg),
         other => PyValueError::new_err(other.to_string()),
     }
@@ -2297,28 +2300,122 @@ fn algebra_store_read_from_dirs<'py>(
     }
 }
 
+#[cfg(unix)]
 fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    let Some(file_name) = path.file_name() else {
+        return Err(store::StoreError::Torn("entry path has no file name".into()));
+    };
+    let c_name = CString::new(file_name.as_bytes())
+        .map_err(|_| store::StoreError::Torn("entry file name contains NUL".into()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(store::StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => {
+            if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Err(store::StoreError::Torn(
+                    "entry parent directory is a symlink or non-directory".into(),
+                ));
+            }
+            return Err(store::StoreError::Io(err.to_string()));
+        }
+    };
+    // SAFETY: `dir.as_raw_fd()` is a live open directory descriptor and `c_name` is a valid
+    // NUL-terminated C string; on success the returned descriptor is immediately owned by `File`.
+    let raw_fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Err(store::StoreError::NotFound(path.display().to_string()));
+        }
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(store::StoreError::Torn(
+                "entry path is a symbolic link".into(),
+            ));
+        }
+        return Err(store::StoreError::Io(err.to_string()));
     }
-    match opts.open(path) {
+    // SAFETY: `raw_fd >= 0` was returned by `openat` above and has no other owner.
+    Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
+}
+
+#[cfg(windows)]
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(parent)
+    {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(store::StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => return Err(store::StoreError::Io(err.to_string())),
+    };
+    let dir_meta = dir.metadata().map_err(|err| store::StoreError::Io(err.to_string()))?;
+    if !dir_meta.is_dir() || (dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(store::StoreError::Torn(
+            "entry parent directory is a reparse point or non-directory".into(),
+        ));
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(store::StoreError::NotFound(path.display().to_string()));
+        }
+        Err(err) => return Err(store::StoreError::Io(err.to_string())),
+    };
+    let file_meta = file.metadata().map_err(|err| store::StoreError::Io(err.to_string()))?;
+    if (file_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(store::StoreError::Torn(
+            "entry path is a reparse point".into(),
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_regular_nofollow(path: &Path) -> Result<std::fs::File, store::StoreError> {
+    match std::fs::File::open(path) {
         Ok(file) => Ok(file),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Err(store::StoreError::NotFound(path.display().to_string()))
         }
-        Err(err) => {
-            #[cfg(unix)]
-            if err.raw_os_error() == Some(libc::ELOOP) {
-                return Err(store::StoreError::Torn(
-                    "entry path is a symbolic link".into(),
-                ));
-            }
-            Err(store::StoreError::Io(err.to_string()))
-        }
+        Err(err) => Err(store::StoreError::Io(err.to_string())),
     }
 }
 
@@ -2409,6 +2506,22 @@ fn algebra_store_read_verdict_file(
     path: &str,
 ) -> PyResult<Option<ParsedVerdict>> {
     read_verdict_file_inner(py, name, path).map_err(store_err)
+}
+
+#[pyfunction]
+fn algebra_store_write_verdict_file(
+    py: Python<'_>,
+    name: &str,
+    path: &str,
+    payload: &[u8],
+) -> PyResult<bool> {
+    let key = store::derive_entry_key(name);
+    let path_buf = PathBuf::from(path);
+    let owned = payload.to_vec();
+    py.allow_threads(move || {
+        store::write_bounded_framed_file(&path_buf, &key, &owned, store::MAX_VERDICT_BYTES)
+    })
+    .map_err(store_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -3249,6 +3362,7 @@ pub fn register_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_verify_verdict_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_store_read_verdict_file, m)?)?;
+    m.add_function(wrap_pyfunction!(algebra_store_write_verdict_file, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_log2_ceil, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_floor_log2, m)?)?;
     m.add_function(wrap_pyfunction!(algebra_count_log2_ceil, m)?)?;

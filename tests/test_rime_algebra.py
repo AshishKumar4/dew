@@ -817,54 +817,40 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
 
     env = {**os.environ, "JAX_PLATFORMS": "cpu"}
     probe = subprocess.run(
-        [sys.executable, "-c", (
-            "import _rime_store, sys; "
-            "bad = [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; "
-            "assert not bad, bad; print('jax_free_ok')"
-        )],
+        [sys.executable, "-c",
+         "import _rime_store, sys; assert not [m for m in ('jax','numpy','dew') if m in sys.modules]; print('ok')"],
         capture_output=True, text=True, check=False, env=env,
     )
-    assert probe.returncode == 0 and probe.stdout.strip() == "jax_free_ok", probe.stderr
-
+    assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
-    good_name = "0123456789abcdef0123456789abcdef01234567"
+    good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
     stored.keep_verdict(good_name, 1.5, np.asarray([0.0, 1.0]), dual_bound=1.25)
     good_path = tmp_path / stored.VERDICTS / f"{good_name}.json"
     good_raw = good_path.read_bytes()
-    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw) is True
-    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path)) is True
-    assert _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw) is False
-    assert _rime.algebra_store_verify_verdict_file("f" * 40, str(good_path)) is False
-
+    assert _rime.algebra_store_verify_verdict_bytes(good_name, good_raw)
+    assert _rime.algebra_store_verify_verdict_file(good_name, str(good_path))
+    assert not _rime.algebra_store_verify_verdict_bytes("f" * 40, good_raw)
+    assert not _rime.algebra_store_verify_verdict_file("f" * 40, str(good_path))
     tampered = bytearray(good_raw)
     tampered[-1] ^= 0x01
-    assert _rime.algebra_store_verify_verdict_bytes(good_name, bytes(tampered)) is False
-
-    fmt = _rime.ALGEBRA_VERDICT_FORMAT
+    assert not _rime.algebra_store_verify_verdict_bytes(good_name, bytes(tampered))
     float_fmt_id = "c" * 40
     float_fmt_path = tmp_path / stored.VERDICTS / f"{float_fmt_id}.json"
     float_fmt_raw = stored._framed(float_fmt_id, {"format": float(fmt), "optimum": 1.0, "chosen": [1.0]})
     float_fmt_path.write_bytes(float_fmt_raw)
     assert stored.verdict(good_name, 2).held is not None
     assert stored.verdict(float_fmt_id, 1) == stored.Verdict(None, refused=True)
-    assert _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw) is False
-    assert _rime.algebra_store_verify_verdict_file(float_fmt_id, str(float_fmt_path)) is False
-
-    bad_records = [
-        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
-        {"format": True, "optimum": 1.0, "chosen": [1.0]},
-        {"format": fmt, "optimum": True, "chosen": [1.0]},
-        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
-        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
-        {"format": fmt, "optimum": 1.0, "chosen": [False]},
-        {"format": fmt, "optimum": 1.0, "chosen": "not-a-list"},
+    assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
+    assert not _rime.algebra_store_verify_verdict_file(float_fmt_id, str(float_fmt_path))
+    for idx, rec in enumerate((
+        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]}, {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": fmt, "optimum": True, "chosen": [1.0]}, {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]}, {"format": fmt, "optimum": 1.0, "chosen": [False]},
+        {"format": fmt, "optimum": 1.0, "chosen": "x"},
         {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
         {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
-    ]
-    for idx, rec in enumerate(bad_records):
-        bad_id = f"{idx:040x}"
-        assert _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)) is False, rec
-
+    )):
+        assert not _rime.algebra_store_verify_verdict_bytes(f"{idx:040x}", stored._framed(f"{idx:040x}", rec)), rec
     legacy_body = json.dumps({"format": 2, "optimum": 1.0, "chosen": [1.0]}, sort_keys=True)
     legacy_sum = hashlib.blake2b(f"{good_name}\n{legacy_body}".encode(), digest_size=20).hexdigest()
     assert not _rime.algebra_store_verify_verdict_bytes(good_name, f"{legacy_sum}\n{legacy_body}".encode())
@@ -874,14 +860,36 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     sym_target.write_bytes(stored._framed(sym_id, {"format": fmt, "optimum": 1.0, "chosen": [1.0]}))
     sym_path = tmp_path / stored.VERDICTS / f"{sym_id}.json"
     sym_path.symlink_to(sym_target)
+    linked_root = tmp_path / "linked_root"
+    linked_root.mkdir()
+    (linked_root / stored.VERDICTS).symlink_to(tmp_path / stored.VERDICTS)
+    linked_dir_verdict = linked_root / stored.VERDICTS / f"{good_name}.json"
     assert not _rime.algebra_store_verify_verdict_file(sym_id, str(sym_path))
+    assert not _rime.algebra_store_verify_verdict_file(good_name, str(linked_dir_verdict))
     assert stored.verdict(sym_id, 1) == stored.Verdict(None, refused=True)
     oversized_id = "e" * 40
+    oversized_payload = (
+        f'{{"format":{fmt},"optimum":1.0,"chosen":[1.0]' + (" " * _rime.ALGEBRA_MAX_VERDICT_BYTES) + "}"
+    ).encode()
+    oversized_raw = _rime.algebra_store_encode(_rime.algebra_store_key_hex(oversized_id), oversized_payload)
     oversized_path = tmp_path / stored.VERDICTS / f"{oversized_id}.json"
-    oversized_raw = b"\0" * (_rime.ALGEBRA_MAX_VERDICT_BYTES + 1)
     oversized_path.write_bytes(oversized_raw)
     assert not _rime.algebra_store_verify_verdict_bytes(oversized_id, oversized_raw)
     assert not _rime.algebra_store_verify_verdict_file(oversized_id, str(oversized_path))
+    assert stored.verdict(oversized_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_write_verdict_file(
+        "f" * 40, str(tmp_path / stored.VERDICTS / f"{'f' * 40}.json"), oversized_payload
+    )
+    bad_ver_id = "9" * 40
+    bad_ver_path = tmp_path / stored.VERDICTS / f"{bad_ver_id}.json"
+    bad_ver_body = (
+        b"RIMEDER1" + (99).to_bytes(4, "little") + bytes.fromhex(_rime.algebra_store_key_hex(bad_ver_id))
+        + (2).to_bytes(8, "little") + b"{}"
+    )
+    bad_ver_path.write_bytes(bad_ver_body)
+    bad_ver_path.write_bytes(bad_ver_body + bytes.fromhex(_rime.blake3_file(str(bad_ver_path))))
+    assert stored.verdict(bad_ver_id, 1) == stored.Verdict(None, refused=True)
+    assert not _rime.algebra_store_verify_verdict_file(bad_ver_id, str(bad_ver_path))
     bad_path = tmp_path / stored.VERDICTS / f"{'a' * 40}.json"
     bad_path.write_bytes(bytes(tampered))
     derived_file, short_file = tmp_path / f"{good_name}.json", tmp_path / stored.VERDICTS / "short.json"
@@ -889,8 +897,9 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     short_file.write_bytes(good_raw)
     missing_verdict = tmp_path / stored.VERDICTS / f"{'b' * 40}.json"
     batch = [
-        str(oversized_path), str(sym_path), str(float_fmt_path), str(good_path),
-        str(bad_path), str(derived_file), str(short_file), str(missing_verdict),
+        str(oversized_path), str(sym_path), str(linked_dir_verdict), str(bad_ver_path),
+        str(float_fmt_path), str(good_path), str(bad_path), str(derived_file),
+        str(short_file), str(missing_verdict),
     ]
     cli = subprocess.run(
         [sys.executable, "-m", "_rime_store", "verify", "-z"],
@@ -899,6 +908,7 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     assert cli.returncode == 0, cli.stderr.decode(errors="replace")
     assert cli.stdout.decode().splitlines() == [
         f"bad\t{oversized_path}\tinvalid verdict", f"bad\t{sym_path}\tinvalid verdict",
+        f"bad\t{linked_dir_verdict}\tinvalid verdict", f"bad\t{bad_ver_path}\tinvalid verdict",
         f"bad\t{float_fmt_path}\tinvalid verdict", f"ok\t{good_path}",
         f"bad\t{bad_path}\tinvalid verdict", f"bad\t{derived_file}\tnot a verdict",
         f"bad\t{short_file}\tnot a verdict", f"bad\t{missing_verdict}\tinvalid verdict",
