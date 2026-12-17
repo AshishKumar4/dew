@@ -1056,11 +1056,11 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         # Each issuer's group in turn (`_groups`), a pair's layouts first where the rows hold its tile, one
         # CTA's 64-row layouts first where they fill no 128-row one (`derivation.paired_first`), each its own
-        # derivation, the first that holds a tile taken; a gathered
-        # call's pair's and one CTA's tiles each, its pair's products' too (a fused gate and up's), the one
-        # its walk prices less (a pair's CTA gathers its rows once each of the pair's column tiles, at most
-        # 256 columns, where one CTA's walks up to 512 at one turn: a B300's gathered 512-column projection
-        # priced 514 us a call on the pair's 128 x 128, 317 on one CTA's 128 x 512), the pair's of a tie.
+        # derivation, the first that holds a tile taken; a gathered call's pair's and one CTA's tiles each,
+        # its pair's products' too (a fused gate and up's), the one its walk prices less (a pair's CTA gathers
+        # its rows once each of the pair's column tiles, at most 256 columns, where one CTA's walks up to 512
+        # at one turn: a B300's gathered 512-column projection priced 514 us a call on the pair's 128 x 128,
+        # 317 on one CTA's 128 x 512), the pair's of a tie.
         apart = call.arguments.get('beside') or call.arguments.get('chained')
         ranked = ((lambda tile: self._walk_seconds(call, formed(tile), target))
                   if self._gathered(ba) is not None and not apart else None)
@@ -2041,12 +2041,10 @@ class MosaicGmm(_Mosaic):
                 held = rows
             else:
                 active = min(groups, rows)
-                # Each tile's read of its rows: its group's live rows' rung where its launch reads them alone
-                # (`mosaic_gpu.reads_live_rows`), each group an even share of the call's rows; else the tile.
-                live = mosaic_gpu.reads_live_rows(
-                    family, unswapped, dense=dense, packed_rows=bool(ba.arguments.get('packed_rows')),
-                    transpose_lhs=bool(ba.arguments.get('transpose_lhs')), chained=bool(chained), rows=rows,
-                    groups=groups)
+                # A tile reads its group's live rows' rung (`mosaic_gpu.reads_live_rows`), else the tile.
+                flags = {name: bool(ba.arguments.get(name)) for name in ('packed_rows', 'transpose_lhs')}
+                live = mosaic_gpu.reads_live_rows(family, unswapped, dense=dense, chained=bool(chained),
+                                                  rows=rows, groups=groups, **flags)
                 read = rings.live_rung(-(-rows // max(active, 1)), tile.block_m) if live else tile.block_m
                 operand_bytes = depth * active * (read * itemsizes[0] + width * itemsizes[1])
                 # A decode step's partials hold its rows, a TMA descriptor's whole 8s of them.
