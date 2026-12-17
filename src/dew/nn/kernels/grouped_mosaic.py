@@ -1653,6 +1653,10 @@ class MosaicGmm(_Mosaic):
         return read_out(family, (config.share, pricing.tile_columns(config, family)), stored,
                         quantized.forms_of(hooks.out_forms, stored), config.staging, hooks.after()).columns
 
+    def _scale_steps(self, ba) -> int | None:
+        """Its walk's steps where each is scaled (`allocations.gmm_allocations`' `scale_steps`): none."""
+        del ba
+
     def _allocations(self, ba, config: tiling.Tiles, family: mosaic.Family) -> allocations.Allocations:
         from .templates.gemm import allocations, quantized
 
@@ -1666,7 +1670,7 @@ class MosaicGmm(_Mosaic):
             epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())),
             dtypes=stored, forms=quantized.forms_of(hooks.out_forms, stored),
             read=self._read(ba, config, family), paired=ba.arguments.get('paired') is not None,
-            step_scaled=self.STEP_SCALED,
+            scale_steps=self._scale_steps(ba),
             block_scaled=self.BLOCK_SCALED, gathered=ba.arguments.get('gather') is not None,
             interpret=bool(ba.arguments['interpret']), joined=ba.arguments.get('joined') is not None,
             whole=self._whole(ba, config, family), parts=self._parts(ba, config, family), ranges=hooks.ranges)

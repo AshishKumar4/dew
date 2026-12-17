@@ -558,10 +558,10 @@ def _row_partials(rows: int = 4096, depth: int = 2048, width: int = 4096):
                      jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
 
 
-def _blockwise_scaled():
+def _blockwise_scaled(depth: int = 7168):
     """DeepSeek-V3's blockwise FP8 routed product (`gemm.blockwise_fp8_product`: fp32 scales of 1 x 128
-    activation tiles and 128 x 128 weight blocks) of 8192 rows of 7168 into 2048 over eight experts."""
-    rows, depth, width, groups = 8192, 7168, 2048, 8
+    activation tiles and 128 x 128 weight blocks) of 8192 rows of `depth` into 2048 over eight experts."""
+    rows, width, groups = 8192, 2048, 8
 
     def product(x, w, row_scales, column_scales):
         with generation.chosen(blockwise_fp8="mosaic"):
@@ -606,6 +606,7 @@ COMPILED = {
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
     "blockwise fp8 scaled windows, B300": ("sm103", _blockwise_scaled),
+    "blockwise fp8 scaled windows, a prime count, B300": ("sm103", lambda: _blockwise_scaled(17 * 128)),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
@@ -619,8 +620,9 @@ by its gates' product's epilogue, each stream a run of one side, at its derived 
 product's rows' partial sums stored a block a row of a transposed buffer (`quantized.BlockRows`); a
 mixture's down projection's input gradient through its gated pullback's two sides, staged a chunk at a time
 (row 16796); DeepSeek-V3's blockwise FP8 product, each window's partial scaled by its fp32 scales as its
-epilogue promotes it, which loads them itself (row 17541), and an FP8 product summed exactly a window at a
-time on tcgen05's rings (a pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
+epilogue promotes it, which loads them itself as its plan does (row 17541; at seventeen windows too, its
+last load the rest), and an FP8 product summed exactly a window at a time on tcgen05's rings (a pair's
+product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
 @COMPILES_ON_CPU

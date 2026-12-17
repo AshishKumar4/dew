@@ -1,8 +1,9 @@
 """A step-scaled walk's scales (`mosaic_gpu.gmm`'s and `tgmm`'s `step_scales`: DeepSeek-V3's blockwise FP8,
 row 4518): their streams, their layout as a walk reads them, whether a tile takes them, and a step's exact
 partial scaled by them (`scaled_step`); on a family whose persist promotes each window, its epilogue's own
-loads of them and its scaling of each window (`persisted`, row 17541)."""
+loads of them (`ScaleLoads`, `loads_of`) and its scaling of each window (`persisted`, row 17541)."""
 
+import dataclasses
 import functools
 from collections.abc import Callable
 
@@ -14,6 +15,7 @@ from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew.nn.kernels.templates import mosaic, swizzling
 from dew.nn.kernels.templates.gemm import rows_extended, rows_padded
+from dew.nn.kernels.templates.gemm.pricing import step_seconds, tile_columns
 from dew.nn.kernels.templates.gemm.row_tiles import TMA_ROWS
 from dew.nn.kernels.templates.gemm.tiling import Tiles
 from dew.nn.kernels.templates.product import SCALE_DEPTH
@@ -29,12 +31,6 @@ def blocks(block_m: int, block_n: int) -> dict:
 SWIZZLES = {'row_scales': swizzling.UNSWIZZLED, 'column_scales': swizzling.UNSWIZZLED}
 """The scale streams' swizzles (`blocks`): rows of fp32 a step, read a row at a time."""
 
-SCALE_WINDOWS = 8
-"""The most windows' scales an epilogue loads at once (`persisted`): a B200's tensor cores run a 128-deep
-window's products in a fraction of a load's latency, so each load holds several windows' and the next is in
-flight while the epilogue scales the windows of the one before."""
-
-
 def windowed(family: mosaic.Family) -> bool:
     """Whether a step-scaled launch's epilogue loads and applies its scales (`persisted`): on a family whose
     persist promotes each exactly summed window itself (`mosaic.Family.sums_in_persist`, tcgen05's), no step
@@ -43,14 +39,56 @@ def windowed(family: mosaic.Family) -> bool:
     return family.sums_in_persist
 
 
-def window_buffers(family: mosaic.Family, tiles: Tiles, columns: int) -> list:
-    """A windowed launch's (`windowed`) epilogue buffers of its scales: each consumer's two loads of
-    `SCALE_WINDOWS` steps' rows of its rows' scales and of its tile's `columns`' (`blocks`' rows), unswizzled,
-    and each load's completions, each consumer's two of each."""
+@dataclasses.dataclass(frozen=True)
+class ScaleLoads:
+    """A windowed launch's (`windowed`) loads of its scales, the one plan its allocations stage
+    (`window_buffers`) and its epilogue issues (`persisted`): a tile's `steps` windows, `windows` a load, its
+    last load the rest (`last`), into `slots` buffers by turns."""
+
+    steps: int
+    windows: int
+
+    @property
+    def loads(self) -> int:
+        """The loads a tile's windows take."""
+        return -(-self.steps // self.windows)
+
+    @property
+    def last(self) -> int:
+        """The windows its last load holds: `windows`, or the fewer its steps leave."""
+        return self.steps - (self.loads - 1) * self.windows
+
+    @property
+    def slots(self) -> int:
+        """Its buffers: two, the next load in flight beside the one its epilogue reads; one where a single
+        load holds every window."""
+        return min(2, self.loads)
+
+
+def loads_of(tiles: Tiles, family: mosaic.Family, steps: int, target) -> ScaleLoads:
+    """A windowed launch's scale loads (`ScaleLoads`) at `tiles` over `steps` windows on `target`: the fewest
+    windows a load whose copy (a consumer's rows' and its tile's columns' fp32 scales a window, at the
+    target's measured fixed seconds and seconds a byte, `copy_latency`) lands within the products of as many
+    windows (`pricing.step_seconds`, FP8's), which the load before it holds, so the epilogue never waits on a
+    load issued at its previous load's first window; every window in one load where a window's products take
+    no longer than its own scales' copy, none of a load's latency covered by more of them; a window a load
+    where the target measures no copy. No more windows than `steps`; its buffers are counted as the launch's
+    shared memory beside its rings (`allocations.gmm_allocations`), the ring the plan leaves its depth."""
+    fixed, per_byte = target.copy_latency or (0.0, 0.0)
+    window = step_seconds(tiles, target, (1, 1), issued=jnp.float8_e4m3fn)
+    slack = (window or 0.0) - 4 * (tiles.share + tile_columns(tiles, family)) * per_byte
+    covering = 1 if not fixed else steps if slack <= 0 else -(-fixed // slack)
+    return ScaleLoads(steps, max(1, min(steps, int(covering))))
+
+
+def window_buffers(family: mosaic.Family, tiles: Tiles, columns: int, loads: ScaleLoads) -> list:
+    """A windowed launch's (`windowed`) epilogue buffers of its scales as `loads` plans them: each consumer's
+    `slots` loads of `windows` steps' rows of its rows' scales and of its tile's `columns`' (`blocks`' rows),
+    unswizzled, and each load's completions, each consumer's `slots` of each."""
     shapes = ((tiles.share,), (columns,))
-    return [*(family.staged_memory((tiles.warpgroups, 2, SCALE_WINDOWS, *shape), jnp.float32,
+    return [*(family.staged_memory((tiles.warpgroups, loads.slots, loads.windows, *shape), jnp.float32,
                                    swizzling.UNSWIZZLED) for shape in shapes),
-            *(family.load_barriers(2 * tiles.warpgroups) for _ in shapes)]
+            *(family.load_barriers(loads.slots * tiles.warpgroups) for _ in shapes)]
 
 
 def walked(step_scales: tuple | None, n: int, block_n: int, extent: int) -> tuple:
@@ -137,40 +175,47 @@ def _times(rows: jax.Array, columns: Callable) -> Callable:
     return lambda start, count, partial: scaled_partial(partial, rows[:, None], columns(start, count))
 
 
-def persisted(family: mosaic.Family, buffers: list, gmems: tuple, *, tiles: Tiles, steps: int,
+def persisted(family: mosaic.Family, buffers: list, gmems: tuple, loads: ScaleLoads | None, *, tiles: Tiles,
               per: int, interpret: bool) -> dict:
     """A windowed `gmm` launch's persist argument (`windowed`; `mosaic_sm100.Tcgen05Rings.persist`'s
-    `scaled`), none where its `buffers` (`window_buffers`) are none: each tile's windows, a window a 128-deep
-    step, each scaled as `scaled_step` scales a step (`_times`) by its step's rows' and columns' scales of the
-    tile (`gmems` as `walked` leaves them; a tile its group, first row and column tile first, as
-    `mosaic_gpu._gmm_scheduled` gives it). Its epilogue loads them a load of `SCALE_WINDOWS`' greatest divisor
-    of its `steps` at a time, no load past the scales' last step, into its two buffers by turns: a tile's
-    first as the epilogue starts it, then at each load's first window the next into the other buffer, once
-    every thread is past its reads of that buffer's last (`mosaic.synced`), and its own awaited."""
-    if not buffers:
+    `scaled`), none where it plans no `loads` (`loads_of`, the plan its `buffers` hold: `window_buffers`):
+    each tile's windows, a window a 128-deep step, each scaled as `scaled_step` scales a step (`_times`) by
+    its step's rows' and columns' scales of the tile (`gmems` as `walked` leaves them; a tile its group,
+    first row and column tile first, as `mosaic_gpu._gmm_scheduled` gives it). Its epilogue loads them
+    `loads.windows` at a time, its last load the rest, into its buffers by turns: a tile's first as the
+    epilogue starts it, then at each load's first window the next into the other buffer, once every thread
+    is past its reads of that buffer's last (`mosaic.synced`), and its own awaited."""
+    if loads is None:
         return {}
     rows_smem, columns_smem, rows_barriers, columns_barriers = buffers
     row_scales, column_scales = gmems
-    each = max(count for count in range(1, SCALE_WINDOWS + 1) if steps % count == 0)
+    each = loads.windows
 
     def scaled(index, tile, windows):
+        del windows  # a tile walks every step, its windows `loads.steps`
         group, row_start, column_tile = tile[:3]
         block, offset = column_block(column_tile, tiles.block_n, per)
         rows = row_scales.at[:, pl.ds(row_start + tiles.share_row(index), tiles.share)]
         columns = column_scales.at[group.matrix, :, pl.ds(block * tiles.block_n, tiles.block_n)]
-        loads = windows // each
 
         def held(load):
             # The barriers' and the buffers' slot of a load, by turns.
-            slot = lax.rem(load, 2)
-            return 2 * index + slot, rows_smem.at[index, slot], columns_smem.at[index, slot]
+            slot = lax.rem(load, loads.slots)
+            return loads.slots * index + slot, rows_smem.at[index, slot], columns_smem.at[index, slot]
+
+        def copies(load, count):
+            barrier, rows_held, columns_held = held(load)
+            span, rows_of = pl.ds(load * each, count), pl.ds(0, count)
+            return [(rows.at[span], rows_held.at[rows_of], rows_barriers.at[barrier]),
+                    (columns.at[span], columns_held.at[rows_of], columns_barriers.at[barrier])]
 
         def loaded(load, issued):
-            barrier, rows_held, columns_held = held(load)
-            span, rows_of = pl.ds(load * each, each), pl.ds(0, each)
-            family.loading([(rows.at[span], rows_held.at[rows_of], rows_barriers.at[barrier]),
-                            (columns.at[span], columns_held.at[rows_of], columns_barriers.at[barrier])],
-                           issued=issued)
+            if loads.last == each:
+                family.loading(copies(load, each), issued=issued)
+                return
+            # A load of `each` windows, or the last's rest: each its own copies' extent.
+            family.loading(copies(load, each), issued=issued & (load + 1 < loads.loads))
+            family.loading(copies(load, loads.last), issued=issued & (load + 1 == loads.loads))
 
         mosaic.synced(interpret)
         loaded(0, issued=True)
@@ -180,8 +225,9 @@ def persisted(family: mosaic.Family, buffers: list, gmems: tuple, *, tiles: Tile
 
             @pl.when(row == 0)
             def _():
-                mosaic.synced(interpret)
-                loaded(load + 1, issued=load + 1 < loads)
+                if loads.loads > 1:
+                    mosaic.synced(interpret)
+                    loaded(load + 1, issued=load + 1 < loads.loads)
                 barrier, _, _ = held(load)
                 plgpu.barrier_wait(rows_barriers.at[barrier])
                 plgpu.barrier_wait(columns_barriers.at[barrier])

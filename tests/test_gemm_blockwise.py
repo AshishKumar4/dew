@@ -60,18 +60,20 @@ GH200 timed the template's walk at, as a model's call takes it unnamed (`gemm.BL
 
 
 @INTERPRETS
+@pytest.mark.parametrize("steps", [1, 17], ids=["one window", "a prime count of windows"])
 @pytest.mark.parametrize("per", [1, 128], ids=["column scales", "weight blocks"])
-def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per):
+def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promotes_it(per, steps):
     """Row 17541: `gemm.blockwise_fp8_product` interpreted as a B200's runs the template's step-scaled walk on
     tcgen05 (`MosaicStepScaledGmm`): each 128-deep window's partial scaled by its rows' and columns' fp32
-    scales as the epilogue promotes it, the epilogue loading them a few windows at a time
-    (`step_scales.persisted`: twenty windows, four loads), a scale a column or a weight block's; three
-    groups, one empty. Values powers of two over three binades and scales three times a power of two, so
-    every partial, scaling and sum is exact: bitwise XLA's arm (`xla_products.step_scaled`)."""
+    scales as the epilogue promotes it, the epilogue loading them as its plan does (`step_scales.loads_of`,
+    `persisted`): one window, one load into one buffer; seventeen, loads of a few into two buffers by turns,
+    the last the rest. A scale a column or a weight block's; three groups, one empty. Values powers of two
+    over three binades and scales three times a power of two, so every partial, scaling and sum is exact:
+    bitwise XLA's arm (`xla_products.step_scaled`)."""
     from dew.nn.kernels import tuning
 
     rng = np.random.default_rng(17541)
-    rows, depth, width, steps = 384, 2560, 256, 20
+    rows, depth, width = 384, steps * 128, 256
     sizes = jnp.asarray([128, 0, 256], jnp.int32)
 
     def codes(shape):
@@ -97,6 +99,32 @@ def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promot
     assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
     assert xla_routes == {(generation.Choice.BLOCKWISE_FP8, "xla")}, xla_routes
     np.testing.assert_array_equal(native, portable)
+
+
+@pytest.mark.parametrize("target", ["sm100", "sm103"])
+def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(target):
+    """Row 17541: a windowed launch's plan of its epilogue's scale loads (`step_scales.loads_of`) at a 128 x
+    128 tcgen05 tile on a B200 and a B300, over one window, a prime count and DeepSeek-V3's 56: a load's
+    copy, at the part's measured latency (`copy_latency`), lands within as many windows' products (the windows
+    of the load before it), the fewest that do, no more than the walk's; one window, one load and buffer."""
+    from dew.nn.kernels.templates.gemm import pricing, step_scales
+
+    tile = tiling.Tiles(128, 128, 128, 4, 1, family="tcgen05")
+    found = generation.gpu_target(target)
+    family = pricing.family_of(tile, jnp.float8_e4m3fn, found)
+    fixed, per_byte = found.copy_latency
+    window = pricing.step_seconds(tile, found, (1, 1), issued=jnp.float8_e4m3fn)
+
+    def lands(windows: int) -> bool:
+        copy = fixed + windows * 4 * (tile.share + pricing.tile_columns(tile, family)) * per_byte
+        return copy <= windows * window
+
+    for steps in (1, 17, 56):
+        plan = step_scales.loads_of(tile, family, steps, found)
+        assert 1 <= plan.windows <= steps and (plan.loads - 1) * plan.windows + plan.last == steps, plan
+        assert plan.windows == steps or lands(plan.windows), plan
+        assert plan.windows == 1 or not lands(plan.windows - 1), plan
+    assert step_scales.loads_of(tile, family, 1, found).slots == 1
 
 
 def a_receipt_cells_blockwise_product_holds_check_1_unnamed(name: str) -> None:

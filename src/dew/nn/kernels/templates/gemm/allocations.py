@@ -11,6 +11,7 @@ import jax
 from jax import numpy as jnp
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
+from dew.nn.kernels import generation
 from dew.nn.kernels.templates import axes, mosaic, mosaic_sm90, mosaic_sm100, resources, stores, swizzling
 from dew.nn.kernels.templates.gemm import packed as packing, quantized, step_scales as scales_of
 from dew.nn.kernels.templates.gemm.pricing import tile_columns
@@ -85,6 +86,10 @@ class Allocations:
     """Whether its walk carries its sums as values (an exactly summed walk's running sums,
     `mosaic_gpu._summed`), which a core holding its values in scratch memory holds beside each step's
     product, not in place."""
+    scale_loads: scales_of.ScaleLoads | None = None
+    """A windowed step-scaled launch's loads of its scales (`step_scales.loads_of`), which its staged
+    buffers hold (`window_buffers`) and its epilogue issues (`step_scales.persisted`); None where it loads
+    none."""
     whole: bool = False
     """Whether every store its launch makes is a whole tile from its window's first row (`Family.persist`'s
     and `output_staging`'s `whole`), as its tiling decides it (`stores_whole`): its planner's scope and its
@@ -163,7 +168,7 @@ def typed(dtype) -> jax.ShapeDtypeStruct:
 def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, transpose_rhs: bool,
                     prologue_axes: tuple, prologue_dtypes: tuple, epilogue_axes: tuple,
                     epilogue_dtypes: tuple, dtypes: tuple, paired: bool = False,
-                    transpose_lhs: bool = False, packed: bool = False, step_scaled: bool = False,
+                    transpose_lhs: bool = False, packed: bool = False, scale_steps: int | None = None,
                     block_scaled: bool = False, interpret: bool = False, gathered: bool = False,
                     packed_rows: bool = False, joined: bool = False,
                     packed_format: str | None = None, forms: tuple = (), products: int | None = None,
@@ -187,8 +192,10 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     `read`, the columns its epilogue reads out at a time (`hooks.read_out`), which its side tiles' staging
     follows where its family loads them as it finishes (`side_columns`). `formed`, an fp32 product's bf16
     parts (`mosaic_gpu.formed_count`): its rows staged fp32, `rhs_dtype` its matrix's parts', a stream each
-    (`formed_streams`). `step_scaled`, a step's rows' and columns' scales streamed beside its rings, or
-    staged for its epilogue where it scales each window (`step_scales.windowed`, `window_buffers`)."""
+    (`formed_streams`). `scale_steps`, a step-scaled walk's steps: a step's rows' and columns' scales
+    streamed beside its rings, or loaded by its epilogue where it scales each window (`step_scales.windowed`),
+    as its plan of those loads (`step_scales.loads_of` on the target, `scale_loads`) stages them
+    (`window_buffers`)."""
     block_m, block_n, block_k = tiles.block_m, tiles.block_n, tiles.block_k
     # A consumer's accumulators: its share of the rows by the tile's columns, a pair's both where its products
     # span it (`tile_columns`); each stream's slot a multiprocessor's block.
@@ -197,7 +204,9 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
     extent = {'rows': block_m, 'depth': block_k}
     rhs_block = (block_n, block_k) if transpose_rhs else (block_k, block_n)
     lhs_block = (block_k, block_m) if transpose_lhs else (block_m, block_k)
-    windowed = step_scaled and scales_of.windowed(family)
+    step_scaled = scale_steps is not None
+    loads = (scales_of.loads_of(tiles, family, scale_steps, generation.gpu_target())
+             if step_scaled and scales_of.windowed(family) else None)
 
     def words(across: int) -> dict:
         if packed_format is not None:
@@ -216,7 +225,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
               **({'paired': (rhs_block, rhs_dtype)} if paired else {}),
               **dict.fromkeys(formed_streams(formed), (rhs_block, rhs_dtype)),
               **({JOINED: (lhs_block, dtype)} if joined else {}),
-              **(scales_of.blocks(block_m, block_n) if step_scaled and not windowed else {}),
+              **(scales_of.blocks(block_m, block_n) if step_scaled and loads is None else {}),
               # A block-scaled product's rows' and matrix's scales, a step's tiles of each (`gmm`'s
               # `mx_scales`), four scales a tile's row (`product.block_format`): the matrix's for every column
               # its accumulators hold (a CTA pair's both, `mosaic_sm100.PairedScaleRing`).
@@ -245,7 +254,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
         blocks = {**blocks, 'matrix': ((block_k, parts[0]), rhs_dtype),
                   MATRIX_TAIL: ((block_k, parts[1]), rhs_dtype)}
         accumulators = tuple(((part[0], width), jnp.float32) for width in parts)
-    windows = scales_of.window_buffers(family, tiles, block_n) if windowed else []
+    windows = [] if loads is None else scales_of.window_buffers(family, tiles, block_n, loads)
     return Allocations(blocks, (sides['side_smems'], sides['side_barriers'], held['fixed_smems'],
                                 held['fixed_barriers'], decoded, windows),
                        quantized.outputs(part, dtypes, forms, family.sliced_columns), accumulators,
@@ -254,7 +263,7 @@ def gmm_allocations(tiles: "Tiles", family: mosaic.Family, *, dtype, rhs_dtype, 
                        () if interpret else gathered_streams(gathered, ranges),
                        copied=tuple(((block_m, block_k), dtype)
                                     for name in ('rows', JOINED) if name in blocks), whole=whole,
-                       exchanged=True, parts=parts)
+                       exchanged=True, parts=parts, scale_loads=loads)
 
 
 def _scale_tiles(block_m: int, block_n: int, block_k: int, dtype) -> dict:

@@ -294,6 +294,9 @@ class MosaicStepScaledGmm(_ScaledGmm):
         within = SCALE_DEPTH % config.block_n == 0
         return config.splits == 1 and not config.swapped and within and super().candidate(ba, config, target)
 
+    def _scale_steps(self, ba) -> int:
+        return ba.arguments['scales'][0].shape[0]
+
     def _tail_plan(self, ba, ran, config: tiling.Tiles, target):
         # An epilogue that scales its windows walks each tile's steps from its first: no tail parts them.
         return None if self._windowed(ran, config, target) else super()._tail_plan(ba, ran, config, target)
