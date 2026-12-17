@@ -65,11 +65,11 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
         at = call_starts(documents, slots, starts)
         starts = starts.at[jnp.arange(rows)[:, None], jnp.where(slots >= 0, slots, capacity)].set(
             at, mode='drop')
-        return *cached_windows(spec, blocks, firsts, keys, slots, at), starts, at
+        return *cached_windows(spec, blocks, firsts, keys, slots, at, turn, module), starts, at
 
     def stepped(module, blocks, firsts, keys, documents, place, start, query):
         start = jnp.where(place >= 0, start, 0)
-        kept, count = decode_slots(spec, query, blocks, firsts, start, place, turn, module)
+        kept, count = decode_slots(spec, query, blocks, firsts, start, place, module)
         own = jnp.take_along_axis(documents, jnp.maximum(place, 0)[:, None], axis=1)
         visible = (jnp.arange(capacity)[None] <= place[:, None]) & (documents == own)
         return kept, count, qsa_selection(spec, query, keys, visible[:, None], turn, module)[:, 0]
@@ -202,11 +202,12 @@ def _negated(next_fun, args, kwargs, context):
 def test_a_qsa_decode_step_whose_caller_reads_or_replaces_its_norm_leaves_its_cache_as_a_plain_step(caller):
     """A decoder of one QSA layer (its cache what its inputs write, none of its outputs), its cached steps'
     caller capturing its indexer's norm (`capture_intermediates`) or replacing what it returns
-    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, their means as
-    the cache keeps them (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks
-    them by the replaced norm alone. Either way the cache keeps the windows' means, which no norm reads, so a
-    step after them, no longer observed or replaced, computes what a step of a run never observed or
-    replaced does, bit for bit."""
+    (`nn.intercept_methods`, negated): an observed step normalizes the cache's windows once, from their raw
+    keys (`[2, 16, 16]`), and no window its key closes (`[2, 1, 16]`); a replaced one ranks them by the
+    replaced norm alone. Either way the cache keeps its windows as the norm's arithmetic forms them
+    (`QSAIndexer.canonical`), which no observed or replaced call of the norm reaches, so a step after them,
+    no longer observed or replaced, computes what a step of a run never observed or replaced does, bit for
+    bit."""
     capacity = 32
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=capacity, dtype="float32",
                     num_layers=1)
@@ -330,8 +331,8 @@ def test_a_qsa_decode_steps_window_writes_and_kept_keys_each_read_a_shards_own_r
 
     def step(module, blocks, firsts, starts, keys, documents, slots, query):
         at = call_starts(documents, slots, starts)
-        blocks, firsts = cached_windows(spec, blocks, firsts, keys, slots, at)
-        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], turn, module)
+        blocks, firsts = cached_windows(spec, blocks, firsts, keys, slots, at, turn, module)
+        return decode_slots(spec, query, blocks, firsts, at[:, 0], slots[:, 0], module)
 
     variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros((1, 1, 8), jnp.bfloat16),
                                                     method=lambda module, x: module.pooled(module(x)[1])))

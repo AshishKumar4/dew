@@ -100,7 +100,16 @@ from dew.nn.ngpt import NGPT, gain
 from dew.nn.norms import RMSNorm
 from dew.nn.precision import at_least_fp32, float32_dot_general, l2norm, rounded_to, scaled
 from dew.nn.protocols import ProjectionGroup
-from dew.nn.qsa import QSA, QSAIndexer, cached_windows, call_starts, decode_slots, qsa_bits, qsa_selection
+from dew.nn.qsa import (
+    QSA,
+    QSAIndexer,
+    cached_windows,
+    call_starts,
+    decode_slots,
+    qsa_bits,
+    qsa_selection,
+    traced_windows,
+)
 from dew.nn.residuals import QKV_RESIDUALS, Residual
 from dew.nn.rope import LongRopeScaling, axis_halves, axis_tables, rotary_freqs, rotate, rotation_prologue
 from dew.nn.sharding import HEADS, KV_HEADS, LogicalAxes, constrain, declared
@@ -375,7 +384,7 @@ class _Masking(NamedTuple):
 
 INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
 INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS = "index_windows", "index_firsts", "index_starts"
-"""A QSA cache's window means and their first slots (`dew.nn.qsa.cached_windows`), and each slot's document's
+"""A QSA cache's window keys and their first slots (`dew.nn.qsa.cached_windows`), and each slot's document's
 first slot (`dew.nn.qsa.call_starts`)."""
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
@@ -1389,12 +1398,13 @@ class CausalSelfAttention(nn.Module):
                   key_input: jax.Array | None = None, gathers: bool = False) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
         A cache keeps raw keys and their rotary places and selects among its visible slots, and where a query
-        may discard a window, each slot's document's first slot (`call_starts`) and each window's raw keys'
-        mean as its document's keys close it (`cached_windows`), whatever the call sees or observes: a decode
-        step whose attention reads its keys alone (`gathers`) norms, turns and scores those, the norm its
-        own (observed or replaced as the call's caller asks), and reads its kept keys' slots (`_gathered`),
-        no pass over the cache's capacity. Its indexer's keys read the input its layer's keys do
-        (`key_input`, their site's where they read one of their own: `input_sites`), its queries `x`.
+        may discard a window, each slot's document's first slot (`call_starts`) and each window's key as its
+        document's keys close it (`cached_windows`, normed by the norm's arithmetic alone), whatever the call
+        sees or observes: a decode step whose attention reads its keys alone (`gathers`) scores those and
+        reads its kept keys' slots (`_gathered`), no pass over the cache's capacity; one observing or
+        replacing the indexer's norm scores its own windows, from their raw keys (`traced_windows`). Its
+        indexer's keys read the input its layer's keys do (`key_input`, their site's where they read one of
+        their own: `input_sites`), its queries `x`.
         """
         B, S = x.shape[:2]
         query, raw = self.indexer(x, key_input)
@@ -1442,9 +1452,13 @@ class CausalSelfAttention(nn.Module):
         if INDEX_WINDOWS in held:
             # The cache keeps the windows its keys' documents close, whatever this call sees or observes.
             starts = self._starts_written(held, append)
-            windows = self._windows_closed(held, keys, append.positions, starts)
+            windows, firsts = self._windows_closed(held, keys, append.positions, starts, turn)
             if gathers and S == 1 and masking.mask is masking.cursor:
-                return self._gathered(masking, query, *windows, starts[:, 0], append, turn)
+                # A call observing or replacing the indexer's norm scores its own windows, from their raw
+                # keys (`traced_windows`); every other step the cache's (`cached_windows`).
+                if traced:
+                    windows = traced_windows(self.qsa, keys, firsts, turn, self.indexer)
+                return self._gathered(masking, query, windows, firsts, starts[:, 0], append)
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
@@ -1472,26 +1486,26 @@ class CausalSelfAttention(nn.Module):
         kept(held[INDEX_STARTS], written, INDEX_STARTS)
         return starts
 
-    def _windows_closed(self, held, keys, slots, starts) -> tuple[jax.Array, jax.Array]:
-        """The cache's window means and first slots with each window the call's keys at `slots` close written
-        (`cached_windows`, their documents' first slots `starts`)."""
+    def _windows_closed(self, held, keys, slots, starts, turn) -> tuple[jax.Array, jax.Array]:
+        """The cache's window keys and first slots with each window the call's keys at `slots` close written
+        (`cached_windows`, their documents' first slots `starts`, turned by `turn`)."""
         assert self.qsa is not None
         windows, firsts = cached_windows(self.qsa, held[INDEX_WINDOWS].value, held[INDEX_FIRSTS].value, keys,
-                                         slots, starts)
+                                         slots, starts, turn, self.indexer)
         kept(held[INDEX_WINDOWS], windows, INDEX_WINDOWS)
         kept(held[INDEX_FIRSTS], firsts, INDEX_FIRSTS)
         return windows, firsts
 
-    def _gathered(self, masking: _Masking, query, windows, firsts, start, append, turn) -> _Masking:
-        """A decode step's attention over its kept keys alone (`decode_slots`, the cache's windows normed and
-        turned by `turn` as this call's indexer norms them): its cache's keys and values at their slots,
-        their count its reads (`_attended`), the decode route's over them (Mosaic GPU's FlashDecode split
-        where it runs), so neither its selection nor its attention passes over the cache's capacity."""
+    def _gathered(self, masking: _Masking, query, windows, firsts, start, append) -> _Masking:
+        """A decode step's attention over its kept keys alone (`decode_slots` over the windows `windows`
+        from `firsts`): its cache's keys and values at their slots, their count its reads (`_attended`), the
+        decode route's over them (Mosaic GPU's FlashDecode split where it runs), so neither its selection nor
+        its attention passes over the cache's capacity."""
         assert self.qsa is not None
         place = append.positions[:, 0]
         # A padding row (its slot -1) keeps nothing past its slot 0.
         start = jnp.where(place >= 0, start, 0)
-        slots, count = decode_slots(self.qsa, query, windows, firsts, start, place, turn, self.indexer)
+        slots, count = decode_slots(self.qsa, query, windows, firsts, start, place, self.indexer)
 
         def read(cache):
             return jnp.take_along_axis(cache, slots[:, :, None, None], axis=1)

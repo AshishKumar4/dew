@@ -1517,9 +1517,10 @@ class CausalTransformer(LinearProducts):
                   whole_blocks: bool = False, progress: Progress | None = None):
         """What the stack reads of a call (`hidden_and_mtp_inputs`, `refined`): its input `x`, the layers' own
         inputs and the attention's metadata, each built from the call's inputs as the forward builds them."""
-        if decode and coordinates is not None and coordinates.max_segments > 1:
-            # A cache keeps a packed row's real tokens alone (`real_slots`): its padding writes no key and
-            # moves no recurrent state, its documents' starts counted over its real tokens.
+        if decode and coordinates is not None and coordinates.segments is not None:
+            # A cache keeps a laid-out row's real tokens alone (`real_slots`), however many documents its
+            # bound states (a chunk of one document padded by segment 0 among them): its padding writes no
+            # key and moves no recurrent state, its documents' starts counted over its real tokens.
             laid = {COORDINATES_FIELD: coordinates}
             coordinates = with_validity(laid, real_slots(laid, tokens.shape[:2]))[COORDINATES_FIELD]
         attention_metadata = call_metadata(
