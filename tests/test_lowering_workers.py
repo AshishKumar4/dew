@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import kernel_compile as kc
 import numpy as np
 import pytest
-from generation_support import COMPILES_ON_CPU
+from generation_support import COMPILES_FOR_TPU, COMPILES_ON_CPU
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
@@ -226,8 +226,7 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
     as a kernel's context states it (`options.price_context`'s `provenance`, `kernel_context`'s), two as a
     program's price does, whose XLA compile tunes on an attached GPU alone. A kernel's context stated where
     each device ran, so a parent on its own GPUs named every kernel its workers lowered apart from theirs,
-    and lowered each again. A map staged on a TPU's abstract mesh is rebuilt over compile-only TPUs of its
-    generation."""
+    and lowered each again."""
     from dew.nn.kernels import options
 
     parent = kc._device("sm90")
@@ -237,16 +236,23 @@ def test_a_kernels_context_states_a_parents_attached_gpus_as_the_compile_only_on
                                      devices=np.vectorize(_Attached, otypes=[object])(parent.devices))
     assert options._price_mesh(attached, provenance=False) == options._price_mesh(rebuilt, provenance=False)
     assert options._price_mesh(attached) != options._price_mesh(rebuilt)
-    # A map staged on a TPU's abstract mesh is certified over its generation's compile-only TPUs (row 17416:
-    # a CUDA target was asked for a v5e's compile facts).
-    from jax.experimental import topologies
 
-    tpu = topologies.get_topology_desc(kc.TPU_TOPOLOGIES["v5e"], "tpu").devices[0]
+
+@COMPILES_FOR_TPU
+@pytest.mark.usefixtures("libtpu_shared")
+@pytest.mark.parametrize(("chip", "widths"), [("v5e", (2, 16)), ("v5p", (8, 16))])
+def test_a_map_certified_on_a_tpu_is_placed_over_compile_only_tpus_of_a_topology_holding_it(chip, widths):
+    """A map staged on a TPU's abstract mesh, certified on a TPU of its generation, is placed over
+    compile-only TPUs of the smallest topology of the generation holding it (`generation.tpu_topology`), wider
+    than the generation's catalog topology among them: a v5e's sixteen over v5e:4x4's chips (row 17416: a CUDA
+    target was asked for a v5e's compile facts)."""
+    tpu = generation.compile_only_tpus(kc.TPU_TOPOLOGIES[chip])[0]
     manual = jax.sharding.AxisType.Manual
-    held = jax.sharding.AbstractMesh((2,), ("x",), axis_types=(manual,))
-    mapped = lowering_workers.Placement.mapped(tpu, held, checked=False).mesh()
-    assert mapped.shape == {"x": 2} and {device.device_kind for device in mapped.devices.flat} == {
-        tpu.device_kind}
+    for width in widths:
+        held = jax.sharding.AbstractMesh((width,), ("x",), axis_types=(manual,))
+        mapped = lowering_workers.Placement.mapped(tpu, held, checked=False).mesh()
+        assert mapped.shape == {"x": width}, (chip, width)
+        assert {device.device_kind for device in mapped.devices.flat} == {tpu.device_kind}
 
 
 _PRICED_AFTER = """

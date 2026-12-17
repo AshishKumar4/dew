@@ -877,7 +877,7 @@ def _topology_trainer(topology: str, checkpoints=None):
     from dew.nn.backbones import CausalTransformer
     from dew.objectives.lm import LMObjective
     from dew.training import Layout, MeshSpec, Trainer
-    from dew.training.ahead import compile_only_tpus
+    from dew.nn.kernels.generation import compile_only_tpus
 
     devices = compile_only_tpus(topology)
     model = CausalTransformer(vocab_size=256, num_layers=2, num_heads=4, emb_features=128, mlp_features=256,
