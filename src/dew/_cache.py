@@ -541,6 +541,11 @@ Pallas before Dew placed its states before Dew's contexts and a lowering worker 
 every kernel a worker lowered was named apart from its parent's and lowered again."""
 
 
+CONTEXT_LABEL = "dew context "
+"""The label of a context of Dew's, before its place among them (`_registered`): a name every process
+states alike, Dew's contexts registered in its modules' order."""
+
+
 def _context(default_value=None, *, priced: bool = True):
     """A context of Dew's that JAX keys its trace and compile caches on (`jax.make_user_context`), each one
     registered (`_registered`)."""
@@ -560,7 +565,7 @@ def _registered(context, *, priced: bool) -> None:
     with context(marker):
         states = jax_config.trace_context()
     at = next(at for at, value in enumerate(states) if value is marker)
-    STATE_LABELS[at] = f"dew context {len(_CONTEXTS)}"
+    STATE_LABELS[at] = f"{CONTEXT_LABEL}{len(_CONTEXTS)}"
     _CONTEXTS.append(context)
     if not priced:
         UNPRICED_STATES.add(at)
@@ -818,11 +823,27 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
     those a trace records into (`RECORDING`), and every setting of JAX's that holds per thread, its matmul
     precision, x64, PRNG implementation and default device among them. Two threads under equal states trace
     one program alike; `carried` enters them again in another thread."""
+    return tuple((state, state.value) for _, state in _named_states())
+
+
+def _named_states() -> Iterator[tuple[str, Callable[..., contextlib.AbstractContextManager[None]]]]:
+    """`trace_states`' states, each by a name every process states alike: a context of Dew's by its place
+    among them (`_registered`'s label), a setting of JAX's by its own."""
     from jax._src import config
 
-    return (*((context, context.value) for context in _CONTEXTS if context not in RECORDING),
-            *((state, state.value) for name, state in config.config._value_holders.items()
-              if isinstance(state, config.State) and name not in UNCACHED))
+    yield from ((f"{CONTEXT_LABEL}{at}", context) for at, context in enumerate(_CONTEXTS)
+                if context not in RECORDING)
+    yield from ((name, state) for name, state in config.config._value_holders.items()
+                if isinstance(state, config.State) and name not in UNCACHED)
+
+
+def _named_state(name: str) -> Callable[..., contextlib.AbstractContextManager[None]]:
+    """The state `_named_states` names `name`."""
+    from jax._src import config
+
+    if name.startswith(CONTEXT_LABEL):
+        return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
+    return config.config._value_holders[name]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -831,9 +852,11 @@ class Carried:
     apart from JAX's contexts, also per thread: a value equal to another holding equal ones, entered again by
     calling it (a context manager) in another thread or in a later trace of the same program (a derivative's
     reverse, which JAX traces at transposition, outside the blocks its call stood in:
-    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`)."""
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`). Each state held by
+    its name (`_named_states`) beside its value: plain data a program's key states in every process alike
+    (`dew.algebra.terms.parameter_key`), no process's own object."""
 
-    states: tuple
+    states: tuple[tuple[str, object], ...]
     axes: tuple
 
     @contextlib.contextmanager
@@ -841,8 +864,8 @@ class Carried:
         from flax import linen as nn
 
         with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
-            for state, value in self.states:
-                stack.enter_context(state(value))
+            for name, value in self.states:
+                stack.enter_context(_named_state(name)(value))
             yield
 
 
@@ -852,7 +875,8 @@ def carried() -> Carried:
     traced here, under the same keys."""
     from flax import linen as nn
 
-    return Carried(trace_states(), tuple(nn.get_logical_axis_rules()))
+    return Carried(tuple((name, state.value) for name, state in _named_states()),
+                   tuple(nn.get_logical_axis_rules()))
 
 
 OUTSIDE_PRICING: set[contextvars.ContextVar] = set()

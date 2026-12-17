@@ -909,10 +909,12 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     its moving tangents (one walk, one adjoint walk in reverse), a bilinear map's itself in each operand
     (`bilinear_map`), each order again such maps. Each function runs under the trace context the map was
     called in (`_cache.carried`: a block's kernel choices, its numerics), which its transposition, its
-    lowering and a later order are traced outside."""
+    lowering and a later order are traced outside; within a launch's body (a decode in its prologue), under
+    the launch's own, no part of its program's key (a kernel names its body alike under any choices)."""
     import jax
 
     from dew import _cache
+    from dew.nn.kernels.templates import refusals
 
     # The output's type as `apply` traces it, its sharding included: a shape and dtype alone
     # (`jax.eval_shape`'s) drop an explicit axis's, and reverse mode would hand the pullback its cotangent
@@ -921,7 +923,8 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         traced, shapes = jax.make_jaxpr(apply, return_shape=True)(residuals, moving)
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
-    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, _cache.carried(), zero_cotangents,
+    carried = None if refusals.launch_tracing() else _cache.carried()
+    primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, zero_cotangents,
                                     traced_tangent, summed_first, residual_tangent)
     return primitive(residuals, moving)
 
@@ -1060,10 +1063,11 @@ def _linear_primitive() -> type:
         traced_tangent: bool
         summed_first: bool
         residual_tangent: Callable | None
-        carried: Callable
+        carried: Callable | None
         """`linear_map`'s two functions, its flags (`zero_cotangents`, `traced_tangent`, `summed_first`), its
         tangent in its residuals (`residual_tangent`) and the trace context it was called in (`carried`,
-        `_cache.Carried`, entered as each rule traces), `params` that `HiPrim` makes attributes."""
+        `_cache.Carried`, entered as each rule traces; None within a launch's body), `params` that `HiPrim`
+        makes attributes."""
 
         def __init__(self, apply, pullback, in_avals, out_aval, carried, zero_cotangents=False,
                      traced_tangent=False, summed_first=False, residual_tangent=None):
@@ -1073,9 +1077,13 @@ def _linear_primitive() -> type:
                            "residual_tangent": residual_tangent, "carried": carried}
             super().__init__()
 
+        def entered(self) -> contextlib.AbstractContextManager[None]:
+            """The trace context the map was called in (`carried`), entered; none within a launch's body."""
+            return contextlib.nullcontext() if self.carried is None else self.carried()
+
         def expand(self, *args):
             residuals, moving = args
-            with self.carried():
+            with self.entered():
                 return self.apply(residuals, moving)
 
         def transpose(self, out_ct, *maybe_accums):
@@ -1085,7 +1093,7 @@ def _linear_primitive() -> type:
             if _all_zero(out_ct):
                 return
             held = _provided(out_ct) if self.zero_cotangents else _instantiated(out_ct)
-            with self.carried():
+            with self.entered():
                 pulled = self.pullback(residuals, held)
             accums = jax.tree.leaves(moving, is_leaf=lambda leaf: isinstance(leaf, hijax.GradAccum))
             # Each cotangent summed to its accumulator's type, which JAX's own check reads, once, here: a
@@ -1096,7 +1104,7 @@ def _linear_primitive() -> type:
                     accum.accum(summed_to(value, accum.aval))
 
         def jvp(self, primals, tangents):
-            with self.carried():
+            with self.entered():
                 return self._tangent(primals, tangents)
 
         def _tangent(self, primals, tangents):
@@ -1129,7 +1137,7 @@ def _linear_primitive() -> type:
         def batch(self, axis_data, args, dims):
             # A linear map again, of `apply` and `pullback` mapped, so a batch transposes to the pullback,
             # called in the trace context this one was.
-            with self.carried():
+            with self.entered():
                 return self._batched(axis_data, args, dims)
 
         def _batched(self, axis_data, args, dims):
