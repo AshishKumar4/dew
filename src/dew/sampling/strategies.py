@@ -123,7 +123,7 @@ class Head(NamedTuple):
         """The head of a distribution all of whose mass is on `tokens` (an argmax's, a search's pick)."""
         first = jnp.arange(count) == 0
         return cls(jnp.where(first, tokens[..., None], -1).astype(jnp.int32),
-                   jnp.where(first, 0.0, -jnp.inf) + jnp.zeros(tokens.shape + (count,), jnp.float32))
+                   jnp.where(first, 0.0, -jnp.inf) + jnp.zeros((*tokens.shape, count), jnp.float32))
 
     def kept(self, where: jax.Array) -> Head:
         """This head at the slots `where` marks, none at the others."""
@@ -1142,8 +1142,8 @@ def _written(out: Draws, emitted: jax.Array, behavior: jax.Array, original: jax.
     def put(held, value):
         return held.at[index, landing].set(value, mode="drop")
 
-    written = Draws(put(out.tokens, emitted), put(out.valid, True), put(out.behavior_log_probs, behavior),
-                    put(out.raw_log_probs, original), terminated)
+    written = Draws(put(out.tokens, emitted), put(out.valid, value=True),
+                    put(out.behavior_log_probs, behavior), put(out.raw_log_probs, original), terminated)
     return headed(written, None if head is None else Head(put(out.head_ids, head.ids),
                                                           put(out.head_log_probs, head.log_probs)))
 

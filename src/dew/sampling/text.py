@@ -922,9 +922,10 @@ def _generate(model: nn.Module, params: Variables, inputs: ModelInputs, keys: ja
     prompt = inputs.tokens if n == 1 else jnp.repeat(inputs.tokens, n, axis=0)
     if trips == 0:
         empty = jnp.zeros((batch * n, 0), jnp.float32)
-        heads = (jnp.zeros((batch * n, 0, head), jnp.int32), jnp.zeros((batch * n, 0, head), jnp.float32))
-        return Generation(prompt, jnp.zeros(batch * n, jnp.int32),
-                          jnp.zeros(batch * n, bool), empty, empty, *((None, None) if not head else heads))
+        heads = ({} if not head else {"head_ids": jnp.zeros((batch * n, 0, head), jnp.int32),
+                                      "head_log_probs": jnp.zeros((batch * n, 0, head), jnp.float32)})
+        return Generation(prompt, jnp.zeros(batch * n, jnp.int32), jnp.zeros(batch * n, bool), empty, empty,
+                          **heads)
     drafting = isinstance(strategy, Speculative | strategies.TreeSpeculative)
     ops = decode_ops(model, params, pad_id, prediction_depths(model) if drafting else None, progress)
     state, real = prefill_state(model, params, inputs, ops, rounding=rounding_keys(keys), progress=progress)

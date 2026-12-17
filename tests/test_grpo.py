@@ -357,6 +357,30 @@ def test_on_policy_reverse_distillations_surrogate_is_its_dense_formula_over_eac
     assert still.any() and (~still).any() and not np.any(np.asarray(gradient)[still]), projection
 
 
+def _on_policy(plain, initialize, batch_of):
+    """Each seed's parameters and batch (`batch_of`), its old and behavior log-probabilities the policy's
+    (`plain`'s), so each trained token's ascent in its log-probability is its advantage."""
+    def drawn(seed):
+        params = initialize(jax.random.key(seed))
+        batch = batch_of(seed)
+        policy = np.asarray(plain.packed_log_probs(params, batch))
+        return params, {**batch, OLD_LOG_PROBS_KEY: policy, BEHAVIOR_LOG_PROBS_KEY: policy}
+    return drawn
+
+
+def _dense_terms(model, params, batch, temperature: float):
+    """The policy's full logits at each id's prediction, tempered, the response mask, each trained id (-1
+    else) and its ascent, its advantage: a dense formula's terms over a `TinyHead` policy."""
+    ids = jnp.asarray(batch[IDS_KEY])
+    # The head's product of the policy's states, at the parameters' precision (a float64 truth's).
+    states = model.apply(params, ids, method=TinyHead.hidden_states)[:, :-1]
+    logits = states @ params["params"]["lm_head"]["kernel"] / temperature
+    mask = jnp.asarray(batch[RESPONSE_MASK_KEY], logits.dtype)
+    targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
+    ascent = (jnp.asarray(batch[ADVANTAGES_KEY], logits.dtype) * mask)[:, 1:]
+    return logits, mask, targets, ascent
+
+
 CENTERED_SEEDS = 16
 """Check 1's declared seeds for a GRPO step centering its scores against its policy term plus the correction's
 dense formula."""
@@ -414,23 +438,14 @@ def test_a_grpo_step_centering_its_scores_adds_the_correction_of_its_policy_term
     centering = GRPOObjective(model, width - 1, sampling_temperature=temperature, score_centering=True)
     initialize = jax.jit(plain.init)
 
-    def drawn(seed):
-        params = initialize(jax.random.key(seed))
-        batch = _centered_batch(seed)
-        policy = np.asarray(plain.packed_log_probs(params, batch))
-        return params, {**batch, OLD_LOG_PROBS_KEY: policy, BEHAVIOR_LOG_PROBS_KEY: policy}
+    drawn = _on_policy(plain, initialize, _centered_batch)
 
     def loss(objective, params, batch):
         step = Step(step=jnp.asarray(0), key=jax.random.key(0), ema=None)
         return objective.loss(params, batch, step)[0].mean()[0]
 
     def correction(params, batch):
-        ids = jnp.asarray(batch[IDS_KEY])
-        states = model.apply(params, ids, method=TinyHead.hidden_states)[:, :-1]
-        logits = states @ params["params"]["lm_head"]["kernel"] / temperature
-        mask = jnp.asarray(batch[RESPONSE_MASK_KEY], logits.dtype)
-        targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
-        ascent = (jnp.asarray(batch[ADVANTAGES_KEY], logits.dtype) * mask)[:, 1:]
+        logits, mask, targets, ascent = _dense_terms(model, params, batch, temperature)
         total = _centered_dense(logits, jnp.asarray(batch[HEAD_IDS_KEY])[:, 1:],
                                 jnp.asarray(batch[HEAD_LOG_PROBS_KEY], logits.dtype)[:, 1:], targets, ascent)
         return total / jnp.sum(mask)
@@ -513,24 +528,14 @@ def test_a_grpo_step_distilling_on_policy_adds_the_surrogate_of_its_policy_terms
                                oprd_decay_steps=4)
     initialize = jax.jit(plain.init)
 
-    def drawn(seed):
-        params = initialize(jax.random.key(seed))
-        batch = _distilled_batch(seed)
-        policy = np.asarray(plain.packed_log_probs(params, batch))
-        return params, {**batch, OLD_LOG_PROBS_KEY: policy, BEHAVIOR_LOG_PROBS_KEY: policy}
+    drawn = _on_policy(plain, initialize, _distilled_batch)
 
     def loss(objective, params, batch, updates=0):
         step = Step(step=jnp.asarray(updates), key=jax.random.key(0), ema=None)
         return objective.loss(params, batch, step)[0].mean()[0]
 
     def surrogate(params, batch):
-        ids = jnp.asarray(batch[IDS_KEY])
-        # The head's product of the policy's states, at the parameters' precision (a float64 truth's).
-        states = model.apply(params, ids, method=TinyHead.hidden_states)[:, :-1]
-        logits = states @ params["params"]["lm_head"]["kernel"] / temperature
-        mask = jnp.asarray(batch[RESPONSE_MASK_KEY], logits.dtype)
-        targets = jnp.where(mask[:, 1:] != 0, ids[:, 1:], -1)
-        ascent = (jnp.asarray(batch[ADVANTAGES_KEY], logits.dtype) * mask)[:, 1:]
+        logits, mask, targets, ascent = _dense_terms(model, params, batch, temperature)
         total, _ = _oprd_dense(logits, jnp.asarray(batch[DISTILLED_SUPPORT_KEY])[:, 1:], targets,
                                jnp.asarray(batch[TEACHER_LOG_PROBS_KEY], logits.dtype)[:, 1:], ascent)
         return total / jnp.sum(mask)

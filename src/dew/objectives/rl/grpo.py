@@ -261,8 +261,6 @@ class GRPOObjective(TokenScorer):
         self.reward_kl = reward_kl
         self.oprd_lambda = float(oprd_lambda)
         self.oprd_decay_steps = oprd_decay_steps
-        if not isinstance(score_centering, bool):
-            raise TypeError(f"score_centering is a bool, got {score_centering!r}")
         self.score_centering = score_centering
         super().__init__(model, seq_len, balance=balance, **options)
         # The reference is the starting policy, frozen at unit decay, where a KL term reads it.
@@ -484,21 +482,11 @@ class GRPOObjective(TokenScorer):
             raise ValueError(f"the support columns are each [rows, width, K] beside {IDS_KEY}, {ids.shape}, "
                              f"one teacher log-probability an id; got {shapes}")
 
-        def total(policy):
-            return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
-
-        # The state at column t - 1 predicts the id at t (`onto_ids`).
-        ascent = jax.lax.stop_gradient(-jax.grad(total)(terms.policy))[:, 1:]
-        targets = jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
+        ascent, targets = self._ascent(batch, terms, effective, keep, importance)
         support = jnp.asarray(batch[DISTILLED_SUPPORT_KEY], jnp.int32)[:, 1:]
         teacher = jnp.asarray(batch[TEACHER_LOG_PROBS_KEY])[:, 1:]
-        params = thaw(variables)
-        head = head_table(self.model, params)
-        if head is not None:
-            return oprd_surrogate_loss(terms.hidden, head, targets, support, teacher, ascent,
-                                       temperature=self.sampling_temperature)
-        return logits_oprd_surrogate_loss(model_logits(self.model, params, terms.hidden), targets, support,
-                                          teacher, ascent, temperature=self.sampling_temperature)
+        return self._over_head(variables, terms, oprd_surrogate_loss, logits_oprd_surrogate_loss, targets,
+                               support, teacher, ascent)
 
     def centered_scores(self, variables: Variables, batch, terms: _Terms, effective: jax.Array,
                         keep: jax.Array, importance=None) -> tuple[jax.Array, dict[str, jax.Array]]:
@@ -510,24 +498,36 @@ class GRPOObjective(TokenScorer):
         if missing:
             raise ValueError(f"score_centering reads each sampled id's sampler head, which the batch's "
                              f"{missing} columns carry: roll out under Sampling(head=K)")
+        ascent, targets = self._ascent(batch, terms, effective, keep, importance)
+        # The head recorded at the column of the id it drew.
+        heads = jnp.asarray(batch[HEAD_IDS_KEY], jnp.int32)[:, 1:]
+        sampler = jnp.asarray(batch[HEAD_LOG_PROBS_KEY])[:, 1:]
+        return self._over_head(variables, terms, centered_score_loss, logits_centered_score_loss, targets,
+                               heads, sampler, terms.policy[:, 1:], ascent)
+
+    def _ascent(self, batch, terms: _Terms, effective: jax.Array, keep: jax.Array, importance
+                ) -> tuple[jax.Array, jax.Array]:
+        """Each trained token's ascent in its log-probability, the policy term's (`policy_ratio`'s total's)
+        negative derivative in it, held still, and its id, -1 for a token the term does not train: at the
+        columns whose states predict them (`onto_ids`: the state at column t - 1 predicts the id at t)."""
         ids = jnp.asarray(batch[IDS_KEY], jnp.int32)
 
         def total(policy):
             return self.policy_ratio(terms._replace(policy=policy), effective, keep, importance)[0].total
 
-        # The state at column t - 1 predicts the id at t (`onto_ids`), the head recorded at t.
         ascent = jax.lax.stop_gradient(-jax.grad(total)(terms.policy))[:, 1:]
-        targets = jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
-        heads = jnp.asarray(batch[HEAD_IDS_KEY], jnp.int32)[:, 1:]
-        sampler = jnp.asarray(batch[HEAD_LOG_PROBS_KEY])[:, 1:]
+        return ascent, jnp.where(effective[:, 1:] != 0, ids[:, 1:], -1)
+
+    def _over_head(self, variables: Variables, terms: _Terms, blocked, whole, *operands):
+        """A term over the policy's states read through its head, at `sampling_temperature`: `blocked` over
+        the head's matrix a block of tokens at a time, or `whole` over the full logits of a head no matrix
+        gives."""
         params = thaw(variables)
         head = head_table(self.model, params)
         if head is not None:
-            return centered_score_loss(terms.hidden, head, targets, heads, sampler, terms.policy[:, 1:],
-                                       ascent, temperature=self.sampling_temperature)
-        return logits_centered_score_loss(model_logits(self.model, params, terms.hidden), targets, heads,
-                                          sampler, terms.policy[:, 1:], ascent,
-                                          temperature=self.sampling_temperature)
+            return blocked(terms.hidden, head, *operands, temperature=self.sampling_temperature)
+        return whole(model_logits(self.model, params, terms.hidden), *operands,
+                     temperature=self.sampling_temperature)
 
     def policy_ratio(self, terms: _Terms, effective: jax.Array, keep: jax.Array, importance=None
                      ) -> tuple[Ratio, jax.Array, jax.Array, dict[str, jax.Array]]:
