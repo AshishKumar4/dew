@@ -1070,6 +1070,13 @@ class Objective(ABC, Generic[Loss, Effects]):
         count of passes a call runs where its loss reads counts (`reads_pass_counts`); None where it reads
         none."""
         return None
+
+    def counted_programs(self) -> tuple[bool, ...]:
+        """For each of its program modules (`program_key`), in order, whether the run's count of passes runs
+        it (a phase's, or a microbatch's drawn count, `dew.training.phase_passes`): the one selection the
+        run's admission of its counts, its copies at each count and their work read. Every module by
+        default; a frozen teacher runs its own passes (`DistillationObjective`)."""
+        return (True,) * len(self.program_key())
     resumable: ClassVar[tuple[str, ...]] = ()
     """The arguments that weigh how the objective learns rather than say what it trains, which a run resumed
     under its name may change (`dew.config.RunConfig.check_resume`, a direct resume's `training_record`), as

@@ -308,6 +308,32 @@ def test_a_looped_student_distills_from_a_teacher_of_no_loop_at_its_microbatchs_
     assert np.isfinite(float(objective.reduce_loss(stats)[0]))
 
 
+def test_a_run_drawing_its_students_pass_count_leaves_a_teacher_of_another_loop_its_own_passes():
+    """A trainer of a distillation whose student loops 3 passes and whose frozen teacher loops 5, drawing the
+    student's count per microbatch up to 3 (`SampledPasses`): its admission checks the student's loop alone,
+    and its objective at each count, which a batch's work is priced at (`PhasePasses.counted`), runs the
+    student that many passes and the teacher its own 5 (`Objective.counted_programs`, row 17327: the
+    teacher's 5 refused the cap of 3, and at equal depths the teacher was priced at the student's count)."""
+    import optax
+
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.training import Trainer
+    from dew.training.phase_passes import SampledPasses
+
+    def looped(steps: int) -> CausalTransformer:
+        return CausalTransformer(vocab_size=64, emb_features=32, num_layers=3, num_heads=2, mlp_features=48,
+                                 max_seq_len=16, loop=Loop(steps, layers=(1, 2)))
+
+    objective = DistillationObjective(LMObjective(looped(3), 16, ema_decay=None),
+                                      LMObjective(looped(5), 16, ema_decay=None))
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=TrainerAdvanced(
+        sampled_passes=SampledPasses(mean=2.0, dispersion=0.5, cap=3)))
+    counted = trainer.phase_passes.counted()
+    assert counted is not None
+    passes = [[entry.module.loop.steps for entry in priced.program_key()] for priced in counted]
+    assert passes == [[count, 5] for count in (1, 2, 3)], passes
+
+
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():
     """A run's length in tokens (`fit(tokens=)`) counts the student's, the batches both models
     score: the run stops at the first step that reaches the count, as the student's own run does."""
