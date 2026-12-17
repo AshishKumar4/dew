@@ -2837,20 +2837,27 @@ impl EGraphSession {
         let mut adding = Vec::new();
         let mut rescaling = Vec::new();
         let mut part_exprs: Vec<String> = Vec::new();
+        let mut part_sides: Vec<u8> = Vec::new();
         for (idx, sh) in step_handles.iter().enumerate() {
             if self.has_value(&format!("(weighed {sh})"))? {
                 accumulating.push(idx);
                 if self.has_value(&format!("(rescaled_by {sh})"))? {
                     rescaling.push(idx);
                     part_exprs.push(format!("(rescaled_by {sh})"));
+                    part_sides.push(0b01);
                 }
                 part_exprs.push(format!("(weighed {sh})"));
+                part_sides.push(0b01);
                 part_exprs.push(format!("(weighted {sh})"));
+                part_sides.push(0b01);
             } else if self.has_value(&format!("(summand {sh})"))? {
                 adding.push(idx);
                 part_exprs.push(format!("(rescaled_by {sh})"));
+                part_sides.push(0b01);
                 part_exprs.push(format!("(summand {sh})"));
+                part_sides.push(0b01);
                 part_exprs.push(format!("(summed_terms {sh})"));
+                part_sides.push(0b01);
             }
         }
 
@@ -2859,16 +2866,27 @@ impl EGraphSession {
             if self.has_value(&format!("(merge_factors {mh})"))? {
                 merging.push(idx);
                 part_exprs.push(format!("(merge_factors {mh})"));
+                part_sides.push(0b11);
                 part_exprs.push(format!("(merge_second {mh})"));
+                part_sides.push(0b11);
             }
         }
 
         let mut all_items: Vec<&str> = Vec::with_capacity(root_handles.len() + part_exprs.len());
-        for h in root_handles {
+        let mut allowed_sides: Vec<u8> = Vec::with_capacity(root_handles.len() + part_exprs.len());
+        let step_count = step_handles.len();
+        let merge_end = step_count + merge_handles.len();
+        for (idx, h) in root_handles.iter().enumerate() {
             all_items.push(h.as_str());
+            allowed_sides.push(if idx >= step_count && idx < merge_end {
+                0b11
+            } else {
+                0b01
+            });
         }
-        for p in &part_exprs {
+        for (p, &sides) in part_exprs.iter().zip(part_sides.iter()) {
             all_items.push(p.as_str());
+            allowed_sides.push(sides);
         }
         let vec_expr = if all_items.is_empty() {
             "(vec-empty)".to_string()
@@ -2877,8 +2895,10 @@ impl EGraphSession {
         };
         self.run_program(&format!("(set (rime_root \"derive\") (TermBundle {vec_expr}))"))?;
 
+        let mut derive_spec = price_spec.clone();
+        derive_spec.allowed_state_sides = Some(allowed_sides);
         let extraction = self.extract_priced(
-            price_spec,
+            &derive_spec,
             Some("derive"),
             exact,
             checked,
@@ -3460,6 +3480,9 @@ mod tests {
             params: Vec::new(),
             literals: None,
             expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         let work_a = Work {
             span: 1_000_000_000.0,
@@ -3848,6 +3871,9 @@ mod tests {
             params: Vec::new(),
             literals: None,
             expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         // Two feasible DAGs separated by `2^-24` (strictly ordered, well within `FEASIBLE_SLACK = 1e-6`).
         let work_worse = Work {
@@ -4046,6 +4072,9 @@ mod tests {
             params: Vec::new(),
             literals: None,
             expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         let work_a_seq = Work {
             operations: 1_000_000_000.0,
@@ -4321,9 +4350,12 @@ mod tests {
             params: Vec::new(),
             literals: None,
             expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
         let mut g = ExtractGraph::new(4, 2);
-        let n_ab = g.add_node(0, "TermSelect", vec![1, 2, 2], spec.work_to_cost(&work_zero, 0.0, false));
+        let n_ab = g.add_node(0, "TermClamp", vec![1, 2, 2], spec.work_to_cost(&work_zero, 0.0, false));
         let n_c = g.add_node(0, "TermLeaf", vec![3], spec.work_to_cost(&work_c, 0.0, false));
         let n_a = g.add_node(1, "TermLeaf", vec![3], spec.work_to_cost(&work_a, 0.0, false));
         let n_b = g.add_node(2, "TermLeaf", vec![3], spec.work_to_cost(&work_b, 0.0, false));
@@ -4588,6 +4620,9 @@ mod tests {
                 params: Vec::new(),
                 literals: None,
                 expected_roots: None,
+                states: Vec::new(),
+                allowed_state_sides: None,
+                rescaled_ops: Vec::new(),
             };
             let run_case = |with_chain: bool| -> MultiLevelCost {
                 let chains = if with_chain {
@@ -4816,6 +4851,8 @@ mod tests {
             params: vec![
                 ParamPriceInfo {
                     prim_name: "mul".into(),
+                    registered_op: Some(("binary".into(), "mul".into())),
+                    op_checked: true,
                     reduce_axes: Vec::new(),
                     convert_new_dtype: None,
                     reduce_precision_bits: None,
@@ -4827,6 +4864,8 @@ mod tests {
                 },
                 ParamPriceInfo {
                     prim_name: "dot_general".into(),
+                    registered_op: Some(("product".into(), "dot_general".into())),
+                    op_checked: true,
                     reduce_axes: Vec::new(),
                     convert_new_dtype: None,
                     reduce_precision_bits: None,
@@ -4851,6 +4890,9 @@ mod tests {
             ],
             literals: None,
             expected_roots: Some(vec![(Some(vec![8, 6, 8]), Some("float32".into()))]),
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
 
         let prog = r#"

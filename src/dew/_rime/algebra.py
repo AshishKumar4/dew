@@ -67,6 +67,8 @@ class LeafPricePayload(TypedDict):
 
 class ParamPricePayload(TypedDict):
     prim_name: str
+    prim_kind: str | None
+    prim_symbol: str | None
     reduce_axes: list[int]
     convert_new_dtype: str | None
     reduce_precision_bits: tuple[int, int] | None
@@ -840,6 +842,15 @@ class _ProductMeta(Protocol):
     def made(self) -> np.dtype: ...
 
 
+class _LanguageOp(Protocol):
+    @property
+    def kind(self) -> str: ...
+    @property
+    def symbol(self) -> str: ...
+    @property
+    def monoid(self) -> str | None: ...
+
+
 class _PriceableRegion(Protocol):
     @property
     def extents(self) -> Mapping[Hashable, Sequence[int]]: ...
@@ -910,6 +921,7 @@ def build_region_price_payload(
     made_by: Mapping[int, _OutsideEq],
     entrywise_fn: Callable[[jcore.Primitive], bool],
     operation_work_fn: Callable[..., Work],
+    operations: Mapping[jcore.Primitive, _LanguageOp],
 ) -> tuple[dict[int, LeafPricePayload], list[ParamPricePayload]]:
     """Serializes `region`'s leaf and parameter pricing tables once for `rime-algebra`."""
     leaves: dict[int, LeafPricePayload] = {}
@@ -966,8 +978,17 @@ def build_region_price_payload(
         elif primitive is jax.lax.squeeze_p and "dimensions" in params:
             shaped_kind = "squeeze"
             shaped_axes = _req_int_list(params["dimensions"])
+        registered = operations.get(primitive)
+        prim_kind = registered.kind if registered is not None else None
+        prim_symbol = (
+            (registered.monoid if registered.monoid is not None else registered.symbol)
+            if registered is not None
+            else None
+        )
         entry: ParamPricePayload = {
             "prim_name": primitive.name,
+            "prim_kind": prim_kind,
+            "prim_symbol": prim_symbol,
             "reduce_axes": _req_int_list(params["axes"]) if "axes" in params else [],
             "convert_new_dtype": conv_dtype,
             "reduce_precision_bits": (
@@ -1053,6 +1074,22 @@ def build_region_contract(
             dt_opt = _rime_proofs.dtype_name_and_bytes(dt)[0] if dt is not None else None
             expected_out.append((shape_opt, dt_opt))
     return literals_out, expected_out
+
+
+def build_region_states(
+    region: _PriceableRegion,
+    reductions: Sequence[Term],
+) -> list[tuple[list[int], str]]:
+    """Freezes ordered `(shape, dtype)` contracts for `TermState(slot, side)` entries before
+    derivation saturation runs."""
+    extents = region.extents
+    dtypes = region.dtypes
+    states_out: list[tuple[list[int], str]] = []
+    for term in reductions:
+        ext = extents[term]
+        dt_name, _ = _rime_proofs.dtype_name_and_bytes(dtypes[term])
+        states_out.append(([int(d) for d in ext], dt_name))
+    return states_out
 
 
 type AstDict = Mapping[str, object]

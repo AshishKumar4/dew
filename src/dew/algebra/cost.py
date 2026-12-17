@@ -24,6 +24,7 @@ from dew._rime import (
 )
 from dew._rime.algebra import LeafPricePayload, ParamPricePayload
 from dew._rime.facts import Work
+from dew.algebra import terms
 from dew.algebra.extract import Level
 from dew.algebra.terms import Region
 from dew.nn import programs
@@ -99,6 +100,7 @@ def region_payload(
         made_by=region.made_by,
         entrywise_fn=programs.entrywise,
         operation_work_fn=operation_work.operation_work,
+        operations=terms.OPERATIONS,
     )
 
 
@@ -107,6 +109,13 @@ def region_contract(
 ) -> tuple[list[tuple[list[int], str]], list[tuple[list[int] | None, str | None]] | None]:
     """Freezes `region`'s literal and root `(shape, dtype)` contracts before `egglog` runs."""
     return _rime_algebra.build_region_contract(region, roots=roots)
+
+
+def region_states(
+    region: Region, reductions: Sequence[_rime_algebra.Term]
+) -> list[tuple[list[int], str]]:
+    """Freezes `region`'s walked-reduction `TermState(slot, side)` contracts before derivation."""
+    return _rime_algebra.build_region_states(region, reductions)
 
 
 def schedule_name(schedule: object) -> str:

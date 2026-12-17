@@ -733,3 +733,77 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
                 valid_prog, 4, 3, [], target, "fused", leaves, params,
                 root_name="main", literals=[], expected_roots=bad_expected,
             )
+
+
+def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
+    """`CheckedDag` accepts JAX mixed-dtype `lax.pow(f32, i32)` and bool/int `TermSelect` while
+    rejecting param/op mismatches, unregistered primitives, float predicates, and unbound `TermState`."""
+    target = setting.target("sm90")
+    closed_pow = jax.make_jaxpr(lambda x, n: jax.lax.pow(x, n))(
+        ShapedArray((4, 8), jnp.float32), ShapedArray((4, 8), jnp.int32)
+    )
+    priced_pow = program.priced(closed_pow, target)
+    assert np.isfinite(priced_pow.value)
+
+    typed_leaves = {
+        0: {"shape": [16, 8], "dtype": "float32"},
+        1: {"shape": [16, 8], "dtype": "bool"},
+        2: {"shape": [16, 8], "dtype": "int32"},
+    }
+    typed_params = [
+        {
+            "prim_name": "add",
+            "prim_kind": "binary",
+            "prim_symbol": "add",
+            "reduce_axes": [],
+            "convert_new_dtype": None,
+            "product": None,
+        },
+        {
+            "prim_name": "add",
+            "prim_kind": None,
+            "prim_symbol": None,
+            "reduce_axes": [],
+            "convert_new_dtype": None,
+            "product": None,
+        },
+    ]
+    bad_cmp_with_add = (
+        '(let x (TermLeaf 0)) (let c (TermCompare x "lt" x 0))'
+        ' (set (rime_root "main") (TermBundle (vec-of c)))'
+    )
+    bad_foreign_op = (
+        '(let x (TermLeaf 0)) (let y (TermBinary x "add" x 1))'
+        ' (set (rime_root "main") (TermBundle (vec-of y)))'
+    )
+    bad_f32_select = (
+        '(let x (TermLeaf 0)) (let s (TermSelect x x x))'
+        ' (set (rime_root "main") (TermBundle (vec-of s)))'
+    )
+    bad_nested_state = (
+        '(let p (TermLeaf 1)) (let x (TermLeaf 0))'
+        ' (let s (TermSelect p (TermState 999 7) x))'
+        ' (set (rime_root "main") (TermBundle (vec-of s)))'
+    )
+    for prog, exp in (
+        (bad_cmp_with_add, [([16, 8], "bool")]),
+        (bad_foreign_op, [([16, 8], "float32")]),
+        (bad_f32_select, [([16, 8], "float32")]),
+        (bad_nested_state, [([16, 8], "float32")]),
+    ):
+        with pytest.raises(ValueError):
+            _rime.algebra_saturate_and_extract(
+                prog, 2, 1, [], target, "fused", typed_leaves, typed_params,
+                root_name="main", literals=[], expected_roots=exp,
+            )
+    for pred_leaf in (1, 2):
+        ok_select = (
+            f'(let p (TermLeaf {pred_leaf})) (let x (TermLeaf 0))'
+            ' (let s (TermSelect p x x))'
+            ' (set (rime_root "main") (TermBundle (vec-of s)))'
+        )
+        ok_res = _rime.algebra_saturate_and_extract(
+            ok_select, 2, 1, [], target, "fused", typed_leaves, typed_params,
+            root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
+        )
+        assert ok_res["status"] == "complete"
