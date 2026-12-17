@@ -2,7 +2,6 @@
 contracts): every order finite wherever its float64 truth is a normal float32 and its plain float32 formula is
 finite."""
 
-import contextlib
 import dataclasses
 import functools
 import types
@@ -326,12 +325,14 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
     assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
 
 
-@pytest.mark.parametrize("implementation", ["xla", None])
-def test_a_reverse_traced_at_transposition_reads_the_kernel_choices_its_call_stood_in(implementation):
-    """Differentiated by `jax.grad` around the block that calls them (`generation.chosen`: a module's named
+@pytest.mark.parametrize(("called", "pulled"), [("xla", None), (None, None), (None, "xla")],
+                         ids=["called in a block", "in none", "pulled back in a block"])
+def test_a_reverse_traced_at_transposition_reads_the_kernel_choices_its_call_stood_in(called, pulled):
+    """Differentiated around the block that calls them (`generation.chosen`: a module's named
     implementation), a declared reverse's backward (`declared_derivative`) and a linear map's pullback
-    (`generation.linear_map`), which JAX traces at transposition, outside that block, run under the block's
-    kernel choices, as their forwards do (`_cache.carried`); called outside any block, under none."""
+    (`generation.linear_map`), which JAX traces at transposition, outside that block, or within another
+    block, run under the choices of the block they were called in, as their forwards do (`_cache.carried`);
+    called outside any block, under none."""
     from dew.nn import derivative_kinds, derivatives
     from dew.nn.kernels import generation
 
@@ -351,14 +352,23 @@ def test_a_reverse_traced_at_transposition_reads_the_kernel_choices_its_call_sto
 
     square = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * x, forward, backward)
 
+    def block(implementation):
+        named = {"grouped_matmul": implementation} if implementation else {}
+        return generation.chosen(**named)
+
     def loss(x):
-        with generation.chosen(grouped_matmul=implementation) if implementation else contextlib.nullcontext():
+        with block(called):
             scaled = generation.linear_map(lambda scale, moving: moving * scale, pullback, jnp.float32(3), x)
             return jnp.sum(square(x) + scaled)
 
-    gradient = jax.jit(jax.grad(loss))(jnp.arange(4.0, dtype=jnp.float32))
+    def stepped(x):
+        value, pull = jax.vjp(loss, x)
+        with block(pulled):
+            return pull(jnp.ones_like(value))[0]
+
+    gradient = jax.jit(stepped)(jnp.arange(4.0, dtype=jnp.float32))
     np.testing.assert_array_equal(gradient, 2 * np.arange(4.0, dtype=np.float32) + 3)
-    assert seen == {(where, implementation) for where in ("forward", "backward", "pullback")}, seen
+    assert seen == {(where, called) for where in ("forward", "backward", "pullback")}, seen
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():

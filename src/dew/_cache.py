@@ -22,6 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable, Hashable, Iterator, Mapping
 from pathlib import Path
+from typing import Protocol
 
 import jax
 
@@ -826,7 +827,19 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
     return tuple((state, state.value) for _, state in _named_states())
 
 
-def _named_states() -> Iterator[tuple[str, Callable[..., contextlib.AbstractContextManager[None]]]]:
+class _TraceState(Protocol):
+    """A state a trace reads (`trace_states`): a JAX user context of Dew's or a setting of JAX's, its value in
+    this thread and its global one, set within a block by calling it."""
+
+    @property
+    def value(self) -> Hashable: ...
+
+    def get_global(self) -> Hashable: ...
+
+    def __call__(self, value: Hashable, /) -> contextlib.AbstractContextManager[None]: ...
+
+
+def _named_states() -> Iterator[tuple[str, _TraceState]]:
     """`trace_states`' states, each by a name every process states alike: a context of Dew's by its place
     among them (`_registered`'s label), a setting of JAX's by its own."""
     from jax._src import config
@@ -837,13 +850,10 @@ def _named_states() -> Iterator[tuple[str, Callable[..., contextlib.AbstractCont
                 if isinstance(state, config.State) and name not in UNCACHED)
 
 
-def _named_state(name: str) -> Callable[..., contextlib.AbstractContextManager[None]]:
-    """The state `_named_states` names `name`."""
-    from jax._src import config
-
-    if name.startswith(CONTEXT_LABEL):
-        return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
-    return config.config._value_holders[name]
+def _set_here(state: _TraceState) -> bool:
+    """Whether `state` holds a value a block set in this thread apart from its global one."""
+    value, held = state.value, state.get_global()
+    return value is not held and value != held
 
 
 @dataclasses.dataclass(frozen=True)
@@ -852,9 +862,11 @@ class Carried:
     apart from JAX's contexts, also per thread: a value equal to another holding equal ones, entered again by
     calling it (a context manager) in another thread or in a later trace of the same program (a derivative's
     reverse, which JAX traces at transposition, outside the blocks its call stood in:
-    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`). Each state held by
-    its name (`_named_states`) beside its value: plain data a program's key states in every process alike
-    (`dew.algebra.terms.parameter_key`), no process's own object."""
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`). It holds each state
+    a block set apart from its global value (`_set_here`: a kernel choice, the run's numerics) by its name
+    (`_named_states`) beside that value: a few entries of plain data a program's key states in every process
+    alike (`dew.algebra.terms.parameter_key`), no process's own object. Entered, every other state holds its
+    global value."""
 
     states: tuple[tuple[str, object], ...]
     axes: tuple
@@ -863,9 +875,13 @@ class Carried:
     def __call__(self) -> Iterator[None]:
         from flax import linen as nn
 
+        held = dict(self.states)
         with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
-            for name, value in self.states:
-                stack.enter_context(_named_state(name)(value))
+            for name, state in _named_states():
+                if name in held:
+                    stack.enter_context(state(held[name]))
+                elif _set_here(state):
+                    stack.enter_context(state(state.get_global()))
             yield
 
 
@@ -875,7 +891,7 @@ def carried() -> Carried:
     traced here, under the same keys."""
     from flax import linen as nn
 
-    return Carried(tuple((name, state.value) for name, state in _named_states()),
+    return Carried(tuple((name, state.value) for name, state in _named_states() if _set_here(state)),
                    tuple(nn.get_logical_axis_rules()))
 
 
