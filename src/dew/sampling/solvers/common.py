@@ -284,7 +284,8 @@ class Moved(NamedTuple):
     difference is past the float's range though x and m are not (`over`, `finite`), there taken unshifted, a
     x + b m, x weighed by the difference's weight and m by its own unshifted weight (`_shifted`'s b) where its
     row shifted them (`shift`, its column): `x`, the column of m among the step's terms (`partner`) and of b
-    in its row (`kept`). The fast forms recover no range: none is over and each is read finite there."""
+    in its row (`kept`). The fast forms take the step unshifted, as the references do (`_weighted`): none is
+    shifted there, `whole` x itself, and no range recovered, none over and each read finite."""
 
     whole: jax.Array
     low: jax.Array | None
@@ -367,11 +368,14 @@ def _weighted(row: jax.Array, terms: Sequence[Term], timed: jax.Array | None = N
         # order JAX's own, the step's in the times their tangents under its operands, and a gradient in the
         # operands moving with the times by them.
         formed = formed + _moved_by(moving - lax.stop_gradient(moving), operands)
-    wholes = [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms]
     if not accurate:
-        # The fast forms (the default): the walk's terms as they stand, one sum as the references take it,
-        # no range recovered (BIBLE 6).
-        return straight_through(formed, _sum(row, wholes, accurate=False))
+        # The fast forms (the default): the step as the references take it, one sum, no range recovered
+        # (BIBLE 6): each shifted difference unshifted, a x + b m (`_partnered`'s weights), and each history's
+        # difference whole, as their walks weigh it.
+        plain = [term.x if isinstance(term, Moved) else term.whole if isinstance(term, Apart) else term
+                 for term in terms]
+        return straight_through(formed, _sum(partnered, plain, accurate=False))
+    wholes = [term.whole if isinstance(term, (Moved, Apart)) else term for term in terms]
     # Each shifted difference's rounding weighed beside it, among the weights' residuals (`Moved.low`). Every
     # product is formed exact from its factors' bits (`_sum`), so none flushes; a history's difference the
     # walk formed that flushed, a subnormal a device flushes to zero, is weighed apart (-0.11 times
@@ -461,17 +465,16 @@ def _moved(x, output, row: jax.Array, shift: int, partner: int, kept: int) -> Mo
     the step's term `partner`, whose unshifted weight is the row's column `kept`: taken whole, as the walk
     takes it, the difference of x and the shift's high part times output rounded once, what that rounding
     left carried beside it under the run's accurate forms (`aligned.aligned_sum`'s compensated form: exact
-    products, range-safe), so a shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26), and none
-    under the fast ones, which sum as the references do (`_added`); unshifted where the whole is past the
+    products, range-safe), so a shift that rounds x away keeps it (2^-26 less 1 is -1 and 2^-26), the fast
+    ones taking the step unshifted, as the references do (`Moved`); unshifted where the whole is past the
     float's range though x and output are not (2^127 less -2^127 is past float32's, while the step itself
     need not be), or where a difference of unequal values reads as zero, a subnormal a device flushes."""
     weight = row[shift]
     power = weight[2].astype(jnp.int32)
     terms, powers = [(x,), (-weight[0], output)], [None, power]
-    accurate = _accurate()
-    whole = _added(terms, powers, accurate=accurate)
-    if not accurate:
-        return Moved(whole, None, x, jnp.zeros((), bool), jnp.ones((), bool), shift, partner, kept)
+    if not _accurate():
+        return Moved(x, None, x, jnp.zeros((), bool), jnp.ones((), bool), shift, partner, kept)
+    whole = _added(terms, powers, accurate=True)
     low = aligned_sum([*terms, (-whole,)], powers=[*powers, None], compensated=True)
     moving = aligned_sum([(weight[0], output)], powers=[power], compensated=True)
     finite = jnp.isfinite(x) & jnp.isfinite(output)
