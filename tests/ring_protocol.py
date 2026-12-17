@@ -739,6 +739,10 @@ def _tcgen05_product(self: _Interpreter, equation, values) -> list:
     acc_count = acc_tree.num_leaves if acc_tree is not None else 0
     destination = _slot(acc, acc_tree, leaves[:acc_count]) if isinstance(acc, Ref) else ()
     slots = _operand_slots(params, lhs, rhs, leaves)
+    if params["scaled"]:
+        # Its block scales in tensor memory, read until its commit completes as its operands are: a scale
+        # copy into them (`_tmem_copy`) lands only once that commit is observed.
+        slots = (*slots, *_scale_slots(params, values[4:6], leaves))
     lefts = slots[:1]
     if self.ctas > 1 and params["collective_axis"] is not None:
         # Over a cluster, a collective product (issued by the leader's thread) reads every CTA's left operand
@@ -755,6 +759,33 @@ def _tcgen05_product(self: _Interpreter, equation, values) -> list:
     return self.emit("product", destination, slots)
 
 
+def _scale_slots(params, scales, leaves) -> tuple:
+    """A block-scaled tcgen05 product's scales in tensor memory (`a_scale`, `b_scale`), each at its slot (its
+    transforms' leaves of `leaves`: the accumulator's, the operands', the barrier's, then the scales')."""
+    names = ("acc_transforms_tree", "a_transforms_tree", "b_transforms_tree", "barrier_transforms_tree",
+             "a_scale_transforms_tree", "b_scale_transforms_tree")
+    split = np.cumsum([0, *(params[name].num_leaves if params[name] is not None else 0 for name in names)])
+    return tuple(_tmem_located(ref, params[name], leaves[split[index]:split[index + 1]])
+                 for index, (ref, name) in enumerate(zip(scales, names[4:], strict=True), start=4)
+                 if isinstance(ref, Ref))
+
+
+def _tmem_located(ref, treedef, leaves) -> "tuple | frozenset[tuple]":
+    """A tensor-memory ref's location through one indexer: the ref and the first axis a partial contiguous
+    range of it selects, with the range's start (`(axis, start)`: a block-scale ring step's columns, or its
+    tiles of rows, `mosaic_sm100.ScaleRing._scales`, each step's range alike), so two steps' ranges are
+    apart; else as `_slot` locates it (the ref whole)."""
+    transforms = [] if treedef is None else list(jax.tree_util.tree_unflatten(treedef, list(leaves)))
+    if len(transforms) == 1 and getattr(transforms[0], "shape", None) is not None:
+        for axis, (index, extent) in enumerate(zip(transforms[0].indices, transforms[0].shape, strict=True)):
+            if not hasattr(index, "start") or index.start is None or getattr(index, "stride", 1) != 1:
+                break
+            start = int(np.asarray(index.start))
+            if not (start == 0 and index.size == extent):
+                return (ref.name, (axis, start))
+    return _slot(ref, treedef, leaves)
+
+
 _tcgen05_commit = _arrival("barrier_transforms_tree", "committed")
 """A tcgen05 commit (`tcgen05_commit_arrive`): asynchronous, completing once every product its thread issued
 before it completes, their reads ending then, and arriving at its barrier then: ordered to a thread, its own
@@ -766,26 +797,34 @@ TMEM_COPIED = "tmem_copied"
 which no generic proxy's fence orders (`_Order.moved`'s fence check reads generic writes alone)."""
 
 
-def _tmem_copy(self: _Interpreter, equation, values) -> list:
+def _tmem_copy(self: _Interpreter, equation, values, *, located: Callable = _slot) -> list:
     """`async_copy_smem_to_tmem`: reads its SMEM source asynchronously (retired by `tcgen05_commit_arrive`)
-    and writes its TMEM destination (ordered before any following `tcgen05_mma` on the issuing warp)."""
+    and writes its TMEM destination (ordered before any following `tcgen05_mma` on the issuing warp), at its
+    location `located` gives."""
     params = equation.params
     smem_ref, tmem_ref = values[0], values[1]
     smem_tree, tmem_tree = params["smem_tree"], params["tmem_tree"]
     smem_count = smem_tree.num_leaves
     leaves = values[2:]
     if isinstance(tmem_ref, Ref):
-        self.emit("write", _slot(tmem_ref, tmem_tree, leaves[smem_count:smem_count + tmem_tree.num_leaves]),
+        self.emit("write", located(tmem_ref, tmem_tree, leaves[smem_count:smem_count + tmem_tree.num_leaves]),
                   TMEM_COPIED)
     if isinstance(smem_ref, Ref):
         self.emit("product", (), (_slot(smem_ref, smem_tree, leaves[:smem_count]),))
     return []
 
 
+def _scales_copy(self: _Interpreter, equation, values) -> list:
+    """`async_copy_scales_to_tmem`: `_tmem_copy`, its destination a block-scale ring step's tensor memory
+    (`_tmem_located`), which the step's product reads until its commit (`_scale_slots`)."""
+    return _tmem_copy(self, equation, values, located=_tmem_located)
+
+
 SYNC: dict[str, Callable] = {
     "barrier_wait": _wait, "barrier_arrive": _arrival("transforms_treedef"),
     "tcgen05_mma": _tcgen05_product, "tcgen05_commit_arrive": _tcgen05_commit,
-    "async_copy_smem_to_tmem": _tmem_copy, "async_store_tmem": _access("tmem_store", 2),
+    "async_copy_smem_to_tmem": _tmem_copy, "async_copy_scales_to_tmem": _scales_copy,
+    "async_store_tmem": _access("tmem_store", 2),
     "async_load": _access("tmem_load", 1),
     "copy_gmem_to_smem": _load, "copy_smem_to_gmem": _store, "async_store_smem": _peer_store,
     "get": _access("read", 1), "load": _access("read", 1), "swap": _access("write", 2),
