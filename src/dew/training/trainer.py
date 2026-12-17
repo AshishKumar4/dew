@@ -2015,36 +2015,9 @@ class Trainer(Generic[Loss, Effects]):
         saving = not ending and (paused or run.checkpoint_due)
         scored = (paused or run.checkpoint_due) and plan.scores_at_save(paused=paused)
         if not ending and (evaluation_due or scored):
-            run.wait_for_evaluation(interval)
-            ranked = plan.saved_suites(paused=paused) if scored else ()
-            names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
-            # An evaluation of suites whose programs no warm or earlier evaluation compiled at this rung
-            # compiles them on the live path, beside the step's buffers and the communicators' outside XLA's
-            # pool, where no warm beside training could (`_warmed`; row 17535: an 8 x B300 run's first one ran
-            # out of memory with no checkpoint behind it): the step saved whole and landed first.
-            rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
-            live = checkpoints is not None and not run.compiled_for(rung, suites)
-            if checkpoints is not None and (saving or live):
-                # Its save landed before the evaluation scoring it, which then loses no training if it fails.
-                self._saves(plan, run, interval, state, position, {}, evaluation_due=False,
-                            full=paused or live)
-                checkpoints.wait()
-            if live and (interval.resumable != current or checkpoints.lost(current)):
-                # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
-                # waits for one, the run training on unscored here.
-                _log.warning("step %d's evaluation would compile on the live path with no checkpoint of "
-                             "the step landed; it is not run, the next evaluation trying again", current)
-                evaluation_due = scored = False
-            if evaluation_due or scored:
-                read_taken(self, run)
-                with run.outside_window(), run.held(), region("evaluate"):
-                    scored, state = self._evaluator().midway(
-                        run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
-                        examples=self._consumed(interval))
-                    if scored:
-                        # Its suites' programs compiled at this rung, which later evaluations read again.
-                        run.compiling(rung, suites)
-                    evaluation_due = scored and evaluation_due
+            evaluation_due, state = self._midway(plan, run, interval, state, shardings, position, due,
+                                                 evaluation_due=evaluation_due, scored=scored, saving=saving,
+                                                 paused=paused)
         evaluated = run.evaluation
         scores = {} if evaluated is None or evaluated.step != current else dict(evaluated.scores)
         # A preemption inside the branch resumes this step to run it again (`Checkpoints.cooling`); at the
@@ -2117,6 +2090,42 @@ class Trainer(Generic[Loss, Effects]):
         run.taken = interval.take(run.current, loss, aux, accepted, copied(state),
                                   {} if self.rollout is None else dict(_rollout_metrics(self.rollout)),
                                   {**plan.dataset.statistics(), **interval.consumption(self._shape.examples)})
+
+    def _midway(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState,
+                shardings: Placement[TrainState], position, due: Sequence[str], *, evaluation_due: bool,
+                scored: bool, saving: bool, paused: bool) -> tuple[bool, TrainState]:
+        """The step's midway evaluation, of the suites `due` and those its save's scores read (`scored`),
+        after the save that lands before it where one falls (`saving`): whether it scored a due evaluation
+        (`evaluation_due`), and the state back. An evaluation of suites whose programs no warm or earlier
+        evaluation compiled at this rung compiles them on the live path, beside the step's buffers and the
+        communicators' outside XLA's pool, where no warm beside training could (`_warmed`; row 17535: an 8 x
+        B300 run's first one ran out of memory with no checkpoint behind it): the step saved whole and landed
+        first, else not run."""
+        checkpoints, current = self.checkpoints, run.current
+        run.wait_for_evaluation(interval)
+        ranked = plan.saved_suites(paused=paused) if scored else ()
+        names = None if ranked is None else tuple(dict.fromkeys((*due, *ranked)))
+        rung, suites = self._compiler.current(), frozenset(plan.suites if names is None else names)
+        live = not run.scores_compiled(rung, suites)
+        if checkpoints is not None and (saving or live):
+            # Its save landed before the evaluation scoring it, which then loses no training if it fails.
+            self._saves(plan, run, interval, state, position, {}, evaluation_due=False, full=paused or live)
+            checkpoints.wait()
+            if live and (interval.resumable != current or checkpoints.lost(current)):
+                # No save of the step landed (one skipped for room, `Checkpoints.written`): the evaluation
+                # waits for one, the run training on unscored here.
+                _log.warning("step %d's evaluation would compile on the live path with no checkpoint of the "
+                             "step landed; it is not run, the next evaluation trying again", current)
+                return False, state
+        read_taken(self, run)
+        with run.outside_window(), run.held(), region("evaluate"):
+            scored, state = self._evaluator().midway(
+                run, plan, state, shardings, self._compiler.links(self.device_mesh), names,
+                examples=self._consumed(interval))
+        if scored:
+            # Its suites' programs compiled at this rung, which later evaluations read again.
+            run.scored_compiled(rung, suites)
+        return scored and evaluation_due, state
 
     def _saves(self, plan: FitPlan, run: FitRun, interval: Interval, state: TrainState, position,
                scores: Mapping[str, float], *, evaluation_due: bool, final: bool = False,

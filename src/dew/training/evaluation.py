@@ -1421,7 +1421,7 @@ class Evaluator[L, E]:
                shardings: Placement[TrainState], links: Mapping[str, Link],
                batches: Mapping[str, list[Batch]]) -> None:
         """`warm` at `rung`, which the run then holds its warmed suites' programs compiled at
-        (`FitRun.compiling`), and
+        (`FitRun.scored_compiled`), and
         whose failure (its compile's or admission's, agreed on every process as `_admitting`
         agrees it) the run trains past where `survives` says so, as a midway evaluation's (`midway`): kept
         for the run's next wait for its evaluations (`FitRun.wait_for_evaluation`), which says it on every
@@ -1429,7 +1429,7 @@ class Evaluator[L, E]:
         A warm beside training runs off the loop's thread, which says nothing and runs no collective."""
         try:
             self.warm(plan, state, shardings, links, batches)
-            run.compiling(rung, frozenset(batches))
+            run.scored_compiled(rung, frozenset(batches))
         except Exception as failure:
             if not self.survives:
                 raise
