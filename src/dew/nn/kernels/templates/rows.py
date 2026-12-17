@@ -744,6 +744,27 @@ def _spread(array, size: int, width: int, role: str | None = None,
     return size // held, array.ndim == 1 or role == "values", role is not None
 
 
+def _laid_rows(arrays: list, roles: tuple[str | None, ...], parts: int,
+               formed: tuple[Callable, int] | None) -> tuple[jax.Array, str | None]:
+    """The operand a row reduction's rows and each part's width are read from (`reduce_rows`), and its role:
+    its first, a row's parts side by side where it states parts; a formed operand's (`formed`) first side
+    holding a stream's parts side by side, else its first holding a row's own columns."""
+    sides = 0 if formed is None else formed[1]
+    if len(roles) != len(arrays) or (
+            formed is None and roles[0] != "rows" and (parts != 1 or any(roles))) or (
+            formed is not None and (parts < 2 or not 0 < sides <= len(arrays))):
+        raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows' "
+                         f"(or a formed operand's {sides} sides, of parts): {roles}")
+    if formed is None:
+        return arrays[0], "rows"
+    lying = [(array, role) for array, role in zip(arrays[:sides], roles, strict=False)
+             if array is not None and array.ndim == 2 and role != "values"]
+    if not lying:
+        raise ValueError(f"a formed operand's sides {roles[:sides]} hold no row's columns to form its rows "
+                         "from")
+    return next((each for each in lying if each[1] == "rows"), lying[0])
+
+
 @dataclasses.dataclass(frozen=True)
 class Parted:
     """A row reduction's output of a row's `parts` side by side (`reduce_rows`' `parts`): `[rows, parts *
@@ -784,21 +805,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
     roles = parted or (None,) * len(arrays)
-    sides = 0 if formed is None else formed[1]
-    if len(roles) != len(arrays) or (
-            formed is None and roles[0] != "rows" and (parts != 1 or any(roles))) or (
-            formed is not None and (parts < 2 or not 0 < sides <= len(arrays))):
-        raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows' "
-                         f"(or a formed operand's {sides} sides, of parts): {roles}")
-    # The rows and each part's width: the first operand's, or a formed one's from its sides, a stream's parts
-    # side by side where one holds them, else a row's own columns.
-    lying = [(array, role) for array, role in zip(arrays[:sides], roles, strict=False)
-             if array is not None and array.ndim == 2 and role != "values"]
-    x, role = ((arrays[0], "rows") if formed is None else
-               next((each for each in lying if each[1] == "rows"), lying[0] if lying else (None, None)))
-    if x is None:
-        raise ValueError(f"a formed operand's sides {roles[:sides]} hold no row's columns to form its rows "
-                         "from")
+    x, role = _laid_rows(arrays, roles, parts, formed)
     size, width = x.shape[0], x.shape[1] // parts if role == "rows" else x.shape[1]
     spread = tuple(_spread(array, size, width, role, parts)
                    for array, role in zip(arrays, roles, strict=True))
