@@ -1146,25 +1146,32 @@ mod tests {
             );
 
             let mut seed_idx = 0u32;
-            let mut seed_fn = |eg: &mut NativeEGraph, f: FuncId, args: &[u64], out: u64| {
+            let mut seed_fn =
+                |eg: &mut NativeEGraph, f: FuncId, args: &[u64], orig_args: &[u64], out: u64, orig_out: u64| {
+                    let s = seed_idx;
+                    seed_idx += 1;
+                    eg.set_func(
+                        f,
+                        args,
+                        orig_args,
+                        out,
+                        orig_out,
+                        FactWitness::InputSeed { seed_idx: s },
+                    );
+                };
+            let mut seed_rel = |eg: &mut NativeEGraph, r: RelId, args: &[u64], orig_args: &[u64]| {
                 let s = seed_idx;
                 seed_idx += 1;
-                eg.set_func(f, args, out, FactWitness::InputSeed { seed_idx: s });
-            };
-            let mut seed_rel = |eg: &mut NativeEGraph, r: RelId, args: &[u64]| {
-                let s = seed_idx;
-                seed_idx += 1;
-                eg.insert_rel(r, args, FactWitness::InputSeed { seed_idx: s });
+                eg.insert_rel(r, args, orig_args, FactWitness::InputSeed { seed_idx: s });
             };
 
-            seed_fn(&mut eg, FuncId::Reach, &[], 126);
-            seed_rel(&mut eg, RelId::Plain, &[0]);
-            seed_rel(&mut eg, RelId::Plain, &[1]);
-            for cls in [a, b, c, ab, ac, root] {
-                seed_fn(&mut eg, FuncId::Shape, &[cls as u64], shp);
-                seed_fn(&mut eg, FuncId::Dtype, &[cls as u64], s_f32);
-                seed_fn(&mut eg, FuncId::Log2Bound, &[cls as u64], 4);
-                seed_rel(&mut eg, RelId::Number, &[cls as u64]);
+            seed_fn(&mut eg, FuncId::Reach, &[], &[], 126, 126);
+            seed_rel(&mut eg, RelId::Plain, &[0], &[0]);
+            seed_rel(&mut eg, RelId::Plain, &[1], &[1]);
+            for (cls, en) in [(a, ae), (b, be), (c, ce), (ab, abe), (ac, ace), (root, root_enode)] {
+                seed_fn(&mut eg, FuncId::Shape, &[cls as u64], &[en as u64], shp, shp);
+                seed_fn(&mut eg, FuncId::Dtype, &[cls as u64], &[en as u64], s_f32, s_f32);
+                seed_fn(&mut eg, FuncId::Log2Bound, &[cls as u64], &[en as u64], 4, 4);
             }
 
             let term_sets = builtin_term_rulesets();
@@ -1212,25 +1219,37 @@ mod tests {
         let out_t = emitter.lower_enode(factored_enode);
         let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal_step);
         assert!(cert.check_forward_pass(), "emitted EquationalCert must satisfy ref_step < cur_step");
+        assert!(!cert.term_args.is_empty(), "emitted EquationalCert must populate concrete subst/fact args");
+
+        let build_header = |names: &[&str]| -> String {
+            let owned: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
+            let sets = crate::engine::resolve_rulesets(&owned).expect("resolve rulesets");
+            let mut out = crate::rules::declare_term_language();
+            crate::rules::facts_ruleset().write_egglog(&mut out);
+            for rs in &sets {
+                rs.write_egglog(&mut out);
+            }
+            out
+        };
 
         // Compare equivalence & wall-clock speed against upstream `egglog 3.0`.
-        let header = crate::engine::build_term_header(&["identities", "linear"]);
+        let header = build_header(&["identities", "linear"]);
         let prog = r#"
             (set (reach) 126) (plain 0) (plain 1)
             (let a (TermLeaf 0)) (let b (TermLeaf 1)) (let c (TermLeaf 2))
             (let ab (TermBinary a "mul" b 0)) (let ac (TermBinary a "mul" c 0))
             (let root (TermBinary ab "add" ac 1))
-            (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4) (number a)
-            (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4) (number b)
-            (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4) (number c)
-            (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4) (number ab)
-            (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4) (number ac)
-            (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4) (number root)
+            (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4)
+            (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4)
+            (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4)
+            (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4)
+            (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4)
+            (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4)
             (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_identities 1) (run rs_linear 1) (saturate rs_facts))))
             (check (= root (TermBinary a "mul" (TermBinary b "add" c 1) 0)))
         "#;
         let run_egglog = || {
-            let mut s = crate::engine::EGraphSession::new(&header).expect("egglog init");
+            let mut s = crate::engine::EGraphSession::open(&header).expect("egglog init");
             s.run_program(prog).expect("egglog distributivity check");
         };
         run_egglog(); // warm header cache
@@ -1364,7 +1383,6 @@ mod tests {
             .unwrap();
             sess.set_fact(FuncId::Log2Bound, &[TypedArg::Term(ec)], &TypedArg::Int(4))
                 .unwrap();
-            sess.add_rel(RelId::Number, &[TypedArg::Term(ec)]).unwrap();
         }
         let report = sess
             .saturate_term_region(
@@ -1431,12 +1449,12 @@ mod tests {
                 (let ab (TermBinary a "mul" b 0)) (let ac (TermBinary a "mul" c 0))
                 (let root (TermBinary ab "add" ac 1))
                 (set (rime_root "main") root)
-                (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4) (number a)
-                (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4) (number b)
-                (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4) (number c)
-                (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4) (number ab)
-                (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4) (number ac)
-                (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4) (number root)
+                (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4)
+                (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4)
+                (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4)
+                (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4)
+                (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4)
+                (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4)
             "#
             .into(),
             equations: 6,
@@ -1644,7 +1662,11 @@ mod tests {
         );
         assert!(cert.check_forward_pass());
 
-        let header = crate::engine::build_term_header(&["stable", "reuse"]);
+        let mut header = crate::rules::declare_term_language();
+        crate::rules::facts_ruleset().write_egglog(&mut header);
+        for rs in crate::engine::resolve_rulesets(&["stable".into(), "reuse".into()]).unwrap() {
+            rs.write_egglog(&mut header);
+        }
         let prog = r#"
             (set (reach) 126) (set (stock "div") 5) (set (stock "log1p") 6) (plain 1) (plain 2)
             (let x (TermLeaf 0)) (let m (TermLeaf 1)) (let t (TermLeaf 2)) (let one (TermLiteral 0))
@@ -1660,7 +1682,7 @@ mod tests {
             (check (= lp (TermUnary red "log1p" 6)))
         "#;
         let run_egglog = || {
-            let mut eg = crate::engine::EGraphSession::new(&header).expect("egglog init");
+            let mut eg = crate::engine::EGraphSession::open(&header).expect("egglog init");
             eg.run_program(prog).expect("egglog stable+reuse check");
         };
         run_egglog();
@@ -1776,11 +1798,8 @@ mod tests {
         crate::validate::validate_checked_token_dag(&tok_dag)
             .expect("native Affine CheckedDag must pass token boundary validator");
 
-        let header = format!(
-            "{}\n{}\n",
-            crate::scan_rules::declare_token_language(),
-            crate::scan_rules::token_affine_ruleset(false).render()
-        );
+        let mut header = crate::scan_rules::declare_token_language();
+        crate::scan_rules::token_affine_ruleset(false).write_egglog(&mut header);
         let prog = r#"
             (let z (TokenValue 0)) (let a (TokenValue 1)) (let b (TokenValue 2))
             (free z) (free a) (free b)
@@ -1790,7 +1809,7 @@ mod tests {
             (check (= f (AffineDecayed 0 0 z a b)))
         "#;
         let run_egglog = || {
-            let mut eg = crate::engine::EGraphSession::new(&header).expect("egglog init");
+            let mut eg = crate::engine::EGraphSession::open(&header).expect("egglog init");
             eg.run_program(prog).expect("egglog token_affine check");
         };
         run_egglog();

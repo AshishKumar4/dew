@@ -160,7 +160,7 @@ pub enum UnionReason {
     Congruence,
 }
 
-/// Proof provenance for one relation tuple or winning function row .
+/// Proof provenance for one relation tuple or winning function row.
 #[derive(Debug, Clone)]
 pub enum FactWitness {
     /// Seeded before saturation (checked against frozen input contract during replay).
@@ -174,6 +174,17 @@ pub enum FactWitness {
         premise_start: u32,
         premise_len: u16,
     },
+}
+
+/// Complete immutable provenance record for one inserted relation tuple or function row,
+/// carrying concrete original argument/output e-nodes so `proof.rs` can emit `FactCong`.
+#[derive(Debug, Clone)]
+pub struct FactWitnessRecord {
+    pub is_func: bool,
+    pub table_id: u8,
+    pub orig_args: TupleKey,
+    pub orig_out: Option<Val>,
+    pub kind: FactWitness,
 }
 
 /// Uncompressed explanation-forest edge connecting two concrete e-nodes `u_enode` and `v_enode`.
@@ -361,8 +372,8 @@ pub struct NativeEGraph {
     pub orig_enodes: Vec<OrigENode>,
     pub proof_edges: Vec<ProofEdge>,
     pub proof_parent: Vec<Option<(u32, u32)>>,
-    pub fact_witnesses: Vec<FactWitness>,
-    pub subst_pool: Vec<Val>,
+    pub fact_witnesses: Vec<FactWitnessRecord>,
+    pub subst_pool: Vec<(Sort, Val)>,
     pub premise_pool: Vec<u32>,
     /// Monotone epoch incremented after every search/apply + rebuild cycle.
     pub epoch: u32,
@@ -847,11 +858,14 @@ impl NativeEGraph {
         &mut self,
         func: FuncId,
         raw_args: &[Val],
+        orig_args: &[Val],
         raw_out: Val,
+        orig_out: Val,
         witness: FactWitness,
     ) -> bool {
         let sig = func.sig();
         debug_assert_eq!(raw_args.len(), sig.args.len());
+        debug_assert_eq!(orig_args.len(), sig.args.len());
         let mut canon_vals = [0u64; MAX_ARITY];
         for (i, &arg_sort) in sig.args.iter().enumerate() {
             canon_vals[i] = self.canonicalize_val(arg_sort, raw_args[i]);
@@ -862,7 +876,13 @@ impl NativeEGraph {
         }
         let canon_out = self.canonicalize_val(sig.ret, raw_out);
         let witness_id = self.fact_witnesses.len() as u32;
-        self.fact_witnesses.push(witness);
+        self.fact_witnesses.push(FactWitnessRecord {
+            is_func: true,
+            table_id: func as u8,
+            orig_args: TupleKey::from_slice(orig_args),
+            orig_out: Some(orig_out),
+            kind: witness,
+        });
         let ep = self.epoch;
         let tbl = &mut self.funcs[func as usize];
         let row_idx = tbl.rows.len();
@@ -881,9 +901,16 @@ impl NativeEGraph {
     }
 
     /// Inserts a finite relation tuple if not already present canonically.
-    pub fn insert_rel(&mut self, rel: RelId, raw_args: &[Val], witness: FactWitness) -> bool {
+    pub fn insert_rel(
+        &mut self,
+        rel: RelId,
+        raw_args: &[Val],
+        orig_args: &[Val],
+        witness: FactWitness,
+    ) -> bool {
         let sig = rel.sig();
         debug_assert_eq!(raw_args.len(), sig.args.len());
+        debug_assert_eq!(orig_args.len(), sig.args.len());
         let mut canon_vals = [0u64; MAX_ARITY];
         for (i, &arg_sort) in sig.args.iter().enumerate() {
             canon_vals[i] = self.canonicalize_val(arg_sort, raw_args[i]);
@@ -893,7 +920,13 @@ impl NativeEGraph {
             return false;
         }
         let witness_id = self.fact_witnesses.len() as u32;
-        self.fact_witnesses.push(witness);
+        self.fact_witnesses.push(FactWitnessRecord {
+            is_func: false,
+            table_id: rel as u8,
+            orig_args: TupleKey::from_slice(orig_args),
+            orig_out: None,
+            kind: witness,
+        });
         let ep = self.epoch;
         let tbl = &mut self.rels[rel as usize];
         let row_idx = tbl.rows.len();

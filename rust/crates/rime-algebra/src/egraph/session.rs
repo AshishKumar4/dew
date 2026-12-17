@@ -240,16 +240,21 @@ impl NativeSession {
             ));
         }
         let mut raw = [0u64; MAX_ARITY];
+        let mut orig = [0u64; MAX_ARITY];
         for (i, (&expected, arg)) in sig.args.iter().zip(args.iter()).enumerate() {
-            raw[i] = self.encode_arg_mut(expected, arg)?.0;
+            let (r, o) = self.encode_arg_mut(expected, arg)?;
+            raw[i] = r;
+            orig[i] = o;
         }
-        let out = self.encode_arg_mut(sig.ret, val)?.0;
+        let (out, orig_out) = self.encode_arg_mut(sig.ret, val)?;
         let seed_idx = self.next_seed_idx;
         self.next_seed_idx += 1;
         Ok(self.egraph.set_func(
             func,
             &raw[..sig.args.len()],
+            &orig[..sig.args.len()],
             out,
+            orig_out,
             FactWitness::InputSeed { seed_idx },
         ))
     }
@@ -266,14 +271,18 @@ impl NativeSession {
             ));
         }
         let mut raw = [0u64; MAX_ARITY];
+        let mut orig = [0u64; MAX_ARITY];
         for (i, (&expected, arg)) in sig.args.iter().zip(args.iter()).enumerate() {
-            raw[i] = self.encode_arg_mut(expected, arg)?.0;
+            let (r, o) = self.encode_arg_mut(expected, arg)?;
+            raw[i] = r;
+            orig[i] = o;
         }
         let seed_idx = self.next_seed_idx;
         self.next_seed_idx += 1;
         Ok(self.egraph.insert_rel(
             rel,
             &raw[..sig.args.len()],
+            &orig[..sig.args.len()],
             FactWitness::InputSeed { seed_idx },
         ))
     }
@@ -587,8 +596,9 @@ impl NativeSession {
                         ));
                     }
                     let mut raw = [0u64; MAX_ARITY];
+                    let mut orig = [0u64; MAX_ARITY];
                     for (ci, (&expected, &nidx)) in sig.args.iter().zip(args.iter()).enumerate() {
-                        let (s, rv, _) = *self.node_table.get(nidx).ok_or_else(|| {
+                        let (s, rv, ov) = *self.node_table.get(nidx).ok_or_else(|| {
                             format!("set {} arg {ci} index {nidx} out of range", sig.name)
                         })?;
                         if s != expected {
@@ -598,8 +608,9 @@ impl NativeSession {
                             ));
                         }
                         raw[ci] = rv;
+                        orig[ci] = ov;
                     }
-                    let (vs, vrv, _) = *self.node_table.get(*val).ok_or_else(|| {
+                    let (vs, vrv, vov) = *self.node_table.get(*val).ok_or_else(|| {
                         format!("set {} value index {val} out of range", sig.name)
                     })?;
                     if vs != sig.ret {
@@ -613,7 +624,9 @@ impl NativeSession {
                     self.egraph.set_func(
                         *func,
                         &raw[..sig.args.len()],
+                        &orig[..sig.args.len()],
                         vrv,
+                        vov,
                         FactWitness::InputSeed { seed_idx },
                     );
                 }
@@ -628,8 +641,9 @@ impl NativeSession {
                         ));
                     }
                     let mut raw = [0u64; MAX_ARITY];
+                    let mut orig = [0u64; MAX_ARITY];
                     for (ci, (&expected, &nidx)) in sig.args.iter().zip(args.iter()).enumerate() {
-                        let (s, rv, _) = *self.node_table.get(nidx).ok_or_else(|| {
+                        let (s, rv, ov) = *self.node_table.get(nidx).ok_or_else(|| {
                             format!("fact {} arg {ci} index {nidx} out of range", sig.name)
                         })?;
                         if s != expected {
@@ -639,12 +653,14 @@ impl NativeSession {
                             ));
                         }
                         raw[ci] = rv;
+                        orig[ci] = ov;
                     }
                     let seed_idx = self.next_seed_idx;
                     self.next_seed_idx += 1;
                     self.egraph.insert_rel(
                         *rel,
                         &raw[..sig.args.len()],
+                        &orig[..sig.args.len()],
                         FactWitness::InputSeed { seed_idx },
                     );
                 }

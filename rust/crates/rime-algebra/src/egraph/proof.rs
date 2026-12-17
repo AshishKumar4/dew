@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use crate::egraph::{FACT_WITNESS_TAG, FactWitness, NativeEGraph, ProofEdge, UnionReason, Val};
-use crate::schema::{CtorId, Sort};
+use crate::schema::{ALL_FUNCS, ALL_RELS, CtorId, Sort};
 
 /// Soundness judgment class attached to a certificate (Token != Exact!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,11 +346,15 @@ impl<'a> CertEmitter<'a> {
                 }
                 let p_start = self.ref_steps.len();
                 self.ref_steps.extend_from_slice(&prem_steps);
-                // Lower substitution values into `term_args` (exact sorts provided by rule schema).
+                // Lower concrete typed substitution values into `term_args`.
                 let s_start = self.term_args.len();
                 let s_lo = *subst_start as usize;
                 let s_hi = s_lo + *subst_len as usize;
-                let _ = (s_lo, s_hi); // Concrete typed substitution lowering wired with rule metadata.
+                let mut lowered_subst = Vec::with_capacity(*subst_len as usize);
+                for &(sort, val) in &self.egraph.subst_pool[s_lo..s_hi] {
+                    lowered_subst.push(self.lower_val(sort, val));
+                }
+                self.term_args.extend_from_slice(&lowered_subst);
                 let s_len = self.term_args.len() - s_start;
                 let s = self.steps.len();
                 self.steps.push(CertStep::Rule {
@@ -444,47 +448,75 @@ impl<'a> CertEmitter<'a> {
         if let Some(&step) = self.fact_cache.get(&fw_id) {
             return Ok(step);
         }
-        let step = match &self.egraph.fact_witnesses[fw_id as usize] {
+        let rec = self.egraph.fact_witnesses[fw_id as usize].clone();
+        let (arg_sorts, ret_sort): (&[Sort], Option<Sort>) = if rec.is_func {
+            let sig = ALL_FUNCS[rec.table_id as usize].sig();
+            (sig.args, Some(sig.ret))
+        } else {
+            (ALL_RELS[rec.table_id as usize].sig().args, None)
+        };
+        let mut lowered_args = Vec::with_capacity(arg_sorts.len());
+        for (i, &s) in arg_sorts.iter().enumerate() {
+            lowered_args.push(self.lower_val(s, rec.orig_args.vals[i]));
+        }
+        let out_term = match (ret_sort, rec.orig_out) {
+            (Some(rs), Some(ov)) => Some(self.lower_val(rs, ov)),
+            _ => None,
+        };
+        let step = match rec.kind {
             FactWitness::InputSeed { seed_idx } => {
+                let arg_start = self.term_args.len();
+                self.term_args.extend_from_slice(&lowered_args);
                 let s = self.steps.len();
                 self.steps.push(CertStep::FactInput {
-                    seed_idx: *seed_idx,
-                    is_func: false,
-                    table_id: 0,
-                    arg_start: 0,
-                    arg_len: 0,
-                    out_term: None,
+                    seed_idx,
+                    is_func: rec.is_func,
+                    table_id: rec.table_id,
+                    arg_start,
+                    arg_len: lowered_args.len(),
+                    out_term,
                 });
                 s
             }
             FactWitness::RuleDerived {
                 rule_id,
                 experimental,
+                subst_start,
+                subst_len,
                 premise_start,
                 premise_len,
-                ..
             } => {
-                let p_lo = *premise_start as usize;
-                let p_hi = p_lo + *premise_len as usize;
-                let mut prem_steps = Vec::with_capacity(*premise_len as usize);
+                let p_lo = premise_start as usize;
+                let p_hi = p_lo + premise_len as usize;
+                let mut prem_steps = Vec::with_capacity(premise_len as usize);
                 for &sub_w in &self.egraph.premise_pool[p_lo..p_hi] {
                     if (sub_w & FACT_WITNESS_TAG) != 0 {
                         prem_steps.push(self.emit_fact_witness(sub_w & !FACT_WITNESS_TAG)?);
                     }
                 }
+                let s_lo = subst_start as usize;
+                let s_hi = s_lo + subst_len as usize;
+                let mut lowered_subst = Vec::with_capacity(subst_len as usize);
+                for &(sort, val) in &self.egraph.subst_pool[s_lo..s_hi] {
+                    lowered_subst.push(self.lower_val(sort, val));
+                }
+                let arg_start = self.term_args.len();
+                self.term_args.extend_from_slice(&lowered_args);
+                let subst_term_start = self.term_args.len();
+                self.term_args.extend_from_slice(&lowered_subst);
                 let p_start = self.ref_steps.len();
                 self.ref_steps.extend_from_slice(&prem_steps);
                 let s = self.steps.len();
                 self.steps.push(CertStep::FactRule {
-                    rule_id: *rule_id,
-                    experimental: *experimental,
-                    is_func: false,
-                    table_id: 0,
-                    arg_start: 0,
-                    arg_len: 0,
-                    out_term: None,
-                    subst_start: 0,
-                    subst_len: 0,
+                    rule_id,
+                    experimental,
+                    is_func: rec.is_func,
+                    table_id: rec.table_id,
+                    arg_start,
+                    arg_len: lowered_args.len(),
+                    out_term,
+                    subst_start: subst_term_start,
+                    subst_len: lowered_subst.len(),
                     premise_start: p_start,
                     premise_len: prem_steps.len(),
                 });
@@ -493,6 +525,87 @@ impl<'a> CertEmitter<'a> {
         };
         self.fact_cache.insert(fw_id, step);
         Ok(step)
+    }
+
+    /// Proves that fact witness `fw_id` holds at concrete `(target_args, target_out)`, wrapping
+    /// the base fact step in `CertStep::FactCong` with concrete argument/output equality chains
+    /// whenever any EQ-sort or `TermVec` argument differs from the witness's original e-nodes.
+    pub fn prove_fact_for_args(
+        &mut self,
+        fw_id: u32,
+        target_args: &[Val],
+        target_out: Option<Val>,
+    ) -> Result<usize, String> {
+        let base_step = self.emit_fact_witness(fw_id)?;
+        let rec = self.egraph.fact_witnesses[fw_id as usize].clone();
+        let (arg_sorts, ret_sort): (&[Sort], Option<Sort>) = if rec.is_func {
+            let sig = ALL_FUNCS[rec.table_id as usize].sig();
+            (sig.args, Some(sig.ret))
+        } else {
+            (ALL_RELS[rec.table_id as usize].sig().args, None)
+        };
+        if target_args.len() != arg_sorts.len() {
+            return Err("prove_fact_for_args arity mismatch".into());
+        }
+        let mut any_diff = false;
+        let mut eq_steps = Vec::with_capacity(arg_sorts.len() + usize::from(ret_sort.is_some()));
+        let mut lowered_targets = Vec::with_capacity(arg_sorts.len());
+        for (i, &s) in arg_sorts.iter().enumerate() {
+            let orig_v = rec.orig_args.vals[i];
+            let tgt_v = target_args[i];
+            lowered_targets.push(self.lower_val(s, tgt_v));
+            if orig_v != tgt_v {
+                any_diff = true;
+            }
+            if s.is_eq_sort() {
+                eq_steps.push(self.prove_enodes_equal(orig_v as u32, tgt_v as u32)?);
+            } else {
+                if orig_v != tgt_v {
+                    return Err(format!("non-EQ fact congruence mismatch at arg {i}"));
+                }
+                let t = self.lower_val(s, tgt_v);
+                let r = self.steps.len();
+                self.steps.push(CertStep::Refl { term: t });
+                eq_steps.push(r);
+            }
+        }
+        let lowered_out = match (ret_sort, rec.orig_out, target_out) {
+            (Some(rs), Some(ov), Some(tv)) => {
+                let lt = self.lower_val(rs, tv);
+                if ov != tv {
+                    any_diff = true;
+                }
+                if rs.is_eq_sort() {
+                    eq_steps.push(self.prove_enodes_equal(ov as u32, tv as u32)?);
+                } else {
+                    if ov != tv {
+                        return Err("non-EQ fact congruence output mismatch".into());
+                    }
+                    let r = self.steps.len();
+                    self.steps.push(CertStep::Refl { term: lt });
+                    eq_steps.push(r);
+                }
+                Some(lt)
+            }
+            _ => None,
+        };
+        if !any_diff {
+            return Ok(base_step);
+        }
+        let arg_start = self.term_args.len();
+        self.term_args.extend_from_slice(&lowered_targets);
+        let ref_start = self.ref_steps.len();
+        self.ref_steps.extend_from_slice(&eq_steps);
+        let s = self.steps.len();
+        self.steps.push(CertStep::FactCong {
+            base_fact_step: base_step,
+            arg_start,
+            arg_len: lowered_targets.len(),
+            out_term: lowered_out,
+            ref_start,
+            ref_len: eq_steps.len(),
+        });
+        Ok(s)
     }
 
     pub fn finish(

@@ -964,7 +964,15 @@ fn apply_rule_actions(
             return p;
         }
         let subst_start = eg.subst_pool.len() as u32;
-        eg.subst_pool.extend_from_slice(env);
+        for (&sort, &val) in rule.var_sorts.iter().zip(env.iter()) {
+            let concrete = if sort.is_eq_sort() {
+                let canon = eg.canonicalize_val(sort, val) as u32;
+                eg.rep_enode(sort, canon) as Val
+            } else {
+                val
+            };
+            eg.subst_pool.push((sort, concrete));
+        }
         let premise_start = eg.premise_pool.len() as u32;
         eg.premise_pool.extend_from_slice(witnesses);
         let p = (
@@ -1015,11 +1023,13 @@ fn apply_rule_actions(
             }
             CompiledAction::Set { func, args, rhs } => {
                 let mut arg_vals = [0u64; MAX_ARITY];
+                let mut orig_vals = [0u64; MAX_ARITY];
                 let mut ok = true;
                 for (i, a) in args.iter().enumerate() {
                     match eval_build_expr(egraph, a, env) {
-                        Some((cv, _, ac)) => {
+                        Some((cv, oe, ac)) => {
                             arg_vals[i] = cv;
+                            orig_vals[i] = oe;
                             changed |= ac;
                         }
                         None => {
@@ -1031,7 +1041,7 @@ fn apply_rule_actions(
                 if !ok {
                     continue;
                 }
-                let Some((rv, _, rc)) = eval_build_expr(egraph, rhs, env) else {
+                let Some((rv, roe, rc)) = eval_build_expr(egraph, rhs, env) else {
                     continue;
                 };
                 changed |= rc;
@@ -1045,17 +1055,26 @@ fn apply_rule_actions(
                     premise_start,
                     premise_len,
                 };
-                if egraph.set_func(*func, &arg_vals[..args.len()], rv, witness) {
+                if egraph.set_func(
+                    *func,
+                    &arg_vals[..args.len()],
+                    &orig_vals[..args.len()],
+                    rv,
+                    roe,
+                    witness,
+                ) {
                     changed = true;
                 }
             }
             CompiledAction::InsertRel { rel, args } => {
                 let mut arg_vals = [0u64; MAX_ARITY];
+                let mut orig_vals = [0u64; MAX_ARITY];
                 let mut ok = true;
                 for (i, a) in args.iter().enumerate() {
                     match eval_build_expr(egraph, a, env) {
-                        Some((cv, _, ac)) => {
+                        Some((cv, oe, ac)) => {
                             arg_vals[i] = cv;
+                            orig_vals[i] = oe;
                             changed |= ac;
                         }
                         None => {
@@ -1077,7 +1096,12 @@ fn apply_rule_actions(
                     premise_start,
                     premise_len,
                 };
-                if egraph.insert_rel(*rel, &arg_vals[..args.len()], witness) {
+                if egraph.insert_rel(
+                    *rel,
+                    &arg_vals[..args.len()],
+                    &orig_vals[..args.len()],
+                    witness,
+                ) {
                     changed = true;
                 }
             }
