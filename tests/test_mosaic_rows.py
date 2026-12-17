@@ -300,12 +300,13 @@ def _totaled_and_summed(x):
     return y, summed, stats
 
 
-def _stores_across_a_pair(reduction, chip: str) -> bool:
-    """Whether `reduction` of `(4, 65536)` fp32 rows lowers for `chip` to one Mosaic GPU launch whose CTAs
-    store across their pair (`across.total_across_pair`'s distributed shared memory)."""
+def _stores_across_a_pair(reduction, chip: str, rows: int = 4) -> tuple[bool, int]:
+    """Whether `reduction` of `(rows, 65536)` fp32 rows lowers for `chip` to one Mosaic GPU launch whose
+    CTAs store across their pair (`across.total_across_pair`'s distributed shared memory), and the CTAs it
+    launches (its grid's programs times its cluster's)."""
     from jax.extend import core as jcore
 
-    shape = jax.ShapeDtypeStruct((4, 65536), jnp.float32)
+    shape = jax.ShapeDtypeStruct((rows, 65536), jnp.float32)
     with generation.assumed(chip):
         lowered = lowered_for(reduction, (shape,), chip)
         closed = jax.make_jaxpr(reduction)(shape)
@@ -313,7 +314,9 @@ def _stores_across_a_pair(reduction, chip: str) -> bool:
     kernels = [eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive in programs.NATIVE_KERNELS]
     stored = {eqn.primitive.name for kernel in kernels for body in jcore.jaxprs_in_params(kernel.params)
               for eqn in programs.equations(body)}
-    return "async_store_smem" in stored
+    # The CTAs the launch issues: its `gpu.launch`'s grid as CUDA takes it, a pair's two CTAs each.
+    (call,) = kernel_calls(lowered, unrun=True)
+    return "async_store_smem" in stored, math.prod(mosaic_grid(call.ir))
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
@@ -322,8 +325,14 @@ def test_a_row_wider_than_a_ctas_shared_memory_reduces_over_a_pair(chip):
     staging its half of a row and the halves' sums totaled across the pair through distributed shared
     memory (`across.total_across_pair`): it lowers for an H100 and a B200 and stores across its pair (row
     16566 C1: QuACK's cluster reduction of a wide row, read from device memory once; interpreted, it runs
-    on one CTA, as the 65536-wide reduction checks)."""
-    assert _stores_across_a_pair(_totaled, chip)
+    on one CTA, as the 65536-wide reduction checks); of more rows than a wave's pairs, its pairs one wave of
+    the device's CTAs (a CTA a multiprocessor at that width, two a pair)."""
+    paired, ctas = _stores_across_a_pair(_totaled, chip)
+    assert paired and ctas == 2 * 4, ctas
+    with generation.assumed(chip):
+        multiprocessors = generation.gpu_target().multiprocessors
+    paired, ctas = _stores_across_a_pair(_totaled, chip, rows=4 * multiprocessors)
+    assert paired and ctas <= multiprocessors, (ctas, multiprocessors)
 
 
 @pytest.mark.parametrize("chip", ["sm90", "sm100"])
@@ -331,7 +340,7 @@ def test_a_wide_row_whose_map_sums_its_rows_reduces_on_one_cta(chip):
     """A wide row's forward reduction whose map sums its mapped rows again (`reduce_rows`' `along`) runs
     on one CTA, never a pair: each of a pair's CTAs maps its half of a row, so each would sum its half alone
     and write it as the whole row's."""
-    assert not _stores_across_a_pair(_totaled_and_summed, chip)
+    assert not _stores_across_a_pair(_totaled_and_summed, chip)[0]
 
 
 def a_row_reduced_over_a_pair_maps_both_halves_by_the_whole_rows_total():

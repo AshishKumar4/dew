@@ -863,8 +863,11 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
         # Its programs those the multiprocessors hold at once (a pair's two CTAs one program), a reverse's
         # at most as asked: one wave, each program reading its weight row once and walking its residue's
         # rows (`_Reduction.run`), at most as many as they are.
-        resident = max(1, held_programs(target, columns, live, scratch=scratch) // (2 if paired else 1))
-        most = max(1, (target.multiprocessors or 1) * resident // period)
+        # The device's CTA slots, then a pair's two CTAs a program each (a pair staging half of a 65536-wide
+        # row's 128 KiB holds one CTA a multiprocessor: half its multiprocessors' programs), a residue's
+        # share of them.
+        slots = (target.multiprocessors or 1) * max(1, held_programs(target, columns, live, scratch=scratch))
+        most = max(1, slots // (2 if paired else 1) // period)
         groups = whole_programs(target, size, width, period, min(groups, most) if reverse else most,
                                 mosaic=mosaic) or groups
     count = groups * period
