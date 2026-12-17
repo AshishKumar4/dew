@@ -469,9 +469,9 @@ class _Span(NamedTuple):
     def of(cls, direct: bool, start, columns: int, width: int) -> "_Span":
         """The `columns` columns of a `width`-wide row from `start`."""
         if direct:
-            return cls(True, pl.ds(start, columns), None, columns)
+            return cls(direct=True, place=pl.ds(start, columns), mask=None, columns=columns)
         at = start + jnp.arange(columns)
-        return cls(False, at, at < width, columns)
+        return cls(direct=False, place=at, mask=at < width, columns=columns)
 
     def load(self, ref, row=None) -> jax.Array:
         """The span of `ref`'s row `row`, or of `ref` itself where None (a vector a row reads whole)."""
