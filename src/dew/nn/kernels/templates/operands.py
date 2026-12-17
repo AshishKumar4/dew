@@ -10,10 +10,9 @@ from typing import Protocol
 
 import jax
 import jax.numpy as jnp
-from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
 
-from dew.nn.kernels.templates import mosaic, product
+from dew.nn.kernels.templates import issuer, mosaic, product
 
 
 class Issuing(Protocol):
@@ -64,13 +63,9 @@ def in_memory(x) -> bool:
 
 
 def _transposed(ref):
-    """`ref.T`, or the stored block a view read as its transpose (its last transform `.transpose((1, 0))`)
-    views."""
-    transforms = ref.transforms if isinstance(ref, state_types.TransformedRef) else ()
-    if transforms and isinstance(transforms[-1], state_types.TransposeTransform) and (
-            transforms[-1].permutation == (1, 0)):
-        return state_types.TransformedRef(ref.ref, transforms[:-1]) if transforms[:-1] else ref.ref
-    return ref.T
+    """`ref.T`, or the stored block a view read as its transpose views (`issuer.stored_view`)."""
+    stored, transposed = issuer.stored_view(ref)
+    return stored if transposed else ref.T
 
 
 class Parts:
@@ -159,9 +154,11 @@ class Issuer:
                 use(buffer, writing=False)
         return refs
 
-    def _issue(self, entries: Iterable, acc, *, retired: bool = False):
-        """One accumulator's products in issue order. Neither operand is in flight until both are
-        staged. A wait made staging the right operand must not retire the new left operand."""
+    def _issue(self, entries: Iterable, acc, *, retired: bool = False,
+               terms: Sequence[tuple[int, int]] | None = None):
+        """One accumulator's products in issue order, of their parts' `terms` alone where given (`summed`'s
+        descending three parts, `Family.apart`). Neither operand is in flight until both are staged. A wait
+        made staging the right operand must not retire the new left operand."""
         family = self.call.family
         pending: set[int] = set()
         reading: set[int] = set()
@@ -174,17 +171,19 @@ class Issuer:
 
         for entry in entries:
             if isinstance(entry, product.Blocks):
-                acc = jax.lax.fori_loop(0, entry.count, functools.partial(self._block, entry),
+                acc = jax.lax.fori_loop(0, entry.count, functools.partial(self._block, entry, terms=terms),
                                         family.as_tile(acc))
                 continue
             name, lhs, rhs = entry
             lhs = lhs() if callable(lhs) else lhs
+            descending = isinstance(entry, product.Descending)
             registered = self._registered(name, lhs)
             if registered is None:
                 left = self._operand(lhs, name, rhs, use)
                 right = self._operand(rhs, name, lhs, use)
-                acc = family.issued(acc, left, right, self.call.interpret)
+                acc = family.issued(acc, left, right, self.call.interpret, descending=descending, terms=terms)
             else:
+                assert not descending, f"{name}'s descending product reads its left operand in memory"
                 (right,) = self._operand(rhs, name, lhs, use)
                 acc = family.register_products(acc, registered, right)
             if retired:
@@ -216,14 +215,20 @@ class Issuer:
             shape = (lhs.shape[0], rhs.shape[1])
         family = self.call.family
 
-        def unscaled():
+        def unscaled(parts: tuple[int, int] | None = None):
             nonlocal first
-            while first is not None and scaled(first) is None:
+            while first is not None and scaled(first) is None and self._apart(first) == parts:
                 yield first
                 first = next(entries, None)
 
         def group(entry: tuple | product.Blocks) -> jax.Array:
             nonlocal first
+            if (parts := self._apart(entry)) is not None:
+                # Its run of descending products of three parts, each term's or order's products of every
+                # one in an accumulator of its own, as one such product's (`_product`).
+                run = list(unscaled(parts))
+                return family.apart(shape, parts, lambda terms, acc: self._issue(
+                    run, acc, retired=retired, terms=terms), grouped=self.call.grouped_terms)
             if (single := scaled(entry)) is None:
                 return family.summed(shape, functools.partial(self._issue, unscaled(), retired=retired))
             name, factor, right = single
@@ -243,12 +248,13 @@ class Issuer:
 
     def summed_together(self, groups: list) -> tuple[Callable[[], jax.Array], ...]:
         """Issue independent in-memory groups together. A group staging operands retires before
-        the next one can overwrite them. Scaled, register and looped groups run at their reads."""
+        the next one can overwrite them. Scaled, register, looped and descending groups run at their reads."""
         entries = [list(self._entries(group)) for group in groups]
         shapes, staged = [], False
+        apart = (product.Blocks, product.Descending)
         for found in entries:
             for at, entry in enumerate(found):
-                if (isinstance(entry, product.Blocks) or isinstance(entry[1], product.Scaled)
+                if (isinstance(entry, apart) or isinstance(entry[1], product.Scaled)
                         or (isinstance(self.buffers.get(entry[0]), int) and not in_memory(entry[1]))):
                     return tuple(functools.partial(self.summed, group) for group in entries)
                 _, lhs, rhs = entry
@@ -269,13 +275,47 @@ class Issuer:
                          and isinstance(entry.left(0), Parts) and isinstance(entry.right(0), Parts)))
             if as_is:
                 yield entry
+            elif entry.descending:
+                yield from (product.Descending(entry.name, entry.left(j), entry.right(j))
+                            for j in reversed(range(entry.count)))
             else:
                 yield from ((entry.name, entry.left(j), entry.right(j)) for j in range(entry.count))
 
-    def _block(self, blocks: product.Blocks, j, acc):
-        """`acc` with block `j`'s product of `blocks` issued onto it (`summed`'s loop)."""
+    def _block(self, blocks: product.Blocks, j, acc, *, terms: Sequence[tuple[int, int]] | None = None):
+        """`acc` with block `j`'s product of `blocks` issued onto it (`summed`'s loop), of its parts' `terms`
+        alone where given (`_issue`'s), a descending one's blocks last first (`product.Blocks.descending`)."""
+        family = self.call.family
+        if blocks.descending:
+            j = blocks.count - 1 - j
         left, right = blocks.left(j), blocks.right(j)
-        return self.call.family.issued(acc, left.refs, right.refs, self.call.interpret)
+        return family.issued(acc, left.refs, right.refs, self.call.interpret, descending=blocks.descending,
+                             terms=terms)
+
+    def _apart(self, entry) -> tuple[int, int] | None:
+        """The parts of a descending product of more than two parts on a side (`product.Descending`, a
+        descending `product.Blocks`), which `summed` sums term by term (`Family.apart`), else None: its terms
+        accumulated onto one another truncate at a tensor core's accumulation as a lone product's would, the
+        depth order kept apart from the accumulators it issues into."""
+        if isinstance(entry, product.Blocks):
+            parts = (len(entry.left(0).refs), len(entry.right(0).refs)) if entry.descending else (1, 1)
+        elif isinstance(entry, product.Descending):
+            parts = (self._parts(entry.lhs, entry.name), self._parts(entry.rhs, entry.name))
+        else:
+            return None
+        return parts if max(parts) > 2 else None
+
+    def _parts(self, x, name: str) -> int:
+        """The parts operand `x` of the product `name` is issued in (`_operand`'s), staging none."""
+        if callable(x):
+            return self._parts(x(), name)
+        if isinstance(x, product.Transposed):
+            return self._parts(x.value, name)
+        if isinstance(x, product.Exact):
+            return len(self.buffers[f"{name}.exact"])
+        if isinstance(x, Parts):
+            return len(x.refs)
+        buffers = self.buffers[name]
+        return len(buffers[0] if isinstance(buffers, list) else buffers)
 
     def _registered(self, name: str, lhs) -> tuple | None:
         """`lhs`'s parts in registers where its product takes it there (its buffers a count, `Issuer`'s),
@@ -316,7 +356,8 @@ class Issuer:
                                               for i, _ in product.terms(len(registered), 1)))
         left, right = self._operand(lhs, name, rhs), self._operand(rhs, name, lhs)
         if max(len(left), len(right)) <= 2:
-            return family.summed(shape, lambda acc: family.issued(
-                acc, left, right, interpret, support=support))
-        return family.apart(shape, left, right, interpret, grouped=self.call.grouped_terms)
+            return family.summed(shape, lambda acc: family.issued(acc, left, right, interpret,
+                                                                  support=support))
+        return family.apart(shape, (len(left), len(right)), lambda terms, acc: family.issued(
+            acc, left, right, interpret, terms=terms), grouped=self.call.grouped_terms)
 

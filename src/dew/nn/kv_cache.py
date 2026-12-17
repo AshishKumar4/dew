@@ -49,7 +49,7 @@ from jax.sharding import PartitionSpec as P
 from typing_extensions import TypeIs
 
 from dew import _cache
-from dew.batch import prefix_sum
+from dew.layout import prefix_sum
 from dew.mesh import LayoutRefused, logical_spec, mesh_axes
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind, with_gradients_formed_at
@@ -1831,7 +1831,7 @@ class Append:
 
     def documents(self, segments: jax.Array | None) -> jax.Array:
         """Store the call's tokens' documents beside their keys and return every slot's, `[rows, capacity]`:
-        a call's `segments` `[rows, tokens]` (`dew.batch.Coordinates.segments`, from 1, 0 padding; None,
+        a call's `segments` `[rows, tokens]` (`dew.layout.Coordinates.segments`, from 1, 0 padding; None,
         one document a row) numbered on from the row's, its first document continuing the row's last as
         its first token continues the row's state (`Coordinates.starts`), the row's first document 1. So a
         later call reads its own document's keys alone (`dew.nn.mixers.attention`), and a call never names

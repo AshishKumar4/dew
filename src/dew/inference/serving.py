@@ -91,15 +91,7 @@ from dew import _cache
 from dew._coordination import agreed_reads
 from dew._hashing import array_fingerprint
 from dew._records import JSON
-from dew.batch import (
-    COORDINATES_FIELD,
-    POSITIONS_FIELD,
-    VALIDITY_FIELD,
-    Variables,
-    laid_coordinates,
-    token_positions,
-    token_validity,
-)
+from dew.batch import COORDINATES_FIELD, POSITIONS_FIELD, VALIDITY_FIELD, Variables
 from dew.collective import collective_host, pinned_get
 from dew.inference.engine import Timed, Waiting, normalized, reloaded, settled
 from dew.inference.pages import Pages, States, prefix_hashes
@@ -136,6 +128,7 @@ from dew.inference.tasks import (
     prepared_inputs,
     shape_bucket,
 )
+from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.lora import adapter_names
 from dew.mesh import batch_axes
 from dew.nn.backbones.layer_names import restaged, stacked_by_stage, stage_count, stored_layers

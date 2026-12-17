@@ -466,7 +466,7 @@ their gradient in each layout's own float32 order, past the gate's bound from it
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do(layout):
-    """LFM2's gated short convolution over forks (`dew.batch.Forks`) gives each document's tokens, and the
+    """LFM2's gated short convolution over forks (`dew.layout.Forks`) gives each document's tokens, and the
     gradients through them, what its own row of its ancestors and itself gives (check 1;
     `forks_support`): each convolves after its chain's last tokens (`forked_conv`), through a parent shorter
     than the conv reads behind."""

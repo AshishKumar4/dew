@@ -34,7 +34,7 @@ from flax.typing import Dtype, PrecisionLike
 from jax import lax
 
 from dew.algebra import scan
-from dew.batch import document_firsts, real_bounds
+from dew.layout import document_firsts, real_bounds
 from dew.mesh import LayoutRefused
 from dew.nn.activations import logistic, silu
 from dew.nn.blocks import normal_kernel
@@ -234,7 +234,7 @@ def entered_mamba3(x, dt, A, B, C, lam, theta, carried: Carried, forked, starts,
     """`chunk_mamba3` over a forked call (`dew.nn.linear.forked_scan`), in one pass whatever its depth:
     `carried`'s leaves `[B, 1, ...]` the row's start (a cache's carry, or zero), `forked` the call's
     `(loads, stores, held)` (`recurrence_chunk.Chunk.loads`), each of `starts`' documents (the row's first
-    slot beginning one, `dew.batch.document_firsts`) continuing table slot `loads[d]` (one, the start; past
+    slot beginning one, `dew.layout.document_firsts`) continuing table slot `loads[d]` (one, the start; past
     one, the final carry of the earlier document that stored it; zero, none) and storing its own in
     `stores[d]`. Each document's angles run on from its source's (a scan over the row's documents, a carry
     of angles each), its first real token writes its source's last token again at its `(1 - lambda) dt` (the
@@ -397,7 +397,7 @@ class Mamba3(nn.Module):
     # A call over forks and a server's mixed call (`dew.nn.kv_cache.AdmittedRows`), each row its own state.
     reads: ClassVar[frozenset[str]] = frozenset({"forks", "admitted"})
     """Of the call's `MIXING` fields (`dew.nn.inputs.MixerCall`), the documents that continue another
-    (`dew.batch.Forks`), each from the carry its parent leaves (`entered_mamba3`, `forked_scan`); no mask or
+    (`dew.layout.Forks`), each from the carry its parent leaves (`entered_mamba3`, `forked_scan`); no mask or
     bias, which a recurrence reading every earlier token of its document has no way to narrow."""
 
     emb_features: int

@@ -22,9 +22,10 @@ from flax import linen as nn, struct
 from typing_extensions import TypeVar, get_protocol_members
 
 from dew._distributions import draw, wellformed
-from dew.batch import Variables, coordinates, real_slots, token_id, token_ids
+from dew.batch import Variables, token_id, token_ids
 from dew.inputs.spec import Field
 from dew.interop.weights import decoding_storage
+from dew.layout import coordinates, real_slots
 from dew.nn import categorical
 from dew.nn.inputs import (
     ModelInputs,

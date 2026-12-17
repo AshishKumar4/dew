@@ -24,9 +24,11 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax._src.lib.mlir.dialects import gpu as mgpu_gpu
 from jax._src.pallas.mosaic_gpu import core as plgpu_core
 from jax._src.state import types as state_types
 from jax.experimental import pallas as pl
+from jax.experimental.mosaic.gpu import launch_context as mgpu_launch
 from jax.experimental.pallas import mosaic_gpu as plgpu
 
 from dew import _cache, _records
@@ -90,6 +92,15 @@ class Topology:
             return {}
         return {'leader_tracked': plgpu.CopyPartition.PARTITIONED(dimension),
                 'collective_axes': rings.CLUSTER}
+
+    def lane_copied(self, dimension: int) -> dict:
+        """`copied`'s partition as a lane-level copy states it (Mosaic GPU's own `LaunchContext.async_copy`,
+        an inline body's: a gathered ring's four-row gathers, `gathered.Gathers`): the pair's cluster
+        dimension as Mosaic GPU names Pallas's `rings.CLUSTER` (its last cluster axis, `x`)."""
+        if not self.paired:
+            return {}
+        return {'collective': (mgpu_gpu.Dimension.x,),
+                'leader_tracked': mgpu_launch.CopyPartition.PARTITIONED(dimension)}
 
     def replicated(self) -> dict:
         """A load each CTA of the pair takes whole into its own slot, tracked by the leader's barrier: a block
@@ -888,9 +899,10 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
         if multicast:
             raise NotImplementedError("tcgen05's pair of CTAs shares a product, not a multicast ring "
                                       "(`PAIR`: each CTA loads its half of a step's block)")
-        if self.topology.paired and (gathered or any(count > 1 for count in (copies or {}).values())):
+        if self.topology.paired and any(count > 1 for count in (copies or {}).values()):
             raise NotImplementedError("a pair's streams are its blocks whole, each CTA's half or the whole "
-                                      "block (`PairedRing`): no gathered rows or copies in pieces")
+                                      "block (`PairedRing`), or each CTA's own gathered rows "
+                                      "(`gathered.Committed`'s `topology`): no copies in pieces")
         # A gathered stream's rows are its load warp's four-row gathers (`gathered.Committed`).
         streams = {name: gathered_rows.ring(shape, dtype, stages, released_by_products=True)
                    if name in gathered else
@@ -911,8 +923,11 @@ class Tcgen05Rings(Tcgen05Issuer, ring_family.RingFamily[Accumulator]):
 
         del views
         if self.topology.paired:
+            # A gathered stream's slots each CTA's own rows (`gathered.Committed`'s `topology`).
             return {name: (PairedScaleRing if 'tmem' in scoped else PairedRing)(**scoped,
                                                                                  topology=self.topology)
+                    if isinstance(scoped['full'].dtype, plgpu_core.BarrierType)
+                    else gathered.Committed(**scoped, topology=self.topology)
                     for name, scoped in allocated.items()}
         # A gathered stream's load barriers are shared memory of its own (`gathered.ring`).
         return {name: ScaleRing(**scoped) if 'tmem' in scoped
@@ -1233,14 +1248,15 @@ class Tcgen05PairRings(Tcgen05Rings):
     matrix's the pair's columns' in each CTA, both copied to tensor memory by the leader: at 128 columns a
     CTA two accumulator turns of the pair's 256 fill tensor memory before any scale ring, so its block-scaled
     tile is 64 a CTA (`derivation.derived`'s narrower offer), an MXFP8 one; E2M1's staged unit, 128 columns,
-    leaves NVFP4 none. No gathered rows (a pair's step block is copied partitioned, whole)."""
+    leaves NVFP4 none. A product's gathered rows each CTA's own (`gathered.Committed`'s `topology`: its load
+    warps' gathers partitioned over the pair); a kernel gradient's gathered steps, a step's rows each CTA's
+    columns of, none (`mosaic_gpu.pair_refuses`)."""
 
     name = "tcgen05.pair"
     topology = PAIRED
     cluster = PAIRED.ctas
     pairs_product = True
     widest_product = PRODUCT_COLUMNS // PAIRED.ctas
-    gathers_rows = False
     # A step's block is its CTAs' halves, each copied whole (`PairedRing`): an operand's parts stream apart.
     copies_in_pieces = False
 

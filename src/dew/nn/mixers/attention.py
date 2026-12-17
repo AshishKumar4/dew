@@ -15,7 +15,7 @@ from flax import linen as nn
 from jax.ad_checkpoint import checkpoint_name
 from jax.typing import DTypeLike
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 from dew.nn.activations import GATE_ACTIVATIONS, logistic
 from dew.nn.attention import (
     AttentionImpl,

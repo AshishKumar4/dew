@@ -28,7 +28,7 @@ import numpy as np
 from flax import linen as nn
 from flax.typing import Dtype, Initializer, PrecisionLike
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.activations import activation as named_activation
 from dew.nn.attention_residuals import AttentionResiduals, DepthAttention
 from dew.nn.backbones.decoder_block import DecoderBlock

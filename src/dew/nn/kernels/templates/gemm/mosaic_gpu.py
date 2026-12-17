@@ -1462,7 +1462,8 @@ def _tables_refused(gather, scatter, tiles: Tiles, family: mosaic.Family, *, den
     """Dew: `gmm`'s refusal of a gathered product (`gather`) but on a family that gathers rows beside the
     matrix's whole loads (`Family.gathers_rows`, `gathers_alone`), of no transposed rows or dense call (a
     prologue runs fused on the gathered rows in the mainloop, row 5391), and of a scattered one (`scatter`)
-    but a grouped call's on such a family (its stores `stores.staged_rows`')."""
+    but a grouped call's on such a family (its stores `stores.staged_rows`': a pair's CTAs each its own rows
+    from its row start, `_gmm_scheduled`)."""
     gathers = family.gathers_rows and family.gathers_alone
     if gather is not None and (dense or transpose_lhs or not gathers):
         raise ValueError(f"a gathered product's rows are a ring family's gather, with no "
@@ -1510,7 +1511,9 @@ def pair_refuses(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, ex
     """Dew: whether a pair's product (`mosaic.Transport.pairs_product`) refuses a call at `tiles`: any but
     a plain one's at a pair's tile (`pair_takes`), its step views its operands' blocks alone, each matrix's
     the pair's (`_gmm_views`: a paired product's second matrix too, its accumulators beside the first's in
-    tensor memory; `_tgmm_scheduled`), so none of `parts` (a prologue, gathered rows), no scales `scaled`
+    tensor memory; `_tgmm_scheduled`) or a product's gathered rows each CTA's own (`gathered.Committed`'s
+    `paired`), so none of `parts` (a prologue, a kernel gradient's gathered steps: each CTA's columns of a
+    step's rows, which no partitioned gather splits), no scales `scaled`
     names (a packed matrix's, step scales, a kernel gradient's block scales: a product's block scales the
     pair streams, `mosaic_sm100.PairedScaleRing`), transposed rows, exact sums, a split or a stage its
     family's role rewrites (`rewritten`, `rewrites`: the pair's persist sums and prepares nothing,
@@ -1527,8 +1530,8 @@ def _pair_refused(tiles: Tiles, family: mosaic.Family, *, transpose_lhs: bool, e
     """Dew: `gmm`'s and `tgmm`'s refusal of a pair's product a pair refuses (`pair_refuses`)."""
     if pair_refuses(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums, scaled=scaled,
                     parts=parts, rewritten=rewritten):
-        raise ValueError(f"a pair's product is a pair's tile's, of no prologue, transposed or gathered rows, "
-                         f"second matrix, scales, exact sums, split or rewritten stage, not {tiles}")
+        raise ValueError(f"a pair's product is a pair's tile's, of no prologue, transposed rows, gathered "
+                         f"steps, scales, exact sums, split or rewritten stage, not {tiles}")
 
 
 def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dtype, columns: int,
@@ -1551,7 +1554,7 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
                                       gathered=gather is not None, scattered=scatter is not None))
     # A pair takes an MX product's block scales (`mosaic_sm100.PairedScaleRing`), no other scales.
     _pair_refused(tiles, family, transpose_lhs=transpose_lhs, exact_sums=exact_sums,
-                  scaled=scales is not None or step_scales is not None, parts=(prologue, gather))
+                  scaled=scales is not None or step_scales is not None, parts=(prologue,))
     _tables_refused(gather, scatter, tiles, family, dense=dense, transpose_lhs=transpose_lhs)
 
 
@@ -1660,7 +1663,10 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
     if family.pairs_product:
         pair_rows = pl.ds(group.block_start, tiles.block_m * tiles.cluster)
         columns = tile_columns(tiles, family)
-        rows_of = {'rows': lhs_gmem, **({} if joined is None else {JOINED: joined})}
+        halves = {'rows': lhs_gmem, **({} if joined is None else {JOINED: joined})}
+        # A gathered product's rows where its table says, each CTA its own rows of the pair's tile.
+        gathered_views = {} if gather_gmem is None else {'rows': (lhs_gmem, lambda j: rings.Rows(
+            gather_gmem, row_start, (first + j,), 1, tiled=True, slots=gather_slots))}
 
         def paired(j):
             return rings.Paired(matrix_index(first + j), 0 if transpose_rhs else 1)
@@ -1674,7 +1680,7 @@ def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, c
         # Matrices side by side (`BesideRefs`): the column tile's own matrix's block of the pair's columns,
         # chosen as the pair's rings load it (`rings.Among`), each CTA its half of the chosen block.
         return {**{name: (gmem.at[pair_rows], lambda j: rings.Paired((0, first + j), 0))
-                   for name, gmem in rows_of.items()},
+                   for name, gmem in halves.items() if name not in gathered_views}, **gathered_views,
                 **{name: (gmem.columns(group.matrix, column_tile, paired) if isinstance(gmem, BesideRefs)
                           else (matrix_columns(gmem.at[group.matrix], column_tile, block_n=columns,
                                                transpose_rhs=transpose_rhs), paired))

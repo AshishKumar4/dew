@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from model_support import TINY_DECODER, attending
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn import programs
 from dew.nn.backbones.causal_transformer import CausalTransformer
 

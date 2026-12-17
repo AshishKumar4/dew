@@ -734,7 +734,7 @@ class DecisionObjective(Objective[Ratio | Weighted]):
 
         Rows asking a request's questions over one copy of its state (`DecisionInputs.documents`) score
         what each question's own row scores (`_forked_input_terms`)."""
-        from dew.batch import coordinates, scored_targets
+        from dew.layout import coordinates, scored_targets
         from dew.nn.progress import progressed
         from dew.objectives.lm.chunked import chunked_tile, final_read, head_cross_entropy
 

@@ -482,6 +482,11 @@ verdicts = _sibling("verdicts")
     verdicts.GANG, verdicts.gangs, verdicts.pythons, verdicts.slow, verdicts.flagged)
 
 
+PLAN_REFUSED = 4
+"""A plan's exit where its commit's own source is refused (`session.Unplannable`), its text on stderr: the
+commit's red, which a caller grading the commit reads as no other exit of the planner."""
+
+
 def main() -> int:
     parser = command_line.parser(PYTHONS, session.DEADLINE)
     args = parser.parse_args()
@@ -553,8 +558,12 @@ def main() -> int:
             print(json.dumps({"include": narrowing.narrowed(given, taken)}))
             return 0
         impact: dict = {}
-        entries = plan(args.target, json.loads(args.timings.read_text()) if args.timings.is_file() else {},
-                       census=args.census, key_impact=impact)
+        timings = json.loads(args.timings.read_text()) if args.timings.is_file() else {}
+        try:
+            entries = plan(args.target, timings, census=args.census, key_impact=impact)
+        except session.Unplannable as refusal:
+            print(refusal.code, file=sys.stderr)
+            return PLAN_REFUSED
         print(json.dumps({"include": entries, "key_impact": impact, "result_pointer_outbox": 1}))
         return 0
     if args.split == COLLECT:

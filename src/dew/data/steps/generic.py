@@ -71,13 +71,13 @@ class Coordinated(grain.MapTransform):
     """A packed training or validation batch with each window's documents as
     the model reads them: the `<ids>_segment_ids` and `<ids>_positions` a
     packer writes for its `fields` become `<ids>_coordinates`, the model's
-    `dew.batch.Coordinates` built on the host, holding at most
+    `dew.layout.Coordinates` built on the host, holding at most
     `max_segments` documents a row, or as many as a window holds tokens where
     None (static, so a compiled step is specialized to it). A window holding
     more than its read declared is refused, which a sequence kernel would run
     into its neighbours' sequences. `ids` is the packed ids field, the first
     of `fields`. A read whose objective lays its windows out itself (`dew.data.pipeline.LaysOutWindows`: a
-    decision's rows) states their bound alone (`dew.batch.SegmentBound`), as `<ids>_bound`."""
+    decision's rows) states their bound alone (`dew.layout.SegmentBound`), as `<ids>_bound`."""
 
     fields: tuple[str, ...]
     max_segments: int | None
@@ -102,7 +102,7 @@ class Coordinated(grain.MapTransform):
         return bool(vars(self)["_laid_out"])
 
     def map(self, element: Batch) -> Batch:
-        from dew.batch import SegmentBound, coordinates
+        from dew.layout import SegmentBound, coordinates
 
         ids = self.fields[0]
         if f"{ids}_segment_ids" not in element:

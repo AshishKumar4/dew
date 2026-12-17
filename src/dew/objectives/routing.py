@@ -23,17 +23,8 @@ import jax.numpy as jnp
 from flax import struct
 from flax.traverse_util import unflatten_dict
 
-from dew.batch import (
-    COORDINATES_FIELD,
-    Batch,
-    Coordinates,
-    Variables,
-    leaves_by_path,
-    merge,
-    shifted_span,
-    sown_nodes,
-    token_layout,
-)
+from dew.batch import COORDINATES_FIELD, Batch, Variables, leaves_by_path, merge, sown_nodes
+from dew.layout import Coordinates, shifted_span, token_layout
 from dew.nn.moe import (
     EXPERT_BIAS,
     EXPERT_BIAS_COLLECTION,

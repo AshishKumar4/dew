@@ -372,7 +372,7 @@ class Mixture:
 
     def fork_refusal(self) -> str | None:
         """Why the layers this mixture builds would not compute a document over its ancestors
-        (`dew.batch.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
+        (`dew.layout.Forks`) as its own row does, or None. Two of its settings read tokens beyond the one
         routed, in the row's order: block routing chooses a block's experts from every token in it, and a
         fork puts a block's earlier tokens in the prefix and its later ones in each branch; a capacity
         bounds each expert's slots by the tokens of the row routed before (`moe.capacity_positions`), and a

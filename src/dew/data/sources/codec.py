@@ -22,7 +22,7 @@ import jax
 import numpy as np
 import numpy.lib.format as npy_format
 
-from dew._records import JSON, integer, text
+from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, text
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -417,14 +417,27 @@ def _mapping_decoded(tag: str, payload: JSON, node: Mapping[str, JSON],
         case _:
             raise ValueError(f"artifact {tag} is not a mapping")
 
+_MOVED: Mapping[tuple[str, str], tuple[str, str]] = {
+    (earlier, name): (now, name) for (earlier, now), names in MOVED_CLASSES.items() for name in names}
+"""Each moved dataclass (`dew._records.MOVED_CLASSES`) by the module and name an artifact stored it under
+before it moved, its place now: an artifact written before the move reads from there."""
+
+_EARLIER = {(now, name): (earlier, name) for (earlier, now), names in MOVED_CLASSES.items()
+            if (earlier, now) in STORED_EARLIER for name in names}
+"""The moved dataclasses an artifact is written naming by their earlier module (`STORED_EARLIER`), so a
+content's fingerprint is the one its earlier write made (`content_fingerprint`); every other one is written
+naming its module now, as artifacts have named it since it moved."""
+
+
 def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool) -> dict[str, JSON]:
     if not dataclasses.is_dataclass(value) or isinstance(value, type):
         raise Unencodable(f"artifact codec cannot encode {type(value).__name__}")
     cls = type(value)
     if not cls.__module__.startswith("dew.") and not leaves.opaque:
         raise Unencodable(f"artifact codec has no schema for {cls.__module__}.{cls.__qualname__}")
+    named = (cls.__module__, cls.__qualname__)
     return {
-        tag: [cls.__module__, cls.__qualname__],
+        tag: list(_EARLIER.get(named, named)),
         _FIELDS: {
             field.name: _tree(getattr(value, field.name), leaves, canonical=canonical)
             for field in dataclasses.fields(value)
@@ -441,6 +454,7 @@ def _dataclass_decoded(tag: str, payload: JSON, node: Mapping[str, JSON],
         raise ValueError(f"artifact {tag} has no fields")
     if not isinstance(module, str) or not module.startswith("dew.") or not isinstance(name, str):
         raise ValueError(f"artifact {tag} is outside the Dew schema")
+    module, name = _MOVED.get((module, name), (module, name))
     cls = getattr(importlib.import_module(module), name)
     if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
         raise ValueError(f"artifact type {module}.{name} is not a dataclass")

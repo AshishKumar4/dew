@@ -50,30 +50,32 @@ from dew.batch import (
     TEXT_KEY,
     VALID_ROWS,
     Batch,
-    Coordinates,
     PathFilter,
     Variables,
-    field_coordinates,
     freeze,
-    laid_coordinates,
     leaves_by_path,
     loop_passes_given,
     merge,
-    prefix_groups,
-    real_slots,
-    scored_targets,
-    shifted_span,
     sown_calls,
     sown_nodes,
     thaw,
-    token_layout,
-    token_positions,
 )
 from dew.collective import collective_host
 from dew.data.chat import ROLES_KEY, Role
 from dew.inference import TextGeneration
 from dew.inference.tasks import Processor, TextSettings, processor_settings
 from dew.inputs import Field, InputSpec
+from dew.layout import (
+    Coordinates,
+    field_coordinates,
+    laid_coordinates,
+    prefix_groups,
+    real_slots,
+    scored_targets,
+    shifted_span,
+    token_layout,
+    token_positions,
+)
 from dew.nn.backbones.loop_stopping import never_exiting
 from dew.nn.backbones.looping import exit_objective, query_weights
 from dew.nn.continuum import feedforward_levels
@@ -319,7 +321,7 @@ def _with_columns(prepared: ModelInputs, columns: Mapping[str, jax.Array | np.nd
                   ) -> dict[str, jax.Array | np.ndarray | Coordinates]:
     """`prepared`'s token fields with a batch's packing `columns` beside them, a field named both ways
     refused; a layout given both as coordinates and as flat fields is refused where it is read
-    (`dew.batch.laid_coordinates`)."""
+    (`dew.layout.laid_coordinates`)."""
     for name in columns:
         if name in prepared.token_fields:
             raise ValueError(f"{name} must come from either ModelInputs or the packing column")
@@ -367,11 +369,11 @@ def _prepared(tokens: ModelInputs | jax.Array, coordinates: Coordinates | None =
     layout one `coordinates` field (`ModelInputs.laid`).
 
     A packed batch from a data pipeline carries its windows' `coordinates`
-    (`dew.batch.Coordinates`, the packer's), and a rollout's its rows'. A
+    (`dew.layout.Coordinates`, the packer's), and a rollout's its rows'. A
     batch's `block_groups` (a prefix run's blocks) come the same way. Either
     comes beside the ids or in the `ModelInputs` (`_with_columns`).
     Everything after reads the packing off what this returns
-    (`dew.batch.token_layout`).
+    (`dew.layout.token_layout`).
     """
     prepared = tokens if isinstance(tokens, ModelInputs) else ModelInputs(jnp.asarray(tokens, jnp.int32))
     columns = {name: column for name, column in ((COORDINATES_FIELD, coordinates),
@@ -425,7 +427,7 @@ def text_columns(batch) -> dict[str, jax.Array | np.ndarray | Coordinates]:
     stale = sorted({"text_segment_ids", "text_positions"} & set(batch))
     if stale:
         raise ValueError(f"a packed batch lays its documents out in text_coordinates "
-                         f"(dew.batch.coordinates), not {', '.join(stale)}")
+                         f"(dew.layout.coordinates), not {', '.join(stale)}")
     named = ((COORDINATES_FIELD, "text_coordinates"), (BLOCKS_FIELD, BLOCKS_KEY))
     return {name: batch[key] for name, key in named if batch.get(key) is not None}
 
@@ -1058,7 +1060,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         whose output states to keep, `layers_N` in its tree, as a feature distillation reads them. `rows`
         weighs each row (`Objective.row_weights`), a filled row's targets at nothing.
 
-        A packed batch carries its rows' `coordinates` (`dew.batch.coordinates`),
+        A packed batch carries its rows' `coordinates` (`dew.layout.coordinates`),
         their documents and per-document positions. The last token of a
         document does not predict the first of the next one, so that
         transition is dropped from the loss and the accuracy, and the model
@@ -1095,7 +1097,7 @@ class TokenScorer(HeadedObjective[Ratio | RoutedStatistics, Variables]):
         a run reads (`dew.nn.progress`), which a training loss passes
         (`Objective.progress`); the run's end by default.
 
-        Rows whose `coordinates` carry forks (`dew.batch.Forks`, a shared
+        Rows whose `coordinates` carry forks (`dew.layout.Forks`, a shared
         prefix laid out once) score each token from its predecessor's state
         (`_predecessors`), as each document's own row of its ancestors scores it.
         """
