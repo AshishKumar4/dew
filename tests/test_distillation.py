@@ -635,16 +635,17 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     own = taken(objective.student.loss, objective.student_variables(params))
     assert own and len(taken(objective.loss, params)) == len(own), own
     # A checkpoint written before the record named its teacher's recipe computed the teacher in the run's:
-    # one under a recipe is another computation, one under none resumes.
-    from dew.registry import to_record
+    # one written and resumed under a recipe differs in the teacher's recipe alone, one under none resumes.
+    from dew.nn.numerics import Numerics
+    from dew.training.phase_passes import numerics_record
     from dew.training.startup import training_differs
 
     now = objective.training_record()
     legacy = {name: value for name, value in now.items() if name != "teacher_recipe"}
-    recipe = to_record(FP8.low_precision, type(FP8.low_precision))
     assert now["teacher_recipe"] is None
-    assert training_differs({**legacy, "numerics": {"low_precision": recipe}}, now)
-    assert not training_differs({**legacy, "numerics": {"low_precision": None}}, now)
+    for policy, differs in ((FP8, ["training.teacher_recipe"]), (Numerics("bf16-mixed"), [])):
+        with generation.run_precision(policy):
+            assert training_differs({**legacy, "numerics": numerics_record()}, now) == differs, policy
 
 
 def test_a_distillation_trains_for_a_count_of_its_students_tokens():
