@@ -90,7 +90,7 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
         return None
     squared = jaxpr.eqns[square].outvars[0]
     alone = squared not in index.escaping and index.readers.get(squared, set()) == {place}
-    tabled = _tabled(index, widened, square, held)
+    tabled = _tabled(index, widened, square, held, (*shape[:rows], parts * columns))
     product, table, laid = (None, None, None) if tabled is None else tabled
     places = tuple(sorted({*formed.places, place, *((square,) if alone else ()),
                            *(step for step in (product, laid) if step is not None)}))
@@ -110,11 +110,13 @@ def _summed(index: Index, place: int, held: set[int]) -> Written | None:
                    ("statistics", index.structure(inputs, tuple(sorted(chain)), outputs)))
 
 
-def _tabled(index: Index, widened: int, square: int,
-            held: set[int]) -> tuple[int, jcore.Var, int | None] | None:
-    """The product of the widened row (`widened`'s, `[*rows, parts * columns]`) with a table (`stream_mixes`'
-    learned map, `[parts * columns, mixes]` as the product reads it) the launch runs beside the squares: a
-    float32 product over the row's whole width of no batch, its row read by it and the square alone; its
+def _tabled(index: Index, widened: int, square: int, held: set[int],
+            flat: tuple[int, ...]) -> tuple[int, jcore.Var, int | None] | None:
+    """The product of the widened row (`widened`'s, the streams flattened `flat`: `[*rows, parts * columns]`)
+    with a table (`stream_mixes`' learned map, `[parts * columns, mixes]` as the product reads it) the launch
+    runs beside the squares: a float32 product over the row's whole width of no batch, each of its products
+    whole (`precision.exact_products`: a TF32 product's table rounded first, which the launch multiplies
+    whole), its row read by it and the square alone; its
     place, its table, and the place of the transpose the product alone reads it through where it does
     (`stream_mixes`' `fn.T`, traced after the row's statistic): the region's too, its table the map itself,
     laid `[mixes, parts * columns]` as the launch takes it, which no transpose then precedes. None where the
@@ -128,12 +130,17 @@ def _tabled(index: Index, widened: int, square: int,
     equation = jaxpr.eqns[at]
     if at in held or equation.primitive is not jax.lax.dot_general_p or equation.invars[0] is not row:
         return None
+    from dew.nn.precision import exact_products
+
     (contracted, taken), batches = equation.params["dimension_numbers"]
     table = equation.invars[1]
-    rank = len(shape_of(row))
-    if (any(batches) or tuple(contracted) != (rank - 1,) or tuple(taken) != (0,) or len(shape_of(table)) != 2
+    held_shape, laid_shape = shape_of(row), shape_of(table)
+    if (any(batches) or held_shape != flat or tuple(contracted) != (len(flat) - 1,) or tuple(taken) != (0,)
+            or len(laid_shape) != 2 or laid_shape[0] != flat[-1]
+            or shape_of(equation.outvars[0]) != (*flat[:-1], laid_shape[1])
             or not isinstance(table, jcore.Var) or forms.aval(equation.outvars[0]).dtype != jnp.float32
-            or forms.aval(table).dtype != jnp.float32):
+            or forms.aval(table).dtype != jnp.float32
+            or not exact_products(equation.params.get("precision"), jnp.dtype(jnp.float32))):
         return None
     laid = _producer(index, table)
     if (laid is not None and laid not in held and jaxpr.eqns[laid].primitive is jax.lax.transpose_p

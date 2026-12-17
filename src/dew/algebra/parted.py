@@ -176,10 +176,12 @@ def forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: 
             held: set[int], pulled: Collection[jcore.Var] = (), *, written: bool = False) -> Forming | None:
     """The region making `read` that a launch may form on its tiles (`Forming`): `read` made by an equation
     `prologue` binds (`unrolls`), none of them `held`, read by `readers` alone (any reader where the launch
-    writes it, `written`), and every equation before it of such making a value the region and `readers`
-    alone read; the values it reads from elsewhere its sides, each led by `read`'s rows and holding past
-    them a row's parts, a pair of them, its columns or nothing (`ROLES`), none of `pulled`; None where no
-    such region is."""
+    writes it, `written`), and every equation before it of such making a value the region alone reads (one
+    `readers` read too is theirs to read as the program makes it, a side of theirs: a residual a hook's chain
+    reads both as it is and rounded, whose making a region taking it would leave its other read without);
+    the values it reads from elsewhere its sides, each led by `read`'s rows and holding past them a row's
+    parts, a pair of them, its columns or nothing (`ROLES`), none of `pulled`; None where no such region
+    is."""
     jaxpr, shape = index.jaxpr, shape_of(read)
     if read not in index.producer or (not written and (
             read in index.escaping or not index.readers.get(read, set()) <= readers)):
@@ -198,8 +200,13 @@ def forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: 
         region.add(at)
         pending += [index.producer[var] for var in jaxpr.eqns[at].invars
                     if isinstance(var, jcore.Var) and var in index.producer]
-    while read_out := {at for at in region for var in jaxpr.eqns[at].outvars if not (written and var is read)
-                       and (var in index.escaping or not index.readers.get(var, set()) <= region | readers)}:
+    def read_outside(var) -> bool:
+        # The value the region forms by `readers` too; every other by the region alone.
+        within = region | readers if var is read else region
+        return var in index.escaping or not index.readers.get(var, set()) <= within
+
+    while read_out := {at for at in region for var in jaxpr.eqns[at].outvars
+                       if not (written and var is read) and read_outside(var)}:
         region -= read_out
     if index.producer[read] not in region:
         return None

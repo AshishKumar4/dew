@@ -1706,7 +1706,7 @@ def _written_statistics(formed: Hook, at: int, table, out, *, kernel: str, inter
     written = (streams.reshape(*lead, parts, width), squares.reshape(lead))
     if sums is None:
         return written
-    return (*written, sums.reshape(*lead, -1))
+    return (*written, sums.reshape(*lead, table.shape[0]))
 
 
 def formed_statistics(formed: Hook, *, dtype, axes=None, table=None, implementation: str = 'auto'):
