@@ -721,8 +721,10 @@ def mode_legacy_clocks(args) -> dict:
                                           memory_kind=leaf.sharding.memory_kind)
         return jax.jit(lambda each: each, out_shardings=rows)(leaf)
 
+    # Written whole before it is read: a closed writer waits for its pending local write.
     with trainer.checkpoints as checkpoints:
         checkpoints.save_local(1, jax.tree.map(split, earlier), None)
+    with trainer.checkpoints as checkpoints:
         restored, _ = checkpoints.restore(jax.tree.map(
             lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype, sharding=leaf.sharding), state), 1)
 
