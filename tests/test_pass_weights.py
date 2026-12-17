@@ -25,8 +25,8 @@ from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_stack import Loop
 from dew.nn.pass_rules import ResidualReads, TimeReads
 from dew.objectives import DistillationObjective
-from dew.objectives.distillation import TEACHER
 from dew.objectives.base import Step
+from dew.objectives.distillation import TEACHER
 from dew.objectives.lm.objective import LMObjective
 from dew.objectives.passes import exiting, exits_weighed
 from dew.objectives.refinement import RefinementLoss
@@ -93,7 +93,7 @@ def test_an_objective_names_the_loop_its_step_runs_over_that_decoders_own_variab
     # objective holds, which a plan finds where they are stored by (row 17557: it named none).
     distilled = DistillationObjective(LMObjective(model, 8), LMObjective(model.with_loop(None), 8))
     decoder, variables = distilled.looped({**tree, TEACHER: {"params": {}}})
-    assert decoder.loop == model.loop and variables["params"] is tree["params"] and TEACHER not in variables
+    assert isinstance(decoder, CausalTransformer) and decoder.loop == model.loop and variables["params"] is tree["params"] and TEACHER not in variables
     layout = SegmentLayout.joint_row(max_len=512)
     decision = DecisionObjective(model.clone(max_seq_len=layout.max_len), tokenizer=ByteTokenizer(),
                                  specials=SPECIALS, layout=layout, pass_weights=(0.2, 0.3, 0.5),
