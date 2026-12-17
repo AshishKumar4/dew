@@ -908,9 +908,10 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
     limbs): a walk's the same walk driven by each coefficient's tangent times the state it multiplies beside
     its moving tangents (one walk, one adjoint walk in reverse), a bilinear map's itself in each operand
     (`bilinear_map`), each order again such maps. Each function runs under the trace context the map was
-    called in (`_cache.carried`: a block's kernel choices, its numerics), which its transposition, its
-    lowering and a later order are traced outside; within a launch's body (a decode in its prologue), under
-    the launch's own, no part of its program's key (a kernel names its body alike under any choices)."""
+    called in (`_cache.carried`, the states a program's trace reads, `Carried.traced`: a block's kernel
+    choices, its numerics, JAX's settings), which its transposition, its lowering and a later order are
+    traced outside; within a launch's body (a decode in its prologue), under the launch's own, no part of
+    its program's key (a kernel names its body alike under any choices)."""
     import jax
 
     from dew import _cache
@@ -923,7 +924,7 @@ def linear_map(apply: Callable, pullback: Callable, residuals, moving, *, out_av
         traced, shapes = jax.make_jaxpr(apply, return_shape=True)(residuals, moving)
         out_aval = jax.tree.unflatten(jax.tree.structure(shapes), traced.out_avals)
     in_avals = jax.tree.map(jax.typeof, (residuals, moving))
-    carried = None if refusals.launch_tracing() else _cache.carried()
+    carried = None if refusals.launch_tracing() else _cache.carried().traced()
     primitive = _linear_primitive()(apply, pullback, in_avals, out_aval, carried, zero_cotangents,
                                     traced_tangent, summed_first, residual_tangent)
     return primitive(residuals, moving)

@@ -292,13 +292,16 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
                     plain_fn=launched)
 
 
-def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
-    """A launch bound through the binder (`bind`: its custom rule and its marked span, each traced on fresh
+@pytest.mark.parametrize("called", ["traced", "differentiated forward", "differentiated reverse", "by name"])
+def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled(called):
+    """A launch bound through the binder (`bind`: its custom rule, its marked span, each traced on fresh
     tracers) reads the operand an engine states settled where its step is traced (`templates.bodies.settled`,
     a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
-    states nothing of as not; its span held by that pattern, a step stating the other operand settled
-    tracing it again."""
-    from dew.nn.derivatives import Realization, Statement, bind
+    states nothing of as not: called plainly, differentiated forward (`jax.jvp`: the rule's tangent) or in
+    reverse (`jax.vjp`), and a declared reverse's (`declared_derivative`) called with its operands by name;
+    its span held by that pattern, a step stating the other operand settled tracing it again."""
+    from dew.nn import derivative_kinds
+    from dew.nn.derivatives import Realization, Statement, bind, declared_derivative
     from dew.nn.kernels.templates import bodies
 
     seen = []
@@ -309,6 +312,18 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
 
     product = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w),
                    Realization(launched, launch=True))
+    def forward(x, w):
+        return launched(x, w), (x, w)
+
+    def backward(saved, cotangent):
+        x, w = saved
+        return cotangent * w, cotangent * x
+
+    named = declared_derivative(derivative_kinds.Protected(), launched, forward, backward)
+    calls = {"traced": lambda x, w: product(x, w),
+             "differentiated forward": lambda x, w: jax.jvp(product, (x, w), (x, w))[1],
+             "differentiated reverse": lambda x, w: jax.vjp(product, x, w)[1](x),
+             "by name": lambda x, w: named(x=x, w=w)}
     operands = (jnp.ones(4, jnp.float32), jnp.full(4, 2.0, jnp.float32))
 
     def stepped(settled: int) -> set:
@@ -317,7 +332,7 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
 
         def step(*values):
             with bodies.settled(values[settled]):
-                return product(*values)
+                return calls[called](*values)
 
         jax.jit(step).lower(*operands)
         return set(seen)
@@ -325,50 +340,65 @@ def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
     assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
 
 
-@pytest.mark.parametrize(("called", "pulled"), [("xla", None), (None, None), (None, "xla")],
-                         ids=["called in a block", "in none", "pulled back in a block"])
-def test_a_reverse_traced_at_transposition_reads_the_kernel_choices_its_call_stood_in(called, pulled):
-    """Differentiated around the block that calls them (`generation.chosen`: a module's named
-    implementation), a declared reverse's backward (`declared_derivative`) and a linear map's pullback
-    (`generation.linear_map`), which JAX traces at transposition, outside that block, or within another
-    block, run under the choices of the block they were called in, as their forwards do (`_cache.carried`);
-    called outside any block, under none."""
+@pytest.mark.parametrize("placed", ["called in a block", "in none", "pulled back in a block",
+                                    "a global setting changed before the pullback"])
+def test_a_reverse_traced_at_transposition_reads_the_trace_context_its_call_stood_in(placed):
+    """Differentiated around the block that calls them (`generation.chosen`: a module's named implementation),
+    a declared reverse's backward (`declared_derivative`) and a linear map's pullback
+    (`generation.linear_map`), which JAX traces at transposition, outside that block, within another, or
+    after a global setting changed (JAX's default matmul precision), run under the choices and settings
+    their call stood in, as their forwards do (`_cache.carried`); called outside any block, under none."""
     from dew.nn import derivative_kinds, derivatives
     from dew.nn.kernels import generation
 
     seen = set()
+    called = "xla" if placed == "called in a block" else None
+
+    def note(where):
+        seen.add((where, generation.kernel_named("grouped_matmul"), jax.config.jax_default_matmul_precision))
 
     def forward(x):
-        seen.add(("forward", generation.kernel_named("grouped_matmul")))
+        note("forward")
         return x * x, x
 
     def backward(x, cotangent):
-        seen.add(("backward", generation.kernel_named("grouped_matmul")))
+        note("backward")
         return (2 * x * cotangent,)
 
     def pullback(scale, cotangent):
-        seen.add(("pullback", generation.kernel_named("grouped_matmul")))
+        note("pullback")
         return cotangent * scale
 
     square = derivatives.declared_derivative(derivative_kinds.Protected(), lambda x: x * x, forward, backward)
 
     def block(implementation):
-        named = {"grouped_matmul": implementation} if implementation else {}
-        return generation.chosen(**named)
+        return generation.chosen(**({"grouped_matmul": implementation} if implementation else {}))
 
     def loss(x):
         with block(called):
             scaled = generation.linear_map(lambda scale, moving: moving * scale, pullback, jnp.float32(3), x)
             return jnp.sum(square(x) + scaled)
 
-    def stepped(x):
-        value, pull = jax.vjp(loss, x)
-        with block(pulled):
-            return pull(jnp.ones_like(value))[0]
+    x = jnp.arange(4.0, dtype=jnp.float32)
+    precision = jax.config.jax_default_matmul_precision
+    if placed == "a global setting changed before the pullback":
+        # Eager: the pullback's backward traced where it is called, after the setting moved.
+        precision = "highest"
+        jax.config.update("jax_default_matmul_precision", precision)
+        try:
+            value, pull = jax.vjp(loss, x)
+        finally:
+            jax.config.update("jax_default_matmul_precision", None)
+        (gradient,) = pull(jnp.ones_like(value))
+    else:
+        def stepped(x):
+            value, pull = jax.vjp(loss, x)
+            with block("xla" if placed == "pulled back in a block" else None):
+                return pull(jnp.ones_like(value))[0]
 
-    gradient = jax.jit(stepped)(jnp.arange(4.0, dtype=jnp.float32))
+        gradient = jax.jit(stepped)(x)
     np.testing.assert_array_equal(gradient, 2 * np.arange(4.0, dtype=np.float32) + 3)
-    assert seen == {(where, called) for where in ("forward", "backward", "pullback")}, seen
+    assert seen == {(where, called, precision) for where in ("forward", "backward", "pullback")}, seen
 
 
 def test_a_launchs_second_order_is_as_exact_as_its_twins():

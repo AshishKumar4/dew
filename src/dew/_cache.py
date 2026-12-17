@@ -829,12 +829,10 @@ def trace_states() -> tuple[tuple[Callable[..., contextlib.AbstractContextManage
 
 class _TraceState(Protocol):
     """A state a trace reads (`trace_states`): a JAX user context of Dew's or a setting of JAX's, its value in
-    this thread and its global one, set within a block by calling it."""
+    this thread, set within a block by calling it."""
 
     @property
     def value(self) -> Hashable: ...
-
-    def get_global(self) -> Hashable: ...
 
     def __call__(self, value: Hashable, /) -> contextlib.AbstractContextManager[None]: ...
 
@@ -850,39 +848,52 @@ def _named_states() -> Iterator[tuple[str, _TraceState]]:
                 if isinstance(state, config.State) and name not in UNCACHED)
 
 
-def _set_here(state: _TraceState) -> bool:
-    """Whether `state` holds a value a block set in this thread apart from its global one."""
-    value, held = state.value, state.get_global()
-    return value is not held and value != held
+def _named_state(name: str) -> _TraceState:
+    """The state `_named_states` names `name`."""
+    from jax._src import config
+
+    if name.startswith(CONTEXT_LABEL):
+        return _CONTEXTS[int(name.removeprefix(CONTEXT_LABEL))]
+    return config.config._value_holders[name]
 
 
 @dataclasses.dataclass(frozen=True)
 class Carried:
-    """Trace-affecting states as they stood (`trace_states`) and Flax's logical axis rules, which Flax holds
-    apart from JAX's contexts, also per thread: a value equal to another holding equal ones, entered again by
-    calling it (a context manager) in another thread or in a later trace of the same program (a derivative's
-    reverse, which JAX traces at transposition, outside the blocks its call stood in:
-    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`). It holds each state
-    a block set apart from its global value (`_set_here`: a kernel choice, the run's numerics) by its name
-    (`_named_states`) beside that value: a few entries of plain data a program's key states in every process
-    alike (`dew.algebra.terms.parameter_key`), no process's own object. Entered, every other state holds its
-    global value."""
+    """Trace-affecting states as they stood (`trace_states`), each by its name (`_named_states`) beside its
+    value, its global one too, and Flax's logical axis rules, which Flax holds apart from JAX's contexts,
+    also per thread: a value equal to another holding equal ones, entered again by calling it (a context
+    manager) in another thread or in a later trace of the same program (a derivative's reverse, which JAX
+    traces at transposition, outside the blocks its call stood in and under the settings then:
+    `dew.nn.derivatives.declared_derivative`, `dew.nn.kernels.generation.linear_map`)."""
 
-    states: tuple[tuple[str, object], ...]
+    states: tuple[tuple[str, Hashable], ...]
     axes: tuple
 
     @contextlib.contextmanager
     def __call__(self) -> Iterator[None]:
         from flax import linen as nn
 
-        held = dict(self.states)
         with nn.logical_axis_rules(self.axes), contextlib.ExitStack() as stack:
-            for name, state in _named_states():
-                if name in held:
-                    stack.enter_context(state(held[name]))
-                elif _set_here(state):
-                    stack.enter_context(state(state.get_global()))
+            for name, value in self.states:
+                stack.enter_context(_named_state(name)(value))
             yield
+
+    def traced(self) -> "Carried":
+        """These states a program's trace reads (`_traced_names`): those JAX keys its traces on and Dew's
+        contexts but the judge's certification (`KERNEL_JUDGED`), its process's own: what a program's
+        key holds of them (a linear map's, `dew.nn.kernels.generation.linear_map`), plain data every
+        process states alike, no cache's location or logging setting."""
+        names = _traced_names()
+        return Carried(tuple((name, value) for name, value in self.states if name in names), self.axes)
+
+
+def _traced_names() -> frozenset[str]:
+    """The names (`_named_states`) of the states a program's trace reads (`Carried.traced`)."""
+    from jax._src import config
+
+    return frozenset({*config.trace_context_names(),
+                      *(f"{CONTEXT_LABEL}{at}" for at, context in enumerate(_CONTEXTS)
+                        if context not in RECORDING and context is not KERNEL_JUDGED)})
 
 
 def carried() -> Carried:
@@ -891,7 +902,7 @@ def carried() -> Carried:
     traced here, under the same keys."""
     from flax import linen as nn
 
-    return Carried(tuple((name, state.value) for name, state in _named_states() if _set_here(state)),
+    return Carried(tuple((name, state.value) for name, state in _named_states()),
                    tuple(nn.get_logical_axis_rules()))
 
 
