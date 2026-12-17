@@ -360,6 +360,7 @@ pub struct TermVecEntry {
 }
 
 /// Native `#![forbid(unsafe_code)]` typed relational e-graph.
+#[derive(Debug)]
 pub struct NativeEGraph {
     /// 4 per-EQ-sort union-finds: `[Term, Token, Affine, Chunk]`.
     pub uf: [UnionFind; 4],

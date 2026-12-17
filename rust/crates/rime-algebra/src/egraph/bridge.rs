@@ -1126,7 +1126,19 @@ mod tests {
         assert!(scan_static_rules >= 10, "expected >=10 compiled scan static rules, got {scan_static_rules}");
 
         for spec in [
-            ChunkSpec::default(),
+            ChunkSpec {
+                corrects: false,
+                scalar: true,
+                values_read: true,
+                apart: 1,
+                across: false,
+                before: false,
+                erased: false,
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                readout_stride: 1,
+            },
             ChunkSpec {
                 corrects: true,
                 scalar: true,
@@ -1156,7 +1168,7 @@ mod tests {
         let bad_sym = RuleSpec::Rewrite {
             lhs: Expr::call("NoSuchOp", vec![Expr::var("x")]),
             rhs: Expr::var("x"),
-            conditions: vec![],
+            when: vec![],
         };
         assert!(matches!(
             compile_rule_spec(1, &bad_sym, &declared, true, false),
@@ -1167,7 +1179,7 @@ mod tests {
         let bad_arity = RuleSpec::Rewrite {
             lhs: Expr::call("TermLeaf", vec![Expr::var("n"), Expr::var("n")]),
             rhs: Expr::var("x"),
-            conditions: vec![],
+            when: vec![],
         };
         assert!(matches!(
             compile_rule_spec(2, &bad_arity, &declared, true, false),
@@ -1178,7 +1190,7 @@ mod tests {
         let bad_sort = RuleSpec::Rewrite {
             lhs: Expr::term_leaf(Expr::var("x")),
             rhs: Expr::var("x"),
-            conditions: vec![],
+            when: vec![],
         };
         assert!(matches!(
             compile_rule_spec(3, &bad_sort, &declared, true, false),
@@ -1189,7 +1201,7 @@ mod tests {
         let bad_unbound = RuleSpec::Rewrite {
             lhs: Expr::term_leaf(Expr::var("n")),
             rhs: Expr::var("y"),
-            conditions: vec![],
+            when: vec![],
         };
         assert!(matches!(
             compile_rule_spec(4, &bad_unbound, &declared, true, false),
@@ -1229,11 +1241,11 @@ mod tests {
                 &[abe as u64, s_add, ace as u64, 1],
             );
 
-            let mut seed_idx = 0u32;
-            let mut seed_fn =
+            let seed_idx = std::cell::Cell::new(0u32);
+            let seed_fn =
                 |eg: &mut NativeEGraph, f: FuncId, args: &[u64], orig_args: &[u64], out: u64, orig_out: u64| {
-                    let s = seed_idx;
-                    seed_idx += 1;
+                    let s = seed_idx.get();
+                    seed_idx.set(s + 1);
                     eg.set_func(
                         f,
                         args,
@@ -1243,9 +1255,9 @@ mod tests {
                         FactWitness::InputSeed { seed_idx: s },
                     );
                 };
-            let mut seed_rel = |eg: &mut NativeEGraph, r: RelId, args: &[u64], orig_args: &[u64]| {
-                let s = seed_idx;
-                seed_idx += 1;
+            let seed_rel = |eg: &mut NativeEGraph, r: RelId, args: &[u64], orig_args: &[u64]| {
+                let s = seed_idx.get();
+                seed_idx.set(s + 1);
                 eg.insert_rel(r, args, orig_args, FactWitness::InputSeed { seed_idx: s });
             };
 
@@ -1742,12 +1754,9 @@ mod tests {
         let goal = emitter
             .prove_enodes_equal(root_enode, div_enode)
             .expect("proof forest must connect exp(x-(m+log(t))) to exp(x-m)/t");
-        let cert = emitter.finish(
-            JudgmentKind::TermReorders,
-            emitter.lower_enode(root_enode),
-            emitter.lower_enode(div_enode),
-            goal,
-        );
+        let in_t = emitter.lower_enode(root_enode);
+        let out_t = emitter.lower_enode(div_enode);
+        let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
         assert!(cert.check_forward_pass());
 
         let mut header = crate::rules::declare_term_language();
