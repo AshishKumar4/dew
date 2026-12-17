@@ -1459,6 +1459,42 @@ def test_an_expert_exchange_holds_every_order():
                     "an expert exchange", taking=BOUND_ORDERS, placement="local")
 
 
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_a_wired_expert_exchange_holds_every_reverse_order(recipe):
+    """`moe._exchanged` of rows moved as a recipe's quantization of them (`moe.Wired`), bound with the reverse
+    of the rows' own exchange (a surrogate, straight through its rounding): no forward order, a reverse law
+    having none; its operand's and its output's, whose rows it writes are zeros."""
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn import moe
+
+    table = jnp.asarray([[2, 0, 1, 1], [1, 2, 0, 1], [0, 1, 3, 0], [1, 1, 1, 1]], jnp.int32)
+    share, width = 3, 128
+    mesh = jax.make_mesh((4,), ("expert",), axis_types=(jax.sharding.AxisType.Auto,),
+                         devices=jax.devices()[:4])
+
+    def shard(operand, output, *, wired: bool):
+        me = jax.lax.axis_index("expert")
+        starts = jnp.cumsum(table, axis=1) - table
+        sent = moe.Runs(starts[me], table[me], jnp.full((4,), me * share, jnp.int32))
+        received = moe.Runs(jnp.arange(4, dtype=jnp.int32) * share, table[:, me], starts[:, me])
+        held = moe.wired_rows(recipe, operand) if wired else None
+        return moe._exchanged(operand, output, sent, received, updates=2, wired=held)
+
+    def exchanged(operand, output, *, wired: bool = True):
+        return jax.shard_map(functools.partial(shard, wired=wired), mesh=mesh, in_specs=P("expert"),
+                             out_specs=P("expert"))(operand, output)
+
+    operand, direction_operand = normal_draw(17329, (4 * 4, width), (4 * 4, width))
+    direction_output, cotangent = normal_draw(17330, (4 * 4 * share, width), (4 * 4 * share, width))
+    output = jnp.zeros((4 * 4 * share, width), jnp.float32)
+    plain = functools.partial(exchanged, wired=False)
+    assert_contract(exchanged, (operand, output), (direction_operand, direction_output), cotangent,
+                    "a wired expert exchange", truth_fn=plain, plain_fn=plain, without=FORWARD_ORDERS,
+                    placement="local")
+
+
 def test_the_fused_router_holds_every_order():
     """`kernels.router.routed`, tangent from the kernel's outputs (`categorical.softmax_tangent`); local:
     a mesh falls to XLA (`kernels.router.RouterCase.whole`), `test_an_expert_softmax_holds_every_order`."""

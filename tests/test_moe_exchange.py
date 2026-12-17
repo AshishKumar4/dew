@@ -357,6 +357,78 @@ def test_a_combined_exchange_sends_a_token_once_a_shard_and_sums_its_slots_there
 
 
 @pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("recipe", ["blockwise_fp8", "mxfp8"])
+def test_a_wired_exchange_lands_rows_its_recipes_projection_reads_as_it_reads_them_unwired(recipe):
+    """A combined exchange under a recipe whose quantization of a row is its own (`moe.WIRES`), its tokens'
+    rows moved as their codes and scales (`moe.Wired`, about half their bf16 bytes) and decoded where they
+    land: the experts' recipe projection of the landed rows is the one of the rows moved as they are, bit for
+    bit, as are the tokens' gradients (their cotangents back in bf16, straight through the rounding), and the
+    experts' gradients are those of the rows the wire landed (DeepSeek-V3's FP8 dispatch). Each edge of a
+    landed row's quantization again: a 1 x 128 tile whose largest code rounds to 224, quantized again at
+    half its scale and its codes doubled, and a 32-wide block whose largest saturates at 448, its scale
+    the same."""
+    import functools
+
+    from jax.sharding import PartitionSpec as P
+
+    from dew.nn.kernels import formats, generation, projections
+    from dew.nn.moe import _exchange_combined
+    from dew.nn.numerics import DTYPE_PRESETS, LowPrecision, Numerics, projection_role
+
+    mesh = _exchange_mesh()
+    rng = np.random.default_rng(17330)
+    rows = rng.normal(size=(32, 128))
+    rows[0, 5], rows[1, 7] = 225.0, 480.0
+    x = jnp.asarray(rows, jnp.bfloat16)
+    if recipe == "blockwise_fp8":
+        codes, scales = projections.rows_quantized(x)
+        landed = (codes.astype(jnp.float32).reshape(32, 1, 128) * scales[..., None]).reshape(32, 128)
+        again = projections.rows_quantized(landed.astype(jnp.bfloat16))[1]
+        assert float(again[0, 0]) == float(scales[0, 0]) / 2
+    else:
+        landed = formats.MxFp8.dequantized(x)
+        held, again = formats.MxFp8.quantized(x), formats.MxFp8.quantized(landed.astype(jnp.bfloat16))
+        assert float(held.codes[1, 7].astype(jnp.float32)) == 448.0
+        np.testing.assert_array_equal(np.asarray(again.scales, np.float32),
+                                      np.asarray(held.scales, np.float32))
+    landed = landed.astype(jnp.bfloat16)
+    banks = jnp.asarray(rng.normal(size=(8, 128, 128)) * 0.1, jnp.bfloat16)
+    indices = jnp.asarray(np.tile(np.asarray(COMBINED_ROUTINGS["shared shards"][0], np.int32), (4, 1)))
+    weights = jnp.asarray(rng.integers(1, 3, (32, 2)), jnp.float32)
+    cotangent = jnp.asarray(rng.normal(size=(32, 128)), jnp.bfloat16)
+
+    def project(rows, sizes, ids, banks):
+        with projection_role("experts"):
+            out = projections.recipe_projection(rows, banks, sizes, out_dtype=rows.dtype)
+        assert out is not None, "the recipe takes the experts"
+        return out, ()
+
+    def combined(x, indices, banks, weights, *, wire):
+        return _exchange_combined(project, x, indices, banks, weights, num_experts=8, shards=4,
+                                  output_dtype=x.dtype, capacity=None, wire=wire)[0]
+
+    placed = jax.sharding.NamedSharding(mesh, P("expert"))
+    given = [jax.device_put(value, placed) for value in (indices, weights, cotangent)]
+    numerics = Numerics(DTYPE_PRESETS["bf16-mixed"],
+                        low_precision=LowPrecision(recipe=recipe, roles=("experts",)))
+    found = {}
+    with generation.run_precision(numerics):
+        for name, wire, rows in (("wired", recipe, x), ("as they are", None, x), ("landed", None, landed)):
+            mapped = jax.jit(jax.shard_map(functools.partial(combined, wire=wire), mesh=mesh,
+                                           in_specs=P("expert"), out_specs=P("expert"), check_vma=False))
+            out, pulled = jax.vjp(lambda rows, banks, mapped=mapped: mapped(rows, given[0], banks, given[1]),
+                                  jax.device_put(rows, placed), jax.device_put(banks, placed))
+            found[name] = (out, *pulled(given[2]))
+    for name in ("as they are", "landed"):
+        np.testing.assert_array_equal(np.asarray(found["wired"][0], np.float32),
+                                      np.asarray(found[name][0], np.float32), err_msg=name)
+    np.testing.assert_array_equal(np.asarray(found["wired"][1], np.float32),
+                                  np.asarray(found["as they are"][1], np.float32), err_msg="tokens")
+    np.testing.assert_array_equal(np.asarray(found["wired"][2], np.float32),
+                                  np.asarray(found["landed"][2], np.float32), err_msg="experts")
+
+
+@pytest.mark.mesh(devices=4)
 def test_an_exchanges_rounds_sum_a_16_bit_matrixs_gradient_wide_and_round_it_once():
     """Every device's six slots to shard 1, three rounds of two a device (`exchange_share`), its expert
     scaling bf16 rows feature by feature by a bf16 scale, its product summing in fp32 and rounding once to

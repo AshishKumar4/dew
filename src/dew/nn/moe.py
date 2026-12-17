@@ -51,8 +51,8 @@ from dew.mesh import (
 from dew.nn import categorical
 from dew.nn.copies import compute_read, read_narrow
 from dew.nn.dense import Dense, amax_history, noted_amax, packed_matrix
-from dew.nn.derivative_kinds import KernelGlue, Protected
-from dew.nn.derivatives import Realization, Statement, bind, with_tangents_formed_at
+from dew.nn.derivative_kinds import KernelGlue, Protected, Surrogate
+from dew.nn.derivatives import Realization, Reverse, Statement, bind, with_tangents_formed_at
 from dew.nn.kernels.templates.gemm import launched_whole
 from dew.nn.kernels.templates.hooks import Hook, Side
 from dew.nn.programs import narrower
@@ -163,15 +163,64 @@ class Runs(NamedTuple):
     there: jax.Array
 
 
+WIRES = ('blockwise_fp8', 'mxfp8')
+"""The low-precision recipes whose quantization of a row is the row's own (blockwise FP8's 1 x 128 tiles at
+power-of-two scales, MXFP8's 1 x 32 blocks at E8M0 scales), so an exchange moves an expert layer's rows as
+their codes and scales (`Wired`), which its projection quantizing the landed rows again reads exactly: a
+row's codes times its scales quantize to the same values (a 1 x 128 tile's largest code 224 at half its
+scale, its codes doubled). NVFP4's tensor scale is every row's together, its rows moved as they are."""
+
+
+class Wired(NamedTuple):
+    """Rows an exchange moves as a recipe's quantization of them (`_exchanged`'s `wired`): each row's codes'
+    bytes and its scales' after them, `[rows, depth + scale bytes]` uint8 (`wired_rows`), so one exchange
+    moves a row's codes and scales by its one index, and the recipe (`WIRES`)."""
+
+    payload: jax.Array
+    recipe: str
+
+
+def wired_rows(recipe: str, rows: jax.Array) -> Wired:
+    """`rows` (`[count, depth]`) as `recipe`'s quantization of each (`WIRES`): blockwise FP8's E4M3 codes
+    and fp32 power-of-two scales a 1 x 128 tile (`projections.rows_quantized`), or MXFP8's E4M3 codes and E8M0
+    scales a 32-wide block (`formats.MxFp8.quantized`), their bytes side by side a row: a bf16 row's bytes
+    about halved."""
+    if recipe == 'blockwise_fp8':
+        codes, scales = projections.rows_quantized(rows)
+    else:
+        quantized = formats.MxFp8.quantized(rows)
+        codes, scales = quantized.codes, quantized.scales
+    parts = [jax.lax.bitcast_convert_type(part, jnp.uint8) for part in (codes, scales)]
+    return Wired(jnp.concatenate([part.reshape(rows.shape[0], math.prod(part.shape[1:])) for part in parts],
+                                 axis=-1), recipe)
+
+
+def wire_decoded(recipe: str, payload: jax.Array, depth: int, dtype: Dtype) -> jax.Array:
+    """Rows of `depth` values from their `recipe` quantization's bytes (`wired_rows`'s `payload`), each code
+    times its scale in `dtype`: exact, an E4M3 code times a power of two being held by any float of eight
+    exponent bits wherever it is normal there; a row of zero bytes zero."""
+    codes = jax.lax.bitcast_convert_type(payload[:, :depth], jnp.float8_e4m3fn)
+    held = payload[:, depth:]
+    if recipe == 'mxfp8':
+        return formats.MxFp8(codes, jax.lax.bitcast_convert_type(held, jnp.float8_e8m0fnu)).decoded(dtype)
+    scales = jax.lax.bitcast_convert_type(held.reshape(held.shape[0], held.shape[1] // 4, 4), jnp.float32)
+    blocks = codes.astype(jnp.float32).reshape(codes.shape[0], scales.shape[1], -1) * scales[..., None]
+    return blocks.reshape(codes.shape).astype(dtype)
+
+
 def _exchanged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
-               updates: int | None) -> jax.Array:
+               updates: int | None, wired: Wired | None = None) -> jax.Array:
     """`output` with `operand`'s `sent` runs exchanged into it over the expert axis, each peer's `received`
     runs landing where they start here (`_ragged`, each run cut into `updates` updates). Its rows the exchange
     writes hold zeros in `output` (a fresh buffer, or one an earlier round of the exchange wrote elsewhere),
     so it is `output` plus the exchange into zeros (the meaning, `_exchange`): its reverse sends the
     cotangent's received runs back as they came over the held runs alone, with no exchange of their offsets
-    and no mask of the rows written, and passes the cotangent to `output` whole."""
-    return _exchange(updates)(operand, output, *sent, *received)
+    and no mask of the rows written, and passes the cotangent to `output` whole. With `wired`, the operand's
+    rows move as their recipe's quantization (`Wired`, its bytes a row about half a bf16 row's) and land
+    decoded (`_wired_exchange`), the reverse the operand's own exchange's."""
+    if wired is None:
+        return _exchange(updates)(operand, output, *sent, *received)
+    return _wired_exchange(updates, wired.recipe)(operand, wired.payload, output, *sent, *received)
 
 
 @functools.cache
@@ -196,6 +245,35 @@ def _exchange(updates: int | None) -> Callable:
 
     return bind(Statement("test_an_expert_exchange_holds_every_order", meaning=meaning),
                 Realization(moved, pulled=pulled))
+
+
+@functools.cache
+def _wired_exchange(updates: int | None, recipe: str) -> Callable:
+    """`_exchanged` of rows moved as `recipe`'s quantization of them (`Wired`), `updates` updates a run,
+    bound with its reverse (a surrogate's, `bind`'s reverse law): its value the operand's quantized rows'
+    bytes exchanged and decoded where they land (`wire_decoded`), its reverse the operand's own exchange's,
+    the cotangent's received runs sent back over the held runs in the rows' own dtype, straight through the
+    rounding, as the recipe's product takes its rows' cotangent through its own quantization."""
+    def value(operand, payload, output, *runs):
+        del operand
+        sent, received = Runs(*runs[:3]), Runs(*runs[3:])
+        landed = _ragged(payload, jnp.zeros((output.shape[0], payload.shape[1]), payload.dtype), sent,
+                         received, updates=updates)
+        return output + wire_decoded(recipe, landed, output.shape[-1], output.dtype)
+
+    def forward(operand, payload, output, *runs):
+        # The operand's rows and dtype alone (no width), and the runs, for the reverse.
+        return value(operand, payload, output, *runs), (operand[:, :0], runs)
+
+    def backward(saved, cotangent):
+        held, runs = saved
+        sent, received = Runs(*runs[:3]), Runs(*runs[3:])
+        rows = jnp.zeros((held.shape[0], cotangent.shape[-1]), held.dtype)
+        returned = _ragged(cotangent.astype(held.dtype), rows, received, sent, updates=updates)
+        return (returned, None, cotangent, *(None,) * len(runs))
+
+    return bind(Statement("test_a_wired_expert_exchange_holds_every_reverse_order",
+                          law=Reverse(forward, backward)), Realization(value, kind=Surrogate()))
 
 
 def _ragged(operand: jax.Array, output: jax.Array, sent: Runs, received: Runs, *,
@@ -1384,6 +1462,20 @@ def _recipe_takes_experts(matrix: jax.Array | formats.NvFp4) -> bool:
         return projections.recipe_takes(*matrix.shape[-2:])
 
 
+def rows_wire(first: jax.Array | Layered | formats.NvFp4, compute: Dtype, rows: Dtype) -> str | None:
+    """The recipe (`WIRES`) whose quantization of an expert layer's rows its first projections read them
+    through, which an exchange moves them as (`expert_dispatch`'s `wire`): the run's low-precision recipe
+    where it takes experts of `first`'s widths (`_recipe_takes_experts`, never a packed bank's) and
+    quantizes each row on its own, the rows of the compute dtype the projections read them in; None
+    elsewhere, the rows moved as they are."""
+    held = recipe_role()
+    stack = first.stack if isinstance(first, Layered) else first
+    if (held is None or held[0].recipe not in WIRES or jnp.dtype(rows) != jnp.dtype(compute)
+            or not _recipe_takes_experts(stack)):
+        return None
+    return held[0].recipe
+
+
 def _held(kernel):
     """What an expert matrix's compute dtype reads of `kernel` (`canonicalize_dtype`, which takes arrays): a
     packed bank's dtype, the one its decode yields (`formats.NvFp4.dtype`), as a scalar of it, else the
@@ -1498,7 +1590,7 @@ def expert_dispatch[Parameters](
         capacity_factor: float | None = None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
         sizes: jax.Array | None = None, combined: bool = False,
-        initial: jax.Array | None = None) -> Projected:
+        initial: jax.Array | None = None, wire: str | None = None) -> Projected:
     """Run every routed token through its expert, and return the slots in
     token order, or with `combined` each token's slots weighed by `input_weights` and summed, after its
     `initial` row (`[..., width]`, a mixture's shared experts' output) where given: the sum's first term,
@@ -1551,7 +1643,15 @@ def expert_dispatch[Parameters](
     a mesh whose every device holds every row. Where a device's slots are not the routing's whole (a
     capacity's dropped slots, an exchange's padding and its shards' counts, rows split over the devices),
     it counts its own, as without them.
+
+    `wire`, a low-precision recipe (`WIRES`) whose quantization of each row `project` reads the rows through
+    first (`rows_wire`): an exchange moves the rows as that quantization's codes and scales, about half a
+    bf16 row's bytes, and the shard's projection reads them decoded, exactly as it would have read them
+    (`Wired`); their cotangents come back in the rows' dtype. None moves them as they are.
     """
+    if wire is not None and wire not in WIRES:
+        raise ValueError(f"an exchange's wire is a recipe of {WIRES}, whose quantization of a row is its "
+                         f"own, got {wire!r}")
     if dispatch not in EXPERT_DISPATCHES:
         raise ValueError(f"dispatch must be one of {EXPERT_DISPATCHES}, got {dispatch!r}")
     if indices.shape[:-1] != x.shape[:-1] or (
@@ -1581,7 +1681,7 @@ def expert_dispatch[Parameters](
     run = functools.partial(
         _dispatched, project, parameter_axes=parameter_axes, num_experts=num_experts,
         dispatch=dispatch, output_dtype=output_dtype, initializing=initializing,
-        capacity=capacity, gathered_project=gathered_project, combined=combined)
+        capacity=capacity, gathered_project=gathered_project, combined=combined, wire=wire)
     if mesh.shape.get(STAGE_AXIS, 1) > 1:
         # A pipeline's stages trace the dispatch inside their own manual
         # axes, which a jvp rule traced outside them cannot hold.
@@ -1663,11 +1763,11 @@ def _dispatched[Parameters](
         num_experts: int, dispatch: str, output_dtype: Dtype, initializing: bool,
         capacity: int | None,
         gathered_project: Callable[[Gathered, jax.Array, jax.Array, Parameters], Projected] | None = None,
-        combined: bool = False) -> Projected:
+        combined: bool = False, wire: str | None = None) -> Projected:
     """`expert_dispatch` past its checks, over the parameters it is given, `indices` the slots or the slots
     and their counts (`expert_dispatch`'s `sizes`), which a dispatch sorting them where they are reads
-    alone; `combined`, its `input_weights` the slots' output weights and `initial` its sums' first term
-    (`expert_dispatch`'s)."""
+    alone; `combined`, its `input_weights` the slots' output weights and `initial` its sums' first term;
+    `wire`, the recipe an exchange moves the rows as (`expert_dispatch`'s)."""
     indices, sizes = indices if isinstance(indices, tuple) else (indices, None)
     mesh = jax.sharding.get_abstract_mesh()
     shards = mesh.shape.get(EXPERT_AXIS, 1)
@@ -1722,7 +1822,7 @@ def _dispatched[Parameters](
         # summed there (`_exchange_combined`); any other's slots each sent (`_exchange_shard`).
         inner = functools.partial(_exchange_combined if combined else _exchange_shard, project,
                                   num_experts=num_experts, shards=shards, output_dtype=output_dtype,
-                                  capacity=capacity)
+                                  capacity=capacity, wire=wire)
     else:
         inner = functools.partial(_sorted_locally, project, num_experts=num_experts,
                                   gathered_project=gathered_project, combined=combined,
@@ -1892,7 +1992,7 @@ def _exchange_shard[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters,
         input_weights: jax.Array | None, *, num_experts: int, shards: int,
-        output_dtype: Dtype, capacity: int | None) -> Projected:
+        output_dtype: Dtype, capacity: int | None, wire: str | None = None) -> Projected:
     """Run one device's share of `expert_dispatch`'s exchange, inside its
     shard_map, its projections' largest magnitudes the largest over its rounds.
 
@@ -1913,7 +2013,8 @@ def _exchange_shard[Parameters](
     expert (`_landed`), so the projection reads them as they lie and no reordering
     of them is made either way; each piece moves in as many updates as the GPU's
     multiprocessors take (`exchange_updates`), and the reverse moves back over the
-    same pieces (`_exchanged`).
+    same pieces (`_exchanged`). Under a `wire` its rows move as their recipe's
+    quantization (`Wired`), quantized once before the rounds.
     """
     tokens = x.reshape(-1, x.shape[-1])
     slots, per_shard = indices.size, num_experts // shards
@@ -1935,6 +2036,7 @@ def _exchange_shard[Parameters](
                                 EXPERT_AXIS, tiled=False)
     rounds = -(-jnp.max(counts.reshape(shards, shards, per_shard).sum(-1)) // share)
     read = _read_wide(parameters)
+    wired = None if wire is None else wired_rows(wire, send)
 
     def exchanged(start: int | jax.Array, returned: jax.Array | None) -> Projected:
         """One round: each sender's next `share` rows of its run to every shard, from `start` into it,
@@ -1942,7 +2044,7 @@ def _exchange_shard[Parameters](
         own width (a value expert's need not be its input's)."""
         landed = _landed(counts, start, share)
         received = _exchanged(send, jnp.zeros((shards * share, tokens.shape[-1]), send.dtype), landed.sent,
-                              landed.received, updates=updates)
+                              landed.received, updates=updates, wired=wired)
         grouped = landed.grouped.astype(experts.dtype)
         computed, observed = project(received, landed.groups, grouped, read())
         if returned is None:
@@ -1978,7 +2080,7 @@ def _exchange_combined[Parameters](
         project: Callable[[jax.Array, jax.Array, jax.Array, Parameters], Projected],
         x: jax.Array, indices: jax.Array, parameters: Parameters, input_weights: jax.Array,
         initial: jax.Array | None = None, *, num_experts: int, shards: int, output_dtype: Dtype,
-        capacity: int | None) -> Projected:
+        capacity: int | None, wire: str | None = None) -> Projected:
     """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`), inside its shard_map:
     each token's row sent once to each shard holding any of its experts, not once a slot, in one
     `ragged_all_to_all`; each shard projects every slot it holds from those rows where they landed, sums a
@@ -1988,7 +2090,8 @@ def _exchange_combined[Parameters](
     routes' share of the bytes the shards it reaches over its top-k (about two thirds at a top-8 over 8
     shards). The slots themselves move as their landed rows' places and their weights alone, round by round
     as `_exchange_shard` moves its rows (`_landed`, `exchange_share`); a token reaches a shard at most once,
-    so its rows move in one round, into a buffer of the shard's `shards` times the device's tokens rows."""
+    so its rows move in one round, into a buffer of the shard's `shards` times the device's tokens rows; under
+    a `wire`, as their recipe's quantization (`Wired`)."""
     tokens = x.reshape(-1, x.shape[-1])
     count, top_k = tokens.shape[0], indices.shape[-1]
     per_shard = num_experts // shards
@@ -2013,7 +2116,8 @@ def _exchange_combined[Parameters](
     starts, lands = jnp.cumsum(pairs, axis=1) - pairs, jnp.cumsum(pairs, axis=0) - pairs
     sent, received = Runs(starts[me], pairs[me], lands[me]), Runs(lands[:, me], pairs[:, me], starts[:, me])
     landed_rows = _exchanged(send, jnp.zeros((shards * count, tokens.shape[-1]), send.dtype), sent,
-                             received, updates=exchange_updates(count, shards))
+                             received, updates=exchange_updates(count, shards),
+                             wired=None if wire is None else wired_rows(wire, send))
     # Each slot, sorted by expert as `_landed` moves them: the row its token's run lands at on its shard, and
     # its weight.
     slots = experts.size
@@ -2268,11 +2372,13 @@ class ExpertMLP(nn.Module):
         # Each leaf's axes: a packed bank's four its own (`quantization.expert_leaf_axes`), a scale's none.
         axes = (*(leaf for kernel, name in zip(kernels, names, strict=True)
                   for leaf in quantization.expert_leaf_axes(kernel, EXPERT_AXES[name])), *((),) * len(scales))
+        # Its rows moved as the run's recipe quantizes them where its projections read them so (`rows_wire`).
         slots, observed = expert_dispatch(
             project, x, indices, (*kernels, *scales), axes, num_experts=self.num_experts,
             dispatch=self.dispatch, initializing=self.is_initializing(), output_dtype=compute,
             input_weights=weights, capacity_factor=self.capacity_factor, gathered_project=project,
-            sizes=sizes, combined=not self.scale_inputs, initial=joined)
+            sizes=sizes, combined=not self.scale_inputs, initial=joined,
+            wire=None if any(scales) else rows_wire(kernels[0], compute, x.dtype))
         # What each projection holding a history quantized, the largest over the dispatch's calls, rounds and
         # devices, recorded here, outside its transformations (row 12721).
         held = [layer for layer in self._projections() if layer.history is not None]
