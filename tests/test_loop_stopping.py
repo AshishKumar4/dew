@@ -102,8 +102,8 @@ def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     plan = repacked(jnp.asarray(looping), jnp.asarray(heads, jnp.int32), 2, 1)
     assert int(plan.used) == 2 and plan.segments == min(2 * 4 * 2 + 1, length)
     placed = np.asarray(plan.placed)[0]
-    assert {tuple(sorted({int(placed[row, start]) for row, (start, _) in enumerate(spans)}))} == {(0, 1)}
-    assert placed[0, 0] != placed[2, 4] or placed[1, 2] != placed[3, 5]
+    # First fit by start: the first three end to end in one row, the last overlapping the third in another.
+    assert [int(placed[row, start]) for row, (start, _) in enumerate(spans)] == [0, 0, 0, 1]
     rows = repacked(jnp.asarray(np.array([[False] * length, [True] * length] * 2)), None, 1, 1)
     assert int(rows.used) == 2
     np.testing.assert_array_equal(np.asarray(rows.source)[0, :2, 0], [1, 3])
