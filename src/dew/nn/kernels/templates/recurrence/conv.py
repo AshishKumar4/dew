@@ -509,12 +509,14 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
                      normed: bool, packed: bool) -> tuple[Staged | None, int]:
     """A forward program's plan, `(staged, resident)`: of its walks, the one with the most input bytes in
     flight a multiprocessor of `target`, each at the most programs a multiprocessor holds of it by its
-    registers (`forward_registers`, `resources.thread_programs`) and its shared memory. Its walk of global
-    memory (`staged` None) holds its next turn's loads in its registers (`ahead_turns`); where the family
-    copies asynchronously (`Family.copy_extent`), a walk of each of `STAGES` whose program's tokens span two
-    stages at least (its last a part of one where they do not divide) holds a stage's copies in flight beside
-    the one it walks (`_staged_forward`): its stage tile (`_stage_tile`, the backward's inputs' tile) in each
-    of its ring's two slots beside its scan's exchange, priced once, its registers reading a stage's slot.
+    registers (`forward_registers`, `resources.thread_programs`) and its shared memory, the direct walk where
+    they tie. Its walk of global memory (`staged` None) holds its next turn's loads in its registers
+    (`ahead_turns`), a walk of one turn its own, which it takes; where the family copies asynchronously
+    (`Family.copy_extent`) and its tokens take turns, a walk of each of `STAGES` whose program's tokens span
+    two stages at least (its last a part of one where they do not divide) holds a stage's copies in flight
+    beside the one it walks (`_staged_forward`): its stage tile (`_stage_tile`, the backward's inputs' tile)
+    in each of its ring's two slots beside its scan's exchange, priced once, its registers reading a stage's
+    slot.
     Walking global memory a turn at a time, its loads in flight its registers' words, a B300 ran a 2048-wide
     gated delta net's conv over two 32k-token rows in 0.81 ms a call for its 2.1 GB of HBM traffic, 0.28 ms
     at the part's bandwidth."""
@@ -525,10 +527,12 @@ def _forward_planned(x, count: int, tokens: int, lanes_: int, family: mosaic.Fam
                                       packed=packed, staged=staged)
         return max(1, resources.thread_programs(target, scan.THREADS, registers))
 
+    # A direct walk's turn's loads are in flight together, its next turn's while one computes. A walk of one
+    # turn (a decode step's eight tokens) loads all its inputs at once and waits on them once, a dependency
+    # no stage's copies remove.
     unrolled, direct = _unrolled(tokens), held(tokens, staged=False)
-    plans: list[tuple[int, Staged | None, int]] = [
-        (direct * ahead_turns(tokens // unrolled, staged=False) * unrolled * lanes_ * itemsize, None, direct)]
-    if extent is not None:
+    plans: list[tuple[int, Staged | None, int]] = [(direct * unrolled * lanes_ * itemsize, None, direct)]
+    if extent is not None and tokens > unrolled:
         with generation.as_target(target):
             budget = targets.shared_budget(target)
             # A stage with a successor to copy while it walks.

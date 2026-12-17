@@ -296,7 +296,8 @@ def _forward_compiled(length: int, target: str, *, packed: bool = False, pieces:
 
 def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
     """A decode step's conv (eight tokens: one turn of its walk, which loads no next turn, `conv.ahead_turns`)
-    plans its forward's registers without a turn ahead (row 17297): Qwen3.5's normalised conv pieces, bf16
+    plans its forward's registers without a turn ahead (row 17297) and walks global memory, its one turn's
+    loads in flight together, no stage of shared memory beside them: Qwen3.5's normalised conv pieces, bf16
     and unbiased, compiled for a B200 (compile-only), run unspilled within a cap that holds six programs a
     multiprocessor, where a turn ahead charged to it planned 92 registers and five."""
     from dew.nn.kernels.targets import TARGETS
@@ -305,6 +306,8 @@ def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
     kernel = _forward_compiled(8, "sm100")
     held = TARGETS["sm100"].multiprocessor.registers
     assert kernel["spilled"] == 0 and kernel["cap"] * scan.THREADS * 6 <= held, kernel
+    # Less than one slot of the narrowest stage (4 tokens and the 3 before them, 512 bf16 channels).
+    assert kernel["shared"] < (4 + 3) * 512 * jnp.dtype(jnp.bfloat16).itemsize, kernel
 
 
 @pytest.mark.parametrize("target, length", [("sm103", 4096), ("sm90", 4096), ("sm103", 49)])
