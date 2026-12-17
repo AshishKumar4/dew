@@ -257,6 +257,36 @@ def test_a_qsa_verify_of_four_tokens_reads_alike_with_its_rows_on_an_explicit_ax
     assert_within_roundings(np.asarray(placed), np.asarray(alone), roundings=16, dtype=jnp.float32)
 
 
+@pytest.mark.parametrize("named", ["reference", None])
+def test_a_qsa_decode_step_over_its_kept_keys_takes_the_attention_its_caller_names(named):
+    """A QSA decoder over 32 slots past its budget (windows of two, a budget of four), its decode step reading
+    its kept keys alone (`_gathered`), traced for an H100: under `dew.kernels.use(attention="reference")` the
+    step's attention the named reference, as every other call's; unnamed, the decode route's own, where the
+    kept keys' call dropped the name and took the decode route whatever its caller named."""
+    from dew import kernels
+    from dew.nn.kernels import generation
+
+    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32)
+    ids = jnp.zeros((1, 10), jnp.int32)
+    params = model.init(jax.random.key(0), ids[:, :1])
+
+    def prefilled(params, ids):
+        cache = allocated_cache(model, params, 1)
+        return model.apply({**params, "cache": cache}, ids, decode=True, mutable=["cache"])[1]
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(generation.assumed("sm90"))
+        if named:
+            stack.enter_context(kernels.use(attention=named))
+        held = jax.eval_shape(prefilled, params, ids[:, :9])
+        routes = stack.enter_context(generation.routes())
+        jax.eval_shape(lambda p, cache, i: model.apply({**p, **cache}, i, decode=True, mutable=["cache"])[0],
+                       params, held, ids[:, 9:])
+    taken = {route.kernel for route in routes if route.choice == "attention"}
+    assert taken, [(route.choice, route.kernel) for route in routes]
+    assert (taken == {named}) if named else (named not in taken and "reference" not in taken), taken
+
+
 SERVED = {
     "served qsa": ((Served(7), Served(5), Served(9)), {"slots": 4, "capacity": 64}, {}),
     "served qsa, paged": ((Served(7), Served(5), Served(9)),
