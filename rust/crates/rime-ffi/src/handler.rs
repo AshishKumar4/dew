@@ -1017,8 +1017,8 @@ mod tests {
             cluster: [0, 0, 0],
             smem_bytes: 1024,
             flags,
-            num_args: 2,
-            num_rets: 1,
+            expected_args: 2,
+            expected_rets: 1,
         };
         SiteState {
             desc,
@@ -1027,14 +1027,14 @@ mod tests {
         }
     }
 
-    fn make_buffer(data: *mut c_void, dims: &[i64; 2]) -> XLA_FFI_Buffer {
+    fn make_buffer(data: *mut c_void, dims: &mut [i64; 2]) -> XLA_FFI_Buffer {
         XLA_FFI_Buffer {
             struct_size: std::mem::size_of::<XLA_FFI_Buffer>(),
             extension_start: ptr::null_mut(),
             dtype: XLA_FFI_DTYPE_BF16,
             data,
             rank: 2,
-            dims: dims.as_ptr(),
+            dims: dims.as_mut_ptr(),
         }
     }
 
@@ -1045,18 +1045,18 @@ mod tests {
         let mut dummy_b = 0u16;
         let mut dummy_c = 0u16;
         for k_dim in [i64::from(u32::MAX), 1i64 << 32, (1i64 << 32) + 7] {
-            let a_dims = [1i64, k_dim];
-            let b_dims = [k_dim, 1i64];
-            let c_dims = [1i64, 1i64];
-            let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &a_dims);
-            let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &b_dims);
-            let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &c_dims);
-            let mut arg_types = [XLA_FFI_ARG_TYPE_BUFFER, XLA_FFI_ARG_TYPE_BUFFER];
+            let mut a_dims = [1i64, k_dim];
+            let mut b_dims = [k_dim, 1i64];
+            let mut c_dims = [1i64, 1i64];
+            let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
+            let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
+            let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+            let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
             let mut arg_ptrs = [
                 (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
                 (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
             ];
-            let mut ret_types = [XLA_FFI_RET_TYPE_BUFFER];
+            let mut ret_types = [XLA_FFI_RET_BUFFER];
             let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
             let mut frame = XLA_FFI_CallFrame {
                 struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
@@ -1086,6 +1086,7 @@ mod tests {
                     names: ptr::null_mut(),
                     attrs: ptr::null_mut(),
                 },
+                future: ptr::null_mut(),
             };
             let (_, _, _, meta) =
                 unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.unwrap();
@@ -1098,18 +1099,18 @@ mod tests {
         }
 
         // Mismatch where A[1] = 2^32 vs B[0] = 0 (equal modulo 2^32!) MUST be rejected.
-        let a_dims = [1i64, 1i64 << 32];
-        let b_dims = [0i64, 1i64];
-        let c_dims = [1i64, 1i64];
-        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &a_dims);
-        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &b_dims);
-        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &c_dims);
-        let mut arg_types = [XLA_FFI_ARG_TYPE_BUFFER, XLA_FFI_ARG_TYPE_BUFFER];
+        let mut a_dims = [1i64, 1i64 << 32];
+        let mut b_dims = [0i64, 1i64];
+        let mut c_dims = [1i64, 1i64];
+        let mut ba = make_buffer((&mut dummy_a as *mut u16).cast(), &mut a_dims);
+        let mut bb = make_buffer((&mut dummy_b as *mut u16).cast(), &mut b_dims);
+        let mut bc = make_buffer((&mut dummy_c as *mut u16).cast(), &mut c_dims);
+        let mut arg_types = [XLA_FFI_ARG_BUFFER, XLA_FFI_ARG_BUFFER];
         let mut arg_ptrs = [
             (&mut ba as *mut XLA_FFI_Buffer).cast::<c_void>(),
             (&mut bb as *mut XLA_FFI_Buffer).cast::<c_void>(),
         ];
-        let mut ret_types = [XLA_FFI_RET_TYPE_BUFFER];
+        let mut ret_types = [XLA_FFI_RET_BUFFER];
         let mut ret_ptrs = [(&mut bc as *mut XLA_FFI_Buffer).cast::<c_void>()];
         let mut frame = XLA_FFI_CallFrame {
             struct_size: std::mem::size_of::<XLA_FFI_CallFrame>(),
@@ -1139,6 +1140,7 @@ mod tests {
                 names: ptr::null_mut(),
                 attrs: ptr::null_mut(),
             },
+            future: ptr::null_mut(),
         };
         assert!(unsafe { extract_gemm_buffers_and_meta(&mut frame, &state) }.is_err());
     }

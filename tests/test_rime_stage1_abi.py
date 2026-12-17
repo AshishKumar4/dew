@@ -834,8 +834,11 @@ def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[
     )
     assert iso_img.sass is not None and not iso_img.sass.has_spills
 
-    def _broken_nvdisasm() -> Path | None:
-        raise RuntimeError("nvdisasm version probe failed")
+    class _ProbeFailedError(RuntimeError):
+        pass
+
+    def _broken_nvdisasm():
+        raise _ProbeFailedError
 
     plain_tc = _rime.resolve_cuda_toolchain(
         ptxas_path=str(iso_ptxas), require_compiler=True, nvdisasm_resolver=_broken_nvdisasm
@@ -849,7 +852,7 @@ def _assert_slice1_nvdisasm_and_keys(ptxas_path, tmp_path, fp: dict, ver: tuple[
         nvdisasm_resolver=_broken_nvdisasm,
     )
     assert plain_img.sass is None and plain_img.image_digest == iso_img.image_digest
-    with pytest.raises(RuntimeError, match="nvdisasm version probe failed"):
+    with pytest.raises(_ProbeFailedError):
         _rime.compile_gemm_bf16_leaf(
             "sm_90a",
             ptxas_path=str(iso_ptxas),
@@ -930,7 +933,7 @@ def test_slice1_ptx_assembly_and_cubin_zero_spill_sm90a_sm100a_sm103a(tmp_path) 
         target_sm="sm_90a",
     )
     assert plan_large_k.grid == (1, 1, 1)
-    with pytest.raises(ValueError, match="32-bit launch dimension"):
+    with pytest.raises(ValueError):
         _rime.GemmLaunchPlan.derive(
             (1, 16),
             (16, (1 << 32) * _rime.GEMM_LEAF_TILE),

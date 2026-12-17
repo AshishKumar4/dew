@@ -407,7 +407,17 @@ mod platform {
     }
 
     pub struct PreservedMeta {
-        mode: u32,
+        mode: libc::mode_t,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mode_to_openat_arg(mode: libc::mode_t) -> libc::c_uint {
+        u32::from(mode)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn mode_to_openat_arg(mode: libc::mode_t) -> libc::c_uint {
+        mode
     }
 
     pub struct TempFile {
@@ -609,7 +619,7 @@ mod platform {
                 ));
             }
             Ok(Some(PreservedMeta {
-                mode: (st.st_mode & 0o777) as u32,
+                mode: st.st_mode & 0o777,
             }))
         }
 
@@ -622,8 +632,8 @@ mod platform {
             // Never briefly loosen group/other bits on restricted files while ensuring the fresh
             // temp inode is writable until `fchmod` applies the exact destination mode.
             let create_mode: libc::c_uint = match preserved {
-                Some(meta) => ((meta.mode & 0o777) | 0o200) as libc::c_uint,
-                None => 0o666 as libc::c_uint,
+                Some(meta) => mode_to_openat_arg((meta.mode & 0o777) | 0o200),
+                None => 0o666,
             };
             // SAFETY: `self.file` is an open directory fd and `c_name` is a valid C string.
             let raw_fd = unsafe {
@@ -666,7 +676,7 @@ mod platform {
             let c_target = c_component(target)?;
             if let Some(meta) = preserved {
                 // SAFETY: `tmp.file` is a valid open file descriptor owned by `tmp`.
-                let rc = unsafe { libc::fchmod(tmp.file.as_raw_fd(), meta.mode as libc::mode_t) };
+                let rc = unsafe { libc::fchmod(tmp.file.as_raw_fd(), meta.mode) };
                 if rc != 0 {
                     let err = std::io::Error::last_os_error();
                     self.cleanup_temp(tmp);

@@ -1186,7 +1186,9 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path):
         [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
     )
     assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
-    verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin = _assert_bin_verdict_and_linked_dir(tmp_path)
+    verdicts_dir, bin_path, bad_bin_path, linked_bin, linked_root_bin = (
+        _assert_bin_verdict_and_linked_dir(tmp_path)
+    )
     good_name, fmt = "0123456789abcdef0123456789abcdef01234567", _rime.ALGEBRA_VERDICT_FORMAT
     good_path = verdicts_dir / f"{good_name}.json"
     good_raw = stored._framed(

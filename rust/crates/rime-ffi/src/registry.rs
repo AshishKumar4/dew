@@ -15,7 +15,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use rime_canon::framing::{blake3_domain, to_hex};
@@ -372,11 +372,15 @@ pub fn count() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(miri))]
     use crate::bundle::tests::minimal_elf_cubin;
+    #[cfg(not(miri))]
     use rime_facts::TargetSm;
+    #[cfg(not(miri))]
     use std::sync::Mutex;
 
     /// Serializes tests that mutate the process-global persistent cache directory.
+    #[cfg(not(miri))]
     static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
