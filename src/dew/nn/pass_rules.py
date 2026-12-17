@@ -532,7 +532,15 @@ class ResidualReads:
     memory_lanes: int = dataclasses.field(default=0, repr=False, metadata={ADDED: True})
     """Number of persistent summaries of earlier passes, zero to keep only the current point: each later
     evaluation moves them toward the offsets the one before wrote at its own update row (`memory_rows`),
-    then reads them (`CrossPassMemory`)."""
+    then reads them (`CrossPassMemory`), or as `memory_timing` moves them."""
+    memory_timing: Literal["reader", "writer"] = dataclasses.field(default="reader", repr=False,
+                                                                metadata={ADDED: True})
+    """When a memory's lanes (`memory_lanes`) move toward the offsets' total a pass wrote: 'reader', at the
+    update row of the evaluation about to read them, before it reads them, the first pass leaving them at
+    zero; 'writer', at the update row of the evaluation that wrote the total, once it has written it, the
+    first pass's lanes its own total, so the last evaluation's update is one no pass reads. A memory trained
+    before the reader's timing was the writer's, which its tables learned (row 17554). A read of no memory
+    lanes moves none: its timing is the reader's."""
     identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
     `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
@@ -591,6 +599,12 @@ class ResidualReads:
         for name, chosen in switches.items():
             if not isinstance(chosen, bool):
                 raise TypeError(f"{name} must be a boolean")
+        if self.memory_timing not in ("reader", "writer"):
+            raise ValueError(f"a memory's lanes move at the update row of the evaluation reading them or of "
+                             f"the one writing their total, memory_timing 'reader' or 'writer', got "
+                             f"{self.memory_timing!r}")
+        if self.memory_timing != "reader" and not self.memory_lanes:
+            raise ValueError("a residual read of no memory lanes moves none: its memory_timing is 'reader'")
         if not math.isfinite(self.previous_weight):
             raise ValueError(f"previous_weight weighs the last estimate's offsets, finite, got "
                              f"{self.previous_weight}")
@@ -666,11 +680,20 @@ class ResidualReads:
         return self.read_at.knots if isinstance(self.read_at, TimeReads) else self.read_at.rows
 
     @property
+    def memory_written(self) -> bool:
+        """Whether a memory's lanes move at the update row of the evaluation writing their total
+        (`memory_timing`'s 'writer'), not of the one reading them."""
+        return self.memory_timing == "writer"
+
+    @property
     def memory_mixed(self) -> tuple[int, ...]:
         """The update rows (`memory_rows`) a later evaluation finds lanes a pass moved at
         (`CrossPassMemory.mixed`): a pass read's from its second later pass's on, the first's reading the
         zero lanes the first pass leaves (`initial_bank`) and no other pass weighing its row; every knot of a
-        time read's, which a later time or a refined query weighs too."""
+        time read's, which a later time or a refined query weighs too; every row under the writer's timing
+        (`memory_written`), whose first update moves the lanes the first pass's total started."""
+        if self.memory_written:
+            return tuple(range(self.memory_rows))
         return tuple(range(int(isinstance(self.read_at, PassReads)), self.memory_rows))
 
     def memory_weights(self, weights) -> jax.Array:
@@ -698,11 +721,13 @@ class ResidualReads:
 def initial_bank(reads: ResidualReads, point: jax.Array, stream):
     """A first pass's bank of its offsets `point` `[blocks, B, S, D]`: under memory lanes, the lanes at zero
     in the `stream` dtype and the offsets' total pending (`MemoryBank.pending`), which the next evaluation
-    moves them toward at its own row; a memory-free point alone."""
+    moves them toward at its own row; under the writer's timing (`ResidualReads.memory_written`), each lane
+    that total in the `stream` dtype, which the next evaluation reads as it is; a memory-free point alone."""
     if not reads.memory_lanes:
         return point
     pending = jnp.sum(point, axis=0, keepdims=True)
-    lanes = jnp.broadcast_to(jnp.zeros_like(pending, stream), (reads.memory_lanes, *point.shape[1:]))
+    start = pending.astype(stream) if reads.memory_written else jnp.zeros_like(pending, stream)
+    lanes = jnp.broadcast_to(start, (reads.memory_lanes, *point.shape[1:]))
     return MemoryBank(point, lanes, pending)
 
 

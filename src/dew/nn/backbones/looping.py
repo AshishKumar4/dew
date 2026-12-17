@@ -537,8 +537,10 @@ def _evaluation(module, reads: ResidualReads, a, incoming, weights, span: tuple[
         incoming = initial_bank(reads, incoming, stream)
     point, lanes = bank_point(incoming), None
     if isinstance(incoming, MemoryBank):
-        # The update the evaluation before wrote, at this one's row: none is computed that none reads.
-        lanes = module.loop_memory.update(incoming.lanes, incoming.pending[0], reads.memory_weights(weights))
+        # The update the evaluation before wrote, at this one's row: none is computed that none reads; under
+        # the writer's timing, the lanes as that evaluation moved them at its own row (`_write_offsets`).
+        lanes = incoming.lanes if reads.memory_written else module.loop_memory.update(
+            incoming.lanes, incoming.pending[0], reads.memory_weights(weights))
     anchor = a.astype(stream)
     shifted_anchor = anchor
     if isinstance(reads.read_at, TimeReads) and reads.read_at.anchor_shift:
@@ -603,7 +605,8 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
-    """The gate moves the point before its offsets' total is left for the next evaluation's memory update."""
+    """The gate moves the point before its offsets' total is left for the next evaluation's memory update, or
+    moves the memory at this evaluation's row under the writer's timing (`ResidualReads.memory_written`)."""
     if reads.step_gate:
         change = offsets - point
         gate = module.loop_step_gate(entered, jnp.sum(change, axis=0), weights)
@@ -614,7 +617,10 @@ def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets,
     if reads.core_read:
         state = core_read(module, reads, anchor, point, offsets, state, weights)
     if lanes is not None:
-        return state, MemoryBank(offsets, lanes, jnp.sum(offsets, axis=0, keepdims=True))
+        total = jnp.sum(offsets, axis=0, keepdims=True)
+        if reads.memory_written:
+            lanes = module.loop_memory.update(lanes, total[0], reads.memory_weights(weights))
+        return state, MemoryBank(offsets, lanes, total)
     return state, offsets
 
 
