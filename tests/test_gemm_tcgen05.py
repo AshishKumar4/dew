@@ -282,37 +282,46 @@ def test_an_mxfp8_projection_derives_its_scale_rings_a_span_of_steps_a_slot(gene
         assert planned.stages <= config.stages, (planned, config)
 
 
+def _mx_kernel_gradient(held=None, *, dense: bool = False):
+    """An MXFP8 kernel gradient (`MosaicMxTgmm`) of its rows and cotangent quantized in tiles, its groups'
+    sizes the call's traced ones or `held` (host constants the call states), as a function of the rows, the
+    cotangent and the traced sizes."""
+    from dew.nn.kernels import formats, grouped_quantized
+
+    def gradient(x, dy, sizes):
+        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
+        return grouped_quantized.MosaicMxTgmm()(
+            lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
+            out_dtype="float32", interpret=False, dense=dense, mx_scales=(lhs.scales, rhs.scales))
+
+    return gradient
+
+
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
 @pytest.mark.parametrize("groups", [1, 16, 48], ids=["dense", "grouped", "short-walks"])
 def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_steps(generation_name, groups):
     """Row 16429: the 4B's up projection's MXFP8 kernel gradient (12,288 rows into 2560 by 9216) derives a
     tile whose scale rings hold the span of its walks' steps a slot its copies take least time at
     (`MosaicMxTgmm._spanned`, `_span_seconds`), the launch legal at it: as a dense call, a whole divisor of
-    the 96 128-row steps every tile walks; as 16 groups whose sizes it reads as it runs, at most a group's 6
-    steps, each walk's slots its own (`mosaic.ScaleSpans.ragged`); as 48 groups of two steps, none, each
-    walk's last box read whole past its steps at a copy saved no fewer than it adds (row 16429 review)."""
-    from dew.nn.kernels import formats, grouped_quantized
+    the 96 128-row steps every tile walks; as 16 or 48 groups whose sizes it reads as it runs, each walk's
+    slots its own (`mosaic.ScaleSpans.ragged`), more than one step, its copies at most
+    `(96 + groups (span - 1)) // span` boxes (`SpanWalks.boxes`): 48 groups of two steps copy at most 72 at
+    a span of two, where a copy more a walk priced 96, as many as a step a box, and took none (row
+    17456)."""
+    from dew.nn.kernels import grouped_quantized
 
     rows, depth, width = 12288, 2560, 9216
-    steps = rows // 128 // groups
-
-    def gradient(x, dy, sizes):
-        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
-        return grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, sizes, out_dtype="float32", interpret=False, dense=groups == 1,
-            mx_scales=(lhs.scales, rhs.scales))
+    steps = rows // 128
 
     with generation.assumed(generation_name), tuning.seen() as launched:
-        jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-                                 jax.ShapeDtypeStruct((groups,), jnp.int32))
+        shapes = ((rows, depth), (rows, width))
+        jax.make_jaxpr(_mx_kernel_gradient(dense=groups == 1))(
+            *(jax.ShapeDtypeStruct(shape, jnp.bfloat16) for shape in shapes),
+            jax.ShapeDtypeStruct((groups,), jnp.int32))
         [(op, config, arguments)] = [(each.op, each.config, each.arguments) for each in launched
                                      if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         assert isinstance(config, tiling.Tiles), config
-        if steps <= 2:
-            assert config.scale_span == 1, config
-        else:
-            assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
+        assert 1 < config.scale_span <= steps and (groups > 1 or steps % config.scale_span == 0), config
         assert op.legal(arguments, config, generation.gpu_target()), config
 
 
@@ -341,34 +350,20 @@ def test_an_mxfp8_kernel_gradient_of_stated_groups_spans_their_whole_steps(gener
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-@pytest.mark.parametrize(("rows", "held", "spans"), [(768, (384, 384), (3,)),
-                                                    (12288, None, tuple(range(2, 129)))],
-                         ids=["stated 3 and 3 steps", "48 groups' 96 steps as they run"])
-def test_an_mx_kernel_gradients_span_is_one_its_walks_boxes_take_fewest(generation_name, rows, held, spans):
-    """Rows 17456 and 17457: an MXFP8 kernel gradient whose walks' slots are each their own
-    (`mosaic.ScaleSpans.ragged`) takes a span among those its walks' boxes take (`SpanWalks.spans`, each the
-    least span copying so many boxes, any length a tensor map's box holds): two stated groups' walks of 3
-    steps span 3, two boxes, where the powers of two took 2, four boxes of eight steps; 48 groups' 96 steps
-    whose rows set their walks as they run span more than one, its copies at most `(96 + 48) // 2` two-step
-    boxes (`SpanWalks.boxes`), where a copy more a walk priced 96 copies at a span of two, as many as a step
-    a box, and ruled spans out."""
-    from dew.nn.kernels import formats, grouped_quantized
+def test_an_mx_kernel_gradient_of_stated_walks_of_three_steps_spans_three(generation_name):
+    """Row 17457: an MXFP8 kernel gradient of two stated 384-row groups, walks of 3 steps each their slots
+    their own (`mosaic.ScaleSpans.ragged`), spans 3, two boxes of six steps, among the spans its walks'
+    boxes take (`SpanWalks.spans`: each the least span copying so many boxes, any length a tensor map's box
+    holds), where the powers of two took 2, four boxes of eight steps."""
+    from dew.nn.kernels import grouped_quantized
 
-    depth, width = 2560, 9216
-
-    def gradient(x, dy, sizes):
-        lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
-        return grouped_quantized.MosaicMxTgmm()(
-            lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
-            out_dtype="float32", interpret=False, dense=False, mx_scales=(lhs.scales, rhs.scales))
-
-    groups = 2 if held is not None else 48
+    rows, depth, width = 768, 2560, 9216
     with generation.assumed(generation_name), tuning.seen() as launched:
-        jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                 jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-                                 jax.ShapeDtypeStruct((groups,), jnp.int32))
+        jax.make_jaxpr(_mx_kernel_gradient((384, 384)))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                                                         jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+                                                         jax.ShapeDtypeStruct((2,), jnp.int32))
     [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
-    assert isinstance(config, tiling.Tiles) and config.scale_span in spans, config
+    assert isinstance(config, tiling.Tiles) and config.scale_span == 3, config
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
@@ -379,23 +374,17 @@ def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_
     deriving different tiles alone: each derives in either order the tile it derives alone
     (`refusals._identity`: a stated size keyed by its values, a traced one by its shape), no derivation held
     for one another's."""
-    from dew.nn.kernels import formats, grouped_quantized, verdict_store
+    from dew.nn.kernels import grouped_quantized, verdict_store
     from dew.nn.kernels.templates import base
 
     rows, depth, width = 768, 2560, 9216
     calls = (None, (384, 384), (256, 512))
 
     def config_of(held):
-        def gradient(x, dy, sizes):
-            lhs, rhs = (formats.MxFp8.quantized(each, transpose=True, tiled=True) for each in (x, dy))
-            return grouped_quantized.MosaicMxTgmm()(
-                lhs.codes.T, rhs.codes.T, sizes if held is None else np.asarray(held, np.int32),
-                out_dtype="float32", interpret=False, dense=False, mx_scales=(lhs.scales, rhs.scales))
-
         with tuning.seen() as launched:
-            jax.make_jaxpr(gradient)(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
-                                     jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
-                                     jax.ShapeDtypeStruct((2,), jnp.int32))
+            jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+                                                      jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
+                                                      jax.ShapeDtypeStruct((2,), jnp.int32))
         [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         return config
 

@@ -1165,7 +1165,7 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
     # descriptor tiles by, as Mosaic's layout inference reads a slice's start.
     row_start = pl.multiple_of(group.block_start + mosaic.cluster_index(pair) * tiles.block_m, unit)
     views = _gmm_views(lhs_gmem, matrix_gmems, prologue_gmems, group, row_start, ni, tiles=tiles,
-                       transpose_rhs=transpose_rhs, axes_of=axes_of, first=start,
+                       groups=groups, transpose_rhs=transpose_rhs, axes_of=axes_of, first=start,
                        transpose_lhs=transpose_lhs, scale_gmems=scale_gmems, scale_per=scale_per,
                        mx_gmems=mx_gmems, gather_gmem=gather_gmem, gather_slots=gather_slots,
                        packed_rows=packed_rows, chained_gmems=chained_gmems, packed_format=packed_format)
@@ -1696,7 +1696,7 @@ def _dtypes_of(arrays) -> tuple:
 
 
 def _gmm_views(lhs_gmem, matrix_gmems: dict, prologue_gmems, group, row_start, column_tile, *,
-               tiles: Tiles, transpose_rhs: bool, axes_of: dict, first=0,
+               tiles: Tiles, groups: int, transpose_rhs: bool, axes_of: dict, first=0,
                transpose_lhs: bool = False,
                scale_gmems=None, scale_per: int = 1, mx_gmems=None, gather_gmem=None,
                gather_slots: int = 1, packed_rows: bool = False, chained_gmems: tuple | None = None,
