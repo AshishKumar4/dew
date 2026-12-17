@@ -20,11 +20,11 @@ use rime_algebra::engine::{DEFAULT_SATURATION, Saturation};
 use rime_algebra::milp::{
     DiskVerdictCache, MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
 };
-use rime_algebra::pricing::{ChunkPriceSpec, FormsTable};
+use rime_algebra::pricing::ChunkPriceSpec;
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
 use rime_algebra::validate::{CheckedDag, CheckedOp};
-use rime_facts::op_work::DotArithmeticSpec;
+use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::algebra_py::{
     alg_err, build_price_spec, cost_to_py, parse_schedule, report_to_py, val_err,
