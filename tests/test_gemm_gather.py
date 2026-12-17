@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from fla_gdn_support import KernelCase
 from gathered_walks import gathered_kernel
-from generation_support import INTERPRETS, cublas_compiled, lowers
+from generation_support import COMPILES_ON_CPU, INTERPRETS, cublas_compiled, lowers
 from kernel_compile import compile_mosaic_kernels, mosaic_failures
 from map_judge import marked_seeds
 from reference_error import assert_as_exact
@@ -518,6 +518,70 @@ def test_a_gathered_products_tile_is_derived_at_the_rows_it_walks_on_no_cluster(
     gathered, plain = derived(tokens, jnp.arange(routed, dtype=jnp.int32) % tokens), derived(routed, None)
     # A cooperative tile, as the plain product's: derived at the tokens', a group of 32 rows, one consumer's.
     assert gathered[2] > 1 and plain[2] > 1 and gathered[3] == 1, (gathered, plain)
+
+
+@COMPILES_ON_CPU
+@lowers("sm103")
+def test_a_b300s_gathered_gate_and_up_take_their_pairs_half_swizzle_tile():
+    """A 256-expert MoE layer's gathered gate and up (top-8 of 32768 tokens, 2048 -> 512, its SwiGLU in their
+    epilogue) on a B300: at the pair's 64 columns the epilogue holds both accumulators' read-outs past 255
+    registers, so no tile at the whole swizzle's widths holds on the pair. Its derivation takes the pair's
+    half-swizzle width, 32 columns, each CTA gathering half the rows, which its walk prices below one CTA's
+    tile (`derivation._derived_columns`' `halved`, a gathered call's pair and one CTA ranked by their
+    walks): 616 us a call against one CTA's 128 x 64 at 2035. Its kernel compiles within the B300's
+    resources as its model plans it, each CTA gathering its own rows by the pair's partitioned four-row
+    gathers (`cta_group::2`, JAX 0.12.2.post28)."""
+    from test_kernel_configs import _compile_tiles
+
+    from dew.nn import activations
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 256, 2048, 512, 32768
+    sizes = np.full((experts,), 8 * tokens // experts, np.int32)
+    hook = activations.gated_hook("swiglu", None)
+
+    def fused(x, gate, up, table):
+        return gemm.gemm(x, gate, sizes, compute=bf16, out_dtype=bf16, out_dtypes=(bf16,) * 3, paired=up,
+                         gather=table, epilogue=Hook(activations.rounded_gated(hook, bf16)),
+                         named=("gate", "up", None))
+
+    stack = jax.ShapeDtypeStruct((experts, depth, width), bf16)
+    table = jax.ShapeDtypeStruct((8 * tokens,), jnp.int32)
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), stack, stack, table)
+    with generation.assumed("sm103"), tuning.seen() as launches:
+        jax.eval_shape(fused, *shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles), tile
+    assert (tile.family, tile.cluster, tile.block_n) == ("tcgen05.pair", 2, 32), tile
+    launch = mosaic_launches[0]
+    _compile_tiles("sm103", launch.op, launch.arguments, [("gathered gate and up on a pair", tile)])
+
+
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing_its_rows():
+    """A grouped down projection whose rows land at a permutation's slots (`scatter`) on a B200 takes its
+    pair's tile: each CTA stores its own rows from its row start through the permutation
+    (`stores.staged_rows`' scattered arm, `mosaic_gpu._gmm_scheduled`'s row start), no collective among
+    them, so no refusal holds it on one CTA; the launch compiles within its resources at that tile. Its
+    planner had derived the pair's tile, which its launch refused as it built."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, rows = jnp.bfloat16, 8, 512, 2048, 8192
+    sizes = jnp.full((experts,), rows // experts, jnp.int32)
+
+    def down(x, w, slots):
+        return gemm.gemm(x, w, sizes, out_dtype=bf16, scatter=slots)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16),
+              jax.ShapeDtypeStruct((rows,), jnp.int32))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.eval_shape(down, *shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles) and (tile.family, tile.cluster) == ("tcgen05.pair", 2), tile
+    launch = mosaic_launches[0]
+    _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
