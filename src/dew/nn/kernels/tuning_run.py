@@ -24,7 +24,7 @@ from tokamax._src import config as tokamax_config
 from dew import _cache, _coordination, _records
 from dew._records import JSON
 from dew.nn import programs
-from dew.nn.kernels import generation, targets, tuning, tuning_evidence
+from dew.nn.kernels import generation, targets, tuning_evidence
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
 from dew.nn.kernels.pick_store import _described, _launch_json, _read, _store, _timings, _timings_json
 from dew.nn.kernels.templates import compiling, refusals
@@ -51,6 +51,7 @@ from dew.nn.kernels.tuning import (
 )
 
 if TYPE_CHECKING:
+    from dew.nn.kernels.pick_store import _Fresh, _Store
     from dew.nn.kernels.templates import assembled
 
 _log = logging.getLogger(__name__)
