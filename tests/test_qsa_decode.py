@@ -40,7 +40,8 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16, "qsa cached decode, paged": 16,
-         "qsa cached decode, longrope past its switch": 16, "qsa blocked decode": 16,
+         "qsa cached decode, longrope past its switch": 16,
+         "qsa cached decode, longrope past its switch, default route": 16, "qsa blocked decode": 16,
          "qsa blocked decode, gated and paged": 16, "served qsa": 16, "served qsa, paged": 16,
          "served qsa, paged in pieces": 16}
 """Check 1's declared seeds for each site of the file."""
@@ -142,9 +143,9 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
     assert checked == 12 * 2 + 4 + 17 * 3
 
 
-@attending("reference")
 @pytest.mark.parametrize("label", ["qsa cached decode", "qsa cached decode, projected sinks",
-                                   "qsa cached decode, paged", "qsa cached decode, longrope past its switch"])
+                                   "qsa cached decode, paged", "qsa cached decode, longrope past its switch",
+                                   "qsa cached decode, longrope past its switch, default route"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
     thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
@@ -152,15 +153,22 @@ def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     pages, read through their tables), or under LongRoPE switching its factors at 16 tokens, prefilled with
     17 (each window its prompt closes turned at the factors its prompt's keys take, the long ones, as a full
     pass turns them, where the windows' own places took the short ones) and stepped to 24: on par with its
-    full passes at each width (check 1, `decoded_against_full`), each discarding a window from six keys on."""
+    full passes at each width (check 1, `decoded_against_full`), each discarding a window from six keys on.
+    Its full passes on the reference's route (`qsa_selection`, which pools a pass's partial window too) or
+    on the default one's (`qsa_bits`, its complete windows alone: a 17-token pass's last opening at 14,
+    short of the switch, its queries' places past it)."""
+    from dew.nn.kernels import generation
+
     longrope = "longrope" in label
     scaling = (LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0, 3.0, 4.0, 5.0),
                                original_max_position_embeddings=16) if longrope else None)
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS, projected_sinks="sinks" in label),
                     max_seq_len=32, kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
                     rope_scaling=scaling)
-    decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
-                         batch=4)
+    route = contextlib.nullcontext() if "default route" in label else generation.chosen(attention="reference")
+    with route:
+        decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
+                             batch=4)
 
 
 @attending("reference")

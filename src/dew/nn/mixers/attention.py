@@ -857,15 +857,16 @@ class CausalSelfAttention(nn.Module):
     def _phase_reach(self, rotary_positions, tokens: Coordinates | None, places) -> jax.Array | None:
         """The reach LongRoPE picks a call's factors by, as its attention picks them (`_rotary_angles`): each
         token's document's furthest place where the call lays its documents out (`document_reach`), else its
-        row's furthest position `[B, 1]`; None where the layer takes no LongRoPE or turns M-RoPE's axes. What
-        QSA turns its indexer's queries and windows by, written or read, so a cache's windows take the
-        factors its keys took (a row's whole-prompt rebuild past the switch among them)."""
+        rows' furthest position `[B, 1]` (`[1, 1]` of one row of places every row shares, an uncached call's
+        `arange(S)`); None where the layer takes no LongRoPE or turns M-RoPE's axes. What QSA turns its
+        indexer's queries and windows by, written or read, so its windows take the factors its keys take (a
+        pass's complete windows short of its last place, a row's whole-prompt rebuild past the switch)."""
         positions = jnp.asarray(rotary_positions, jnp.int32)
-        if not isinstance(self.ctx.rope_scaling, LongRopeScaling) or positions.ndim != 2:
+        if not isinstance(self.ctx.rope_scaling, LongRopeScaling) or positions.ndim > 2:
             return None
         if tokens is not None and tokens.segments is not None:
             return document_reach(tokens.segments, tokens.valid, places)
-        return jnp.max(positions, axis=1, keepdims=True)
+        return jnp.max(jnp.atleast_2d(positions), axis=1, keepdims=True)
 
     @nn.nowrap
     def _kv_spec(self, rows: int) -> KVSpec:
