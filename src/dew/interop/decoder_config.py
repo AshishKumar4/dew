@@ -485,7 +485,7 @@ def kind_mixer[Mixer](kind: str, name: str, mixer: type[Mixer], layout: ConfigLa
     family's reference fixes of it (`fixed`), its keys read as nothing where no layer or prediction step
     is of the kind; written from the mixer the kind holds."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        if kind not in _record_kinds(record):
+        if kind not in record_kinds(record):
             used.update(layout.names())
             return record
         fields = layout.read(hf_config, used, NativeFields(mixer, {}))
@@ -503,7 +503,7 @@ def kind_mixer[Mixer](kind: str, name: str, mixer: type[Mixer], layout: ConfigLa
     return ConfigPart(read, write)
 
 
-def _record_kinds(record: DecoderFields) -> set[str]:
+def record_kinds(record: DecoderFields) -> set[str]:
     """The kinds a translated record's layers and its prediction steps hold (`mtp_layer_type`,
     `mtp_feedforward_type`: Nemotron-H's step builds blocks of kinds no trunk layer need hold)."""
     steps = (record.get('mtp_layer_type'), record.get('mtp_feedforward_type'))
@@ -512,10 +512,10 @@ def _record_kinds(record: DecoderFields) -> set[str]:
 
 
 def kinds_among(kinds: tuple[str, ...], why: str) -> ConfigPart[CausalTransformer]:
-    """Refuse a layer of a kind outside `kinds`, saying `why`; written as nothing (`_layer_kinds`
-    writes the layers' kinds)."""
+    """Refuse a layer of a kind outside `kinds`, a prediction step's among them where a part before it read
+    one (`record_kinds`), saying `why`; written as nothing (`_layer_kinds` writes the layers' kinds)."""
     def read(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
-        unknown = sorted(set(_records.strings(record['layer_types'], 'layer_types')) - set(kinds))
+        unknown = sorted(record_kinds(record) - set(kinds))
         if unknown:
             refuse(f"layer_types {unknown}", why)
         return record

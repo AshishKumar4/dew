@@ -625,6 +625,28 @@ RELEASED_MTP = (
 `model.safetensors.index.json`)."""
 
 
+@pytest.mark.parametrize(("kind", "indexer"), [("sliding_attention", {}),
+                                              ("full_attention", {"indexer_kv_heads": 2})],
+                         ids=["a kind no layer of the family is",
+                              "a full attention depth of two indexer heads"])
+def test_a_qwen4_exp_release_refuses_a_prediction_layer_its_layers_could_not_be(kind, indexer):
+    """A Qwen4-Exp release config over delta nets alone whose prediction layer (`mtp.layer_types`) is of a
+    kind no layer of the family is, or of full attention, whose QSA indexer the release states with two key
+    heads, is refused as such a layer is (`translate_config`; row 17290's review: the family checked its
+    layers' kinds and its indexer against the trunk's layers alone, and the depth fell back to the default
+    mixer, or kept an indexer its QSA depth does not run)."""
+    import json
+
+    from dew.interop.hf_decoders import translate_config
+
+    config = json.loads((FIXTURES / "qwen4-exp-tiny" / "config.json").read_text())
+    config |= {"layer_types": ["linear_attention"] * len(config["layer_types"]), "mtp_num_hidden_layers": 1,
+               "mtp": {"hybrid": True, "layer_types": [kind], "mtp_use_hidden_state_from_layer": None,
+                       "num_hidden_layers": 1}, **indexer}
+    with pytest.raises(ValueError):
+        translate_config(config)
+
+
 @pytest.mark.parametrize(("trunk", "kind"), [("qwen_sparse_attention", "linear_attention"),
                                              ("linear_attention", "full_attention")],
                          ids=["a delta net depth over full attention",

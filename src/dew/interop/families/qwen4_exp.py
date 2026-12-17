@@ -28,7 +28,7 @@ import numpy as np
 
 from dew import _records
 from dew.interop.config_records import NativeFields
-from dew.interop.decoder_config import DecoderSpelling, inert, integer, kind_mixer, single_depth
+from dew.interop.decoder_config import DecoderSpelling, inert, integer, kind_mixer, record_kinds, single_depth
 from dew.interop.decoder_parts import (
     DELTA_NET_ROUTES,
     DecoderFamily,
@@ -160,8 +160,9 @@ def _output_gate(hf_config: Mapping[str, object], used: set[str],
 
 
 def _indexer_heads(hf_config: Mapping[str, object], used: set[str], record: DecoderFields) -> DecoderFields:
+    """The QSA indexer's fields wherever a layer or the prediction depth attends (`record_kinds`)."""
     used.add('indexer_kv_heads')
-    attends = 'full_attention' in _records.strings(record['layer_types'], 'layer_types')
+    attends = 'full_attention' in record_kinds(record)
     if attends and (hf_config.get('indexer_kv_heads') != 1
                     or any(hf_config.get(name) is None for name in _QSA_FIELDS)):
         refuse('indexer_*', 'every Qwen4-Exp attention layer runs QSA, its indexer one key head wide')
