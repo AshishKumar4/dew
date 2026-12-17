@@ -105,10 +105,10 @@ class MosaicTgmm(_Mosaic):
 
         return mosaic_tgmm.walked_family(tile, self._operand_dtype(ba), target)
 
-    def _span_walks(self, ba, family: mosaic.Family) -> int:
-        # A ragged span's walks a tile: each group's rows its own, a dense call's one.
-        ragged = family.scale_spans.ragged and not ba.arguments.get('dense')
-        return ba.arguments['sizes'].shape[0] if ragged else 1
+    def _span_walks(self, ba) -> int:
+        # A tile's walks: each group's rows its own, at any span (a step a slot's copies its steps' too); a
+        # dense call's one.
+        return 1 if ba.arguments.get('dense') else ba.arguments['sizes'].shape[0]
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:

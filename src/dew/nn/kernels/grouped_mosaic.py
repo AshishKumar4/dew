@@ -1293,10 +1293,10 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         return pricing.family_of(tile, self._operand_dtype(ba), target)
 
-    def _span_walks(self, ba, family: mosaic.Family) -> int:
-        """The walks a tile of its launch on `family` takes, each its own slots: one (a ragged kernel
-        gradient's its groups', `MosaicTgmm`)."""
-        del ba, family
+    def _span_walks(self, ba) -> int:
+        """The walks a tile of its launch takes, each its own slots at a span: one (a kernel gradient's its
+        groups', `MosaicTgmm`), the same at every span its price compares."""
+        del ba
         return 1
 
     def _span_refuses(self, ba, config: tiling.Tiles, target) -> bool:
@@ -1322,7 +1322,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         from .templates.product import block_format
 
         family = self._span_family(ba, tile, target)
-        walks, (fixed, per_byte) = self._span_walks(ba, family), target.copy_latency
+        walks, (fixed, per_byte) = self._span_walks(ba), target.copy_latency
         _, per = block_format(self._operand_dtype(ba))
         # A step's scale bytes a tile of rows: its scale tiles, a byte a scale (E8M0's, E4M3's).
         step = tile.block_k // per // mosaic_sm100.SCALES_A_ROW * math.prod(mosaic_sm100.SCALE_TILE)
