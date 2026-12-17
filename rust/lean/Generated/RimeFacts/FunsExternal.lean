@@ -88,6 +88,11 @@ def F64.Insts.CoreDefaultDefault.default : Result F64 := ok (IEEEFloat.zero fals
 def core.f64.F64.INFINITY : Result F64 := ok (IEEEFloat.inf false)
 def core.f64.F64.NEG_INFINITY : Result F64 := ok (IEEEFloat.inf true)
 
+/-- `f64::to_bits`: the datum's pattern, and `qnan`'s for every NaN, whose own pattern Rust leaves to
+each evaluation: exact where no NaN reaches it, as in `ExactSum::add`, which reads only a finite
+summand's bits. -/
+def core.f64.F64.to_bits (x : F64) : Result Std.U64 := ok ⟨x.repr⟩
+
 def core.num.niche_types.NonZeroU32Inner.Insts.CoreCloneClone.clone
     (x : core.num.niche_types.NonZeroU32Inner) : Result core.num.niche_types.NonZeroU32Inner :=
   ok x
