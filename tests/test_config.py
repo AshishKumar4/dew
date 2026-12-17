@@ -196,7 +196,8 @@ def test_a_runs_loop_read_gathered_or_where_it_lies_resumes_a_run_that_read_it_o
     from dew.nn.backbones.decoder_stack import Loop
 
     def resumed(loop):
-        return LMRunConfig(loop=loop)._resumed_as()._fields_record()
+        # A run's loop runs a pretrained decoder's block.
+        return LMRunConfig(pretrained="decoder", loop=loop)._resumed_as()._fields_record()
 
     assert resumed(Loop(2, layers=(0, 1), gathered=True)) == resumed(Loop(2, layers=(0, 1)))
     assert resumed(Loop(2, layers=(0, 1), gathered="sharded")) == resumed(Loop(2, layers=(0, 1)))

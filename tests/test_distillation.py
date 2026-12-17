@@ -565,14 +565,15 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     with jax.default_matmul_precision(precision), jax.set_mesh(mesh):
         traced = jax.make_jaxpr(gradient)(*placed(params, batch))
     # The student's 64 x 32 table, half of it on each device, and the frozen teacher's 64 x 48, gathered as
-    # its own product reads it too and taking no gradient.
-    gathered, scattered = (collected_dtypes(traced.jaxpr, name, 64 * 32 // 2)
-                           for name in ("all_gather", "reduce_scatter"))
-    narrow = jnp.dtype(jnp.bfloat16 if precision == "default" else jnp.float32)
-    assert gathered == {narrow}, gathered
-    assert scattered == {jnp.dtype(jnp.float32)}, scattered
-    teacher = collected_dtypes(traced.jaxpr, "all_gather", 64 * 48 // 2)
-    assert teacher == {narrow}, teacher
+    # its own product reads it too and taking no gradient. Each model's input embedding takes its few rows
+    # off its fp32 table gathered whole (`blocks._table_rows`, whose rows weigh less than a shard of it), so
+    # an fp32 gather of that size is the lookup's.
+    fp32, narrow = jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16 if precision == "default" else jnp.float32)
+    for size in (64 * 32 // 2, 64 * 48 // 2):
+        gathered = collected_dtypes(traced.jaxpr, "all_gather", size)
+        assert narrow in gathered and gathered <= {narrow, fp32}, (size, gathered)
+    scattered = collected_dtypes(traced.jaxpr, "reduce_scatter", 64 * 32 // 2)
+    assert scattered == {fp32}, scattered
 
     # The split step against the unsplit one, the truth the unsplit step of the models computing in float64.
     @functools.cache
@@ -580,10 +581,10 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
         return jax.jit(functools.partial(student_gradient, tiled_distillation(tied, jnp.float64) if wide
                                          else objective))
 
-    def run(split: bool, params, batch):
+    def run(layout: str, params, batch):
         step = stepping(wide=x64())
         with jax.default_matmul_precision(precision):
-            if not split:
+            if layout == "whole":
                 return step(params, batch)
             with jax.set_mesh(mesh):
                 return step(*placed(params, batch))
@@ -591,7 +592,7 @@ def test_a_tiled_distillation_gathers_its_students_table_as_its_products_read_it
     drawn = drawn_parameters(params)
     layouts_agree(run, lambda seed: (*drawn(seed), batch),
                   f"a tiled distillation's gradient split over two devices, {'tied' if tied else 'untied'}, "
-                  f"{precision} precision", True, False)
+                  f"{precision} precision", "split", "whole")
 
 
 def test_a_distillation_over_held_trees_draws_both_models_axes():
@@ -606,7 +607,7 @@ def test_a_distillation_over_held_trees_draws_both_models_axes():
     drawn = nn.unbox(objective.init(jax.random.key(1), student))
     for got, held in zip(jax.tree.leaves(drawn[TEACHER]), jax.tree.leaves(params[TEACHER]), strict=True):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(held))
-    axes = objective.parameter_axes()
+    axes = objective.parameter_axes
     matrices = {path for path, leaf in flatten_dict(params).items()
                 if np.ndim(leaf) >= 2 and PROJECTIONS not in path}
     assert any(path[0] == TEACHER for path in matrices), sorted(matrices)
@@ -652,7 +653,7 @@ def test_a_distillations_frozen_teacher_computes_in_no_low_precision_recipe():
     def taken(loss, variables):
         with (generation.run_precision(FP8), generation.chosen(qkv="apart", gate_up="apart"),
               generation.routes() as found):
-            jax.eval_shape(lambda: loss(variables, batch, step_at()))
+            jax.eval_shape(lambda variables: loss(variables, batch, step_at()), variables)
         return [route for route in found if route.choice == "blockwise_fp8" and route.kernel != "unquantized"]
 
     own = taken(objective.student.loss, objective.student_variables(params))
