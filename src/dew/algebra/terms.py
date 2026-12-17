@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
+from jax._src.hijax import HiPrim
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
@@ -552,6 +553,23 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     return _parameter_key_other(value, kind, set() if seen is None else seen)
 
 
+def _closed_function_key(value: types.FunctionType, seen: set[int]) -> Hashable:
+    """A function a primitive object holds by what it computes (`_parameter_key_other`'s hijax primitive):
+    its name, its code's bytes and constants, its defaults and each value it closes over, each keyed as a
+    parameter is (a value no process states keeps the key local)."""
+    return ("closed function", value.__module__, value.__qualname__, _code_key(value.__code__, seen),
+            _parameter_key(value.__defaults__, seen),
+            _parameter_key(tuple(cell.cell_contents for cell in value.__closure__ or ()), seen))
+
+
+def _code_key(code: types.CodeType, seen: set[int]) -> Hashable:
+    """A function's code by its bytes, the names it reads and its constants, a nested function's code
+    among them by its own."""
+    return ("code", hashlib.sha256(code.co_code).hexdigest(), code.co_names, tuple(
+        _code_key(const, seen) if isinstance(const, types.CodeType) else _parameter_key(const, seen)
+        for const in code.co_consts))
+
+
 def _array_key(value, kind: type) -> Hashable:
     """Cross-process array digest (`parameter_key`), never transferring non-addressable global shards."""
     if isinstance(value, jax.Array) and not value.is_fully_addressable:
@@ -607,6 +625,13 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if isinstance(value, _rime_facts.VALUE_TYPES):
         _, arguments = value.__reduce__()
         return "rime", _named(kind), _parameter_key(arguments, seen)
+    if isinstance(value, HiPrim):
+        # A JAX primitive object of its class's (a linear map's, `generation.linear_map`): its class, the
+        # types it reads and makes and its parameters, all its program reads; each function among them by
+        # what it computes (`_closed_function_key`), which its lowering traces.
+        params = {name: _closed_function_key(part, seen) if isinstance(part, types.FunctionType) else part
+                  for name, part in value.params.items()}
+        return "hi primitive", _named(kind), _parameter_key((value.in_avals, value.out_aval, params), seen)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))
     if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,
