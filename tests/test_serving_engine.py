@@ -5,6 +5,7 @@ a request's callback may reload from its own step, and a request that waits once
 answered."""
 
 import threading
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 import jax
@@ -79,6 +80,120 @@ def test_a_requests_callback_reloads_from_inside_its_step():
         assert first.result() == ("a", "a", "x", 1.0)
         reloaded.wait()
         assert server.submit("y").result() == ("b", "b", "y", 2.0)
+    finally:
+        engine.close()
+
+
+def test_a_request_queued_as_its_engine_closes_is_answered_or_refused():
+    """A submission racing the engine's close (`Engine.close`) is answered or refused, none left unsettled:
+    the turn that finds nothing waiting looks under the fence a submission queues under
+    (`Kind.admitting`), so a request let in right after that look, its submitter already calling, is refused
+    (row 17435: the look and a queuing raced, and a request queued after the turn found none waiting was
+    left unanswered as the engine stopped)."""
+    import time
+
+    seen, looked, calling, armed = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+
+    class Watched(ScoringServer):
+        @property
+        def busy(self) -> bool:
+            # This look's arm read before the look is told seen: a look that began before the close was armed
+            # stays unhooked.
+            hooked = armed.is_set()
+            busy = super().busy
+            seen.set()
+            if hooked and not busy and not looked.is_set():
+                # The closing turn's look found nothing waiting: let the submitter in, and give its request
+                # a second to queue before the turn reads its look.
+                looked.set()
+                assert calling.wait(timeout=10)
+                deadline = time.monotonic() + 1.0
+                while not super().busy and time.monotonic() < deadline:
+                    time.sleep(0.01)
+            return busy
+
+    server = Watched.from_task(Named("a"), weights(1.0))
+    engine = Engine(server)
+    engine.start()
+    outcome: dict = {}
+
+    def submitted():
+        assert looked.wait(timeout=30)
+        calling.set()
+        try:
+            outcome["answer"] = server.submit("x")
+        except RuntimeError:
+            outcome["refused"] = True
+
+    submitter = threading.Thread(target=submitted, daemon=True)
+    submitter.start()
+    # Armed once the serving thread's first turn looked and found nothing: its next look is the one the close
+    # wakes, after the close marked the engine closed.
+    assert seen.wait(timeout=30)
+    armed.set()
+    closer = threading.Thread(target=engine.close, daemon=True)
+    closer.start()
+    for thread in (closer, submitter):
+        thread.join(timeout=60)
+        assert not thread.is_alive()
+    assert outcome.get("refused") or outcome["answer"].result(timeout=10) == ("a", "a", "x", 1.0), outcome
+
+
+def _on_a_thread(function) -> Future:
+    """`function()` on a daemon thread of its own, its return or what it raised settling the future: a wait on
+    it bounded, and a failure on the thread raised where it is read."""
+    settled: Future = Future()
+
+    def run():
+        try:
+            settled.set_result(function())
+        except BaseException as failure:
+            settled.set_exception(failure)
+
+    threading.Thread(target=run, daemon=True).start()
+    return settled
+
+
+def test_a_close_racing_a_start_ends_the_thread_it_closed_and_the_start_serves_on():
+    """A start (`Engine.start`) racing a close of the idle engine (`Engine.close`) between the close's mark
+    and its wait for the serving thread: the close ends the thread it closed (none), the start's thread
+    serving on, which answers a request submitted beside it and ends at the next close, each returning
+    (row 17494: the close read the started thread and waited for it, which, its engine marked open again,
+    served on and never ended)."""
+    raced = threading.Event()
+
+    class Racing(Engine):
+        def _ended(self, *thread):
+            if not raced.is_set():
+                # The start's own thread beside the close, bounded: it waits on no lock the close holds.
+                raced.set()
+                _on_a_thread(self.start).result(timeout=30)
+            super()._ended(*thread)
+
+    server = ScoringServer.from_task(Named("a"), weights(1.0))
+    engine = Racing(server)
+    assert _on_a_thread(engine.close).result(timeout=60) is None and raced.is_set()
+    answer = _on_a_thread(lambda: server.submit("x").result(timeout=30)).result(timeout=60)
+    assert answer == ("a", "a", "x", 1.0), answer
+    assert _on_a_thread(engine.close).result(timeout=60) is None
+
+
+def test_a_request_queued_before_its_engines_first_start_is_answered_by_a_close_won_instead():
+    """A request submitted to a kind before its engine's first start (`Engine.start`), which a close wins
+    instead (`Engine.close`), is answered as the close returns, the close serving what was queued before it;
+    one submitted after the close is refused, and the engine starts again to serve on (row 17508: the close,
+    with no thread serving, ended none and left the request unanswered, its caller waiting past the
+    shutdown)."""
+    server = ScoringServer.from_task(Named("a"), weights(1.0))
+    engine = Engine(server)
+    queued = server.submit("x")
+    assert _on_a_thread(engine.close).result(timeout=60) is None
+    assert queued.done() and queued.result() == ("a", "a", "x", 1.0)
+    with pytest.raises(RuntimeError):
+        server.submit("y")
+    engine.start()
+    try:
+        assert server.submit("z").result(timeout=30) == ("a", "a", "z", 1.0)
     finally:
         engine.close()
 
