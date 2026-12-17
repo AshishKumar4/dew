@@ -43,7 +43,7 @@ from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import forked_scan, held_call, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
@@ -550,6 +550,18 @@ class Mamba3(nn.Module):
             def recur(operands, valid, carried):
                 # A decoding row's token stepped, a sequence's tokens chunked, from `carried` where held.
                 values, dt, A, B, C, lam, theta = operands
+                if carried is not None and is_staged():
+                    # A staged call's few tokens (`kv_cache.staged`, row 17289), each a decode token's step:
+                    # its output, and the carry after each token, from that one pass.
+                    def one(carried, given):
+                        values, dt, A, B, C, lam, theta, real, begins = given
+                        out, moved = step_mamba3(values, dt, A, B, C, lam, theta, carried, valid=real,
+                                                 begins=begins)
+                        return moved, (out, moved)
+
+                    tokens = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), (*operands, valid, starts))
+                    out, after = jax.lax.scan(one, carried, tokens)[1]
+                    return jnp.moveaxis(out, 0, 1), after
                 if carried is not None and values.shape[1] == 1:
                     out, carried = step_mamba3(
                         values[:, 0], dt[:, 0], A[:, 0], B[:, 0], C[:, 0], lam[:, 0], theta[:, 0], carried,

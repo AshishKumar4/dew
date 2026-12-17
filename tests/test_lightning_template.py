@@ -12,11 +12,11 @@ import pytest
 from fla_sites import LIGHTNING_LEAVES, chunk_of, sites, the_template_is_as_exact_as_fla
 from process_support import fresh
 from reference_error import assert_as_exact, with_gradients
-from test_recurrence_chunk import chunk_on, draw as hooked_draw, formed, token_by_token
+from test_recurrence_chunk import MOST_DOCUMENTS, chunk_on, draw as hooked_draw, formed, token_by_token
 
 from dew.nn.kernels import generation, recurrence
 from dew.nn.kernels.recurrence_chunk import Chunk
-from dew.nn.kernels.templates import assembled
+from dew.nn.kernels.templates import kernel_names
 from dew.nn.kernels.templates.recurrence import template
 from dew.nn.programs import NATIVE_KERNELS, equations
 
@@ -87,11 +87,11 @@ def test_lightning_attentions_fast_forms_are_as_exact_as_fla_interpreted():
 def _launch_outputs(fn, *operands) -> dict[str, list[int]]:
     """Each native launch's outputs in `fn`'s trace over `operands` (`programs.NATIVE_KERNELS`: a grid's
     call and a Mosaic GPU kernel's core map), its sub-programs' included (`programs.equations`), by kernel
-    name less its launch's digest (`assembled.kernel_of`): a launch's count each time it is traced."""
+    name less its launch's digest (`kernel_names.kernel_of`): a launch's count each time it is traced."""
     found: dict[str, list[int]] = {}
     for equation in equations(jax.make_jaxpr(fn)(*operands).jaxpr):
         if equation.primitive in NATIVE_KERNELS:
-            name = assembled.kernel_of(str(equation.params["name"]))[0]
+            name = kernel_names.kernel_of(str(equation.params["name"]))[0]
             found.setdefault(name, []).append(len(equation.outvars))
     return found
 
@@ -222,10 +222,13 @@ def test_lightning_attention_two_key_blocks_wide_trains_as_its_halves_do_interpr
     chunk_bwd_dh), its output, final memory and every operand's gradient on par from float64 with its two
     64-key halves' calls' (a head's memory's key rows apart: the output and the values' gradient the halves'
     sums, the queries', keys' and initial memory's gradients each half's own; check 1, the truth the
-    recurrence a token at a time in float64)."""
+    recurrence a token at a time in float64). Packed documents bounded as a layer bounds its batch
+    (`MOST_DOCUMENTS`): unbounded, each dead slot of the layout walked by the interpreter took most of the
+    site's 373 CPU-s a train; the unbounded layout's witness is test_recurrence_chunk's write."""
     from test_recurrence_chunk import cotangents
 
-    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64))
+    bound = {'max_segments': MOST_DOCUMENTS} if packed else {}
+    run = fast(functools.partial(chunk_on, 'mosaic_gpu', HOOKS, chunk_size=64, **bound))
 
     def halves(given):
         def half(keys):
@@ -378,7 +381,7 @@ from dew.nn.kernels import generation
 from dew.nn.kernels.generation import compile_only_gpus
 from dew.nn.kernels.lowered import kernel_calls
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals, report
 from dew.nn.mixers.lightning import LIGHTNING
 
 shapes = [jax.ShapeDtypeStruct((1, 512, 4, 128), jnp.bfloat16)] * 3
@@ -391,7 +394,7 @@ def loss(q, k, v):
 
 
 with (generation.chosen(gated_delta_rule="mosaic_gpu"),
-      report.certifying(compile_only_gpus("sm80")[0]), report.certifying_aside()):
+      refusals.certifying(compile_only_gpus("sm80")[0]), refusals.certifying_aside()):
     lowered = lowered_for(jax.value_and_grad(loss, argnums=(0, 1, 2)), shapes, "sm80")
 pulled = [each for each in report.certifications() if each.pulled and not each.refused]
 certified = sorted({module for each in pulled for module, _ in each.kernels.values()})

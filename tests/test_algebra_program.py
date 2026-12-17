@@ -26,7 +26,7 @@ from dew._rime.algebra import ProgramBuilder, shape_sexpr
 from dew.algebra import cost, engine, extract, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
-from dew.nn.kernels.templates import report
+from dew.nn.kernels.templates import refusals
 
 
 def test_each_contraction_states_its_own_length():
@@ -401,9 +401,9 @@ def test_every_outer_program_is_rewritten_unless_its_arm_turns_the_pass_off():
     program = options.program(two_sums)
 
     def spliced() -> bool:
-        with report.refusals():
+        with refusals.scope():
             program.trace(x, y, a)
-            return any(made.spliced for made in report.rewrites())
+            return any(made.spliced for made in records.rewrites())
 
     assert spliced()
     with algebra.passes(on=False):
@@ -423,9 +423,9 @@ def test_a_rewrite_is_recorded_in_the_kernel_report():
         return two_sums(x, y, a)
 
     x, y, a = rows(3, (8, 64), (8, 64), (8, 64))
-    with report.refusals():
+    with refusals.scope():
         options.program(joined).compiled(x, y, a)
-        [made] = report.rewrites()
+        [made] = records.rewrites()
     assert made.fired.get("joined", 0) > 0
     assert made.after < made.before
     assert made.seconds > 0
@@ -441,13 +441,13 @@ def test_a_pass_without_a_rule_set_leaves_its_rewrites_untaken():
         return two_sums(x, y, a)
 
     x, y, a = rows(3, (8, 64), (8, 64), (8, 64))
-    with report.refusals(), passes(without=("linear",)):
+    with refusals.scope(), passes(without=("linear",)):
         options.program(joined).compiled(x, y, a)
-        [made] = report.rewrites()
+        [made] = records.rewrites()
     assert "linear" not in made.admitted and "linear" not in made.fired and made.fired.get("joined", 0) > 0
-    with report.refusals(), passes(without=("linear", "joined", "summed")):
+    with refusals.scope(), passes(without=("linear", "joined", "summed")):
         computed = options.program(joined).compiled(x, y, a)(x, y, a)
-        assert not report.rewrites()
+        assert not records.rewrites()
     with passes(on=False):
         traced = options.program(joined).compiled(x, y, a)(x, y, a)
     np.testing.assert_array_equal(np.asarray(computed), np.asarray(traced))
@@ -465,9 +465,9 @@ def test_a_programs_whole_pass_is_recorded_by_either_entry():
                 lambda: algebra.rewritten(two_sums)(x, y, a)):
         # Each entry's own derivation, not the other's rewrite of its twin body reused.
         program._STRUCTURAL_CLOSED.clear()
-        with report.refusals():
+        with refusals.scope():
             run()
-            passes, [made] = report.passes(), report.rewrites()
+            passes, [made] = records.passes(), records.rewrites()
         assert passes
         assert sum(passes) >= made.seconds > 0
 
@@ -494,11 +494,11 @@ def test_a_deep_computation_traced_twice_is_on_par_with_the_function():
 def test_a_region_no_rule_may_fire_in_is_recorded_unpriced():
     """A window no rule may fire in builds no terms and is recorded unpriced (row 5340)."""
     a, x, y = rows(5, (8, 64), (8, 64), (8, 64))
-    with report.refusals():
+    with refusals.scope():
         algebra.rewritten(two_products_summed)(a, x, y)
-        [left] = report.rewrites()
+        [left] = records.rewrites()
         algebra.rewritten(two_sums)(x, y, a)
-        fired = report.rewrites()[-1]
+        fired = records.rewrites()[-1]
     assert (left.before, left.after, left.iterations, left.spliced) == (None, None, 0, 0)
     assert fired.after < fired.before
 
@@ -515,11 +515,11 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     # No twin's rewrite held from an earlier program: each body walked here, kept in this store.
     program._STRUCTURAL_CLOSED.clear()
     total = records.stored(process=True).get("miss", 0)
-    with report.refusals():
+    with refusals.scope():
         before = jax.make_jaxpr(_scanned)(x)
         after = jax.make_jaxpr(algebra.rewritten(_scanned, kernels=True))(x)
-        assert report.rewrites() == ()
-        wrote = report.stored().get("miss", 0)
+        assert records.rewrites() == ()
+        wrote = records.stored().get("miss", 0)
     # The scope's writes stay in the process's whole count after the scope drops its own.
     assert records.stored(process=True).get("miss", 0) - total == wrote
     np.testing.assert_array_equal(np.asarray(jax.core.eval_jaxpr(after.jaxpr, after.consts, x)[0]),
@@ -527,11 +527,11 @@ def test_a_program_the_rules_cannot_rewrite_is_kept_as_traced(tmp_path, monkeypa
     kept = len(os.listdir(tmp_path / stored.AS_WRITTEN))
     program._STRUCTURAL_CLOSED.clear()
     monkeypatch.setenv("DEW_RUNG_RECORDS", str(tmp_path / "elsewhere"))
-    counted = dict(report.stored())
+    counted = dict(records.stored())
     jax.make_jaxpr(algebra.rewritten(lambda x: _scanned(x, lambda c, r: (jnp.tanh(c + r), c * 2.0)),
                                      kernels=True))(x)
     reread = list(program._STRUCTURAL_CLOSED.values())
-    hits = report.stored().get("hit", 0) - counted.get("hit", 0)
+    hits = records.stored().get("hit", 0) - counted.get("hit", 0)
 
     # A user's primitive under a JAX name may leave no decision for a process using JAX's own.
     unsafe = tmp_path / "unsafe"
@@ -683,11 +683,11 @@ def test_a_twin_body_of_another_provenance_takes_the_rewrite_with_its_own_proven
     assert terms.body_key(left) == terms.body_key(right) is not None
     assert terms.provenance_key(left) != terms.provenance_key(right)
     program._STRUCTURAL_CLOSED.clear()
-    with report.refusals():
+    with refusals.scope():
         first = rewritten(left)
-        derived = dict(report.stored())
+        derived = dict(records.stored())
         twin = rewritten(right)
-        read = dict(report.stored())
+        read = dict(records.stored())
     assert read == derived, (derived, read)
     assert twin is not right and same(values(twin), values(first))
     named = [str(equation.source_info.name_stack) for equation in programs.equations(twin.jaxpr)]
@@ -883,10 +883,10 @@ def test_a_body_shared_by_its_call_sites_stays_shared():
 
 
 def _rewrites(fn, operands_) -> tuple:
-    """The rewrites the pass records as `fn` traces over `operands_` (`report.rewrites`)."""
-    with report.refusals():
+    """The rewrites the pass records as `fn` traces over `operands_` (`records.rewrites`)."""
+    with refusals.scope():
         jax.make_jaxpr(algebra.rewritten(fn))(*operands_)
-        return report.rewrites()
+        return records.rewrites()
 
 
 def test_a_window_of_one_structure_is_derived_once_across_the_programs_a_process_compiles():
@@ -1155,9 +1155,9 @@ def test_a_window_rewritten_under_another_matmul_precision_is_derived_again():
     closed = jax.make_jaxpr(scaled)(*rows(16, (12, 72), (12, 72), (12, 72)))
     reused = []
     for precision in ("default", "highest"):
-        with report.refusals(), jax.default_matmul_precision(precision):
+        with refusals.scope(), jax.default_matmul_precision(precision):
             algebra.rewritten_program(closed)
-            reused.append([made.reused for made in report.rewrites()])
+            reused.append([made.reused for made in records.rewrites()])
     assert reused[0] and not any(reused[0]) and not any(reused[1])
 
 

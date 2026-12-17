@@ -3,7 +3,7 @@ derivation's, a scan's token or chunk programs'), each program's whole pass in s
 each stored derivation's lookup by its outcome (`dew.algebra.stored`), each exact extraction's solve by
 its verdict's (`dew.algebra.extract._solved`, `verdicts`, which a session's receipt reads) and each marked
 span that falls short of being shared (`dew.nn.derivatives`, `spans`). The kernel report
-reads them beside the kernels' misses (`dew.nn.kernels.templates.report.rewrites`, `passes`, `stored`) and
+reads them beside the kernels' misses (`dew.algebra.records.rewrites`, `passes`, `stored`) and
 holds them apart in its scopes (`scope`, `recording`, `proposing`): recorded here, where the derivations' code
 reads none of the report's, so a change to the kernels' report keys no derivation afresh
 (`dew.algebra.stored.key`)."""

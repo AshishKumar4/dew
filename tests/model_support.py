@@ -368,6 +368,16 @@ def decoder(kind: str = "attention") -> CausalTransformer:
                              dtype="float32", mixer=mixer)
 
 
+def assert_leaves_equal(read, want, where: str = "") -> None:
+    """`read` holds `want`'s leaves at their paths, each equal to its own: a run's tree read back as a step,
+    a resume or a saved run hands it."""
+    got, wanted = (dict(jax.tree_util.tree_leaves_with_path(tree)) for tree in (read, want))
+    assert got.keys() == wanted.keys(), (where, sorted(map(jax.tree_util.keystr, got.keys() ^ wanted.keys())))
+    for path, leaf in wanted.items():
+        np.testing.assert_array_equal(np.asarray(got[path]), np.asarray(leaf),
+                                      err_msg=f"{where} {jax.tree_util.keystr(path)}")
+
+
 def initialized(model: nn.Module, *args, key: int = 0, **fields) -> dict:
     """`model`'s parameters, unboxed, initialized from `key` over `args` and `fields` (two tokens where it
     is given none) by one compiled program: run op by op, an initializer compiles each primitive apart."""
