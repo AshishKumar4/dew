@@ -426,6 +426,26 @@ MODE_NODES = 64
 mode over the count, whose integrand is analytic there."""
 
 
+def _written_discrete(saved: dict[str, JSON]) -> bool:
+    """Whether `saved` is a discrete pass law's record as the law wrote it beside a mean and a dispersion,
+    before it took neither (`SampledPasses.normalize_saved`): its mean its choices' weighted mean, its
+    dispersion 0 and its cap its largest choice."""
+    mean, spread, cap = saved.get("mean"), saved.get("dispersion"), saved.get("cap")
+    choices, weights = saved.get("choices"), saved.get("weights")
+    if not (saved.get("law") == "discrete" and isinstance(mean, int | float)
+            and isinstance(spread, int | float) and isinstance(cap, int) and isinstance(choices, list)
+            and isinstance(weights, list)):
+        return False
+    counts = [each for each in choices if isinstance(each, int) and not isinstance(each, bool)]
+    chances = [float(each) for each in weights
+               if isinstance(each, int | float) and not isinstance(each, bool)]
+    if not (counts and len(counts) == len(choices) == len(chances) == len(weights) and sum(chances) > 0):
+        return False
+    weighed = sum(count * chance for count, chance in zip(counts, chances, strict=True)) / sum(chances)
+    return (math.isfinite(mean) and spread == 0.0 and cap == max(counts)
+            and math.isclose(mean, weighed, rel_tol=1e-12))
+
+
 @dataclass(frozen=True)
 class SampledPasses:
     """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), from a named law
@@ -501,13 +521,7 @@ class SampledPasses:
         mean, its dispersion 0 and its cap its largest choice, as that law wrote them (row 17559: such a
         saved run was refused). Any other record as it is, which the law then reads or refuses."""
         match saved:
-            case {"law": "discrete", "mean": int() | float() as mean, "dispersion": int() | float() as spread,
-                  "cap": int() as cap, "choices": [*choices], "weights": [*weights]} if (
-                    math.isfinite(mean) and spread == 0.0 and choices and len(choices) == len(weights)
-                    and all(isinstance(each, int | float) for each in (*choices, *weights))
-                    and sum(weights) > 0 and cap == max(choices)
-                    and math.isclose(mean, sum(c * w for c, w in zip(choices, weights)) / sum(weights),
-                                     rel_tol=1e-12)):
+            case dict() if _written_discrete(saved):
                 return {name: value for name, value in saved.items() if name not in ("mean", "dispersion")}
             case dict():
                 return {name: cls.normalize_saved(value) for name, value in saved.items()}
