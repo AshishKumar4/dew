@@ -1470,11 +1470,12 @@ def _collapsed_read(streams, pre, scale):
                                           after_cast=False, axes=RESIDUAL, portable=_portable_read)
 
 
-def _portable_read(streams, pre, scale):
-    """`_collapsed_read`'s arithmetic as XLA computes it (`norms.collapsed_rms_normalized`), no launch."""
+def _portable_read(streams, pre, scale, dtype=jnp.bfloat16):
+    """`_collapsed_read`'s arithmetic as XLA computes it (`norms.collapsed_rms_normalized`), no launch, its
+    outputs in `dtype` (float64 for a check-1 truth)."""
     from dew.nn import norms
 
-    return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, jnp.bfloat16, scale_offset=True,
+    return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, dtype, scale_offset=True,
                                           scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
 
@@ -1561,25 +1562,27 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def reading(read):
+    def reading(read, narrow=bf16, wide=f32):
+        # The step at its dtypes: bf16 rounded and fp32 summed, or (a check-1 truth) float64 throughout.
         def step(streams, pre, scale, mixing, following):
             # The comb given, or formed of two of the streams' values over their columns.
             if mix == "comb of the streams":
-                mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=f32)
+                mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=wide)
             outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
             (dstreams,) = pull(outputs)
             if mix == "tf32 product":
-                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(f32),
-                                      preferred_element_type=f32,
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
+                                      preferred_element_type=wide,
                                       precision=jax.lax.DotAlgorithmPreset.TF32_TF32_F32)
             else:
-                wide = {} if mix == "bf16 product" else {"preferred_element_type": f32}
-                residual = jnp.einsum("bsjk,bskd->bsjd", mixing.astype(bf16), following, **wide)
-            return (dstreams.astype(f32) + residual.astype(bf16).astype(f32)).astype(bf16)
+                summed = {} if mix == "bf16 product" else {"preferred_element_type": wide}
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing.astype(narrow), following, **summed)
+            return (dstreams.astype(wide) + residual.astype(narrow).astype(wide)).astype(narrow)
 
         return step
 
     step = reading(_collapsed_read)
+    truth = reading(functools.partial(_portable_read, dtype=jnp.float64), jnp.float64, jnp.float64)
 
     def halves(key, shape, low, high):
         # Halves, so the mix's every product and sum is exact in fp32 whatever order sums it, and in bf16.
@@ -1610,7 +1613,7 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
         # A TF32 product no CPU runs: its program alone.
         if mix == "comb of the streams":
             assert_as_exact(dew.jit(step), jax.jit(step), drawn, "a hooked reverse's mix of the streams",
-                            seeds=8, truth_fn=reading(_portable_read))
+                            seeds=8, truth_fn=truth)
         elif mix != "tf32 product":
             assert_equal(dew.jit(step)(*drawn(0)), jax.jit(step)(*drawn(0)))
     # Where its hook forms the mix, the reverse reads the comb a pair of streams at a time and the next
