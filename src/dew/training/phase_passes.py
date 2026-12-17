@@ -493,6 +493,28 @@ class SampledPasses:
             raise ValueError(f"a discrete pass count's weights are finite and not negative, their sum above "
                              f"0, not {self.weights}")
 
+    @classmethod
+    def normalize_saved(cls, saved: JSON) -> JSON:
+        """`saved`, a saved run's record, each discrete law it holds at any depth, as its class's record
+        (`{"class", "fields"}`) or its fields alone, read as the law records itself since it took no mean or
+        dispersion (`_discrete`) where it was written before, beside them: its mean its choices' weighted
+        mean, its dispersion 0 and its cap its largest choice, as that law wrote them (row 17559: such a
+        saved run was refused). Any other record as it is, which the law then reads or refuses."""
+        match saved:
+            case {"law": "discrete", "mean": int() | float() as mean, "dispersion": int() | float() as spread,
+                  "cap": int() as cap, "choices": [*choices], "weights": [*weights]} if (
+                    math.isfinite(mean) and spread == 0.0 and choices and len(choices) == len(weights)
+                    and all(isinstance(each, int | float) for each in (*choices, *weights))
+                    and sum(weights) > 0 and cap == max(choices)
+                    and math.isclose(mean, sum(c * w for c, w in zip(choices, weights)) / sum(weights),
+                                     rel_tol=1e-12)):
+                return {name: value for name, value in saved.items() if name not in ("mean", "dispersion")}
+            case dict():
+                return {name: cls.normalize_saved(value) for name, value in saved.items()}
+            case list():
+                return [cls.normalize_saved(value) for value in saved]
+        return saved
+
     def record(self) -> dict[str, JSON]:
         """The law as a checkpoint's training record holds it (`PhasePasses.passes_record`): its cap and law
         and the parameters it draws by alone, a log-normal Poisson count's mean and dispersion, as its runs

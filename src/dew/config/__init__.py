@@ -1130,6 +1130,9 @@ class RunConfig:
 
         if isinstance(fields.get("model"), Mapping):
             fields = {**fields, "model": earlier_model({"model": fields["model"]})["model"]}
+        # A discrete pass law saved beside a mean and a dispersion, as it was before it took neither.
+        fields = {name: SampledPasses.normalize_saved(value) if isinstance(value, dict | list) else value
+                  for name, value in fields.items()}
         with _records.reading_saved():
             return cls.from_dict(fields)
 
