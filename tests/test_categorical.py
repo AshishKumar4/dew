@@ -275,23 +275,25 @@ def test_a_softmax_tangents_direction_is_typed_and_placed_as_its_probabilities_v
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
-def test_a_softmaxs_pullback_runs_pytorchs_backward_by_default_and_its_pivot_under_the_accurate_forms():
-    """A softmax's pullback (`categorical.softmax_tangent`, every `categorical.probabilities`' reverse, a
-    router's among them) lowers under the default forms to PyTorch's softmax backward, `p (g - sum p g)`:
-    one sum over the classes and no bit of a float read as an integer; under the accurate forms to its
-    pivoted form, whose exact sums read the floats' bits (row 16500: every router's backward took the exact
-    form)."""
+def test_a_softmaxs_pullback_takes_the_forms_its_primal_ran_under_wherever_it_is_applied():
+    """A softmax's pullback (`categorical.probabilities`' reverse, a router's among them) takes the forms its
+    primal ran under, wherever it is applied: made under the default forms, PyTorch's softmax backward,
+    `p (g - sum p g)`, whose tied class beside a pivot of one rounds `1 - 1.03e-9` to one and takes no share
+    (as PyTorch's does), even applied under the accurate forms; made under the accurate forms, its pivoted
+    form, the tied class's share kept, even applied after them (row 16500: every router's backward took the
+    exact form; its review: the pullback read the forms where it was applied)."""
     from dew.nn.kernels.generation import run_precision
     from dew.nn.numerics import Numerics
 
-    probability = jax.nn.softmax(jnp.asarray([[0.5, -1.0, 2.0, 0.0]], jnp.float32), axis=-1)
-    cotangent = jnp.asarray([[1.0, 2.0, -0.5, 3.0]], jnp.float32)
-
-    def lowered() -> str:
-        return jax.jit(categorical.softmax_tangent).lower(probability, cotangent).as_text()
-
-    plain = lowered()
-    with run_precision(Numerics(forms="accurate")):
-        accurate = lowered()
-    assert plain.count("stablehlo.reduce") == 1 and "bitcast_convert" not in plain, plain
-    assert "bitcast_convert" in accurate
+    accurate = Numerics(forms="accurate")
+    logits = jnp.asarray([0.0, 0.0, -20.0], jnp.float32)
+    cotangent = jnp.asarray([1.0, 1.0, 0.0], jnp.float32)
+    probability = np.asarray(categorical.probabilities(logits), np.float64)
+    share = np.float32(probability[1] * probability[2] / probability.sum())
+    _, plain = jax.vjp(categorical.probabilities, logits)
+    with run_precision(accurate):
+        _, pivoted = jax.vjp(categorical.probabilities, logits)
+        (plain_pulled,) = plain(cotangent)
+    (pivoted_pulled,) = pivoted(cotangent)
+    assert np.asarray(plain_pulled)[1] == 0 and np.asarray(pivoted_pulled)[1] == share, (plain_pulled,
+                                                                                          pivoted_pulled)

@@ -58,7 +58,10 @@ def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Arra
     label's `p - 1` does, arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its
     reverse mode's first order (`softmax_tangent`), its forward mode and every higher order JAX's of the
     softmax."""
-    return _probabilities(widened(logits, where))
+    from dew.nn.kernels.generation import numerics
+
+    # The reverse its forward's forms take, whenever its pullback runs (`softmax_tangent`'s `accurate`).
+    return _probabilities[numerics().forms == "accurate"](widened(logits, where))
 
 
 def _softmax(logits: jax.Array) -> jax.Array:
@@ -66,7 +69,8 @@ def _softmax(logits: jax.Array) -> jax.Array:
     return jax.nn.softmax(logits, axis=-1)
 
 
-def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
+def softmax_tangent(probability: jax.Array, d_logits: jax.Array, *,
+                    accurate: bool | None = None) -> jax.Array:
     """A softmax's tangent over the last axis at its `probability` along `d_logits`, `p (dz - sum p dz)`
     (`probabilities`): the one statement of it, every softmax of Dew's differentiated by it at its first
     order (`tangent_at_logits`). The map is `diag(p) - p p^T`, symmetric, so reverse mode runs this same
@@ -79,12 +83,14 @@ def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
     there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent near float32's end a gradient of
     2^79), each entry centered on its own value at its own scale (`_softmax_moved`). The direction is typed
     as the probabilities vary and placed, so its cotangent is summed back to its own (a replicated direction
-    beside split probabilities took a split cotangent)."""
+    beside split probabilities took a split cotangent). `accurate` the forms the map takes, the run's in
+    effect where None; a pullback's those its primal ran under (`probabilities`)."""
     from dew.nn import sharding
     from dew.nn.kernels.generation import linear_map, numerics
 
     moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
-    moved = _softmax_moved if numerics().forms == "accurate" else _softmax_direct
+    accurate = numerics().forms == "accurate" if accurate is None else accurate
+    moved = _softmax_moved if accurate else _softmax_direct
     return linear_map(moved, moved, probability, moving)
 
 
@@ -274,17 +280,22 @@ def _softmax_forward(logits: jax.Array) -> tuple[jax.Array, jax.Array]:
     return probability, probability
 
 
-def _softmax_pulled(probability: jax.Array, operands, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+def _softmax_pulled(probability: jax.Array, operands, cotangent: jax.Array, live: tuple[int, ...], *,
+                    accurate: bool) -> tuple:
     """`_probabilities`' first-order reverse: the softmax's map, its own transpose, on the cotangent
-    (`softmax_tangent`)."""
+    (`softmax_tangent`), at the forms its primal was bound under (`accurate`)."""
     del operands
-    return tuple(softmax_tangent(probability, cotangent) for _ in live)
+    return tuple(softmax_tangent(probability, cotangent, accurate=accurate) for _ in live)
 
 
-_probabilities = bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_softmax),
-                      Realization(_softmax, forward=_softmax_forward, pulled=_softmax_pulled))
-"""The softmax, its first-order reverse `softmax_tangent`'s (`probabilities`), its forward mode and every
-higher order JAX's of the softmax (`derivatives.bind`'s stated reverse)."""
+_probabilities = {accurate: bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_softmax),
+                                 Realization(_softmax, forward=_softmax_forward,
+                                             pulled=functools.partial(_softmax_pulled, accurate=accurate)))
+                  for accurate in (False, True)}
+"""The softmax, its first-order reverse `softmax_tangent`'s at the default forms (False) and the accurate
+ones (True), which `probabilities` chooses as its primal runs, so a pullback applied under other forms
+takes its primal's (`probabilities`), its forward mode and every higher order JAX's of the softmax
+(`derivatives.bind`'s stated reverse)."""
 
 
 def cross_entropy(logits: jax.Array, labels: jax.Array, where: jax.Array | None = None) -> jax.Array:
