@@ -809,6 +809,20 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
         assert ok_res["status"] == "complete"
 
 
+def _bad_verdict_records(fmt: int) -> tuple[dict[str, object], ...]:
+    return (
+        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]},
+        {"format": True, "optimum": 1.0, "chosen": [1.0]},
+        {"format": fmt, "optimum": True, "chosen": [1.0]},
+        {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
+        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]},
+        {"format": fmt, "optimum": 1.0, "chosen": [False]},
+        {"format": fmt, "optimum": 1.0, "chosen": "x"},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
+        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
+    )
+
+
 def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     """`_rime` verifies `RIMEDER1` verdict bytes/files and `python -m _rime_store verify` runs
     without importing `jax`, `numpy`, or `dew` in a fresh interpreter."""
@@ -816,10 +830,12 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     import os
 
     env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+    probe_code = (
+        "import _rime_store, sys; "
+        "assert not [m for m in ('jax', 'numpy', 'dew') if m in sys.modules]; print('ok')"
+    )
     probe = subprocess.run(
-        [sys.executable, "-c",
-         "import _rime_store, sys; assert not [m for m in ('jax','numpy','dew') if m in sys.modules]; print('ok')"],
-        capture_output=True, text=True, check=False, env=env,
+        [sys.executable, "-c", probe_code], capture_output=True, text=True, check=False, env=env,
     )
     assert probe.returncode == 0 and probe.stdout.strip() == "ok", probe.stderr
     monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
@@ -842,15 +858,9 @@ def test_rime_store_verdict_verifier_and_jax_free_cli(tmp_path, monkeypatch):
     assert stored.verdict(float_fmt_id, 1) == stored.Verdict(None, refused=True)
     assert not _rime.algebra_store_verify_verdict_bytes(float_fmt_id, float_fmt_raw)
     assert not _rime.algebra_store_verify_verdict_file(float_fmt_id, str(float_fmt_path))
-    for idx, rec in enumerate((
-        {"format": fmt + 1, "optimum": 1.0, "chosen": [1.0]}, {"format": True, "optimum": 1.0, "chosen": [1.0]},
-        {"format": fmt, "optimum": True, "chosen": [1.0]}, {"format": fmt, "optimum": float("nan"), "chosen": [1.0]},
-        {"format": fmt, "optimum": 1.0, "chosen": [float("inf")]}, {"format": fmt, "optimum": 1.0, "chosen": [False]},
-        {"format": fmt, "optimum": 1.0, "chosen": "x"},
-        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": float("inf")},
-        {"format": fmt, "optimum": 1.0, "chosen": [1.0], "dual_bound": True},
-    )):
-        assert not _rime.algebra_store_verify_verdict_bytes(f"{idx:040x}", stored._framed(f"{idx:040x}", rec)), rec
+    for idx, rec in enumerate(_bad_verdict_records(fmt)):
+        bad_id = f"{idx:040x}"
+        assert not _rime.algebra_store_verify_verdict_bytes(bad_id, stored._framed(bad_id, rec)), rec
     legacy_body = json.dumps({"format": 2, "optimum": 1.0, "chosen": [1.0]}, sort_keys=True)
     legacy_sum = hashlib.blake2b(f"{good_name}\n{legacy_body}".encode(), digest_size=20).hexdigest()
     assert not _rime.algebra_store_verify_verdict_bytes(good_name, f"{legacy_sum}\n{legacy_body}".encode())
