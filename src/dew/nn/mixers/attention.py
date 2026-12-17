@@ -383,8 +383,8 @@ class _Masking(NamedTuple):
 
 INDEX_KEYS, INDEX_PLACES = "index_keys", "index_places"
 INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS = "index_windows", "index_firsts", "index_starts"
-"""A QSA cache's window keys and their first slots (`dew.nn.qsa.cached_windows`), and each slot's document's
-first slot (`dew.nn.qsa.call_starts`)."""
+"""A QSA cache's window means and their first slots (`dew.nn.qsa.closed_windows`' entries), and each slot's
+document's first slot (`dew.nn.qsa.call_starts`)."""
 
 ATTENTION_AXES: dict[str, LogicalAxes] = {
     "q_proj": ("embed", "heads"),
