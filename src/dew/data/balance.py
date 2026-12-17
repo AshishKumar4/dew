@@ -392,11 +392,13 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
         return _WholeBatchesIterator(self._batches.__iter__(), self._size)
 
 
-def _shape(state: object) -> object:
-    """A position's shape: its mappings' keys, at every depth, every other value one leaf."""
-    if isinstance(state, Mapping):
-        return {key: _shape(value) for key, value in state.items()}
-    return None
+type _Shape = Mapping[str, _Shape | None]
+"""A position's shape (`_shape`): its keys, each a mapping's own shape or None for any other value."""
+
+
+def _shape(state: Mapping[str, object]) -> _Shape:
+    """A position's shape: its mappings' keys, at every depth, every other value one leaf (None)."""
+    return {key: _shape(value) if isinstance(value, Mapping) else None for key, value in state.items()}
 
 
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
@@ -409,22 +411,23 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
     def __next__(self) -> list[Batch]:
         return next(self._batches)
 
-    def get_state(self) -> object:
+    def get_state(self) -> Mapping[str, object]:
         return self._batches.get_state()
 
     def set_state(self, state: Mapping[str, object]) -> None:
         if _shape(state) == self._bare:
             self._batches.set_state(state)
             return
-        if not (isinstance(state, Mapping) and set(state) == {"parent", "next_index_in_buffer"}
-                and _shape(state["parent"]) == self._bare):
+        parent = state.get("parent")
+        if not (set(state) == {"parent", "next_index_in_buffer"} and isinstance(parent, Mapping)
+                and _shape(parent) == self._bare):
             raise ValueError("the saved position at this read's delivered batches is no position of them; "
                              "resume it with the chain that saved it")
         handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")
         if handed not in (0, self._size):
             raise ValueError(f"a delivered batch of {self._size} rows is handed on whole or not at all, and "
                              f"the saved position handed {handed} of its rows")
-        self._batches.set_state(state["parent"])
+        self._batches.set_state(parent)
         if handed:
             # The batch handed last, read again past (none where the batches ended there).
             next(self._batches, None)
