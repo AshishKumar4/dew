@@ -573,6 +573,12 @@ class Tcgen05Issuer(mosaic.Issuer[Accumulator]):
     """The CTAs its products span (`Topology`): one, or a pair's whose leader issues each (`Tcgen05Rings`'
     pair)."""
 
+    native_reads: bool = True
+    """Whether a consumer may read its tiles in tensor memory's own layout (`TMEM`, a row a lane: `read`'s
+    `layout`, `native_row`, `native_column`), any `LOAD_COLUMNS` of their columns at a time (a fused loss's
+    rows reduced there, `linear_ce`): full-lane accumulators'; a half-lane tile's, read whole in the WGMMA
+    layout (`Tcgen05Rings64`), none, its consumers reading it as its chunks give it (`chunks`)."""
+
     _HOME = "tcgen05's accumulators live in tensor memory, issued into by a walk's persist (`Tcgen05Rings`)"
 
     @property
@@ -1315,6 +1321,7 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     fixes_up = False
     fixes_up_in_tensor_memory = False
     takes_exact_sums = False
+    native_reads = False
     block_formats = ()
 
     def turned(self, turns: int) -> "Tcgen05Rings | None":
