@@ -74,7 +74,9 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     """A GRPO run of a looped policy drawing its pass count (`TrainerAdvanced(sampled_passes=)`) through its
     RL scheduler draws each step's batch at the run's count at that step, every row of the batch at it
     (`LOOP_PASSES`), which its scoring and its step's microbatches read: the scheduler is handed the run's
-    draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291)."""
+    draw (`PhasePasses.draw`, `RolloutScheduler.draws_passes`) before the run's first step (row 17291); a
+    later fit through the same scheduler that draws no count draws its batches at every pass (row 17291's
+    review: the scheduler kept the earlier fit's draw)."""
     import optax
     from model_support import TINY_DECODER
 
@@ -97,7 +99,8 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     class Recorded(RolloutScheduler):
         def __call__(self, state, batch, key, further=None, *, objective):
             packed = super().__call__(state, batch, key, further, objective=objective)
-            drawn.append((int(state.step), np.asarray(packed[LOOP_PASSES])))
+            counts = packed.get(LOOP_PASSES)
+            drawn.append((int(state.step), None if counts is None else np.asarray(counts)))
             return packed
 
     sampled = SampledPasses(2.0, 0.5, 3)
@@ -106,11 +109,17 @@ def test_a_rollout_run_drawing_its_pass_count_draws_each_batch_at_its_steps_coun
     trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0),
                       advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout,
                                                sampled_passes=sampled))
-    trainer.fit(Memory(rows).filter_map(prompts.encode(tokenizer, max_prompt_len=8)).batch(8), steps=3)
+    data = Memory(rows).filter_map(prompts.encode(tokenizer, max_prompt_len=8)).batch(8)
+    trainer.fit(data, steps=3)
     words = tuple(int(word) for word in np.asarray(jax.random.key_data(trainer.key)).ravel())
     assert [step for step, _ in drawn] == [0, 1, 2]
     for step, counts in drawn:
+        assert counts is not None, step
         np.testing.assert_array_equal(counts, np.full(counts.shape, sampled.count(words, step)))
+    drawn.clear()
+    fixed = TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0), rollout=rollout)
+    Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), advanced=fixed).fit(data, steps=1)
+    assert drawn == [(0, None)], drawn
 
 
 def test_a_prompt_dataset_trains_as_the_prompt_config_does():
