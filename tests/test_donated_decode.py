@@ -263,7 +263,8 @@ def test_a_generations_loop_updates_each_recurrent_state_in_place(layer_scan, st
                           jnp.int32(4)), whole)
         generating = options.program(_checked, static_argnames=('model', 'trips', 'pad_id', 'n', 'packing'))
         with compiling_for('sm90', mesh):
-            executable = generating.compiled(model, *placed, 4, 0, 1, (), Finishing((), ()), strategy, END)
+            executable = generating.compiled(model, *placed, 4, 0, 1, (), Finishing((), ()), strategy, END,
+                                             None)
     # The loop's body, every gated delta net's launch: the three layers' unrolled, the run's one scanned.
     beam = isinstance(strategy, Beam)
     _assert_steps_in_place(executable, holder='loop', steps=1 if layer_scan == 'scanned' else 3,
