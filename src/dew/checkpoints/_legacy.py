@@ -28,7 +28,7 @@ class Rows(NamedTuple):
 
     kept: tuple[int, ...]
     """The step's rows the template keeps, in its order."""
-    count: int
+    stored: int
     """The step's count of them."""
     axis: int
     """The leaf's axis they sit on: past the axes a tree stacks the parameters' leaf over (a DiLoCo group's
@@ -133,7 +133,7 @@ def asked(tree, held: Migration, recorded: Mapping[Path, object] | None = None):
             return leaf
         *parent, name = names
         written = (*parent, held.renames.get(tuple(parent), {}).get(name, name))
-        shape = (*leaf.shape[:found.axis], found.count, *leaf.shape[found.axis + 1:])
+        shape = (*leaf.shape[:found.axis], found.stored, *leaf.shape[found.axis + 1:])
         return jax.ShapeDtypeStruct(shape, leaf.dtype, sharding=_written_placement(
             getattr(leaf, "sharding", None), None if recorded is None else recorded.get(written), leaf.ndim,
             found.axis))
