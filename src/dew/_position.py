@@ -128,7 +128,7 @@ def decode(position: bytes) -> Global | None:
     return None if envelope is None else _global(envelope)
 
 
-def _global(envelope: Mapping[str, object]) -> Global:
+def _global(envelope: dict) -> Global:
     """The global position `envelope` holds (`ENVELOPE`'s record), damaged ones refused."""
     fields = {"records", "order", "completed"}
     if fields - set(envelope):
@@ -367,7 +367,7 @@ def per_share_read(position: bytes) -> tuple[bool, Mapping[str, object]] | None:
         raise ValueError("the saved data position is no JSON a Dew read writes: it is damaged; resume the "
                          "run that wrote it with the dataset that wrote it") from unread
     if ENVELOPE in stored:
-        _global(record(stored[ENVELOPE], "saved global data position"))
+        _global(dict(record(stored[ENVELOPE], "saved global data position")))
     elif RAMPED in stored:
         _ramped(record(stored[RAMPED], "saved ramp's position"))
     elif STEP_PHASES in stored:
