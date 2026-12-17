@@ -880,13 +880,15 @@ class CausalSelfAttention(nn.Module):
         axes = ((3,) if self.mrope_section is not None else
                 (len(self.rotary_axes),) if self.rotary_axes is not None else ())
         dtype, windows = compute_dtype(self, self.ctx.dtype), capacity // self.qsa.indexer_compress_ratio
-        # A cache where a query may discard a window keeps each window's key as its keys close it.
-        closed = {} if windows <= self.qsa.blocks else {
-            INDEX_WINDOWS: Opened((rows, windows, width), dtype),
-            INDEX_FIRSTS: Opened((rows, windows), jnp.int32, -1),
-            INDEX_STARTS: Opened((rows, capacity), jnp.int32)}
+        # Each window's key kept as its keys close it, at every capacity: a cache whose queries see all
+        # their windows (no more than they keep) holds the leaves of one they discard, so a server's prompt,
+        # prefilled at its own width, merges its rows into its resident cache (`serving_kernel._placed`)
+        # with the windows its prompt closed.
         return {INDEX_KEYS: Opened((rows, capacity, width), dtype),
-                INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32), **closed}
+                INDEX_PLACES: Opened((rows, capacity, *axes), jnp.int32),
+                INDEX_WINDOWS: Opened((rows, windows, width), dtype),
+                INDEX_FIRSTS: Opened((rows, windows), jnp.int32, -1),
+                INDEX_STARTS: Opened((rows, capacity), jnp.int32)}
 
     @nn.nowrap
     def cache_spec(self, rows: int) -> CacheSpec:
@@ -1415,11 +1417,12 @@ class CausalSelfAttention(nn.Module):
     def _selected(self, masking: _Masking, x, rotary_positions, places, append, decode: bool, *,
                   key_input: jax.Array | None = None, gathers: bool = False, reach=None) -> _Masking:
         """Read QSA's selected windows as its keys' bits on causal training calls (`qsa_bits`).
-        A cache keeps raw keys and their rotary places and selects among its visible slots, and where a query
-        may discard a window, each slot's document's first slot (`call_starts`) and each window's key as its
-        document's keys close it (`cached_windows`, normed by the norm's arithmetic alone), whatever the call
-        sees or observes: a decode step whose attention reads its keys alone (`gathers`) scores those and
-        reads its kept keys' slots (`_gathered`), no pass over the cache's capacity; one observing or
+        A cache keeps raw keys and their rotary places and selects among its visible slots, and at every
+        capacity (one whose queries see all their windows too, `_indexed`) each slot's document's first slot
+        (`call_starts`) and each window's key as its document's keys close it (`cached_windows`, normed by
+        the norm's arithmetic alone), whatever the call sees or observes: a decode step whose attention
+        reads its keys alone (`gathers`) scores those and reads its kept keys' slots (`_gathered`), no pass
+        over the cache's capacity; one observing or
         replacing the indexer's norm scores its own windows, from their raw keys (`traced_windows`). Its
         indexer's keys read the input its layer's keys do (`key_input`, their site's where they read one of
         their own: `input_sites`), its queries `x`.
@@ -1456,12 +1459,7 @@ class CausalSelfAttention(nn.Module):
         all_visible = keys.shape[1] // self.qsa.indexer_compress_ratio <= self.qsa.blocks
         traced = (observed(self.indexer.k_layernorm) or intercepting(self.indexer)
                   or intercepting(self.indexer.k_layernorm))
-        if all_visible and not traced:
-            if self.is_initializing():
-                self.indexer.pooled(keys[:, :1])
-            return masking
 
-        query = rotate(query, cos, sin)
         def turn(blocks, first):
             # A window turned by its first key's place, at the factors its call's attention reads
             # (`_phase_reach`): its document's, or its row's.
@@ -1471,16 +1469,25 @@ class CausalSelfAttention(nn.Module):
             cos, sin = self._rotary_angles(jnp.take_along_axis(key_places, at, axis=1), blocks, reach=reached)
             return rotate(blocks, cos, sin)
 
-        if INDEX_WINDOWS in held:
-            # The cache keeps the windows its keys' documents close, whatever this call sees or observes.
+        cached = INDEX_WINDOWS in held
+        if cached:
+            # The cache keeps the windows its keys' documents close, whatever this call sees or observes,
+            # and however few its capacity holds: a server's prompt prefilled at its own width carries them
+            # into the resident cache its rows decode in (`_indexed`).
             starts = self._starts_written(held, append)
             windows, firsts = self._windows_closed(held, keys, append.positions, starts, turn)
-            if gathers and S == 1 and masking.mask is masking.cursor:
-                # A call observing or replacing the indexer's norm scores its own windows, from their raw
-                # keys (`traced_windows`); every other step the cache's (`cached_windows`).
-                if traced:
-                    windows = traced_windows(self.qsa, keys, firsts, turn, self.indexer)
-                return self._gathered(masking, query, windows, firsts, starts[:, 0], append)
+        if all_visible and not traced:
+            if self.is_initializing():
+                self.indexer.pooled(keys[:, :1])
+            return masking
+
+        query = rotate(query, cos, sin)
+        if cached and gathers and S == 1 and masking.mask is masking.cursor:
+            # A call observing or replacing the indexer's norm scores its own windows, from their raw keys
+            # (`traced_windows`); every other step the cache's (`cached_windows`).
+            if traced:
+                windows = traced_windows(self.qsa, keys, firsts, turn, self.indexer)
+            return self._gathered(masking, query, windows, firsts, starts[:, 0], append)
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
