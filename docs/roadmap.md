@@ -66,7 +66,7 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## RL and serving
 
 - P0 findings. [16709]
-- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17288, 17289, 17375]
+- Looped decoders that compute only what they need: one precision policy, fast cross-pass messages, real early exit, every backbone. [17288, 17289]
 - A looped sparse-MoE multimodal decoder with block attention residuals and cross-pass messages: architecture, interop and serving. [17290, 17376]
 - RL batch-fill and microbatch-split invariants, rollout start/evaluation compilation and RL suite cost cuts. [17291]
 - Serving and RL measured where users run them. [5315, 5568]
