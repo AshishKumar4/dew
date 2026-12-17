@@ -397,11 +397,13 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
     """A staged call's tokens (a speculative block's one verify, `kv_cache.staged`) each run as a decode
     token does, through the kernel a decode token takes on a GPU (`held_scan`'s `token` over the token's own
     operands, `decode_kernel`): lowered for an sm103, the decode token's fused kernel, the Mosaic launch
-    that reads the layer's state, is one the verify reaches, the same kernel (its name and its module) over
-    the same typed operands and results, as is every other Mosaic launch the token reaches (row 17289's
-    review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's fused kernel
-    switched off by the staging; row 17420: a launch's target and shapes alone matched another kernel's of
-    them, and a launch no run reaches counted)."""
+    that reads the layer's state, its conv's history and taps, is one the verify reaches, the same kernel
+    (its name and its module) over the same typed operands and results, as is every other Mosaic launch the
+    token reaches, the fused step named for both (`delta_decode`, whose preference is the step alone) (row
+    17289's review: its tokens ran the portable recurrence or the stepped rule alone, the decode token's
+    fused kernel switched off by the staging; row 17420: a launch's target and shapes alone matched another
+    kernel's of them, and a launch no run reaches counted; row 17467: the selector's step, which reads the
+    state alone, ran in both)."""
     import collections
 
     from dew.nn.inputs import ModelInputs
@@ -428,7 +430,7 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
                                                          rebuilds=False, staging=True)[1]
 
     calls = []
-    with generation.assumed("sm103"):
+    with generation.assumed("sm103"), generation.chosen(delta_decode="fused"):
         for step, width in ((decoded, ()), (verified, (block,))):
             given = jnp.zeros((rows, *width), jnp.int32)
             lowered = jax.jit(step).trace(params, state, given).lower(lowering_platforms=("cuda",))
@@ -437,11 +439,19 @@ def test_a_staged_verify_runs_each_token_through_the_decode_tokens_kernel():
             calls.append(collections.Counter((call.name, call.ir, call.signature)
                                              for call in reached_calls(lowered) if call.kind == "mosaic_gpu"))
     token, staged = calls
-    # The layer's state `[B, Hv, Dk, Dv]`, which the fused step reads.
-    states = {leaf.shape for leaf in jax.tree.leaves(state.cache) if leaf.ndim == 4}
-    fused = [call for call in token if any(shape in states for shape, _ in call[2][0])]
-    assert fused and staged >= token, ([(name, signature) for name, _, signature in token],
-                                       [(name, signature) for name, _, signature in staged])
+    # The layer's state `[B, Hv, Dk, Dv]`, its conv's history `[B, taps - 1, width]` and its taps `[width,
+    # taps]`, which the fused step reads beside the token's gates and norm, the step alone the state.
+    cache = jax.tree.leaves(state.cache)
+    states = {leaf.shape for leaf in cache if leaf.ndim == 4}
+    histories = {leaf.shape for leaf in cache if leaf.ndim == 3}
+    taps = {(width, kept + 1) for _, kept, width in histories}
+
+    def fused(calls) -> list:
+        return [call for call in calls if all(any(shape in shapes for shape, _ in call[2][0])
+                                              for shapes in (states, histories, taps))]
+
+    listed = [[(name, signature) for name, _, signature in each] for each in (token, staged)]
+    assert fused(token) and fused(staged) and staged >= token, listed
 
 
 @pytest.mark.parametrize("layout", ["packed", "gapped"])
