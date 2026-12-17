@@ -1081,25 +1081,38 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
         assert all(value == 0 for value in counted)
 
 
-def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source():
+@pytest.mark.parametrize("failure", ["caused", "grouped"])
+def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source(failure):
     """A failed run's end record (`FitEnded.outcome`) holds its failure's traceback as Python writes one,
-    each frame by its file, line and function, with its cause, and quotes no frame's source, which
-    reading every frame's file made a wait of its own where a source path is slow to reach."""
+    each frame by its file, line and function, with its cause, or an exception group's every member and
+    theirs (row 17471: a group's members were left out), and reads no frame's source, which reading every
+    frame's file made a wait of its own where a source path is slow to reach."""
     import traceback
+    from unittest import mock
 
-    def reading():
-        raise KeyError("a key this run cannot read")
+    def reading(kind: type[Exception], said: str):
+        raise kind(said)
 
     def failing():
+        if failure == "grouped":
+            raised = []
+            for kind, said in ((KeyError, "a key this run cannot read"), (ValueError, "a value it cannot")):
+                try:
+                    reading(kind, said)
+                except Exception as each:
+                    raised.append(each)
+            raise ExceptionGroup("the run's tasks failed", raised)
         try:
-            reading()
+            reading(KeyError, "a key this run cannot read")
         except KeyError as missing:
             raise RuntimeError("a run that cannot go on") from missing
 
-    with pytest.raises(RuntimeError) as raised:
+    with pytest.raises(Exception) as raised:
         failing()
-    ended = FitEnded.outcome(1.0, raised.value)
-    written = "".join(traceback.format_exception(raised.value)).splitlines()
-    assert ended.traceback is not None
-    assert ended.traceback.splitlines() == [line for line in written if not line.startswith("    ")]
+    with mock.patch("linecache.getline", side_effect=AssertionError("a frame's source was read")):
+        ended = FitEnded.outcome(1.0, raised.value)
+    # Python's own text of the failure, each frame given no source line.
+    with mock.patch("linecache.getline", return_value=""):
+        written = "".join(traceback.format_exception(raised.value))
+    assert ended.traceback == written
 

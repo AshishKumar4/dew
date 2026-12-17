@@ -265,29 +265,29 @@ class FitEnded:
 
 
 def _traced(error: BaseException) -> str:
-    """`error`'s traceback, its causes' and the failures it was raised handling before it, as
-    `traceback.format_exception` writes them, each frame by its file, line and function alone: no frame's
-    source quoted, which reading every frame's file (`linecache`) made a wait of its own wherever a source
-    path is slow to reach (a failed fit's end record on a CI task, 41 s of its 42)."""
-    chain: list[BaseException] = []
-    held: BaseException | None = error
-    while held is not None and all(held is not each for each in chain):
-        chain.append(held)
-        held = held.__cause__ if held.__cause__ is not None else (
-            None if held.__suppress_context__ else held.__context__)
-    parts: list[str] = []
-    order = chain[::-1]
-    for index, each in enumerate(order):
-        if index:
-            parts.append("\nThe above exception was the direct cause of the following exception:\n\n"
-                         if each.__cause__ is order[index - 1] else
-                         "\nDuring handling of the above exception, another exception occurred:\n\n")
-        if each.__traceback__ is not None:
-            parts.append("Traceback (most recent call last):\n")
-            parts.extend(f'  File "{frame.f_code.co_filename}", line {line}, in {frame.f_code.co_name}\n'
-                         for frame, line in traceback.walk_tb(each.__traceback__))
-        parts.extend(traceback.format_exception_only(each))
-    return "".join(parts)
+    """`error`'s traceback, its causes', the failures it was raised handling before it and an exception
+    group's members' (`asyncio.TaskGroup`'s), as `traceback.format_exception` writes them, each frame by its
+    file, line and function alone: no frame's source quoted, which reading every frame's file (`linecache`)
+    made a wait of its own wherever a source path is slow to reach (a failed fit's end record on a CI task,
+    41 s of its 42); Python's own formatter of the exceptions' tree, its frames given no source (row 17471:
+    a writer of its own left out a group's members)."""
+    held = traceback.TracebackException.from_exception(error, lookup_lines=False)
+    _unquoted(held, set())
+    return "".join(held.format())
+
+
+def _unquoted(held: traceback.TracebackException, seen: set[int]) -> None:
+    """`held`'s frames, and those of each exception it was caused by, raised handling or groups, each its
+    file, line and function with no source line (`FrameSummary`'s `line`, which no file is read for)."""
+    if id(held) in seen:
+        return
+    seen.add(id(held))
+    held.stack = traceback.StackSummary.from_list([
+        traceback.FrameSummary(frame.filename, frame.lineno, frame.name, lookup_line=False, line="")
+        for frame in held.stack])
+    for each in (held.__cause__, held.__context__, *(held.exceptions or ())):
+        if each is not None:
+            _unquoted(each, seen)
 
 
 @dataclasses.dataclass(frozen=True)
