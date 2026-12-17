@@ -2087,7 +2087,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2379,17 +2379,11 @@ class StepPhases(Forwarding):
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
         the plan `version` its phase's reader recorded described them (`dew.data.plan.described_under`),
         this Dew's where it recorded none, their digests in any form a position was published in
-        (`dew.data.plan.PUBLISHED_FORMS`, row 17465), one save's identities all in one."""
-        from dew.data.plan import PLAN_VERSIONS, PUBLISHED_FORMS, described_under
+        (`dew.data.plan.published`, row 17465), one save's identities all in one."""
+        from dew.data.plan import PLAN_VERSIONS, described_under, published
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return any(self._identities_in(form, phase) == list(saved[:phase]) for form in PUBLISHED_FORMS)
-
-    def _identities_in(self, form: Callable[[], contextlib.AbstractContextManager[None]], phase: int
-                       ) -> list[str]:
-        """The identities of the phases before `phase` with their digests in the published `form`."""
-        with form():
-            return [self._identity(index) for index in range(phase)]
+            return list(saved[:phase]) in published(lambda: [self._identity(index) for index in range(phase)])
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this

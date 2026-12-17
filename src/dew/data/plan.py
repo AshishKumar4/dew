@@ -286,6 +286,16 @@ PUBLISHED_FORMS: tuple[Callable[[], contextlib.AbstractContextManager[None]], ..
 """Each form a saved plan's digests were published in, the one Dew writes first (`tokenizers_as_earlier`)."""
 
 
+def published[T](computed: Callable[[], T]) -> list[T]:
+    """`computed()`, a plan's digests or what holds them, in each form they were published in
+    (`PUBLISHED_FORMS`), the one Dew writes first: what a saved digest is compared with."""
+    forms = []
+    for form in PUBLISHED_FORMS:
+        with form():
+            forms.append(computed())
+    return forms
+
+
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
     """Whether a source snapshot states the content of every store in it: a store that holds no
     version of its own (a Grain dataset, an iterator, a torch dataset) states it by the name it was
@@ -1318,15 +1328,12 @@ class Plan:
     def _members_read(self, saved: Mapping[str, str]) -> dict[str, str]:
         """`saved` members' digests, each one a position holds of a member of this plan in any published form
         (`PUBLISHED_FORMS`) read as this plan's own digest of it."""
-        read = dict(saved)
-        for form in PUBLISHED_FORMS[1:]:
-            if read == dict(self.members) or self.member_records is None:
-                break
-            with form():
-                spelled = self._members()
-            read = {key: self.members[key] if key in self.members and spelled.get(key) == digest else digest
-                    for key, digest in read.items()}
-        return read
+        if dict(saved) == dict(self.members) or self.member_records is None:
+            return dict(saved)
+        forms = published(self._members)
+        return {key: self.members[key] if any(key in self.members and spelled.get(key) == digest
+                                               for spelled in forms) else digest
+                for key, digest in saved.items()}
 
     def identity(self) -> str:
         """What every process of a pool reads, which the pool agrees before any
