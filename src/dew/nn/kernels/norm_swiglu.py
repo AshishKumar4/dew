@@ -1326,7 +1326,7 @@ def _collapsed_rows(streams, pre, formed: Hook | None) -> tuple:
         raise ValueError("a collapsed norm reads its streams or forms them, one of the two")
     *lead, parts = pre.shape
     if formed is None:
-        return streams.reshape(math.prod(lead), -1), (), None, streams.shape
+        return streams.reshape(math.prod(lead), parts * streams.shape[-1]), (), None, streams.shape
     made, (x, *rest) = formed_rows.formed_sides(formed, tuple(lead), parts, _refused("formed_side"))
     return x, tuple(rest), made, (*lead, parts, x.shape[1] // parts)
 
@@ -1649,8 +1649,7 @@ def _written_statistics(formed: Hook, at: int, out, *, kernel: str, interpret: b
         streams = made.whole(*laid).astype(out)
         squares = jnp.sum(jnp.square(streams.astype(jnp.float32)), axis=(1, 2))
     else:
-        flat, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
-        streams = flat.reshape(-1, parts, width)
+        streams, squares = _FORMED_STATISTICS(laid, dtype=out.name, formed=made, interpret=interpret)
     return streams.reshape(*lead, parts, width), squares.reshape(lead)
 
 

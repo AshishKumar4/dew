@@ -873,7 +873,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
                   else outputs.output(dt, m, n) for dt in dtypes),
                 *(outputs.output(each.dtype, m) if each.count is None
-                  else outputs.output(each.dtype, m, outputs.axis(x, 1).sized(each.count)) for each in along),
+                  else outputs.output(each.dtype, m, each.count) for each in along),
                 side)
 
     # A row of several tiles read once (QuACK's): its sources staged in shared memory as its sum reads them,

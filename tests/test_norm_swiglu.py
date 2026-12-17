@@ -670,7 +670,8 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
     written once beside each token's sum of its rounded streams' squares), its launch interpreted and XLA's
     arm, the latter too over a mesh splitting the tokens (Auto, no axes stated: XLA's program partitions
     itself, no map of whole rows), chosen or named: the streams bitwise the mix's, the squares within the fp32
-    reduction bound of float64's."""
+    reduction bound of float64's; of no tokens, empty streams and squares (XLA's arm, the rows' extents
+    stated, none inferred from an empty row)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.selection import KernelRefused
@@ -746,6 +747,9 @@ def test_a_collapsed_reverse_forms_its_streams_from_a_mix_as_the_reverse_of_the_
                             norm_swiglu.formed_statistics(formed, dtype=bf16), *split):
         np.testing.assert_array_equal(np.asarray(written), np.asarray(streams))
         assert_fp32_reduction_bound(summed, squares, squares, terms=parts * width)
+    none = Hook(mixed, tuple(Side(side.value[:0], side.axes) for side in formed.sides))
+    written, summed = norm_swiglu.formed_statistics(none, dtype=bf16)
+    assert (written.shape, summed.shape) == ((0, *lead[1:], parts, width), (0, *lead[1:]))
 
 
 def test_a_seams_hooked_pullback_is_its_pullback_with_its_cotangents_consumers_fused():
