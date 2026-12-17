@@ -1341,6 +1341,11 @@ class CausalTransformer(LinearProducts):
         """Whether the model carries a block drafter (`dspark` or `block_draft`; `BlockDrafting`)."""
         return self.dspark is not None or self.block_draft is not None
 
+    @property
+    def drafts_by_visits(self) -> bool:
+        """Whether its block drafter reads the target's visits in order (`block_draft`; `BlockDrafting`)."""
+        return self.block_draft is not None
+
     @nn.nowrap
     def visits(self) -> tuple[int, ...]:
         """The layer each run of a forward runs, in order: a looped block's once a pass (`Loop.steps`), the
@@ -1477,7 +1482,11 @@ class CausalTransformer(LinearProducts):
         - `loop_passes`, a traced int32 scalar the same on every device, is
           how many of its `loop`'s passes a training call runs, from one
           program of `loop.steps` (`looping.run_loop`): a count drawn per
-          microbatch. None runs every pass.
+          microbatch. A cached call's is a Python int, the loop's first passes
+          a speculative draft runs (`Speculative.draft_passes`), or traced,
+          each later pass switched on it, one program for every count
+          (`generate`'s); a pass past it leaves its cache as it stands. None
+          runs every pass.
         - `loop_refining`, a time a token `[B, S]` (a row's `[B]` or one scalar)
           for a loop of residual reads by time, asks the forward the refined
           query at it after its walk, under the block's copy its passes read,

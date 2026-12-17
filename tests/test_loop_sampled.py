@@ -128,6 +128,34 @@ def counted_gradient(objective, batch):
     return run
 
 
+def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
+    """A run drawing its pass count per microbatch steps a batch that already holds its rows' count
+    (`LOOP_PASSES`, a rollout's drawn at the run's count for its step, `dew.training.rollout.PassDrawing`) at
+    that count, whatever the step draws for its microbatches: every call's loss the same, at one pass, while
+    the calls draw other counts (row 17291: the drawing step dealt its own draws over the rollout's)."""
+    from dew.training import Layout, Trainer
+    from dew.training.compiler import DrawingStep
+
+    model = looped()
+    sampled = SampledPasses(2.0, 0.5, model.loop.steps)
+    trainer = Trainer(LMObjective(model, 16), optax.sgd(0.0), key=jax.random.key(0),
+                      advanced=TrainerAdvanced(layout=Layout(min_shard=1, tolerance=1.0),
+                                               sampled_passes=sampled))
+    state, _, _ = trainer.place()
+    batch = token_batch()
+    step = trainer.compile(state, batch)
+    assert isinstance(step, DrawingStep)
+    held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
+    losses, drawn = [], []
+    for _ in range(4):
+        # The step donates its state, its weights unmoved at a rate of zero.
+        state, loss, *_ = step(state, held)
+        losses.append(float(loss))
+        drawn.extend(step.counts)
+    assert set(drawn) != {1}, drawn
+    assert len(set(losses)) == 1, (losses, drawn)
+
+
 DISCRETE = SampledPasses(cap=4, law="discrete", choices=(1, 2, 4), weights=(0.5, 0.25, 0.25))
 """A discrete law over a loop of 4 passes: one, two or four, never three (row 17375)."""
 
