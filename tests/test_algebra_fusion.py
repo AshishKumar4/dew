@@ -1461,16 +1461,21 @@ def test_a_per_device_launch_reading_a_scalar_lowers_for_compile_only_gpus(place
 
 
 def _collapsed_read(streams, pre, scale):
-    """A hyper-connection read's norm in bf16 (`norm_swiglu.collapsed_rms_norm`), XLA's its portable form."""
-    from dew.nn import norms
+    """A hyper-connection read's norm in bf16 (`norm_swiglu.collapsed_rms_norm`), XLA's its portable form
+    (`_portable_read`)."""
     from dew.nn.kernels import norm_swiglu
     from dew.nn.sharding import RESIDUAL
 
-    return norm_swiglu.collapsed_rms_norm(
-        streams, pre, scale, 1e-6, jnp.bfloat16, offset=True, after_cast=False, axes=RESIDUAL,
-        portable=lambda *operands: norms.collapsed_rms_normalized(
-            *operands, 1e-6, jnp.bfloat16, scale_offset=True, scale_after_cast=False, fp32_statistics=True,
-            implementation="xla"))
+    return norm_swiglu.collapsed_rms_norm(streams, pre, scale, 1e-6, jnp.bfloat16, offset=True,
+                                          after_cast=False, axes=RESIDUAL, portable=_portable_read)
+
+
+def _portable_read(streams, pre, scale):
+    """`_collapsed_read`'s arithmetic as XLA computes it (`norms.collapsed_rms_normalized`), no launch."""
+    from dew.nn import norms
+
+    return norms.collapsed_rms_normalized(streams, pre, scale, 1e-6, jnp.bfloat16, scale_offset=True,
+                                          scale_after_cast=False, fp32_statistics=True, implementation="xla")
 
 
 @pytest.mark.mesh(devices=2)
@@ -1731,12 +1736,17 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
     bf16 = jnp.bfloat16
     streamed = (2, 4, 4, 256)
 
-    def step(streams, comb, post, output, pre, scale):
-        def layer(post, output):
-            return _collapsed_read(hyper_connections.mix_streams(post, comb, output, streams), pre, scale)
+    def reading(read):
+        def step(streams, comb, post, output, pre, scale):
+            def layer(post, output):
+                return read(hyper_connections.mix_streams(post, comb, output, streams), pre, scale)
 
-        outputs, pull = jax.vjp(layer, post, output)
-        return pull(outputs)
+            outputs, pull = jax.vjp(layer, post, output)
+            return pull(outputs)
+
+        return step
+
+    step = reading(_collapsed_read)
 
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
 
@@ -1752,7 +1762,9 @@ def test_a_writes_reverse_sums_its_outputs_and_weights_cotangents_in_the_reads_r
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         with tuning.seen() as launches:
             dew.jit(step).trace(*draw(0))
-        assert_as_exact(dew.jit(step), jax.jit(step), draw, "a write's reverse summed in the read's", seeds=8)
+        # Its truth the step of the read's portable arithmetic, the launches' own no float64 clone takes.
+        assert_as_exact(dew.jit(step), jax.jit(step), draw, "a write's reverse summed in the read's", seeds=8,
+                        truth_fn=reading(_portable_read))
     stored = [kind for each in launches if isinstance(each.op, norm_swiglu.RmsBackward)
               for kind in each.arguments.arguments.get("stored_as", ())]
     assert {type(kind) for kind in stored} >= {formed_rows.Row, formed_rows.RowSums}, stored
