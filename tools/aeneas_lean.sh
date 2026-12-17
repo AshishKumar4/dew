@@ -8,6 +8,8 @@
 #   sh tools/aeneas_lean.sh           # extract and compare, then build and audit
 #   sh tools/aeneas_lean.sh --write   # extract into rust/lean/Generated, deleting what it no longer emits (and
 #                                     # pinning lake-manifest.json), then build
+#   sh tools/aeneas_lean.sh --setup   # install and fetch all it needs, checking nothing (CI's install)
+#   sh tools/aeneas_lean.sh --check   # extract, compare, build and audit, fetching nothing (CI's check)
 # Everything is installed once a machine under ${DEW_VERIFY_HOME:-~/.cache/dew/verify}, under its lock: Charon
 # and its nightly from the Aeneas release pinned here (tools/rust_toolchain.sh's rustup); Aeneas built from that
 # release's commit with rust/lean/aeneas-ieee754.patch (Rust floats as rust/lean/Rime/Float/Model.lean's IEEE
@@ -31,8 +33,12 @@ case $(uname -m) in
   *) echo "aeneas_lean.sh: no toolchains pinned for $(uname -m)" >&2; exit 2 ;;
 esac
 write=false
+setup=true
+check=true
 case "${1:-}" in
   --write) write=true ;;
+  --setup) check=false ;;
+  --check) setup=false ;;
   "") ;;
   *) echo "aeneas_lean.sh: unknown argument $1" >&2; exit 2 ;;
 esac
@@ -61,7 +67,8 @@ release=$home/aeneas-$aeneas_tag
 build=$home/aeneas-build-$({ echo "$aeneas_rev $opam_version $ocaml_version"; cat "$patch"; } | sha256sum | cut -c1-16)
 export OPAMROOT="$home/opam" OPAMYES=1 OPAMCOLOR=never OPAMCONFIRMLEVEL=unsafe-yes
 export ELAN_HOME="$home/elan"
-(
+# Installed only by the setup (--check reads what it left).
+if $setup; then (
   flock 9
   # Charon, its driver and the nightly it runs on, from the Aeneas release.
   if [ ! -x "$release/charon" ]; then
@@ -103,7 +110,8 @@ export ELAN_HOME="$home/elan"
     "$home/elan-init" -y --no-modify-path --default-toolchain none > /dev/null
     rm "$home/elan-init" "$home/elan-$elan_version.tar.gz"
   fi
-) 9>"$home/.lock"
+) 9>"$home/.lock"; fi
+
 
 # Extract every pinned chain, then compare it with (or write it over) the extraction checked in. A module's
 # directory holds its chain (charon-args), the handwritten models of what the chain calls but Aeneas does not
@@ -111,6 +119,18 @@ export ELAN_HOME="$home/elan"
 # (Types.lean, Funs.lean, the templates as <Name>.template), and nothing else: a file the extraction no longer
 # accounts for is stale, and --write deletes it, as it does a module directory with no chain.
 export RUSTUP_HOME="$rust_home/rustup" CARGO_HOME="$rust_home/cargo" PATH="$rust_home/cargo/bin:$ELAN_HOME/bin:$PATH"
+# Every package Lake builds the proofs against and Mathlib's built files, kept for this machine (which one
+# build at a time writes): Lake installs the Lean that rust/lean/lean-toolchain names through elan, clones the
+# pinned packages and fetches Mathlib's build; and rust/'s locked dependencies, which Charon builds. The check
+# then reads them with nothing more to fetch, Cargo offline.
+mkdir -p "$home/lake-packages" "$lean/.lake"
+[ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
+if $setup && ! $write; then
+  sh "$tools/rust_toolchain.sh" cargo fetch --manifest-path "$root/rust/Cargo.toml" --locked
+  (cd "$lean" && flock 9 && lake exe cache get > /dev/null) 9>"$home/.lake.lock"
+fi
+$check || exit 0
+export CARGO_NET_OFFLINE=true
 staged=$(mktemp -d "$home/extract.XXXXXX")
 trap 'rm -rf "$staged"' EXIT
 stale=false
@@ -180,15 +200,13 @@ if $stale; then
 fi
 
 # Build every proof, the audit of the guarantees among them, against the packages kept for this machine (which
-# one build at a time writes).
-mkdir -p "$home/lake-packages" "$lean/.lake"
-[ -e "$lean/.lake/packages" ] || ln -s "$home/lake-packages" "$lean/.lake/packages"
+# one build at a time writes); --write pins them again first, and fetches Mathlib's build for the new pin.
 cd "$lean"
 (
   flock 9
   if $write; then
     lake update -q
+    lake exe cache get > /dev/null
   fi
-  lake exe cache get > /dev/null
   lake build
 ) 9>"$home/.lake.lock"
