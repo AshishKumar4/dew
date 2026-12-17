@@ -596,8 +596,8 @@ def test_a_steps_stored_tables_say_the_timing_its_untimed_record_reads(tmp_path,
     record written before that timing was recorded states none of: 'writer' where a `loop_memory` table
     bears a name an earlier Dew gave a writer's (`legacy_named`), in the step's trees or a frozen collection
     it records (a LoRA run's base), else 'reader' (`checkpoints.stored_memory_timing`, read off the files
-    alone; `Checkpoints.memory_timing`); and a saved run's record stating none reads at it, as `RunConfig.load`
-    and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such a record read as a
+    alone; `Checkpoints.memory_timing`); and a saved run's record stating none reads at it, as
+    `RunConfig.load` and a resume (`ResumeRead.record`, `RunConfig._saved_record`) read it (row 17554: such a record read as a
     reader, and its writer's tables were read where a reader reads them)."""
     from dew.batch import FROZEN
     from dew.checkpoints import Checkpoints, latest_step_directory, stored_memory_timing
@@ -619,7 +619,8 @@ def test_a_steps_stored_tables_say_the_timing_its_untimed_record_reads(tmp_path,
     expected = "reader" if written == "as a run writes it" else "writer"
     assert step is not None and timing == stored_memory_timing(step) == expected, (timing, step)
     # A saved run's record of the rule as a record before the timing held it, read at the step's.
-    untimed = {name: value for name, value in to_record(rule, ResidualReads).items() if name != "memory_timing"}
+    untimed = {name: value for name, value in to_record(rule, ResidualReads).items()
+               if name != "memory_timing"}
     saved = {"rule": {"class": "dew.nn.pass_rules:ResidualReads", "fields": untimed}}
     assert record_needs_memory_timing(saved)
     (directory / "run.json").write_text(json.dumps(saved))
