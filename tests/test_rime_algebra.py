@@ -804,3 +804,64 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
         assert ok_res["status"] == "complete"
+
+
+def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
+    """Covers FP6 (`float6_e2m3fn`/`float6_e3m2fn`) proof/lowering, runtime rule schema checking,
+    and catalogue ownership decoupling from legacy framed-JSON entries."""
+    import hashlib
+    import json
+    import sys
+    from pathlib import Path
+
+    import dew
+    from dew import _files
+
+    # 1. FP6 dtypes lower cleanly through public `dew.jit` widened FP32 reductions without proof refusal.
+    for dt in (jnp.float6_e2m3fn, jnp.float6_e3m2fn):
+        fn = dew.jit(lambda x: jnp.sum(x.astype(jnp.float32), axis=-1))
+        xs = jnp.ones((4, 8), dtype=dt)
+        out = fn(xs)
+        assert out.shape == (4,) and out.dtype == jnp.float32
+        assert np.allclose(np.asarray(out), 8.0)
+
+    # 2. Runtime rule compiler checks declared PatternVar sorts and rejects unbound RHS vars.
+    x_int = var("x", int)
+    y_term = var("y", Term)
+    p_term = var("p", Term)
+    with pytest.raises(ValueError):
+        rules.Rules.declared(
+            "bad_sort_rule", "exact",
+            (rules.RuleFamily("bad sort", (rewrite(x_int.unary("neg", p_term)).to(x_int),),
+                              rules.Drawn(((4,),))),),
+            "test",
+        )
+    with pytest.raises(ValueError):
+        rules.Rules.declared(
+            "bad_unbound_rule", "exact",
+            (rules.RuleFamily("unbound", (rewrite(var("a", Term)).to(y_term),),
+                              rules.Drawn(((4,),))),),
+            "test",
+        )
+
+    # 3. `derived_catalogue._foreign` accepts legacy BLAKE2b framed JSON and manifest-owned entries,
+    #    while still refusing foreign files.
+    tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import derived_catalogue
+
+    cat_dir = tmp_path / "derived"
+    cat_dir.mkdir()
+    key = "a" * 40
+    body = json.dumps({"format": 1, "forms": []}, sort_keys=True)
+    digest = hashlib.blake2b(f"{key}\n{body}".encode(), digest_size=20).hexdigest()
+    (cat_dir / f"{key}.json").write_text(f"{digest}\n{body}", encoding="utf-8")
+    held = {Path(f"{key}.json"): "file"}
+    assert derived_catalogue._foreign({}, held, cat_dir) == set()
+
+    (cat_dir / "notes.txt").write_text("user file", encoding="utf-8")
+    held_with_foreign = {**held, Path("notes.txt"): "file"}
+    assert derived_catalogue._foreign({}, held_with_foreign, cat_dir) == {Path("notes.txt")}
+    with pytest.raises(FileExistsError), _files.swapped(cat_dir, derived_catalogue._foreign):
+        pass

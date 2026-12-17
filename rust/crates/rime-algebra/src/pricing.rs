@@ -2927,56 +2927,87 @@ impl ChunkPriceSpec {
     }
 }
 
+/// Read-only view of one `Chunk` e-graph node, shared between native and legacy extractors.
+pub trait ChunkNodeView {
+    fn op_name(&self) -> &str;
+    fn child_shape(&self, idx: usize) -> (usize, usize);
+    fn child_str(&self, idx: usize) -> Option<&str>;
+    fn child_stateful(&self, idx: usize) -> bool;
+}
+
+struct SerializedChunkNodeView<'a> {
+    node: &'a egraph_serialize::Node,
+    tables: &'a EGraphFactTables,
+}
+
+impl<'a> ChunkNodeView for SerializedChunkNodeView<'a> {
+    fn op_name(&self) -> &str {
+        self.node.op.as_str()
+    }
+
+    fn child_shape(&self, idx: usize) -> (usize, usize) {
+        let Some(nid) = self.node.children.get(idx) else {
+            return (0, 0);
+        };
+        let Some(cls) = self.tables.node_class.get(&nid.to_string()) else {
+            return (0, 0);
+        };
+        let r = self.tables.rows_of.get(cls).copied().unwrap_or(0).max(0) as usize;
+        let c = self.tables.columns_of.get(cls).copied().unwrap_or(0).max(0) as usize;
+        (r, c)
+    }
+
+    fn child_str(&self, idx: usize) -> Option<&str> {
+        let nid_s = self.node.children.get(idx)?.to_string();
+        self.tables
+            .str_lits
+            .get(&nid_s)
+            .or_else(|| {
+                self.tables
+                    .node_class
+                    .get(&nid_s)
+                    .and_then(|c| self.tables.str_classes.get(c))
+            })
+            .map(String::as_str)
+    }
+
+    fn child_stateful(&self, idx: usize) -> bool {
+        self.node
+            .children
+            .get(idx)
+            .and_then(|nid| self.tables.node_class.get(&nid.to_string()))
+            .is_some_and(|cls| self.tables.stateful_classes.contains(cls))
+    }
+}
+
 /// Prices a single `Chunk` e-graph node (`linear_scan._work` + `marginal` infinities).
 pub fn chunk_node_work_and_extra(
     node: &egraph_serialize::Node,
     spec: &ChunkPriceSpec,
     tables: &EGraphFactTables,
 ) -> (Work, f64) {
-    let ch_shape = |idx: usize| -> (usize, usize) {
-        let Some(nid) = node.children.get(idx) else {
-            return (0, 0);
-        };
-        let Some(cls) = tables.node_class.get(&nid.to_string()) else {
-            return (0, 0);
-        };
-        let r = tables.rows_of.get(cls).copied().unwrap_or(0).max(0) as usize;
-        let c = tables.columns_of.get(cls).copied().unwrap_or(0).max(0) as usize;
-        (r, c)
-    };
-    let ch_str = |idx: usize| -> Option<&str> {
-        let nid_s = node.children.get(idx)?.to_string();
-        tables
-            .str_lits
-            .get(&nid_s)
-            .or_else(|| {
-                tables
-                    .node_class
-                    .get(&nid_s)
-                    .and_then(|c| tables.str_classes.get(c))
-            })
-            .map(String::as_str)
-    };
-    let ch_stateful = |idx: usize| -> bool {
-        node.children
-            .get(idx)
-            .and_then(|nid| tables.node_class.get(&nid.to_string()))
-            .is_some_and(|cls| tables.stateful_classes.contains(cls))
-    };
+    let view = SerializedChunkNodeView { node, tables };
+    chunk_node_work_and_extra_view(&view, spec)
+}
 
+/// Single-source-of-truth `Chunk` node pricer over any [`ChunkNodeView`].
+pub fn chunk_node_work_and_extra_view<V: ChunkNodeView>(
+    view: &V,
+    spec: &ChunkPriceSpec,
+) -> (Work, f64) {
     let c = spec.tokens as f64;
     let k = spec.keys as f64;
     let v = spec.values as f64;
     let d = spec.decay_keys as f64;
     let r = (spec.tokens / spec.readout_stride.max(1)) as f64;
 
-    match node.op.as_str() {
+    match view.op_name() {
         "ChunkSolve" => (Work::default(), f64::INFINITY),
         "ChunkSubstituted" => {
-            if ch_stateful(1) {
+            if view.child_stateful(1) {
                 return (Work::default(), f64::INFINITY);
             }
-            let (_, cols) = ch_shape(1);
+            let (_, cols) = view.child_shape(1);
             let cols_f = cols as f64;
             (
                 Work {
@@ -2989,7 +3020,7 @@ pub fn chunk_node_work_and_extra(
             )
         }
         "ChunkLoop" | "ChunkPlain" => {
-            let corrected = node.op == "ChunkLoop";
+            let corrected = view.op_name() == "ChunkLoop";
             let update_ops =
                 k * v * (if corrected { 6.0 } else { 3.0 }) + if spec.across { k * v } else { 0.0 };
             let states = if spec.apart > 1 { 2.0 } else { 1.0 };
@@ -3023,8 +3054,8 @@ pub fn chunk_node_work_and_extra(
             0.0,
         ),
         "ChunkDecay" | "ChunkAcross" => {
-            let width = if node.op == "ChunkDecay" { d } else { v };
-            let part = ch_str(0).unwrap_or("");
+            let width = if view.op_name() == "ChunkDecay" { d } else { v };
+            let part = view.child_str(0).unwrap_or("");
             if part.ends_with("_readout") {
                 return (Work::default(), 0.0);
             }
@@ -3055,8 +3086,8 @@ pub fn chunk_node_work_and_extra(
             }
         }
         "ChunkGram" => {
-            let (rows, _) = ch_shape(0);
-            let (cols, _) = ch_shape(1);
+            let (rows, _) = view.child_shape(0);
+            let (cols, _) = view.child_shape(1);
             if spec.decay_keys == 1 {
                 let prod = spec.chunk_product(rows, spec.keys, cols, 1);
                 let extra_ops = Work {
@@ -3117,8 +3148,8 @@ pub fn chunk_node_work_and_extra(
             (prod.add_parallel(&extra_ops), 0.0)
         }
         "ChunkMatmul" => {
-            let (l_rows, l_cols) = ch_shape(0);
-            let (_, r_cols) = ch_shape(1);
+            let (l_rows, l_cols) = view.child_shape(0);
+            let (_, r_cols) = view.child_shape(1);
             (spec.chunk_product(l_rows, l_cols, r_cols, 1), 0.0)
         }
         "ChunkWritten" => {
@@ -3130,7 +3161,7 @@ pub fn chunk_node_work_and_extra(
             (prod.add_parallel(&extra_ops), 0.0)
         }
         "ChunkRows" | "ChunkTimes" | "ChunkPlus" | "ChunkMinus" => {
-            let (rows, cols) = ch_shape(0);
+            let (rows, cols) = view.child_shape(0);
             (
                 Work {
                     operations: (rows as f64) * (cols as f64),

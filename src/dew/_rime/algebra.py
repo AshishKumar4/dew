@@ -281,6 +281,27 @@ class PatternVar(Term):
     def name(self) -> str:
         return str(self.args[0])
 
+    @property
+    def sort_name(self) -> str:
+        sort = self.args[1]
+        if sort is Term:
+            return "Term"
+        if sort is Token:
+            return "Token"
+        if sort is Affine:
+            return "Affine"
+        if sort is Chunk:
+            return "Chunk"
+        if sort is int:
+            return "i64"
+        if sort is float:
+            return "f64"
+        if sort is str:
+            return "String"
+        if sort is tuple:
+            return "I64Vec"
+        raise TypeError(f"unsupported pattern variable sort {sort!r}")
+
 
 def var(name: str, sort: SortClass = Term) -> PatternVar:
     """Declares a pattern variable for a runtime-registered algebraic rule."""
@@ -1104,7 +1125,7 @@ def _node_arg_to_ast(arg: NodeArg) -> AstDict:
 def _expr_to_ast(expr: PatternExpr) -> AstDict:
     """Serializes one typed Python runtime-rule expression into Rust `rime_algebra::ast::Expr` dict."""
     if isinstance(expr, PatternVar):
-        return {"kind": "var", "name": f"__v_{expr.name}"}
+        return {"kind": "var", "name": f"__v_{expr.name}", "sort": expr.sort_name}
     if isinstance(expr, AlgebraNode):
         return {"kind": "call", "op": expr.op, "args": [_node_arg_to_ast(arg) for arg in expr.args]}
     if isinstance(expr, FactCall):

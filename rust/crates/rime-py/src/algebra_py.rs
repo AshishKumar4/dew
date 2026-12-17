@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
@@ -17,6 +17,7 @@ use rime_algebra::ast::{
     Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
 };
 use rime_algebra::derive_rules;
+use rime_algebra::egraph::compile::compile_rule_spec;
 use rime_algebra::engine::{
     AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, DerivationPlanResult, EGraphSession,
     ExtractedRegionOutcome, ExtractedRegionResult, MilpSession, MilpStepProblem, RegionExtractJob,
@@ -36,6 +37,7 @@ use rime_algebra::proofs::{
 };
 use rime_algebra::rules;
 use rime_algebra::scan_rules::{self, ChunkSpec};
+use rime_algebra::schema::Sort;
 use rime_algebra::smt_cert;
 use rime_algebra::store::{self, StoreError};
 use rime_canon::framing::from_hex;
@@ -226,18 +228,39 @@ fn ruleset_to_py<'py>(py: Python<'py>, rs: &RulesetSpec) -> PyResult<Bound<'py, 
     Ok(d)
 }
 
-fn py_to_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
+fn py_to_expr(
+    obj: &Bound<'_, PyAny>,
+    declared_sorts: &mut BTreeMap<String, Sort>,
+) -> PyResult<Expr> {
     let d = obj.downcast::<PyDict>()?;
     let kind: String = d
         .get_item("kind")?
         .ok_or_else(|| val_err("expr AST dict missing 'kind'"))?
         .extract()?;
     match kind.as_str() {
-        "var" => Ok(Expr::Var(
-            d.get_item("name")?
+        "var" => {
+            let name: String = d
+                .get_item("name")?
                 .ok_or_else(|| val_err("var expr missing 'name'"))?
-                .extract()?,
-        )),
+                .extract()?;
+            if let Some(sort_obj) = d.get_item("sort")?
+                && !sort_obj.is_none()
+            {
+                let sort_name: String = sort_obj.extract()?;
+                let sort = Sort::from_name(&sort_name).ok_or_else(|| {
+                    val_err(format!("unknown declared sort {sort_name:?} on variable {name:?}"))
+                })?;
+                if let Some(&prev) = declared_sorts.get(&name)
+                    && prev != sort
+                {
+                    return Err(val_err(format!(
+                        "variable {name:?} declared with conflicting sorts {prev:?} and {sort:?}"
+                    )));
+                }
+                declared_sorts.insert(name.clone(), sort);
+            }
+            Ok(Expr::Var(name))
+        }
         "int" => Ok(Expr::Int(
             d.get_item("value")?
                 .ok_or_else(|| val_err("int expr missing 'value'"))?
@@ -264,7 +287,7 @@ fn py_to_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
             let list = py_args.downcast::<PyList>()?;
             let mut args = Vec::with_capacity(list.len());
             for item in list.iter() {
-                args.push(py_to_expr(&item)?);
+                args.push(py_to_expr(&item, declared_sorts)?);
             }
             Ok(Expr::Call { op, args })
         }
@@ -272,7 +295,10 @@ fn py_to_expr(obj: &Bound<'_, PyAny>) -> PyResult<Expr> {
     }
 }
 
-fn py_to_fact(obj: &Bound<'_, PyAny>) -> PyResult<Fact> {
+fn py_to_fact(
+    obj: &Bound<'_, PyAny>,
+    declared_sorts: &mut BTreeMap<String, Sort>,
+) -> PyResult<Fact> {
     let d = obj.downcast::<PyDict>()?;
     let kind: String = d
         .get_item("kind")?
@@ -280,17 +306,27 @@ fn py_to_fact(obj: &Bound<'_, PyAny>) -> PyResult<Fact> {
         .extract()?;
     match kind.as_str() {
         "eq" => Ok(Fact::Eq(
-            py_to_expr(&d.get_item("lhs")?.ok_or_else(|| val_err("eq fact missing 'lhs'"))?)?,
-            py_to_expr(&d.get_item("rhs")?.ok_or_else(|| val_err("eq fact missing 'rhs'"))?)?,
+            py_to_expr(
+                &d.get_item("lhs")?.ok_or_else(|| val_err("eq fact missing 'lhs'"))?,
+                declared_sorts,
+            )?,
+            py_to_expr(
+                &d.get_item("rhs")?.ok_or_else(|| val_err("eq fact missing 'rhs'"))?,
+                declared_sorts,
+            )?,
         )),
         "expr" => Ok(Fact::Expr(py_to_expr(
             &d.get_item("expr")?.ok_or_else(|| val_err("expr fact missing 'expr'"))?,
+            declared_sorts,
         )?)),
         other => Err(val_err(format!("unknown fact AST kind {other:?}"))),
     }
 }
 
-fn py_to_action(obj: &Bound<'_, PyAny>) -> PyResult<Action> {
+fn py_to_action(
+    obj: &Bound<'_, PyAny>,
+    declared_sorts: &mut BTreeMap<String, Sort>,
+) -> PyResult<Action> {
     let d = obj.downcast::<PyDict>()?;
     let kind: String = d
         .get_item("kind")?
@@ -301,10 +337,12 @@ fn py_to_action(obj: &Bound<'_, PyAny>) -> PyResult<Action> {
             py_to_expr(
                 &d.get_item("lhs")?
                     .ok_or_else(|| val_err("union action missing 'lhs'"))?,
+                declared_sorts,
             )?,
             py_to_expr(
                 &d.get_item("rhs")?
                     .ok_or_else(|| val_err("union action missing 'rhs'"))?,
+                declared_sorts,
             )?,
         )),
         "set" => {
@@ -318,51 +356,56 @@ fn py_to_action(obj: &Bound<'_, PyAny>) -> PyResult<Action> {
             let list = py_args.downcast::<PyList>()?;
             let mut args = Vec::with_capacity(list.len());
             for item in list.iter() {
-                args.push(py_to_expr(&item)?);
+                args.push(py_to_expr(&item, declared_sorts)?);
             }
             let rhs = py_to_expr(
                 &d.get_item("rhs")?
                     .ok_or_else(|| val_err("set action missing 'rhs'"))?,
+                declared_sorts,
             )?;
             Ok(Action::Set { func, args, rhs })
         }
         "expr" => Ok(Action::Expr(py_to_expr(
             &d.get_item("expr")?
                 .ok_or_else(|| val_err("expr action missing 'expr'"))?,
+            declared_sorts,
         )?)),
         other => Err(val_err(format!("unknown action AST kind {other:?}"))),
     }
 }
 
-fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<RuleSpec> {
+fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<(RuleSpec, BTreeMap<String, Sort>)> {
     let d = obj.downcast::<PyDict>()?;
     let kind: String = d
         .get_item("kind")?
         .ok_or_else(|| val_err("rule AST dict missing 'kind'"))?
         .extract()?;
-    match kind.as_str() {
+    let mut declared_sorts = BTreeMap::new();
+    let spec = match kind.as_str() {
         "rewrite" | "birewrite" => {
             let lhs = py_to_expr(
                 &d.get_item("lhs")?
                     .ok_or_else(|| val_err("rewrite missing 'lhs'"))?,
+                &mut declared_sorts,
             )?;
             let rhs = py_to_expr(
                 &d.get_item("rhs")?
                     .ok_or_else(|| val_err("rewrite missing 'rhs'"))?,
+                &mut declared_sorts,
             )?;
             let mut when = Vec::new();
             if let Some(w_obj) = d.get_item("when")?
                 && !w_obj.is_none()
             {
                 for item in w_obj.downcast::<PyList>()?.iter() {
-                    when.push(py_to_fact(&item)?);
+                    when.push(py_to_fact(&item, &mut declared_sorts)?);
                 }
             }
-            Ok(if kind == "rewrite" {
+            if kind == "rewrite" {
                 RuleSpec::Rewrite { lhs, rhs, when }
             } else {
                 RuleSpec::BiRewrite { lhs, rhs, when }
-            })
+            }
         }
         "rule" => {
             let mut facts = Vec::new();
@@ -370,7 +413,7 @@ fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<RuleSpec> {
                 && !f_obj.is_none()
             {
                 for item in f_obj.downcast::<PyList>()?.iter() {
-                    facts.push(py_to_fact(&item)?);
+                    facts.push(py_to_fact(&item, &mut declared_sorts)?);
                 }
             }
             let mut actions = Vec::new();
@@ -378,13 +421,14 @@ fn py_to_rule(obj: &Bound<'_, PyAny>) -> PyResult<RuleSpec> {
                 && !a_obj.is_none()
             {
                 for item in a_obj.downcast::<PyList>()?.iter() {
-                    actions.push(py_to_action(&item)?);
+                    actions.push(py_to_action(&item, &mut declared_sorts)?);
                 }
             }
-            Ok(RuleSpec::Rule { facts, actions })
+            RuleSpec::Rule { facts, actions }
         }
-        other => Err(val_err(format!("unknown rule AST kind {other:?}"))),
-    }
+        other => return Err(val_err(format!("unknown rule AST kind {other:?}"))),
+    };
+    Ok((spec, declared_sorts))
 }
 
 #[pyfunction]
@@ -394,8 +438,13 @@ fn algebra_compile_runtime_ruleset<'py>(
     rules_ast: &Bound<'_, PyList>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut parsed = Vec::with_capacity(rules_ast.len());
-    for item in rules_ast.iter() {
-        parsed.push(py_to_rule(&item)?);
+    for (idx, item) in rules_ast.iter().enumerate() {
+        let (spec, declared_sorts) = py_to_rule(&item)?;
+        // Statically type-check every runtime rule against the closed schema BEFORE installation
+        // (unknown symbols, arities, declared variable sorts, bound action vars, and action sorts).
+        compile_rule_spec(idx as u32, &spec, &declared_sorts, true, true)
+            .map_err(|err| val_err(format!("invalid runtime rule {idx} in {egglog_id:?}: {err}")))?;
+        parsed.push(spec);
     }
     let compiled = compile_runtime_ruleset(egglog_id, &parsed);
     let out = PyDict::new(py);
@@ -597,7 +646,8 @@ fn algebra_smt_audit_runtime<'py>(
         let list = py_rules.downcast::<PyList>()?;
         let mut parsed_rules = Vec::with_capacity(list.len());
         for r in list.iter() {
-            parsed_rules.push(py_to_rule(&r)?);
+            let (spec, _) = py_to_rule(&r)?;
+            parsed_rules.push(spec);
         }
         parsed_families.push((fam_name, parsed_rules));
     }
@@ -2259,9 +2309,17 @@ fn algebra_store_decode<'py>(
 }
 
 #[pyfunction]
-fn algebra_store_write_file(path: &str, key_hex: &str, payload: &[u8]) -> PyResult<()> {
+fn algebra_store_write_file(
+    py: Python<'_>,
+    path: &str,
+    key_hex: &str,
+    payload: &[u8],
+) -> PyResult<()> {
     let key = parse_key32(key_hex)?;
-    store::write_framed_file(Path::new(path), &key, payload).map_err(store_err)
+    let path_buf = PathBuf::from(path);
+    let owned_payload = payload.to_vec();
+    py.allow_threads(move || store::write_framed_file(&path_buf, &key, &owned_payload))
+        .map_err(store_err)
 }
 
 #[pyfunction]
@@ -2271,7 +2329,9 @@ fn algebra_store_read_file<'py>(
     key_hex: &str,
 ) -> PyResult<Option<Bound<'py, PyBytes>>> {
     let key = parse_key32(key_hex)?;
-    match store::read_framed_file(Path::new(path), &key) {
+    let path_buf = PathBuf::from(path);
+    let result = py.allow_threads(move || store::read_framed_file(&path_buf, &key));
+    match result {
         Ok(bytes) => Ok(Some(PyBytes::new(py, &bytes))),
         Err(StoreError::NotFound(_)) => Ok(None),
         Err(err) => Err(store_err(err)),
@@ -2286,8 +2346,13 @@ fn algebra_store_read_from_dirs<'py>(
     key_hex: &str,
 ) -> PyResult<Option<(String, Bound<'py, PyBytes>)>> {
     let key = parse_key32(key_hex)?;
-    let path_refs: Vec<&Path> = dirs.iter().map(Path::new).collect();
-    match store::read_framed_from_dirs(&path_refs, filename, &key) {
+    let dir_bufs: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
+    let fname = filename.to_owned();
+    let result = py.allow_threads(move || {
+        let path_refs: Vec<&Path> = dir_bufs.iter().map(PathBuf::as_path).collect();
+        store::read_framed_from_dirs(&path_refs, &fname, &key)
+    });
+    match result {
         Ok(Some((found_path, bytes))) => Ok(Some((
             found_path.to_string_lossy().into_owned(),
             PyBytes::new(py, &bytes),

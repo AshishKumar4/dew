@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,15 +87,62 @@ def _pair(step: str, generation: str, cache: str, empty: str) -> dict:
 
 
 DESCRIPTION = "Write the template derivations a built Dew package ships."
+CATALOGUE_MANIFEST = ".dew-derived-catalogue"
+CATALOGUE_OWNER = "dew.tools.derived_catalogue"
+_KEY_ENTRY_RE = re.compile(r"^[0-9a-f]{40}\.json$")
+
+
+def _manifest_entries(directory: Path) -> frozenset[str] | None:
+    """Entry filenames declared by a valid catalogue ownership manifest in `directory`, or None."""
+    manifest_path = directory / CATALOGUE_MANIFEST
+    if not manifest_path.is_file():
+        return None
+    try:
+        record = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or record.get("owner") != CATALOGUE_OWNER
+            or record.get("format") != 1 or not isinstance(record.get("entries"), list)):
+        return None
+    names = record["entries"]
+    if not all(isinstance(name, str) and _KEY_ENTRY_RE.fullmatch(name) for name in names):
+        return None
+    return frozenset(names)
+
+
+def _legacy_entry(path: Path) -> bool:
+    """Whether `path` is a verified legacy framed-JSON derivation entry from an older catalogue format."""
+    if not _KEY_ENTRY_RE.fullmatch(path.name) or not path.is_file():
+        return False
+    name = path.name.removesuffix(".json")
+    try:
+        summed, sep, body = path.read_bytes().decode(errors="replace").partition("\n")
+        if not sep or summed != hashlib.blake2b(f"{name}\n{body}".encode(), digest_size=20).hexdigest():
+            return False
+        record = json.loads(body)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and isinstance(record.get("format"), int)
 
 
 def _foreign(written: _files.Entries, held: _files.Entries, directory: Path) -> set[Path]:
-    """What `--out` holds that is no store's entry (`dew.algebra.stored.entry`: a file at its top, named by a
-    key, its text its own), which it never replaces."""
+    """What `--out` holds that is not owned by this catalogue (its manifest, a current store entry, or a
+    verified legacy framed-JSON catalogue entry), which `--out` never replaces."""
     from dew.algebra import stored
 
-    return {entry for entry, kind in held.items()
-            if not (kind == "file" and entry.parent == Path(".") and stored.entry(directory / entry))}
+    manifest = _manifest_entries(directory)
+    foreign: set[Path] = set()
+    for entry, kind in held.items():
+        if kind != "file" or entry.parent != Path("."):
+            foreign.add(entry)
+            continue
+        if manifest is not None and (entry.name == CATALOGUE_MANIFEST or entry.name in manifest):
+            continue
+        path = directory / entry
+        if stored.entry(path) or _legacy_entry(path):
+            continue
+        foreign.add(entry)
+    return foreign
 
 
 def main() -> None:
@@ -136,10 +185,16 @@ def main() -> None:
         entries = sorted(derived.glob("*.json")) if derived.is_dir() else []
         weighs = within(weight(entries), arguments.limit_mib)
         # Written whole beside `--out` and put in its place in one call, refused where `--out` holds anything
-        # but entries (`_foreign`).
+        # outside catalogue ownership (`_foreign`). The non-`.json` ownership manifest decouples directory
+        # ownership from entry framing without shipping in wheels (`algebra/derived/*.json`).
         with _files.swapped(arguments.out, _foreign) as staged:
             for entry in entries:
                 shutil.copyfile(entry, staged / entry.name)
+            (staged / CATALOGUE_MANIFEST).write_text(
+                json.dumps({"owner": CATALOGUE_OWNER, "format": 1, "entries": [e.name for e in entries]},
+                           sort_keys=True),
+                encoding="utf-8",
+            )
     print(json.dumps({"entries": len(entries), "mib": round(weighs / 2**20, 3), "pairs": len(results),
                       "refused": sum("refused" in result for result in results),
                       "seconds": round(time.perf_counter() - began, 1), "out": str(arguments.out)}))

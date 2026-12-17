@@ -15,39 +15,50 @@
 //!   `PrefixIndex` probes.
 //! - Strict Search/Apply barrier with per-ruleset epoch cursors and concrete-term proof recording.
 
-use std::collections::{BTreeMap, HashMap};
-
-use crate::ast::{Action, Expr, Fact, RuleSpec};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::ast::RulesetSpec;
+use thiserror::Error;
+
+use crate::ast::{Action, Expr, Fact, RuleSpec, RulesetSpec};
 use crate::egraph::{CANON_QNAN_BITS, ColMask};
 use crate::scan_rules::ChunkSpec;
 use crate::schema::{CtorId, FuncId, PrimId, RelId, Sort, Symbol};
 
 /// Compile-time error when lowering a `RuleSpec` against the closed schema.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum CompileError {
+    #[error("unknown symbol {0:?}")]
     UnknownSymbol(String),
+    #[error("arity mismatch for {symbol:?}: expected {expected}, got {got}")]
     ArityMismatch {
         symbol: String,
         expected: usize,
         got: usize,
     },
+    #[error("sort mismatch in {context}: expected {expected:?}, got {got:?}")]
     SortMismatch {
         context: String,
         expected: Sort,
         got: Sort,
     },
+    #[error("ambiguous sort for {0}")]
     AmbiguousSort(String),
+    #[error("predicate {0:?} used in value position")]
     PredicateInValuePosition(String),
+    #[error("non-predicate expression {0:?} used as standalone fact")]
     NonPredicateFact(String),
+    #[error("cannot union non-equivalence sort {0:?}")]
     UnionNonEqSort(Sort),
+    #[error("invalid action expression: {0}")]
     InvalidActionExpr(String),
+    #[error("unbound premise variable {0:?}")]
     UnboundPremiseVar(String),
+    #[error("unbound action variable {0:?}")]
     UnboundActionVar(String),
+    #[error("non-finite float literal in rule")]
     NonFiniteFloat,
+    #[error("rule variable count {0} exceeds maximum")]
     TooManyVariables(usize),
 }
 

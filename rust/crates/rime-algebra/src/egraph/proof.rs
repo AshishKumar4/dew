@@ -498,19 +498,19 @@ impl<'a> CertEmitter<'a> {
     pub fn finish(
         self,
         judgment: JudgmentKind,
-        input_root: usize,
-        extracted_root: usize,
-        goal_step: usize,
+        input_root_term: usize,
+        extracted_root_term: usize,
+        final_step: usize,
     ) -> EquationalCert {
         EquationalCert {
             judgment,
-            terms: self.terms,
+            pool: self.pool,
             steps: self.steps,
             ref_steps: self.ref_steps,
-            subst_terms: self.subst_terms,
-            input_root,
-            extracted_root,
-            goal_step,
+            term_args: self.term_args,
+            input_root_term,
+            extracted_root_term,
+            final_step,
         }
     }
 }
@@ -518,7 +518,7 @@ impl<'a> CertEmitter<'a> {
 impl EquationalCert {
     /// Checks strict forward-pass acyclicity (`ref_step < cur_step` for every step and ref).
     pub fn check_forward_pass(&self) -> bool {
-        if self.goal_step >= self.steps.len() {
+        if self.final_step >= self.steps.len() {
             return false;
         }
         for (i, step) in self.steps.iter().enumerate() {

@@ -16,8 +16,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::egraph::{NativeEGraph, TableRow};
-use crate::extract::ExtractGraph;
-use crate::pricing::{PriceSchedule, PricingNodeView, RegionPriceSpec, node_work_and_extra_view};
+use crate::extract::{ExtractGraph, Level, MultiLevelCost};
+use crate::pricing::{
+    ChunkNodeView, ChunkPriceSpec, PriceSchedule, PricingNodeView, RegionPriceSpec,
+    chunk_node_work_and_extra_view, node_work_and_extra_view,
+};
 use crate::schema::{ALL_CTORS, CTOR_COUNT, CtorId, FuncId, Sort};
 use crate::validate::{CheckedDag, CheckedOp};
 use rime_facts::work::Work;
@@ -366,15 +369,69 @@ impl<'a> PricingNodeView for NativeNodeView<'a> {
     }
 }
 
+struct NativeChunkNodeView<'a> {
+    egraph: &'a NativeEGraph,
+    facts: &'a NativePricingFacts,
+    ctor: CtorId,
+    row: &'a TableRow,
+}
+
+impl<'a> ChunkNodeView for NativeChunkNodeView<'a> {
+    fn op_name(&self) -> &str {
+        self.ctor.sig().name
+    }
+
+    fn child_shape(&self, idx: usize) -> (usize, usize) {
+        let Some(&Sort::Chunk) = self.ctor.sig().args.get(idx) else {
+            return (0, 0);
+        };
+        let cls = self.egraph.uf[3].find_const(self.row.cols.vals[idx] as u32) as usize;
+        let r = self
+            .facts
+            .chunk_rows
+            .get(cls)
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+            .max(0) as usize;
+        let c = self
+            .facts
+            .chunk_cols
+            .get(cls)
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+            .max(0) as usize;
+        (r, c)
+    }
+
+    fn child_str(&self, idx: usize) -> Option<&str> {
+        if *self.ctor.sig().args.get(idx)? != Sort::Str {
+            return None;
+        }
+        let sid = self.row.cols.vals[idx] as usize;
+        self.egraph.strings.get(sid).map(String::as_str)
+    }
+
+    fn child_stateful(&self, idx: usize) -> bool {
+        let Some(&Sort::Chunk) = self.ctor.sig().args.get(idx) else {
+            return false;
+        };
+        let cls = self.egraph.uf[3].find_const(self.row.cols.vals[idx] as u32) as usize;
+        self.facts.chunk_stateful.get(cls).copied().unwrap_or(false)
+    }
+}
+
 /// Dense priced extraction graph built directly from [`NativeEGraph`] with inline scalar atoms
 /// (zero atom e-classes, zero string hashing, exact [`ExtractNodeRef`] links to `OrigENode`).
+/// Shared across all four languages (`Term`, `Token`, `Affine`, `Chunk`).
 #[derive(Debug)]
 pub struct NativeExtractBundle {
     pub graph: ExtractGraph,
     pub root_class: Option<usize>,
     pub node_refs: Vec<ExtractNodeRef>,
-    pub class_to_eclass: Vec<u32>,
-    pub eclass_to_class: Vec<Option<usize>>,
+    pub class_to_eclass: Vec<(Sort, u32)>,
+    pub eclass_to_class: [Vec<Option<usize>>; 4],
     pub node_works: Vec<(Work, bool, f64)>,
 }
 
@@ -387,9 +444,13 @@ pub fn build_native_priced_term_graph(
     root_name: Option<&str>,
 ) -> Result<NativeExtractBundle, String> {
     spec.validate_dtypes()?;
-    let n_term_eclasses = egraph.uf[0].len();
-    let mut eclass_to_class: Vec<Option<usize>> = vec![None; n_term_eclasses];
-    let mut class_to_eclass: Vec<u32> = Vec::new();
+    let mut eclass_to_class: [Vec<Option<usize>>; 4] = [
+        vec![None; egraph.uf[0].len()],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut class_to_eclass: Vec<(Sort, u32)> = Vec::new();
     let mut live_rows: Vec<(u32, CtorId, usize)> = Vec::new();
 
     for i in 0..CTOR_COUNT {
@@ -403,10 +464,10 @@ pub fn build_native_priced_term_graph(
                 continue;
             }
             let canon_out = egraph.uf[0].find_const(row.out as u32);
-            if eclass_to_class[canon_out as usize].is_none() {
+            if eclass_to_class[0][canon_out as usize].is_none() {
                 let dense_id = class_to_eclass.len();
-                eclass_to_class[canon_out as usize] = Some(dense_id);
-                class_to_eclass.push(canon_out);
+                eclass_to_class[0][canon_out as usize] = Some(dense_id);
+                class_to_eclass.push((Sort::Term, canon_out));
             }
             live_rows.push((row.witness_id, ctor, row_idx));
         }
@@ -428,7 +489,7 @@ pub fn build_native_priced_term_graph(
         let row = &egraph.ctors[ctor as usize].rows[row_idx];
         let sig = ctor.sig();
         let owner_eclass = egraph.uf[0].find_const(row.out as u32);
-        let owner = eclass_to_class[owner_eclass as usize]
+        let owner = eclass_to_class[0][owner_eclass as usize]
             .ok_or_else(|| format!("missing dense class for Term eclass {owner_eclass}"))?;
 
         let mut children = Vec::new();
@@ -437,7 +498,7 @@ pub fn build_native_priced_term_graph(
             match arg_sort {
                 Sort::Term => {
                     let ch_ec = egraph.uf[0].find_const(row.cols.vals[arg_i] as u32);
-                    let ch_cls = eclass_to_class[ch_ec as usize].ok_or_else(|| {
+                    let ch_cls = eclass_to_class[0][ch_ec as usize].ok_or_else(|| {
                         format!(
                             "unresolved Term child eclass {ch_ec} in {}",
                             sig.name
@@ -450,7 +511,7 @@ pub fn build_native_priced_term_graph(
                     let tv_id = egraph.term_vec_uf.find_const(row.cols.vals[arg_i] as u32) as usize;
                     for &raw_ec in &egraph.term_vecs[tv_id].canon_classes {
                         let ch_ec = egraph.uf[0].find_const(raw_ec);
-                        let ch_cls = eclass_to_class[ch_ec as usize].ok_or_else(|| {
+                        let ch_cls = eclass_to_class[0][ch_ec as usize].ok_or_else(|| {
                             format!(
                                 "unresolved TermVec element eclass {ch_ec} in {}",
                                 sig.name
@@ -493,7 +554,7 @@ pub fn build_native_priced_term_graph(
     let root_class = if let Some(req) = root_name {
         let ec = lookup_named_root(egraph, FuncId::RimeRoot, req)
             .ok_or_else(|| format!("requested root {req:?} not found in native e-graph"))?;
-        let cls = eclass_to_class
+        let cls = eclass_to_class[0]
             .get(ec as usize)
             .copied()
             .flatten()
@@ -501,7 +562,7 @@ pub fn build_native_priced_term_graph(
         Some(cls)
     } else {
         lookup_named_root(egraph, FuncId::RimeRoot, "main")
-            .and_then(|ec| eclass_to_class.get(ec as usize).copied().flatten())
+            .and_then(|ec| eclass_to_class[0].get(ec as usize).copied().flatten())
             .or(bundle_class)
     };
 
@@ -513,6 +574,205 @@ pub fn build_native_priced_term_graph(
         eclass_to_class,
         node_works,
     })
+}
+
+/// Builds a structural `ExtractGraph` directly from `NativeEGraph` over extractable `Token` and
+/// `Affine` constructors (strictly excluding proof/search-only `CtorId::FormOf`).
+pub fn build_native_token_affine_graph(
+    egraph: &NativeEGraph,
+    root: Option<(Sort, u32)>,
+) -> Result<NativeExtractBundle, String> {
+    let mut eclass_to_class: [Vec<Option<usize>>; 4] = [
+        Vec::new(),
+        vec![None; egraph.uf[1].len()],
+        vec![None; egraph.uf[2].len()],
+        Vec::new(),
+    ];
+    let mut class_to_eclass: Vec<(Sort, u32)> = Vec::new();
+    let mut live_rows: Vec<(u32, CtorId, usize)> = Vec::new();
+
+    for i in 0..CTOR_COUNT {
+        let ctor = ALL_CTORS[i];
+        let sig = ctor.sig();
+        if !sig.extractable || !matches!(sig.ret, Sort::Token | Sort::Affine) {
+            continue;
+        }
+        let ret_si = sig.ret.eq_sort_index().unwrap();
+        for (row_idx, row) in egraph.ctors[i].rows.iter().enumerate() {
+            if !row.alive {
+                continue;
+            }
+            let canon_out = egraph.uf[ret_si].find_const(row.out as u32);
+            if eclass_to_class[ret_si][canon_out as usize].is_none() {
+                let dense_id = class_to_eclass.len();
+                eclass_to_class[ret_si][canon_out as usize] = Some(dense_id);
+                class_to_eclass.push((sig.ret, canon_out));
+            }
+            live_rows.push((row.witness_id, ctor, row_idx));
+        }
+    }
+
+    live_rows.sort_unstable_by_key(|&(orig, _, _)| orig);
+    let mut graph = ExtractGraph::with_capacity(class_to_eclass.len(), live_rows.len(), 1);
+    let mut node_refs = Vec::with_capacity(live_rows.len());
+
+    for (orig_enode, ctor, row_idx) in live_rows {
+        let row = &egraph.ctors[ctor as usize].rows[row_idx];
+        let sig = ctor.sig();
+        let ret_si = sig.ret.eq_sort_index().unwrap();
+        let owner_ec = egraph.uf[ret_si].find_const(row.out as u32);
+        let owner = eclass_to_class[ret_si][owner_ec as usize]
+            .ok_or_else(|| format!("missing dense class for {:?} eclass {owner_ec}", sig.ret))?;
+        let mut children = Vec::new();
+        for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+            if let Some(si) = arg_sort.eq_sort_index() {
+                let ch_ec = egraph.uf[si].find_const(row.cols.vals[arg_i] as u32);
+                let ch_cls = eclass_to_class[si]
+                    .get(ch_ec as usize)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| {
+                        format!(
+                            "unresolved {arg_sort:?} child eclass {ch_ec} in {}",
+                            sig.name
+                        )
+                    })?;
+                children.push(ch_cls);
+            }
+        }
+        let cost = MultiLevelCost {
+            levels: vec![Level::new(Vec::new(), 0.0, sig.default_cost as f64)],
+        };
+        graph.add_node(owner, sig.name, children, cost);
+        node_refs.push(ExtractNodeRef {
+            ctor,
+            row_idx,
+            orig_enode,
+        });
+    }
+
+    let root_class = match root {
+        Some((sort, raw_ec)) => {
+            let si = sort
+                .eq_sort_index()
+                .ok_or_else(|| format!("non-EQ root sort {sort:?}"))?;
+            let ec = egraph.uf[si].find_const(raw_ec);
+            eclass_to_class[si].get(ec as usize).copied().flatten()
+        }
+        None => lookup_named_root(egraph, FuncId::RimeTokenRoot, "main")
+            .and_then(|ec| eclass_to_class[1].get(ec as usize).copied().flatten()),
+    };
+
+    Ok(NativeExtractBundle {
+        graph,
+        root_class,
+        node_refs,
+        class_to_eclass,
+        eclass_to_class,
+        node_works: Vec::new(),
+    })
+}
+
+/// Builds a priced `ExtractGraph` directly from `NativeEGraph` over `Sort::Chunk` constructors,
+/// sharing [`chunk_node_work_and_extra_view`] as the single chunk pricing source of truth.
+pub fn build_native_priced_chunk_graph(
+    egraph: &NativeEGraph,
+    facts: &NativePricingFacts,
+    spec: &ChunkPriceSpec,
+    root_name: Option<&str>,
+) -> Result<(NativeExtractBundle, Vec<(Work, f64)>), String> {
+    let mut eclass_to_class: [Vec<Option<usize>>; 4] = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        vec![None; egraph.uf[3].len()],
+    ];
+    let mut class_to_eclass: Vec<(Sort, u32)> = Vec::new();
+    let mut live_rows: Vec<(u32, CtorId, usize)> = Vec::new();
+
+    for i in 0..CTOR_COUNT {
+        let ctor = ALL_CTORS[i];
+        let sig = ctor.sig();
+        if !sig.extractable || sig.ret != Sort::Chunk {
+            continue;
+        }
+        for (row_idx, row) in egraph.ctors[i].rows.iter().enumerate() {
+            if !row.alive {
+                continue;
+            }
+            let canon_out = egraph.uf[3].find_const(row.out as u32);
+            if eclass_to_class[3][canon_out as usize].is_none() {
+                let dense_id = class_to_eclass.len();
+                eclass_to_class[3][canon_out as usize] = Some(dense_id);
+                class_to_eclass.push((Sort::Chunk, canon_out));
+            }
+            live_rows.push((row.witness_id, ctor, row_idx));
+        }
+    }
+
+    live_rows.sort_unstable_by_key(|&(orig, _, _)| orig);
+    let mut graph = ExtractGraph::with_capacity(class_to_eclass.len(), live_rows.len(), 2);
+    let mut node_refs = Vec::with_capacity(live_rows.len());
+    let mut chunk_works: Vec<(Work, f64)> = Vec::with_capacity(live_rows.len());
+
+    for (orig_enode, ctor, row_idx) in live_rows {
+        let row = &egraph.ctors[ctor as usize].rows[row_idx];
+        let sig = ctor.sig();
+        let owner_ec = egraph.uf[3].find_const(row.out as u32);
+        let owner = eclass_to_class[3][owner_ec as usize]
+            .ok_or_else(|| format!("missing dense class for Chunk eclass {owner_ec}"))?;
+        let mut children = Vec::new();
+        for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+            if arg_sort == Sort::Chunk {
+                let ch_ec = egraph.uf[3].find_const(row.cols.vals[arg_i] as u32);
+                let ch_cls = eclass_to_class[3][ch_ec as usize].ok_or_else(|| {
+                    format!("unresolved Chunk child eclass {ch_ec} in {}", sig.name)
+                })?;
+                children.push(ch_cls);
+            }
+        }
+        let view = NativeChunkNodeView {
+            egraph,
+            facts,
+            ctor,
+            row,
+        };
+        let (done, extra) = chunk_node_work_and_extra_view(&view, spec);
+        let cost = spec.work_to_cost(&done, extra);
+        graph.add_node(owner, sig.name, children, cost);
+        node_refs.push(ExtractNodeRef {
+            ctor,
+            row_idx,
+            orig_enode,
+        });
+        chunk_works.push((done, extra));
+    }
+
+    let root_class = if let Some(req) = root_name {
+        let ec = lookup_named_root(egraph, FuncId::RimeChunkRoot, req)
+            .ok_or_else(|| format!("requested chunk root {req:?} not found in native e-graph"))?;
+        let cls = eclass_to_class[3]
+            .get(ec as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("requested chunk root {req:?} eclass {ec} is not extractable"))?;
+        Some(cls)
+    } else {
+        lookup_named_root(egraph, FuncId::RimeChunkRoot, "main")
+            .and_then(|ec| eclass_to_class[3].get(ec as usize).copied().flatten())
+    };
+
+    Ok((
+        NativeExtractBundle {
+            graph,
+            root_class,
+            node_refs,
+            class_to_eclass,
+            eclass_to_class,
+            node_works: Vec::new(),
+        },
+        chunk_works,
+    ))
 }
 
 /// Reconstructs a flat-CSR [`CheckedDag`] directly from `(NativeEGraph, NativeExtractBundle,
@@ -625,15 +885,16 @@ pub fn reconstruct_native_checked_dag(
             for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
                 let raw_val = row.cols.vals[arg_i];
                 let child_node = match arg_sort {
-                    Sort::Term => {
-                        let ch_ec = self.egraph.uf[0].find_const(raw_val as u32);
+                    Sort::Term | Sort::Token | Sort::Affine | Sort::Chunk => {
+                        let si = arg_sort.eq_sort_index().unwrap();
+                        let ch_ec = self.egraph.uf[si].find_const(raw_val as u32);
                         let ch_cls = self
                             .bundle
-                            .eclass_to_class
+                            .eclass_to_class[si]
                             .get(ch_ec as usize)
                             .copied()
                             .flatten()
-                            .ok_or_else(|| format!("unresolved Term child eclass {ch_ec}"))?;
+                            .ok_or_else(|| format!("unresolved {arg_sort:?} child eclass {ch_ec}"))?;
                         self.emit_class(ch_cls)?
                     }
                     Sort::I64 => self.emit_int(raw_val as i64),
@@ -671,7 +932,7 @@ pub fn reconstruct_native_checked_dag(
                                 let ch_ec = self.egraph.uf[0].find_const(raw_ec);
                                 let ch_cls = self
                                     .bundle
-                                    .eclass_to_class
+                                    .eclass_to_class[0]
                                     .get(ch_ec as usize)
                                     .copied()
                                     .flatten()
@@ -682,11 +943,6 @@ pub fn reconstruct_native_checked_dag(
                             }
                             self.push_node(CheckedOp::VecOf, &elem_nodes)
                         }
-                    }
-                    other => {
-                        return Err(format!(
-                            "unexpected non-Term EQ sort {other:?} in Term CheckedDag builder"
-                        ));
                     }
                 };
                 arg_nodes.push(child_node);
@@ -1124,7 +1380,10 @@ mod tests {
         let bundle = build_native_priced_term_graph(&sess.egraph, &facts, &spec, Some("main"))
             .expect("build native extract graph");
         let root_cls = bundle.root_class.expect("main root");
-        assert_eq!(bundle.class_to_eclass[root_cls], sess.egraph.uf[0].find_const(root_ec));
+        assert_eq!(
+            bundle.class_to_eclass[root_cls],
+            (Sort::Term, sess.egraph.uf[0].find_const(root_ec))
+        );
 
         let extracted = extract_greedy_dag_with(&bundle.graph, root_cls, |nodes| {
             spec.sum_nodes_to_cost(&bundle.node_works, nodes)
@@ -1499,6 +1758,22 @@ mod tests {
             s.egraph.ctors[CtorId::AffineDecayed as usize].alive_count,
             "FormOf must never enter extractable Affine nodes"
         );
+        // Extract `AffineDecayed` directly to `CheckedDag` and verify through `validate_checked_token_dag`.
+        let tok_bundle = build_native_token_affine_graph(&s.egraph, Some((Sort::Affine, form_t)))
+            .expect("build native token/affine graph");
+        let tok_root = tok_bundle.root_class.expect("affine root class");
+        let tok_extracted =
+            crate::extract::extract_greedy_dag(&tok_bundle.graph, tok_root).expect("greedy affine");
+        let (tok_dag, _) = reconstruct_native_checked_dag(
+            &s.egraph,
+            &tok_bundle,
+            tok_root,
+            &tok_extracted.chosen_by_class,
+        )
+        .expect("reconstruct affine CheckedDag");
+        assert_eq!(tok_dag.ops[tok_dag.root], CheckedOp::AffineDecayed);
+        crate::validate::validate_checked_token_dag(&tok_dag)
+            .expect("native Affine CheckedDag must pass token boundary validator");
 
         let header = format!(
             "{}\n{}\n",

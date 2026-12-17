@@ -188,17 +188,23 @@ pub fn write_framed_file(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| StoreError::Io(e.to_string()))?;
+    let existing_perms = std::fs::metadata(final_path).ok().map(|m| m.permissions());
     let encoded = encode_entry(key_digest, payload);
     let key_hex = to_hex(key_digest);
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for attempt in 0..64u64 {
         let nonce = unique_tmp_nonce_hex(key_digest, attempt);
         let tmp_path = parent.join(format!(".{key_hex}.{nonce}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(ref perms) = existing_perms {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Preserve existing mode (never briefly loosening group/other bits on e.g. mode 0600)
+            // while ensuring owner-write succeeds on the fresh temp inode before finalizing mode.
+            opts.mode((perms.mode() & 0o777) | 0o200);
+        }
+        match opts.open(&tmp_path) {
             Ok(file) => {
                 created = Some((tmp_path, file));
                 break;
@@ -211,6 +217,13 @@ pub fn write_framed_file(
         StoreError::Io("failed to allocate unique exclusive temp file after 64 attempts".into())
     })?;
     if let Err(err) = file.write_all(&encoded).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StoreError::Io(err.to_string()));
+    }
+    if let Some(perms) = existing_perms
+        && let Err(err) = file.set_permissions(perms)
+    {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(StoreError::Io(err.to_string()));
@@ -325,6 +338,21 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+
+        // Repairing an existing torn mode-0600 file must preserve its mode rather than publishing
+        // under default umask permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let secret_path = dir_a.join("restricted.json");
+            std::fs::write(&secret_path, b"corrupted-torn-frame").unwrap();
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(read_framed_file(&secret_path, &key), Err(StoreError::Torn(_))));
+            write_framed_file(&secret_path, &key, payload).unwrap();
+            assert_eq!(read_framed_file(&secret_path, &key).unwrap(), payload);
+            let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "repaired torn entry must preserve mode 0600");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

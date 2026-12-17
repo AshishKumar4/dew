@@ -35,26 +35,14 @@ pub enum DtypeKind {
     Other,
 }
 
-/// Classifies an interned JAX/Dew dtype string into its `DtypeKind`.
+/// Classifies an interned JAX/Dew dtype string into its `DtypeKind` via shared `rime_facts::op_work::DtypeInfo`.
 pub fn classify_dtype_kind(dt: &str) -> DtypeKind {
-    if dt == "bool" {
-        DtypeKind::Bool
-    } else if dt.starts_with("int") || dt.starts_with("uint") {
-        DtypeKind::Int
-    } else if dt == "float0" {
-        DtypeKind::Other
-    } else if dt.starts_with("float")
-        || dt == "bfloat16"
-        || dt.starts_with("e4m3")
-        || dt.starts_with("e5m2")
-        || dt.starts_with("e2m1")
-        || dt.starts_with("e8m0")
-    {
-        DtypeKind::Float
-    } else if dt.starts_with("complex") {
-        DtypeKind::Complex
-    } else {
-        DtypeKind::Other
+    match rime_facts::op_work::DtypeInfo::from_name(dt) {
+        Some(info) if info.is_bool => DtypeKind::Bool,
+        Some(info) if info.is_integer => DtypeKind::Int,
+        Some(info) if info.is_floating => DtypeKind::Float,
+        Some(info) if info.is_complex() => DtypeKind::Complex,
+        _ => DtypeKind::Other,
     }
 }
 

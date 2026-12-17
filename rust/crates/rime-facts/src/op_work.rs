@@ -54,72 +54,408 @@ pub struct DotArithmeticSpec {
     pub operations: u32,
 }
 
-/// Float format metadata for `reduce_precision` pricing.
-pub fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
-    // Returns (nexp, nmant) matching jnp.finfo(dtype).
-    match dtype_name {
-        "float64" => Some((11, 52)),
-        "float32" => Some((8, 23)),
-        "bfloat16" => Some((8, 7)),
-        "float16" => Some((5, 10)),
-        "float8_e5m2" | "float8_e5m2fnuz" => Some((5, 2)),
-        "float8_e4m3fn" | "float8_e4m3fnuz" | "float8_e4m3b11fnuz" => Some((4, 3)),
-        "float8_e3m4" => Some((3, 4)),
-        "float8_e8m0fnu" => Some((8, 0)),
-        "float4_e2m1fn" => Some((2, 1)),
-        _ => None,
+/// Single-source-of-truth floating-point, integer, boolean, complex, and opaque dtype metadata
+/// shared across operation pricing (`rime-facts`), range/sign proofs (`rime-algebra::proofs`),
+/// and solver-boundary validation (`rime-algebra::validate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DtypeInfo {
+    pub is_floating: bool,
+    pub is_integer: bool,
+    pub is_signed: bool,
+    pub is_bool: bool,
+    pub itemsize: u8,
+    pub bits: u16,
+    /// `jnp.finfo(dtype).minexp` (least normal exponent; 0 for non-floats).
+    pub minexp: i32,
+    /// `jnp.finfo(dtype).maxexp` (one past max normal exponent; 0 for non-floats).
+    pub maxexp: i32,
+    /// `jnp.finfo(dtype).nmant` (explicit significand bits; 0 for non-floats).
+    pub nmant: u16,
+}
+
+impl DtypeInfo {
+    pub const BOOL: Self = Self {
+        is_floating: false,
+        is_integer: false,
+        is_signed: false,
+        is_bool: true,
+        itemsize: 1,
+        bits: 8,
+        minexp: 0,
+        maxexp: 0,
+        nmant: 0,
+    };
+
+    pub const F16: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 2,
+        bits: 16,
+        minexp: -14,
+        maxexp: 16,
+        nmant: 10,
+    };
+
+    pub const BF16: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 2,
+        bits: 16,
+        minexp: -126,
+        maxexp: 128,
+        nmant: 7,
+    };
+
+    pub const F32: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 4,
+        bits: 32,
+        minexp: -126,
+        maxexp: 128,
+        nmant: 23,
+    };
+
+    pub const F64: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 8,
+        bits: 64,
+        minexp: -1022,
+        maxexp: 1024,
+        nmant: 52,
+    };
+
+    pub const F8_E4M3FN: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -6,
+        maxexp: 9,
+        nmant: 3,
+    };
+
+    pub const F8_E5M2: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -14,
+        maxexp: 16,
+        nmant: 2,
+    };
+
+    pub const F8_E4M3FNUZ: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -7,
+        maxexp: 8,
+        nmant: 3,
+    };
+
+    pub const F8_E5M2FNUZ: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -15,
+        maxexp: 16,
+        nmant: 2,
+    };
+
+    pub const F6_E2M3FN: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 6,
+        minexp: 0,
+        maxexp: 3,
+        nmant: 3,
+    };
+
+    pub const F6_E3M2FN: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 6,
+        minexp: -2,
+        maxexp: 5,
+        nmant: 2,
+    };
+
+    pub const F4_E2M1FN: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 4,
+        minexp: 0,
+        maxexp: 3,
+        nmant: 1,
+    };
+
+    pub const F8_E8M0FNU: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: false,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -127,
+        maxexp: 128,
+        nmant: 0,
+    };
+
+    pub const F8_E4M3B11FNUZ: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -10,
+        maxexp: 5,
+        nmant: 3,
+    };
+
+    pub const F8_E3M4: Self = Self {
+        is_floating: true,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 1,
+        bits: 8,
+        minexp: -2,
+        maxexp: 4,
+        nmant: 4,
+    };
+
+    pub const COMPLEX64: Self = Self {
+        is_floating: false,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 8,
+        bits: 64,
+        minexp: 0,
+        maxexp: 0,
+        nmant: 0,
+    };
+
+    pub const COMPLEX128: Self = Self {
+        is_floating: false,
+        is_integer: false,
+        is_signed: true,
+        is_bool: false,
+        itemsize: 16,
+        bits: 128,
+        minexp: 0,
+        maxexp: 0,
+        nmant: 0,
+    };
+
+    /// Non-real/opaque dtype (e.g. typed PRNG `key<fry>`, token): proves `NOWHERE`.
+    pub const OPAQUE: Self = Self {
+        is_floating: false,
+        is_integer: false,
+        is_signed: false,
+        is_bool: false,
+        itemsize: 0,
+        bits: 0,
+        minexp: 0,
+        maxexp: 0,
+        nmant: 0,
+    };
+
+    pub const fn signed_int(bits: u16) -> Self {
+        Self {
+            is_floating: false,
+            is_integer: true,
+            is_signed: true,
+            is_bool: false,
+            itemsize: bits.div_ceil(8) as u8,
+            bits,
+            minexp: 0,
+            maxexp: 0,
+            nmant: 0,
+        }
+    }
+
+    pub const fn unsigned_int(bits: u16) -> Self {
+        Self {
+            is_floating: false,
+            is_integer: true,
+            is_signed: false,
+            is_bool: false,
+            itemsize: bits.div_ceil(8) as u8,
+            bits,
+            minexp: 0,
+            maxexp: 0,
+            nmant: 0,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "bool" | "bool_" => Some(Self::BOOL),
+            "float16" => Some(Self::F16),
+            "bfloat16" => Some(Self::BF16),
+            "float32" => Some(Self::F32),
+            "float64" => Some(Self::F64),
+            "float8_e4m3fn" => Some(Self::F8_E4M3FN),
+            "float8_e5m2" => Some(Self::F8_E5M2),
+            "float8_e4m3fnuz" => Some(Self::F8_E4M3FNUZ),
+            "float8_e5m2fnuz" => Some(Self::F8_E5M2FNUZ),
+            "float8_e8m0fnu" => Some(Self::F8_E8M0FNU),
+            "float8_e4m3b11fnuz" => Some(Self::F8_E4M3B11FNUZ),
+            "float8_e3m4" => Some(Self::F8_E3M4),
+            "float6_e2m3fn" => Some(Self::F6_E2M3FN),
+            "float6_e3m2fn" => Some(Self::F6_E3M2FN),
+            "float4_e2m1fn" => Some(Self::F4_E2M1FN),
+            "complex64" => Some(Self::COMPLEX64),
+            "complex128" => Some(Self::COMPLEX128),
+            "int2" => Some(Self::signed_int(2)),
+            "int4" => Some(Self::signed_int(4)),
+            "int8" => Some(Self::signed_int(8)),
+            "int16" => Some(Self::signed_int(16)),
+            "int32" => Some(Self::signed_int(32)),
+            "int64" => Some(Self::signed_int(64)),
+            "uint2" => Some(Self::unsigned_int(2)),
+            "uint4" => Some(Self::unsigned_int(4)),
+            "uint8" => Some(Self::unsigned_int(8)),
+            "uint16" => Some(Self::unsigned_int(16)),
+            "uint32" => Some(Self::unsigned_int(32)),
+            "uint64" => Some(Self::unsigned_int(64)),
+            "float0" | "void" | "token" => Some(Self::OPAQUE),
+            other if other.starts_with("key<") || other.starts_with("prng_key") => {
+                Some(Self::OPAQUE)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn is_complex(&self) -> bool {
+        !self.is_floating && !self.is_integer && !self.is_bool && self.is_signed && self.bits >= 64
+    }
+
+    #[inline]
+    pub const fn is_opaque(&self) -> bool {
+        !self.is_floating && !self.is_integer && !self.is_bool && !self.is_complex()
+    }
+
+    /// `(nexp, nmant)` matching `jnp.finfo(dtype)` for floating formats.
+    #[inline]
+    pub const fn float_format_bits(&self) -> Option<(u32, u32)> {
+        if !self.is_floating {
+            return None;
+        }
+        let sign_bits = if self.is_signed { 1u16 } else { 0u16 };
+        let nexp = self.bits.saturating_sub(self.nmant + sign_bits);
+        Some((nexp as u32, self.nmant as u32))
+    }
+
+    /// Largest power of two strictly under `finfo.max`, matching `engine.reach_of`.
+    pub const fn reach(&self) -> Option<i64> {
+        if self.is_floating {
+            Some(self.maxexp as i64 - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Exact finite maximum value (`jnp.finfo(dtype).max`) for floating dtypes.
+    pub const fn finfo_max(&self) -> Option<f64> {
+        if !self.is_floating {
+            return None;
+        }
+        if self.bits == 64 && self.maxexp == 1024 {
+            Some(f64::MAX)
+        } else if self.bits == 32 && self.maxexp == 128 {
+            Some(f32::MAX as f64)
+        } else if self.bits == 16 && self.maxexp == 128 && self.nmant == 7 {
+            Some(3.389_531_389_251_535_5e38)
+        } else if self.bits == 16 && self.maxexp == 16 && self.nmant == 10 {
+            Some(65_504.0)
+        } else if self.bits == 8 && self.maxexp == 16 && self.nmant == 2 {
+            Some(57_344.0)
+        } else if self.bits == 8 && self.maxexp == 9 && self.nmant == 3 {
+            Some(448.0)
+        } else if self.bits == 8 && self.maxexp == 8 && self.nmant == 3 {
+            Some(240.0)
+        } else if self.bits == 8 && self.maxexp == 5 && self.nmant == 3 {
+            Some(30.0)
+        } else if self.bits == 8 && self.maxexp == 4 && self.nmant == 4 {
+            Some(15.5)
+        } else if self.bits == 8 && self.maxexp == 128 && self.nmant == 0 {
+            Some(1.701_411_834_604_692_3e38)
+        } else if self.bits == 6 && self.maxexp == 5 && self.nmant == 2 {
+            Some(28.0)
+        } else if self.bits == 6 && self.maxexp == 3 && self.nmant == 3 {
+            Some(7.5)
+        } else if self.bits == 4 && self.maxexp == 3 && self.nmant == 1 {
+            Some(6.0)
+        } else {
+            None
+        }
+    }
+
+    /// Power of two bounding every integer of this dtype (`2^(bits - 1)` signed, `2^bits` unsigned).
+    pub const fn integer_range(&self) -> i64 {
+        self.bits as i64 - if self.is_signed { 1 } else { 0 }
+    }
+
+    /// Whether converting from `self` to `target` preserves every finite floating value losslessly.
+    pub const fn lossless_float_in(&self, target: &Self) -> bool {
+        self.is_floating
+            && target.is_floating
+            && (!self.is_signed || target.is_signed)
+            && target.nmant >= self.nmant
+            && target.minexp <= self.minexp
+            && target.maxexp >= self.maxexp
     }
 }
 
-/// Complete physical storage byte width per element matching JAX/NumPy `.itemsize` and
-/// `rime_algebra::proofs::DtypeInfo::from_name` (single source of truth across pricing & proofs).
+/// Float format metadata `(nexp, nmant)` for `reduce_precision` pricing.
+pub fn float_format_bits(dtype_name: &str) -> Option<(u32, u32)> {
+    DtypeInfo::from_name(dtype_name)?.float_format_bits()
+}
+
+/// Complete physical storage byte width per element matching JAX/NumPy `.itemsize`.
 pub fn dtype_itemsize(dtype_name: &str) -> Option<u32> {
-    match dtype_name {
-        "float0" | "void" | "token" => Some(0),
-        "bool"
-        | "bool_"
-        | "int2"
-        | "uint2"
-        | "int4"
-        | "uint4"
-        | "int8"
-        | "uint8"
-        | "float8_e4m3fn"
-        | "float8_e5m2"
-        | "float8_e4m3fnuz"
-        | "float8_e5m2fnuz"
-        | "float8_e8m0fnu"
-        | "float8_e4m3b11fnuz"
-        | "float8_e3m4"
-        | "float4_e2m1fn" => Some(1),
-        "int16" | "uint16" | "float16" | "bfloat16" => Some(2),
-        "int32" | "uint32" | "float32" => Some(4),
-        "int64" | "uint64" | "float64" | "complex64" => Some(8),
-        "complex128" => Some(16),
-        _ => None,
-    }
+    DtypeInfo::from_name(dtype_name).map(|d| u32::from(d.itemsize))
 }
 
 pub fn is_integer_or_bool_dtype(dtype_name: &str) -> bool {
-    matches!(dtype_name, "bool" | "bool_") || is_integer_dtype(dtype_name)
+    DtypeInfo::from_name(dtype_name).is_some_and(|d| d.is_integer || d.is_bool)
 }
 
 pub fn is_integer_dtype(dtype_name: &str) -> bool {
-    matches!(
-        dtype_name,
-        "int2"
-            | "int4"
-            | "int8"
-            | "int16"
-            | "int32"
-            | "int64"
-            | "uint2"
-            | "uint4"
-            | "uint8"
-            | "uint16"
-            | "uint32"
-            | "uint64"
-    )
+    DtypeInfo::from_name(dtype_name).is_some_and(|d| d.is_integer)
 }
 
 pub fn is_half_dtype(dtype_name: &str) -> bool {
@@ -783,6 +1119,14 @@ mod tests {
         assert_eq!(dtype_itemsize("float8_e8m0fnu"), Some(1));
         assert_eq!(dtype_itemsize("float8_e4m3b11fnuz"), Some(1));
         assert_eq!(dtype_itemsize("float8_e3m4"), Some(1));
+        assert_eq!(dtype_itemsize("float6_e2m3fn"), Some(1));
+        assert_eq!(dtype_itemsize("float6_e3m2fn"), Some(1));
+        assert_eq!(float_format_bits("float6_e2m3fn"), Some((2, 3)));
+        assert_eq!(float_format_bits("float6_e3m2fn"), Some((3, 2)));
+        assert_eq!(DtypeInfo::F6_E2M3FN.finfo_max(), Some(7.5));
+        assert_eq!(DtypeInfo::F6_E3M2FN.finfo_max(), Some(28.0));
+        assert!(DtypeInfo::F6_E2M3FN.lossless_float_in(&DtypeInfo::F32));
+        assert!(DtypeInfo::F6_E3M2FN.lossless_float_in(&DtypeInfo::F32));
         assert_eq!(dtype_itemsize("float4_e2m1fn"), Some(1));
         assert_eq!(dtype_itemsize("bogus_dtype"), None);
     }
