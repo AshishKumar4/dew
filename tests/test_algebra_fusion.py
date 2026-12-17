@@ -1680,11 +1680,13 @@ def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone
     the norm's launch and its rule's residuals (its forward's statistics, which a remat recomputing them
     would read the write for too): the write the remat forms again for the norm's reverse alone runs in that
     launch's pass (`hooked._operand`, `Realization.formed`), the streams never written, and the step computes
-    as written (`jax.jit`, the streams read whole), bit for bit; on two devices splitting the tokens
+    as written (`jax.jit`, the streams read whole), holding check 1 (the formed launch's tiles order its row
+    sums apart from a plain one's); on two devices splitting the tokens
     (`sharding.on_shards`) each device forms its own rows from its rows of each side."""
     from flax import linen as nn
     from jax.extend.core import primitives
     from jax.sharding import NamedSharding
+    from reference_error import assert_as_exact
 
     import dew
     from dew.mesh import DEFAULT_RULES
@@ -1694,38 +1696,48 @@ def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
-    def layer(previous, comb, post, output, pre, scale):
-        mixed = jnp.einsum("btjk,btkd->btjd", comb, previous.astype(f32))
-        return _collapsed_read((mixed + post[..., None] * output.astype(f32)[..., None, :]).astype(bf16), pre,
-                               scale)
+    def stepping(read, narrow=bf16, wide=f32):
+        # The step at its dtypes: bf16 rounded and fp32 summed, or (a check-1 truth) float64 throughout.
+        def layer(previous, comb, post, output, pre, scale):
+            mixed = jnp.einsum("btjk,btkd->btjd", comb, previous.astype(wide))
+            written = (mixed + post[..., None] * output.astype(wide)[..., None, :]).astype(narrow)
+            return read(written, pre, scale)
 
-    saved = (marked_call_p, primitives.custom_jvp_call_p)
-    remat = jax.checkpoint(layer, policy=lambda primitive, *_, **__: primitive in saved)
+        saved = (marked_call_p, primitives.custom_jvp_call_p)
+        remat = jax.checkpoint(layer, policy=lambda primitive, *_, **__: primitive in saved)
 
-    def step(*operands):
-        outputs, pull = jax.vjp(remat, *operands)
-        return pull(outputs)
+        def step(*operands):
+            outputs, pull = jax.vjp(remat, *operands)
+            return pull(outputs)
+
+        return step
 
     def eighths(key, shape, low, high):
         # Eighths, so the write's every product and sum is exact in fp32 whatever order sums it.
         return jax.random.randint(key, shape, low, high).astype(f32) / 8
 
-    keys = jax.random.split(jax.random.key(15739), 6)
-    operands = (eighths(keys[0], (2, 4, 4, 256), -32, 32).astype(bf16), eighths(keys[1], (2, 4, 4, 4), 0, 8),
-                eighths(keys[2], (2, 4, 4), 0, 8), eighths(keys[3], (2, 4, 256), -32, 32).astype(bf16),
-                jax.nn.sigmoid(jax.random.normal(keys[4], (2, 4, 4))),
-                0.7 + 0.2 * jax.random.normal(keys[5], (256,)))
     mesh = MeshSpec(fsdp=2).build(jax.devices()[:2]) if placed == "tokens split" else None
-    if mesh is not None:
-        operands = tuple(jax.device_put(each, NamedSharding(mesh, P())) for each in operands)
+
+    def drawn(seed):
+        keys = jax.random.split(jax.random.key(15739 + seed), 6)
+        operands = (eighths(keys[0], (2, 4, 4, 256), -32, 32).astype(bf16),
+                    eighths(keys[1], (2, 4, 4, 4), 0, 8), eighths(keys[2], (2, 4, 4), 0, 8),
+                    eighths(keys[3], (2, 4, 256), -32, 32).astype(bf16),
+                    jax.nn.sigmoid(jax.random.normal(keys[4], (2, 4, 4))),
+                    0.7 + 0.2 * jax.random.normal(keys[5], (256,)))
+        return operands if mesh is None else jax.device_put(operands, NamedSharding(mesh, P()))
+
+    step = stepping(_collapsed_read)
+    truth = stepping(functools.partial(_portable_read, dtype=jnp.float64), jnp.float64, jnp.float64)
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         with tuning.seen() as launches:
-            formed = dew.jit(step)(*operands)
-        written = jax.jit(step)(*operands)
+            dew.jit(step).trace(*drawn(0))
+        # The formed launch's row sums, its tiles' own, ordered apart from a plain launch's: check 1.
+        assert_as_exact(dew.jit(step), jax.jit(step), drawn, "a reverse forming the streams a remat forms",
+                        seeds=8, truth_fn=truth)
     assert any(isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("formed")
                is not None for each in launches), launches
-    assert_equal(formed, written)
 
 
 @pytest.mark.mesh(devices=2)
@@ -1811,7 +1823,7 @@ def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():
             stream, normed = norms.stream_rms_normalized(x, branch, scale, 1e-6, bf16, scale_offset=False,
                                                          scale_after_cast=False, fp32_statistics=True,
                                                          implementation="pallas")
-            return jnp.sum(stream.astype(f32)) + jnp.sum(normed.astype(f32))
+            return jnp.sum(jnp.asarray(stream, f32)) + jnp.sum(jnp.asarray(normed, f32))
 
         return jax.grad(loss)(scale) * 2.0
 
