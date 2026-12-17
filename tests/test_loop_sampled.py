@@ -131,6 +131,7 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
     that count, whatever the step draws for its microbatches: every call's loss the same, at one pass, while
     the calls draw other counts (row 17291: the drawing step dealt its own draws over the rollout's)."""
     from dew.training import Layout, Trainer
+    from dew.training.compiler import DrawingStep
 
     model = looped()
     sampled = SampledPasses(2.0, 0.5, model.loop.steps)
@@ -140,6 +141,7 @@ def test_a_sampled_runs_step_trains_a_batch_holding_its_count_at_that_count():
     state, _, _ = trainer.place()
     batch = token_batch()
     step = trainer.compile(state, batch)
+    assert isinstance(step, DrawingStep)
     held = {**batch, LOOP_PASSES: np.ones(batch["text"].shape[0], np.int32)}
     losses, drawn = [], []
     for _ in range(4):
