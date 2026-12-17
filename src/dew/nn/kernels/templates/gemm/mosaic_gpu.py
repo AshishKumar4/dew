@@ -949,6 +949,11 @@ def _gmm_finished(accs: tuple, tile: tuple, wg, store, *, family: mosaic.Family,
             nonfinite[...] = jnp.broadcast_to(functools.reduce(jnp.logical_or, seen).astype(jnp.int32), (1,))
         return
     if partials is None or partials[0] is None:
+        if whole and not dense:
+            # A grouped tile storing its whole share stores none where no group reaches it (a slot past the
+            # groups' tiles, `GroupInfo.create`'s empty one at row 0, whose share would land on row 0's).
+            pl.when(group.actual_end > group.actual_start)(lambda: finished(*accs))
+            return
         finished(*accs)
         return
     (workspace, ready, pairs), (first, gathered, slot, _) = partials, gathered

@@ -326,6 +326,16 @@ ROW_SUMMED = hooks.StatedEpilogue(silu_summed, (), out_forms=ROW_PARTIALS)
 """`silu_summed` stating its second output's form (`hooks.Formed`)."""
 
 
+def silu_alone(acc):
+    """A product's SiLU, its one output summed over its rows' blocks (`ROW_SUMS`): an indexer's form."""
+    return jax.nn.silu(acc)
+
+
+ROW_SUMS = hooks.StatedEpilogue(silu_alone, (), out_forms=(quantized.Form(64, transposed=True, summed=True),))
+"""`silu_alone` stating its one output's form, a call's capability probe of one output dtype reads
+(`gemm.epilogue_capable`)."""
+
+
 @INTERPRETS
 @pytest.mark.parametrize("kernel", ["mosaic", "xla"])
 def test_a_dense_products_row_sums_stored_as_its_blocks_partials_hold_check_1(kernel):
@@ -404,7 +414,7 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generat
     # Its capability read at the call's sizes (`gemm.epilogue_capable`'s `group_sizes`): groups starting
     # mid-tile decline.
     with generation.assumed(generation_name), generation.chosen(grouped_matmul="mosaic"):
-        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.bfloat16, epilogue=Hook(ROW_SUMMED),
+        capable = [gemm.epilogue_capable(*draw(0), out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
                                          group_sizes=np.asarray(held, np.int32))
                    for held in (sizes, (100, 156, 128))]
     assert capable == [True, False], capable
@@ -414,8 +424,8 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks(generat
 @lowers("sm80")
 def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_registers():
     """Row 17199 follow-up: an indexer's shape on an A100, two batches' 1024 windows of 128-deep keys by 512
-    query columns (`np` sizes of whole tiles), its epilogue's second output its rows' 64-column partial sums
-    stored transposed (`ROW_SUMMED`): mma.sync's launch takes the forms, its outputs staged in chunks
+    query columns (`np` sizes of whole tiles), its epilogue's one output its rows' 64-column partial sums
+    stored transposed (`ROW_SUMS`): mma.sync's launch takes the form, its output staged in chunks
     (`quantized.formed`, whole slices of its accumulator: `Issuer.sliced_columns`) each written in its form
     and copied out through its registers (`stores.Registers`), where it staged each tile whole and the call
     fell to XLA's f32 product of every column; its kernel compiles within the A100's resources."""
@@ -425,14 +435,13 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     sizes = np.full((groups,), rows // groups, np.int32)
 
     def summed(x, w):
-        return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMMED), out_dtype=jnp.bfloat16,
-                         out_dtypes=(jnp.bfloat16, jnp.float32))
+        return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
 
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16))
     with generation.assumed("sm80"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
         jax.eval_shape(summed, *shapes)
-        capable = gemm.epilogue_capable(*shapes, out_dtype=jnp.bfloat16, epilogue=Hook(ROW_SUMMED),
+        capable = gemm.epilogue_capable(*shapes, out_dtype=jnp.float32, epilogue=Hook(ROW_SUMS),
                                         group_sizes=sizes)
     [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
     tile = launch.config
