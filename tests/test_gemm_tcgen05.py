@@ -367,7 +367,7 @@ def test_kernel_gradients_alike_in_shape_derive_their_own_sizes_tiles_in_either_
             jax.make_jaxpr(_mx_kernel_gradient(held))(jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
                                                       jax.ShapeDtypeStruct((rows, width), jnp.bfloat16),
                                                       jax.ShapeDtypeStruct((2,), jnp.int32))
-        grown[held] = grown.get(held, ()) + (len(base._DERIVED) - held_before,)
+        grown[held] = (*grown.get(held, ()), len(base._DERIVED) - held_before)
         [config] = [each.config for each in launched if isinstance(each.op, grouped_quantized.MosaicMxTgmm)]
         return config
 
@@ -574,11 +574,12 @@ def _blockwise_scaled():
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
-def _exact_fp8(tile):
+def _exact_fp8(tile, turns=None):
     """The 4B's up projection (12,288 rows of 2560 into 9216) of FP8 codes, its matrix K-major, summed exactly
-    in fp32 a 128-deep window at a time (`product_modes.eight`), pinned at `tile` 128 deep."""
+    in fp32 a 128-deep window at a time (`product_modes.eight`), pinned at `tile` 128 deep at `turns`
+    accumulator turns (a pair's 256 columns a CTA and their running sums fill tensor memory at one)."""
     def product(x, w):
-        with tuning.pinned({grouped_matmul.MosaicGmm: dataclasses.replace(tile, block_k=128)}):
+        with tuning.pinned({grouped_matmul.MosaicGmm: dataclasses.replace(tile, block_k=128, turns=turns)}):
             return grouped_matmul.MosaicGmm()(x, w, jnp.full((1,), 12288, jnp.int32), out_dtype="float32",
                                               trans_rhs=True, exact_sums=True, interpret=False)
 
@@ -606,7 +607,7 @@ COMPILED = {
     "gated pullback's sides by chunks, B300": ("sm103", _pulled_sides),
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
     "blockwise fp8 scaled windows, B300": ("sm103", _blockwise_scaled),
-    "exactly summed fp8 product, pair, B200": ("sm100", lambda: _exact_fp8(PAIRED)),
+    "exactly summed fp8 product, pair, B200": ("sm100", lambda: _exact_fp8(PAIRED, turns=1)),
     "exactly summed fp8 product, one CTA, B300": ("sm103", lambda: _exact_fp8(TILE)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
