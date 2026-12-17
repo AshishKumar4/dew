@@ -93,9 +93,10 @@ class Walk:
         self._sources: dict[str, bytes] = {}
         self._tables: dict[str, dict[str, str] | None] = {}
         self._table_is_package: dict[str, bool] = {}
-        self._imports: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {}
-        self._looked: dict[str, frozenset[str]] = {}
-        self._tables_used: dict[str, tuple[str, ...]] = {}
+        # Each module's summary (its imports, sites, lookups and tables read) by the code its walk passes
+        # through none of (`apart`) and its name: one read past no excluded package's table is every scope's.
+        self._summaries: dict[tuple[tuple[str, ...], str], SeededModule] = {}
+        self._apart: tuple[str, ...] = ()
         self._table_looked: dict[str, frozenset[str]] = {}
         self._looking: list[set[str]] = []
         self._using_tables: list[list[str]] = []
@@ -128,24 +129,22 @@ class Walk:
         prefixes = (".".join(parts[:end]) for end in range(1, len(parts) + 1))
         return {name for name in prefixes if self.holds(name)}
 
-    def footprint(self, modules: Iterable[str]) -> frozenset[str]:
-        """The names the walk looked up in `files` reading the imports of `modules` (`imports`), each walked:
-        what a closure of them depends on of the tree beyond their own files, so a closure kept for later
-        is held to those lookups alone, not to every lookup the process made (`dew._code`'s `_sound`)."""
+    def footprint(self, modules: Iterable[str], apart: tuple[str, ...] = ()) -> frozenset[str]:
+        """The names the walk looked up in `files` reading the imports of `modules` (`imports`), each walked
+        apart from the code `apart` names (`closure`): what a closure of them depends on of the tree beyond
+        their own files, so a closure kept for later is held to those lookups alone, not to every lookup the
+        process made (`dew._code`'s `_sound`)."""
         with self._walking:
-            return frozenset().union(*(self._looked[module] for module in modules))
+            return frozenset().union(*(self._summaries[apart, module][2] for module in modules))
 
-    def module_entry(self, module: str) -> tuple[list[str], list[str], list[str], list[str]]:
-        """A walked `module`'s cached summary: imported modules, dynamic sites, looked-up names, and lazy
-        packages whose tables it queried (in first-read order)."""
+    def module_entry(self, module: str, apart: tuple[str, ...] = ()
+                     ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """A walked `module`'s cached summary, walked apart from the code `apart` names (`closure`): imported
+        modules, dynamic sites, looked-up names, and lazy packages whose tables it queried (in first-read
+        order)."""
         with self._walking:
-            imported, sites = self._imports[module]
-            return (
-                sorted(imported),
-                list(sites),
-                sorted(self._looked[module]),
-                list(self._tables_used[module]),
-            )
+            imported, sites, looked, tables_used = self._summaries[apart, module]
+            return sorted(imported), list(sites), sorted(looked), list(tables_used)
 
     @contextlib.contextmanager
     def seeding(self, seed: Callable[[str], SeededModule | None]) -> Iterator[None]:
@@ -205,16 +204,22 @@ class Walk:
         return self._tables[package]
 
     def imports(self, module: str) -> tuple[frozenset[str], tuple[str, ...]]:
-        """The modules of the tree `module`'s code imports, and its dynamic import sites, read once a walk."""
+        """The modules of the tree `module`'s code imports, and its dynamic import sites, read once a walk:
+        within a closure walked apart from code (`closure`'s `apart`), none read through an excluded package's
+        lazy table nor that table read (`_Imports.attribute`). A summary read past no excluded package's
+        table is the same in every scope, so one read whole serves a scope apart where its tables allow."""
         with self._walking:
-            if module in self._imports:
-                return self._imports[module]
+            apart = self._apart
+            key = (apart, module)
+            if (held := self._summaries.get(key)) is not None:
+                return held[:2]
+            whole = self._summaries.get(((), module))
+            if apart and whole is not None and not any(beneath(package, apart) for package in whole[3]):
+                self._summaries[key] = whole
+                return whole[:2]
             if self._seed is not None and (seeded := self._seed(module)) is not None:
-                imported, sites, looked, tables_used = seeded
-                self._looked[module] = looked
-                self._tables_used[module] = tables_used
-                self._imports[module] = imported, sites
-                return self._imports[module]
+                self._summaries[key] = seeded
+                return seeded[:2]
             self._looking.append(set())
             self._using_tables.append([])
             try:
@@ -232,10 +237,9 @@ class Walk:
             finally:
                 looked = frozenset(self._looking.pop())
                 tables_used = tuple(self._using_tables.pop())
-            self._looked[module] = looked
-            self._tables_used[module] = tables_used
-            self._imports[module] = frozenset(found.modules - {module}), tuple(sorted(found.sites))
-            return self._imports[module]
+            summary = (frozenset(found.modules - {module}), tuple(sorted(found.sites)), looked, tables_used)
+            self._summaries[key] = summary
+            return summary[:2]
 
     def closure(self, *roots: str, apart: tuple[str, ...] = ()) -> tuple[frozenset[str], tuple[str, ...]]:
         """The modules `roots` name and their code can import, and the dynamic import sites among them, the
@@ -248,6 +252,7 @@ class Walk:
             absent = [root for root in roots if not self.holds(root)]
             if absent:
                 raise LookupError(f"no module of the tree is named {', '.join(absent)}")
+            scope, self._apart = self._apart, apart
             seen: set[str] = set()
             sites: set[str] = set()
             pending = [root for root in roots if not beneath(root, apart)]
@@ -268,6 +273,7 @@ class Walk:
                 self._parsed.clear()
                 self._trees.clear()
                 self._sources.clear()
+                self._apart = scope
             return frozenset(seen), tuple(sorted(sites))
 
 
@@ -542,7 +548,9 @@ class _Imports:
         module a lazy package's export of it is read through read (`dew._exports.lookup`'s `getattr` reads a
         package's export of the name in turn); None where it imports none. A table no literal states is a
         site."""
-        if not self.walk._may_belong(module):
+        apart = self.walk._apart
+        # Code the walk passes through none of: neither its submodules looked up nor its table read.
+        if not self.walk._may_belong(module) or beneath(module, apart):
             return None
         if self.walk.holds(f"{module}.{name}"):
             return f"{module}.{name}"
@@ -562,13 +570,16 @@ class _Imports:
             if found is not None:
                 self.read(found)
             found = target
-            if target == f"{module}.{name}" or not self.walk.is_package(target):
+            if target == f"{module}.{name}" or beneath(target, apart) or not self.walk.is_package(target):
                 return found
             module = target
         return found
 
     def whole(self, module: str) -> None:
-        """`module` held as a value: every name its lazy table resolves is one its code may read."""
+        """`module` held as a value: every name its lazy table resolves is one its code may read; none of a
+        module the walk passes through none of (`Walk.closure`'s `apart`), whose table is not read."""
+        if beneath(module, self.walk._apart):
+            return
         table = self.walk.table(module)
         if table is None:
             self.sites.add(f"{module}:<table>:*")

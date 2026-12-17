@@ -802,7 +802,7 @@ class KernelOp(tokamax.Op):
         """Dew's picks for this op on GPUs of `device_kind` (the default
         device's for None), the cache tokamax reads a launch's pick from; the
         store is read in at the first lookup of each GPU model."""
-        from dew.nn.kernels.tuning_run import _stored_picks
+        from dew.nn.kernels.pick_store import _stored_picks
 
         kind = device_kind or get_default_device().device_kind
         with _LOADING:
