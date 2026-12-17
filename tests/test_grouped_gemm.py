@@ -1092,7 +1092,9 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     from dew.nn.kernels.templates.gemm import pulled
 
     draw = np.random.default_rng(16797)
-    x, d = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(2))
+    # Each device's rows whole tiles of the launch's (128 of 64 columns on an H100), which an interpreted
+    # launch pads by no value of its own, invariant beside rows a checked map varies.
+    x, d = (jnp.asarray(draw.standard_normal((256, 64)), jnp.bfloat16) for _ in range(2))
 
     def shared(rows):
         extent = jax.sharding.get_abstract_mesh().shape.get("fsdp", 1)
