@@ -109,6 +109,14 @@ def window_buffers(family: mosaic.Family, tiles: Tiles, columns: int, loads: Sca
             *(family.load_barriers(loads.slots * tiles.warpgroups) for _ in shapes)]
 
 
+def windowed_rows(step_scales: tuple | None, loads: ScaleLoads | None) -> tuple | None:
+    """A kernel gradient's step scales as its epilogue loads them (`persisted`'s `placed`): each past its last
+    step padded by a load less one, so a group's last load, whole, reads rows of its own array."""
+    if step_scales is None or loads is None or loads.windows == 1:
+        return step_scales
+    return tuple(jnp.pad(scales, ((0, loads.windows - 1), (0, 0))) for scales in step_scales)
+
+
 def walked(step_scales: tuple | None, n: int, block_n: int, extent: int) -> tuple:
     """A blockwise-scaled call's `step_scales` as its walk reads them: its rows' scales padded and
     extended as the rows (`mosaic_gpu._walked_rows`), its columns' a tile's (`column_scales`), and the
@@ -194,15 +202,18 @@ def _times(rows: jax.Array, columns: Callable) -> Callable:
 
 
 def persisted(family: mosaic.Family, buffers: list, gmems: tuple, loads: ScaleLoads | None, *, tiles: Tiles,
-              per: int, interpret: bool) -> dict:
-    """A windowed `gmm` launch's persist argument (`windowed`; `mosaic_sm100.Tcgen05Rings.persist`'s
-    `scaled`), none where it plans no `loads` (`loads_of`, the plan its `buffers` hold: `window_buffers`):
-    each tile's windows, a window a 128-deep step, each scaled as `scaled_step` scales a step (`_times`) by
-    its step's rows' and columns' scales of the tile (`gmems` as `walked` leaves them; a tile its group,
-    first row and column tile first, as `mosaic_gpu._gmm_scheduled` gives it). Its epilogue loads them
-    `loads.windows` at a time, its last load the rest, into its buffers by turns: a tile's first as the
-    epilogue starts it, then at each load's first window the next into the other buffer, once every thread
-    is past its reads of that buffer's last (`mosaic.synced`), and its own awaited."""
+              per: int = 1, interpret: bool, placed: Callable | None = None) -> dict:
+    """A windowed launch's persist argument (`windowed`; `mosaic_sm100.Tcgen05Rings.persist`'s `scaled`),
+    none where it plans no `loads` (`loads_of`, the plan its `buffers` hold: `window_buffers`): each tile's
+    windows, a window a 128-deep step, each scaled as `scaled_step` scales a step (`_times`) by its step's
+    rows' and columns' scales of the tile. A `gmm` tile's (`gmems` as `walked` leaves them; a tile its group,
+    first row and column tile first, as `mosaic_gpu._gmm_scheduled` gives it) walks every step, its loads
+    `loads.windows` at a time, its last load the rest. With `placed`, a kernel gradient's tile's scales
+    (`placed(gmems, index, tile)`: its rows' and its columns', a step a row, and its group's first step), its
+    windows its group's steps from there: every load whole, its scales past their last step padded by a load
+    (`windowed_rows`). Its epilogue loads them into its buffers by turns: a tile's first as the epilogue
+    starts it, then at each load's first window the next into the other buffer, once every thread is past
+    its reads of that buffer's last (`mosaic.synced`), and its own awaited."""
     if loads is None:
         return {}
     rows_smem, columns_smem, rows_barriers, columns_barriers = buffers
@@ -210,25 +221,29 @@ def persisted(family: mosaic.Family, buffers: list, gmems: tuple, loads: ScaleLo
     each = loads.windows
 
     def scaled(index, tile, windows):
-        del windows  # a tile walks every step, its windows `loads.steps`
-        group, row_start, column_tile = tile[:3]
-        block, offset = column_block(column_tile, tiles.block_n, per)
-        rows = row_scales.at[:, pl.ds(row_start + tiles.share_row(index), tiles.share)]
-        columns = column_scales.at[group.matrix, :, pl.ds(block * tiles.block_n, tiles.block_n)]
+        if placed is None:
+            group, row_start, column_tile = tile[:3]
+            block, offset = column_block(column_tile, tiles.block_n, per)
+            rows = row_scales.at[:, pl.ds(row_start + tiles.share_row(index), tiles.share)]
+            columns = column_scales.at[group.matrix, :, pl.ds(block * tiles.block_n, tiles.block_n)]
+            first, count = 0, loads.loads
+        else:
+            (rows, columns, first), offset = placed(gmems, index, tile), 0
+            count = lax.div(windows + each - 1, each)
 
         def held(load):
             # The barriers' and the buffers' slot of a load, by turns.
             slot = lax.rem(load, loads.slots)
             return loads.slots * index + slot, rows_smem.at[index, slot], columns_smem.at[index, slot]
 
-        def copies(load, count):
+        def copies(load, extent):
             barrier, rows_held, columns_held = held(load)
-            span, rows_of = pl.ds(load * each, count), pl.ds(0, count)
+            span, rows_of = pl.ds(first + load * each, extent), pl.ds(0, extent)
             return [(rows.at[span], rows_held.at[rows_of], rows_barriers.at[barrier]),
                     (columns.at[span], columns_held.at[rows_of], columns_barriers.at[barrier])]
 
         def loaded(load, issued):
-            if loads.last == each:
+            if placed is not None or loads.last == each:
                 family.loading(copies(load, each), issued=issued)
                 return
             # A load of `each` windows, or the last's rest: each its own copies' extent.
@@ -245,7 +260,7 @@ def persisted(family: mosaic.Family, buffers: list, gmems: tuple, loads: ScaleLo
             def _():
                 if loads.loads > 1:
                     mosaic.synced(interpret)
-                    loaded(load + 1, issued=load + 1 < loads.loads)
+                    loaded(load + 1, issued=load + 1 < count)
                 barrier, _, _ = held(load)
                 plgpu.barrier_wait(rows_barriers.at[barrier])
                 plgpu.barrier_wait(columns_barriers.at[barrier])

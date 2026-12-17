@@ -574,6 +574,24 @@ def _blockwise_scaled(depth: int = 7168):
                      jax.ShapeDtypeStruct((groups, depth // 128, width // 128), jnp.float32))
 
 
+def _blockwise_gradient():
+    """DeepSeek-V3's blockwise FP8 routed kernel gradient (`gemm.blockwise_fp8_kernel_gradient`: fp32 scales
+    of 128-row steps of each operand's rows) of 8192 routed rows over eight experts of whole 128-row steps,
+    7168 deep by 2048 wide."""
+    rows, depth, width, groups = 8192, 7168, 2048, 8
+
+    def gradient(x_t, dy_t, blocks, row_scales, column_scales):
+        with generation.chosen(blockwise_fp8="mosaic"):
+            return gemm.blockwise_fp8_kernel_gradient(x_t, dy_t, blocks, row_scales, column_scales,
+                                                      out_dtype=jnp.float32)
+
+    return gradient, (jax.ShapeDtypeStruct((depth, rows), jnp.float8_e4m3fn),
+                      jax.ShapeDtypeStruct((width, rows), jnp.float8_e4m3fn),
+                      jax.ShapeDtypeStruct((groups,), jnp.int32),
+                      jax.ShapeDtypeStruct((rows // 128, depth), jnp.float32),
+                      jax.ShapeDtypeStruct((rows // 128, width), jnp.float32))
+
+
 def _exact_fp8(tile):
     """The 4B's up projection (12,288 rows of 2560 into 9216) of FP8 codes, its matrix K-major, summed exactly
     in fp32 a 128-deep window at a time (`product_modes.eight`), pinned at `tile` 128 deep."""
@@ -607,22 +625,24 @@ COMPILED = {
     "blockwise fp8 scaled windows, B200": ("sm100", _blockwise_scaled),
     "blockwise fp8 scaled windows, B300": ("sm103", _blockwise_scaled),
     "blockwise fp8 scaled windows, a prime count, B300": ("sm103", lambda: _blockwise_scaled(17 * 128)),
+    "blockwise fp8 kernel gradient windows, B200": ("sm100", _blockwise_gradient),
+    "blockwise fp8 kernel gradient windows, B300": ("sm103", _blockwise_gradient),
     "exactly summed fp8 product, B300": ("sm103", lambda: _exact_fp8(TILE)),
 }
 """tcgen05 on compile-only Blackwell: the paired gated MLP (once falling to mma.sync at 128 x 64);
-`pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail` (M-HS-60);
-delayed NVFP4 up projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B
-attention's q, k and v side by side on the pair, each step's block the column tile's own matrix's
-(`PairedRing.load` of a chosen source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel
-gradient's scale tiles streamed beside its rings; an MXFP8 projection at its derived tile, the pair's, its
-scales copied to both CTAs' tensor memory by the leader (row 16506); a hyper-connection's four streams read
-by its gates' product's epilogue, each stream a run of one side, at its derived tile (row 16710); a dense
-product's rows' partial sums stored a block a row of a transposed buffer (`quantized.BlockRows`); a
-mixture's down projection's input gradient through its gated pullback's two sides, staged a chunk at a time
-(row 16796); DeepSeek-V3's blockwise FP8 product, each window's partial scaled by its fp32 scales as its
-epilogue promotes it, which loads them itself as its plan does (row 17541; at seventeen windows too, its
-last load the rest), and an FP8 product summed exactly a window at a time on tcgen05's rings (a pair's
-product sums none exactly, `mosaic_gpu.pair_refuses`)."""
+`pricing.hook_staging` (64 columns spilled under JAX 0.12.1.post4); `pricing.dense_tail`; delayed NVFP4 up
+projection: codes two a byte (row 12743), scales stored transposed (row 12721); the 9B attention's q, k and v
+side by side on the pair, each step's block the column tile's own matrix's (`PairedRing.load` of a chosen
+source; one CTA's 128 x 256 before, row 15424); a block-scaled kernel gradient's scale tiles streamed beside
+its rings; an MXFP8 projection at its derived tile, the pair's, its scales copied to both CTAs' tensor memory
+by the leader (row 16506); a hyper-connection's four streams read by its gates' product's epilogue, each
+stream a run of one side, at its derived tile (row 16710); a dense product's rows' partial sums stored a
+block a row of a transposed buffer (`quantized.BlockRows`); a mixture's down projection's input gradient
+through its gated pullback's two sides, staged a chunk at a time (row 16796); DeepSeek-V3's blockwise FP8
+product, each window's partial scaled by its fp32 scales as its epilogue promotes it, which loads them itself
+as its plan does (row 17541; at seventeen windows too, its last load the rest), and its kernel gradient's, a
+window a group's step (row 17619), and an FP8 product summed exactly a window at a time on tcgen05's rings (a
+pair's product sums none exactly, `mosaic_gpu.pair_refuses`)."""
 
 
 @COMPILES_ON_CPU

@@ -335,7 +335,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
                      step_scaled: bool = False, block_scaled: bool = False, unstaged: bool = False,
                      gathered: tuple[bool, ...] = (False, False), interpret: bool = False,
                      whole: bool = False, parts: tuple[int, int] | None = None,
-                     formed: int | None = None, ranges: int = 1) -> Allocations:
+                     formed: int | None = None, ranges: int = 1,
+                     scale_loads: scales_of.ScaleLoads | None = None) -> Allocations:
     """Dew: `tgmm`'s allocations at `tiles` (`Allocations`): a ring for the rows, the cotangent and each
     prologue side operand with rows that follows the steps (`stepped_sides`), each side operand without rows'
     staging, the consumers' meeting where they prepare their stages (not `unstaged`, `rows_unstaged`), and
@@ -345,7 +346,8 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     one fp32 accumulator a consumer's share of the tile, held apart from a step's product where its stages
     are rewritten (`unstaged` false, `Allocations.apart`), and `whole`, whether every store is a whole tile
     (`stores_whole`). `parts`, its cotangent's columns in parts (`column_parts`): a block and an
-    accumulator each. `step_scaled`, a step's row of scales streamed beside its rings; `block_scaled`, both
+    accumulator each. `step_scaled`, a step's row of scales streamed beside its rings, or loaded by its
+    epilogue as `scale_loads` plans (`gmm_allocations`'); `block_scaled`, both
     operands' block-scale tiles (a rows-contiguous call's, `_scale_tiles`). `formed`, an fp32 product's bf16
     parts (`mosaic_gpu.formed_count`), which each consumer forms of its depth share of the rows' stage and of
     the cotangent's whole, staged in buffers of its own (`mosaic_tgmm._formed_stages`)."""
@@ -355,10 +357,13 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     # A rows-contiguous call's blocks lie depth (or width) by rows, the rows their minor axis.
     blocks = {'ring_0': ((block_m, block_k) if k_major else (block_k, block_m), lhs_dtype),
               'ring_1': ((block_n, block_k) if k_major else (block_k, block_n), rhs_dtype),
-              **(scales_of.blocks(block_m, block_n) if step_scaled else {}),
+              **(scales_of.blocks(block_m, block_n) if step_scaled and scale_loads is None else {}),
               **(_scale_tiles(block_m, block_n, block_k, lhs_dtype) if block_scaled else {}),
               **{f'ring_{2 + position}': (axes.named(axes.held(prologue_axes[i]), extent),
                                           prologue_dtypes[i]) for position, i in enumerate(stepped)}}
+    if step_scaled and scales_of.windowed(family) and scale_loads is None:
+        raise ValueError("a launch scaling each window in its epilogue states its scale loads "
+                         "(`step_scales.loads_of`)")
     held = family.staging('fixed', [(axes.named(axes.held(prologue_axes[i]), extent),
                                      typed(prologue_dtypes[i])) for i in fixed], tiles.warpgroups)
     # Two consumers meet at their halves' boundaries (`_staged_halves`); one meets none, nor do two reading
@@ -375,12 +380,13 @@ def tgmm_allocations(tiles: "Tiles", family: mosaic.Family, *, lhs_dtype, rhs_dt
     parted = () if formed is None else tuple(
         family.staged_memory((tiles.warpgroups, formed, block_k, columns), jnp.bfloat16)
         for columns in (tiles.share, block_n))
-    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), *meeting),
-                       ((part, jnp.dtype(out_dtype)),),
+    windows = [] if scale_loads is None else scales_of.window_buffers(family, tiles, part[1], scale_loads)
+    return Allocations(blocks, (held['fixed_smems'], held['fixed_barriers'], list(parted), windows,
+                                *meeting), ((part, jnp.dtype(out_dtype)),),
                        tuple(((tiles.share, width), jnp.float32) for width in columns),
                        shared, () if interpret else gathered_rings(gathered, ranges),
                        summed=True, copied=(((block_m, block_k), lhs_dtype),), whole=whole,
-                       apart=not unstaged, exchanged=True, parts=parts)
+                       apart=not unstaged, exchanged=True, parts=parts, scale_loads=scale_loads)
 
 
 def stores_whole(rows: int, row_tile: int, *, dense: bool = True, scattered: bool = False) -> bool:

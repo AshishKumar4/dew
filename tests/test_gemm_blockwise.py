@@ -103,6 +103,47 @@ def test_a_blockwise_product_on_a_b200_scales_each_window_as_its_epilogue_promot
     np.testing.assert_array_equal(native, portable)
 
 
+@INTERPRETS
+@pytest.mark.parametrize("target", ["sm100", "sm103"], ids=["B200", "B300"])
+def test_a_blockwise_kernel_gradient_on_blackwell_scales_each_groups_windows_as_its_epilogue_promotes_them(
+        target):
+    """Row 17619: `gemm.blockwise_fp8_kernel_gradient` interpreted as a B200's and a B300's runs the
+    template's rows-contiguous kernel gradient on tcgen05 (`MosaicStepScaledTgmm`): each 128-row window of a
+    group's rows, its partial summed exactly, scaled by its depth rows' and columns' fp32 scales as the
+    epilogue promotes it, the epilogue loading them from the group's first step as its plan states
+    (`step_scales.persisted`'s `placed`, a group's last load whole over its scales padded past their end:
+    `windowed_rows`); groups of two, none and three steps. Values powers of two over three binades and
+    scales three times a power of two, so every partial, scaling and sum is exact: bitwise XLA's arm."""
+    from dew.nn.kernels import tuning
+
+    rng = np.random.default_rng(17619)
+    blocks = np.asarray([2, 0, 3], np.int32)
+    rows, depth, width = 128 * int(blocks.sum()), 256, 128
+
+    def codes(shape):
+        return jnp.asarray(rng.choice([-1, 1], shape) * np.exp2(rng.integers(0, 3, shape)), jnp.float8_e4m3fn)
+
+    def scales(shape):
+        return jnp.asarray(0.75 * np.exp2(rng.integers(0, 2, shape)), jnp.float32)
+
+    operands = (codes((depth, rows)), codes((width, rows)), jnp.asarray(blocks), scales((rows // 128, depth)),
+                scales((rows // 128, width)))
+
+    def gradient(kernel):
+        with (generation.assumed(target), generation.chosen(blockwise_fp8=kernel), tuning.seen() as seen,
+              generation.routes() as routes):
+            out = jax.jit(lambda *each: gemm.blockwise_fp8_kernel_gradient(
+                *each, out_dtype=jnp.float32, interpret_on_cpu=True))(*operands)
+        launched = [each.config for each in seen
+                    if isinstance(each.op, grouped_quantized.MosaicStepScaledTgmm)]
+        return np.asarray(out), launched, {(route.choice, route.kernel) for route in routes}
+
+    (native, configs, native_routes), (portable, _, _) = gradient("mosaic"), gradient("xla")
+    assert [config.family for config in configs if isinstance(config, tiling.Tiles)] == ["tcgen05"], configs
+    assert native_routes == {(generation.Choice.BLOCKWISE_FP8, "mosaic")}, native_routes
+    np.testing.assert_array_equal(native, portable)
+
+
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_windowed_launchs_scale_loads_land_within_the_windows_before_them(target):
     """Row 17541: a windowed launch's plan of its epilogue's scale loads (`step_scales.loads_of`) at a 128 x
