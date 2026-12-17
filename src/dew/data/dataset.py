@@ -2087,7 +2087,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2366,11 +2366,12 @@ class StepPhases(Forwarding):
     def _read_alike(self, saved: Sequence[str], phase: int, version: int | None) -> bool:
         """Whether the phases before `phase` read what the `saved` identities say, their steps described as
         the plan `version` its phase's reader recorded described them (`dew.data.plan.described_under`),
-        this Dew's where it recorded none."""
-        from dew.data.plan import PLAN_VERSIONS, described_under
+        this Dew's where it recorded none, their digests in any form a position was published in
+        (`dew.data.plan.published`, row 17465), one save's identities all in one."""
+        from dew.data.plan import PLAN_VERSIONS, described_under, published
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
+            return list(saved[:phase]) in published(lambda: [self._identity(index) for index in range(phase)])
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
@@ -2380,9 +2381,9 @@ class StepPhases(Forwarding):
     def _statement(self, phase: int) -> tuple[str, Ends]:
         """Phase `phase`'s statement (`Loader.stated`), read once a field rule (`plan.rule_in_force`): a
         restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
-        from dew.data.plan import rule_in_force
+        from dew.data.plan import rule_in_force, tokenizers_in_force
 
-        key = (phase, rule_in_force())
+        key = (phase, rule_in_force(), tokenizers_in_force())
         if key not in self._stated:
             self._stated[key] = self._statements[phase]()
         return self._stated[key]
