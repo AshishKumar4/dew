@@ -27,8 +27,7 @@ QSA_FIELDS = {"indexer_n_heads": 2, "indexer_head_dim": 16, "indexer_budget": 4,
 on."""
 
 SEEDS = {"qsa cached decode": 16, "qsa cached decode, projected sinks": 16,
-         "qsa cached decode, longrope past its switch": 16,
-         "qsa cached decode, longrope past its switch, default route": 16, "served qsa": 16}
+         "qsa cached decode, longrope past its switch": 16, "served qsa": 16}
 """Check 1's declared seeds for each site of the file."""
 
 CALLS = (
@@ -113,30 +112,41 @@ def test_a_qsa_decode_step_keeps_the_keys_a_selection_over_its_whole_cache_keeps
     assert checked == 12 * 2 + 4 + 17 * 3
 
 
+@attending("reference")
 @pytest.mark.parametrize("label", ["qsa cached decode", "qsa cached decode, projected sinks",
-                                   "qsa cached decode, longrope past its switch",
-                                   "qsa cached decode, longrope past its switch, default route"])
+                                   "qsa cached decode, longrope past its switch"])
 def test_a_qsa_decoder_decodes_on_par_with_its_full_passes(label):
     """A decoder of QSA layers over a cache of 32 slots, prefilled with three tokens and stepped through
     thirteen more, its steps reading only the keys they keep (`_gathered`), with sinks its queries project
     or none, or under LongRoPE switching its factors at 16 tokens, prefilled with 17 (each window its prompt
     closes turned at the factors its prompt's keys take, the long ones, as a full pass turns them, where
     the windows' own places took the short ones) and stepped to 24: on par with its full passes at each
-    width (check 1, `decoded_against_full`), each discarding a window from six keys on. Its full passes on
-    the reference's route (`qsa_selection`, which pools a pass's partial window too) or on the default
-    one's (`qsa_bits`, its complete windows alone: a 17-token pass's last opening at 14, short of the
-    switch, its queries' places past it)."""
-    from dew.nn.kernels import generation
-
+    width (check 1, `decoded_against_full`), each discarding a window from six keys on."""
     longrope = "longrope" in label
     scaling = (LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0, 3.0, 4.0, 5.0),
                                original_max_position_embeddings=16) if longrope else None)
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS, projected_sinks="sinks" in label),
                     max_seq_len=32, rope_scaling=scaling)
-    route = contextlib.nullcontext() if "default route" in label else generation.chosen(attention="reference")
-    with route:
-        decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
-                             batch=4)
+    decoded_against_full(model, 17 if longrope else 3, label, SEEDS[label], length=24 if longrope else 16,
+                         batch=4)
+
+
+def test_a_qsa_pass_past_its_longrope_switch_turns_its_windows_at_its_rows_reach():
+    """A QSA decoder under LongRoPE switching its factors at 16 tokens, its uncached pass of 19 tokens on the
+    default route (`qsa_bits`: its complete windows of four alone, the last opening at 12, short of the
+    switch, its last three queries past it): its windows turn at the factors its queries take, its rows'
+    reach (`_phase_reach`), its one row of places (`arange(S)`) read as its rows' are, so the pass is the
+    same bits as the pass handed its places for each row, where its windows took their own places' short
+    factors beside its queries' long ones."""
+    fields = {**QSA_FIELDS, "indexer_budget": 8, "indexer_compress_ratio": 4}
+    scaling = LongRopeScaling(short_factor=(1.0,) * 4, long_factor=(2.0, 3.0, 4.0, 5.0),
+                              original_max_position_embeddings=16)
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, rope_scaling=scaling,
+                    dtype="float32")
+    ids = jnp.asarray(np.random.default_rng(17287).integers(0, 37, (4, 19)), jnp.int32)
+    params = model.init(jax.random.key(0), ids)
+    placed = jnp.broadcast_to(jnp.arange(ids.shape[1], dtype=jnp.int32), ids.shape)
+    np.testing.assert_array_equal(model.apply(params, ids), model.apply(params, ids, rotary_positions=placed))
 
 
 @attending("reference")
