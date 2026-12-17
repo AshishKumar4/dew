@@ -1238,25 +1238,47 @@ def windows(corpus, *, seq_len: int = 4):
 
 class _TemplatedHead(LMObjective):
     """An LM whose whole head's tiled gradients take the template, as a GPU's plain bf16 head's do
-    (`chunked.head_products`), which no CPU's selector takes."""
+    (`chunked.templated_heads`), which no CPU's selector takes."""
 
-    def tiles_first(self, templated: bool) -> bool:
-        return super().tiles_first(templated=True)
+    def tiles_first(self, templated: Callable[[], bool]) -> bool:
+        return super().tiles_first(lambda: True)
 
 
 @pytest.mark.parametrize(("objective", "tiled", "ahead"), [
     (_TemplatedHead, True, False), (functools.partial(_TemplatedHead, head_tile="whole"), False, False),
     (LMObjective, False, False), (_TemplatedHead, True, True)],
     ids=["templated", "named whole", "untemplated", "templated ahead"])
-def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(objective, tiled,
-                                                                                           ahead):
-    """A cold fit search lowers its start, and where the head that start scores whole would take the
-    template's gradients tiled (`memory.tiled_start`: the objective's say, `Objective.tiles_first`, of what
-    its trace noted), its first compile is the head at its tile, never its whole logits (row 16822); a head
-    its run named whole stays whole, and one whose tiled gradients take no template (a CPU's) starts
-    whole. A search compiled ahead for a GPU, whose forecast lowers its start first
-    (`FitSearch.prospective`), starts there alike."""
+def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(
+        objective, tiled, ahead, monkeypatch):
+    """A cold fit search reads its start's loss trace, and where the head that start scores whole would
+    take the template's gradients tiled (`memory.tiled_start`: the objective's say, `Objective.tiles_first`,
+    of what that trace noted), its first compile is the head at its tile, never its whole logits (row
+    16822), and no step it lowers scores the head whole (row 16062: it lowered the whole head's step to read
+    it, then let it go); a head its run named whole stays whole, and one whose tiled gradients take no
+    template (a CPU's) starts whole. A search compiled ahead for a GPU, whose forecast lowers its start first
+    (`FitSearch.prospective`), starts there alike. No loss is traced twice over one state, batch, window,
+    split and rung (`StepCompiler.loss_shaped`): the start's read is the trace its lowering reads again."""
+    from dew.objectives.base import head_tile_of
     from dew.objectives.lm import chunked
+    from dew.training import _candidates
+    from dew.training.memory import rung_record
+
+    lowered: list[tuple[int, int] | None] = []
+    traced: list[tuple] = []
+    candidate, loss_shape = _candidates._candidate, Trainer._loss_shape
+
+    def lowering(stepping, *arguments, **options):
+        lowered.append(head_tile_of(stepping.settings.objective))
+        return candidate(stepping, *arguments, **options)
+
+    def tracing(self, state, batch, window, split=1, **options):
+        rung = rung_record(options["objective"], xla_defaults=False, narrow=True)
+        traced.append((_candidates._shaped(state), _candidates._shaped(batch), window, split,
+                       json.dumps(rung, sort_keys=True)))
+        return loss_shape(self, state, batch, window, split, **options)
+
+    monkeypatch.setattr(_candidates, "_candidate", lowering)
+    monkeypatch.setattr(Trainer, "_loss_shape", tracing)
 
     if ahead:
         from token_support import token_rows
@@ -1274,6 +1296,8 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
         stepped(trainer, steps=1)
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
+    assert lowered and lowered[0] == (chunked.chunked_tile() if tiled else None), lowered
+    assert len(set(traced)) == len(traced), traced
 
 
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
