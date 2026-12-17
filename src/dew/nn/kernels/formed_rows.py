@@ -39,10 +39,13 @@ def roles(kinds: Sequence[str], parts: int) -> tuple[str | None, ...]:
 
 def kinds_of(hook: Hook, refused: Callable[[str], Exception]) -> tuple[str, ...]:
     """Each of `hook`'s sides' kind (`KINDS`), `refused(why)` raised where a side follows no kind's axes."""
-    kinds = tuple(KINDS.get(tuple(side.axes)) for side in hook.sides)
-    if None in kinds:
-        raise refused(f"a side follows {[side.axes for side in hook.sides]}, none of {tuple(KINDS)}")
-    return kinds
+    kinds = []
+    for side in hook.sides:
+        kind = KINDS.get(tuple(side.axes))
+        if kind is None:
+            raise refused(f"a side follows {side.axes}, none of {tuple(KINDS)}")
+        kinds.append(kind)
+    return tuple(kinds)
 
 
 def laid(hook: Hook, kinds: Sequence[str], lead: tuple[int, ...], parts: int, width: int,
@@ -81,7 +84,7 @@ def reads(kinds: Sequence[str], parts: int, tile: tuple[int, int], dtypes: Seque
         each = jax.ShapeDtypeStruct((tile[0], 1) if kind in ("values", "pairs", "value") else tile, dtype)
         return (each,) * parts if ROLES[kind] is not None else each
 
-    return tuple(map(read, laid_kinds, dtypes, strict=True))
+    return tuple(read(kind, dtype) for kind, dtype in zip(laid_kinds, dtypes, strict=True))
 
 
 @dataclasses.dataclass(frozen=True)
