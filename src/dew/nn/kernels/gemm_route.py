@@ -123,6 +123,34 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
     asked above the default precision runs as its bf16 parts' launches, the hook the last part's
     (`_gemm`'s `_in_parts`), so the launches asked about are those parts' (a wide cotangent's chained input
     gradient, `_input_cotangents`)."""
+    found = _launched(lhs, rhs, group_sizes, hook, sides, (outs[:1], outs), summed_as, options,
+                      side_axes=side_axes)
+    if found is None or found[0][0] != found[0][1]:
+        return False
+    return found[0][0] != grouped_matmul.MOSAIC.name or _keeps_tile(*found[1])
+
+
+def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple | None:
+    """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
+    with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their
+    axes and its outputs' dtypes): their results, where the plain product runs on a template's launch and the
+    hooked one keeps it (`_keeps_tile`); else None, the plain product and its consumers run as written (a
+    product XLA runs, its own dot in its own dtype, gains nothing of a hook)."""
+    hook, sides, axes, dtypes = consumers
+    found = _launched(d, matrix, group_sizes, hook, sides, ((stored,), dtypes), (summed,), options,
+                      side_axes=axes)
+    if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2 or not _keeps_tile(*found[1]):
+        return None
+    made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
+                 summed_as=(summed,), **options)
+    return tuple(made) if len(dtypes) > 1 else (made,)
+
+
+def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,
+              options: dict, *, side_axes: tuple | None = None) -> tuple | None:
+    """The kernels `grouped_matmul.GROUPED` chooses for `lhs @ rhs` plain and with `hook` its epilogue over
+    `sides` (`outs`, each one's outputs), read without reporting them (`selection.selected`), and their
+    cases (`_keeps_launch`'s, `consumed`'s); None where a chosen kernel refuses the hooked one."""
     # A question its call's launches answer, which no program emits as traced: they certify nothing
     # (`_cache.trial`), the call `_gemm` makes after it certifying its own.
     with _cache.trial():
@@ -133,7 +161,7 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
         cases = []
         kernels = []
         side_axes = (('rows', 'columns'),) * len(sides) if side_axes is None else side_axes
-        for epilogue, after, dtypes in ((None, (), outs[:1]), (hook, sides, outs)):
+        for epilogue, after, dtypes in ((None, (), outs[0]), (hook, sides, outs[1])):
             call, product = _gemm_call(lhs, rhs, group_sizes, None, (), (), epilogue, after,
                                        side_axes if epilogue is not None else (), dtypes,
                                        several=len(dtypes) > 1,
@@ -148,13 +176,9 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
             except selection.KernelRefused:
                 if epilogue is None:
                     raise
-                return False
+                return None
             cases.append(case)
-        if kernels[0] != kernels[1]:
-            return False
-        if kernels[0] == grouped_matmul.MOSAIC.name:
-            return _keeps_tile(cases[0], cases[1])
-        return True
+        return tuple(kernels), tuple(cases)
 
 
 WEIGHT_BLOCKS = (64, 32, 16, 8)
