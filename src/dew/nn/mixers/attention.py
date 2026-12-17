@@ -1914,17 +1914,19 @@ class CausalSelfAttention(nn.Module):
                                 out[rows:].reshape(1, pieces * width, *out.shape[2:])], axis=1)
 
     def _decode_call(self, reads, starts, sinks) -> dict:
-        return {"dtype": self.ctx.dtype, "precision": self.ctx.precision,
+        """A decode call's arguments, its planned route's and its launch's alike: the attention its caller
+        names among them (`chosen_attention`, 'auto' the decode route's)."""
+        return {"implementation": chosen_attention(), "dtype": self.ctx.dtype,
+                "precision": self.ctx.precision,
                 "force_fp32_for_softmax": self.ctx.force_fp32_for_softmax, "causal": False,
                 "softcap": self.ctx.attn_logit_softcap, "sinks": sinks,
                 "key_value_seq_lengths": reads, "key_value_seq_starts": starts}
 
     def _decode_attention(self, query, key, value, reads, starts=None, sinks=None, route=None, gate=None):
         """One query per row over compact cache slots `[0..reads)` from optional `starts`, gated by `gate`
-        (`_gated_hook`) where given, by the attention its caller names (`chosen_attention`, 'auto' the decode
-        route's): no mask's route, which a compact read has none of."""
+        (`_gated_hook`) where given, by the attention its caller names (`_decode_call`): no mask's route,
+        which a compact read has none of."""
         attention = scaled_dot_product_attention(query, key, value, route=route,
-                                                 implementation=chosen_attention(),
                                                  output_hook=self._gated_hook(gate),
                                                  **self._decode_call(reads, starts, sinks))
         return checkpoint_name(attention, Residual.CONTEXT)

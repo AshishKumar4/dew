@@ -257,17 +257,20 @@ def test_a_qsa_verify_of_four_tokens_reads_alike_with_its_rows_on_an_explicit_ax
     assert_within_roundings(np.asarray(placed), np.asarray(alone), roundings=16, dtype=jnp.float32)
 
 
+@pytest.mark.parametrize("budget", [4, 64])
 @pytest.mark.parametrize("named", ["reference", None])
-def test_a_qsa_decode_step_over_its_kept_keys_takes_the_attention_its_caller_names(named):
-    """A bf16 QSA decoder over 32 slots past its budget (windows of two, a budget of four), its decode step
-    reading its kept keys alone (`_gathered`) and carrying its row's coordinates as a generation's step does,
+def test_a_qsa_decode_step_takes_the_attention_its_caller_names(named, budget):
+    """A bf16 QSA decoder over 32 slots, windows of two, past its budget of four (its decode step reading its
+    kept keys alone, `_gathered`) or within a budget of 64 (its ordinary cached step, its route planned ahead
+    of its launch, `step_route`), the step carrying its row's coordinates as a generation's step does,
     traced for an H100: under `dew.kernels.use(attention="reference")` the step's attention the named
     reference; unnamed, the decode route's template, where the kept keys' call took the decode route whatever
     its caller named, or the mask's own route (XLA's) once the mask was gone."""
     from dew import kernels
     from dew.nn.kernels import generation
 
-    model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32, dtype=jnp.bfloat16)
+    fields = {**QSA_FIELDS, "indexer_budget": budget}
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=32, dtype=jnp.bfloat16)
     ids = jnp.zeros((1, 10), jnp.int32)
     params = model.init(jax.random.key(0), ids[:, :1])
     laid = coordinates(segments=jnp.ones((1, 1), jnp.int32), valid=jnp.ones((1, 1), bool), max_segments=1)
