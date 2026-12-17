@@ -340,19 +340,29 @@ def test_a_row_holding_its_pending_token_draws_no_opening_token():
     candidate and draws none at the block's opening: under a chain no draw of which repeats a token
     (`NoRepeatNGram(1)` after `TopK(1)`), the opening draw from the logits before the pending token, over a
     history already holding it, was left nothing to draw and refused, though its draw was discarded (row
-    17289's review). The speculative walk draws the tokens the plain one does."""
+    17289's review). A decoder whose every layer is silent, its stream the token's embedding, and whose
+    head reads each token as the next, walks without a repeat, and its speculative walk draws its tokens."""
+    from flax import linen as nn
+
     from dew.sampling.decoding import NoRepeatNGram, TopK
 
-    model = predictor("attention")
+    model = predictor("attention", tie_embeddings=False)
     prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
-    params = jax.jit(model.init)(jax.random.key(0), prompts)
-
-    def drawn(strategy):
-        sampling = Sampling(logits=(TopK(1), NoRepeatNGram(1)), strategy=strategy)
-        drew = generate(model, params, prompts, 6, key=jax.random.key(1), sampling=sampling)
-        return np.asarray(drew.tokens)
-
-    np.testing.assert_array_equal(drawn(Speculative(block=2)), drawn(None))
+    drawn_params = nn.unbox(jax.jit(model.init)(jax.random.key(0), prompts))["params"]
+    # Every layer and depth silent but its norms, its stream the token's embedding, a row a token.
+    params = jax.tree_util.tree_map_with_path(
+        lambda path, leaf: leaf if "scale" in jax.tree_util.keystr(path) else jnp.zeros_like(leaf),
+        drawn_params)
+    tokens = jnp.eye(model.vocab_size, model.emb_features)
+    params["embed_tokens"]["embedding"] = tokens
+    params["lm_head"]["kernel"] = jnp.roll(tokens, 1, axis=0).T
+    sampling = Sampling(logits=(TopK(1), NoRepeatNGram(1)))
+    walked = generate(model, {"params": params}, prompts, 6, key=jax.random.key(1), sampling=sampling)
+    # Each token's successor, its row's history holding none of them.
+    np.testing.assert_array_equal(np.asarray(walked.tokens)[:, 3:], prompts[:, -1:] + np.arange(1, 7))
+    speculated = generate(model, {"params": params}, prompts, 6, key=jax.random.key(1),
+                          sampling=dataclasses.replace(sampling, strategy=Speculative(block=2)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens), np.asarray(walked.tokens))
 
 
 def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
