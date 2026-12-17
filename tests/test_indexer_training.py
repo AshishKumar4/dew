@@ -26,8 +26,9 @@ from recorded_runs import assert_as_exact_as_recorded
 from recording import RecordingTracker
 from reference_error import assert_as_exact, declared_seeds
 
-from dew.batch import FROZEN, coordinates
+from dew.batch import FROZEN
 from dew.data.dataset import Loader
+from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.inputs import ModelInputs
 from dew.nn.mla import INDEXER, indexer_kl

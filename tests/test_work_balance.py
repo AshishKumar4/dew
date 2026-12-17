@@ -151,7 +151,7 @@ def test_a_streamed_balance_resumes_a_position_its_own_iterator_saved_before_its
 def laid(row: dict) -> dict:
     """`row` as a laid row of a coordinated batch reads: its documents in its `Coordinates`
     (`text_coordinates`, a row of them), its flat segment ids gone."""
-    from dew.batch import coordinates
+    from dew.layout import coordinates
 
     segments = np.asarray(row["text_segment_ids"])[None]
     positions = np.where(segments > 0, np.arange(segments.shape[1]), 0).astype(np.int32)
@@ -164,7 +164,7 @@ def laid(row: dict) -> dict:
 def test_a_balance_reads_a_laid_rows_documents_as_it_reads_a_flat_rows(read):
     """Rows laid out as a coordinated batch holds them (`text_coordinates`, as a prepared packed read's are
     rebatched) are balanced by the work their documents hold, as the same rows with flat segment ids are
-    (`row_work` through `dew.batch.token_layout`): one order, each row once over whole balance windows, and
+    (`row_work` through `dew.layout.token_layout`): one order, each row once over whole balance windows, and
     a laid read saved part way resumes into the rest of it."""
     flat = rows(40, [(index * 5) % 8 + 1 for index in range(40)])
 
@@ -712,6 +712,58 @@ def test_a_phased_read_restarted_twice_continues_what_each_restarted_phase_train
     with contextlib.closing(train(DataPartition())) as fresh:
         fresh.set_state(fresh.restarted(3, saved))
         assert [sorted(step) for step in indices(fresh, 3)] == whole[1:]
+
+
+def test_a_phase_ending_inside_a_filled_batch_leaves_the_next_its_untrained_rows():
+    """A read of one corpus of 14 rows read once, in two phases, batched by 8 under a two-step balance and a
+    shuffle of its batches, its short batch filled out with repeats of its own rows (`Filled`), ramped from
+    4 records a step, its first phase one step long: over shuffles that deliver the filled batch first, the
+    boundary falls inside it, and the second phase continues past the real rows the first trained alone,
+    so the two train each row once, a repeat training no place (`_drawn_order`, row 17316: its twin of
+    draws counted a repeat's place trained, and the second phase skipped rows no phase had trained)."""
+    from collections import Counter
+
+    from dew.data.dataset import Ramp
+    from dew.data.pipeline import Phases
+    from dew.data.ramp import ramped
+
+    def real(batch) -> list[int]:
+        valid = np.broadcast_to(np.asarray(batch.get(VALID_ROWS, True)), np.shape(batch["index"]))
+        return [index for index, kept in zip(np.asarray(batch["index"]).tolist(), valid.tolist(), strict=True)
+                if kept]
+
+    lengths = np.random.default_rng(13).integers(1, 9, 14)
+    once = Pipeline(Memory(rows(14, lengths)), name="docs").repeat(1)
+    for seed in range(12):
+        written = Pipeline(Phases((once, once), (1, None))).batch(8, drop_remainder=False,
+                                                                balance=WorkBalance(steps=2))
+        data = compile(written.shuffle(seed, window=2), read="indexed", seed=0, loading=READ)
+        train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+        with contextlib.closing(train(DataPartition())) as stream:
+            trained = Counter(index for batch in itertools.islice(stream, 32) for index in real(batch))
+        assert trained == dict.fromkeys(range(14), 1), (seed, trained)
+
+
+def test_a_finite_ramped_balanced_read_restarted_reads_its_reopened_order_whole():
+    """A ramped balanced read of 24 rows read once, restarted at the run's step 2 (`RampedStream.restarted`),
+    8 records in: its read reopens at its first row, so the run delivers every one of its 24 rows once past
+    the records it stood at, in whole steps, and ends there (`RampedStream.order_end`, row 17318: the order's
+    24 were counted from the run's record 0, and its last 8 rows never delivered)."""
+    from dew.data.dataset import Ramp
+    from dew.data.ramp import ramped
+
+    lengths = np.random.default_rng(5).integers(1, 9, 24)
+    data = compile(Memory(rows(24, lengths)).repeat(1).batch(8, balance=WorkBalance(steps=1)),
+                   read="indexed", loading=READ)
+    train = ramped(data, Ramp(start=4, increment=4, samples=8)).train
+    with contextlib.closing(train(DataPartition())) as stream:
+        stream.set_state(stream.restarted(2))
+        batches = list(stream)
+    delivered = [index for batch in batches
+                 for index, real in zip(np.asarray(batch["index"]).tolist(), np.broadcast_to(
+                     np.asarray(batch.get(VALID_ROWS, True)), np.shape(batch["index"])).tolist(), strict=True)
+                 if real]
+    assert sorted(delivered) == list(range(24)), delivered
 
 
 @pytest.mark.parametrize("phased", [False, True], ids=["one order", "phases"])

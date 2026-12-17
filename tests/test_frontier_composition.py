@@ -194,17 +194,14 @@ def test_a_scanned_frontier_steps_every_parameter_by_a_finite_nonzero_gradient()
     deltas = {"/".join(path): bool(np.any(leaf))
               for path, leaf in predicted.items() if path[-1] == "pass_delta"}
     assert deltas and all(deltas.values()), deltas
-    # Each leaf by its name below its layer, each row of a memory's update tables its own (`CrossPassMemory`:
-    # a row the pass that applies its update reads, row 17067). A QSA indexer's weights choose its keys alone,
-    # which no derivative reads, and no loss of the objective's trains them (`IndexerTraining` takes an MLA
-    # indexer or MSA's selection): every other leaf takes one.
-    moved: dict[str, bool] = {}
-    for path, leaf in gradients.items():
-        if "indexer" not in path:
-            name = "/".join(path[1:])
-            moved[name] = moved.get(name, False) or bool(np.any(leaf))
-    unmoved = sorted(name for name, any_moved in moved.items() if not any_moved)
-    infinite = sorted({"/".join(path[1:]) for path, leaf in gradients.items() if not np.isfinite(leaf).all()})
+    # Each leaf by its whole path, each row of a memory's update tables its own (`CrossPassMemory`: a row the
+    # pass that applies its update reads, row 17067), so no leaf of one bank stands for another's of its name
+    # (row 17187: a prelude layer's moved leaf stood for a loop's or a coda's). A QSA indexer's weights choose
+    # its keys alone, which no derivative reads, and no loss of the objective's trains them
+    # (`IndexerTraining` takes an MLA indexer or MSA's selection): every other leaf takes one.
+    unmoved = sorted("/".join(path) for path, leaf in gradients.items()
+                     if "indexer" not in path and not np.any(leaf))
+    infinite = sorted("/".join(path) for path, leaf in gradients.items() if not np.isfinite(leaf).all())
     assert not unmoved and not infinite, f"unmoved {unmoved}, infinite {infinite}"
 
 
@@ -347,10 +344,11 @@ def test_a_frontier_step_lowered_for_gpus_holds_none_of_the_known_cliffs():
 
 def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> list[int]:
     """Each collapsed norm reverse's call in `lowered`'s StableHLO (`rms_norm_backward`'s launch reading each
-    row's `streams` weights), as its typed operands state it: how many arrays of its streams' layout (the
-    rows' streams laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual
-    streams' cotangent its hook adds to its own, another: one the call left to an add outside it reads none
-    beside them."""
+    row's `streams` weights) the step reaches, at each site that reaches it (a function every layer calls,
+    once a call), as its typed operands state it: how many arrays of its streams' layout (the rows' streams
+    laid side by side, its cotangent's own) it reads. Its streams themselves, one; the residual streams'
+    cotangent its hook adds to its own, another: one the call left to an add outside it reads none beside
+    them."""
     from jax.extend.mlir import ir
 
     from dew.nn.kernels.lowered import kernel_call, typed
@@ -359,12 +357,17 @@ def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> lis
     assert module is not None
     found = []
     with module.context:
+        functions = {ir.StringAttr(op.operation.attributes["sym_name"]).value: op.operation
+                     for op in module.body.operations if op.operation.name == "func.func"}
+
         def walk(operation) -> None:
             for region in operation.regions:
                 for block in region.blocks:
                     for inner in block.operations:
                         inner = inner.operation
-                        if inner.name == "stablehlo.custom_call":
+                        if inner.name == "func.call":
+                            walk(functions[ir.FlatSymbolRefAttr(inner.attributes["callee"]).value])
+                        elif inner.name == "stablehlo.custom_call":
                             target = ir.StringAttr(inner.attributes["call_target_name"]).value
                             call = kernel_call(target, inner)
                             operands, results = typed(inner.operands), typed(inner.results)
@@ -374,8 +377,7 @@ def norm_reverses_streams_read(lowered: jax.stages.Lowered, streams: int) -> lis
                                 found.append(sum(shape == laid for shape, _ in operands))
                         walk(inner)
 
-        for op in module.body.operations:
-            walk(op.operation)
+        walk(functions["main"])
     return found
 
 
@@ -387,7 +389,8 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     collapsed norm reverse's call reads that cotangent beside its streams (`norm_reverses_streams_read`),
     none leaving the `[t, streams, width]` add after it (sm103's largest boundary row: an add and convert
     after each read norm's reverse), one norm's as another's; as `jax.jit` traces the step, each reads its
-    streams alone, the add XLA's after it."""
+    streams alone, the add XLA's after it. The two launch as many, site for site: a norm whose reverse the
+    pass left to XLA's operations would launch none."""
     import dew
     from dew.training import MeshSpec
 
@@ -396,7 +399,7 @@ def test_a_frontier_steps_read_norms_reverse_with_their_streams_cotangent_sum_in
     written = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh), streams)
     rewritten = norm_reverses_streams_read(lowered_step(model, "sm100", 4, mesh, jit=dew.jit), streams)
     assert written and set(written) == {1}, written
-    assert rewritten and min(rewritten) >= 2, (rewritten, written)
+    assert len(rewritten) == len(written) and min(rewritten) >= 2, (rewritten, written)
 
 
 def test_a_frontier_step_compiled_for_eight_sm103_gpus_takes_every_route_it_prices():

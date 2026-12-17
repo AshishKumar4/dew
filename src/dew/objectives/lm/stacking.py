@@ -38,7 +38,8 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.typing import PRNGKey, RNGSequences
 
-from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD, TOKEN_LAYOUT_FIELDS, Coordinates, field_coordinates
+from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD
+from dew.layout import TOKEN_LAYOUT_FIELDS, Coordinates, field_coordinates
 from dew.nn.backbones.decoder_stack import StackView
 from dew.nn.continuum import feedforward_levels, with_feedforward_levels
 from dew.nn.protocols import SteppedFeedForward

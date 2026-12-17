@@ -567,7 +567,7 @@ def _registered(context, *, priced: bool) -> None:
 
 
 KERNEL_TUNES = _context(0, priced=False)
-"""How many times this process's kernel picks changed (`dew.nn.kernels.tuning.tune`):
+"""How many times this process's kernel picks changed (`dew.nn.kernels.tuning_run.tune`):
 a context JAX keys its trace and compile caches on, so a program lowered
 after picks change traces again. Made at `import dew`, as JAX makes a user
 context only beside no other JAX call. A count no other process shares, it states

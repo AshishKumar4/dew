@@ -8,12 +8,13 @@ from typing import ClassVar, NamedTuple
 import jax
 import jax.numpy as jnp
 
-from dew.batch import COORDINATES_FIELD, Variables, part, prefix_sum, sows_appended, thaw
+from dew.batch import COORDINATES_FIELD, Variables, part, sows_appended, thaw
 from dew.decision.head import Head, answer_states
 from dew.decision.inputs import DecisionInputs
 from dew.decision.layout import HOWS, ContextReader
 from dew.inputs.condition import BackboneCall, BackboneEncoder, ConditionEncoder
 from dew.inputs.spec import Condition, encode_conditions, token_widths
+from dew.layout import prefix_sum
 from dew.nn.backbones.loop_stopping import never_exiting
 from dew.nn.backbones.looping import LoopPiece, PassCarry
 from dew.nn.cross_attention import ContextEncoder, encode_context

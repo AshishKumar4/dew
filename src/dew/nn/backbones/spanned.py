@@ -24,7 +24,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core.scope import CollectionFilter
 from jax.ad_checkpoint import checkpoint_name
 from jax.custom_derivatives import zero_from_primal
 from jax.dtypes import float0
@@ -35,8 +34,9 @@ from ..attention_residuals import SpanCarry, SpanReads, SpanState, span_reading
 from ..derivatives import Realization, Statement, bind
 from ..programs import holes
 from ..protocols import fixed_remat
-from ..sharding import scanned_run, stored_at, with_stacked_axes, with_unstacked_axes
-from .decoder_block import RematPolicy, Rematted, local_period_remat, scanned_remat
+from ..scoped import applied_in_scope, row_streams
+from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
+from .decoder_block import RematPolicy, Rematted, scanned_remat, span_forward
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -97,11 +97,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     and a plain run's in a pass the loop recomputes (`bank` None, `carry` its stream alone) reading none.
     It returns the stream past the last sub-block, beside the state past it where `carry` holds one, each
     sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Under a rung saying so
-    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint
-    (`decoder_block.local_period_remat`). What the layers sow, each sub-block's, is stacked
-    on the run's iteration axis, as the run's scan stacks it, a box its module made naming that axis none
-    (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters and collections, a box's
-    names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
+    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, by
+    the one program the forward keeping the endpoints alone runs (`decoder_block.span_forward`). What the
+    layers sow is stacked on the run's iteration axis, as the run's scan stacks it, a box its module made
+    naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters
+    and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them
+    (row 16971).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -117,8 +118,7 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     weights = with_unstacked_axes(held["params"], 1)
     others = with_unstacked_axes({name: tree for name, tree in held.items() if name != "params"}, 1)
     count = jax.tree.leaves(weights)[0].shape[0]
-    sowing = _sowing(run)
-    alone, path = run.clone(parent=None), run.path
+    path = run.path
     stream, state = (carry.stream, carry.state) if isinstance(carry, SpanCarry) else (carry, None)
     # A later evaluation's sub-blocks read the stream's fixed sources and the pass's finished offsets at their
     # rows (`reading`); a first pass's and a plain run's read none.
@@ -133,76 +133,115 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     pulled = not _RECOMPUTED.get() and (kept is not None or initial is None)
     policy = jax.checkpoint_policies.save_only_these_names(*kept) if pulled and kept is not None else None
 
-    def sub_block(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, weighing, metadata):
-        # The reads' row weights and what the model's own context holds for its layers (`_cache.ambient`),
-        # operands both, so a sub-block the reverse recomputes after that context closed reads them as it did.
+    def sub_block(apply, index, others_i, rng_i, metadata, weights_i, row_i, opened, finished, fixed,
+                  weighing, read):
+        # A sub-block of what its derivative moves: its weights, its row, the stream it opens at, the finished
+        # offsets, the fixed sources, the rows' weights and the metadata's moving leaves (`read`). The reads'
+        # row weights and what the model's own context holds for its layers (`_cache.ambient`) are operands
+        # both, so a sub-block the reverse recomputes after that context closed reads them as it did.
         row_weights, held = weighing
         reads = (None if reading is None
                  else span_reading(reading, fixed, row_weights, opened, finished, index, row_i))
-        rngs = None if key_i is None else {"dropout": key_i}
-        # Applied over its own row, the run's parameters stored where the run is (`stored_at`), at its
-        # layers (`scanned_run`), as `decoder_stack._updated_in_backward` applies a run's layer.
-        with scanned_remat(), scanned_run(path, first, period), stored_at(*path), _cache.ambient_as(held):
-            out, written = alone.apply({"params": weights_i, **others_i}, opened, train=True, decode=False,
-                                       kv_store=None, per_layer_input=None,
-                                       attention_metadata=metadata_of(metadata), prior_bank=reads, rngs=rngs,
-                                       mutable=sowing)
-        # What it sowed, its parameters, which it writes none of, apart.
-        return out, {name: tree for name, tree in written.items() if name != "params"}
+        given = list(metadata)
+        for place, leaf in zip(moving, read, strict=True):
+            given[place] = leaf
+        # Applied over its own row in the run's own scope (`applied_in_scope`), at its layers (`scanned_run`),
+        # as `decoder_stack._updated_in_backward` applies a run's layer.
+        with scanned_remat(), scanned_run(path, first, period), _cache.ambient_as(held):
+            return apply({"params": weights_i, **others_i}, rng_i, opened, train=True, decode=False,
+                         kv_store=None, per_layer_input=None, attention_metadata=metadata_of(given),
+                         prior_bank=reads)
 
-    layer = (sub_block if policy is None
-             else jax.checkpoint(fixed_remat(sub_block), policy=policy, prevent_cse=False))
+    rngs = row_streams(run, count)
 
-    def differentiated(index, others_i, key_i, metadata):
-        # A sub-block of what its derivative moves: its weights, its row, the stream it opens at, the
-        # finished offsets, the fixed sources, the rows' weights and the metadata's moving leaves.
-        def run_i(weights_i, row_i, opened, finished, fixed, row_weights, read):
-            held = list(metadata)
-            for place, leaf in zip(moving, read, strict=True):
-                held[place] = leaf
-            return layer(weights_i, others_i, key_i, row_i, opened, finished, index, fixed, row_weights, held)
-        return run_i
+    def spanning(apply):
+        row = functools.partial(sub_block, apply)
+        if policy is not None:
+            row = jax.checkpoint(fixed_remat(row), policy=policy, prevent_cse=False)
 
-    def scanned(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata, *, pulled: bool):
-        # Each sub-block's endpoint and sows, a row each, and where `pulled` its pullback.
-        def step(carried, xs):
-            opened, finished = carried
-            index, weights_i, others_i, key_i, row_i = xs
-            run_i = differentiated(index, others_i, key_i, metadata)
-            read = [metadata[place] for place in moving]
-            operands = (weights_i, row_i, opened, finished, fixed, row_weights, read)
-            (out, sown), pull = jax.vjp(run_i, *operands) if pulled else (run_i(*operands), None)
-            if finished is not None:
-                finished = jax.lax.dynamic_update_index_in_dim(
-                    finished, (out - opened).astype(finished.dtype), index, 0)
-            return (out, finished), (out, sown, pull)
+        def scanned(weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, hoisted,
+                    *, pulled: bool):
+            # Each sub-block's endpoint and sows, a row each, by the staged program over what it closes over
+            # (`hoisted`), and where `pulled` its pullback, theirs among its cotangents.
+            def step(carried, xs):
+                opened, finished = carried
+                index, weights_i, others_i, rng_i, row_i = xs
+                run_i = functools.partial(_row_of(program), index, others_i, rng_i, metadata)
+                read = [metadata[place] for place in moving]
+                operands = (weights_i, row_i, opened, finished, fixed, row_weights, read, hoisted)
+                (out, sown), pull = jax.vjp(run_i, *operands) if pulled else (run_i(*operands), None)
+                if finished is not None:
+                    finished = jax.lax.dynamic_update_index_in_dim(
+                        finished, (out - opened).astype(finished.dtype), index, 0)
+                return (out, finished), (out, sown, pull)
 
-        return jax.lax.scan(step, (stream, initial),
-                            (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows))[1]
+            return jax.lax.scan(step, (stream, initial),
+                                (jnp.arange(count, dtype=jnp.int32), weights, others, rngs, rows))[1]
 
-    def value(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata):
-        endpoints, sown, _ = scanned(weights, others, keys, rows, stream, initial, fixed, row_weights,
-                                     metadata, pulled=False)
-        return endpoints, sown
+        def value(*given):
+            endpoints, sown, _ = scanned(*given, pulled=False)
+            return endpoints, sown
 
-    def forward(weights, others, keys, rows, stream, initial, fixed, row_weights, metadata):
-        # The endpoints, the reverse's residual, and the sows, named for a checkpoint over the pass; beside
-        # them, where the run keeps its sub-blocks' residuals, each one's pullback.
-        endpoints, sown, pulls = scanned(weights, others, keys, rows, stream, initial, fixed, row_weights,
-                                         metadata, pulled=pulled)
-        endpoints, sown = checkpoint_name((endpoints, sown), SPANNED_ENDPOINTS)
-        return (endpoints, sown), (endpoints, pulls)
+        def forward(*given):
+            # The endpoints, the reverse's residual, and the sows, named for a checkpoint over the pass;
+            # beside them, where the run keeps its sub-blocks' residuals, each one's pullback.
+            endpoints, sown, pulls = scanned(*given, pulled=pulled)
+            endpoints, sown = checkpoint_name((endpoints, sown), SPANNED_ENDPOINTS)
+            return (endpoints, sown), (endpoints, pulls)
 
-    spanned = bind(Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
-                   Realization(value, forward=forward, nested=False,
-                               pulled=functools.partial(_pulled, differentiated, count, moving)))
-    keys = jax.random.split(run.make_rng("dropout"), count) if run.has_rng("dropout") else None
-    endpoints, sown = spanned(weights, others, keys, rows, stream, initial, fixed,
-                              (read_weights, _cache.ambient()), arrays)
+        operands = (weights, others, rngs, rows, stream, initial, fixed, (read_weights, _cache.ambient()))
+        # The sub-block's program, staged in the forward's context, and the values it closes over that a
+        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule: one keeping
+        # its pullbacks, or where the reverse recomputes it, the one program its forward runs and its reverse
+        # replays (`span_forward`), so the replay recomputes the endpoints the forward kept exactly.
+        program, hoisted = _staged(row, operands, arrays, moving, forward=not pulled)
+        reverse = functools.partial(_pulled, _row_of(program), count, moving)
+        spanned = bind(
+            Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
+            Realization(value, forward=forward, nested=False, pulled=reverse))
+        return spanned(*operands, arrays, list(hoisted))
+
+    endpoints, sown = applied_in_scope(run, spanning)
     for name, tree in with_stacked_axes(sown, 1).items():
         for key, subtree in tree.items():
             run.put_variable(name, key, subtree)
     return endpoints[-1] if state is None else _closed(stream, state, endpoints)
+
+
+def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, ...], *,
+            forward: bool) -> tuple[Callable, list]:
+    """The program of a span's sub-block `row`, staged where the forward calls it (`jax.closure_convert`)
+    over the first of the span's stacked `operands` (its weights, collections, streams and rows; its stream,
+    initial offsets, fixed sources and row weights whole), in the forward's own context: the method
+    interceptors installed around the call and a quantization's hooks (a direct `qwix.quantize_model`'s,
+    installed for the model's call alone), which a reverse run after that call returned no longer meets (row
+    17115's review). In the `forward` of a span whose reverse recomputes it, its layers run outside their
+    checkpoint where their rung says so (`span_forward`), bound into the staged callable, which the reverse
+    replays. The program, and the values it closes over that a derivative moves, which the span's rule takes
+    as operands, their cotangents its own."""
+    weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
+    first = functools.partial(jax.tree.map, lambda leaf: leaf[0])
+    return jax.closure_convert(_in_forward(row) if forward else row, jnp.zeros((), jnp.int32), first(others),
+                               first(rngs), metadata, first(weights), first(rows), stream, initial, fixed,
+                               row_weights, [metadata[place] for place in moving])
+
+
+def _in_forward(row: Callable) -> Callable:
+    """`row` traced as a span's forward (`span_forward`), the phase bound into a callable of its own, which
+    closure conversion keys its staged program on."""
+    def forward(*given):
+        with span_forward():
+            return row(*given)
+    return forward
+
+
+def _row_of(program: Callable) -> Callable:
+    """A staged sub-block program (`_staged`) as one call `(index, others, rng, metadata, weights, row,
+    opened, finished, fixed, row_weights, read, hoisted)`, what it closes over its last operand."""
+    def row(*given):
+        *head, hoisted = given
+        return program(*head, *hoisted)
+    return row
 
 
 def _closed(stream: jax.Array, state: SpanState, endpoints: jax.Array) -> SpanCarry:
@@ -220,14 +259,14 @@ def _opened(stream: jax.Array, endpoints: jax.Array) -> jax.Array:
     return jnp.concatenate([stream[None], endpoints[:-1]], axis=0)
 
 
-def _pulled(differentiated, count: int, moving: tuple[int, ...], saved, operands, cotangent, live) -> tuple:
+def _pulled(replayed, count: int, moving: tuple[int, ...], saved, operands, cotangent, live) -> tuple:
     """`spanned_run`'s reverse over its `count` sub-blocks, each one's derivative its saved pullback, or its
-    `differentiated` sub-block recomputed (the module's docstring), outside its layers' checkpoint where
-    their rung says so (`local_period_remat`): every live operand's cotangent, its leaves in the operands'
-    order. A span reading no finished offsets (`initial` None: a first pass's, a plain run's) passes no
-    cotangent through them."""
+    sub-block recomputed by the program the forward staged and ran (`replayed`, `_row_of`: the module's
+    docstring), what it closes over (`hoisted`) an operand whose cotangent sums over the sub-blocks: every
+    live operand's cotangent, its leaves in the operands' order. A span reading no finished offsets
+    (`initial` None: a first pass's, a plain run's) passes no cotangent through them."""
     endpoints, pulls = saved
-    weights, others, keys, rows, stream, initial, fixed, row_weights, metadata = operands
+    weights, others, rngs, rows, stream, initial, fixed, row_weights, metadata, hoisted = operands
     d_endpoints, d_sown = cotangent
     sdt = stream.dtype
     opened_all = _opened(stream, endpoints)
@@ -241,23 +280,23 @@ def _pulled(differentiated, count: int, moving: tuple[int, ...], saved, operands
         lambda leaf: leaf if _differentiable(leaf) else jnp.zeros((count,), jnp.float32), d_sown)
 
     def back(carried, xs):
-        d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving = carried
-        index, weights_i, others_i, key_i, row_i, opened, d_endpoint, d_sown_i, pull = xs
+        d_out, d_finished, d_initial, d_fixed, d_row_weights, d_moving, d_hoisted = carried
+        index, weights_i, others_i, rng_i, row_i, opened, d_endpoint, d_sown_i, pull = xs
         before = None if slot is None else slot < index
         if pull is None:
             # Its finished offsets, as the forward held them when it read them: the final ones before its
             # own slot, each written by its own sub-block alone, and the initial ones from it.
             finished = None if before is None or final is None else jnp.where(before, final, initial)
-            with local_period_remat():
-                _, pull = jax.vjp(differentiated(index, others_i, key_i, metadata), weights_i, row_i, opened,
-                                  finished, fixed, row_weights, [metadata[place] for place in moving])
+            _, pull = jax.vjp(functools.partial(replayed, index, others_i, rng_i, metadata), weights_i, row_i,
+                              opened, finished, fixed, row_weights, [metadata[place] for place in moving],
+                              hoisted)
         # Its output's cotangent: the next sub-block's input's, its endpoint's (every read past the span) and
         # its slot's of the finished offsets the later sub-blocks read (`(out - opened).astype(...)`).
         own = 0 if d_finished is None else jax.lax.dynamic_index_in_dim(
             d_finished, index, 0, keepdims=False).astype(sdt)
         d_sown_i = jax.tree.map(lambda zero, cotangent: cotangent if zero is None else zero, inert, d_sown_i,
                                 is_leaf=lambda leaf: leaf is None)
-        d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i = pull(
+        d_weights_i, d_row_i, d_opened, d_read, d_fixed_i, d_row_weights_i, d_moving_i, d_hoisted_i = pull(
             (d_out + d_endpoint.astype(sdt) + own, d_sown_i))
         if before is not None:
             d_finished = d_finished + jnp.where(before, d_read, jnp.zeros_like(d_read))
@@ -265,33 +304,32 @@ def _pulled(differentiated, count: int, moving: tuple[int, ...], saved, operands
         carried = (d_opened - own, d_finished, d_initial,
                    jax.tree.map(jnp.add, d_fixed, d_fixed_i),
                    jax.tree.map(jnp.add, d_row_weights, d_row_weights_i),
-                   jax.tree.map(jnp.add, d_moving, d_moving_i))
+                   jax.tree.map(jnp.add, d_moving, d_moving_i),
+                   [held + (each if _differentiable(leaf) else 0)
+                    for held, each, leaf in zip(d_hoisted, d_hoisted_i, hoisted, strict=True)])
         return carried, (d_weights_i, d_row_i)
 
     # Each cotangent the walk carries at zero, none where the span reads no finished offsets.
     zeros = [jax.tree.map(jnp.zeros_like, each) for each in (stream, final, initial, fixed, row_weights)]
-    start = (*zeros, [jnp.zeros_like(metadata[place]) for place in moving])
-    steps = (jnp.arange(count, dtype=jnp.int32), weights, others, keys, rows, opened_all, d_endpoints, d_sown,
+    # What the program closes over, each its own cotangent: an integer's a placeholder (no float0 carried).
+    start = (*zeros, [jnp.zeros_like(metadata[place]) for place in moving],
+             [jnp.zeros_like(leaf) if _differentiable(leaf) else jnp.zeros((), jnp.float32)
+              for leaf in hoisted])
+    steps = (jnp.arange(count, dtype=jnp.int32), weights, others, rngs, rows, opened_all, d_endpoints, d_sown,
              pulls)
-    (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving), (d_weights, d_rows) = jax.lax.scan(
+    (d_stream, _, d_initial, d_fixed, d_row_weights, d_moving, d_hoisted), (d_weights, d_rows) = jax.lax.scan(
         back, start, steps, reverse=True)
     # The metadata's cotangents, the moving leaves' summed over the sub-blocks, every other's zero.
     d_metadata = [zero_from_primal(leaf) for leaf in metadata]
     for place, summed in zip(moving, d_moving, strict=True):
         d_metadata[place] = summed
     # Each operand's cotangent, its leaves in the operands' order, those of the `live` leaves returned.
-    formed = (d_weights, _zeros(others), _zeros(keys), d_rows, d_stream, d_initial, d_fixed,
-              d_row_weights, d_metadata)
+    d_hoisted = [each if _differentiable(leaf) else zero_from_primal(leaf)
+                 for each, leaf in zip(d_hoisted, hoisted, strict=True)]
+    formed = (d_weights, _zeros(others), _zeros(rngs), d_rows, d_stream, d_initial, d_fixed,
+              d_row_weights, d_metadata, d_hoisted)
     leaves = jax.tree.leaves(formed)
     return tuple(leaves[index] for index in live)
-
-
-def _sowing(run: nn.Module) -> CollectionFilter:
-    """The collections a layer applied alone may write (`spanned_run`), as the run's call may write them;
-    none (an empty filter) where it writes none, so the apply returns what it wrote either way."""
-    assert run.scope is not None, "a bound run's"
-    mutable = run.scope.mutable
-    return [] if mutable is False else mutable
 
 
 def _differentiable(leaf) -> bool:

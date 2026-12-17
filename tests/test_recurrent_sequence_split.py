@@ -228,7 +228,7 @@ def test_a_lightning_layer_split_over_the_sequence_and_its_heads_runs_its_rows_a
     """Under a sequence axis of 2 beside a tensor axis of 2, which splits a lightning layer's heads (each
     device its share of the queries', keys', values' and decays' heads, `Heads`), the layer runs packed rows
     as on one device, each shard and head from the memory the earlier shards leave it."""
-    from dew.batch import coordinates
+    from dew.layout import coordinates
     from dew.nn.inputs import AttentionMetadata
 
     valid, segments = SPLIT_ROWS[row]

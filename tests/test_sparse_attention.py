@@ -48,7 +48,7 @@ def pieces(length, batch=2, seed=0, rank=RANK, rope=ROPE):
     return q_nope, q_rot, latent, rot, key_weight, value_weight, scores
 
 SEEDS = {'selection': 8, 'templated selection': 8, 'packed selection': 8, 'sparse layer': 8,
-         'dropped-out adapter': 16,
+         'indexer scores': 8, 'indexer scores, one query': 8, 'dropped-out adapter': 16,
          'act-quantized kv_b_proj': 8, 'weight-quantized kv_b_proj': 8}
 """Check 1's declared seeds for each site of the file, sized by `seeds_for` (on armada)."""
 
@@ -327,8 +327,9 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
     builds, lowered for B300s: their count on two devices whose Auto data axis splits the rows (two of
     them, each argument's) and on two whose tensor axis splits a layer's heads (replicated); and on four of
     Auto data replicas beside an Explicit tensor axis (two rows, replicated) and beside an Explicit fsdp axis
-    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s), each launch's first operand's
-    leading dimension (the rows a device holds) and its map's placement of that operand's batch."""
+    splitting the batch (four rows, `MeshSpec(fsdp=2, explicit=("fsdp",))`'s, then two, which the fsdp axis
+    leaves the data axis none of), each launch's first operand's leading dimension (the rows a device
+    holds) and its map's placement of that operand's batch."""
     from flax import linen as nn
     from jax.sharding import AxisType, Mesh, NamedSharding, PartitionSpec
     from kernel_compile import Expected, compiling_for, lowered_for
@@ -348,7 +349,8 @@ def _launched_on_meshes(fn, args_of, target: str) -> tuple[list[int], list[int],
     rows, batches = [], []
     with nn.logical_axis_rules(DEFAULT_RULES):
         counts = [len(launches(lowered_for(jax.jit(fn), args, "sm103", mesh))) for mesh in (split, heads)]
-        for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp"))):
+        for axis, batch, placed in (("tensor", 2, PartitionSpec()), ("fsdp", 4, PartitionSpec("fsdp")),
+                                    ("fsdp", 2, PartitionSpec("fsdp"))):
             mixed = Mesh(devices, ("data", axis), axis_types=(AxisType.Auto, AxisType.Explicit))
             # Its devices' mesh set whole (`jax.set_mesh`): an Explicit axis's types carry the abstract mesh
             # alone, which names no device to lower for.
@@ -393,11 +395,139 @@ def test_a_b300s_qsa_selection_packs_its_bits_in_a_launch_of_its_own():
     lowered = lowered_for(jax.jit(packed), args, "sm103")
     assert triton_kernels(lowered) == {"packed_bits": 1}, triton_kernels(lowered)
     compiling.xla_compiled(lowered, None)
+    # Its binary read where a program runs the launch in a branch alone (a nested jit's, its zero-cost other
+    # branch the one a weighed inventory takes): XLA compiles every branch.
+    words = jax.eval_shape(packed, *args)
+    branched = lowered_for(jax.jit(lambda take, *operands: jax.lax.cond(
+        take, jax.jit(packed), lambda *_: jnp.zeros(words.shape, words.dtype), *operands)),
+        (jax.ShapeDtypeStruct((), jnp.bool_), *args), "sm103")
+    assert compiling.reads_binaries(branched)
     # One launch a device, each of the mixed meshes' on a device's one batch row.
     # The rows placed as the attention reads its words, the layout's batch axes in its order.
     launched = _launched_on_meshes(packed, selection, TRITON_TARGET)
-    assert launched == ([1, 1], [1, 1], ["data", ("data", "fsdp")]), launched
+    assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
     assert triton_kernels(lowered_for(jax.jit(packed), args, "sm75")) == {}
+
+
+@pytest.mark.parametrize("label", ["indexer scores", "indexer scores, one query"])
+def test_a_gpus_indexer_scores_sum_each_heads_relu_as_the_written_scores_do_interpreted(label):
+    """`indexer_scores`, a GPU's own launch of a lightning indexer's scores (row 17199: XLA wrote a QSA
+    layer's per-head agreements, 8.59 GB of fp32 at 32768 queries, only to sum them), interpreted over
+    blocks it fills in part (100 queries, or a decode step's one in its tile of 16, against 200 keys, 3 heads
+    of 48, a contraction short of its tile of 64): on par with `sum_h relu(q_h . k) * scale` written out
+    (Check 1)."""
+    from dew.nn.kernels.indexer_scores import indexer_scores
+
+    scale, length = 48 ** -0.5, 1 if "one query" in label else 100
+
+    def draw(seed):
+        streams = jax.random.split(jax.random.key(seed), 2)
+        return (jax.random.normal(streams[0], (2, length, 3, 48), jnp.bfloat16),
+                jax.random.normal(streams[1], (2, 200, 48), jnp.bfloat16))
+
+    def written(query, keys):
+        wide = jnp.promote_types(query.dtype, jnp.float32)
+        agreements = jnp.einsum('bshd,btd->bsht', query.astype(wide), keys.astype(wide))
+        return jnp.sum(jnp.maximum(agreements, 0), axis=-2) * scale
+
+    assert_as_exact(lambda query, keys: indexer_scores(query, keys, scale, interpret=True), written, draw,
+                    label, seeds=SEEDS[label])
+
+
+@COMPILES_ON_CPU
+def test_a_single_querys_indexer_scores_read_no_padded_rows():
+    """A decode step's indexer scores, one query of 8 heads of 128 over 1024 windows, two rows (row 17334:
+    the Triton launch read 64 query rows a head, 63 of them masked): its launch's products take 16 rows, an
+    mma.sync tile's, on an A100 and a B200 alike."""
+    from jax.core import ShapedArray
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.sparse_selection import summed_agreements
+
+    args = (jax.ShapeDtypeStruct((2, 1, 8, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((2, 1024, 128), jnp.bfloat16))
+    scored = jax.jit(lambda query, keys: summed_agreements(query, keys, 128 ** -0.5))
+    for target in ("sm80", "sm100"):
+        with generation.assumed(target):
+            traced = jax.make_jaxpr(scored)(*args)
+        rows = {inner.invars[0].aval.shape[0] for eq in programs.equations(traced.jaxpr)
+                if eq.primitive.name == "pallas_call" for inner in programs.equations(eq.params["jaxpr"])
+                if inner.primitive is jax.lax.dot_general_p and isinstance(inner.invars[0].aval, ShapedArray)}
+        assert rows == {16}, (target, rows)
+
+
+@COMPILES_ON_CPU
+def test_a_b300s_qsa_scores_its_windows_in_a_launch_its_agreements_formed_only_for_an_observer():
+    """QSA's selection (`qsa_bits`) of 4096 bf16 queries over 1024 windows, 8 indexer heads of 96 (a
+    contraction its tile pads), on a B300: its scores summed in an `indexer_scores` launch reading its
+    operands unpadded and no `[B, S, H, G]` agreements in its program, under a gradient as without one (its
+    mask integers: its scores' operands' tangents stop before the launch); where its caller opens the
+    selections (`SELECTIONS`), the same launch's scores ranking and the agreements formed beside for the
+    observer; on a T4, XLA's. Its launch alone (`summed_agreements`), one a device on meshes as
+    `packed_bits`' is, on a device's own rows."""
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels.lowered import TRITON_TARGET, kernel_calls, read_operations, triton_kernels, typed
+    from dew.nn.mla import SELECTIONS
+    from dew.nn.qsa import QSA, QSAIndexer, qsa_bits
+    from dew.nn.sparse_selection import summed_agreements
+
+    spec, length = QSA(8, 96, 2048, 4), 4096
+    indexer = QSAIndexer(spec, dtype=jnp.bfloat16)
+
+    def choose(module, x, docs):
+        query, keys = module(x)
+        bits = qsa_bits(spec, query, keys, docs, None, lambda turned, first: turned, module,
+                        kept=x.size * x.dtype.itemsize)
+        return bits.words, query
+
+    def selected(variables, x, docs):
+        return indexer.apply(variables, x, docs, method=choose)[0]
+
+    def sown(variables, x, docs):
+        (words, _), held = indexer.apply(variables, x, docs, method=choose, mutable=[SELECTIONS])
+        return words, held[SELECTIONS]["selection"][0]["agreements"]
+
+    def scored(module, x, docs):
+        words, query = choose(module, x, docs)
+        return jnp.sum(query.astype(jnp.float32)), words
+
+    def trained(variables, x, docs):
+        # The indexer's own query's sum beside its selection: the gradient the query's alone.
+        return jax.grad(lambda held: indexer.apply(held, x, docs, method=scored), has_aux=True)(variables)
+
+    x = jax.ShapeDtypeStruct((1, length, 256), jnp.bfloat16)
+    docs = jax.ShapeDtypeStruct((1, length), jnp.int32)
+    variables = jax.eval_shape(lambda: indexer.init(jax.random.key(0), jnp.zeros(x.shape, x.dtype),
+                                                    jnp.ones(docs.shape, docs.dtype), method=choose))
+    agreements = ((1, length, spec.indexer_n_heads, length // 4), "f32")
+
+    def formed(lowered) -> bool:
+        # Whether any operation of its program produces the heads' agreements.
+        return bool(read_operations(lowered,
+                                    lambda operation: agreements in typed(operation.results) or None))
+
+    for fn in (selected, trained):
+        lowered = lowered_for(jax.jit(fn), (variables, x, docs), "sm103")
+        assert triton_kernels(lowered).get("indexer_scores") == 1, triton_kernels(lowered)
+        assert not formed(lowered)
+        # The launch reads the queries and windows as they are, its tile's lanes past 96 none of theirs.
+        read = [call.signature[0] for call in kernel_calls(lowered) if call.name == "indexer_scores"]
+        assert read == [(((1, length, 8, 96), "bf16"), ((1, length // 4, 96), "bf16"))], read
+    # Observed, its scores still the launch's, which rank alike; the agreements formed for the observer.
+    lowered = lowered_for(jax.jit(sown), (variables, x, docs), "sm103")
+    assert triton_kernels(lowered).get("indexer_scores") == 1 and formed(lowered), triton_kernels(lowered)
+    on_t4 = lowered_for(jax.jit(selected), (variables, x, docs), "sm75")
+    assert "indexer_scores" not in triton_kernels(on_t4)
+
+    def heads(rows):
+        return (jax.ShapeDtypeStruct((rows, length, 8, 96), jnp.bfloat16),
+                jax.ShapeDtypeStruct((rows, length // 4, 96), jnp.bfloat16))
+
+    launched = _launched_on_meshes(lambda query, keys: summed_agreements(query, keys, 0.125), heads,
+                                   TRITON_TARGET)
+    assert launched == ([1, 1], [1, 1, 1], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 
 def test_a_qsa_querys_tail_starts_at_its_documents_last_complete_window_however_documents_lie():
@@ -440,7 +570,7 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
 
     from dew.nn import programs, sparse_selection
     from dew.nn.kernels import generation, selection
-    from dew.nn.kernels.templates import assembled
+    from dew.nn.kernels.templates import assembled, kernel_names
     from dew.nn.sparse_selection import top_k_keys
 
     def chosen(s, k):
@@ -461,8 +591,8 @@ def test_a_top_k_mask_compiles_for_an_h100_without_a_sort_or_a_spill(entries, la
         # One launch a device, each of the mixed meshes' on a device's 512 rows (a batch row's queries).
         launched = _launched_on_meshes(chosen, lambda rows: tuple(
             jax.ShapeDtypeStruct((rows, *each.shape[1:]), each.dtype) for each in (scores, keep)),
-            assembled.MOSAIC_TARGET.decode())
-        assert launched == ([1, 1], [512, 512], ["data", ("data", "fsdp")]), launched
+            kernel_names.MOSAIC_TARGET.decode())
+        assert launched == ([1, 1], [512, 512, 512], ["data", ("data", "fsdp"), "fsdp"]), launched
 
 
 @pytest.mark.mesh(devices=4)

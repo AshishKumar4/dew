@@ -35,7 +35,7 @@ from ssd_support import (
     mamba2_site,
 )
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.mixers.mamba2 import chunk_ssd
 
@@ -447,7 +447,7 @@ spread 0.45 on an Intel A10 over 1280 seeds, past the 0.4 check 1's tail test re
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_read_its_state_and_history_as_their_own_rows_do(layout):
-    """The Mamba-2 layer over forks (`dew.batch.Forks`) gives each document's tokens, and the gradients
+    """The Mamba-2 layer over forks (`dew.layout.Forks`) gives each document's tokens, and the gradients
     through them, what its own row of its ancestors and itself gives (check 1; `forks_support`), a document
     of one token through the chunked scan."""
     hidden = mamba2_layer_draw(0)["hidden"]

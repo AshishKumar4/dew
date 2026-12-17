@@ -26,16 +26,18 @@ def bounded_validation(args) -> dict:
 
 
 def survived_validation(args) -> dict:
-    """The step this rank's fit ends at, its first two evaluations each failing on rank 1 alone in work the
-    rank does on its own: its rows' token count (`evaluation._counted_tokens`), then the weights it brings to
-    its devices (`Evaluator.averaged`): every rank agrees each failure and trains past it
-    (`Evaluator.midway`), none waiting on a peer that left."""
+    """The step this rank's fit ends at, its first four evaluations each failing on rank 1 alone in work the
+    rank does on its own: its rows' token count (`evaluation._counted_tokens`), the weights it brings to its
+    devices (`Evaluator.averaged`), before the evaluation's first collective, its peer inside it, and past its
+    last, as a score the rank finishes on its host: every rank agrees each outcome and trains past it
+    (`Evaluator.survived`, `dew._coordination.agreed_outcome`), none waiting on a peer that left, to a fifth
+    update past them; and the steps whose failure it went on past (`survivals`)."""
     import jax
 
-    from dew.data.dataset import Loading
     from dew.training import evaluation
 
     counted, averaged, failed = evaluation._counted_tokens, evaluation.Evaluator.averaged, []
+    scored = evaluation.Evaluator.evaluation
 
     def failing(objective, held, tokens):
         if jax.process_index() == 1 and not failed:
@@ -49,10 +51,35 @@ def survived_validation(args) -> dict:
             raise RuntimeError("an average this rank cannot bring to its devices")
         return averaged(self, state, shardings)
 
+    def evaluated(self, *args, **options):
+        failing_here = jax.process_index() == 1
+        if failing_here and failed == ["counted", "averaged"]:
+            failed.append("begun")
+            raise RuntimeError("an evaluation this rank cannot begin")
+        made = scored(self, *args, **options)
+        if failing_here and failed == ["counted", "averaged", "begun"]:
+            failed.append("finished")
+            raise RuntimeError("a score this rank cannot finish on its host")
+        return made
+
     evaluation._counted_tokens, evaluation.Evaluator.averaged = failing, unplaced
-    trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
-    data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
-    return {"step": int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)}
+    evaluation.Evaluator.evaluation = evaluated
+    agreed = survivals()
+    return {"step": scored_fit(args, steps=5), "survived": agreed}
+
+
+def survivals() -> list[int]:
+    """The steps whose evaluation's failure this rank went on past (`Evaluator._survived`), as it goes on."""
+    from dew.training import evaluation
+
+    survived, agreed = evaluation.Evaluator._survived, []
+
+    def noted(self, failure, run, step, phase):
+        agreed.append(int(step))
+        return survived(self, failure, run, step, phase)
+
+    evaluation.Evaluator._survived = noted
+    return agreed
 
 
 def evicted_validation(args) -> dict:
@@ -75,7 +102,15 @@ def evicted_validation(args) -> dict:
         return held
 
     evaluation.fetched = unfetched
-    return {"step": hosted_fit(args)}
+    agreed = survivals()
+    if jax.process_index() != 1:
+        return {"step": hosted_fit(args), "survived": agreed}
+    # Rank 1's fit runs inside a handler of its caller's own failure, which its run takes for none of its own
+    # (`Trainer.fit`'s close): every rank trains and closes alike.
+    try:
+        raise LookupError("a failure this rank's caller is handling")
+    except LookupError:
+        return {"step": hosted_fit(args), "survived": agreed}
 
 
 def hosted_fit(args) -> int:
@@ -124,45 +159,39 @@ def finishing(failure: BaseException, *, before: bool = False) -> None:
     evaluation.Evaluator.evaluation = finished
 
 
-def scored_fit(args) -> int:
-    """The step a fit scoring every step ends at."""
+def scored_fit(args, steps: int = 3) -> int:
+    """The step a fit of `steps` steps scoring every step ends at."""
     from dew.data.dataset import Loading
 
     trainer = token_trainer(args.name, args.out.parent, fsdp=1, seq_len=args.seq_len, checkpoints=None)
     data = token_data(args, packed=False, loading=Loading(workers=0, threads=1, read_buffer=1))
-    return int(trainer.fit(data, steps=3, eval_every=1, log_every=1).step)
+    return int(trainer.fit(data, steps=steps, eval_every=1, log_every=1).step)
 
 
-def finished_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone past its last
-    collective (`finishing`): every rank agrees the evaluation's outcome before any goes on
-    (`Evaluator.survived`) and trains past it, none training while its peer says the failure."""
-    finishing(RuntimeError("a score this rank cannot finish on its host"))
-    return {"step": scored_fit(args)}
-
-
-def begun_validation(args) -> dict:
-    """The step this rank's fit ends at, its first evaluation failing on rank 1 alone before its first
-    collective (`finishing`), its peer inside it: every rank agrees the outcome and trains past it."""
-    finishing(RuntimeError("an evaluation this rank cannot begin"), before=True)
-    return {"step": scored_fit(args)}
+UNPLACED = "live weights this rank cannot put back on its devices"
+"""The failure rank 1's rollback raises (`unrestoring`), which a note on the failure a fit stops on names."""
 
 
 def stopped(fit: Callable[[], int]) -> dict:
-    """What stopped this rank's `fit`, by its type; None where it trained to its end."""
+    """What stopped this rank's `fit`, by its type, and whether a note on it names the rollback's injected
+    failure (`UNPLACED`, a cleanup's failure on top of it); None where it trained to its end."""
     try:
         fit()
     except (Exception, KeyboardInterrupt) as stop:  # the stop itself is the report
-        return {"stopped": type(stop).__name__}
-    return {"stopped": None}
+        notes = getattr(stop, "__notes__", ())
+        return {"stopped": type(stop).__name__, "noted": any(UNPLACED in note for note in notes)}
+    return {"stopped": None, "noted": False}
 
 
 def interrupted_validation(args) -> dict:
-    """What stopped this rank's fit, its first evaluation interrupted on rank 1 alone past its last
-    collective (`finishing`): an interrupt is fatal, so every rank stops there, rank 1 on its interrupt and
-    its peer on the failure it names."""
+    """What stopped this rank's fit, keeping its average in the host's memory, its first evaluation
+    interrupted on rank 1 alone past its last collective (`finishing`), and its live weights then put back on
+    no device of that rank (`unrestoring`): an interrupt is fatal, so every rank stops there, rank 1 on its
+    interrupt, the rollback's failure noted on it, and its peer on the failure it names
+    (`Evaluator.rejoined`)."""
     finishing(KeyboardInterrupt())
-    return stopped(lambda: scored_fit(args))
+    unrestoring()
+    return stopped(lambda: hosted_fit(args))
 
 
 def interrupted_early_validation(args) -> dict:
@@ -176,7 +205,25 @@ def unrestored_validation(args) -> dict:
     """What stopped this rank's fit, keeping its average in the host's memory, rank 1 alone failing to put
     its live weights back on its devices after its first evaluation (`Evaluator.restored`): every rank
     agrees the weights are back before any trains on, so every rank stops there, rank 1 on its failure and
-    its peer on the failure it names, none training into a step its peer left."""
+    its peer on the failure it names, none training into a step its peer left; rank 1's fit called inside a
+    handler of its caller's own failure, which no cleanup takes for the evaluation's (row 17321)."""
+    import jax
+
+    unrestoring()
+
+    def fit() -> int:
+        if jax.process_index() != 1:
+            return hosted_fit(args)
+        try:
+            raise LookupError("a failure this rank's caller is handling")
+        except LookupError:
+            return hosted_fit(args)
+
+    return stopped(fit)
+
+
+def unrestoring() -> None:
+    """Rank 1's first evaluation puts its live weights back on none of its devices (`Evaluator.restored`)."""
     import jax
 
     from dew.training import evaluation
@@ -186,16 +233,14 @@ def unrestored_validation(args) -> dict:
     def unplaced(self, state, shardings, hosted):
         if jax.process_index() == 1 and hosted and not failed:
             failed.append("restored")
-            raise RuntimeError("live weights this rank cannot put back on its devices")
+            raise RuntimeError(UNPLACED)
         return restored(self, state, shardings, hosted)
 
     evaluation.Evaluator.restored = unplaced
-    return stopped(lambda: hosted_fit(args))
 
 
 MODES = {"bounded_validation": bounded_validation, "survived_validation": survived_validation,
-         "evicted_validation": evicted_validation, "finished_validation": finished_validation,
-         "begun_validation": begun_validation, "interrupted_validation": interrupted_validation,
+         "evicted_validation": evicted_validation, "interrupted_validation": interrupted_validation,
          "interrupted_early_validation": interrupted_early_validation,
          "unrestored_validation": unrestored_validation}
 

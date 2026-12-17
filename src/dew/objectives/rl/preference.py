@@ -6,7 +6,7 @@ as negated per-token cross entropies, summed over each half's completion tokens,
 through `preference_logsigmoid_terms`, averaged over pairs. The reference is the objective's own
 frozen tree, `step.ema` at unit decay, so the run carries no second model.
 Batches hold windows of packed pairs (`dew.data.preferences`): each pair one document, its halves'
-shared prompt once with each half's rest continuing it (`dew.batch.Forks`), so a prompt is computed once
+shared prompt once with each half's rest continuing it (`dew.layout.Forks`), so a prompt is computed once
 for both halves and several pairs fill a window; each pair's halves are summed apart (`PAIRS_KEY`,
 `HALVES_KEY`), so shuffling or packing never fuses two pairs.
 """
@@ -19,15 +19,7 @@ import jax
 import jax.numpy as jnp
 
 from dew.artifacts import TokenScores
-from dew.batch import (
-    COORDINATES_FIELD,
-    VALID_ROWS,
-    Coordinates,
-    Forks,
-    Variables,
-    coordinates,
-    loop_passes_given,
-)
+from dew.batch import COORDINATES_FIELD, VALID_ROWS, Variables, loop_passes_given
 from dew.data.preferences import (
     DOCUMENTS_KEY,
     HALVES_KEY,
@@ -40,6 +32,7 @@ from dew.data.preferences import (
     window_shape,
 )
 from dew.inputs import Field, InputSpec
+from dew.layout import Coordinates, Forks, coordinates
 from dew.nn.inspection import watched_positions
 from dew.objectives.base import Aux, EMASpec, Objective, Pooled
 from dew.objectives.routing import ExpertBalance

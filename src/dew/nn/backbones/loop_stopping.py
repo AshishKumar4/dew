@@ -27,7 +27,7 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict
 from jax.sharding import NamedSharding
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 
 from ..pass_rules import MemoryBank
 from ..precision import at_least_fp32, softplus
@@ -356,7 +356,7 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
 
 
 def _coordinates(node) -> bool:
-    """Whether `node` is a call's token coordinates (`dew.batch.Coordinates`), whose arrays are its rows'
+    """Whether `node` is a call's token coordinates (`dew.layout.Coordinates`), whose arrays are its rows'
     own (its tokens' fields `[B, S]`, its documents' `firsts` and forks' parents `[B, D]`, each numbered
     within its row) but for positions every row shares (`[S]`, `Coordinates.places`): `compacted` gathers
     them by row (`_coordinates_of_rows`)."""
