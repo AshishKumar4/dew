@@ -305,13 +305,13 @@ def _top_k_tiled(keys, *, top_k: int) -> jax.Array:
         threshold = row.full(width, least, jnp.int32)
         calls = 0
         for decision in _decisions(32):
-            sums = None
+            sums: tuple = ()
             for at in every:
                 # Each call's counts exchanged at a parity of its own: the next call's writes wait on its
                 # barrier, past every warp's read of this one's.
                 parity = dataclasses.replace(decision, parity=calls % 2)
                 found = row.counted(tiles.load(at), threshold, parity)
-                sums = found if sums is None else tuple(map(operator.add, sums, found))
+                sums = tuple(map(operator.add, sums, found)) if sums else found
                 calls += 1
             taken = sum(jnp.where(each >= top_k, 1, 0) for each in sums)
             threshold = threshold ^ row.full(width, jnp.left_shift(taken, decision.shift), jnp.int32)

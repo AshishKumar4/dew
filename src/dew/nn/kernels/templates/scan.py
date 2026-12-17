@@ -239,9 +239,8 @@ def _counts(held: fa.FragmentedArray, base: fa.FragmentedArray, exchanged,
         total = memref.load(exchanged, native.indexed(decision.parity, slot, 0))
         for other in range(1, THREADS // WARP):
             total = arith.addi(total, memref.load(exchanged, native.indexed(decision.parity, slot, other)))
-        for half in range(2):
-            if 2 * slot + half + 1 <= candidates:
-                reached.append(arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF)))
+        reached.extend(arith.andi(arith.shrui(total, native.i32(16 * half)), native.i32(0xFFFF))
+                       for half in range(2) if 2 * slot + half + 1 <= candidates)
     return reached
 
 
