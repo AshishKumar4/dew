@@ -52,12 +52,16 @@ def log_probs(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
 
 def probabilities(logits: jax.Array, where: jax.Array | None = None) -> jax.Array:
     """The probabilities over the last axis (`jax.nn.softmax`). Their derivative is softmax's,
-    `p (dz - sum p dz)`, but at the most probable class, which takes the other classes' derivative
-    summed, negated, so a row's derivative sums to zero: softmax's own subtracts two near-equal terms
-    there once its probability nears one, keeping only their rounding (as a label's `p - 1` does,
-    arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its reverse mode's first order
-    (`softmax_tangent`), its forward mode and every higher order JAX's of the softmax."""
-    return _probabilities(widened(logits, where))
+    `p (dz - sum p dz)`, PyTorch's softmax backward; under the accurate forms, at the most probable class
+    the other classes' derivative summed, negated, so a row's derivative sums to zero: softmax's own
+    subtracts two near-equal terms there once its probability nears one, keeping only their rounding (as a
+    label's `p - 1` does, arXiv:2610.31642, eq. 4), while the others' sum keeps their precision: its
+    reverse mode's first order (`softmax_tangent`), its forward mode and every higher order JAX's of the
+    softmax."""
+    from dew.nn.kernels.generation import numerics
+
+    # The reverse its forward's forms take, whenever its pullback runs (`softmax_tangent`'s `accurate`).
+    return _probabilities[numerics().forms == "accurate"](widened(logits, where))
 
 
 def _softmax(logits: jax.Array) -> jax.Array:
@@ -65,24 +69,36 @@ def _softmax(logits: jax.Array) -> jax.Array:
     return jax.nn.softmax(logits, axis=-1)
 
 
-def softmax_tangent(probability: jax.Array, d_logits: jax.Array) -> jax.Array:
-    """A softmax's tangent over the last axis at its `probability` along `d_logits`: `p (dz - sum p dz)`
-    taken from each entry's difference to the most probable class's (the pivot), so a constant direction,
-    whatever the probabilities' rounded sum, maps to zero exactly, and the pivot's entry the others' summed
-    and negated, so a row's derivative sums to zero (`probabilities`): the one statement of it, every softmax
-    of Dew's differentiated by it at its first order (`tangent_at_logits`). The map is `diag(p) - p p^T`,
-    symmetric, so reverse mode runs this same expression on the cotangent (`generation.linear_map`),
-    PyTorch's softmax backward, no division among it; a constant cotangent pulls back to zero as a constant
-    direction maps there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent
-    near float32's end a gradient of 2^79), each entry centered on its own value at its own scale
-    (`_softmax_moved`). The direction is typed as the probabilities vary and placed, so its cotangent is
-    summed back to its own (a replicated direction beside split probabilities took a
-    split cotangent)."""
+def softmax_tangent(probability: jax.Array, d_logits: jax.Array, *,
+                    accurate: bool | None = None) -> jax.Array:
+    """A softmax's tangent over the last axis at its `probability` along `d_logits`, `p (dz - sum p dz)`
+    (`probabilities`): the one statement of it, every softmax of Dew's differentiated by it at its first
+    order (`tangent_at_logits`). The map is `diag(p) - p p^T`, symmetric, so reverse mode runs this same
+    expression on the cotangent (`generation.linear_map`): under the default forms as written, PyTorch's
+    softmax backward, a product, a sum and a difference an entry (`_softmax_direct`; row 16500: every
+    router's backward took the accurate form's exact arithmetic); under the accurate forms each entry from
+    its difference to the most probable class's (the pivot), so a constant direction, whatever the
+    probabilities' rounded sum, maps to zero exactly, and the pivot's entry the others' summed and negated,
+    so a row's derivative sums to zero; a constant cotangent pulls back to zero as a constant direction maps
+    there (centering on `sum p dz` gave `[0, -17]`'s constant cotangent near float32's end a gradient of
+    2^79), each entry centered on its own value at its own scale (`_softmax_moved`). The direction is typed
+    as the probabilities vary and placed, so its cotangent is summed back to its own (a replicated direction
+    beside split probabilities took a split cotangent). `accurate` the forms the map takes, the run's in
+    effect where None; a pullback's those its primal ran under (`probabilities`)."""
     from dew.nn import sharding
-    from dew.nn.kernels.generation import linear_map
+    from dew.nn.kernels.generation import linear_map, numerics
 
     moving = sharding.placed_like(sharding.varying_like(d_logits, probability), probability)
-    return linear_map(_softmax_moved, _softmax_moved, probability, moving)
+    accurate = numerics().forms == "accurate" if accurate is None else accurate
+    moved = _softmax_moved if accurate else _softmax_direct
+    return linear_map(moved, moved, probability, moving)
+
+
+def _softmax_direct(probability: jax.Array, moving: jax.Array) -> jax.Array:
+    """`softmax_tangent`'s map of `moving` at `probability` under the default forms, its own transpose:
+    PyTorch's softmax backward, `p (m - sum p m)` (`_softmax_backward_data`), in the probabilities'
+    precision, at least float32 (`widened`)."""
+    return probability * (moving - jnp.sum(probability * moving, axis=-1, keepdims=True))
 
 
 def tangent_at_logits(logits: jax.Array, probability: jax.Array, d_logits: jax.Array) -> jax.Array:
@@ -264,17 +280,22 @@ def _softmax_forward(logits: jax.Array) -> tuple[jax.Array, jax.Array]:
     return probability, probability
 
 
-def _softmax_pulled(probability: jax.Array, operands, cotangent: jax.Array, live: tuple[int, ...]) -> tuple:
+def _softmax_pulled(probability: jax.Array, operands, cotangent: jax.Array, live: tuple[int, ...], *,
+                    accurate: bool) -> tuple:
     """`_probabilities`' first-order reverse: the softmax's map, its own transpose, on the cotangent
-    (`softmax_tangent`)."""
+    (`softmax_tangent`), at the forms its primal was bound under (`accurate`)."""
     del operands
-    return tuple(softmax_tangent(probability, cotangent) for _ in live)
+    return tuple(softmax_tangent(probability, cotangent, accurate=accurate) for _ in live)
 
 
-_probabilities = bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_softmax),
-                      Realization(_softmax, forward=_softmax_forward, pulled=_softmax_pulled))
-"""The softmax, its first-order reverse `softmax_tangent`'s (`probabilities`), its forward mode and every
-higher order JAX's of the softmax (`derivatives.bind`'s stated reverse)."""
+_probabilities = {accurate: bind(Statement("test_the_categorical_losses_hold_every_order", meaning=_softmax),
+                                 Realization(_softmax, forward=_softmax_forward,
+                                             pulled=functools.partial(_softmax_pulled, accurate=accurate)))
+                  for accurate in (False, True)}
+"""The softmax, its first-order reverse `softmax_tangent`'s at the default forms (False) and the accurate
+ones (True), which `probabilities` chooses as its primal runs, so a pullback applied under other forms
+takes its primal's (`probabilities`), its forward mode and every higher order JAX's of the softmax
+(`derivatives.bind`'s stated reverse)."""
 
 
 def cross_entropy(logits: jax.Array, labels: jax.Array, where: jax.Array | None = None) -> jax.Array:
@@ -519,15 +540,26 @@ def group_divergence(logits: jax.Array, groups: jax.Array, classes: jax.Array,
     group's divergence is the mean of each member's KL divergence from the members' mean answer, zero
     exactly where they agree, at most the log of the member count, computed in at least float32 and
     finite at any finite logits. A shared class of no probability adds no term, in value or gradient;
-    the gradient is autodiff's, through the probabilities' own derivative, which a confident member
-    keeps. A member in no group, or with no class that maps, has share zero and takes no part."""
+    the gradient is autodiff's, through the row's partition (`partition`), whose maximum's reverse sums
+    the other classes' derivative onto a confident member's most probable class, as a softmax written out
+    does (its logarithmic cotangents over a confident member took 1.65 times that error through PyTorch's
+    softmax backward, the default forms' `probabilities`, row 16500); under the accurate forms through
+    `probabilities`' exact derivative. A member in no group, or with no class that maps, has share zero
+    and takes no part."""
+    from dew.nn.kernels.generation import numerics
+
     width, count = logits.shape[-1], logits.shape[-2]
     held = jnp.ones(logits.shape, bool) if where is None else jnp.broadcast_to(where, logits.shape)
     mapped = held & (classes >= 0)
     # A member of no mapped class normalizes over nothing: it reads zeros instead, which its answer then
     # takes no part of, so neither its value nor its gradient is NaN.
     any_mapped = jnp.any(mapped, axis=-1, keepdims=True)
-    member_probabilities = probabilities(jnp.where(any_mapped, logits, 0.0), mapped | ~any_mapped)
+    shown = jnp.where(any_mapped, logits, 0.0)
+    if numerics().forms == "accurate":
+        member_probabilities = probabilities(shown, mapped | ~any_mapped)
+    else:
+        _, mass, shifted = partition(widened(shown, mapped | ~any_mapped))
+        member_probabilities = shifted / mass[..., None]
     slots = jnp.where(mapped, classes, width)
 
     def summed(row_probabilities, row_slots):

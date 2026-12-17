@@ -750,11 +750,68 @@ def test_the_delivered_batches_resume_a_position_whose_batches_gained_a_field_as
     from dew.data.balance import _WholeBatches
 
     delivered = _WholeBatches(Growing(pygrain.MapDataset.source(
-        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2)
+        [[{"index": index}, {"index": index}] for index in range(6)]).to_iter_dataset()), 2, owned=False)
     read, again = delivered.__iter__(), delivered.__iter__()
     next(read)
     again.set_state(read.get_state())
     assert next(again) == next(read)
+
+
+class BufferingRead(pygrain.DatasetIterator):
+    """Its parent's batches as they come, its position naming where it stands in a buffer once it has read
+    one, the fields Grain's flat map writes, as a Grain stage of a chain's own may (`Pipeline.grain`)."""
+
+    def __init__(self, parent: pygrain.DatasetIterator):
+        super().__init__(parent)
+        self._held, self._read = parent, 0
+
+    def __next__(self):
+        value = next(self._held)
+        self._read += 1
+        return value
+
+    def get_state(self):
+        return {"parent": self._held.get_state(), **({"next_index_in_buffer": 2} if self._read else {})}
+
+    def set_state(self, state):
+        self._held.set_state(state["parent"])
+        self._read = 1 if "next_index_in_buffer" in state else 0
+
+
+class Buffering(pygrain.IterDataset):
+    """Its parent read through `BufferingRead`."""
+
+    def __init__(self, parent: pygrain.IterDataset):
+        super().__init__(parent)
+        self._held = parent
+
+    def __iter__(self):
+        return BufferingRead(self._held.__iter__())
+
+
+@pytest.mark.parametrize("saved", ["enveloped", "buffered"])
+def test_the_delivered_batches_refuse_an_untagged_flat_maps_position_over_a_chains_own_grain_stage(saved):
+    """An untagged position at the delivered batches (`dew.data.balance._WholeBatches`) holding a flat map's
+    fields, over batches a Grain stage of the chain's own reads (`Pipeline.grain`, the boundary owning none
+    of their fields): the envelope a read that batched their rows again published, over batches whose own
+    position gained a field once they had read one, or the batches' own, whose stage writes a flat map's
+    fields once it has read. Nothing either holds tells it from the other, so each is refused as a position
+    this Dew cannot read (`ValueError`), never moved on a guess, nor taken for another plan's (`PlanChanged`),
+    which a relaxed resume would start the data again past (row 17497: each was told apart by its fields,
+    and one taken for the other)."""
+    from dew.data.balance import _WholeBatches
+    from dew.data.plan import PlanChanged
+
+    source = pygrain.MapDataset.source([[{"index": index}, {"index": index}] for index in range(6)])
+    delivered = _WholeBatches((Growing if saved == "enveloped" else Buffering)(source.to_iter_dataset()), 2,
+                              owned=False)
+    read = delivered.__iter__()
+    next(read)
+    batches = read.get_state()["parent"]
+    state = {"parent": batches, "next_index_in_buffer": 2} if saved == "enveloped" else batches
+    with pytest.raises(ValueError) as refused:
+        delivered.__iter__().set_state(state)
+    assert not isinstance(refused.value, PlanChanged)
 
 
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])

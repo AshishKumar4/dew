@@ -1933,6 +1933,81 @@ def test_a_gated_sites_narrowed_read_runs_on_each_devices_rows():
     assert made == written and written[0].sharding.spec == P("data", "sequence", None), (made, written)
 
 
+@pytest.mark.parametrize("captured", ["per-example channel scale", "per-token scale", "merged positions",
+                                      "one value laid two ways", "literal scale",
+                                      "read and permuted past its rows", "read and permuted across its rows"])
+def test_a_narrowed_reads_captured_side_layout_runs_on_each_devices_rows(captured):
+    """A bf16 narrowed read on four H100s, its batch split by an Explicit data axis and its 512 positions by
+    an Explicit sequence one (as many as its streams' columns), whose side the program lays onto the read's
+    `[B, S, 4, 512]` from a value its region captures (`fusion.CAPTURED`): a per-example channel scale
+    `[B, 512]` broadcast along (0, 3), a per-token scale `[B, S]` along (0, 1), alike in shape, rows merged
+    with the streams' columns (`[B, S * 4 * 512]`), or one `[2, 512]` value of two streams laid both as a
+    per-token scale and as a per-stream one (along (2, 3)). Its map places each operand as every one of its
+    layouts' own dimensions does (`shards.placement`): the per-token one split as the rows, the others'
+    layouts (a split use beside a whole one among them) kept outside it, their rows-led results split; a
+    literal's broadcast read whole by its value. A `[B, S, 4, 512]` side read as it is and through a reshape
+    permuting it is split as the rows on the read's own map (row 17514): the reshape laid in it where it
+    moves only the dimensions past the rows, which a device replays on its own, kept outside (its result the
+    map's too, split) where it moves a row. The read runs on each device's rows, typed as written."""
+    from jax.extend.core import jaxpr_as_fun
+    from jax.sharding import NamedSharding
+
+    from dew.algebra import forms
+    from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.programs import equations, shape_of
+    from dew.training import MeshSpec
+
+    hc = 2 if captured == "one value laid two ways" else 4
+    width, depth, length, bf16 = 512, 256, 512, jnp.bfloat16
+    streams = (2, length, hc, width)
+    mesh = MeshSpec(sequence=2, explicit=("data", "sequence")).build(jax.devices()[:4])
+    laid = {"per-example channel scale": ((2, width), P("data"), (0, 3)),
+            "per-token scale": ((2, length), P("data", "sequence"), (0, 1)),
+            "merged positions": ((2, length * hc * width), P("data", "sequence"), None),
+            "one value laid two ways": ((2, width), P(), ((0, 1), (2, 3))),
+            "literal scale": ((2, width), P(), ()),
+            "read and permuted past its rows": (streams, P("data", "sequence"), (0, 1, 3, 2)),
+            "read and permuted across its rows": (streams, P("data", "sequence"), (0, 2, 1, 3))}
+    shape, spec, dims = laid[captured]
+
+    def read(rows, matrix, value):
+        up = jax.lax.dot_general(rows, matrix, (((2,), (0,)), ((), ())), preferred_element_type=jnp.float32)
+        read = jax.nn.sigmoid(up.astype(bf16)).reshape(streams)
+        if dims == ():
+            return jnp.mean(read * jax.lax.broadcast_in_dim(bf16(2.0), streams, ()), axis=-2)
+        if captured.startswith("read and permuted"):
+            return jnp.mean(read * value * jax.lax.reshape(value, streams, dimensions=dims), axis=-2)
+        for each in [None] if dims is None else [dims] if isinstance(dims[0], int) else dims:
+            side = value.reshape(streams) if each is None else jax.lax.broadcast_in_dim(value, streams, each)
+            read = read * side
+        return jnp.mean(read, axis=-2)
+
+    with jax.set_mesh(mesh), generation.assumed("sm90"):
+        placed = (((2, length, depth), P("data", "sequence")), ((depth, hc * width), P()), (shape, spec))
+        shapes = tuple(jax.ShapeDtypeStruct(each, bf16, sharding=NamedSharding(mesh, split))
+                       for each, split in placed)
+        closed = jax.make_jaxpr(read)(*shapes)
+        with generation.chosen(grouped_matmul="mosaic"), tuning.seen() as seen:
+            program = algebra.rewritten_program(closed)
+        jax.eval_shape(jaxpr_as_fun(program), *shapes)  # It traces as written.
+    assert any(equation.primitive.name == "shard_map" for equation in equations(program.jaxpr))
+    assert any(isinstance(each.op, grouped_matmul.MosaicGmm) and any(
+        getattr(form, "narrowed", 0) for form in
+        getattr(each.arguments.arguments.get("hooks"), "out_forms", None) or ()) for each in seen), seen
+    made, written = ([forms.aval(var) for var in each.jaxpr.outvars] for each in (program, closed))
+    assert made == written, (made, written)
+    if captured.startswith("read and permuted"):
+        # The read's own map (the narrowed launch's: its result the read's) takes the side read as it is, and
+        # the reshape's result where it moves a row, each split as the rows.
+        maps = [equation for equation in equations(program.jaxpr) if equation.primitive.name == "shard_map"
+                and any(shape_of(var) == (2, length, width) for var in equation.outvars)]
+        sided = [tuple(spec) for equation in maps
+                 for var, spec in zip(equation.invars, equation.params["in_specs"], strict=True)
+                 if shape_of(var) == streams]
+        assert len(maps) == 1 and len(sided) == (1 if captured.endswith("past its rows") else 2), sided
+        assert all(spec[:2] == ("data", "sequence") for spec in sided), sided
+
+
 @lowers("sm90")
 def test_a_gated_sites_narrowed_read_is_xlas_where_its_call_names_xlas_epilogue():
     """Row 16905: a bf16 gated site's read on an H100 under the pass (four streams of 512 read through a rank

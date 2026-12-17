@@ -392,7 +392,7 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
     row_start, first, stored, column, *ladder = place
     # A transposed share's rows stored whole by one copy, or, a share of its tile's rows alone (a grouped
     # tile's, from mid-tile), by its threads (`gathered.transposed_share`).
-    partial = transposed and not (_static(first, 0) and _static(stored, smem.shape[-1]))
+    partial = transposed and not stored_whole(first, stored, smem.shape[-1])
     if isinstance(ref, Scattered):
         if registers is not None:
             raise ValueError("a scattered output's rows land through a table no copy through registers takes")
@@ -443,9 +443,10 @@ def staged(smem, value: jax.Array, ref, place: tuple, *, write: Callable = writt
         registers.synced()
 
 
-def _static(value, expected: int) -> bool:
-    """Whether `value` is the Python int `expected`, known as it traces (a place's first row, its rows)."""
-    return isinstance(value, int) and value == expected
+def stored_whole(first, stored, rows: int) -> bool:
+    """Whether a store from row `first` of `stored` rows writes its `rows`-row window whole, both known as it
+    traces: the Python ints 0 and `rows`."""
+    return isinstance(first, int) and first == 0 and isinstance(stored, int) and stored == rows
 
 
 def rungs(most: int, least: int = 1) -> list[int]:

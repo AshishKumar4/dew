@@ -321,7 +321,15 @@ class _PerShare(Forwarding, Iterator[Batch]):
             dict(lowered(dict(self._plan_record), rules)))
 
     def set_state(self, state: bytes) -> None:
-        elastic, read = _position.per_share_read(state)
+        # Read whole before its kind is compared with this read's: a damaged position is damage, never the
+        # lowering's change a relaxed resume starts the data again past (row 17475).
+        held = _position.per_share_read(state)
+        if held is None:
+            raise PlanChanged(("lowering",), "the saved position is another read's (a global order's, a "
+                              "ramp's or phases'), and this read is per share; resume it with the chain that "
+                              "saved it")
+        elastic, decoded = held
+        written, saved = _position.share_parts(decoded)
         if self._replicated != elastic:
             raise PlanChanged(
                 ("topology",),
@@ -329,8 +337,6 @@ class _PerShare(Forwarding, Iterator[Batch]):
                 "chain that saved it (without .elastic())" if self._replicated else
                 "the saved position is an elastic read's, and this read is per share; resume it with "
                 ".elastic() on the chain")
-        decoded = read()
-        written, saved = _position.share_parts(decoded)
         self._plan.check(written, resume=self._resume)
         rules = record(written.get("rules", {}), "saved data plan rules")
         made = self._open()

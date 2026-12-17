@@ -465,11 +465,12 @@ def _gated_read(hc: int, up: jax.Array, normed: jax.Array) -> jax.Array:
 
 
 def gated_write(streams, injection, output):
-    """Each stream plus the sublayer's `output` `[B, S, D]` at its own weight `injection` `[B, S, H]`
-    (`GatedResidual`, modeling_qwen4_exp.py:1236-1237), their product formed in the streams' dtype as a site
-    taking the write in its norm's seam forms it (`norms.Injected`)."""
+    """Each stream plus the sublayer's `output` `[..., D]` at its own weight `injection` `[..., H]`
+    (`GatedResidual`, modeling_qwen4_exp.py:1236-1237), their product formed in the streams' dtype, each
+    widened to it first: a site's write, and the portable arithmetic of a norm's seam the write joins
+    (`norms.Injected`), whose fused launch forms it so."""
     dtype = streams.dtype
-    return streams + output[:, :, None, :].astype(dtype) * injection[..., None].astype(dtype)
+    return streams + output[..., None, :].astype(dtype) * injection[..., None].astype(dtype)
 
 
 def stream_head(spec: HyperConnections, emb_features: int, norm_eps: float, *, dtype: Dtype | None = None,

@@ -44,6 +44,8 @@ from dew.batch import (
     CLOSES_WINDOW,
     CONSUMED_COUNT,
     EXAMPLES_CONSUMED,
+    TOKENS,
+    TRAINING_FLOPS,
     VALID_ROWS,
     Batch,
     ConsumedCount,
@@ -84,7 +86,7 @@ from dew.training.diloco import regrouped
 from dew.training.evaluation import Declared, EvalSuite, Evaluation, Split, SplitLoss, episodic
 from dew.training.interval import Interval, LogWriter, Taken, TokenClock
 from dew.training.memory import CodeBounded, code_bytes
-from dew.training.model_flops import TOKENS, TRAINING_FLOPS, model_shapes
+from dew.training.model_flops import model_shapes
 from dew.training.observe import Observe
 from dew.training.profiling import ProfileWindow, start_capture, stop_capture
 from dew.training.rollout import Rollout, rolled_out
