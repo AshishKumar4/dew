@@ -1144,9 +1144,11 @@ class ColumnWalk:
     @property
     def live(self) -> int:
         """The tiles a row's step holds at once, each a column tile of fp32: its rowed parts, its tables'
-        rows, its accumulators' rows, its outputs' parts and its body's own (`held`, and two besides)."""
+        rows, its accumulators' rows, its outputs' parts and its body's own (`held`, and two besides); and
+        its scalars' values, each a register of every thread's beside them (a reverse walk's 32 of its
+        168 registers, uncounted, spilled it)."""
         return (sum(self.rowed) + sum(self.tables) + sum(self.accumulated)
-                + sum(parts for parts, _ in self.outputs) + self.held + 2)
+                + sum(parts for parts, _ in self.outputs) + self.held + 2 + sum(self.scalars))
 
 
 def column_tiles() -> int:
