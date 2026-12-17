@@ -2550,12 +2550,13 @@ fn intern_dtype(table: &mut Vec<String>, kinds: &mut Vec<DtypeKind>, dt: &str) -
 
 /// Validates an extracted `Term` `ExtractedTermArena` against the frozen input `RegionPriceSpec`
 /// (and optional per-root expected `(shape, dtype)` overrides for single-root variant extraction).
-pub fn validate_extracted_term_arena(
-    arena: &ExtractedTermArena,
+/// Validates a `CheckedDag` directly against a frozen [`RegionPriceSpec`] without going through
+/// `ExtractedTermArena` string parsing.
+pub fn validate_checked_term_dag_with_spec(
+    dag: &CheckedDag,
     spec: &RegionPriceSpec,
     expected_root_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
-) -> Result<CheckedDag, ValidationError> {
-    let dag = arena_to_checked_dag(arena)?;
+) -> Result<Vec<NodeType>, ValidationError> {
     let mut dtypes: Vec<String> = Vec::new();
     let mut dtype_kinds: Vec<DtypeKind> = Vec::new();
     let dtype_ids = DtypeIds {
@@ -2667,8 +2668,8 @@ pub fn validate_extracted_term_arena(
         allow_derivation_markers: spec.forbid_derivation_markers,
     };
 
-    let _ = validate_checked_term_dag(
-        &dag,
+    validate_checked_term_dag(
+        dag,
         &leaves,
         &params,
         literals_vec.as_deref(),
@@ -2676,7 +2677,16 @@ pub fn validate_extracted_term_arena(
         &dtype_kinds,
         expected_vec.as_deref(),
         policy,
-    )?;
+    )
+}
+
+pub fn validate_extracted_term_arena(
+    arena: &ExtractedTermArena,
+    spec: &RegionPriceSpec,
+    expected_root_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
+) -> Result<CheckedDag, ValidationError> {
+    let dag = arena_to_checked_dag(arena)?;
+    let _ = validate_checked_term_dag_with_spec(&dag, spec, expected_root_override)?;
     Ok(dag)
 }
 

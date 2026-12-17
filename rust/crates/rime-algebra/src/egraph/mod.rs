@@ -17,6 +17,7 @@ pub mod bridge;
 pub mod compile;
 pub mod ematch;
 pub mod proof;
+pub mod session;
 
 use crate::egraph::compile::{ConstLit, TableRef};
 use crate::schema::{CTOR_COUNT, CtorId, FUNC_COUNT, FuncId, REL_COUNT, RelId, Sort};

@@ -12,6 +12,7 @@ pub mod egraph;
 pub mod engine;
 pub mod extract;
 pub mod lag;
+pub mod milp;
 pub mod pricing;
 pub mod proofs;
 pub mod rules;

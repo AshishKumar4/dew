@@ -13,8 +13,14 @@
 //!   we emit `CheckedDag` directly AND hand `(input_root_enode, chosen_root_enode)` straight to
 //!   `egraph/proof.rs` (`CertEmitter`) for concrete-term `EquationalCert` generation .
 
-use crate::egraph::NativeEGraph;
+use std::collections::{BTreeMap, HashMap};
+
+use crate::egraph::{NativeEGraph, TableRow};
+use crate::extract::ExtractGraph;
+use crate::pricing::{PriceSchedule, PricingNodeView, RegionPriceSpec, node_work_and_extra_view};
 use crate::schema::{ALL_CTORS, CTOR_COUNT, CtorId, FuncId, Sort};
+use crate::validate::{CheckedDag, CheckedOp};
+use rime_facts::work::Work;
 
 /// Dense `u32`-indexed read-only pricing facts extracted in O(V+E) directly from `NativeEGraph`.
 #[derive(Debug, Default)]
@@ -310,6 +316,426 @@ pub fn lookup_named_root(egraph: &NativeEGraph, func: FuncId, name: &str) -> Opt
     Some(egraph.uf[si].find_const(row.out as u32))
 }
 
+struct NativeNodeView<'a> {
+    egraph: &'a NativeEGraph,
+    facts: &'a NativePricingFacts,
+    ctor: CtorId,
+    row: &'a TableRow,
+}
+
+impl<'a> PricingNodeView for NativeNodeView<'a> {
+    type ClassId = usize;
+
+    fn op_name(&self) -> &str {
+        self.ctor.sig().name
+    }
+
+    fn child_class(&self, idx: usize) -> Option<usize> {
+        let sort = *self.ctor.sig().args.get(idx)?;
+        let si = sort.eq_sort_index()?;
+        Some(self.egraph.uf[si].find_const(self.row.cols.vals[idx] as u32) as usize)
+    }
+
+    fn child_int(&self, idx: usize) -> Option<i64> {
+        if *self.ctor.sig().args.get(idx)? != Sort::I64 {
+            return None;
+        }
+        Some(self.row.cols.vals[idx] as i64)
+    }
+
+    fn child_str(&self, idx: usize) -> Option<&str> {
+        if *self.ctor.sig().args.get(idx)? != Sort::Str {
+            return None;
+        }
+        let sid = self.row.cols.vals[idx] as usize;
+        self.egraph.strings.get(sid).map(String::as_str)
+    }
+
+    fn class_shape(&self, cls: usize) -> Option<&[usize]> {
+        self.facts.term_shapes.get(cls)?.as_deref()
+    }
+
+    fn class_dtype(&self, cls: usize) -> Option<&str> {
+        let sid = (*self.facts.term_dtypes.get(cls)?)? as usize;
+        self.egraph.strings.get(sid).map(String::as_str)
+    }
+
+    fn param_dtype(&self, param_idx: i64) -> Option<&str> {
+        let sid = (*self.facts.param_dtypes.get(&param_idx)?) as usize;
+        self.egraph.strings.get(sid).map(String::as_str)
+    }
+}
+
+/// Dense priced extraction graph built directly from [`NativeEGraph`] with inline scalar atoms
+/// (zero atom e-classes, zero string hashing, exact [`ExtractNodeRef`] links to `OrigENode`).
+#[derive(Debug)]
+pub struct NativeExtractBundle {
+    pub graph: ExtractGraph,
+    pub root_class: Option<usize>,
+    pub node_refs: Vec<ExtractNodeRef>,
+    pub class_to_eclass: Vec<u32>,
+    pub eclass_to_class: Vec<Option<usize>>,
+    pub node_works: Vec<(Work, bool, f64)>,
+}
+
+/// Builds a priced `ExtractGraph` directly from `NativeEGraph` over `Sort::Term` constructors,
+/// sharing [`node_work_and_extra_view`] as the single pricing source of truth.
+pub fn build_native_priced_term_graph(
+    egraph: &NativeEGraph,
+    facts: &NativePricingFacts,
+    spec: &RegionPriceSpec,
+    root_name: Option<&str>,
+) -> Result<NativeExtractBundle, String> {
+    spec.validate_dtypes()?;
+    let n_term_eclasses = egraph.uf[0].len();
+    let mut eclass_to_class: Vec<Option<usize>> = vec![None; n_term_eclasses];
+    let mut class_to_eclass: Vec<u32> = Vec::new();
+    let mut live_rows: Vec<(u32, CtorId, usize)> = Vec::new();
+
+    for i in 0..CTOR_COUNT {
+        let ctor = ALL_CTORS[i];
+        let sig = ctor.sig();
+        if !sig.extractable || sig.ret != Sort::Term {
+            continue;
+        }
+        for (row_idx, row) in egraph.ctors[i].rows.iter().enumerate() {
+            if !row.alive {
+                continue;
+            }
+            let canon_out = egraph.uf[0].find_const(row.out as u32);
+            if eclass_to_class[canon_out as usize].is_none() {
+                let dense_id = class_to_eclass.len();
+                eclass_to_class[canon_out as usize] = Some(dense_id);
+                class_to_eclass.push(canon_out);
+            }
+            live_rows.push((row.witness_id, ctor, row_idx));
+        }
+    }
+
+    // Preserve exact creation order (`OrigENodeId`) so original terms precede later rewrites on ties.
+    live_rows.sort_unstable_by_key(|&(orig, _, _)| orig);
+
+    let mut graph = ExtractGraph::with_capacity(
+        class_to_eclass.len(),
+        live_rows.len(),
+        spec.num_levels(),
+    );
+    let mut node_refs = Vec::with_capacity(live_rows.len());
+    let mut node_works = Vec::with_capacity(live_rows.len());
+    let mut bundle_class: Option<usize> = None;
+
+    for (orig_enode, ctor, row_idx) in live_rows {
+        let row = &egraph.ctors[ctor as usize].rows[row_idx];
+        let sig = ctor.sig();
+        let owner_eclass = egraph.uf[0].find_const(row.out as u32);
+        let owner = eclass_to_class[owner_eclass as usize]
+            .ok_or_else(|| format!("missing dense class for Term eclass {owner_eclass}"))?;
+
+        let mut children = Vec::new();
+        let mut child_eclasses = Vec::new();
+        for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+            match arg_sort {
+                Sort::Term => {
+                    let ch_ec = egraph.uf[0].find_const(row.cols.vals[arg_i] as u32);
+                    let ch_cls = eclass_to_class[ch_ec as usize].ok_or_else(|| {
+                        format!(
+                            "unresolved Term child eclass {ch_ec} in {}",
+                            sig.name
+                        )
+                    })?;
+                    children.push(ch_cls);
+                    child_eclasses.push(ch_ec as usize);
+                }
+                Sort::TermVec => {
+                    let tv_id = egraph.term_vec_uf.find_const(row.cols.vals[arg_i] as u32) as usize;
+                    for &raw_ec in &egraph.term_vecs[tv_id].canon_classes {
+                        let ch_ec = egraph.uf[0].find_const(raw_ec);
+                        let ch_cls = eclass_to_class[ch_ec as usize].ok_or_else(|| {
+                            format!(
+                                "unresolved TermVec element eclass {ch_ec} in {}",
+                                sig.name
+                            )
+                        })?;
+                        children.push(ch_cls);
+                        child_eclasses.push(ch_ec as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if ctor == CtorId::TermBundle {
+            bundle_class = Some(owner);
+        }
+
+        let view = NativeNodeView {
+            egraph,
+            facts,
+            ctor,
+            row,
+        };
+        let (done, extra) = node_work_and_extra_view(&view, spec);
+        let reads_state = spec.schedule == PriceSchedule::Carry
+            && child_eclasses
+                .iter()
+                .any(|&ec| facts.term_reads.get(ec).copied().unwrap_or(false));
+        let cost = spec.work_to_cost(&done, extra, reads_state);
+
+        graph.add_node(owner, sig.name, children, cost);
+        node_refs.push(ExtractNodeRef {
+            ctor,
+            row_idx,
+            orig_enode,
+        });
+        node_works.push((done, reads_state, extra));
+    }
+
+    let root_class = if let Some(req) = root_name {
+        let ec = lookup_named_root(egraph, FuncId::RimeRoot, req)
+            .ok_or_else(|| format!("requested root {req:?} not found in native e-graph"))?;
+        let cls = eclass_to_class
+            .get(ec as usize)
+            .copied()
+            .flatten()
+            .ok_or_else(|| format!("requested root {req:?} eclass {ec} is not extractable"))?;
+        Some(cls)
+    } else {
+        lookup_named_root(egraph, FuncId::RimeRoot, "main")
+            .and_then(|ec| eclass_to_class.get(ec as usize).copied().flatten())
+            .or(bundle_class)
+    };
+
+    Ok(NativeExtractBundle {
+        graph,
+        root_class,
+        node_refs,
+        class_to_eclass,
+        eclass_to_class,
+        node_works,
+    })
+}
+
+/// Reconstructs a flat-CSR [`CheckedDag`] directly from `(NativeEGraph, NativeExtractBundle,
+/// chosen_by_class)` with ZERO string parsing or intermediate `ExtractedTermArena`, also
+/// returning the chosen root's concrete `OrigENodeId` for proof-certificate generation.
+pub fn reconstruct_native_checked_dag(
+    egraph: &NativeEGraph,
+    bundle: &NativeExtractBundle,
+    root_class: usize,
+    chosen_by_class: &BTreeMap<usize, usize>,
+) -> Result<(CheckedDag, u32), String> {
+    struct Builder<'a> {
+        egraph: &'a NativeEGraph,
+        bundle: &'a NativeExtractBundle,
+        chosen_by_class: &'a BTreeMap<usize, usize>,
+        ops: Vec<CheckedOp>,
+        child_indptr: Vec<usize>,
+        child_indices: Vec<usize>,
+        str_bytes: Vec<u8>,
+        str_indptr: Vec<usize>,
+        class_memo: HashMap<usize, usize>,
+        in_progress: Vec<bool>,
+        int_memo: HashMap<i64, usize>,
+        str_lit_memo: HashMap<u32, usize>,
+        str_id_memo: HashMap<u32, u32>,
+        empty_vec_node: Option<usize>,
+    }
+
+    impl<'a> Builder<'a> {
+        fn push_node(&mut self, op: CheckedOp, children: &[usize]) -> usize {
+            let id = self.ops.len();
+            self.ops.push(op);
+            self.child_indices.extend_from_slice(children);
+            self.child_indptr.push(self.child_indices.len());
+            id
+        }
+
+        fn emit_int(&mut self, v: i64) -> usize {
+            if let Some(&id) = self.int_memo.get(&v) {
+                return id;
+            }
+            let id = self.push_node(CheckedOp::IntLit(v), &[]);
+            self.int_memo.insert(v, id);
+            id
+        }
+
+        fn emit_str(&mut self, egraph_sid: u32) -> Result<usize, String> {
+            if let Some(&id) = self.str_lit_memo.get(&egraph_sid) {
+                return Ok(id);
+            }
+            let dag_sid = if let Some(&sid) = self.str_id_memo.get(&egraph_sid) {
+                sid
+            } else {
+                let s = self
+                    .egraph
+                    .strings
+                    .get(egraph_sid as usize)
+                    .ok_or_else(|| format!("invalid interned string ID {egraph_sid}"))?;
+                let sid = (self.str_indptr.len() - 1) as u32;
+                self.str_bytes.extend_from_slice(s.as_bytes());
+                self.str_indptr.push(self.str_bytes.len());
+                self.str_id_memo.insert(egraph_sid, sid);
+                sid
+            };
+            let id = self.push_node(CheckedOp::StrLit(dag_sid), &[]);
+            self.str_lit_memo.insert(egraph_sid, id);
+            Ok(id)
+        }
+
+        fn emit_empty_vec(&mut self) -> usize {
+            if let Some(id) = self.empty_vec_node {
+                return id;
+            }
+            let id = self.push_node(CheckedOp::VecEmpty, &[]);
+            self.empty_vec_node = Some(id);
+            id
+        }
+
+        fn emit_class(&mut self, cls: usize) -> Result<usize, String> {
+            if let Some(&id) = self.class_memo.get(&cls) {
+                return Ok(id);
+            }
+            if cls >= self.in_progress.len() {
+                return Err(format!("class index {cls} out of bounds"));
+            }
+            if self.in_progress[cls] {
+                return Err(format!("cycle detected while reconstructing class {cls}"));
+            }
+            self.in_progress[cls] = true;
+
+            let &nid = self
+                .chosen_by_class
+                .get(&cls)
+                .ok_or_else(|| format!("missing extracted choice for class {cls}"))?;
+            let nref = *self
+                .bundle
+                .node_refs
+                .get(nid)
+                .ok_or_else(|| format!("missing ExtractNodeRef for node {nid}"))?;
+            let op = nref.ctor.checked_op().ok_or_else(|| {
+                format!(
+                    "non-extractable constructor {} in chosen DAG",
+                    nref.ctor.sig().name
+                )
+            })?;
+            let row = &self.egraph.ctors[nref.ctor as usize].rows[nref.row_idx];
+            let sig = nref.ctor.sig();
+            let mut arg_nodes = Vec::with_capacity(sig.args.len());
+
+            for (arg_i, &arg_sort) in sig.args.iter().enumerate() {
+                let raw_val = row.cols.vals[arg_i];
+                let child_node = match arg_sort {
+                    Sort::Term => {
+                        let ch_ec = self.egraph.uf[0].find_const(raw_val as u32);
+                        let ch_cls = self
+                            .bundle
+                            .eclass_to_class
+                            .get(ch_ec as usize)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(|| format!("unresolved Term child eclass {ch_ec}"))?;
+                        self.emit_class(ch_cls)?
+                    }
+                    Sort::I64 => self.emit_int(raw_val as i64),
+                    Sort::F64 => self.push_node(CheckedOp::FloatLit, &[]),
+                    Sort::Str => self.emit_str(raw_val as u32)?,
+                    Sort::I64Vec => {
+                        let elems = self
+                            .egraph
+                            .i64_vecs
+                            .get(raw_val as usize)
+                            .ok_or_else(|| format!("invalid I64Vec ID {raw_val}"))?;
+                        if elems.is_empty() {
+                            self.emit_empty_vec()
+                        } else {
+                            let mut elem_nodes = Vec::with_capacity(elems.len());
+                            for &v in elems {
+                                elem_nodes.push(self.emit_int(v));
+                            }
+                            self.push_node(CheckedOp::VecOf, &elem_nodes)
+                        }
+                    }
+                    Sort::TermVec => {
+                        let tv_id = self.egraph.term_vec_uf.find_const(raw_val as u32) as usize;
+                        let elems = &self
+                            .egraph
+                            .term_vecs
+                            .get(tv_id)
+                            .ok_or_else(|| format!("invalid TermVec ID {tv_id}"))?
+                            .canon_classes;
+                        if elems.is_empty() {
+                            self.emit_empty_vec()
+                        } else {
+                            let mut elem_nodes = Vec::with_capacity(elems.len());
+                            for &raw_ec in elems {
+                                let ch_ec = self.egraph.uf[0].find_const(raw_ec);
+                                let ch_cls = self
+                                    .bundle
+                                    .eclass_to_class
+                                    .get(ch_ec as usize)
+                                    .copied()
+                                    .flatten()
+                                    .ok_or_else(|| {
+                                        format!("unresolved TermVec child eclass {ch_ec}")
+                                    })?;
+                                elem_nodes.push(self.emit_class(ch_cls)?);
+                            }
+                            self.push_node(CheckedOp::VecOf, &elem_nodes)
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "unexpected non-Term EQ sort {other:?} in Term CheckedDag builder"
+                        ));
+                    }
+                };
+                arg_nodes.push(child_node);
+            }
+
+            self.in_progress[cls] = false;
+            let node_id = self.push_node(op, &arg_nodes);
+            self.class_memo.insert(cls, node_id);
+            Ok(node_id)
+        }
+    }
+
+    let &root_nid = chosen_by_class
+        .get(&root_class)
+        .ok_or_else(|| format!("missing root class {root_class} in chosen_by_class"))?;
+    let root_orig_enode = bundle
+        .node_refs
+        .get(root_nid)
+        .ok_or_else(|| format!("missing root ExtractNodeRef {root_nid}"))?
+        .orig_enode;
+
+    let mut b = Builder {
+        egraph,
+        bundle,
+        chosen_by_class,
+        ops: Vec::new(),
+        child_indptr: vec![0],
+        child_indices: Vec::new(),
+        str_bytes: Vec::new(),
+        str_indptr: vec![0],
+        class_memo: HashMap::new(),
+        in_progress: vec![false; bundle.graph.num_classes],
+        int_memo: HashMap::new(),
+        str_lit_memo: HashMap::new(),
+        str_id_memo: HashMap::new(),
+        empty_vec_node: None,
+    };
+    let root = b.emit_class(root_class)?;
+    let dag = CheckedDag {
+        ops: b.ops,
+        child_indptr: b.child_indptr,
+        child_indices: b.child_indices,
+        str_bytes: b.str_bytes,
+        str_indptr: b.str_indptr,
+        root,
+    };
+    Ok((dag, root_orig_enode))
+}
+
 /// Counts live extractable constructor rows for a target EQ-sort (excluding non-extractable `FormOf`).
 pub fn count_extractable_nodes(egraph: &NativeEGraph, sort: Sort) -> usize {
     let mut count = 0usize;
@@ -566,7 +992,7 @@ mod tests {
         let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
 
         eprintln!(
-            "ROW17302_DIFF_BENCH distributivity: native={}us egglog={}us speedup={:.2}x cert_steps={}",
+            "NATIVE_EGRAPH_BENCH distributivity: native={}us egglog={}us speedup={:.2}x cert_steps={}",
             native_us,
             egglog_us,
             (egglog_us as f64) / (native_us.max(1) as f64),
@@ -575,6 +1001,545 @@ mod tests {
         assert!(
             native_us < egglog_us,
             "expected native e-graph ({native_us}us) faster than egglog ({egglog_us}us)"
+        );
+    }
+
+    #[test]
+    fn native_session_end_to_end_extract_checked_dag_and_cost_parity_vs_egglog() {
+        use crate::egraph::session::{NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
+        use crate::engine::{RegionSaturationInput, Saturation, saturate_and_extract_region};
+        use crate::extract::extract_greedy_dag_with;
+        use crate::pricing::{LeafPriceInfo, ParamPriceInfo, ShapedParamKind, sum_chosen_work};
+        use crate::validate::validate_checked_term_dag_with_spec;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::op_work::FormsTable;
+
+        let target = target_by_generation("sm90").expect("sm90 target");
+        let leaf_info = LeafPriceInfo {
+            shape: vec![64, 64],
+            dtype: "float32".into(),
+            itemsize_override: None,
+            outside_work: None,
+        };
+        let mk_param = |name: &str, sym: &str| ParamPriceInfo {
+            prim_name: name.into(),
+            registered_op: Some(("binary".into(), sym.into())),
+            op_checked: true,
+            reduce_axes: vec![],
+            convert_new_dtype: None,
+            reduce_precision_bits: None,
+            int_pow_exponent: None,
+            product: None,
+            shaped_kind: ShapedParamKind::Other,
+            shaped_dims: vec![],
+            shaped_axes: vec![],
+        };
+        let spec = RegionPriceSpec {
+            target,
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: FormsTable::None,
+            leaves: BTreeMap::from([
+                (0, leaf_info.clone()),
+                (1, leaf_info.clone()),
+                (2, leaf_info),
+            ]),
+            params: vec![mk_param("mul", "mul"), mk_param("add", "add")],
+            literals: Some(vec![]),
+            expected_roots: Some(vec![(Some(vec![64, 64]), Some("float32".into()))]),
+            states: vec![],
+            allowed_state_sides: None,
+            rescaled_ops: vec![],
+        };
+
+        // 1. Run full NativeSession pipeline (TypedRegionJob -> saturate -> NativePricingFacts ->
+        //    build_native_priced_term_graph -> greedy DAG extract -> CheckedDag -> validate -> Cert).
+        let mut sess = NativeSession::new();
+        let job = TypedRegionJob {
+            nodes: vec![
+                TypedNodeDef::Int(0),                                               // 0
+                TypedNodeDef::Int(1),                                               // 1
+                TypedNodeDef::Int(2),                                               // 2
+                TypedNodeDef::Str("mul".into()),                                    // 3
+                TypedNodeDef::Str("add".into()),                                    // 4
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![0] },   // 5: a
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![1] },   // 6: b
+                TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![2] },   // 7: c
+                TypedNodeDef::Ctor {
+                    ctor: CtorId::TermBinary,
+                    children: vec![5, 3, 6, 0],
+                }, // 8: a * b
+                TypedNodeDef::Ctor {
+                    ctor: CtorId::TermBinary,
+                    children: vec![5, 3, 7, 0],
+                }, // 9: a * c
+                TypedNodeDef::Ctor {
+                    ctor: CtorId::TermBinary,
+                    children: vec![8, 4, 9, 1],
+                }, // 10: (a*b) + (a*c)
+            ],
+            roots: vec![("main".into(), 10)],
+            seeds: vec![
+                TypedSeed::Set { func: FuncId::Reach, args: vec![], val: TypedArg::Int(126) },
+                TypedSeed::Fact { rel: RelId::Plain, args: vec![TypedArg::Int(0)] },
+                TypedSeed::Fact { rel: RelId::Plain, args: vec![TypedArg::Int(1)] },
+            ],
+            equations: 6,
+            depth: 3,
+            admitted_rulesets: vec!["identities".into(), "linear".into()],
+            saturation: Saturation::new(64, 4).unwrap(),
+        };
+        let roots = sess.ingest_region_job(&job).expect("ingest");
+        let (root_ec, input_orig_enode) = roots["main"];
+        for ec in 0..sess.egraph.uf[0].len() as u32 {
+            sess.set_fact(
+                FuncId::Shape,
+                &[TypedArg::Term(ec)],
+                &TypedArg::IntVec(vec![64, 64]),
+            )
+            .unwrap();
+            sess.set_fact(
+                FuncId::Dtype,
+                &[TypedArg::Term(ec)],
+                &TypedArg::Str("float32".into()),
+            )
+            .unwrap();
+            sess.set_fact(FuncId::Log2Bound, &[TypedArg::Term(ec)], &TypedArg::Int(4))
+                .unwrap();
+            sess.add_rel(RelId::Number, &[TypedArg::Term(ec)]).unwrap();
+        }
+        let report = sess
+            .saturate_term_region(
+                &job.admitted_rulesets,
+                &[],
+                job.equations,
+                job.depth,
+                job.saturation,
+            )
+            .expect("saturate");
+        assert!(!report.limited);
+
+        let facts = NativePricingFacts::from_egraph(&sess.egraph);
+        let bundle = build_native_priced_term_graph(&sess.egraph, &facts, &spec, Some("main"))
+            .expect("build native extract graph");
+        let root_cls = bundle.root_class.expect("main root");
+        assert_eq!(bundle.class_to_eclass[root_cls], sess.egraph.uf[0].find_const(root_ec));
+
+        let extracted = extract_greedy_dag_with(&bundle.graph, root_cls, |nodes| {
+            spec.sum_nodes_to_cost(&bundle.node_works, nodes)
+        })
+        .expect("greedy extraction");
+        let (native_work, _, native_extra, _) = sum_chosen_work(
+            &bundle.graph,
+            &bundle.node_works,
+            &extracted.chosen_by_class,
+            root_cls,
+            false,
+        );
+        let (checked_dag, chosen_orig_enode) = reconstruct_native_checked_dag(
+            &sess.egraph,
+            &bundle,
+            root_cls,
+            &extracted.chosen_by_class,
+        )
+        .expect("reconstruct CheckedDag");
+        validate_checked_term_dag_with_spec(&checked_dag, &spec, None)
+            .expect("native CheckedDag must pass boundary validator");
+        // Verify factored form `a * (b + c)` saved one `TermBinary` (2 binary ops instead of 3).
+        let binary_count = checked_dag
+            .ops
+            .iter()
+            .filter(|&&op| op == CheckedOp::TermBinary)
+            .count();
+        assert_eq!(binary_count, 2, "expected factored a*(b+c) with 2 TermBinary ops");
+
+        let mut emitter = CertEmitter::new(&sess.egraph);
+        let goal = emitter
+            .prove_enodes_equal(input_orig_enode, chosen_orig_enode)
+            .expect("cert links input to chosen");
+        let in_t = emitter.lower_enode(input_orig_enode);
+        let out_t = emitter.lower_enode(chosen_orig_enode);
+        let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
+        assert!(cert.check_forward_pass());
+
+        // 2. Compare exact total cost & total work against `egglog 3.0` (`saturate_and_extract_region`).
+        let egg_input = RegionSaturationInput {
+            region_program: r#"
+                (set (reach) 126) (plain 0) (plain 1)
+                (let a (TermLeaf 0)) (let b (TermLeaf 1)) (let c (TermLeaf 2))
+                (let ab (TermBinary a "mul" b 0)) (let ac (TermBinary a "mul" c 0))
+                (let root (TermBinary ab "add" ac 1))
+                (set (rime_root "main") root)
+                (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4) (number a)
+                (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4) (number b)
+                (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4) (number c)
+                (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4) (number ab)
+                (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4) (number ac)
+                (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4) (number root)
+            "#
+            .into(),
+            equations: 6,
+            depth: 3,
+            admitted_rulesets: vec!["identities".into(), "linear".into()],
+            extra_rulesets: vec![],
+            saturation: Saturation::new(64, 4).unwrap(),
+        };
+        let egg_out = saturate_and_extract_region(&egg_input, &spec, false, false, 0, 0)
+            .expect("egglog region extraction");
+        let egg_extracted = match egg_out {
+            crate::engine::ExtractedRegionOutcome::Complete(res) => res,
+            crate::engine::ExtractedRegionOutcome::NeedsExternalMilp { .. } => {
+                panic!("greedy extraction must complete without MILP")
+            }
+        };
+        assert_eq!(native_work.operations, egg_extracted.total_work.operations);
+        assert_eq!(native_work.device_bytes, egg_extracted.total_work.device_bytes);
+        assert_eq!(native_extra, egg_extracted.total_extra);
+        assert_eq!(
+            extracted.total_cost.levels[0].valued(),
+            egg_extracted.total_cost.levels[0].valued()
+        );
+    }
+
+    #[test]
+    fn native_egraph_matches_egglog_on_stable_softmax_reduce_and_reuse() {
+        use crate::egraph::session::{NativeSession, TypedArg};
+        use crate::engine::Saturation;
+
+        // Exercises `rs_facts` (`TermReduce` `vec-remove` shape propagation) + `rs_stable`
+        // (`exp(x - (m + log(t))) == exp(x - m) / t` and `log(1 + y) == log1p(y)`).
+        let run_native = || -> (NativeSession, u32, u32, u32, u32, u32, u32) {
+            let mut s = NativeSession::new();
+            let (x, xe) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(0)]).unwrap();
+            let (m, me) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(1)]).unwrap();
+            let (t, te) = s.intern_node(CtorId::TermLeaf, &[TypedArg::Int(2)]).unwrap();
+            let (one, _) = s.intern_node(CtorId::TermLiteral, &[TypedArg::Int(0)]).unwrap();
+            let (log_t, _) = s
+                .intern_node(
+                    CtorId::TermUnary,
+                    &[TypedArg::Term(t), TypedArg::Str("log".into()), TypedArg::Int(0)],
+                )
+                .unwrap();
+            let (m_plus_logt, _) = s
+                .intern_node(
+                    CtorId::TermBinary,
+                    &[
+                        TypedArg::Term(m),
+                        TypedArg::Str("add".into()),
+                        TypedArg::Term(log_t),
+                        TypedArg::Int(1),
+                    ],
+                )
+                .unwrap();
+            let (diff, _) = s
+                .intern_node(
+                    CtorId::TermBinary,
+                    &[
+                        TypedArg::Term(x),
+                        TypedArg::Str("sub".into()),
+                        TypedArg::Term(m_plus_logt),
+                        TypedArg::Int(2),
+                    ],
+                )
+                .unwrap();
+            let (root, root_enode) = s
+                .intern_node(
+                    CtorId::TermUnary,
+                    &[TypedArg::Term(diff), TypedArg::Str("exp".into()), TypedArg::Int(3)],
+                )
+                .unwrap();
+            let (reduced, _) = s
+                .intern_node(
+                    CtorId::TermReduce,
+                    &[
+                        TypedArg::Term(root),
+                        TypedArg::Str("sum".into()),
+                        TypedArg::IntVec(vec![1]),
+                        TypedArg::Int(4),
+                    ],
+                )
+                .unwrap();
+            let (one_plus_r, _) = s
+                .intern_node(
+                    CtorId::TermBinary,
+                    &[
+                        TypedArg::Term(one),
+                        TypedArg::Str("add".into()),
+                        TypedArg::Term(reduced),
+                        TypedArg::Int(1),
+                    ],
+                )
+                .unwrap();
+            let (log1p_root, log1p_orig) = s
+                .intern_node(
+                    CtorId::TermUnary,
+                    &[
+                        TypedArg::Term(one_plus_r),
+                        TypedArg::Str("log".into()),
+                        TypedArg::Int(0),
+                    ],
+                )
+                .unwrap();
+
+            s.set_fact(FuncId::Reach, &[], &TypedArg::Int(126)).unwrap();
+            s.set_fact(FuncId::Stock, &[TypedArg::Str("div".into())], &TypedArg::Int(5))
+                .unwrap();
+            s.set_fact(FuncId::Stock, &[TypedArg::Str("log1p".into())], &TypedArg::Int(6))
+                .unwrap();
+            s.add_rel(RelId::Plain, &[TypedArg::Int(1)]).unwrap();
+            s.add_rel(RelId::Plain, &[TypedArg::Int(2)]).unwrap();
+            s.add_rel(RelId::Unit, &[TypedArg::Term(one)]).unwrap();
+            for ec in [x, m, t] {
+                s.set_fact(
+                    FuncId::Shape,
+                    &[TypedArg::Term(ec)],
+                    &TypedArg::IntVec(vec![32, 64]),
+                )
+                .unwrap();
+                s.set_fact(
+                    FuncId::Dtype,
+                    &[TypedArg::Term(ec)],
+                    &TypedArg::Str("float32".into()),
+                )
+                .unwrap();
+            }
+
+            s.saturate_term_region(
+                &["stable".into(), "reuse".into()],
+                &[],
+                10,
+                4,
+                Saturation::new(64, 4).unwrap(),
+            )
+            .expect("stable+reuse saturation");
+
+            let (x_sub_m, _) = s
+                .intern_node(
+                    CtorId::TermBinary,
+                    &[
+                        TypedArg::Term(x),
+                        TypedArg::Str("sub".into()),
+                        TypedArg::Term(m),
+                        TypedArg::Int(2),
+                    ],
+                )
+                .unwrap();
+            let (exp_sub, _) = s
+                .intern_node(
+                    CtorId::TermUnary,
+                    &[TypedArg::Term(x_sub_m), TypedArg::Str("exp".into()), TypedArg::Int(3)],
+                )
+                .unwrap();
+            let (div_form, div_enode) = s
+                .intern_node(
+                    CtorId::TermBinary,
+                    &[
+                        TypedArg::Term(exp_sub),
+                        TypedArg::Str("div".into()),
+                        TypedArg::Term(t),
+                        TypedArg::Int(5),
+                    ],
+                )
+                .unwrap();
+            let (log1p_form, _) = s
+                .intern_node(
+                    CtorId::TermUnary,
+                    &[
+                        TypedArg::Term(reduced),
+                        TypedArg::Str("log1p".into()),
+                        TypedArg::Int(6),
+                    ],
+                )
+                .unwrap();
+            let _ = (xe, me, te, log1p_orig);
+            (s, root, root_enode, div_form, div_enode, log1p_root, log1p_form)
+        };
+
+        let (s, root, root_enode, div_form, div_enode, log1p_root, log1p_form) = run_native();
+        assert_eq!(
+            s.egraph.uf[0].find_const(root),
+            s.egraph.uf[0].find_const(div_form),
+            "rs_stable must prove exp(x - (m + log(t))) == exp(x - m) / t"
+        );
+        assert_eq!(
+            s.egraph.uf[0].find_const(log1p_root),
+            s.egraph.uf[0].find_const(log1p_form),
+            "rs_stable must prove log(1 + r) == log1p(r)"
+        );
+        // Verify read-only `NativePricingFacts` derived the reduced shape `[32]` via `vec-remove`.
+        let facts = NativePricingFacts::from_egraph(&s.egraph);
+        let log1p_cls = s.egraph.uf[0].find_const(log1p_root) as usize;
+        assert_eq!(facts.term_shapes[log1p_cls].as_deref(), Some(&[32][..]));
+
+        let mut emitter = CertEmitter::new(&s.egraph);
+        let goal = emitter
+            .prove_enodes_equal(root_enode, div_enode)
+            .expect("proof forest must connect exp(x-(m+log(t))) to exp(x-m)/t");
+        let cert = emitter.finish(
+            JudgmentKind::TermReorders,
+            emitter.lower_enode(root_enode),
+            emitter.lower_enode(div_enode),
+            goal,
+        );
+        assert!(cert.check_forward_pass());
+
+        let header = crate::engine::build_term_header(&["stable", "reuse"]);
+        let prog = r#"
+            (set (reach) 126) (set (stock "div") 5) (set (stock "log1p") 6) (plain 1) (plain 2)
+            (let x (TermLeaf 0)) (let m (TermLeaf 1)) (let t (TermLeaf 2)) (let one (TermLiteral 0))
+            (unit one)
+            (set (shape x) (vec-of 32 64)) (set (dtype x) "float32")
+            (set (shape m) (vec-of 32 64)) (set (dtype m) "float32")
+            (set (shape t) (vec-of 32 64)) (set (dtype t) "float32")
+            (let root (TermUnary (TermBinary x "sub" (TermBinary m "add" (TermUnary t "log" 0) 1) 2) "exp" 3))
+            (let red (TermReduce root "sum" (vec-of 1) 4))
+            (let lp (TermUnary (TermBinary one "add" red 1) "log" 0))
+            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_stable 1) (saturate rs_facts) (run rs_reuse 1) (saturate rs_facts))))
+            (check (= root (TermBinary (TermUnary (TermBinary x "sub" m 2) "exp" 3) "div" t 5)))
+            (check (= lp (TermUnary red "log1p" 6)))
+        "#;
+        let run_egglog = || {
+            let mut eg = crate::engine::EGraphSession::new(&header).expect("egglog init");
+            eg.run_program(prog).expect("egglog stable+reuse check");
+        };
+        run_egglog();
+
+        let t_native = Instant::now();
+        for _ in 0..10 {
+            let _ = run_native();
+        }
+        let native_us = t_native.elapsed().as_micros() as u64 / 10;
+
+        let t_egglog = Instant::now();
+        for _ in 0..10 {
+            run_egglog();
+        }
+        let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
+
+        eprintln!(
+            "NATIVE_EGRAPH_BENCH stable_reduce: native={}us egglog={}us speedup={:.2}x cert_steps={}",
+            native_us,
+            egglog_us,
+            (egglog_us as f64) / (native_us.max(1) as f64),
+            cert.steps.len()
+        );
+        assert!(
+            native_us < egglog_us,
+            "expected native stable_reduce ({native_us}us) faster than egglog ({egglog_us}us)"
+        );
+    }
+
+    #[test]
+    fn native_egraph_matches_egglog_on_scan_token_affine_and_excludes_form_of() {
+        use crate::egraph::session::{NativeSession, TypedArg};
+        use crate::engine::Saturation;
+
+        assert!(CtorId::FormOf.checked_op().is_none());
+
+        let run_native = || -> (NativeSession, u32, u32) {
+            let mut s = NativeSession::new();
+            let (h, _) = s.intern_node(CtorId::TokenState, &[]).unwrap();
+            let (z, _) = s.intern_node(CtorId::TokenValue, &[TypedArg::Int(0)]).unwrap();
+            let (a, _) = s.intern_node(CtorId::TokenValue, &[TypedArg::Int(1)]).unwrap();
+            let (b, _) = s.intern_node(CtorId::TokenValue, &[TypedArg::Int(2)]).unwrap();
+            let (exp_z, _) = s.intern_node(CtorId::TokenExp, &[TypedArg::Token(z)]).unwrap();
+            let (sc, _) = s.intern_node(CtorId::TokenScalar, &[TypedArg::Token(exp_z)]).unwrap();
+            let (decayed, _) = s
+                .intern_node(CtorId::TokenTimes, &[TypedArg::Token(sc), TypedArg::Token(h)])
+                .unwrap();
+            let (col_a, _) = s.intern_node(CtorId::TokenColumn, &[TypedArg::Token(a)]).unwrap();
+            let (row_b, _) = s.intern_node(CtorId::TokenRow, &[TypedArg::Token(b)]).unwrap();
+            let (rank1, _) = s
+                .intern_node(CtorId::TokenTimes, &[TypedArg::Token(col_a), TypedArg::Token(row_b)])
+                .unwrap();
+            let (t, _) = s
+                .intern_node(CtorId::TokenPlus, &[TypedArg::Token(decayed), TypedArg::Token(rank1)])
+                .unwrap();
+            let (form_t, _) = s.intern_node(CtorId::FormOf, &[TypedArg::Token(t)]).unwrap();
+
+            for v in [z, a, b] {
+                s.add_rel(RelId::Free, &[TypedArg::Token(v)]).unwrap();
+            }
+            let scan_sets = builtin_scan_static_rulesets();
+            s.saturate_rulesets(
+                &[],
+                &[("token_affine", &scan_sets["rs_token_affine"])],
+                8,
+                3,
+                Saturation::new(64, 4).unwrap(),
+            )
+            .expect("token_affine saturation");
+
+            let (expected_affine, _) = s
+                .intern_node(
+                    CtorId::AffineDecayed,
+                    &[
+                        TypedArg::Int(0),
+                        TypedArg::Int(0),
+                        TypedArg::Token(z),
+                        TypedArg::Token(a),
+                        TypedArg::Token(b),
+                    ],
+                )
+                .unwrap();
+            (s, form_t, expected_affine)
+        };
+
+        let (s, form_t, expected_affine) = run_native();
+        assert_eq!(
+            s.egraph.uf[2].find_const(form_t),
+            s.egraph.uf[2].find_const(expected_affine),
+            "rs_token_affine must recognize AffineDecayed from TokenPlus(decayed, rank1)"
+        );
+        // `FormOf` MUST NOT be counted as an extractable Affine constructor.
+        assert_eq!(s.egraph.ctors[CtorId::FormOf as usize].alive_count, 1);
+        assert_eq!(
+            count_extractable_nodes(&s.egraph, Sort::Affine),
+            s.egraph.ctors[CtorId::AffineDecayed as usize].alive_count,
+            "FormOf must never enter extractable Affine nodes"
+        );
+
+        let header = format!(
+            "{}\n{}\n",
+            crate::scan_rules::declare_token_language(),
+            crate::scan_rules::token_affine_ruleset(false).render()
+        );
+        let prog = r#"
+            (let z (TokenValue 0)) (let a (TokenValue 1)) (let b (TokenValue 2))
+            (free z) (free a) (free b)
+            (let t (TokenPlus (TokenTimes (TokenScalar (TokenExp z)) (TokenState)) (TokenTimes (TokenColumn a) (TokenRow b))))
+            (let f (form_of t))
+            (run-schedule (repeat 4 (run rs_token_affine 1)))
+            (check (= f (AffineDecayed 0 0 z a b)))
+        "#;
+        let run_egglog = || {
+            let mut eg = crate::engine::EGraphSession::new(&header).expect("egglog init");
+            eg.run_program(prog).expect("egglog token_affine check");
+        };
+        run_egglog();
+
+        let t_native = Instant::now();
+        for _ in 0..10 {
+            let _ = run_native();
+        }
+        let native_us = t_native.elapsed().as_micros() as u64 / 10;
+
+        let t_egglog = Instant::now();
+        for _ in 0..10 {
+            run_egglog();
+        }
+        let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
+
+        eprintln!(
+            "NATIVE_EGRAPH_BENCH token_affine: native={}us egglog={}us speedup={:.2}x",
+            native_us,
+            egglog_us,
+            (egglog_us as f64) / (native_us.max(1) as f64),
+        );
+        assert!(
+            native_us < egglog_us,
+            "expected native token_affine ({native_us}us) faster than egglog ({egglog_us}us)"
         );
     }
 }

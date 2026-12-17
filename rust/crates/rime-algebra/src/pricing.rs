@@ -1849,30 +1849,43 @@ fn num_elements(shape: &[usize]) -> f64 {
     shape.iter().fold(1.0, |acc, &d| acc * (d as f64))
 }
 
-fn price_elementwise(
+/// Read-only view of one e-graph constructor node and its pricing facts, shared between the
+/// native `NativeEGraph` extractor and legacy serialized-graph callers (single pricing source of truth).
+pub trait PricingNodeView {
+    type ClassId: Copy;
+    fn op_name(&self) -> &str;
+    fn child_class(&self, idx: usize) -> Option<Self::ClassId>;
+    fn child_int(&self, idx: usize) -> Option<i64>;
+    fn child_str(&self, idx: usize) -> Option<&str>;
+    fn class_shape(&self, cls: Self::ClassId) -> Option<&[usize]>;
+    fn class_dtype(&self, cls: Self::ClassId) -> Option<&str>;
+    fn param_dtype(&self, param_idx: i64) -> Option<&str>;
+}
+
+fn price_elementwise<V: PricingNodeView>(
     spec: &RegionPriceSpec,
     prim_name: &str,
     param_info: Option<&ParamPriceInfo>,
-    operand_classes: &[&str],
+    operand_classes: &[V::ClassId],
     param_idx: Option<i64>,
     predicate: bool,
-    tables: &EGraphFactTables,
+    view: &V,
 ) -> Work {
     let mut shapes: Vec<&[usize]> = Vec::with_capacity(operand_classes.len());
     for &cls in operand_classes {
-        let Some(sh) = tables.shapes.get(cls) else {
+        let Some(sh) = view.class_shape(cls) else {
             return Work::default();
         };
-        shapes.push(sh.as_slice());
+        shapes.push(sh);
     }
     let Some(made) = broadcast_shapes(&shapes) else {
         return Work::default();
     };
     let in_dts: Vec<Option<&str>> = operand_classes
         .iter()
-        .map(|&cls| tables.dtypes.get(cls).map(String::as_str))
+        .map(|&cls| view.class_dtype(cls))
         .collect();
-    let stated = param_idx.and_then(|idx| tables.param_dtypes.get(&idx).map(String::as_str));
+    let stated = param_idx.and_then(|idx| view.param_dtype(idx));
     let out_dt_opt: Option<&str> = if let Some(dt) = stated {
         Some(dt)
     } else if predicate {
@@ -2011,44 +2024,81 @@ fn cublas_padding_work(
     }
 }
 
-/// Computes `(Work, stable_risk_extra)` for a single serialized e-graph node (`cost.work` + `cost.stable`).
+struct SerializedNodeView<'a> {
+    node: &'a egraph_serialize::Node,
+    tables: &'a EGraphFactTables,
+}
+
+impl<'a> PricingNodeView for SerializedNodeView<'a> {
+    type ClassId = &'a str;
+
+    fn op_name(&self) -> &str {
+        self.node.op.as_str()
+    }
+
+    fn child_class(&self, idx: usize) -> Option<&'a str> {
+        let nid = self.node.children.get(idx)?;
+        self.tables
+            .node_class
+            .get(&nid.to_string())
+            .map(String::as_str)
+    }
+
+    fn child_int(&self, idx: usize) -> Option<i64> {
+        let nid_s = self.node.children.get(idx)?.to_string();
+        self.tables.int_lits.get(&nid_s).copied().or_else(|| {
+            self.tables
+                .node_class
+                .get(&nid_s)
+                .and_then(|c| self.tables.int_classes.get(c).copied())
+        })
+    }
+
+    fn child_str(&self, idx: usize) -> Option<&str> {
+        let nid_s = self.node.children.get(idx)?.to_string();
+        self.tables
+            .str_lits
+            .get(&nid_s)
+            .or_else(|| {
+                self.tables
+                    .node_class
+                    .get(&nid_s)
+                    .and_then(|c| self.tables.str_classes.get(c))
+            })
+            .map(String::as_str)
+    }
+
+    fn class_shape(&self, cls: &'a str) -> Option<&[usize]> {
+        self.tables.shapes.get(cls).map(Vec::as_slice)
+    }
+
+    fn class_dtype(&self, cls: &'a str) -> Option<&str> {
+        self.tables.dtypes.get(cls).map(String::as_str)
+    }
+
+    fn param_dtype(&self, param_idx: i64) -> Option<&str> {
+        self.tables.param_dtypes.get(&param_idx).map(String::as_str)
+    }
+}
+
+/// Computes `(Work, stable_risk_extra)` for one serialized e-graph node (`cost.work` + `cost.stable`).
 pub fn node_work_and_extra(
     node: &egraph_serialize::Node,
     spec: &RegionPriceSpec,
     tables: &EGraphFactTables,
 ) -> (Work, f64) {
-    let ch_class = |idx: usize| -> Option<&str> {
-        node.children
-            .get(idx)
-            .and_then(|nid| tables.node_class.get(&nid.to_string()))
-            .map(String::as_str)
-    };
-    let ch_int = |idx: usize| -> Option<i64> {
-        let nid_s = node.children.get(idx)?.to_string();
-        tables.int_lits.get(&nid_s).copied().or_else(|| {
-            tables
-                .node_class
-                .get(&nid_s)
-                .and_then(|c| tables.int_classes.get(c).copied())
-        })
-    };
-    let ch_str = |idx: usize| -> Option<&str> {
-        let nid_s = node.children.get(idx)?.to_string();
-        tables
-            .str_lits
-            .get(&nid_s)
-            .or_else(|| {
-                tables
-                    .node_class
-                    .get(&nid_s)
-                    .and_then(|c| tables.str_classes.get(c))
-            })
-            .map(String::as_str)
-    };
+    let view = SerializedNodeView { node, tables };
+    node_work_and_extra_view(&view, spec)
+}
 
-    match node.op.as_str() {
+/// Single-source-of-truth `(Work, stable_risk_extra)` pricer over any [`PricingNodeView`].
+pub fn node_work_and_extra_view<V: PricingNodeView>(
+    view: &V,
+    spec: &RegionPriceSpec,
+) -> (Work, f64) {
+    match view.op_name() {
         "TermLeaf" => {
-            let Some(leaf_idx) = ch_int(0) else {
+            let Some(leaf_idx) = view.child_int(0) else {
                 return (Work::default(), 0.0);
             };
             let Some(info) = spec.leaves.get(&leaf_idx) else {
@@ -2073,13 +2123,13 @@ pub fn node_work_and_extra(
             (work, 0.0)
         }
         "TermReduce" => {
-            let Some(op_cls) = ch_class(0) else {
+            let Some(op_cls) = view.child_class(0) else {
                 return (Work { kernels: 1.0, ..Work::default() }, 0.0);
             };
-            let Some(operand_shape) = tables.shapes.get(op_cls) else {
+            let Some(operand_shape) = view.class_shape(op_cls) else {
                 return (Work { kernels: 1.0, ..Work::default() }, 0.0);
             };
-            let Some(p_idx) = ch_int(3).and_then(|v| usize::try_from(v).ok()) else {
+            let Some(p_idx) = view.child_int(3).and_then(|v| usize::try_from(v).ok()) else {
                 return (Work { kernels: 1.0, ..Work::default() }, 0.0);
             };
             let Some(p_info) = spec.params.get(p_idx) else {
@@ -2091,7 +2141,7 @@ pub fn node_work_and_extra(
                 .filter(|(ax, _)| !p_info.reduce_axes.contains(ax))
                 .map(|(_, &sz)| sz)
                 .collect();
-            let in_dt_opt = tables.dtypes.get(op_cls).map(String::as_str);
+            let in_dt_opt = view.class_dtype(op_cls);
             let out_dt = in_dt_opt.unwrap_or("float32");
             let in_elems = [num_elements(operand_shape)];
             let out_elems = [num_elements(&unreduced)];
@@ -2119,14 +2169,14 @@ pub fn node_work_and_extra(
             (work, 0.0)
         }
         "TermDot" => {
-            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(1)) else {
+            let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(1)) else {
                 return (Work::default(), 0.0);
             };
-            let (Some(left), Some(right)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
+            let (Some(left), Some(right)) = (view.class_shape(l_cls), view.class_shape(r_cls))
             else {
                 return (Work::default(), 0.0);
             };
-            let Some(p_idx) = ch_int(2).and_then(|v| usize::try_from(v).ok()) else {
+            let Some(p_idx) = view.child_int(2).and_then(|v| usize::try_from(v).ok()) else {
                 return (Work::default(), 0.0);
             };
             let Some(prod) = spec.params.get(p_idx).and_then(|p| p.product.as_ref()) else {
@@ -2195,21 +2245,21 @@ pub fn node_work_and_extra(
             (work, 0.0)
         }
         "TermBinary" => {
-            let op_name = ch_str(1).unwrap_or("");
+            let op_name = view.child_str(1).unwrap_or("");
             let extra = if spec.stable {
                 stable_risk(bound_as(op_name))
             } else {
                 0.0
             };
             if op_name == RESCALE_OP {
-                let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+                let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
                     return (Work::default(), extra);
                 };
-                let (Some(ls), Some(rs)) = (tables.shapes.get(l_cls), tables.shapes.get(r_cls))
+                let (Some(ls), Some(rs)) = (view.class_shape(l_cls), view.class_shape(r_cls))
                 else {
                     return (Work::default(), extra);
                 };
-                let work = broadcast_shapes(&[ls.as_slice(), rs.as_slice()])
+                let work = broadcast_shapes(&[ls, rs])
                     .map(|sh| Work {
                         exponentials: num_elements(&sh),
                         ..Work::default()
@@ -2220,77 +2270,81 @@ pub fn node_work_and_extra(
             if op_name == CONTRACTED_MUL {
                 return (Work::default(), extra);
             }
-            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+            let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
                 return (Work::default(), extra);
             };
-            let param_idx = ch_int(3);
+            let param_idx = view.child_int(3);
             let p_info = param_idx
                 .and_then(|v| usize::try_from(v).ok())
                 .and_then(|idx| spec.params.get(idx));
             let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
             let work =
-                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, false, tables);
+                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, false, view);
             (work, extra)
         }
         "TermCompare" => {
-            let (Some(l_cls), Some(r_cls)) = (ch_class(0), ch_class(2)) else {
+            let (Some(l_cls), Some(r_cls)) = (view.child_class(0), view.child_class(2)) else {
                 return (Work::default(), 0.0);
             };
-            let op_name = ch_str(1).unwrap_or("eq");
-            let param_idx = ch_int(3);
+            let op_name = view.child_str(1).unwrap_or("eq");
+            let param_idx = view.child_int(3);
             let p_info = param_idx
                 .and_then(|v| usize::try_from(v).ok())
                 .and_then(|idx| spec.params.get(idx));
             let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
             let work =
-                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, true, tables);
+                price_elementwise(spec, prim, p_info, &[l_cls, r_cls], param_idx, true, view);
             (work, 0.0)
         }
         "TermUnary" => {
-            let op_name = ch_str(1).unwrap_or("");
+            let op_name = view.child_str(1).unwrap_or("");
             let extra = if spec.stable {
                 stable_risk(op_name)
             } else {
                 0.0
             };
-            let Some(x_cls) = ch_class(0) else {
+            let Some(x_cls) = view.child_class(0) else {
                 return (Work::default(), extra);
             };
-            let param_idx = ch_int(2);
+            let param_idx = view.child_int(2);
             let p_info = param_idx
                 .and_then(|v| usize::try_from(v).ok())
                 .and_then(|idx| spec.params.get(idx));
             let prim = p_info.map(|p| p.prim_name.as_str()).unwrap_or(op_name);
-            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, tables);
+            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, view);
             (work, extra)
         }
         "TermConvert" => {
-            let Some(x_cls) = ch_class(0) else {
+            let Some(x_cls) = view.child_class(0) else {
                 return (Work::default(), 0.0);
             };
-            let param_idx = ch_int(1);
+            let param_idx = view.child_int(1);
             let p_info = param_idx
                 .and_then(|v| usize::try_from(v).ok())
                 .and_then(|idx| spec.params.get(idx));
             let prim = p_info
                 .map(|p| p.prim_name.as_str())
                 .unwrap_or("convert_element_type");
-            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, tables);
+            let work = price_elementwise(spec, prim, p_info, &[x_cls], param_idx, false, view);
             (work, 0.0)
         }
         "TermSelect" => {
-            let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
+            let (Some(c0), Some(c1), Some(c2)) =
+                (view.child_class(0), view.child_class(1), view.child_class(2))
+            else {
                 return (Work::default(), 0.0);
             };
             let work =
-                price_elementwise(spec, "select_n", None, &[c0, c1, c2], None, false, tables);
+                price_elementwise(spec, "select_n", None, &[c0, c1, c2], None, false, view);
             (work, 0.0)
         }
         "TermClamp" => {
-            let (Some(c0), Some(c1), Some(c2)) = (ch_class(0), ch_class(1), ch_class(2)) else {
+            let (Some(c0), Some(c1), Some(c2)) =
+                (view.child_class(0), view.child_class(1), view.child_class(2))
+            else {
                 return (Work::default(), 0.0);
             };
-            let work = price_elementwise(spec, "clamp", None, &[c0, c1, c2], None, false, tables);
+            let work = price_elementwise(spec, "clamp", None, &[c0, c1, c2], None, false, view);
             (work, 0.0)
         }
         "TermStepped" | "TermMerged" | "TermFinished" | "TermHeld" => {
