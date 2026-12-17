@@ -24,6 +24,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax._src import ad_util, config as jax_config, core as jax_core, effects as jax_effects
+from jax._src.hijax import HiPrim
 from jax._src.literals import TypedNdArray
 from jax.core import ShapedArray
 from jax.experimental.layout import Layout
@@ -552,6 +553,19 @@ def _parameter_key(value, seen: set[int] | None) -> Hashable:
     return _parameter_key_other(value, kind, set() if seen is None else seen)
 
 
+def _stated_function(value: types.FunctionType, at: str) -> Hashable:
+    """A function a primitive object holds by every binding of it (`dew._stated.stated`: its code, the
+    globals it reads and its closure by value, its defaults and keyword defaults), equal in every process
+    that holds one computing alike; by its identity where no statement holds it (a value of a trace it
+    closes over), which keeps a key holding it this process's own."""
+    from dew._stated import Unestablished, stated
+
+    try:
+        return "stated function", stated(value, at)
+    except Unestablished:
+        return "object", _named(type(value)), _Identity(value)
+
+
 def _array_key(value, kind: type) -> Hashable:
     """Cross-process array digest (`parameter_key`), never transferring non-addressable global shards."""
     if isinstance(value, jax.Array) and not value.is_fully_addressable:
@@ -607,6 +621,13 @@ def _parameter_key_other(value, kind: type, seen: set[int]) -> Hashable:
     if isinstance(value, _rime_facts.VALUE_TYPES):
         _, arguments = value.__reduce__()
         return "rime", _named(kind), _parameter_key(arguments, seen)
+    if isinstance(value, HiPrim):
+        # A JAX primitive object of its class's (a linear map's, `generation.linear_map`): its class, the
+        # types it reads and makes and its parameters, all its program reads; each function among them by
+        # every binding of it (`_stated_function`), which its lowering and transposition trace.
+        params = {name: _stated_function(part, f"a {_named(kind)}'s {name}")
+                  if isinstance(part, types.FunctionType) else part for name, part in value.params.items()}
+        return "hi primitive", _named(kind), _parameter_key((value.in_avals, value.out_aval, params), seen)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return _dataclass_param_key(value, kind, seen, lambda part: _parameter_key(part, seen))
     if (boxed := _container_param_key(value, kind, lambda part, _: _parameter_key(part, seen), seen,

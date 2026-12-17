@@ -695,6 +695,58 @@ def test_a_kernel_body_holding_a_custom_derivative_keeps_a_program_every_process
     assert portable
 
 
+@pytest.mark.parametrize("choice", ["chosen", "none"])
+def test_a_kernel_body_holding_a_linear_map_keeps_a_program_every_process_states(choice):
+    """A kernel's body holding a linear map (`generation.linear_map`, a block-scaled decode in a prologue),
+    traced within a block choosing a kernel (`generation.chosen`) or none, has a program every process
+    states: the trace context the map holds for its transposition (`_cache.carried`) is plain data, each
+    state by its name."""
+    import contextlib
+
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def body(x_ref, o_ref):
+        o_ref[...] = generation.linear_map(lambda scale, moving: moving * scale,
+                                           lambda scale, cotangent: cotangent * scale, 2.0, x_ref[...])
+
+    kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    with generation.chosen(grouped_matmul="xla") if choice == "chosen" else contextlib.nullcontext():
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+    launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+    _, portable = kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+    assert portable
+
+
+def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_apart():
+    """Two kernels' bodies each holding a linear map (`generation.linear_map`) whose functions differ from
+    the other's in a keyword default alone (`lambda residuals, x, *, scale=gain: x * scale` and its pullback
+    alike, at two gains, neither closing over it): each a program every process states, and the two keyed
+    apart, as they compute apart."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def keyed(gain: float) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            o_ref[...] = generation.linear_map(lambda residuals, x, *, scale=gain: x * scale,
+                                               lambda residuals, cotangent, *, scale=gain: cotangent * scale,
+                                               (), x_ref[...])
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (doubled, portable), (tripled, also) = keyed(2.0), keyed(3.0)
+    assert portable and also and doubled != tripled
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
