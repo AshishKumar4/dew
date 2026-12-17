@@ -28,6 +28,7 @@ from dew._coordination import (
     agreed,
     agreed_outcome,
     agreed_same,
+    agreed_values,
     broadcast_from_process_zero,
     from_every_process,
 )
@@ -550,7 +551,6 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     passes: list[tuple[_Accumulators, _LossSums]] = []
     scores: dict[str, float] = {}
     previews: tuple[Artifact, ...] = ()
-    source = iterator = None
     last = None
     scored = records = 0
     # The tokens the batches' loss scored and those they computed, on the host, for a split the loss
@@ -559,18 +559,13 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
-        def open_source() -> None:
-            # Each name is bound as it is built, so a failure part way
-            # through still leaves the cleanup below what to close.
-            nonlocal mesh, source, iterator
-            mesh = MeshSpec().build() if mesh is None else mesh
-            partition = DataPartition.of(mesh)
-            source = batches(partition)
-            iterator = _Microbatches(iter(source), _local_rows(microbatch, partition))
+    def partition() -> DataPartition:
+        nonlocal mesh
+        mesh = MeshSpec().build() if mesh is None else mesh
+        return DataPartition.of(mesh)
 
-        agreed("iterator construction", open_source)
-        assert iterator is not None and mesh is not None
+    with _validation_read(batches, partition, "iterator construction", microbatches(microbatch)) as iterator:
+        assert mesh is not None
         # A pass that writes its scoring artifacts evaluates its batches, whatever metrics it scores.
         evaluating = bool(metrics) or kept
         # A scoring an objective's own `evaluate` runs, which may read its programs' results on the host,
@@ -714,22 +709,11 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     shapes = []
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
-    source = iterator = None
-    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
-        def opened() -> None:
-            nonlocal source, iterator
-            source = batches(DataPartition.of(mesh))
-            iterator = iter(source)
-
-        agreed(f"{split} iterator construction", opened)
-        assert iterator is not None
-        last, seen = None, set()
-        for index in range(WARM_BATCHES if warming else 1):
-            held, available = _next_batch(iterator, index)
-            if not available:
-                break
-            held, last, batch = _covered(mesh, held, last, index, objective.inputs, place=placed_abstract)
-            held = None
+    opened = _validation_read(batches, lambda: DataPartition.of(mesh), f"{split} iterator construction")
+    with opened as iterator:
+        seen: set = set()
+        for index, batch in enumerate(_agreed_prefix(iterator, mesh, objective.inputs,
+                                                     WARM_BATCHES if warming else 1)):
             _admitted(objective, batch, seen)
             if not index:
                 _metrics_read(metrics, batch, split)
@@ -766,11 +750,49 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
     if admitted is not None:
         prepare(_microbatch_shapes(admitted, microbatch)[:WARM_BATCHES])
         return
-    partition = DataPartition.of(mesh)
-    iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
-    with exited(lambda failed: _close_source(iterator, failed)):
-        prefix = itertools.islice(iterator, WARM_BATCHES)
-        prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
+    with _validation_read(batches, lambda: DataPartition.of(mesh), "warm iterator construction") as read:
+        # Read before any program's agreement, each batch under the pool's (row 17463's review: a rank whose
+        # read ended or failed met its close's agreement where a peer met a batch's), for its shapes alone,
+        # as admission keeps them: no value read (`inputs` None, which admission and live scoring check), its
+        # microbatches cut as shapes, never its arrays, and no batch read past the one whose cuts complete
+        # the warm (every rank's batch the same rows, agreed in its cover's round, so every rank stops at
+        # the same one).
+        cut = (part for batch in _agreed_prefix(read, mesh, None, WARM_BATCHES)
+               for part in _microbatch_shapes([split_fields(batch)[0]], microbatch))
+        prepare(list(itertools.islice(cut, WARM_BATCHES)))
+
+
+@contextlib.contextmanager
+def _validation_read(batches, share: Callable[[], DataPartition], phase: str,
+                     view: Callable[[Iterator[Batch], DataPartition], Iterator[Batch]] | None = None
+                     ) -> Iterator[Iterator[Batch]]:
+    """A validation split's read (`batches`) on this rank's share (`share`): the read opened and its iterator
+    taken under one agreement (`phase`), so a rank whose opening fails fails every rank's there, seen as the
+    caller reads it (`view`: a training microbatch at a time, `microbatches`; the iterator itself where none),
+    and closed on every exit, every rank meeting its close's agreement (`_close_source`, through `exited`):
+    what was opened, the read where its iterator never was. The one scope of each validation read (scoring,
+    admission, a warm compiled ahead; row 17463: each opened its own, a warm's outside its cleanup)."""
+    source = iterator = None
+
+    def opened() -> None:
+        # Each name bound as it is built, so a failure part way leaves the close what to close.
+        nonlocal source, iterator
+        partition = share()
+        source = batches(partition)
+        iterator = iter(source)
+        if view is not None:
+            iterator = view(iterator, partition)
+
+    with exited(lambda failed: _close_source(iterator if iterator is not None else source, failed)):
+        agreed(phase, opened)
+        assert iterator is not None
+        yield iterator
+
+
+def microbatches(microbatch: int | None) -> Callable[[Iterator[Batch], DataPartition], Iterator[Batch]]:
+    """A validation read's view, a training microbatch (`microbatch`) at a time on a share
+    (`_Microbatches`)."""
+    return lambda batches, partition: _Microbatches(batches, _local_rows(microbatch, partition))
 
 
 class _Microbatches:
@@ -905,11 +927,32 @@ def _next_batch(iterator: Iterator, index: int) -> tuple[Batch | None, int]:
     return batch, available
 
 
+def _agreed_prefix(iterator: Iterator[Batch], mesh: Mesh, inputs: InputSpec | None, count: int
+                   ) -> Iterator[Batch]:
+    """Up to `count` batches of a validation read's `iterator`, placed abstract (`placed_abstract`), each read
+    and covered under the pool's agreements as live scoring reads them (`_next_batch`, `_covered`), ending on
+    every rank where every rank's read has: an admission's, its values bounded by `inputs`, and a warm's
+    compiled ahead, which reads no value (`inputs` None)."""
+    last = None
+    for index in range(count):
+        held, available = _next_batch(iterator, index)
+        if not available:
+            return
+        held, last, batch = _covered(mesh, held, last, index, inputs, abstract=True)
+        yield batch
+
+
 def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
-             inputs: InputSpec | None, *, place: Callable[[Mesh, Batch], Batch] = shard_batch
-             ) -> tuple[Batch, Batch | None, Batch]:
+             inputs: InputSpec | None, *, abstract: bool = False) -> tuple[Batch, Batch | None, Batch]:
     """Check token bounds before placement. Cover a drained rank with a copy marked as all
-    repeats, and agree any error before scoring it."""
+    repeats, and agree any error before scoring it. A pass that scores its batches' signatures alone
+    (`abstract`: an admission's, a warm's) places them abstract (`placed_abstract`) and keeps a drained
+    rank's replay as shapes, bringing no device array to the host (row 17463's review)."""
+    place = placed_abstract if abstract else shard_batch
+
+    def retained(leaf: jax.Array) -> jax.Array | jax.ShapeDtypeStruct:
+        return jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) if abstract else jax.device_get(leaf)
+
     def cover() -> tuple[Batch, Batch | None, Batch]:
         if batch is not None:
             if inputs is not None:
@@ -918,7 +961,7 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
             # Only a drained rank needs to replay a previous share. Retain the host rows,
             # never a placed copy. A reader can also yield process-local device arrays.
             kept = None if jax.process_count() == 1 else jax.tree.map(
-                lambda x: jax.device_get(x) if isinstance(x, jax.Array) else x, held)
+                lambda x: retained(x) if isinstance(x, jax.Array) else x, held)
         elif last is None:
             raise ValueError(
                 f"process {jax.process_index()}'s reader yields no batch while a peer's yields one; "
@@ -928,7 +971,16 @@ def _covered(mesh: Mesh, batch: Batch | None, last: Batch | None, index: int,
             held, kept = {**last, VALID_ROWS: np.zeros(rows_of(last), bool)}, last
         return held, kept, place(mesh, held)
 
-    return agreed(f"batch cover and placement {index}", cover)
+    # Each rank's rows said in the cover's own round: an abstract pass's signatures are its share's rows
+    # placed (`placed_abstract`), which every rank's has to be alike before any cuts or scores them (row
+    # 17463's review: a rank of a shorter share cut fewer microbatches and went on alone).
+    covered, rows = agreed_values(f"batch cover and placement {index}", cover,
+                                  lambda covered: rows_of(covered[0]))
+    if abstract and len(set(rows)) > 1:
+        raise ValueError(f"the validation shares' batch {index} holds {rows} rows, process by process: each "
+                         "process's share of a batch holds as many rows (Dew's readers fill a short one with "
+                         "repeats, `VALID_ROWS` False), and a reader of your own has to as well")
+    return covered
 
 
 def _validated(batch: Batch) -> Batch:
@@ -1101,13 +1153,13 @@ def _close_source(held, primary: BaseException | None) -> None:
     recoverable one is the one raised instead, the pass's noted on it. Every
     rank meets one agreement here, whatever it met (`agreed_outcome`, every
     failure fatal): its word its close's failure, or its pass's own where that
-    is fatal, so a fatal failure on any rank, an interrupt of its read or of
-    its close, ends the pass on every rank, a peer's as a `PeerFailure` naming
-    it, never the recoverable failure a caller goes on past (`Evaluation.run`,
-    `Evaluator.survived`); no rank chooses by the class of what it met alone
-    whether to meet its peers (row 17357: the peers went on; its review: a rank
-    whose read was interrupted left the agreement its peers, which met the
-    interrupt as a `PeerFailure`, entered).
+    is fatal, so a fatal failure on any rank ends the pass on every rank, an
+    interrupt of its read or of its close a peer's as a `PeerCancelled` naming
+    it, never an `Exception` a caller goes on past (`Evaluation.run`,
+    `Evaluator.survived`; row 17461: a `PeerFailure`); no rank chooses by the
+    class of what it met alone whether to meet its peers (row 17357: the peers
+    went on; its review: a rank whose read was interrupted left the agreement
+    its peers entered).
     """
     error = None
     try:
