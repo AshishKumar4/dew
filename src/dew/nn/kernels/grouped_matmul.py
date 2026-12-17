@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterator
 
 import jax
 import jax.numpy as jnp
+import tokamax
 
 from dew import _cache
 from dew._rime.op_work import eight
@@ -522,6 +523,28 @@ class _Weighed:
 
     def __init__(self) -> None:
         self.found: list[tuple[base.Call, str]] = []
+
+
+def _receipt(entry: tuple[base.Call, str]) -> tuple[base.Call, str]:
+    """A weighed call (`weighed`) as a held trace keeps it (`_cache.collecting`): its templates' bindings,
+    each array an abstract value of its shape, dtype, weak type and placement (`jax.ShapeDtypeStruct`), a
+    NumPy array (a table's stated sizes) as it is: what a weighing reads of the call (its template's derived
+    tile, its launch's residency), none of the arrays or hook sides of the trace that made it."""
+    call, kernel = entry
+    return base.Call({name: (template, tokamax.BoundArguments(ba.op, jax.tree.map(_abstract, ba.arguments)))
+                      for name, (template, ba) in call.bound.items()}, call.target), kernel
+
+
+def _abstract(leaf):
+    """`leaf` as `_receipt` keeps it: an array (a tracer among them) its abstract value, another as it is."""
+    if not isinstance(leaf, jax.Array):
+        return leaf
+    held = jax.typeof(leaf)
+    return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=held.weak_type, sharding=held.sharding,
+                                manual_axis_type=held.mat)
+
+
+_cache.collecting(_cache.KERNEL_WEIGHED, "found", receipt=_receipt)
 
 
 @contextlib.contextmanager

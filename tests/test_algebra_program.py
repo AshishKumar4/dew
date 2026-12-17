@@ -222,34 +222,50 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
 
 
 def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_into_each():
-    """A marked span traced while a weighing collects the calls its trace selects (`grouped_matmul.weighed`,
-    as the fusion pass weighs each region it prices, each its own collection) is held for the next weighing
-    (its key states that one collects, never which: `_cache.collecting`) and collects what its trace
-    collected into each weighing that takes it; traced again where none collects."""
+    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) traced while a weighing
+    collects the calls its trace selects (`grouped_matmul.weighed`, as the fusion pass weighs each region it
+    prices, each its own collection) is held for the next weighing, its caller traced afresh (its key states
+    that one collects, never which: `_cache.collecting`), and collects into each weighing that takes it the
+    calls it selected as their receipts (`grouped_matmul._receipt`: each binding its shape, dtype and
+    placement, no array or tracer of the trace that made it), alike in both; traced again where none
+    collects."""
     import contextlib
 
-    from dew import _cache
+    from jax.core import Tracer
+
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
-    from dew.nn.kernels import grouped_matmul
+    from dew.nn.kernels import gemm, generation, grouped_matmul
 
-    def scaled(x):
-        if (weighing := _cache.KERNEL_WEIGHED.value) is not None:
-            weighing.found.append(("a call", "its kernel"))
-        return x * 2.0
+    span = derivatives.marked(Algebra(), lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32,
+                                                                 interpret_on_cpu=True))
+    operands = (jnp.ones((128, 64), jnp.bfloat16), jnp.ones((64, 128), jnp.bfloat16))
 
-    span = derivatives.marked(Algebra(), scaled)
-
-    def run(*, weighing: bool) -> tuple[float, list]:
-        """The span's value and what the weighing around it collected, its caller traced afresh."""
+    def run(*, weighing: bool) -> list:
+        """What the weighing around the span collected, its caller traced afresh."""
         with grouped_matmul.weighed() if weighing else contextlib.nullcontext([]) as found:
-            return float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]), list(found)
+            jax.jit(lambda x, w: span(x, w)).trace(*operands)
+            return list(found)
 
-    before = set(derivatives._SPANS.held)
-    assert (run(weighing=True), run(weighing=True)) == ((2.0, [("a call", "its kernel")]),) * 2
-    assert len(set(derivatives._SPANS.held) - before) == 1
-    assert run(weighing=False) == (2.0, [])
-    assert len(set(derivatives._SPANS.held) - before) == 2
+    def bindings(found: list) -> list:
+        return [leaf for call, _ in found for _, bound in call.bound.values()
+                for leaf in jax.tree.leaves(bound.arguments)]
+
+    with generation.assumed("sm90", interpreted=True):
+        before = set(derivatives._SPANS.held)
+        first = run(weighing=True)
+        traced = set(derivatives._SPANS.held)
+        second = run(weighing=True)
+        held = set(derivatives._SPANS.held)
+        unweighed = run(weighing=False)
+    assert first and [kernel for _, kernel in first] == [kernel for _, kernel in second], (first, second)
+    assert traced > before and held == traced and set(derivatives._SPANS.held) > held
+    assert not [leaf for leaf in bindings(first) + bindings(second) if isinstance(leaf, (Tracer, jax.Array))]
+    def typed(found: list) -> list:
+        return [(leaf.shape, leaf.dtype) for leaf in bindings(found) if isinstance(leaf, jax.ShapeDtypeStruct)]
+
+    assert typed(first) == typed(second) != []
+    assert unweighed == []
 
 
 @pytest.mark.parametrize("copied", [False, True], ids=["under its caller's table", "under its copy"])
