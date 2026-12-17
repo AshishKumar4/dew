@@ -14,6 +14,7 @@ from typing import Literal
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax.typing import PrecisionLike
 
 from dew import _cache
@@ -153,14 +154,18 @@ def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: 
     split = rows_split(d)
     if split is None:
         raise _unconsumed("where a mesh splits its rows alone")
-    group_sizes = jnp.full((1,), d.shape[0], jnp.int32) if group_sizes is None else group_sizes
+    # A dense product's one group a device's rows, known as it traces; a grouped one's its share of each.
+    table = () if options['dense'] else (group_sizes,)
 
-    def local(d, matrix, group_sizes, *sides):
-        sizes = local_sizes(group_sizes, d.shape[0], mesh_axes(split[0]))
-        return _consumed((hook, sides, axes, dtypes), d, matrix, sizes, stored, summed, options)
+    def local(d, matrix, *rest):
+        sizes = (np.full((1,), d.shape[0], np.int32) if options['dense']
+                 else local_sizes(rest[0], d.shape[0], mesh_axes(split[0])))
+        return _consumed((hook, rest[len(table):], axes, dtypes), d, matrix, sizes, stored, summed, options)
 
-    rowless = tuple(place for place, side_axes in enumerate(axes, start=3) if 'rows' not in side_axes)
-    return on_shards(local, split, (d, matrix, group_sizes, *sides), whole=(1, 2, *rowless))
+    rowless = tuple(place for place, side_axes in enumerate(axes, start=2 + len(table))
+                    if 'rows' not in side_axes)
+    whole = (1, *range(2, 2 + len(table)), *rowless)
+    return on_shards(local, split, (d, matrix, *table, *sides), whole=whole)
 
 
 def _consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
