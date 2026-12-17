@@ -394,6 +394,17 @@ def _laid_keys(values, rows: int, fill: int) -> jax.Array:
     return jnp.broadcast_to(padded, (rows, padded.shape[-1]))
 
 
+def rows_mapped[R](local: Callable[..., R], *operands) -> R:
+    """`local(*operands)`, a map of a call's rows each to a row of its own (every operand's leading axis and
+    its results' its rows), on each shard of the rows as they lie on Explicit and Auto axes alike
+    (`sharding.rows_on_mesh` of the first operand, the one boundary the top-k mask's and the packing's
+    maps read), so each device's call holds its own rows alone; on the Explicit axes alone (`row_shards`)
+    where no automatic axis is active."""
+    if not automatic_axes():
+        return row_shards(local, *operands)
+    return on_shards(local, P(rows_on_mesh(operands[0])[0]), operands)
+
+
 def _packed_on_shards(chosen, groups, own, documents):
     """`packed_bits` of a selection (`selected_bits`' operands) on each shard of its rows where a mesh's
     automatic axes are active, its batch and queries split as they lie on Explicit and Auto axes alike
