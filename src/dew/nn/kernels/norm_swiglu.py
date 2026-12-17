@@ -92,8 +92,6 @@ from .templates.hooks import Hook
 
 IMPLEMENTATIONS = ('auto', 'xla', 'pallas')
 DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
-NARROW_WIDTH = 8192
-"""The widest row the kernels hold in one register tile; a wider one walks its columns in steps (row 820)."""
 ROW_ELEMENTS = 2048
 """The heuristic forward's and reverse's register tile, in elements a program holds of a step's rows."""
 ROW_BLOCKS = 12
@@ -459,14 +457,13 @@ def _norm_whole(x, scale, inject) -> int:
 @dataclasses.dataclass(frozen=True)
 class NormCase:
     """A norm call as the norm selector reads it (`NORM`): the `dtypes` it reads and writes (its input,
-    its output, its weight's and its gate's where it has them), its `width` (0 without a feature axis)
-    and whether it is `empty`; whether its weight is a vector over the features (`scale_fits`), a
+    its output, its weight's and its gate's where it has them) and whether it is `empty` (no rows or no
+    feature axis); whether its weight is a vector over the features (`scale_fits`), a
     residual branch is the input's shape and adds in its dtype (`branch_fits`) and a gate its shape
     (`gate_fits`), and its operands' mesh placement fits (`placed`); whether an activation the kernel does
     not apply follows it (`activated`: none `elementwise`), its statistics are fp32's and a gated norm's
     `activation` (None for a plain one); every gated form (`GATED_FORMS`) the kernels take alike."""
     dtypes: tuple[np.dtype, ...]
-    width: int
     empty: bool
     scale_fits: bool
     branch_fits: bool
@@ -478,11 +475,13 @@ class NormCase:
 
     @property
     def received(self) -> bool:
-        """Whether a receipt measured the fused norm faster or on par over rows like these (`NORM`): bf16 or
-        fp16 rows that fit the register tile (`NARROW_WIDTH`), a residual branch joining them or not (the
-        pre-norm seam, an injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and
-        its composed step ran every hyper-connection seam in XLA's for want of the route, row 16793)."""
-        return jnp.dtype(self.dtypes[0]) in RECEIVED and self.width <= NARROW_WIDTH
+        """Whether the fused norm is the default over rows like these (`NORM`): bf16 or fp16 rows, which a
+        receipt measured faster or on par, a residual branch joining them or not (the pre-norm seam, an
+        injected one: an H100's stream rows trained in 0.74x QuACK's time, row 16760, and its composed step
+        ran every hyper-connection seam in XLA's for want of the route, row 16793), at every width: a row
+        wider than a program's register tile walks its columns in steps (row 820), where a cap on the width
+        left a 12288-wide model's H100 seams to XLA's (row 17527)."""
+        return jnp.dtype(self.dtypes[0]) in RECEIVED
 
 
 GATED_FORMS = ('gate after', 'gate after, rounded', 'gate first', 'gate first, rounded')
@@ -501,7 +500,7 @@ def norm_case(x, scale, dtype, axes, *, branch=None, gate=None, epilogue=None, f
     return NormCase(
         dtypes=tuple(jnp.dtype(dtype_of) for dtype_of in (x.dtype, dtype, *(
             operand.dtype for operand in (scale, gate) if operand is not None))),
-        width=x.shape[-1] if x.shape else 0, empty=not x.shape or x.size == 0,
+        empty=not x.shape or x.size == 0,
         scale_fits=scale is None or scale.shape == x.shape[-1:] or (scale.ndim == 2 and x.ndim >= 2
                                                                     and scale.shape == x.shape[-2:]),
         # A branch no wider than the stream: its sum the stream's dtype, as an fp32 residual stream and a
@@ -539,8 +538,6 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
     *_dtype_requirements('RMSNorm', NormCase),
     Requirement('empty', lambda case: not case.empty, "RMSNorm needs nonempty rows with a feature axis",
                 row=INHERENT),
-    Requirement('width', lambda case: case.width > 0, "RMSNorm needs a feature axis of some width",
-                row=INHERENT),
     Requirement('scale', lambda case: case.scale_fits,
                 "the kernel takes a vector scale over the features, or one a row of each period of rows "
                 "(`[groups, features]` over rows laid `[..., groups, features]`), not another broadcast",
@@ -557,8 +554,8 @@ NORM_SUPPORTS: tuple[Requirement[NormCase], ...] = (
                 row=INHERENT),
 )
 """The fused norms' requirements: a plain, stream and gated RMSNorm over fp32 or bf16 rows, with fp32
-statistics, a vector weight, and operands placed as the kernel reads them; rows past `NARROW_WIDTH` features
-walk their columns in steps."""
+statistics, a vector weight, and operands placed as the kernel reads them; a row wider than a program's
+register tile walks its columns in steps."""
 
 RECEIVED = (jnp.dtype(jnp.bfloat16), jnp.dtype(jnp.float16))
 """The dtypes whose rows the fused norm and SiLU product measured faster than XLA's fusions of the same math,
