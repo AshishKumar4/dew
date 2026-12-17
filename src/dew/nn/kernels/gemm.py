@@ -383,10 +383,11 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
     d_lhs, d_prologue, operand, d_weights = None, (), None, None
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
+        read_options = {**options, 'gather': read}  # the input gradient's products' call options
         if isinstance(scatter, combined.Combined):
             # The input gradient's product, wide, weighed (`combined.pulled`, the routes' weights' too).
             product = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes, None, (), (), compute,
-                                        {**options, 'gather': read}, wide_rows=True)[0]
+                                        read_options, wide_rows=True)[0]
             rows = (applied if call.keep_applied else _meaning_of(prologue)(pulled_lhs, *prologue_arrays)
                     if callable(prologue) else tokens if gather is None else tokens[rows_of])
             d_operand, d_weights = combined.pulled(product, rows.astype(compute), scatter)
@@ -394,14 +395,12 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = ()) -> tuple:
                                  if prologue is None else
                                  _prologue_cotangents(prologue, pulled_lhs, prologue_arrays, prologue_axes,
                                                       group_sizes, d_operand.astype(compute), compute,
-                                                      {**options, 'gather': read}))
+                                                      read_options))
             d_prologue = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
         else:
-            d_lhs, d_prologue, operand = _input_cotangents(pulled_lhs, d_products, matrices, group_sizes,
-                                                           prologue, prologue_arrays, prologue_axes, compute,
-                                                           {**options, 'gather': read},
-                                                           wide_rows=gather is not None,
-                                                           emit_operand=not call.keep_applied)
+            d_lhs, d_prologue, operand = _input_cotangents(
+                pulled_lhs, d_products, matrices, group_sizes, prologue, prologue_arrays, prologue_axes,
+                compute, read_options, wide_rows=gather is not None, emit_operand=not call.keep_applied)
         if gather is not None:
             d_lhs = tokens_summed(d_lhs, tokens, gather_rows(gather), gathered)
     # Read the retained forward operand if there is one; otherwise use the VJP's side output or form
