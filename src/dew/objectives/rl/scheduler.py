@@ -155,6 +155,7 @@ from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
 from dew.objectives.base import Objective, Shown, own_objective
+from dew.inference.rollouts import counted
 from dew.sampling.text import Sampling
 from dew.state import TrainState
 
@@ -540,7 +541,7 @@ class Asynchronous:
         key = jax.random.fold_in(self._key, self._submissions)
         self._submissions += 1
         futures = self.source.submit(group.task, len(samples), version=version, key=key,
-                                     loop_passes=group.passes)
+                                     **counted(self.source.submit, group.passes, "a session source's submit"))
         group.live.extend(_Sample(index, attempt, version, future)
                           for (index, attempt), future in zip(samples, futures, strict=True))
 

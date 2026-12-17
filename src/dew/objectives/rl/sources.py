@@ -47,7 +47,7 @@ from uuid import uuid4
 import jax
 
 from dew.inference.engine import settled
-from dew.inference.rollouts import INFRASTRUCTURE, Draw, RolloutServer
+from dew.inference.rollouts import INFRASTRUCTURE, Draw, RolloutServer, counted
 
 from .episodes import Environment, Episode, EpisodeId, EpisodeProgress, EpisodeStatus, session_of, step_action
 from .rollout import PromptTask, Reward, scored_draw
@@ -165,7 +165,8 @@ class EnvironmentSource:
         handle.wake.clear()
         if handle.cancelled:
             return None
-        pending = self.server.submit(context, self.max_new_tokens, key=key, loop_passes=passes)
+        pending = self.server.submit(context, self.max_new_tokens, key=key,
+                                     **counted(self.server.submit, passes, "a rollout server's submit"))
         pending.add_done_callback(lambda _: handle.wake.set())
         handle.wake.wait()
         if handle.cancelled and not pending.done():
@@ -263,8 +264,9 @@ class PromptSource:
         """`samples` draws of `task`'s prompt under policy `version`, at a looped model's `loop_passes`
         where given (`RolloutServer.submit`'s)."""
         prompt = PromptTask.of(task)
+        keywords = counted(self.server.submit, loop_passes, "a rollout server's submit")
         return [self._scored(task, prompt, version, self.server.submit(
-            prompt.ids, self.max_new_tokens, key=jax.random.fold_in(key, k), loop_passes=loop_passes))
+            prompt.ids, self.max_new_tokens, key=jax.random.fold_in(key, k), **keywords))
                 for k in range(samples)]
 
     def cancel(self, futures: Sequence[Future[Session]]) -> None:
