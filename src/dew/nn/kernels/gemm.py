@@ -345,14 +345,14 @@ class _Call:
 
 
 def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: Hook | None = None,
-            stored_as: tuple[str, ...] = ()) -> tuple:
+            stored_as: tuple[str, ...] = (), operand: int = 0) -> tuple:
     """`gemm`'s reverse mode at `call` (its launch's `Realization.pulled`): the cotangents of the operands'
     leaves at `live`, from the outputs' `cotangent`, None for an output no reverse pass reaches. With `hook`
-    (its `Realization.hooked`: the rows' cotangent's consumers), `(fused, rest)`: the hook's results in
-    `stored_as`' dtypes, formed as its input gradient's epilogue (`RowsCotangent`), and the other
-    leaves'; refused (`KernelRefused`) where that product is no plain call's one launch (its rows gathered,
-    scattered or formed by a prologue, a pair or matrices beside, its operand held) or a side spans none of
-    the cotangent's dimensions (`pulled_sides`)."""
+    (its `Realization.hooked`, at `operand` 0: the rows' cotangent's consumers), `(fused, rest)`: the hook's
+    results in `stored_as`' dtypes, formed as its input gradient's epilogue (`RowsCotangent`), and the other
+    leaves'; refused (`KernelRefused`) at another operand, or where that product is no plain call's one
+    launch (its rows gathered, scattered or formed by a prologue, a pair or matrices beside, its operand
+    held) or a side spans none of the cotangent's dimensions (`pulled_sides`)."""
     prologue, prologue_axes, epilogue, epilogue_axes = (call.prologue, call.prologue_axes, call.epilogue,
                                                         call.epilogue_axes)
     dtypes, several, compute, plain = call.dtypes, call.several, call.compute, call.plain
@@ -392,7 +392,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     consumers = None
     if hook is not None:
         laid = pulled_sides(hook.sides, tokens.shape)
-        if laid is None or hook.fn is None or len(matrices) > 1 or d_products[0] is None or any(
+        if laid is None or hook.fn is None or operand or len(matrices) > 1 or d_products[0] is None or any(
                 part is not None for part in (prologue, gather, scatter, applied)):
             raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
                 "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
