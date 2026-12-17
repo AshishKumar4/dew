@@ -113,9 +113,9 @@ READS = {
     # A core read's seventeen sources of sixteen table rows: its walks take its sources a group at a time.
     "anchored, seventeen sources of sixteen table rows": {"kind": "anchored", "stream": True, "sources": 17,
                                                            "rows": 16, "lead": (2, 4)},
-    # Sixty-four table rows: even one source's reverse holds them a share at a time.
+    # Wide tables: even one source's reverse holds them a share at a time, a mixture's at more rows.
     "anchored, sixty-four table rows": {"kind": "anchored", "stream": True, "rows": 64, "lead": (2, 4)},
-    "mixture, sixty-four table rows": {"kind": "mixture", "rows": 64, "lead": (2, 4)},
+    "mixture, ninety-six table rows": {"kind": "mixture", "rows": 96, "lead": (2, 4)},
 }
 
 
@@ -199,9 +199,10 @@ def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_on
         assert not refusals.misses()
         binaries = assembled.binaries(executable)
     assert {call.name for call in calls} == LAUNCHES, [call.name for call in calls]
-    spilled = {binary.kernel: (binary.registers, binary.frame)
-               for binary in binaries if binary.kernel.startswith("mixed_")}
-    assert spilled and not any(bytes_ for _, bytes_ in spilled.values()), spilled
+    # Every launch's binary, each tile's walk its own though they share a name.
+    spilled = [(binary.kernel, binary.registers, binary.frame)
+               for binary in binaries if binary.kernel.startswith("mixed_")]
+    assert len(spilled) >= len(LAUNCHES) and not any(frame for _, _, frame in spilled), spilled
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():

@@ -48,9 +48,10 @@ def _target():
     return generation.gpu_target() if generation.backend() == "gpu" else generation.interpreted_target()
 
 
-def _capacity(target, vectors: int) -> int:
-    """Power-of-two tile under the register budget for the live fp32 vectors."""
-    available = max(1, _held(target, scan.THREADS) // vectors)
+def _capacity(target, vectors: int, reserved: int = 0) -> int:
+    """Power-of-two tile under the register budget for the live fp32 vectors, beside `reserved` registers a
+    thread holds whatever the tile's width (its scalars)."""
+    available = max(1, (_held(target, scan.THREADS) - reserved) // vectors)
     return scan.THREADS << (available.bit_length() - 1)
 
 
@@ -73,14 +74,15 @@ def warp_threads() -> int:
     return _target().multiprocessor.warp_threads
 
 
-def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1):
+def _warpgroup(entry, operands, out_type, *, name, grid, width, vectors, interpret, scratch=(), cluster=1,
+               scalars: int = 0):
     target = _target()
     family = bundles.of(target.generation, jnp.bfloat16, scoped=True)
     if family is None:
         raise ValueError(f"{name} requires a GPU family for {target.generation}")
-    # A vector occupies its thread's share of the width. Allow for one live set
-    # of operands and results, and cap residency at the number of programs issued.
-    words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS)
+    # A vector occupies its thread's share of the width, a scalar a register whatever it. Allow for one live
+    # set of operands and results, and cap residency at the number of programs issued.
+    words = resources.peak_registers(width * vectors, overhead=resources.CONTROL_REGISTERS + scalars)
     reduction = scan.THREADS * jnp.dtype(jnp.float32).itemsize
     with generation.as_target(target):
         blocks = resources.thread_programs(target, scan.THREADS, words)
@@ -1142,13 +1144,23 @@ class ColumnWalk:
     held: int = 0
 
     @property
-    def live(self) -> int:
+    def vectors(self) -> int:
         """The tiles a row's step holds at once, each a column tile of fp32: its rowed parts, its tables'
-        rows, its accumulators' rows, its outputs' parts and its body's own (`held`, and two besides); and
-        its scalars' values, each a register of every thread's beside them (a reverse walk's 32 of its
-        168 registers, uncounted, spilled it)."""
+        rows, its accumulators' rows, its outputs' parts and its body's own (`held`, and two besides)."""
         return (sum(self.rowed) + sum(self.tables) + sum(self.accumulated)
-                + sum(parts for parts, _ in self.outputs) + self.held + 2 + sum(self.scalars))
+                + sum(parts for parts, _ in self.outputs) + self.held + 2)
+
+    @property
+    def registers(self) -> int:
+        """The registers a thread holds beside its tiles whatever their width: its scalars' values (a
+        reverse walk's 32 of its 168, uncounted, spilled it)."""
+        return sum(self.scalars)
+
+    @property
+    def live(self) -> int:
+        """The registers a thread holds at the narrowest tile, a value a tile (`column_tiles`'): its tiles'
+        and its scalars'."""
+        return self.vectors + self.registers
 
 
 def column_tiles() -> int:
@@ -1253,7 +1265,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     reference = rowed[0]
     size = reference.shape[0]
     target = _target()
-    capacity = _capacity(target, walk.live)
+    capacity = _capacity(target, walk.vectors, walk.registers)
     columns = max(scan.THREADS, min(pl.next_power_of_2(width), capacity))
     tiles = pl.cdiv(width, columns)
     wanted = max(1, (target.multiprocessors or 1) * 4 // tiles)
@@ -1334,7 +1346,7 @@ def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, wal
     grid = (programs, tiles)
     if direct:
         launched = _warpgroup(entry, operands, out_type, name=name, grid=grid, width=columns,
-                              vectors=walk.live, interpret=interpret)
+                              vectors=walk.vectors, scalars=walk.registers, interpret=interpret)
     else:
         launched = _masked(entry, operands, out_type, grid=grid, name=name, warps=_warps(),
                            interpret=interpret)
