@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 from collections.abc import Callable, Iterator
 
 import jax
@@ -71,6 +72,7 @@ def settled_through(function: Callable, operands) -> Callable:
     if not places:
         return function
 
+    @functools.wraps(function)
     def again(*args, **kwargs):
         with derivatives.settled_again(jax.tree.leaves((args, kwargs)), places):
             return function(*args, **kwargs)
