@@ -59,6 +59,16 @@ def is_settled(value) -> bool:
     return any(value is held for held in _SETTLED.get())
 
 
+def settled_view(view, source):
+    """`view`, a launch's reading of `source` as it lies (a dense matrix as its one group, `gemm.as_groups`),
+    settled within the enclosing `settled` where `source` is (`is_settled`): the same bytes, whose compiled
+    step's check holds them to the entry parameter they read (`compiling.settled_reads`, a copy writing them
+    refused)."""
+    if is_settled(source) and not is_settled(view):
+        _SETTLED.set((*_SETTLED.get(), view))
+    return view
+
+
 _ROLES: contextvars.ContextVar[bool] = _cache.untraced(
     contextvars.ContextVar("roles_wait", default=False))
 """Whether the launch body tracing has each of its roles wait for itself (`dependent`'s `roles`)."""
