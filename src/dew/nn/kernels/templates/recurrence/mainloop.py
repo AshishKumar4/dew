@@ -365,11 +365,13 @@ class Operand:
         return [piece.astype(self.stored) for piece in pieces]
 
     def store(self, ref, value, row, rows: int, column, columns: int, *, family: mosaic.Family,
-              smem, wait: bool = True) -> None:
+              smem, wait: bool = True, pending: int | None = None) -> None:
         """`value` `[rows, columns]` as its parts at `row` and `column`, through `smem` (a `[rows, columns]`
         tile of its stored dtype the launch lands its stores in, `_landed`), its last copy left in flight
-        unless `wait` (`Family.stored`, `walk_stores`)."""
-        family.stored(self.pieces(value), self.views(ref, row, rows, column, columns), smem=smem, wait=wait)
+        unless `wait`, after its own wait for at most `pending` stores in flight (`Family.stored`,
+        `walk_stores`)."""
+        family.stored(self.pieces(value), self.views(ref, row, rows, column, columns), smem=smem, wait=wait,
+                      pending=pending)
 
     @property
     def leading(self) -> "Operand":
@@ -1336,14 +1338,15 @@ def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array
     return run
 
 
-def walk_stores(family: mosaic.Family, stores: int):
+def walk_stores(stores: int) -> int:
     """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
-    `before()` ahead of each waits until at most `stores - 1` of the thread's stores still read their tiles,
-    the oldest of them the same tile's in the step before, so a step's stores overlap the next step's work
-    (waited out each, the states walk stalled on them). `stores` are those every step of the program makes:
-    counted a store it never makes, its own tile's last copy stays in flight past the wait, its next write
-    racing it. `sequence_walk` waits them out after its last step."""
-    return lambda: family.store_wait(stores - 1)
+    each waits first until at most `stores - 1` of the thread's stores still read their tiles (its
+    `Family.stored`'s `pending`, the wait's barrier ordering its writes), the oldest of them the same tile's
+    in the step before, so a step's stores overlap the next step's work (waited out each, the states walk
+    stalled on them). `stores` are those every step of the program makes: counted a store it never makes,
+    its own tile's last copy stays in flight past the wait, its next write racing it. `sequence_walk` waits
+    them out after its last step."""
+    return stores - 1
 
 
 

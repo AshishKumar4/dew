@@ -1007,7 +1007,8 @@ class MmaIssuer(mosaic.Issuer[jax.Array]):
         (`rows_whole`); fewer row warps read element-wise, as the relay path does."""
         return self._matrix_loads and self.rows_whole
 
-    def _store_staged(self, value: jax.Array, buffer) -> None:
+    def _store_staged(self, value: jax.Array, buffer, *, rewritten: bool = False) -> None:
+        del rewritten  # every store of its own bracketed by the warpgroup's barriers
         cast = value.astype(buffer.dtype)
         if self.rows_whole or launches.interpreting():
             buffer[...] = cast

@@ -1055,7 +1055,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
 
         # Each key slice's part of the memory's gradient and each block's corrected values', a store each in
         # flight.
-        before_store = walk_stores(family, memory_stores(walk_call) + call.pair_blocks * call.walks_values)
+        pending = walk_stores(memory_stores(walk_call) + call.pair_blocks * call.walks_values)
 
         def step(role, backward):
             (*staged, (second,)), lands = roled(role)
@@ -1070,7 +1070,7 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                 family, table_refs[0] if table is not None and table.turning is not None else None, n)
             @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
             def _():
-                memory_stored(call, dh_ref, grad, memory(n, 0), column, bv, lands, before_store)
+                memory_stored(call, dh_ref, grad, memory(n, 0), column, bv, lands, pending)
                 for i, part in enumerate(grad):
                     if entered_ref is not None:
                         entered = stream_tile(slots, f"entered{i}", call.memories, columns=columns)
@@ -1083,9 +1083,9 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
                 # Block `b`'s corrected values' gradient, as it is formed.
                 @stored_unless(call, lambda: sequence.quiet_at(n, back=True))
                 def _():
-                    before_store()
                     grads.store(dv_ref, dv, n * chunk + b * call.pair, call.pair, h * value_width + column,
-                                bv, family=family, smem=lands[f"corrected{b}"], wait=False)
+                                bv, family=family, smem=lands[f"corrected{b}"], wait=False,
+                                pending=pending)
 
             grad = _reverse_carried(walk_call, slots, grad, columns, issue, prefix_refs, h, n, scale=scale,
                                     emit=stored if call.walks_values else None)

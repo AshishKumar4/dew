@@ -1142,7 +1142,8 @@ def _prologued(family: mosaic.Family, staged: tuple, hooks: Hooks, refs: tuple, 
                          else jnp.zeros((rows, 1), jnp.int32))
             taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
             taken = taken.astype(q_smem.dtype)
-            family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), chunk)
+            family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), chunk,
+                          rewritten=True)
 
 
 def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored: Callable,
