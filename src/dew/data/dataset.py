@@ -46,7 +46,7 @@ import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from dew import _cgroups as cgroups, _pool, _position
-from dew._records import boolean, integer, json_value, listed, record, strings, text
+from dew._records import boolean, integer, json_value, listed, record, spelled, spelled_now, strings, text
 from dew.batch import DRAWS, EXAMPLES_CONSUMED, PHASE, VALID_ROWS, Batch, Draws, Phase, padded_rows
 from dew.data.explained import Sized, TrainingRead, explained
 from dew.data.staging import PhaseStaging, Ramp, Stage, Tail, records_through, stages_from, steps_through
@@ -1050,8 +1050,11 @@ class Replayed(Forwarding, Iterator[Batch]):
                 except StopIteration:
                     raise ValueError(f"the stream ran out after {read - remaining} batches, short of the "
                                      f"{read} a resume reads again") from None
-                digest = batch_digest(batch)
-                if digest != last:
+                # A digest Dew saved between a token layout's move and row 17340 among those its batch is.
+                from dew.data.sources.codec import content_fingerprints
+
+                digest, *earlier = (held.hex() for held in content_fingerprints(batch, opaque=True))
+                if last not in (digest, *earlier):
                     raise ValueError(f"this stream does not replay deterministically: its batch {read} reads "
                                      "back other data than before the checkpoint. Make it Checkpointable "
                                      "(get_state and set_state) or read it through dew.data")
@@ -1172,12 +1175,10 @@ def describe(source: Indexed | pygrain.MapDataset[Batch]) -> str:
 
 
 class FilledBatch(pygrain.MapTransform):
-    """A batch of fewer than `rows` records filled out with repeats of its
-    own rows (`dew.batch.padded_rows`), and `VALID_ROWS` marking the real ones: those of
-    its own a batch that marks them already marks real. Without `real` every
-    row is a repeat. A whole batch is as it was, or where `marked`, marks its
-    rows too, so every batch of a read holds one tree whether or not it is
-    filled (`dew.data.lowering._evened`)."""
+    """A batch of fewer than `rows` records filled out with repeats of its own rows (`dew.batch.padded_rows`),
+    and `VALID_ROWS` marking the real ones: those of its own a batch that marks them already marks real.
+    Without `real` every row is a repeat. A whole batch is as it was, or where `marked`, marks its rows too,
+    so every batch of a read holds one tree whether or not it is filled (`dew.data.lowering._evened`)."""
 
     def __init__(self, rows: int, *, real: bool = True, marked: bool = False):
         self._rows, self._real, self._marked = rows, real, marked
@@ -1281,13 +1282,11 @@ def _shareable(values: Sequence[object]) -> bool:
 
 
 def record_batch(rows: Sequence[Batch], *, shared: bool = False) -> Batch:
-    """Numeric and text columns stacked by leaf, with object columns (a
-    conversation's messages, a record's tools) kept as record lists, at every
-    level of a nested record: a mapping every record holds with the same fields
-    is batched field by field, so an opaque field in it leaves its neighbours
-    stacked (row 9054: one held them all as a list). With `shared`, a column
-    large enough to be worth it (`SHARED_BYTES`) is stacked into shared memory,
-    for a loading worker to hand over without a copy."""
+    """Numeric and text columns stacked by leaf, with object columns (a conversation's messages, a record's
+    tools) kept as record lists, at every level of a nested record: a mapping every record holds with the same
+    fields is batched field by field, so an opaque field in it leaves its neighbours stacked (row 9054: one
+    held them all as a list). With `shared`, a column large enough to be worth it (`SHARED_BYTES`) is stacked
+    into shared memory, for a loading worker to hand over without a copy."""
     if not rows:
         raise ValueError("a batch needs at least one record")
     if any(row.keys() != rows[0].keys() for row in rows[1:]):
@@ -1450,9 +1449,8 @@ class GlobalStream(Cursored):
 
 
     def identity(self) -> str:
-        """The plan's identity (`Plan.identity`), which a pool agrees before it
-        reads: hosts whose copies of a corpus hold other records, or whose
-        steps make other values, are refused however the sources describe
+        """The plan's identity (`Plan.identity`), which a pool agrees before it reads: hosts whose copies of a
+        corpus hold other records, or whose steps make other values, are refused however the sources describe
         themselves."""
         return self._plan.identity()
 
@@ -1525,11 +1523,10 @@ class GlobalReader(Protocol):
 
 @dataclasses.dataclass(frozen=True)
 class Ranges:
-    """Consecutive ranges of `counts` items each, as an indexed store's shards hold their records,
-    a run's phases its records and a ramp's stages its batches: which range holds an item
-    (`locate`, or `holding` where a range that runs on follows them), where a range starts
-    (`start`) and the items of them all. A range of no items holds none, so an item is never
-    located in one."""
+    """Consecutive ranges of `counts` items each, as an indexed store's shards hold their records, a run's
+    phases its records and a ramp's stages its batches: which range holds an item (`locate`, or `holding`
+    where a range that runs on follows them), where a range starts (`start`) and the items of them all. A
+    range of no items holds none, so an item is never located in one."""
 
     counts: tuple[int, ...]
 
@@ -1925,14 +1922,13 @@ class PhasedStream(Cursored):
 
     def restarted(self, steps: int, saved: bytes | None) -> bytes:
         """This run's position where a resume starts its data again at step `steps`, the run's, from `saved`,
-        its position under another data plan where it is readable: the phase the run's progress
-        stands in opened at its own start, its order's reader shifted by the records the run had
-        read of it (`_position.Global.origin`), so every boundary falls where the run's progress
-        places it. On the step clock the progress is `steps`, the records this stream's own batches
-        make of them; on the token clock the phases the run's commits ended, at the records `saved`
-        states, or none where nothing of `saved` is readable, its committed tokens then ending them
-        from the start (`dew.training._fit.stage_reached`). Its data started again by this Dew, it stages
-        by this Dew's rule (`_position.STAGES`)."""
+        its position under another data plan where it is readable: the phase the run's progress stands in
+        opened at its own start, its order's reader shifted by the records the run had read of it
+        (`_position.Global.origin`), so every boundary falls where the run's progress places it. On the step
+        clock the progress is `steps`, the records this stream's own batches make of them; on the token clock
+        the phases the run's commits ended, at the records `saved` states, or none where nothing of `saved` is
+        readable, its committed tokens then ending them from the start (`dew.training._fit.stage_reached`).
+        Its data started again by this Dew, it stages by this Dew's rule (`_position.STAGES`)."""
         if self._staging is not None:
             self._staging.restored(earlier=False)
         if self._tokens is None:
@@ -2090,7 +2086,7 @@ class StepPhases(Forwarding):
         self._make, self._ends, self._opened = list(readers), list(ends[:-1]), opened
         # Each phase's statement, read once a field rule (`_statement`).
         self._statements = list(stated)
-        self._stated: dict[tuple[int, int], tuple[str, Ends]] = {}
+        self._stated: dict[tuple[int, int, bool], tuple[str, Ends]] = {}
         self._tokens = None if tokens is None else tuple(tokens)
         self.batches = tuple(batches)
         if (staging is None) != (tokens is not None):
@@ -2359,9 +2355,8 @@ class StepPhases(Forwarding):
     def _held_ends(self, ends: list[int], steps: int, tokens: list[int]) -> list[int | None]:
         """The ends a restore of a position that finished phases at `ends`, in steps, having read `steps`,
         holds its phases to: on the step clock this run's, the saved run's commits having ended none
-        (`tokens`); on the token clock those the saved run's commits reached, each by the tokens this run
-        ends it at, rising within the steps it read, and none past them, which this run reaches as it
-        reads."""
+        (`tokens`); on the token clock those the saved run's commits reached, each by the tokens this run ends
+        it at, rising within the steps it read, and none past them, which this run reaches as it reads."""
         if self._tokens is None:
             if tokens:
                 raise _position.PlanChanged(("phases.tokens",), f"the saved run's commits ended its phases "
@@ -2386,7 +2381,11 @@ class StepPhases(Forwarding):
         from dew.data.plan import PLAN_VERSIONS, described_under
 
         with described_under(PLAN_VERSIONS[-1] if version is None else version):
-            return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
+            if list(saved[:phase]) == [self._identity(index) for index in range(phase)]:
+                return True
+            # Or as Dew wrote them between a token layout's move and row 17340 (`dew._records.spelled`).
+            with spelled(now=True):
+                return list(saved[:phase]) == [self._identity(index) for index in range(phase)]
 
     def _identity(self, phase: int) -> str:
         """What phase `phase`'s reader reads, as the pool agrees it (`Identified.identity`): its plan as this
@@ -2398,7 +2397,7 @@ class StepPhases(Forwarding):
         restore compares by the rule it was saved under (`_read_alike`), a position names by this Dew's."""
         from dew.data.plan import rule_in_force
 
-        key = (phase, rule_in_force())
+        key = (phase, rule_in_force(), spelled_now())
         if key not in self._stated:
             self._stated[key] = self._statements[phase]()
         return self._stated[key]

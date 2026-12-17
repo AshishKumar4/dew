@@ -418,9 +418,58 @@ MOVED_PATHS: Mapping[str, str] = {
 (`module:Class`, `dew.registry.import_path`) and the class a data plan describes a step's part by
 (`module.Class`, `dew.data.plan.structured`)."""
 
-_MOVED = re.compile("|".join(rf"\b{re.escape(path)}\b" for path in MOVED_PATHS))
-_EARLIER = {now: earlier for earlier, now in MOVED_PATHS.items()}
-_SPELLED_EARLIER = re.compile("|".join(rf"\b{re.escape(path)}\b" for path in _EARLIER))
+_EARLIER_PATHS = {now: earlier for earlier, now in MOVED_PATHS.items()}
+_STORED_PATHS = frozenset(f"{now}{separator}{name}" for (earlier, now), names in MOVED_CLASSES.items()
+                          if (earlier, now) in STORED_EARLIER for name in names for separator in ":.")
+# Whether a text names any moved class at all, before a record is walked for where it names one.
+_NAMES_EARLIER = re.compile("|".join(map(re.escape, MOVED_PATHS)))
+_NAMES_NOW = re.compile("|".join(map(re.escape, _EARLIER_PATHS)))
+
+CLASS_KEYS = frozenset({"class", "function", "enum", "method"})
+"""The keys a Dew record names a class, or a member of one, by its path under: a record's class and a
+function's (`dew.registry.to_record`), and a data plan's description of a part's class, an enum's, a
+function's and a bound method's (`dew.data.plan.structured`). A moved class is read and hashed where a record
+names it so (`moved_classes`, `earlier_written`), never in any other string a record holds (a store's
+identity, a prompt), which says what its user wrote."""
+
+
+class Spelling:
+    """How a write within `spelled` names the classes a `STORED_EARLIER` move moved: by their module now
+    (`now`), as Dew wrote them between their move and row 17340, which a digest saved then hashes; by their
+    earlier module otherwise, as Dew wrote them before they moved and has since. `met` says whether a write
+    within named one, so a reader asks a second digest only of content that holds one."""
+
+    def __init__(self, now: bool) -> None:
+        self.now, self.met = now, False
+
+
+_SPELLING: contextvars.ContextVar[Spelling | None] = contextvars.ContextVar("dew._records._SPELLING",
+                                                                            default=None)
+
+
+@contextlib.contextmanager
+def spelled(*, now: bool) -> Iterator[Spelling]:
+    """Write within naming the classes a `STORED_EARLIER` move moved as `Spelling` says."""
+    spelling = Spelling(now)
+    with scoped(_SPELLING, spelling):
+        yield spelling
+
+
+def written_earlier() -> bool:
+    """Whether a write names a class a `STORED_EARLIER` move moved by its earlier module, as every write does
+    but one within `spelled(now=True)`; noted on the `Spelling` in force (`met`)."""
+    spelling = _SPELLING.get()
+    if spelling is None:
+        return True
+    spelling.met = True
+    return not spelling.now
+
+
+def spelled_now() -> bool:
+    """Whether a write within names a `STORED_EARLIER` move's classes by their module now (`spelled`): what a
+    cached digest of written content keys (`dew.data.sources.Memory.fingerprint`)."""
+    spelling = _SPELLING.get()
+    return spelling is not None and spelling.now
 
 
 EARLIER_LAYOUTS: Mapping[str, Mapping[str, JSON]] = {
@@ -494,19 +543,72 @@ def earlier_layout(value: JSON) -> JSON:
 
 
 def moved_record(record: Mapping[str, object]) -> Mapping[str, object]:
-    """A saved record's fields, the JSON its file holds, with the paths they name translated
-    (`moved_paths`)."""
-    return {name: moved_paths(json_value(value, name)) for name, value in record.items()}
+    """A saved record's fields, the JSON its file holds, with the classes they name read where they are now
+    (`moved_classes`)."""
+    return {name: moved_classes(json_value(value, name)) for name, value in record.items()}
 
 
-def moved_paths(value: JSON) -> JSON:
+def moved_classes(value: JSON) -> JSON:
     """`value`, JSON an earlier Dew saved (a run's record, a step's artifact, a data plan or a position's
-    order), with each moved class's path in its text read as the path it has now (`MOVED_PATHS`),
-    wherever a string holds it: a record's class names one whole, and a data plan's step configuration,
-    itself JSON in a string, among its other parts. Readers of saved records translate by it
-    (`dew.inference.tasks.earlier_shapes`, `dew.data.plan.Plan.check`); a path given today is read as given
-    (`dew.registry.imported`)."""
-    return mapped_strings(value, moved_spelling)
+    order), with each moved class it names read by the path it has now (`MOVED_PATHS`): where a record names
+    a class (`CLASS_KEYS`, a step's identity, `_classes_spelled`), never another string of the same text.
+    Readers of saved records translate by it (`dew.inference.tasks.earlier_shapes`,
+    `dew.data.plan.Plan.check`); a path given today is read as given (`dew.registry.imported`)."""
+    if _NAMES_EARLIER.search(json.dumps(value)) is None:
+        return value
+    return _classes_spelled(value, MOVED_PATHS.get, _NAMES_EARLIER)
+
+
+def earlier_written(value: JSON, write: Callable[[JSON], str]) -> str:
+    """`write` of `value` with each moved class it names (as `moved_classes` reads them) spelled as an earlier
+    Dew wrote it: what a data plan's digests hash (`dew.data.plan.fingerprint`), so a position saved before a
+    class moved, which holds its members' and its parts' digests alone, compares equal to the same plan's
+    now; a `STORED_EARLIER` move's class by its module now within `spelled(now=True)` (`written_earlier`).
+    Written once where its text names no moved class."""
+    def earlier(path: str) -> str | None:
+        if path not in _EARLIER_PATHS or (path in _STORED_PATHS and not written_earlier()):
+            return None
+        return _EARLIER_PATHS[path]
+
+    text = write(value)
+    return text if _NAMES_NOW.search(text) is None else write(_classes_spelled(value, earlier, _NAMES_NOW))
+
+
+def _classes_spelled(value: JSON, spelled_as: Callable[[str], str | None], names: re.Pattern[str]) -> JSON:
+    """`value` with each class path a record names (`CLASS_KEYS`; a step's identity's name and, a frozen
+    step's, its configuration, JSON text written as `dew.data.plan.StepIdentity.of` writes it, walked where
+    it holds any of the `names`), or a member of such a class (`module:Class.member`), spelled as
+    `spelled_as` spells it (None: as it is)."""
+    def path(held: str) -> str:
+        named = held
+        while named:
+            if (spelled := spelled_as(named)) is not None:
+                return spelled + held[len(named):]
+            named = named.rpartition(".")[0]
+        return held
+
+    def configuration(text: str) -> str:
+        if not text.startswith(("{", "[")) or names.search(text) is None:
+            return text
+        return json.dumps(walked(json.loads(text)), sort_keys=True)
+
+    def walked(held: JSON) -> JSON:
+        if isinstance(held, list):
+            return [walked(entry) for entry in held]
+        if not isinstance(held, dict):
+            return held
+        entries = {key: path(entry) if key in CLASS_KEYS and isinstance(entry, str) else walked(entry)
+                   for key, entry in held.items()}
+        name, config = entries.get("name"), entries.get("config")
+        # A step's identity (`StepIdentity.record`): an undeclared one is configured by its description, or,
+        # a step of no fields, by its name.
+        if ("declared" in entries and entries["declared"] is None and isinstance(name, str)
+                and isinstance(config, str)):
+            entries["name"] = path(name)
+            entries["config"] = path(config) if config == name else configuration(config)
+        return entries
+
+    return walked(value)
 
 
 def strings_of(value: JSON) -> Iterator[str]:
@@ -531,19 +633,6 @@ def mapped_strings(value: JSON, rewrite: Callable[[str], str]) -> JSON:
     if isinstance(value, list):
         return [mapped_strings(held, rewrite) for held in value]
     return value
-
-
-def moved_spelling(text: str) -> str:
-    """`text` with each moved class's path an earlier Dew wrote read as the path it has now
-    (`MOVED_PATHS`)."""
-    return _MOVED.sub(lambda path: MOVED_PATHS[path.group(0)], text)
-
-
-def earlier_spelling(text: str) -> str:
-    """`text` with each moved class's path spelled as an earlier Dew wrote it (`MOVED_PATHS`): what a data
-    plan's digests hash (`dew.data.plan.fingerprint`), so a position saved before a class moved, which
-    holds its members' and its parts' digests alone, compares equal to the same plan's now."""
-    return _SPELLED_EARLIER.sub(lambda path: _EARLIER[path.group(0)], text)
 
 
 def earlier_fields(value: JSON) -> JSON:

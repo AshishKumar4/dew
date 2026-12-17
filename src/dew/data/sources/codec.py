@@ -22,7 +22,7 @@ import jax
 import numpy as np
 import numpy.lib.format as npy_format
 
-from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, text
+from dew._records import JSON, MOVED_CLASSES, STORED_EARLIER, integer, spelled, text, written_earlier
 
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
@@ -425,8 +425,9 @@ before it moved, its place now: an artifact written before the move reads from t
 _EARLIER = {(now, name): (earlier, name) for (earlier, now), names in MOVED_CLASSES.items()
             if (earlier, now) in STORED_EARLIER for name in names}
 """The moved dataclasses an artifact is written naming by their earlier module (`STORED_EARLIER`), so a
-content's fingerprint is the one its earlier write made (`content_fingerprint`); every other one is written
-naming its module now, as artifacts have named it since it moved."""
+content's fingerprint is the one its earlier write made (`content_fingerprint`), but within
+`dew._records.spelled(now=True)` (`content_fingerprints`); every other one is written naming its module now,
+as artifacts have named it since it moved."""
 
 
 def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool) -> dict[str, JSON]:
@@ -436,8 +437,9 @@ def _dataclass_encoded(tag: str, value: object, leaves: _Leaves, canonical: bool
     if not cls.__module__.startswith("dew.") and not leaves.opaque:
         raise Unencodable(f"artifact codec has no schema for {cls.__module__}.{cls.__qualname__}")
     named = (cls.__module__, cls.__qualname__)
+    earlier = _EARLIER.get(named)
     return {
-        tag: list(_EARLIER.get(named, named)),
+        tag: list(earlier if earlier is not None and written_earlier() else named),
         _FIELDS: {
             field.name: _tree(getattr(value, field.name), leaves, canonical=canonical)
             for field in dataclasses.fields(value)
@@ -705,6 +707,19 @@ def content_fingerprint(value: Value, *, opaque: bool = False) -> bytes:
     for leaf in leaves.hashes:
         digest.update(leaf)
     return digest.digest()
+
+
+def content_fingerprints(value: Value, *, opaque: bool = False) -> tuple[bytes, ...]:
+    """The digests a saved `content_fingerprint` of `value`'s content is: this Dew's, and, where `value` holds
+    a class an artifact names by its earlier module (`STORED_EARLIER`), the one Dew wrote between that move
+    and row 17340, which named it by its module now (`dew._records.spelled`): two at most, whatever it
+    holds."""
+    with spelled(now=False) as spelling:
+        written = content_fingerprint(value, opaque=opaque)
+    if not spelling.met:
+        return (written,)
+    with spelled(now=True):
+        return written, content_fingerprint(value, opaque=opaque)
 
 
 def fingerprint(values: Iterable[Value]) -> str:

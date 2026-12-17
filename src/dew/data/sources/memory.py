@@ -9,6 +9,7 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from dew._records import spelled_now
 from dew.batch import Batch
 from dew.data.compilation import once
 from dew.data.dataset import Records
@@ -123,9 +124,13 @@ class Memory(Dataset):
     def describe(self) -> str:
         return f"memory:{self.identity or self.fingerprint()['sha256']}"
 
-    @once
     def fingerprint(self) -> Mapping[str, object]:
-        """Hash the current contents once per compilation, not once per mutable source."""
+        """Hash the current contents once per compilation, not once per mutable source, and once per way a
+        write spells the classes it holds (`dew._records.spelled_now`)."""
+        return self._fingerprinted(spelled_now())
+
+    @once
+    def _fingerprinted(self, now: bool) -> Mapping[str, object]:
         rows = self.records("indexed")
         return {
             "store": "memory",
