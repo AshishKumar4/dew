@@ -310,7 +310,8 @@ def _staged_writes(issue: Issuer, key_tile, gated, dtype):
     """`algebra.carried`'s write of a chunk's `gated` values onto a memory kept in the issuer's memory
     (`_kept_written`): staged once in `dtype` and read by every key slice's product (`key_tile(i)` read
     transposed against it)."""
-    values = operands.staged(issue.call, gated.astype(dtype), issue.buffers["write"])
+    (buffers,) = issue.buffers["write"]
+    values = operands.staged(issue.call, gated.astype(dtype), buffers)
     return lambda i: [("write", key_tile(i).T, values)]
 
 
@@ -361,7 +362,8 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
 
         def step(role, sequence):
             (staged, scratch), lands = roled(role)
-            issue = Issuer(call, {"corrected": staged[0], "write": staged[-1]})
+            # The write's set kept for each key slice's product of the same values (`Issuer`'s list of sets).
+            issue = Issuer(call, {"corrected": staged[0], "write": [staged[-1]]})
             column = walked + role * bv
             return functools.partial(_states_step, lands, issue, scratch, column, role, sequence)
 
