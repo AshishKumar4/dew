@@ -437,7 +437,9 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     sizes = np.full((groups,), rows // groups, np.int32)
 
     def summed(x, w):
-        return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
+        # The template's launch named within the traced call, wherever its compile traces it.
+        with generation.chosen(grouped_matmul="mosaic"):
+            return gemm.gemm(x, w, sizes, epilogue=Hook(ROW_SUMS), out_dtype=jnp.float32)
 
     shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
               jax.ShapeDtypeStruct((groups, depth, width), jnp.bfloat16))
@@ -449,9 +451,8 @@ def test_an_a100s_indexer_shaped_products_row_sums_compile_staged_through_its_re
     [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
     tile = launch.config
     assert capable and isinstance(tile, tiling.Tiles) and tile.staging is not None, (capable, tile)
-    with generation.chosen(grouped_matmul="mosaic"):
-        found = kc.compile_mosaic_kernels([KernelCase("indexer-shaped row sums", lambda: (summed, shapes))],
-                                          "sm80")
+    case = KernelCase("indexer-shaped row sums", lambda: (summed, shapes))
+    found = kc.compile_mosaic_kernels([case], "sm80")
     assert len(found) == 1 and found[0].get("kernels"), found
     assert not (failed := kc.mosaic_failures(found)), failed
 
