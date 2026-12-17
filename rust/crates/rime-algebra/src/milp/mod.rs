@@ -13,14 +13,17 @@
 //!   [`VerdictTelemetry::refused`], solves fresh via the oracle, validates the fresh proposal, and
 //!   overwrites the stale/corrupted cache entry.
 
+mod session;
+
+pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome};
+pub(crate) use session::validate_milp_primal_reply;
+
 use std::path::{Path, PathBuf};
 
 use rime_canon::framing::to_hex;
 use thiserror::Error;
 
-use crate::engine::{
-    AlgebraError, MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome,
-};
+use crate::engine::AlgebraError;
 use crate::store::{StoreError, read_framed_from_dirs, write_framed_file};
 
 /// Magic prefix for compact binary verdict payloads stored inside `RIMEDER1` BLAKE3 frames.
