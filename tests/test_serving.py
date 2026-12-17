@@ -253,12 +253,12 @@ def test_a_servers_step_compiled_for_hopper_reads_its_settled_weights_ahead_of_e
     arguments = (server.model, placed(server.variables), server.pad_id, server.rows.placement, 1,
                  placed(server._resident), placed(server._carried), None, server.transforms, server.stopping,
                  server.grammar, server.progress)
-    step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4), static_argnames=("settled",))
+    step = jax.jit(serving_kernel._stepped, static_argnums=(0, 2, 3, 4, 12))
 
     def settled_reads(settled: bool) -> int:
         # The launches the compiled step declares reading an operand ahead of their waits, each checked.
         with generation.assumed("sm90"):
-            compiled = step.trace(*arguments, settled=settled).lower().compile()
+            compiled = step.trace(*arguments, settled).lower().compile()
         compiling.settled_reads(compiled)
         (module,) = hlo.compiled_modules(compiled)
         return sum(bool(dict(each.frontend_attributes.map).get(compiling.SETTLED))

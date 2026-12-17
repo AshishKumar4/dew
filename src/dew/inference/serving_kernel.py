@@ -615,7 +615,7 @@ def joined(resident: Slots, carried: Slots) -> Slots:
 def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placement, steps: int,
              resident: Slots, carried: Slots,
              admission: Admission | None, transforms: tuple[LogitsTransform, ...],
-             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress, *,
+             stopping: decoding.Finishing, grammar: Grammar | None, progress: Progress,
              settled: bool = False) -> tuple[checkify.Error, tuple[Slots, Slots, Draws]]:
     """Run `steps` iterations of `_advanced` over a split state, carrying their device checks as a value,
     at the run's `progress`, an input like the weights, so a server serves each version it loads at its
@@ -632,7 +632,7 @@ def _stepped(model: nn.Module, params: Variables, pad_id: int, placement: Placem
 
     With `settled` the step states its weights settled (`bodies.settled`): no launch of it or of the
     step before it writes them, so a dependent launch reads its matrix ahead of its wait
-    (`settled_executable`).
+    (`settled_executable`), a static argument by its place (a jit placing its inputs takes none by name).
     """
     with bodies.settled(*(jax.tree.leaves(params) if settled else ())):
 
@@ -736,8 +736,7 @@ def _compiled(resident: Formats, carried: Formats, rows: NamedSharding | None,
     and the admitting step's); pass XLA_FLAGS to change the backend's
     defaults. See docs/performance.md for the measurements.
     """
-    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4), static_argnames=("settled",),
-                         donate_argnums=(5,),
+    return outer_program(_stepped, step=options, static_argnums=(0, 2, 3, 4, 12), donate_argnums=(5,),
                          in_shardings=(None, resident, carried, rows, None, None, None, None),
                          out_shardings=(None, (resident, carried, None)))
 
@@ -778,7 +777,7 @@ def resident_formats(model: nn.Module, params: Variables, pad_id: int, placement
                  transforms, stopping, grammar, progress)
     # Tuned first: a program a block hands (`dew.training.ahead.kept`) is the one its tuned lowering is, which
     # its compile finds by its fingerprint and runs, compiling nothing.
-    tune(lambda: program.lower(*arguments, settled=True))
+    tune(lambda: program.lower(*arguments, True))
     compiled, settled = settled_executable(program.compiled, arguments)
     formats = joined(*compiled.output_formats[1][:2])
     return formats, _reusable(program, compiled, settled, formats)
@@ -817,7 +816,7 @@ def _reusable(program: OuterProgram, compiled: jax.stages.Compiled, settled: boo
              grammar, progress):
         arguments = (model, params, pad_id, placement, steps, resident, carried, admission, transforms,
                      stopping, grammar, progress)
-        return program.invoked(compiled, arguments, {"settled": settled}, params, resident, carried,
+        return program.invoked(compiled, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)
     return step
 
@@ -831,12 +830,12 @@ def settled_executable(compiled_by: Callable[..., jax.stages.Compiled], argument
     writes none of them first (`compiling.settled_reads`: no layout's copy, resharding or output over a
     weight); else, the refusal logged, its executable stating none. The executable and whether it states
     them."""
-    compiled = compiled_by(*arguments, settled=True)
+    compiled = compiled_by(*arguments, True)
     try:
         compiling.settled_reads(compiled)
     except compiling.SettledWritten as written:
         _log.warning("a serving step reads its weights after each launch's wait: %s", written)
-        return compiled_by(*arguments, settled=False), False
+        return compiled_by(*arguments, False), False
     return compiled, True
 
 
@@ -1015,7 +1014,7 @@ def dispatched(program: OuterProgram) -> Step:
         if held is None:
             held = executables[key] = settled_executable(program.executable, arguments)
         executable, settled = held
-        return program.invoked(executable, arguments, {"settled": settled}, params, resident, carried,
+        return program.invoked(executable, (*arguments, settled), {}, params, resident, carried,
                                admission, transforms, stopping, grammar, progress)
     return step
 
