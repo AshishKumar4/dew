@@ -1230,32 +1230,43 @@ def _untimed_memory(held: dict[str, JSON]) -> dict[str, JSON] | None:
     return fields
 
 
-def _memory_timed(value: JSON, timing: str | None) -> tuple[JSON, int]:
+def _untimed_rules(value: JSON) -> Iterator[dict[str, JSON]]:
+    """The fields of each residual-read rule of memory lanes stating no timing in `value` (a saved record's
+    JSON), at any depth (`_untimed_memory`), in order, read where they lie: nothing copied."""
+    if isinstance(value, list):
+        for entry in value:
+            yield from _untimed_rules(entry)
+    elif isinstance(value, dict):
+        if (fields := _untimed_memory(value)) is not None:
+            yield fields
+        for entry in value.values():
+            yield from _untimed_rules(entry)
+
+
+def _memory_timed(value: JSON, timing: str) -> JSON:
     """`value` (a saved record's JSON) with each residual-read rule of memory lanes stating no timing in it,
-    at any depth (`_untimed_memory`), stating `timing`, and how many it held; unchanged where `timing` is
-    None."""
+    at any depth (`_untimed_memory`), stating `timing`: each list or mapping holding none of them the one it
+    was, only the path to one rebuilt."""
     if isinstance(value, list):
         walked = [_memory_timed(entry, timing) for entry in value]
-        return [entry for entry, _ in walked], sum(count for _, count in walked)
+        return value if all(new is old for new, old in zip(walked, value, strict=True)) else walked
     if not isinstance(value, dict):
-        return value, 0
+        return value
     walked = {key: _memory_timed(entry, timing) for key, entry in value.items()}
-    held: dict[str, JSON] = {key: entry for key, (entry, _) in walked.items()}
-    count = sum(found for _, found in walked.values())
-    if (fields := _untimed_memory(held)) is None:
-        return held, count
-    if timing is None:
-        return held, count + 1
+    held = value if all(walked[key] is entry for key, entry in value.items()) else walked
+    if (fields := _untimed_memory(value)) is None:
+        return held
     timed: dict[str, JSON] = {**fields, "memory_timing": timing}
-    return ({**held, "fields": timed} if fields is not held else timed), count + 1
+    return {**held, "fields": timed} if fields is not value else timed
 
 
 def record_needs_memory_timing(value: JSON) -> bool:
     """Whether `value`, a saved record's JSON (a run's, a model's, a loop's, a rule's), holds a residual-read
     rule of memory lanes stating no `memory_timing` (`dew.nn.pass_rules.ResidualReads`, whose field a record
     before row 17554's predates): one its checkpoint says the timing of (its memory's tables' names,
-    `dew.nn.pass_rules.legacy_named`), which `with_record_memory_timing` states."""
-    return _memory_timed(value, None)[1] > 0
+    `dew.nn.pass_rules.legacy_named`), which `with_record_memory_timing` states; the first one found ends the
+    walk."""
+    return next(_untimed_rules(value), None) is not None
 
 
 def with_record_memory_timing(value: JSON, timing: str) -> JSON:
@@ -1264,7 +1275,7 @@ def with_record_memory_timing(value: JSON, timing: str) -> JSON:
     record or by its fields alone; a rule stating one, and anything else, as it is."""
     if timing not in ("reader", "writer"):
         raise ValueError(f"a memory's timing is 'reader' or 'writer', got {timing!r}")
-    return _memory_timed(value, timing)[0]
+    return _memory_timed(value, timing)
 
 
 _LIGHTNING = "dew.nn.mixers.lightning:LightningAttentionMixer"
