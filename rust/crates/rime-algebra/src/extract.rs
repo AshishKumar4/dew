@@ -2573,59 +2573,20 @@ mod kani_proofs {
         }
     }
 
-    /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph's `2^-45`-scaled costs,
-    /// from dirty scratch, accumulates exactly the raw values given `ExtractGraph::add_node` for
-    /// every chosen sequence of length `1..=4`, in sequence order: its accumulator is a fresh
-    /// `ExactSum` fed those values. (`ExactSum`'s exactness, single rounding and order independence
-    /// are Lean's `exact_sum_spec` and `exact_sum_perm`.)
+    /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph, from dirty scratch, feeds
+    /// its accumulator exactly the raw values `ExtractGraph::add_node` was given, any `f64`s, for
+    /// every chosen sequence of length `1..=4`, in sequence order: the accumulator ends as a fresh
+    /// `ExactSum` fed those values. `ExactSum::add` and `finish` are stubbed by a recorder of the
+    /// summands, so the model checker never reasons about the Kulisch arithmetic: `add` is a
+    /// function of the state and the summand, so the same summands from the same reset state give
+    /// the real accumulator the same sum, whose exactness, single rounding and order independence
+    /// are Lean's `exact_sum_spec` and `exact_sum_perm`.
     #[kani::proof]
-    #[kani::solver(cadical)]
+    #[kani::stub(ExactSum::add, ExactSum::kani_record)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_unfinished)]
     #[kani::unwind(35)]
-    fn kani_flat_graph_costs_price_vals_exact_sum_matches_dyadic() {
-        // Exact IEEE-754 binary64 constant 2^-45 (avoids CBMC's over-approximated `powif64` stub).
-        const EPS_2M45: f64 = f64::from_bits((1023u64 - 45) << 52);
-        const ONE_MINUS: [f64; 4] = [
-            1.0,
-            1.0 - EPS_2M45,
-            1.0 - 2.0 * EPS_2M45,
-            1.0 - 3.0 * EPS_2M45,
-        ];
-        const SH_VALS: [f64; 4] = [0.0, EPS_2M45, 2.0 * EPS_2M45, 3.0 * EPS_2M45];
-        let d1_eps: usize = kani::any();
-        let u1_eps: usize = kani::any();
-        let d2_eps: usize = kani::any();
-        let u2_eps: usize = kani::any();
-        let sh_eps: usize = kani::any();
-        kani::assume(d1_eps < 4 && u1_eps < 4 && d2_eps < 4 && u2_eps < 4 && sh_eps < 4);
-        let raw = [
-            0.0,
-            ONE_MINUS[d1_eps],
-            ONE_MINUS[u1_eps],
-            ONE_MINUS[d2_eps],
-            ONE_MINUS[u2_eps],
-            SH_VALS[sh_eps],
-        ];
-        prove_accumulates_raw_values(raw, 1.5);
-    }
-
-    /// The same over the integer cost domain `0..=15`.
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(35)]
-    fn kani_flat_graph_costs_price_vals_exact_sum_matches_int() {
-        let d1: u8 = kani::any();
-        let u1: u8 = kani::any();
-        let d2: u8 = kani::any();
-        let u2: u8 = kani::any();
-        let sh: u8 = kani::any();
-        kani::assume(d1 <= 15 && u1 <= 15 && d2 <= 15 && u2 <= 15 && sh <= 15);
-        let raw = [0.0, d1 as f64, u1 as f64, d2 as f64, u2 as f64, sh as f64];
-        prove_accumulates_raw_values(raw, 3.5);
-    }
-
-    /// The diamond graph's `price_vals_into`, after `dirt` is added to its scratch, accumulates
-    /// `raw[seq[0..k]]` in order for every sequence `seq` of nodes and `k` in `1..=4`.
-    fn prove_accumulates_raw_values(raw: [f64; 6], dirt: f64) {
+    fn kani_flat_graph_costs_price_vals_feeds_raw_values() {
+        let raw: [f64; 6] = kani::any();
         let one = |v: f64| MultiLevelCost {
             levels: vec![Level::new(vec![v], 0.0, 0.0)],
         };
@@ -2639,8 +2600,7 @@ mod kani_proofs {
 
         let flat = FlatGraphCosts::from_graph(&g);
         let mut scratch = flat.new_scratch();
-        // Pre-dirty `scratch` with concrete non-zero state to prove `reset` clears it.
-        scratch.summed_acc[0].add(dirt);
+        scratch.summed_acc[0].add(1.5);
 
         let k: usize = kani::any();
         let n0: usize = kani::any();
@@ -2656,52 +2616,6 @@ mod kani_proofs {
         let mut fed = ExactSum::new();
         let mut i = 0usize;
         while i < k {
-            fed.add(raw[seq[i]]);
-            i += 1;
-        }
-        assert!(scratch.summed_acc[0] == fed);
-    }
-
-    /// `price_vals_into` over three single-node classes accumulates their raw values in every one
-    /// of the 6 orders, `1.0` beside two sub-ULP residuals `a * 2^-53` and `b * 2^-53` (which naive
-    /// left-to-right `f64` addition loses). The rounding is `ExactSum`'s (Lean's `exact_sum_spec`);
-    /// `flat_graph_costs_price_vals_keeps_rounding_residuals` checks the finished values.
-    #[kani::proof]
-    #[kani::solver(cadical)]
-    #[kani::unwind(35)]
-    fn kani_flat_graph_costs_price_vals_rounding_residual_exact() {
-        const EPS_2M53: f64 = f64::from_bits((1023u64 - 53) << 52);
-        let a: u8 = kani::any();
-        let b: u8 = kani::any();
-        let perm_idx: usize = kani::any();
-        kani::assume(a <= 7 && b <= 7 && perm_idx < 6);
-        let raw = [1.0, (a as f64) * EPS_2M53, (b as f64) * EPS_2M53];
-
-        let one = |v: f64| MultiLevelCost {
-            levels: vec![Level::new(vec![v], 0.0, 0.0)],
-        };
-        let mut g = ExtractGraph::with_capacity(3, 3, 1);
-        g.add_node(0, "", vec![], one(raw[0]));
-        g.add_node(1, "", vec![], one(raw[1]));
-        g.add_node(2, "", vec![], one(raw[2]));
-
-        let flat = FlatGraphCosts::from_graph(&g);
-        let mut scratch = flat.new_scratch();
-        const PERMS: [[usize; 3]; 6] = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        let seq = PERMS[perm_idx];
-        let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
-
-        let mut fed = ExactSum::new();
-        let mut i = 0usize;
-        while i < 3 {
             fed.add(raw[seq[i]]);
             i += 1;
         }

@@ -35,6 +35,22 @@ impl Default for ExactSum {
     }
 }
 
+/// A recorder standing in for an accumulator in Kani harnesses about who feeds it: `limbs[0]`
+/// counts the summands and `limbs[1..]` keep their bits in order, so a harness compares the
+/// summands two accumulators were fed without the model checker reasoning about the sum.
+#[cfg(kani)]
+impl ExactSum {
+    pub fn kani_record(&mut self, x: f64) {
+        let n = self.limbs[0] as usize;
+        self.limbs[1 + n] = x.to_bits();
+        self.limbs[0] += 1;
+    }
+
+    pub fn kani_unfinished(&self) -> f64 {
+        0.0
+    }
+}
+
 impl ExactSum {
     pub fn new() -> Self {
         Self::default()
