@@ -192,9 +192,10 @@ def test_a_qsa_cache_keeps_window_state_only_where_its_rows_merge_into_a_cache_d
     windowed = {INDEX_WINDOWS, INDEX_FIRSTS, INDEX_STARTS}
     covered = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
     wide = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=1024)
-    own, merging = cache_sized(wide, 64), cache_sized(wide, 64, merging=True)
     assert not windowed & kept(covered), kept(covered)
+    own = cache_sized(wide, 64)
     assert not windowed & kept(own), kept(own)
+    merging = cache_sized(wide, 64, merging=True)
     assert windowed <= kept(merging), kept(merging)
     assert ModelConfig.from_model(merging) == ModelConfig.from_model(own)
 
