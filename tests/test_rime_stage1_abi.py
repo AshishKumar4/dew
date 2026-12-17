@@ -1243,38 +1243,50 @@ L_base:
     ret;
 }
 """
-    for flags, callee_sym, recipe_hex in (
-        ([], "$rime_entry_kernel_$rime_device_callee", "22" * 32),
-        (["--compile-only"], "rime_device_callee", "33" * 32),
-    ):
-        assembled = _rime.assemble_and_inspect(
-            multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), flags
-        )
-        multi_cubin = assembled["cubin"]
-        by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(multi_cubin)["kernels"]}
-        assert by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
-        assert by_name[callee_sym]["is_kernel_entry"] is False
+    # 1. Linked executable CUBIN (`ET_EXEC`, no `--compile-only`): inspect both symbols, accept the
+    # exported kernel entry on install/export/restore, and reject the device-only callee.
+    linked_cubin = _rime.assemble_and_inspect(
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), []
+    )["cubin"]
+    linked_callee = "$rime_entry_kernel_$rime_device_callee"
+    linked_by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(linked_cubin)["kernels"]}
+    assert linked_by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert linked_by_name[linked_callee]["is_kernel_entry"] is False
 
-        multi_digest = _rime.install_verified_image(
-            multi_cubin, recipe_hex, "sm_90a", "rime_entry_kernel_", 0, 16, 0
-        )
-        multi_bundle = _rime.export_kernel_bundle([multi_digest])
-        assert _rime.install_kernel_bundle(multi_bundle) == 1
+    linked_recipe = "22" * 32
+    linked_digest = _rime.install_verified_image(
+        linked_cubin, linked_recipe, "sm_90a", "rime_entry_kernel_", 0, 16, 0
+    )
+    linked_bundle = _rime.export_kernel_bundle([linked_digest])
+    assert _rime.install_kernel_bundle(linked_bundle) == 1
 
+    with pytest.raises(ValueError):
+        _rime.install_verified_image(
+            linked_cubin, linked_recipe, "sm_90a", linked_callee, 0, 16, 0
+        )
+    # Rewrite the u64-length-prefixed entry_symbol field so bundle framing and image_digest
+    # stay valid and restore must reject specifically for missing STO_CUDA_ENTRY.
+    old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
+    new_field = len(linked_callee).to_bytes(8, "little") + linked_callee.encode("ascii")
+    assert old_field in linked_bundle
+    callee_bundle = linked_bundle.replace(old_field, new_field, 1)
+    with pytest.raises(ValueError):
+        _rime.install_kernel_bundle(callee_bundle)
+    with pytest.raises(ValueError):
+        _rime.install_bundle_refs(callee_bundle)
+
+    # 2. Relocatable object (`--compile-only`, `ET_REL`): symbol inspection still distinguishes the
+    # kernel entry from its `.text.rime_device_callee` callee, but verified installation refuses
+    # unlinked relocatable code before it can enter the registry or a launch bundle.
+    reloc_cubin = _rime.assemble_and_inspect(
+        multi_ptx, "sm_90a", str(ptxas_path), str(tmp_path), ["--compile-only"]
+    )["cubin"]
+    reloc_by_name = {k["name"]: k for k in _rime.inspect_cubin_bytes(reloc_cubin)["kernels"]}
+    assert reloc_by_name["rime_entry_kernel_"]["is_kernel_entry"] is True
+    assert reloc_by_name["rime_device_callee"]["is_kernel_entry"] is False
+    for sym in ("rime_entry_kernel_", "rime_device_callee"):
         with pytest.raises(ValueError):
-            _rime.install_verified_image(
-                multi_cubin, recipe_hex, "sm_90a", callee_sym, 0, 16, 0
-            )
-        # Rewrite the u64-length-prefixed entry_symbol field so bundle framing and image_digest
-        # stay valid and restore must reject specifically for missing STO_CUDA_ENTRY.
-        old_field = len("rime_entry_kernel_").to_bytes(8, "little") + b"rime_entry_kernel_"
-        new_field = len(callee_sym).to_bytes(8, "little") + callee_sym.encode("ascii")
-        assert old_field in multi_bundle
-        callee_bundle = multi_bundle.replace(old_field, new_field, 1)
-        with pytest.raises(ValueError):
-            _rime.install_kernel_bundle(callee_bundle)
-        with pytest.raises(ValueError):
-            _rime.install_bundle_refs(callee_bundle)
+            _rime.install_verified_image(reloc_cubin, "33" * 32, "sm_90a", sym, 0, 16, 0)
 
 
 def _assert_bundle_and_legacy_abi_refusal(

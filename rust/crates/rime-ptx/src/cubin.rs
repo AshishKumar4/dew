@@ -11,6 +11,10 @@ const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EM_CUDA: u16 = 190;
+/// Relocatable ELF object (`ptxas --compile-only`; must be device-linked before execution).
+pub const ET_REL: u16 = 1;
+/// Linked executable ELF CUBIN (`ptxas` whole-program or `nvlink` output; launch-ready).
+pub const ET_EXEC: u16 = 2;
 
 // `.nv.info` attribute formats (`EIFMT_*`).
 const EIFMT_NVAL: u8 = 0x01;
@@ -48,8 +52,18 @@ pub struct KernelCubinInfo {
 /// Top-level inspection summary of an assembled CUBIN binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CubinInfo {
+    /// ELF header `e_type` (`ET_EXEC = 2` for launch-ready CUBINs; `ET_REL = 1` for unlinked objects).
+    pub elf_type: u16,
     pub elf_flags: u32,
     pub kernels: Vec<KernelCubinInfo>,
+}
+
+impl CubinInfo {
+    /// Returns true iff this binary is a linked executable CUBIN (`e_type == ET_EXEC`) ready for
+    /// `cuModuleLoadData` / XLA FFI execution without device linking.
+    pub const fn is_executable(&self) -> bool {
+        self.elf_type == ET_EXEC
+    }
 }
 
 /// Decoded SASS audit findings from `nvdisasm`.
@@ -83,6 +97,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
             "expected 64-bit little-endian ELF".into(),
         ));
     }
+    let e_type = read_u16(bytes, 16)?;
     let e_machine = read_u16(bytes, 18)?;
     if e_machine != EM_CUDA {
         return Err(PtxError::InvalidCubin(format!(
@@ -378,6 +393,7 @@ pub fn inspect_cubin(bytes: &[u8]) -> Result<CubinInfo, PtxError> {
     }
 
     Ok(CubinInfo {
+        elf_type: e_type,
         elf_flags: e_flags,
         kernels: kernels.into_values().collect(),
     })
@@ -666,12 +682,27 @@ mod tests {
         push_shdr(&mut elf, rodata_name, 1, 0x2, off_ro, rodata.len() as u64, 0, 0);
 
         let info = inspect_cubin(&elf).unwrap();
+        assert_eq!(info.elf_type, ET_EXEC);
+        assert!(info.is_executable());
         let find = |n: &str| info.kernels.iter().find(|k| k.name == n);
         assert!(find("my_kernel").is_some_and(|k| k.has_text && k.is_kernel_entry));
         assert!(find("my_callee").is_some_and(|k| k.has_text && !k.is_kernel_entry));
         assert!(find("local_entry").is_some_and(|k| k.has_text && !k.is_kernel_entry));
         assert!(find("undef_entry").is_none());
         assert!(find("rodata_entry").is_none());
+
+        // Relocatable `ET_REL` object inspects symbols identically but is NOT executable.
+        let mut reloc = elf;
+        reloc[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        let rel_info = inspect_cubin(&reloc).unwrap();
+        assert_eq!(rel_info.elf_type, ET_REL);
+        assert!(!rel_info.is_executable());
+        assert!(
+            rel_info
+                .kernels
+                .iter()
+                .any(|k| k.name == "my_kernel" && k.is_kernel_entry)
+        );
     }
 
     #[test]

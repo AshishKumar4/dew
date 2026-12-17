@@ -212,11 +212,19 @@ impl ImageEntry {
                 computed: to_hex(&computed),
             });
         }
-        // Require positive evidence of a defined, exported launchable CUDA kernel entry symbol
+        // Require a linked executable CUBIN (`ET_EXEC`, rejecting unlinked `ET_REL` objects) AND
+        // positive evidence of a defined, exported launchable CUDA kernel entry symbol
         // (`STO_CUDA_ENTRY` + `STT_FUNC` bound to executable text) so sectionless ELFs,
-        // metadata-only `.nv.info` stubs, symtab-free binaries, and device-only callees are
-        // rejected before install or launch.
+        // metadata-only `.nv.info` stubs, symtab-free binaries, unlinked objects, and device-only
+        // callees are rejected before install or launch.
         let info = rime_ptx::cubin::inspect_cubin(&self.cubin)?;
+        if !info.is_executable() {
+            return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                "CUBIN is not a linked executable (expected ET_EXEC={}, got e_type={})",
+                rime_ptx::cubin::ET_EXEC,
+                info.elf_type
+            ))));
+        }
         if !info
             .kernels
             .iter()
@@ -1096,10 +1104,14 @@ pub(crate) mod tests {
         ok_bundle.insert_verified(ok_entry).expect("exported kernel entry");
         assert!(KernelBundle::decode_and_verify(&ok_bundle.encode()).is_ok());
 
+        let mut unlinked_reloc = minimal_elf_cubin_for_symbol("rime_expected");
+        unlinked_reloc[16..18].copy_from_slice(&rime_ptx::cubin::ET_REL.to_le_bytes());
+
         for (label, bad_cubin) in [
             ("sectionless_sht_null", minimal_elf_cubin()),
             ("metadata_only_nv_info", minimal_metadata_only_cubin("rime_expected")),
             ("symtab_free_text", minimal_symtab_free_text_cubin("rime_expected")),
+            ("unlinked_et_rel", unlinked_reloc),
             ("device_only_callee_no_sto_cuda_entry", multi_func),
             ("wrong_symbol_exec", minimal_elf_cubin_for_symbol("rime_other")),
         ] {
