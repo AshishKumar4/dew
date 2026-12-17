@@ -120,29 +120,54 @@ def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
     """A compacted pass's layout (`loop_stopping.repacked`, `Repack.fitted`): two rows of 32 documents of four
     slots, the first 16 of one and the last 16 of the other still looping, repack end to end into one row of
     32 runs (33 where the call pads its rows on the right, the last document's padding a run of its own),
-    laid out within a fused packed attention's 64 (`attention_kernels.FLASH_PACKED_SEGMENTS`); two rows of
-    40 documents of two slots, 80 runs, repack into one row laid out to its slots, or, FlashAttention named
-    (`generation.chosen`), which lays out no more than 64, run as they are (row 17536's review: a planner's
-    cap of 31 documents a row, a fused packed attention's bound, forced the 32 into two rows)."""
+    laid out within a fused packed attention's 64 (`attention_kernels.FLASH_PACKED_SEGMENTS`). Four rows of
+    160 slots, each of 41 documents at most, one row's 40 two-slot documents looping on its first 80 slots
+    and another's on its last 80: one compacted row of 80 runs, laid out to its slots; FlashAttention named
+    (`generation.chosen`), whose packed sequences hold 64, two compacted rows each within them, where the
+    pass ran every row (row 17536's review)."""
     from dew.nn.attention_kernels import FLASH_PACKED_SEGMENTS
     from dew.nn.backbones.loop_stopping import repacked
     from dew.nn.kernels import generation
 
-    def plan(width: int, length: int, **named):
-        slots = jnp.arange(length)
-        heads = jnp.broadcast_to(slots // width * width, (2, length)).astype(jnp.int32)
-        looping = jnp.stack([slots < length // 2, slots >= length // 2])
-        trimmed = jnp.stack([slots >= 0, slots < length - 1]) if padded else None
-        with generation.chosen(**named):
-            return repacked(looping, heads, length // width, 1, trimmed)
-
-    fused = plan(4, 128)
-    assert int(fused.used) == 1 and int(fused.runs(None if not padded else jnp.stack(
-        [jnp.arange(128) >= 0, jnp.arange(128) < 127]))) == 32 + padded
+    slots = jnp.arange(128)
+    heads = jnp.broadcast_to(slots // 4 * 4, (2, 128)).astype(jnp.int32)
+    trimmed = jnp.stack([slots >= 0, slots < 127]) if padded else None
+    fused = repacked(jnp.stack([slots < 64, slots >= 64]), heads, 32, 1, trimmed)
+    assert int(fused.used) == 1 and int(fused.runs(trimmed)) == 32 + padded
     assert fused.capacities[int(fused.fitted)] == FLASH_PACKED_SEGMENTS
-    wide = plan(2, 160)
+
+    slots = jnp.arange(160)
+    halves = (slots < 80, slots >= 80)
+    # Each half's 40 documents of two slots, the other half one document.
+    heads = jnp.stack([jnp.where(half, slots // 2 * 2, jnp.where(slots < 80, 0, 80)) for half in halves]
+                      + [jnp.zeros(160, jnp.int32)] * 2).astype(jnp.int32)
+    looping = jnp.stack([*halves, slots < 0, slots < 0])
+
+    def plan(**named):
+        with generation.chosen(**named):
+            return repacked(looping, heads, 41, 1)
+
+    wide, flash = plan(), plan(attention="flash")
     assert int(wide.used) == 1 and wide.capacities[int(wide.fitted)] == 160
-    assert int(plan(2, 160, attention="flash").used) == 2
+    assert int(flash.used) == 2 and int(flash.bucket) == 1
+    assert int(flash.runs(None)) <= FLASH_PACKED_SEGMENTS == flash.capacities[int(flash.fitted)]
+
+
+def test_a_decision_windows_padding_neither_stops_nor_keeps_a_pass_running():
+    """A decision window's packed rows (`DecisionInputs.coordinates`: its padding its documents' 0, no tokens
+    marked valid): the real tokens a stop pools and waits for (`loop_stopping.call_units`) are its documents'
+    alone, the padding's run no document a pass keeps looping (`document_any`), its attention given no mask
+    of them (row 17536's review: every padding run read as a live document, keeping a pass over every row)."""
+    from dew.nn.backbones.loop_stopping import call_units, document_any
+    from dew.nn.inputs import AttentionMetadata
+
+    segments = jnp.asarray([[1, 1, 2, 2, 0, 0], [1, 1, 1, 0, 0, 0]])
+    laid = coordinates(segments=segments, max_segments=3, right_padded=True)
+    assert laid.valid is None
+    real, heads, cap, trimmed = call_units({"attention_metadata": AttentionMetadata(coordinates=laid)})
+    np.testing.assert_array_equal(np.asarray(real), np.asarray(segments) != 0)
+    assert heads is not None and cap == 3 and trimmed is None
+    np.testing.assert_array_equal(np.asarray(document_any(real, heads)), np.asarray(segments) != 0)
 
 
 def test_a_call_given_its_attentions_visibility_keeps_each_row_one_unit():

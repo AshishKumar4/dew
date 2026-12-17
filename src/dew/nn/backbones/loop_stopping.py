@@ -28,7 +28,8 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict
 from jax.sharding import NamedSharding
 
-from dew.layout import Coordinates, coordinates as built_coordinates
+from dew.batch import COORDINATES_FIELD
+from dew.layout import Coordinates, coordinates as built_coordinates, real_slots
 from dew.mesh import row_axes
 
 from ..attention_kernels import FLASH, FLASH_INFERENCE, FLASH_PACKED_SEGMENTS
@@ -425,7 +426,8 @@ fields, `CausalSelfAttention`'s masking): each lets a token read keys of any doc
 
 
 def call_units(inputs: Mapping) -> tuple[jax.Array | None, jax.Array | None, int, jax.Array | None]:
-    """A call's real tokens (`AttentionMetadata.valid`, None where every token is), each slot's document by
+    """A call's real tokens (`layout.real_slots`: those it marks valid less a packed row's padding, its
+    documents' 0; None where every token is real), each slot's document by
     its first slot where it packs documents into its rows, the documents a row holds at most
     (`document_units`; None and one where each row is its one) and, where it pads its rows on the right
     (`Coordinates.right_padded`), its valid tokens, each document's first (`trimmed`, `_runs_begun`): what a
@@ -435,11 +437,15 @@ def call_units(inputs: Mapping) -> tuple[jax.Array | None, jax.Array | None, int
     metadata = inputs.get('attention_metadata')
     if metadata is None:
         return None, None, 1, None
-    if any(getattr(metadata, name) is not None for name in CROSSING):
-        return metadata.valid, None, 1, None
     laid = metadata.coordinates
+    # A packed row's padding is real to no stop or pool, its documents' 0 alone where the call marks none
+    # valid (a decision window's); no key mask is made of it.
+    real = (metadata.valid if laid is None or laid.segments is None
+            else real_slots({COORDINATES_FIELD: laid}, jnp.shape(laid.segments)))
+    if any(getattr(metadata, name) is not None for name in CROSSING):
+        return real, None, 1, None
     trimmed = laid.valid if laid is not None and laid.right_padded else None
-    return metadata.valid, *document_units(laid), trimmed
+    return real, *document_units(laid), trimmed
 
 
 def run_heads(segments) -> jax.Array:
@@ -519,13 +525,12 @@ class Repack(NamedTuple):
         and a run of no document's slots before, between and after them, no more than its slots; and where
         that passes the most a fused packed attention takes (`attention_kernels.FLASH_PACKED_SEGMENTS`), that
         too, so a pass whose rows hold no more runs takes it. An attention named FlashAttention
-        (`generation.chosen`) takes that alone, a pass whose rows hold more running every row (`repacked`)."""
+        (`generation.chosen`) takes that alone, its documents placed within it (`repacked`)."""
         rows, length = self.source.shape[1:]
         most = min(2 * rows * self.cap + 1, length)
         if most <= FLASH_PACKED_SEGMENTS:
             return (most,)
-        named = generation.kernel_named(generation.Choice.ATTENTION) in (FLASH.name, FLASH_INFERENCE.name)
-        return (FLASH_PACKED_SEGMENTS,) if named else (FLASH_PACKED_SEGMENTS, most)
+        return (FLASH_PACKED_SEGMENTS,) if _flash_named() else (FLASH_PACKED_SEGMENTS, most)
 
     @property
     def width(self) -> jax.Array:
@@ -554,50 +559,79 @@ def repacked(looping: jax.Array, heads: jax.Array | None, cap: int, groups: int,
     document by its first slot (`heads`), within each of `groups` groups of rows: each document keeps its own
     slots and goes to the first compacted row whose documents' slots it overlaps none of, the documents taken
     by their first slot (first fit over intervals by their start, as many rows as most documents overlap at
-    one slot, however many a row then holds). A document's slots kept, each layer reads it as in its own row:
-    its positions, its windows' and chunks' alignment, its compressed blocks (row 17536: a row whose one
-    document kept looping ran every pass over every document beside it). Where each row is its one unit
-    (`heads` None), its rows still looping first, in their order (`_ranked`), no interval placed. `cap`, the
-    documents a source row holds at most; `trimmed`, a right-padded call's valid tokens. The layout it takes
+    one slot, however many a row then holds; where FlashAttention is named (`generation.chosen`), a row
+    taking a document only where its runs as its coordinates lay them out stay within the 64 its packed
+    sequences hold, `Repack.capacities`, so the pass runs the fewest rows that route takes). A document's
+    slots kept, each layer reads it as in its own row: its positions, its windows' and chunks' alignment, its
+    compressed blocks (row 17536: a row whose one document kept looping ran every pass over every document
+    beside it). Where each row is its one unit (`heads` None), its rows still looping first, in their order
+    (`_ranked`), no interval placed. `cap`, the documents a source row holds at most; `trimmed`, a
+    right-padded call's valid tokens. The layout it takes
     is the least of `Repack.capacities` holding its rows' runs as their coordinates lay them out
-    (`_runs_begun`): where none does, every row runs as it is."""
+    (`_runs_begun`): where none does (a named FlashAttention's whose source rows' runs alone pass it), every
+    row runs as it is."""
     batch, length = looping.shape
     rows = batch // groups
     if heads is None:
         return _ranked(looping, groups, cap)
     slots = jnp.arange(length, dtype=jnp.int32)
     owner = jnp.broadcast_to(jnp.arange(rows, dtype=jnp.int32)[:, None], (rows, length))
+    budget = FLASH_PACKED_SEGMENTS if _flash_named() else None
+    real = (jnp.ones((batch, length), bool) if trimmed is None else jnp.asarray(trimmed, bool)).reshape(
+        groups, rows, length)
 
-    def group(looping: jax.Array, heads: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def group(looping: jax.Array, heads: jax.Array, real: jax.Array):
         begins = heads == slots
-        # Each document's end: the next one's first slot in its row, past its last slot where none follows.
+        # Each document's end: the next one's first slot in its row, past its last slot where none follows;
+        # and past its last real slot, where its runs end (`_runs_begun`).
         following = jax.lax.cummin(jnp.where(begins, slots, length), axis=1, reverse=True)
         ends = jnp.concatenate([following[:, 1:], jnp.full((rows, 1), length, jnp.int32)], axis=1)
+        lasts = jnp.zeros((rows, length), jnp.int32).at[owner, heads].max(jnp.where(real, slots + 1, 0))
         starting = begins & looping
         # The documents to place, each by its first slot, then its row.
         order = jnp.sort(jnp.where(starting, slots * rows + owner, length * rows).ravel())
 
         def place(index, carry):
-            row_end, target = carry
+            row_end, real_end, runs, target = carry
             first, row = order[index] // rows, order[index] % rows
-            # A document's own row always fits it: its rows are a packing of its group's documents.
-            at = jnp.argmax(row_end <= first)
-            return row_end.at[at].set(ends[row, first]), target.at[row, first].set(at)
+            last = jnp.maximum(lasts[row, first], first + 1)
+            # A row fits a document past its end; under a budget, where its runs, the document's and a run of
+            # no document's slots before it and after it, stay within it. A document's own row always fits
+            # it where no budget binds: its rows are a packing of its group's documents.
+            gap = (first > real_end).astype(jnp.int32)
+            fits = row_end <= first
+            if budget is not None:
+                fits = fits & (runs + 1 + gap + (last < length) <= budget)
+            at = jnp.argmax(fits)
+            fit = fits[at]
+            return (row_end.at[at].set(jnp.where(fit, ends[row, first], row_end[at])),
+                    real_end.at[at].set(jnp.where(fit, last, real_end[at])),
+                    runs.at[at].add(jnp.where(fit, 1 + gap[at], 0)),
+                    target.at[row, first].set(jnp.where(fit, at, -1)))
 
-        held = (jnp.zeros(rows, jnp.int32), jnp.full((rows, length), -1, jnp.int32))
-        row_end, target = jax.lax.fori_loop(0, jnp.sum(starting), place, held)
+        held = (jnp.zeros(rows, jnp.int32), jnp.zeros(rows, jnp.int32), jnp.zeros(rows, jnp.int32),
+                jnp.full((rows, length), -1, jnp.int32))
+        row_end, _, _, target = jax.lax.fori_loop(0, jnp.sum(starting), place, held)
         placed = jnp.where(looping, target[owner, heads], -1)
         source = jnp.full((rows, length), -1, jnp.int32).at[jnp.where(placed >= 0, placed, rows), slots].set(
             owner, mode="drop")
-        return source, placed, jnp.sum(row_end > 0)
+        # A document no row took leaves every row to run as it is.
+        missed = jnp.any(looping & (placed < 0))
+        return source, placed, jnp.where(missed, rows, jnp.sum(row_end > 0))
 
     source, placed, used = jax.vmap(group)(looping.reshape(groups, rows, length),
-                                           heads.reshape(groups, rows, length))
+                                           heads.reshape(groups, rows, length), real)
     plan = Repack(source, placed, jnp.max(used), heads, cap)
     capacities = plan.capacities
     fitted = jnp.sum(jnp.asarray(capacities) < plan.runs(trimmed))
     held = fitted < len(capacities)
     return plan._replace(used=jnp.where(held, plan.used, rows), fitted=jnp.where(held, fitted, 0))
+
+
+def _flash_named() -> bool:
+    """Whether the attention a call's block takes is FlashAttention by name (`generation.chosen`), which
+    holds a packed row's runs to its bound (`attention_kernels.FLASH_PACKED_SEGMENTS`)."""
+    return generation.kernel_named(generation.Choice.ATTENTION) in (FLASH.name, FLASH_INFERENCE.name)
 
 
 def _ranked(looping: jax.Array, groups: int, cap: int) -> Repack:
