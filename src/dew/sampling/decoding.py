@@ -302,9 +302,9 @@ class TopP(_Numerical):
     @staticmethod
     def apply(excluded_mass: float, state: StepState, logits: jax.Array) -> jax.Array:
         if _vocabulary_axes(logits) is not None:
-            # No row's sort spans an Explicitly split vocabulary (`argsort` refuses it): the fused filter's
-            # each shard where it lies, every entry a candidate (row 17469).
-            return top_k_top_p_kept(logits, logits.shape[-1], excluded_mass)
+            # No row's sort spans an Explicitly split vocabulary (`argsort` refuses it): its tail found where
+            # its entries lie (row 17469).
+            return nucleus_kept(logits, excluded_mass)
         order = jnp.argsort(logits, axis=-1, stable=True)
         tail = nucleus_tail(jnp.take_along_axis(logits, order, axis=-1), excluded_mass)[0]
         rows = jnp.arange(logits.shape[0])[:, None]
@@ -357,6 +357,27 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each group).
     A `TopP` alone over a split vocabulary filters so, every entry a candidate (`k` the vocabulary's
     width)."""
+    width = scores.shape[-1]
+    return _where_they_lie(scores, lambda values, vocab: _kept_rows(values, k, excluded_mass, vocab, width))
+
+
+def nucleus_kept(scores: jax.Array, excluded_mass) -> jax.Array:
+    """`TopP`'s filter of `scores` `[rows, vocab]` leaving out the ascending tail of mass at most
+    `excluded_mass`, each entry where it lies (`_where_they_lie`), in the scores' own dtype as `TopP` orders,
+    weighs and returns them, and no row sorted or gathered: the tail is every entry below the last score
+    whose first entry, ties by place, its mass leaves in it, and that score's lowest places as many as its
+    share fits (`_nucleus_rows`). `TopP`'s filter but where an entry's cumulative mass lies within a
+    rounding of the bound, which this sums by shard and then over them (BIBLE 6:109); a `TopP` alone over an
+    Explicitly split vocabulary filters so (row 17469)."""
+    return _where_they_lie(scores, lambda values, vocab: _nucleus_rows(values, excluded_mass, vocab))
+
+
+def _where_they_lie(scores: jax.Array, filtered) -> jax.Array:
+    """`filtered(values, vocab)` of `scores` `[rows, vocab]` as they lie: a map over the Explicit axes
+    splitting them, `vocab` those splitting the vocabulary (None: a shard holds the whole of it), and rows
+    an Auto axis splits (a mixed mesh's data) split over the axes a batch's rows take (`row_axes`), mapped as
+    they lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each
+    group)."""
     placed = explicit_placement(jax.typeof(scores))
     spec = (*placed.spec, None, None) if placed is not None else (None, None)
     rows, vocab = spec[0], spec[1]
@@ -365,16 +386,89 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
         taken = row_axes(scores.shape[0], mesh=placed.mesh)
         kept = [axis for axis in taken if axis in automatic]
         rows = tuple(kept) if kept else None
-    width = scores.shape[-1]
-
-    def filtered(values: jax.Array) -> jax.Array:
-        return _kept_rows(values, k, excluded_mass, vocab, width)
-
     if placed is None or (rows is None and vocab is None):
-        return filtered(scores)
+        return filtered(scores, None)
     split = jax.sharding.PartitionSpec(rows, vocab)
-    return jax.shard_map(filtered, mesh=placed.mesh, in_specs=split, out_specs=split,
-                         axis_names=frozenset(spec_axes(split)), check_vma=False)(scores)
+    return jax.shard_map(lambda values: filtered(values, vocab), mesh=placed.mesh, in_specs=split,
+                         out_specs=split, axis_names=frozenset(spec_axes(split)), check_vma=False)(scores)
+
+
+def _nucleus_rows(values: jax.Array, excluded_mass, vocab) -> jax.Array:
+    """`nucleus_kept` of the rows `values` `[rows, w]`, the vocabulary's entries a shard holds over the axes
+    `vocab` names (None: the whole vocabulary). In ascending order, ties by place, an entry's mass is that
+    of every score below its own and of its tied entries up to it, each one's share `exp(x - top) / total`:
+    the first entry of a score `t` lies in the tail where `below(t) + share(t) <= excluded`, which rises
+    with `t`, so the last score present at or below the largest `t` it holds for, found by halving the
+    scores' order (their bits, `_ordered`: one sum over the vocabulary a halving), bounds the tail: every
+    score below it out, and of its own the lowest places its share fits, never the row's last entry (as
+    `nucleus_tail` keeps it). A row whose total is no number (a NaN, an infinity) leaves out nothing, as
+    `TopP`'s mass of NaN does."""
+    def summed(rows: jax.Array) -> jax.Array:
+        return rows if vocab is None else lax.psum(rows, vocab)
+
+    def most(rows: jax.Array) -> jax.Array:
+        return rows if vocab is None else lax.pmax(rows, vocab)
+
+    top = most(jnp.max(values, axis=1, keepdims=True))
+    weights = jnp.exp(values - top)
+    total = summed(jnp.sum(weights, axis=1, keepdims=True))
+    shares = weights / total
+
+    def below(score: jax.Array) -> jax.Array:
+        return summed(jnp.sum(jnp.where(values < score, shares, 0), axis=1, keepdims=True))
+
+    def reached(key: jax.Array) -> jax.Array:
+        score = _ordered(key, values.dtype, back=True)
+        return below(score) + jnp.exp(score - top) / total <= excluded_mass
+
+    def halved(_, bounds):
+        # The largest order in (low, high] the tail reaches, `low` one it does (or none, below the row's),
+        # still where they meet.
+        low, high = bounds
+        going = high > low
+        middle = high - (high - low) // 2
+        taken = going & reached(middle)
+        return jnp.where(taken, middle, low), jnp.where(going & ~taken, middle - 1, high)
+
+    lowest = -most(jnp.max(-values, axis=1, keepdims=True))
+    orders = (_ordered(lowest, values.dtype) - 1, _ordered(top, values.dtype))
+    low, _ = lax.fori_loop(0, 8 * jnp.dtype(values.dtype).itemsize + 1, halved, orders)
+    bound = _ordered(low, values.dtype, back=True)
+    score = most(jnp.max(jnp.where(values <= bound, values, -jnp.inf), axis=1, keepdims=True))
+    tied = values == score
+    count = summed(jnp.sum(tied, axis=1, keepdims=True, dtype=jnp.int32))
+    share = jnp.exp(score - top) / total
+    fits = jnp.where(share > 0, jnp.floor((excluded_mass - below(score)) / jnp.where(share > 0, share, 1)),
+                     count)
+    shed = jnp.clip(fits, 0, count - (score == top)).astype(jnp.int32)
+    present = summed(jnp.sum(values <= bound, axis=1, keepdims=True, dtype=jnp.int32)) > 0
+    tail = (values < score) | (tied & (_tied_before(tied, vocab) < shed))
+    return jnp.where(tail & present & ~jnp.isnan(total), FILTER, values)
+
+
+def _ordered(values: jax.Array, dtype, *, back: bool = False) -> jax.Array:
+    """Floats of `dtype` as unsigned integers in their order (`-inf` lowest), widened to 32 bits at least,
+    or, `back`, such integers as the floats they order: the bits with the sign's flipped where it is clear,
+    every bit where it is set."""
+    width = 8 * jnp.dtype(dtype).itemsize
+    unsigned, held = jnp.dtype(f"uint{width}"), jnp.dtype(f"uint{max(width, 32)}")
+    sign = 1 << (width - 1)
+    if back:
+        bits = values.astype(unsigned)
+        return lax.bitcast_convert_type(jnp.where((bits & sign) != 0, bits ^ sign, ~bits), dtype)
+    bits = lax.bitcast_convert_type(values, unsigned)
+    return jnp.where((bits & sign) != 0, ~bits, bits | sign).astype(held)
+
+
+def _tied_before(tied: jax.Array, vocab) -> jax.Array:
+    """Each of `tied`'s entries' rank among its row's tied, by place: its rank in its shard after the tied the
+    shards before it hold, over the axes `vocab` names (one gather of each shard's count)."""
+    before = jnp.cumsum(tied, axis=1, dtype=jnp.int32) - tied
+    if vocab is not None:
+        counts = lax.all_gather(jnp.sum(tied, axis=1, dtype=jnp.int32), vocab, axis=1)
+        earlier = jnp.arange(counts.shape[1])[None, :] < lax.axis_index(vocab)
+        before = before + jnp.sum(jnp.where(earlier, counts, 0), axis=1, keepdims=True)
+    return before
 
 
 def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> jax.Array:
@@ -432,15 +526,9 @@ def _kept_rows(values: jax.Array, k: int, excluded_mass, vocab, width: int) -> j
         return tied & (shed > 0)[:, None] & (places <= last)
 
     def by_place() -> jax.Array:
-        # The `shed` tied scores of the lowest places: each one's rank among the row's tied, its rank in its
-        # shard after the tied the shards before it hold (one gather of each shard's count), in one pass
+        # The `shed` tied scores of the lowest places, by each one's rank among the row's tied, in one pass
         # (row 17387: a search halving the places ran a scan of the vocabulary and a collective a step).
-        before = jnp.cumsum(tied, axis=1, dtype=jnp.int32) - tied
-        if vocab is not None:
-            counts = lax.all_gather(jnp.sum(tied, axis=1, dtype=jnp.int32), vocab, axis=1)
-            earlier = jnp.arange(counts.shape[1])[None, :] < shard
-            before = before + jnp.sum(jnp.where(earlier, counts, 0), axis=1, keepdims=True)
-        return tied & (before < shed[:, None])
+        return tied & (_tied_before(tied, vocab) < shed[:, None])
 
     dropped = lax.cond(jnp.any(shed > held) | jnp.any(coalesced), by_place, among_candidates)
     return jnp.where(~kept | dropped | above, FILTER, wide)
