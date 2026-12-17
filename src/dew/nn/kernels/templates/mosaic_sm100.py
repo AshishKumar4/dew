@@ -1308,6 +1308,10 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     role_rows = 64
     accumulator_rows = 64
     turns: int = 1
+    # Each half-lane accumulator's own tensor-memory address and its read's phase, as one CTA's 64-row
+    # chunks hold theirs (`Tcgen05ChunksIssuer.product_control`): a B200's 64-token MoE gate and up at
+    # 64 x 64, two programs, priced 128 of 128 registers without them and spilled 8 bytes.
+    product_control = 8
     fixes_up = False
     fixes_up_in_tensor_memory = False
     takes_exact_sums = False
