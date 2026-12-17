@@ -775,10 +775,10 @@ def test_a_memorys_timing_is_recorded_and_stated_where_a_saved_rule_states_none(
         for key in path:
             if isinstance(key, int) and isinstance(value, list):
                 value = value[key]
-            elif isinstance(key, str) and isinstance(value, dict):
-                value = value[key]
-            else:
+                continue
+            if not (isinstance(key, str) and isinstance(value, dict)):
                 raise AssertionError(f"{value!r} holds no {key!r}")
+            value = value[key]
         return value
 
     def untimed(loop) -> dict[str, JSON]:
