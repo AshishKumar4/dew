@@ -408,6 +408,17 @@ def head_product(equation) -> bool:
             and equation.params["dimension_numbers"] == (((1,), (1,)), ((), ())))
 
 
+def head_products(graph) -> int:
+    """The head products a call of `graph` runs (`head_product`), through the shared walk of its equations
+    (`reference_error.equations`), a `cond`'s branches each counted apart and the most of them taken, as one
+    of them runs."""
+    def cond(equation) -> bool:
+        return equation.primitive.name == "cond"
+
+    return sum(max(head_products(branch) for branch in equation.params["branches"]) if cond(equation)
+               else head_product(equation) for equation in equations(graph, prune=cond))
+
+
 def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_value():
     """A tiled distillation over a prompt every row starts with, whose slice of positions weighs nothing and
     is skipped, and a teacher that embeds one row's token as NaN, so its outputs from that token on are not
@@ -465,7 +476,7 @@ def test_a_tiled_distillation_teaches_nothing_where_its_teacher_reads_no_finite_
         total, aux = pooled.scalar_loss(params, batch, step_at())
         return total, aux.metrics["distill/teacher_loss"]
 
-    assert sum(head_product(equation) for equation in equations(jax.make_jaxpr(forward)(params))) == 2
+    assert head_products(jax.make_jaxpr(forward)(params)) == 2
 
 
 def collected_dtypes(jaxpr, collective: str, size: int) -> set:
