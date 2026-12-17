@@ -510,6 +510,15 @@ def assert_fp32_reduction_bound(dew, reference, magnitudes, terms: int) -> None:
     assert within(error, bound), (float(error.max()), float(bound.max()))
 
 
+def reduction_straddles(sums, threshold, terms: int) -> np.ndarray:
+    """Which of `sums` (each a float32 reduction of `terms` nonnegative terms, in float64) lie within the
+    bound two float32 reductions of them in other orders may differ by (`reduction_bound`) of
+    `threshold`: where a decision by the threshold, a sum at most it, may differ between two orders of the
+    sum; every other decides alike in either."""
+    sums = np.asarray(sums, np.float64)
+    return np.abs(sums - threshold) <= reduction_bound(sums, terms)
+
+
 def assert_within_roundings(ours, truth, *, roundings: int, dtype) -> None:
     """`ours`, an elementwise chain without cancellation of `roundings` correctly rounded `dtype` operations
     (an operation that does not round correctly, an XLA exp's polynomial, counted at its measured ulp bound),
