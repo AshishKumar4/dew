@@ -17,7 +17,7 @@ import inspect
 import itertools
 import math
 from collections.abc import Collection, Hashable, Iterator, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import numpy as np
@@ -406,7 +406,7 @@ MODE_NODES = 64
 mode over the count, whose integrand is analytic there."""
 
 
-@dataclass(frozen=True, kw_only=True)
+@dataclass(frozen=True)
 class SampledPasses:
     """A looped model's pass count drawn afresh for each microbatch a run steps (`count`), from a named law
     bounded to `cap` (row 7660): `law` 'lognormal-poisson', the count `1 + N`, `N ~ Poisson(Λ)`,
@@ -419,12 +419,14 @@ class SampledPasses:
     or a step of another split draws on as the run would have. `law` 'discrete' draws each of `choices`
     (counts 1 to `cap`) with chance its `weight` over their sum (row 17375: `{1, 2, 4}` at weights of one's
     choosing). Each law takes its own parameters alone: a log-normal Poisson count its `mean` and
-    `dispersion`, a discrete one its `choices` and `weights`."""
+    `dispersion`, in their places as written before the discrete law (`SampledPasses(4.0, 0.5, 8)`), a
+    discrete one its `choices` and `weights`, by name. Its `cap` is stated (0, none, is refused)."""
 
-    cap: int
-    law: str = "lognormal-poisson"
     mean: float | None = None
     dispersion: float | None = None
+    cap: int = 0
+    law: str = "lognormal-poisson"
+    _: KW_ONLY
     choices: tuple[int, ...] = ()
     weights: tuple[float, ...] = ()
 

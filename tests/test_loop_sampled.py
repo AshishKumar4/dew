@@ -151,7 +151,8 @@ def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisso
     choices differs from its checkpoint as another computation, which an exact resume refuses, and under
     its own does not; each law records the parameters it draws by alone, a log-normal Poisson law what it
     recorded before the discrete law, so its checkpoints resume alike; and a law given another's parameters,
-    or that would draw no count, is refused as it is stated (row 17375)."""
+    or that would draw no count, is refused as it is stated; a log-normal law reads as written before it, its
+    mean, dispersion and cap in their places (row 17375)."""
     from dew.training.startup import training_differs
 
     def record(law: SampledPasses) -> dict:
@@ -163,6 +164,7 @@ def test_a_resume_under_another_discrete_law_is_another_computation_and_a_poisso
     assert training_differs(record(DISCRETE), record(rechosen))
     assert not training_differs(record(DISCRETE), record(DISCRETE))
     assert set(LAWS[0].record()) == {"mean", "dispersion", "cap", "law"}
+    assert SampledPasses(2.0, 0.5, 4) == LAWS[0]
     assert set(DISCRETE.record()) == {"cap", "law", "choices", "weights"}
     for stated in ({"law": "lognormal-poisson", "mean": 2.0, "dispersion": 0.5},
                    {"mean": 2.0}, {"dispersion": 0.5},
