@@ -45,7 +45,16 @@ from dew.layout import Coordinates, Forks, document_ranks, prefix_sum, real_boun
 from dew.mesh import SEQUENCE_AXIS, LayoutRefused, MeshAxes, logical_spec, mesh_axes
 from dew.nn.dense import Dense, watched_or_owned
 from dew.nn.kernels import recurrence, short_conv
-from dew.nn.kv_cache import AdmittedRows, Opened, admitted_rows, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import (
+    AdmittedRows,
+    Opened,
+    admitted_rows,
+    cache_variables,
+    compute_dtype,
+    is_staged,
+    kept,
+    stated,
+)
 from dew.nn.residuals import Residual, recurrence_output
 
 from . import norms
@@ -314,6 +323,16 @@ def held_conv1d(x, kernel, valid, held=None, *, bias=None, segments=None, right_
                    dtype=dtype, activation=activation), history
 
 
+def staged_histories(x, width: int, valid, held) -> jax.Array:
+    """The history `held_conv1d` leaves after each of `x`'s `[B, S, D]` tokens from the `held`
+    `[B, width, D]`, a leading axis of them `[S, B, width, D]`: a staged call's (`kv_cache.staged`), whose
+    speculative block keeps any prefix of its candidates (row 17289), a padding token leaving it as the
+    token before did."""
+    real = None if valid is None else jnp.asarray(valid, bool)
+    return jnp.stack([_stream(x[:, :end], width, None if real is None else real[:, :end], held, None,
+                              right_padded=real is None).history for end in range(1, x.shape[1] + 1)])
+
+
 class _Stream(NamedTuple):
     """What a held convolution reads (`_stream`): the held inputs then the call's (`stream`, its real tokens
     gathered in order where `rank` is given), each stream entry's document (`owners`, None unpacked), each
@@ -492,10 +511,23 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                        held=None if held is None or conv_state is None else (conv_state.value, held.value),
                        wide=jnp.promote_types(at_least_fp32(mixed.dtype), state_dtype or mixed.dtype),
                        parts=parts, dtype=dtype, named=named, sides=sides, between=mapped)
+    entered = mixed
+
+    def staged(history, final):
+        # A staged call's history and state after each token it feeds (`kv_cache.staged`), a decode token's
+        # conv and scan at a time from the cache's, so a speculative block keeps any prefix of its candidates
+        # (row 17289); its output the call's own.
+        if not (decode and is_staged() and entered.shape[1] > 1):
+            return history, final
+        assert conv_state is not None and held is not None
+        return _staged_states(entered, taps, bias, scan, mapped, coordinates.valid, sides, conv_state.value,
+                              held.value, parts=parts, dtype=dtype)
+
     if decode:
         assert conv_state is not None and held is not None
         if token is not None:
             out, history, final = token(mixed, conv_state.value, held.value)
+            history, final = staged(history, final)
             # The history and the state kept in the cache's dtypes, as they always were.
             kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
             kept(held, final.astype(held.value.dtype), state)
@@ -505,15 +537,40 @@ def held_scan(module: nn.Module, mixed, taps, bias, scan, state_shape: tuple[int
                                  None if conv_state is None else conv_state.value.astype(mixed.dtype),
                                  bias=bias, segments=coordinates.segments,
                                  right_padded=coordinates.right_padded, parts=parts, dtype=dtype)
-    if conv_state is not None:
-        kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
     out, final = scan(mapped(mixed, valid), starts=coordinates.starts, valid=valid,
                       held=None if held is None else held.value, sides=sides)
+    history, final = staged(history, final)
+    if conv_state is not None:
+        kept(conv_state, history.astype(conv_state.value.dtype), 'conv_state')
     if held is not None:
         kept(held, final.astype(held.value.dtype), state)
     # The scan's output under both names a remat policy reads it by (`RESIDUALS`): a mixer's
     # 'context', as MaxText's recipes keep it, and the 'scan' only a recurrence marks.
     return recurrence_output(out) if named else out
+
+
+def _staged_states(mixed, taps, bias, scan, mapped, valid, sides, history, state, *, parts, dtype):
+    """The conv history and the state `held_scan` leaves after each of a staged call's tokens
+    (`kv_cache.staged`), a leading axis of the tokens before their own: each token's conv and scan as a
+    decode token's, from the cache's `history` and `state`, a padding token leaving both as they were."""
+    def one(carry, given):
+        history, state = carry
+        x, real, side = given
+        x, real = x[:, None], None if real is None else real[:, None]
+        side = jax.tree.map(lambda leaf: leaf[:, None], side)
+        convolved, moved = held_conv1d(x, taps, real, history.astype(x.dtype), bias=bias, parts=parts,
+                                       dtype=dtype)
+        _, final = scan(mapped(convolved, real), starts=None, valid=real, held=state, sides=side)
+        if real is not None:
+            def chosen(new, old):
+                return jnp.where(real[:, 0].reshape(-1, *(1,) * (old.ndim - 1)), new.astype(old.dtype), old)
+            moved, final = chosen(moved, history), chosen(final, state)
+        moved, final = moved.astype(history.dtype), final.astype(state.dtype)
+        return (moved, final), (moved, final)
+
+    tokens = (jnp.moveaxis(mixed, 1, 0), None if valid is None else jnp.moveaxis(valid, 1, 0),
+              jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), sides))
+    return jax.lax.scan(one, (history, state), tokens)[1]
 
 
 def _admitted(admitted: AdmittedRows, mixed, taps, bias, scan, valid, spec: Mapping[str, Opened], cache, *,

@@ -43,7 +43,7 @@ from dew.nn.flops import projection_flops, ssd_flops
 from dew.nn.inputs import PLAIN_CALL, MixerCall
 from dew.nn.kernels.recurrence import Hooks, skip_added
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept, stated
+from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept, stated
 from dew.nn.linear import forked_scan, held_call, sequence_split
 from dew.nn.mixer_base import MixerBase, MixerContext
 from dew.nn.mixers.mamba import inverse_softplus_step
@@ -556,8 +556,20 @@ class Mamba3(nn.Module):
                         valid=None if valid is None else valid[:, 0],
                         begins=None if starts is None else starts[:, 0])
                     return out[:, None], carried
-                return chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=starts, valid=valid,
-                                    chunk_size=self.chunk_size)
+                out, after = chunk_mamba3(values, dt, A, B, C, lam, theta, carried, starts=starts,
+                                          valid=valid, chunk_size=self.chunk_size)
+                if carried is not None and is_staged():
+                    # A staged call's carry after each token it feeds, a decode token's step at a time
+                    # (`kv_cache.staged`, row 17289); its output the call's own.
+                    def one(carried, given):
+                        values, dt, A, B, C, lam, theta, real, begins = given
+                        moved = step_mamba3(values, dt, A, B, C, lam, theta, carried, valid=real,
+                                            begins=begins)[1]
+                        return moved, moved
+
+                    tokens = jax.tree.map(lambda leaf: jnp.moveaxis(leaf, 1, 0), (*operands, valid, starts))
+                    after = jax.lax.scan(one, carried, tokens)[1]
+                return out, after
 
             operands = (values, dt, A, B, C, lam, theta)
             if admitted is not None and carried is not None:

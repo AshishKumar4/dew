@@ -71,6 +71,7 @@ from dew.nn.kv_cache import (
     cached_validity,
     compute_dtype,
     cursor,
+    is_staged,
     kept,
     open_kv_cache,
     write_cache,
@@ -399,9 +400,18 @@ class CompressedEntries(FakeQuantizing):
             for name, written in (("buffer_kv", kv), ("buffer_gate", gate)):
                 written_as(name, held[name].value.dtype, written.dtype)
             prior = (held["overlap_kv"].value, held["overlap_gate"].value) if self.overlap else None
-            pooled, emitted, origins, buffered, prior, origin = append_windows(
-                kv, gate, slots, places, (held["buffer_kv"].value, held["buffer_gate"].value), prior,
-                held["buffer_origin"].value, self.rate, self.width)
+            buffers = (held["buffer_kv"].value, held["buffer_gate"].value)
+            pooled, emitted, origins, buffered, after, origin = append_windows(
+                kv, gate, slots, places, buffers, prior, held["buffer_origin"].value, self.rate, self.width)
+            if is_staged() and x.shape[1] > 1:
+                # A staged call's open window after each token it feeds (`kv_cache.staged`, row 17289): a
+                # speculative block's few candidates, each prefix its own.
+                laid = jnp.broadcast_to(places, slots.shape)
+                prefixes = [append_windows(kv[:, :end], gate[:, :end], slots[:, :end], laid[:, :end], buffers,
+                                           prior, held["buffer_origin"].value, self.rate, self.width)[3:]
+                            for end in range(1, x.shape[1] + 1)]
+                buffered, after, origin = jax.tree.map(lambda *each: jnp.stack(each), *prefixes)
+            prior = after
             kept(held["buffer_kv"], buffered[0], "buffer_kv")
             kept(held["buffer_gate"], buffered[1], "buffer_gate")
             kept(held["buffer_origin"], origin, "buffer_origin")

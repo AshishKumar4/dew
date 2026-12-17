@@ -99,7 +99,16 @@ from dew.nn.activations import logistic
 from dew.nn.dense import Dense
 from dew.nn.documents import within_documents
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, recurrence_inner, selection
-from dew.nn.kv_cache import ROUNDING_KEYS, AdmittedRows, Opened, admitted_rows, cache_variables, kept, stated
+from dew.nn.kv_cache import (
+    ROUNDING_KEYS,
+    AdmittedRows,
+    Opened,
+    admitted_rows,
+    cache_variables,
+    is_staged,
+    kept,
+    stated,
+)
 from dew.nn.precision import softplus
 from dew.nn.residuals import DELTA_RESIDUALS, MEMORY_RESIDUALS, memory_chunks
 from dew.nn.scatter import gather_positions
@@ -628,15 +637,26 @@ class InContextMemory(LinearProducts):
         cache = cache_variables(self, {name: spec[name] for name in (STATE, KEPT)})
         # The cache's rows placed as the stream's, so an Explicit axis that splits them splits these alike.
         held, share_kept = (rows_like(cache[name].value, steps.real) for name in (STATE, KEPT))
-        if hooks is None:
-            reads, state, share = self._stepped_from_recurrence(heads, steps, log_kept, held, share_kept)
-        else:
-            reads, state, share = self._recurrent(hooks, heads, steps, log_kept, max_segments=max_segments,
-                                                  held=held, kept=share_kept, coordinates=coordinates)
-        kept(cache[STATE], state, STATE)
+        def route(steps: _Steps, log_kept: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            if hooks is None:
+                return self._stepped_from_recurrence(heads, steps, log_kept, held, share_kept)
+            return self._recurrent(hooks, heads, steps, log_kept, max_segments=max_segments, held=held,
+                                   kept=share_kept, coordinates=coordinates)
+
+        reads, state, share = route(steps, log_kept)
         # A call over forks leaves the cache as it was (`_recurrent`): no document's share is the row's.
-        kept(cache[KEPT], (share_kept if coordinates.forks is not None
-                           else _at_last(share, steps.real, share_kept)), KEPT)
+        kept_share = share_kept if coordinates.forks is not None else _at_last(share, steps.real, share_kept)
+        length = steps.real.shape[1]
+        if is_staged() and length > 1 and coordinates.forks is None:
+            # A staged call's state and share after each token it feeds, each its prefix's (`kv_cache.staged`,
+            # row 17289): a speculative block's few candidates.
+            prefixes = [route(jax.tree.map(lambda field, end=end: None if field is None else field[:, :end],
+                                           steps), log_kept[:, :end]) for end in range(1, length + 1)]
+            state = jnp.stack([after for _, after, _ in prefixes])
+            kept_share = jnp.stack([_at_last(shares, steps.real[:, :end + 1], share_kept)
+                                    for end, (_, _, shares) in enumerate(prefixes)])
+        kept(cache[STATE], state, STATE)
+        kept(cache[KEPT], kept_share, KEPT)
         return reads
 
     def _unfolded(self, heads: tuple[_Head, ...], steps: _Steps, coordinates: Coordinates,
@@ -887,15 +907,21 @@ class InContextMemory(LinearProducts):
             read[index], query[:, index], _at(keys, index, 1)) for index, head in enumerate(heads)]
         return (start, state, momentum), jnp.stack(reads, axis=1)
 
-    def _stepped(self, heads: tuple[_Head, ...], steps: _Steps, carry: tuple | None = None
-                 ) -> tuple[jax.Array, tuple]:
-        """The readouts `[B, S, H, F]` token by token, and the carry after the last token."""
+    def _stepped(self, heads: tuple[_Head, ...], steps: _Steps, carry: tuple | None = None, *,
+                 every: bool = False) -> tuple[jax.Array, tuple]:
+        """The readouts `[B, S, H, F]` token by token, and the carry after the last token, or with `every`
+        after each token, a leading axis of them (a staged call's, `kv_cache.staged`)."""
         if carry is None:
             rows = tuple(_rows(head.initial, steps.real) for head in heads)
             carry = (rows, rows, jax.tree.map(jnp.zeros_like, rows))
         sequence = jax.tree.map(lambda field: jnp.moveaxis(field, 1, 0), steps)
-        carry, reads = jax.lax.scan(lambda held, step: self._token(held, step, heads), carry, sequence)
-        return jnp.moveaxis(reads, 0, 1), carry
+
+        def token(held, step):
+            after, read = self._token(held, step, heads)
+            return after, (read, after if every else None)
+
+        last, (reads, afters) = jax.lax.scan(token, carry, sequence)
+        return jnp.moveaxis(reads, 0, 1), last if afters is None else afters
 
     def _one_document(self, heads: tuple[_Head, ...], steps: _Steps,
                       features: int | None = None) -> jax.Array:
@@ -991,7 +1017,7 @@ class InContextMemory(LinearProducts):
         # The cache's rows placed as the stream's, so an Explicit axis that splits them splits these alike.
         held = tuple(jax.tree.map(lambda leaf: rows_like(leaf, steps.real), cache[name].value)
                      for name in (START, STATE, MOMENTUM))
-        reads, carry = self._stepped(heads, steps, held)
+        reads, carry = self._stepped(heads, steps, held, every=is_staged() and steps.real.shape[1] > 1)
         for name, value in zip((START, STATE, MOMENTUM), carry, strict=True):
             kept(cache[name], value, name)
         return reads
@@ -1052,7 +1078,12 @@ class InContextMemory(LinearProducts):
                               else None)
 
         def counted() -> None:
-            kept(seen, _at_last(placed.places + 1, steps.real, rows_like(seen.value, steps.real)), COUNT)
+            count = rows_like(seen.value, steps.real)
+            length = steps.real.shape[1]
+            # A staged call's count after each token it feeds (`kv_cache.staged`), any other's after the call.
+            kept(seen, jnp.stack([_at_last(placed.places[:, :end] + 1, steps.real[:, :end], count)
+                                  for end in range(1, length + 1)]) if is_staged() and length > 1
+                 else _at_last(placed.places + 1, steps.real, count), COUNT)
 
         return placed, counted
 

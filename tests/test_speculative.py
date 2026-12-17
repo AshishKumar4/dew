@@ -6,7 +6,7 @@ residual after a rejection and the bonus together, held to the target's own
 chances by the sampling gate (tests/sampling_gate.py). The cache is checked
 against greedy sampling on real models: with a zero temperature the target's
 point mass wins every rejection, so a block has to emit exactly the greedy
-walk, which it can only do if the state it replays after a rejection is the
+walk, which it can only do if the state it keeps after a rejection is the
 state the accepted prefix would have left.
 """
 
@@ -18,6 +18,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import checkify
 from model_support import attending, decoder
 
 from dew.sampling import Sampling, Speculative, TreeShape, TreeSpeculative, generate
@@ -115,8 +116,8 @@ with its budget."""
 def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, case):
     """A LongRoPE crossing rebuilds every cache the decode keeps (`decode_ops`), a prediction depth's or
     a block drafter's with the trunk's, so speculating across it at zero temperature emits the greedy
-    walk (`greedy_walk`). A row whose candidates would cross keeps none and walks its block's one token
-    (`strategies.block_step`), crossing in the replay of what the block emits; a prompt that starts so
+    walk (`greedy_walk`). A row whose candidates would cross feeds its block's first token alone and walks
+    the one after it (`strategies.block_step`), crossing in the block's one verify; a prompt that starts so
     walks a token a block and still fills its budget. Each case a test of its own, its programs its own
     (ledger 3892: DSpark's two took 168 s in one test)."""
     model, params = longrope_speculator(kind)
@@ -127,6 +128,91 @@ def test_speculation_across_a_longrope_rebuild_reproduces_the_greedy_walk(kind, 
     np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
                                   greedy_walk(model, params, prompts, steps))
     np.testing.assert_array_equal(np.asarray(speculated.lengths), steps)
+
+
+def controlled_depths(ops, walk: jax.Array, prompt: int, wrong: jax.Array):
+    """`ops` whose prediction depth drafts the target's greedy walk `walk` `[rows, places]` after a prompt
+    of `prompt` tokens, but a token off it at each response place a row's `wrong` `[rows, places]` marks,
+    which the target refuses, so each row keeps its own count of each block: each draft's logits all -inf
+    but its candidate's, its states and caches its own."""
+    propose = ops.propose
+
+    def controlled(state, hidden, tokens, embeds, valid, positions, depth, phase):
+        state, logits, states = propose(state, hidden, tokens, embeds, valid, positions, depth, phase)
+        if phase != "draft":
+            return state, logits, states
+        # The candidate after the token fed at `positions` sits at the response place past it.
+        place = jnp.clip(positions + 1 - prompt, 0, walk.shape[1] - 1)
+        rows = jnp.arange(walk.shape[0])[:, None]
+        token = jnp.where(wrong[rows, place], (walk[rows, place] + 1) % logits.shape[-1], walk[rows, place])
+        picked = jnp.arange(logits.shape[-1]) == token[..., None]
+        return state, jnp.where(picked, 0.0, -jnp.inf).astype(logits.dtype), states
+
+    return dataclasses.replace(ops, propose=controlled)
+
+
+@attending("reference")
+@pytest.mark.parametrize("kind", ["attention", "recurrent", "parallel"])
+def test_a_block_keeps_what_its_one_verify_accepts_and_emits_the_greedy_walk(kind):
+    """A block feeds each row's pending token and its candidates to the target once (`block_step`) and
+    keeps the states after the tokens it accepts (`DecodeOps.commit`): at zero temperature, its prediction
+    depth drafting the greedy walk but where a row's pattern puts a token off it (no candidate, every third
+    place, every candidate), so the rows keep their own counts of each block, every row emits the greedy
+    walk (`greedy_walk`), a gated delta net's state and convolution window, and a Mamba-2 branch's beside
+    attention, each as its accepted tokens left it; and a block runs the target once (row 17289)."""
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling import decoding
+    from dew.sampling.decoding import StepState
+    from dew.sampling.strategies import block_step
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = predictor(kind)
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6], [7, 8, 9]], jnp.int32)
+    (rows, prompt), steps, block = prompts.shape, 8, 3
+    params = jax.jit(model.init)(jax.random.key(0), prompts)
+    walk = greedy_walk(model, params, prompts, steps + block)
+    places = np.arange(walk.shape[1])
+    wrong = np.stack([np.zeros(places.shape, bool), places % 3 == 1, np.ones(places.shape, bool)])
+    plan = Speculative(block=block)
+    transforms, finishing, _ = Sampling(temperature=0.0, strategy=plan).components()
+    chain, finish = decoding.chain(transforms), decoding.finish(finishing)
+    verified = []
+
+    def ops_of():
+        ops = controlled_depths(decode_ops(model, params, 0, 1), jnp.asarray(walk), prompt,
+                                jnp.asarray(wrong))
+
+        def counted(*args, **options):
+            verified.append(options)
+            return ops.verify(*args, **options)
+
+        return dataclasses.replace(ops, verify=counted)
+
+    def opened(prompts):
+        ops = ops_of()
+        state, real = prefill_state(model, params, ModelInputs(prompts), ops)
+        start = StepState(tokens=jnp.concatenate([prompts, jnp.zeros((rows, steps), jnp.int32)], axis=1),
+                          valid=jnp.concatenate([jnp.ones(prompts.shape, bool),
+                                                 jnp.zeros((rows, steps), bool)], axis=1),
+                          step=jnp.zeros(rows, jnp.int32), active=real,
+                          keys=jax.random.split(jax.random.key(0), rows), prompt_width=prompt)
+        return ops, state, start
+
+    def speculated(prompts):
+        ops, state, start = opened(prompts)
+        return plan(state, start, ops, chain, finish, steps, 1).tokens
+
+    error, tokens = jax.jit(checkify.checkify(speculated, errors=checkify.user_checks))(prompts)
+    error.throw()
+    np.testing.assert_array_equal(np.asarray(tokens), walk[:, :steps])
+    verified.clear()
+
+    def one_block(prompts):
+        ops, state, start = opened(prompts)
+        return block_step(state, start, jnp.zeros(rows, bool), plan, ops, chain, finish, steps).tokens
+
+    jax.eval_shape(checkify.checkify(one_block, errors=checkify.user_checks), prompts)
+    assert [options.get("staging") for options in verified] == [True]
 
 
 def longrope_speculator(kind: str):

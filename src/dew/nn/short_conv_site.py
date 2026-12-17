@@ -20,8 +20,8 @@ from flax.typing import Dtype, PrecisionLike
 
 from dew.nn.dense import Dense
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
-from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, kept
-from dew.nn.linear import DepthwiseConv1d, conv_windows, held_conv1d
+from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept
+from dew.nn.linear import DepthwiseConv1d, conv_windows, held_conv1d, staged_histories
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
 
@@ -98,6 +98,9 @@ class ShortConvSite(nn.Module):
                                                None if held is None else held.value)
             scale = math.sqrt(2 * self.kernel + 1)
         if held is not None:
+            if is_staged() and length > 1:
+                # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
+                history = staged_histories(x, self.kernel - 1, tokens.valid, held.value.astype(x.dtype))
             kept(held, jnp.asarray(history, held.value.dtype), "conv_state")
         return ((jnp.asarray(convolved, wide) + x.astype(wide)) / scale).astype(x.dtype)
 

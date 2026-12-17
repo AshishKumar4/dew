@@ -32,12 +32,13 @@ rotated int8, and by -0.03 for unrotated float8 and +1.03 for rotated float8
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
 import functools
 import logging
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, Protocol, get_args, runtime_checkable
 
 import jax
@@ -251,22 +252,91 @@ def stated(spec: Mapping[str, object], name: str, shape: tuple[int, ...],
                          f"forward computes {list(shape)}")
 
 
+_STAGED: contextvars.ContextVar[bool] = contextvars.ContextVar("dew_staged_decode", default=False)
+"""Whether a decode call keeps each state it overwrites after every token it feeds (`staged`)."""
+
+STAGED = "staged_cache"
+"""The collection a staged call (`staged`) keeps each cache leaf it overwrites in, after every token it
+feeds: the leaf's own path, the call's tokens an axis before the leaf's rows (`row_axis`)."""
+
+
+@contextlib.contextmanager
+def staged() -> Iterator[None]:
+    """Within the block, a decode call keeps each cache leaf it overwrites rather than appends to (a
+    recurrent mixer's state, a convolution's window, a selection) after every token it feeds as well as
+    after the call, in the `STAGED` collection (`kept`), which the call holds mutable, so `committed` keeps
+    any prefix of the call: a speculative block's one verify of its candidates, which keeps those the
+    target accepts (row 17289). A cache that appends behind its cursor (`ROW_CURSORS`) is written as ever;
+    the commit sets the cursor back."""
+    token = _STAGED.set(True)
+    try:
+        yield
+    finally:
+        _STAGED.reset(token)
+
+
+def is_staged() -> bool:
+    """Whether the call is a staged one (`staged`): each state it overwrites written after every token."""
+    return _STAGED.get()
+
+
+def committed(before: Mapping[str, object], after: Mapping[str, object], steps: Mapping[str, object],
+              kept_tokens: jax.Array, whole: jax.Array | None = None) -> dict:
+    """The cache a staged call (`staged`) leaves where each row keeps the first `kept_tokens` `[rows]` of
+    the tokens it fed, from the cache `before` the call, the one `after` it and the states the call kept
+    after every token (`steps`, its `STAGED` collection): each cursor (`ROW_CURSORS`) moved on by the kept
+    tokens of those the call moved it by (a cursor the call left, a drafter's, as it was); each leaf
+    `steps` holds its value after the row's last kept token, `before`'s where the row keeps none; every
+    other leaf `after`'s, a slot past the cursor read by no call (every read masks by the cursor) and written
+    again as the row refills it. A row `whole` names (`[rows]`, one whose call rebuilt its caches) keeps
+    `after`'s every leaf."""
+    stepped = dict(jax.tree_util.tree_flatten_with_path(steps)[0])
+
+    def keep(path: tuple[jax.tree_util.KeyEntry, ...], held, wrote):
+        axis = row_axis(path)
+        rows = (1,) * axis + (-1,) + (1,) * (jnp.ndim(held) - axis - 1)
+        each = stepped.get(path)
+        if leaf_name(path) in ROW_CURSORS:
+            left = held + jnp.minimum(kept_tokens.reshape(rows).astype(held.dtype), wrote - held)
+        elif each is not None:
+            index = jnp.clip(kept_tokens - 1, 0, each.shape[axis] - 1)
+            index = index.reshape((1,) * (axis + 1) + rows[axis:])
+            last = jnp.squeeze(jnp.take_along_axis(each, index, axis=axis), axis)
+            left = jnp.where((kept_tokens > 0).reshape(rows), last.astype(held.dtype), held)
+        else:
+            return wrote
+        return left if whole is None else jnp.where(whole.reshape(rows), wrote, left)
+
+    return jax.tree_util.tree_map_with_path(keep, before, after)
+
+
 def kept(held: nn.Variable | Opening, value, name: str) -> None:
     """Write `value` to the cache variable `held`, named `name`, which holds its dtypes and shapes as its
     holder's spec states (`Opened`), a leaf or a tree of them: a value of another is refused by the
-    variable's name (`written_as`). A variable the call opened takes no write (`Opening`)."""
+    variable's name (`written_as`). Under a staged call (`staged`) a value after each token the call feeds,
+    a leading axis of them, is kept in the `STAGED` collection and its last written to the cache. A
+    variable the call opened takes no write (`Opening`)."""
     leaves, structure = jax.tree.flatten(held.value)
     written, written_structure = jax.tree.flatten(value)
     if written_structure != structure:
         raise ValueError(f"the cache variable {name!r} holds {structure} as its holder states it, and a "
                          f"write gave {written_structure}")
+    steps = is_staged() and all(new.ndim == leaf.ndim + 1 and new.shape[1:] == leaf.shape
+                                for leaf, new in zip(leaves, written, strict=True))
     for leaf, new in zip(leaves, written, strict=True):
         written_as(name, leaf.dtype, new.dtype)
-        if leaf.shape != new.shape:
+        if leaf.shape != (new.shape[1:] if steps else new.shape):
             raise ValueError(f"the cache leaf {name!r} holds {list(leaf.shape)} as its holder states it, and "
                              f"a write gave {list(new.shape)}")
-    if not isinstance(held, Opening):
-        held.value = value
+    if isinstance(held, Opening):
+        return
+    if steps:
+        if not held.scope.is_mutable_collection(STAGED):
+            raise ValueError(f"a staged call keeps {name!r} after every token in the {STAGED!r} collection, "
+                             f"which this call holds immutable: apply it with {STAGED!r} mutable")
+        held.scope.put_variable(STAGED, held.name, value)
+        value = jax.tree.map(lambda each: each[-1], value)
+    held.value = value
 
 
 def compute_dtype(module: nn.Module, dtype: jax.typing.DTypeLike | None) -> jnp.dtype:
