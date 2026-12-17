@@ -197,7 +197,7 @@ def test_a_qsa_decoders_cached_calls_of_four_tokens_are_on_par_with_its_full_pas
     four (a speculative block's verify, row 17377), each query reading the keys it keeps alone (`_gathered`:
     `[B, 4, K]` gathered, where the call masked `[B, 4, 32]` and scored every slot), its output gated or not,
     its cache dense or in pages of 8, or by calls of eight, whose kept keys outnumber a row's slots, each
-    query's selection packed as bits over the row's keys (`_packed`): on par with its full passes (check 1),
+    query's selection packed as bits over the row's keys (`_bits_kept`): on par with its full passes (check 1),
     its queries discarding windows from six keys on."""
     model = decoder(mixer=mixers.build("qsa_attention", **QSA_FIELDS), max_seq_len=32,
                     kv_cache=KVCache(page_size=8) if "paged" in label else KVCache(),
@@ -294,7 +294,7 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
 
 def test_a_qsa_cached_call_past_its_rows_slots_scores_its_caches_windows_and_keeps_its_named_attention():
     """A QSA decoder's cached call of 24 queries over 96 slots (48 windows), its kept keys (24 queries of
-    five) past a row's slots: its selections packed as bits over the row's keys (`_packed`: `piece_bits`), the
+    five) past a row's slots: its selections packed as bits over the row's keys (`_bits_kept`: `piece_bits`), the
     cache's windows scored as it keeps them, normalized and turned for the twelve its call closes alone (where
     it pooled, normalized and turned the cache's 48 again from its raw keys); and its cached call of four,
     each a decode row over its kept keys (`_gathered`), under `generation.chosen(attention="reference")`,

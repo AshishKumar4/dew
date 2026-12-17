@@ -1483,7 +1483,8 @@ class CausalSelfAttention(nn.Module):
                 return self._gathered(masking, query, store, starts, append,
                                       self._windows_read(store, turn, traced))
             if S > 1 and self._ordinary(masking):
-                return self._packed(masking, query, store, append, self._windows_read(store, turn, traced))
+                return self._bits_kept(masking, query, store, append,
+                                       self._windows_read(store, turn, traced))
         if (not decode and append is None and not traced and masking.causal and masking.mask is None
                 and masking.runs is None and masking.implementation in ("auto", "template")):
             bits = qsa_bits(self.qsa, query, keys, masking.documents, masking.valid, turn, self.indexer,
@@ -1588,10 +1589,10 @@ class CausalSelfAttention(nn.Module):
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
         """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
-        continuation), no mask, runs or fork's ancestors among their keys (`_gathered`, `_packed`)."""
+        continuation), no mask, runs or fork's ancestors among their keys (`_gathered`, `_bits_kept`)."""
         return masking.mask is None and masking.runs is None and masking.query_slots is None
 
-    def _packed(self, masking: _Masking, query, store: KVStore, append, windows) -> _Masking:
+    def _bits_kept(self, masking: _Masking, query, store: KVStore, append, windows) -> _Masking:
         """An ordinary cached call whose queries' kept keys outnumber a row's slots (`_gathers_each`): each
         query's selection over its row's cache packed as bits (`piece_bits`: the cache's windows it scores,
         `windows`, and its unfinished prefix, each key off its slot's document's first slot), which its
