@@ -628,14 +628,13 @@ def test_a_qsa_selection_hands_its_top_k_choice_to_its_packer_as_its_search_wrot
         return getattr(aval, "size", 0) == size and aval.dtype in (jnp.int8, jnp.bool_)
 
     kernels = [str(eq.params.get("name")) for eq in equations if eq.primitive in programs.NATIVE_KERNELS]
-    searched = next((at for at, eq in enumerate(equations) if eq.primitive in programs.NATIVE_KERNELS
-                     and str(eq.params.get("name")).startswith("top_k_mask")), None)
-    assert searched is not None, kernels
-    # Past the search: its `keep` enters as int8 before it (the kernel's own operand), its choice after.
-    copies = [(eq.primitive.name, str(eq.invars[0].aval), str(eq.outvars[0].aval))
-              for eq in equations[searched + 1:] if eq.primitive.name in ("ne", "convert_element_type")
+    assert any(name.startswith("top_k_mask") for name in kernels), kernels
+    copies = [(eq.primitive.name, str(eq.invars[0].aval), str(eq.outvars[0].aval)) for eq in equations
+              if eq.primitive.name in ("ne", "convert_element_type")
               and any(map(selection_sized, eq.invars)) and any(map(selection_sized, eq.outvars))]
-    assert not copies, (copies, kernels)
+    # The one copy left is the search's `keep`, entering it as int8 (its kernel's operand): no `!= 0` of its
+    # choice, and no conversion back for the packer.
+    assert [name for name, *_ in copies] == ["convert_element_type"], (copies, kernels)
 
 
 @COMPILES_ON_CPU
