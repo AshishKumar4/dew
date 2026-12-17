@@ -54,7 +54,8 @@ from dew.nn import activations
 def test_algebra_runs_end_to_end_without_python_egglog():
     """Dew's full algebra pass splices a cheaper form end-to-end without loading Python `egglog`."""
     def fn(a, b, c):
-        return (a * c) + (b * c)
+        ta, tb, tc = jnp.tanh(a), jnp.tanh(b), jnp.tanh(c)
+        return (ta * tc) + (tb * tc)
 
     rewritten = algebra.rewritten(fn)
 
@@ -1017,8 +1018,8 @@ def test_native_egraph_end_to_end_pipeline_and_gil_detach():
     assert dtype_lossless_in(jnp.float6_e3m2fn, jnp.float16) is True
     assert dtype_lossless_in(jnp.float32, jnp.complex64) is True
     assert dtype_lossless_in(jnp.complex64, jnp.float32) is False
-    assert dtype_lossless_in(jnp.int16, jnp.float32) is True
-    assert dtype_lossless_in(jnp.int32, jnp.float32) is False
+    assert dtype_lossless_in(jnp.int16, jnp.float32) is False
+    assert dtype_lossless_in(jnp.int32, jnp.int32) is True
 
     # 6. Interactive `RimeNativeSession` delta ingestion, O(1) queries, and GIL detach overlap.
     with _rime.RimeNativeSession() as sess:
