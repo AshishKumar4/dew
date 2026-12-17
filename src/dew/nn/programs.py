@@ -1011,15 +1011,18 @@ def narrowed_reads(jaxpr: jcore.Jaxpr, invars: Sequence[jcore.Var], *,
                 part = None
             else:
                 # A call's, a branch's or a per-shard map's result is its equation's own, which the program
-                # reads on; a loop's is its carry or its stacked output, read whole.
-                passes = equation.primitive not in (jax.lax.scan_p, jax.lax.while_p)
+                # reads on; a loop's is its carry or its stacked output, read whole, but a carry it holds
+                # as given (`invariant`), which it returns unchanged.
+                looping = equation.primitive in (jax.lax.scan_p, jax.lax.while_p)
                 within = [walk(program, value) for program, value in inner]
                 for each in within:
                     for read in each.found:
                         if not isinstance(read, _Returned):
                             found.add(read)
+                        elif looping and not invariant(equation, read.result):
+                            found.add(None)
                         else:
-                            found |= walk(body, equation.outvars[read.result]).found if passes else {None}
+                            found |= walk(body, equation.outvars[read.result]).found
                 part = _read_within(equation, positions, [each.counted for each in within])
                 if part is not None:
                     # What the programs return of it their equation's own results, which this one reads on.
@@ -1048,20 +1051,23 @@ def _read_within(equation: jcore.JaxprEqn, positions: Sequence[int], inner: Sequ
                  ) -> _Reads | None:
     """The reads `equation`'s programs make of its operands at `positions` (`narrowed_reads`), each program's
     `inner` (`_within`'s order), and the results they return them as: a branch's the most one branch makes,
-    a scan's input once (each iteration its slice) and its constant once an iteration; None where any read
-    is none, a scan returns it (its carry or its stacked output, read whole), or a while loop reads it (as
-    many times as it iterates, which no program states)."""
+    a scan's input once (each iteration its slice) and its constant or a carry it holds as given
+    (`invariant`) once an iteration; None where any read is none, a scan returns it but as such a carry (its
+    carry or its stacked output, read whole), or a while loop reads it (as many times as it iterates, which
+    no program states)."""
     found = [read for read in inner if read is not None]
     if (len(found) != len(inner) or equation.primitive is jax.lax.while_p
-            or (equation.primitive is jax.lax.scan_p and any(read.returned for read in found))):
+            or (equation.primitive is jax.lax.scan_p
+                and any(not invariant(equation, slot) for read in found for slot in read.returned))):
         return None
     reads = [read.reads for read in found]
     if equation.primitive is jax.lax.cond_p:
         taking = len(positions)
         made = max(sum(reads[at:at + taking]) for at in range(0, len(reads), taking))
     elif equation.primitive is jax.lax.scan_p:
-        consts, length = scan_counts(equation)[0], equation.params["length"]
-        made = sum(read * (length if index < consts else 1)
+        (consts, carry), length = scan_counts(equation), equation.params["length"]
+        # A constant and a carry held as given read each iteration; an input's slice once.
+        made = sum(read * (length if index < consts + carry else 1)
                    for read, index in zip(reads, positions, strict=True))
     else:
         made = sum(reads)
@@ -1160,11 +1166,8 @@ def mixed_reads(jaxpr: jcore.Jaxpr, matrices: Sequence[jcore.Var], activations: 
                     for position, out in enumerate(equation.outvars):
                         inner = [(var, reads, acts) for reads, acts, program in returned
                                  if isinstance(var := program.outvars[position], jcore.Var)]
-                        if any(var in acts for var, _, acts in inner):
-                            active.add(out)
-                        elif taken := frozenset().union(
-                                *(reads.get(var, frozenset()) for var, reads, _ in inner)):
-                            held[out] = taken
+                        _joined_into(out, [reads.get(var, frozenset()) for var, reads, _ in inner],
+                                     [var in acts for var, _, acts in inner], held, active)
                     continue
             elif read and acting:
                 found.update(read)
@@ -1211,10 +1214,19 @@ def _looped(equation: jcore.JaxprEqn, held: dict, active: set,
             break
         reads, acts = more, acting
     for out, read, act in zip(equation.outvars, reads, acts, strict=True):
-        if act:
-            active.add(out)
-        elif read:
-            held[out] = read
+        _joined_into(out, [read], [act], held, active)
+
+
+def _joined_into(out: jcore.Var, reads: Sequence[frozenset], acts: Sequence[bool], held: dict,
+                 active: set) -> None:
+    """`out`, a result some program may make each of several ways (a branch's, a loop's after none, one or
+    many iterations), as `mixed_reads` holds it: the weights any way reads (`held`) and whether any way acts
+    (`active`), both facts, neither dropped for the other (a loop's carry a weight where it runs no
+    iteration and an activation where it runs one)."""
+    if any(acts):
+        active.add(out)
+    if taken := frozenset().union(*reads):
+        held[out] = taken
 
 
 def _handed(equation: jcore.JaxprEqn, index: int) -> list[tuple[jcore.Jaxpr, jcore.Var]] | None:
@@ -1274,15 +1286,20 @@ def _within(equation: jcore.JaxprEqn, positions: Sequence[int]) -> list[tuple[jc
         return [(body, body.invars[index]) for index in positions]
     if equation.primitive is jax.lax.scan_p:
         body, (consts, carry) = scan_body(equation).jaxpr, scan_counts(equation)
-        if any(consts <= index < consts + carry for index in positions):
+        if any(consts <= index < consts + carry and not invariant(equation, index - consts)
+               for index in positions):
             return None
         return [(body, body.invars[index]) for index in positions]
     if equation.primitive is jax.lax.while_p:
         (predicate, body), (tested, stepped) = loop_programs(equation), loop_counts(equation)
-        if any(index >= tested + stepped for index in positions):
+        if any(index >= tested + stepped and not invariant(equation, index - tested - stepped)
+               for index in positions):
             return None
-        return [(predicate.jaxpr, predicate.jaxpr.invars[index]) if index < tested
-                else (body.jaxpr, body.jaxpr.invars[index - tested]) for index in positions]
+        return [read for index in positions for read in (
+            [(predicate.jaxpr, predicate.jaxpr.invars[index])] if index < tested
+            else [(body.jaxpr, body.jaxpr.invars[index - tested])] if index < tested + stepped
+            else [(predicate.jaxpr, predicate.jaxpr.invars[index - stepped]),
+                  (body.jaxpr, body.jaxpr.invars[index - tested])])]
     if equation.primitive is jax.lax.cond_p:
         if 0 in positions:
             return None
@@ -1344,6 +1361,17 @@ def loop_programs(equation: jcore.JaxprEqn) -> tuple[jcore.Jaxpr, jcore.Jaxpr]:
     """A while loop's equation's (`jax.lax.while_p`) predicate and body."""
     params = _of(equation, jax.lax.while_p)
     return params["cond_jaxpr"], params["body_jaxpr"]
+
+
+def invariant(equation: jcore.JaxprEqn, slot: int) -> bool:
+    """Whether a loop's (`jax.lax.scan_p`, `jax.lax.while_p`) carried value at `slot` is the same at every
+    iteration: its body returns it in its own place as it entered, so the loop holds it as given, each
+    iteration reading it as a constant is read, and returns it unchanged."""
+    if equation.primitive is jax.lax.scan_p:
+        body, (consts, _) = scan_body(equation).jaxpr, scan_counts(equation)
+        return body.outvars[slot] is body.invars[consts + slot]
+    body, (_, stepped) = loop_programs(equation)[1].jaxpr, loop_counts(equation)
+    return body.outvars[slot] is body.invars[stepped + slot]
 
 
 def loop_counts(equation: jcore.JaxprEqn) -> tuple[int, int]:
