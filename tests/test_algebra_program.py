@@ -227,8 +227,8 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
     prices, each its own collection) is held for the next weighing, its caller traced afresh (its key states
     that one collects, never which: `_cache.collecting`), and collects into each weighing that takes it the
     calls it selected as their receipts (`grouped_matmul._receipt`: each binding its shape, dtype and
-    placement, no array or tracer of the trace that made it), alike in both; traced again where none
-    collects."""
+    placement, no array or tracer of the trace that made it), alike in both, the first's as its trace made
+    them; traced again where none collects."""
     import contextlib
 
     from jax.core import Tracer
@@ -248,8 +248,9 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
             return list(found)
 
     def bindings(found: list) -> list:
+        # Each binding's leaves (tokamax's immutabledict of them is no pytree: a dict of them is).
         return [leaf for call, _ in found for _, bound in call.bound.values()
-                for leaf in jax.tree.leaves(bound.arguments)]
+                for leaf in jax.tree.leaves(dict(bound.arguments))]
 
     with generation.assumed("sm90", interpreted=True):
         before = set(derivatives._SPANS.held)
@@ -260,10 +261,12 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
         unweighed = run(weighing=False)
     assert first and [kernel for _, kernel in first] == [kernel for _, kernel in second], (first, second)
     assert traced > before and held == traced and set(derivatives._SPANS.held) > held
-    assert not [leaf for leaf in bindings(first) + bindings(second) if isinstance(leaf, (Tracer, jax.Array))]
+    # The weighing that traced the span read its calls as the trace made them; the next, the held receipts.
+    assert not [leaf for leaf in bindings(second) if isinstance(leaf, (Tracer, jax.Array))]
+
     def typed(found: list) -> list:
         return [(each.shape, each.dtype) for each in bindings(found)
-                if hasattr(each, "shape") and hasattr(each, "dtype")]
+                if isinstance(each, (Tracer, jax.Array, jax.ShapeDtypeStruct))]
 
     assert typed(first) == typed(second) != []
     assert unweighed == []

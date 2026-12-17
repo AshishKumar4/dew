@@ -531,7 +531,10 @@ def _receipt(entry: tuple[base.Call, str]) -> tuple[base.Call, str]:
     NumPy array (a table's stated sizes) as it is: what a weighing reads of the call (its template's derived
     tile, its launch's residency), none of the arrays or hook sides of the trace that made it."""
     call, kernel = entry
-    return base.Call({name: (template, tokamax.BoundArguments(ba.op, jax.tree.map(_abstract, ba.arguments)))
+    # Over the bindings as a dict: tokamax holds them in an immutabledict, which no pytree registry flattens,
+    # so mapped whole it was one leaf, kept as it was, the trace's arrays within it.
+    return base.Call({name: (template, tokamax.BoundArguments(ba.op,
+                                                              jax.tree.map(_abstract, dict(ba.arguments))))
                       for name, (template, ba) in call.bound.items()}, call.target), kernel
 
 
