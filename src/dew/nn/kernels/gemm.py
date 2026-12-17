@@ -1816,7 +1816,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
     `_input_cotangents`); `selected`, the route a caller's selection of the call found (`_one_launch`'s), run
     and reported as it is (`grouped_matmul.launched`'s)."""
     from dew.nn.kernels import grouped_matmul, tuning
-    from dew.nn.kernels.gemm_route import _parts_counted, _parts_launched, product_dtype
+    from dew.nn.kernels.gemm_route import _parts_launched, product_parts
 
     held = _held(group_sizes)
 
@@ -1826,8 +1826,7 @@ def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilo
         # An fp32 product above the default precision runs as its operands' bf16 parts: whole where its launch
         # forms them (`mosaic_gpu.formed_count`, row 16795), else through the launches taking its parts
         # (`_in_parts`); its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it.
-        holds = product_dtype(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
-        counts = _parts_counted(rows_dtype, lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
+        counts = product_parts(lhs, rhs, precision, rows_dtype)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, epilogue_arrays, paired, first, gather,
                                scatter, joined, beside, chained)
         own = functools.partial(

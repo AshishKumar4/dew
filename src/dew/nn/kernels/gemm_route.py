@@ -125,20 +125,53 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
     """`d @ matrix` (an input gradient: stored in `stored`, summed as `summed`, as its plain product is)
     with a rows' cotangent's consumers its epilogue (`consumers`, `gemm._pulled`'s: the hook, its sides, their
-    axes and its outputs' dtypes): their results, where the plain product runs on a template's launch and the
-    hooked one keeps it (`_keeps_tile`); else refused (`KernelRefused`), the program kept as written (a
-    product XLA runs, its own dot in its own dtype, gains nothing of a hook; one whose rows a mesh splits,
-    met whole here, runs a device's rows of them as written)."""
+    axes and its outputs' dtypes): their results, where the plain product runs on a template's launch as one
+    product (none of its operands' bf16 parts, `product_parts`: the route `_gemm` emits) and the hooked one
+    keeps it (`_keeps_tile`), both asked as `_gemm` emits them, at the rows a launch reads: a dense
+    product's on each device where a mesh splits them (`projections.rows_split`), its launch each device's
+    own call (`sharding.on_shards`), its matrix and each side spanning no rows whole there, as the plain
+    input gradient runs (`algebra.shards`); else refused (`KernelRefused`), the program kept as written (a
+    product XLA runs gains nothing of a hook)."""
+    from dew.nn.kernels.projections import rows_split
+    from dew.nn.sharding import on_shards
+
+    hook, sides, axes, dtypes = consumers
+    if product_parts(d, matrix, options['precision']) is not None:
+        raise _unconsumed("as one product, none of its operands' bf16 parts")
+    if launched_whole(d, matrix, *sides):
+        return _consumed(consumers, d, matrix, group_sizes, stored, summed, options)
+    split = rows_split(d) if options['dense'] else None
+    if split is None:
+        raise _unconsumed("a dense product's where a mesh splits its rows alone")
+
+    def local(d, matrix, *sides):
+        rows = jnp.full((1,), d.shape[0], jnp.int32)  # a device's rows, its one group
+        return _consumed((hook, sides, axes, dtypes), d, matrix, rows, stored, summed, options)
+
+    rowless = tuple(place for place, side_axes in enumerate(axes, start=2) if 'rows' not in side_axes)
+    return on_shards(local, split, (d, matrix, *sides), whole=(1, *rowless))
+
+
+def _consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: dict) -> tuple:
+    """`consumed`'s launch at the rows it reads whole: the plain and the hooked input gradient asked of the
+    selector as `_gemm` emits them (`_launched`), the hooked one emitted where both are a template's launch,
+    its tile kept (`_keeps_tile`), else refused."""
     hook, sides, axes, dtypes = consumers
     found = _launched(d, matrix, group_sizes, hook, sides, ((stored,), dtypes), (summed,), options,
                       side_axes=axes)
     if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2 or not _keeps_tile(*found[1]):
-        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-            "cotangent_side", "a rows' cotangent's consumers fuse in a plain call's input gradient where "
-            "both run on a template's launch, its tile kept"), iter(()))
+        raise _unconsumed("both on a template's launch, its tile kept")
     made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
                  summed_as=(summed,), **options)
     return tuple(made) if len(dtypes) > 1 else (made,)
+
+
+def _unconsumed(where: str) -> selection.KernelRefused:
+    """A rows' cotangent's consumers refused as an input gradient's epilogue but `where` they fuse
+    (`consumed`): the program kept as written."""
+    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+        "cotangent_side", f"a rows' cotangent's consumers fuse in a plain call's input gradient {where}"),
+        iter(()))
 
 
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,
@@ -301,6 +334,14 @@ def product_dtype(lhs_dtype, rhs_dtype) -> jnp.dtype:
     if dtype_lossless_in(rhs_dtype, lhs_dtype):
         return lhs_dtype
     return rhs_dtype if dtype_lossless_in(lhs_dtype, rhs_dtype) else jnp.promote_types(lhs_dtype, rhs_dtype)
+
+
+def product_parts(lhs, rhs, precision, arrived=None) -> tuple[int, int] | None:
+    """The bf16 part counts `_gemm` multiplies `lhs @ rhs` as (`_parts_counted`, its rows' values `arrived`
+    in), its matrix's values `rhs`'s where the rows' dtype holds them, else rounded to it; None where it
+    multiplies them as one product."""
+    holds = product_dtype(rhs.dtype, lhs.dtype) == jnp.dtype(lhs.dtype)
+    return _parts_counted(arrived, lhs.dtype, rhs.dtype if holds else lhs.dtype, precision)
 
 
 def _parts_counted(arrived, lhs_dtype, rhs_dtype, precision) -> tuple[int, int] | None:

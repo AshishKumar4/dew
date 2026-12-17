@@ -187,9 +187,14 @@ def test_a_hoppers_hyper_connection_read_runs_one_launch_reading_each_stream_whe
     assert [call.kind for call in kernel_calls(lowered, unrun=True)] == ["mosaic_gpu"]
 
 
-@pytest.mark.parametrize(("grouped", "kernel"), [(False, "mosaic"), (True, "mosaic"), (False, "xla")],
-                         ids=["dense", "grouped", "xla"])
-def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(grouped, kernel):
+@pytest.mark.parametrize(("grouped", "kernel", "devices", "dtype"), [
+    (False, "mosaic", 1, jnp.bfloat16), (True, "mosaic", 1, jnp.bfloat16), (False, "xla", 1, jnp.bfloat16),
+    (False, "mosaic", 1, jnp.float32),
+    pytest.param(False, "mosaic", 2, jnp.bfloat16, marks=pytest.mark.mesh(devices=2))],
+    ids=["dense", "grouped", "xla", "fp32 at the highest precision",
+         "dense, its rows split over two devices"])
+def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(grouped, kernel, devices,
+                                                                                 dtype):
     """A product (`gemm.gemm`, an H100's launch interpreted) differentiated through its compile point
     (`dew.jit`): its rows' cotangent's consumers (another contribution added, the sum scaled by its row's
     scale, narrowed) run as its input gradient's epilogue (its pullback hooked, `Realization.hooked`:
@@ -197,11 +202,16 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
     and compute the step as written (`jax.jit`: the input gradient stored, then its consumers), bit for bit:
     an add then a multiply, which no compiler contracts into one rounding (a multiply then an add, XLA's CPU
     fusion contracts as written and an interpreted epilogue does not). A product XLA runs takes no hook
-    (`gemm_route.consumed`): its hook refused, the program kept as written."""
+    (`gemm_route.consumed`): its hook refused, the program kept as written; so does an fp32 product at the
+    highest precision, which `_gemm` multiplies as its operands' bf16 parts. Its rows split over two devices
+    (Auto, no axes stated), each device's launch takes its own rows' consumers, its sides split as its
+    rows."""
     import dew
     from dew.nn.kernels import grouped_matmul, tuning
+    from dew.nn.kernels.templates.gemm.hooks import RowsCotangent
 
-    bf16, f32 = jnp.bfloat16, jnp.float32
+    bf16, f32 = dtype, jnp.float32
+    precision = jax.lax.Precision.HIGHEST if dtype == f32 else None
     keys = jax.random.split(jax.random.key(16062), 5)
     rows, depth, width = 256, 128, 192
     sizes = np.array([128, 128], np.int32) if grouped else None
@@ -212,15 +222,22 @@ def test_a_products_rows_cotangents_consumers_run_in_its_input_gradients_launch(
                 jax.random.normal(keys[3], (rows, depth), bf16), jax.random.normal(keys[4], (rows,), f32))
 
     def step(x, w, dy, other, scale):
-        _, pull = jax.vjp(lambda x: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True), x)
+        _, pull = jax.vjp(lambda x: gemm.gemm(x, w, sizes, out_dtype=bf16, interpret_on_cpu=True,
+                                              precision=precision), x)
         (dx,) = pull(dy)
         return ((dx.astype(f32) + other.astype(f32)) * scale[:, None]).astype(bf16)
 
-    with generation.assumed("sm90", interpreted=True), generation.chosen(grouped_matmul=kernel):
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:devices]), ("data",),
+                             axis_types=(jax.sharding.AxisType.Auto,))
+    with (jax.set_mesh(mesh), generation.assumed("sm90", interpreted=True),
+          generation.chosen(grouped_matmul=kernel)):
+        split = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+        operands = tuple(jax.device_put(each, split) if each.shape[0] == rows else each for each in operands)
         with tuning.seen() as launches:
             hooked = dew.jit(step)(*operands)
         written = jax.jit(step)(*operands)
-    epilogues = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)
-                 and each.arguments.arguments["hooks"].epilogue is not None]
-    assert bool(epilogues) == (kernel == "mosaic"), launches
+    epilogues = {each.arguments.arguments["tokens"].shape[0] for each in launches
+                 if isinstance(each.op, grouped_matmul.MosaicGmm) and isinstance(
+                     getattr(each.arguments.arguments["hooks"].epilogue, "source", None), RowsCotangent)}
+    assert epilogues == ({rows // devices} if kernel == "mosaic" and dtype != f32 else set()), launches
     np.testing.assert_array_equal(np.asarray(hooked), np.asarray(written))
