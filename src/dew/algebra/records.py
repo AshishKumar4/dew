@@ -241,9 +241,11 @@ class SourceLineage(NamedTuple):
 type DerivedSources = dict[int, SourceLineage]
 """Source information the pass derived (`derived_source`), by the made object's identity."""
 
-_DERIVED_SOURCES: contextvars.ContextVar[DerivedSources | None] = contextvars.ContextVar("derived_sources",
-                                                                                       default=None)
-"""Within `sources_derived`, each source information the pass made of an equation's (`derived_source`)."""
+_DERIVED_SOURCES: contextvars.ContextVar[DerivedSources | None] = _cache.untraced(
+    contextvars.ContextVar("derived_sources", default=None))
+"""Within `sources_derived`, each source information the pass made of an equation's (`derived_source`): a
+record no trace reads to make its program (`_cache.untraced`), so a lowering within it keys and ships as one
+outside it."""
 
 
 def derived_source(made: source_info_util.SourceInfo, parent: source_info_util.SourceInfo, *,
