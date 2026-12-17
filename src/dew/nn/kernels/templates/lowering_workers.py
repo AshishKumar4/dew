@@ -153,7 +153,7 @@ class Placement:
 class _Array:
     """An array operand of a launch as its recipe carries it, by its shape, its dtype's name and its manual
     axis type in its call's map (the axes it varies over, reduced or unreduced along): a lowering reads no
-    operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
+    traced operand's values (`tuning.KernelOp.lowering`), but a kernel's name reads its types
     (`report.lowered_launch`)."""
 
     shape: tuple[int, ...]
@@ -174,13 +174,13 @@ class _Array:
 
 @dataclasses.dataclass(frozen=True)
 class Recipe:
-    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each array its shape
-    and dtype), its config and mode, the GPU it is certified for and where (`Placement`), the states its
-    trace reads (`_cache.trace_states`, each JAX setting by name and each of Dew's contexts by its place,
-    Flax's logical axis rules, and each context variable of `_PACKAGES` by its module and name, each value
-    pickled apart, so one no pickle carries is left out alone), what its lowering reads of this process
-    (`lowering_inputs`, but the mesh, its worker's own), and the directory this process keeps lowerings in,
-    which the worker reads (None where it keeps none)."""
+    """A launch as a worker lowers it (`report.lowered_launch`): its op, its arguments (each traced array its
+    shape and dtype, a host constant itself), its config and mode, the GPU it is certified for and where
+    (`Placement`), the states its trace reads (`_cache.trace_states`, each JAX setting by name and each of
+    Dew's contexts by its place, Flax's logical axis rules, and each context variable of `_PACKAGES` by its
+    module and name, each value pickled apart, so one no pickle carries is left out alone), what its lowering
+    reads of this process (`lowering_inputs`, but the mesh, its worker's own), and the directory this process
+    keeps lowerings in, which the worker reads (None where it keeps none)."""
 
     op: "tokamax.Op"
     arguments: dict
@@ -529,6 +529,8 @@ def _recipe(taken: _Taken) -> Recipe:
     which costs its kernels' keys only (a lowering of another key is told, never read)."""
     from jax._src import config as jax_config
 
+    from dew.nn.kernels import tuning
+
     placement = Placement.of(taken.placement)
     # The placement's own devices, by themselves: another client's device of the same id (a CPU's 0) is none.
     placed = frozenset(taken.placement[0].devices.flat)
@@ -548,8 +550,9 @@ def _recipe(taken: _Taken) -> Recipe:
     inputs = None if taken.inputs is None else {
         field.name: getattr(taken.inputs, field.name) for field in dataclasses.fields(taken.inputs)
         if field.name != "mesh"}
-    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if hasattr(leaf, "shape") and hasattr(leaf, "dtype")
-                             else leaf, dict(taken.arguments.arguments))
+    # A host constant (a call's stated group sizes) ships as itself, which no array's type states.
+    arguments = jax.tree.map(lambda leaf: _Array.of(leaf) if tuning.traced_operand(leaf) else leaf,
+                             dict(taken.arguments.arguments))
     return Recipe(taken.op, arguments, taken.config, taken.reverse, taken.target, placement, tuple(states),
                   tuple(variables), taken.axes, inputs, kept_lowerings.installed_directory())
 
