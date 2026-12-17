@@ -74,8 +74,8 @@ from .expert_exchange import (
     Runs,
     _exchanged,
     _landed,
-    _paired,
     _ragged,
+    _token_pairs,
     exchange_share,
     exchange_updates,
     wired_rows,
@@ -1861,22 +1861,23 @@ def _exchange_combined[Parameters](
         initial: jax.Array | None = None, *, num_experts: int, shards: int, output_dtype: Dtype,
         capacity: int | None, wire: str | None = None) -> Projected:
     """Run one device's share of a combined exchange (`expert_dispatch`'s `combined`), inside its shard_map:
-    each token's row sent once to each shard holding any of its experts (a pair, `expert_exchange._paired`),
-    not once a slot, in a `ragged_all_to_all`; each shard projects every slot it holds from those rows where
-    they landed, sums a pair's slots there by their weights (`combined.weighted`, in at least fp32) and sends
-    that partial sum back rounded to the output dtype, one row a pair, as DeepEP's combine sends its partials
-    (a 16-bit run's 16-bit, an fp32 run's fp32: one rounding of each partial more than a dispatch summing
-    every slot wide, as each slot's row is rounded on the wire); the token sums its pairs' rows wide after its
-    `initial` term (`_combined_routes`, rounded once). A token's row and its slots' sums cross the wire once a
-    pair, its routes' share of the bytes the shards it reaches over its top-k (about two thirds at a top-8
-    over 8 shards). The pairs move in rounds, each pair whole in one, a round's pairs to a peer at most a
-    share of a pair of devices' slots (`exchange_share`'s balanced one, or what a capacity lets it keep) past
-    the last one's first: every array of rows a round holds is a round's, forward and back, its tokens'
-    `[shards * share, width]` and its slots' `shards` times a share and a token's slots on a shard less one,
-    and the device's own `[slots, width]` sent from and returned into; a routing skewed past a share takes
-    further rounds (`_rounds`). A round's slots move as their landed rows' places and their weights alone, in
-    pieces an expert (`_landed`, from the round's counts, gathered with its runs); under a `wire`, the rows as
-    their recipe's quantization (`Wired`)."""
+    each token's row sent once to each shard holding any of its experts (a pair,
+    `expert_exchange._token_pairs`), not once a slot, in a `ragged_all_to_all`; each shard projects every slot
+    it holds from those rows where they landed, sums a pair's slots there by their weights
+    (`combined.weighted`, in at least fp32) and sends that partial sum back rounded to the output dtype, one
+    row a pair, as DeepEP's combine sends its partials (a 16-bit run's 16-bit, an fp32 run's fp32: one
+    rounding of each partial more than a dispatch summing every slot wide, as each slot's row is rounded on
+    the wire); the token sums its pairs' rows wide after its `initial` term (`_combined_routes`, rounded
+    once). A token's row and its slots' sums cross the wire once a pair, its routes' share of the bytes the
+    shards it reaches over its top-k (about two thirds at a top-8 over 8 shards). The pairs move in rounds,
+    each pair whole in one, a round's pairs to a peer at most a share of a pair of devices' slots
+    (`exchange_share`'s balanced one, or what a capacity lets it keep) past the last one's first: every array
+    of rows a round holds is a round's, forward and back, its tokens' `[shards * share, width]` and its slots'
+    `shards` times a share and a token's slots on a shard less one, and the device's own `[slots, width]` sent
+    from and returned into; a routing skewed past a share takes further rounds (`_rounds`). A round's slots
+    move as their landed rows' places and their weights alone, in pieces an expert (`_landed`, from the
+    round's counts, gathered with its runs); under a `wire`, the rows as their recipe's quantization
+    (`Wired`)."""
     tokens = x.reshape(-1, x.shape[-1])
     count, top_k = tokens.shape[0], indices.shape[-1]
     per_shard, slots = num_experts // shards, indices.size
@@ -1885,7 +1886,7 @@ def _exchange_combined[Parameters](
     share = min(most, exchange_share(slots, shards))
     # The most slots a token has on one shard, and so the most a round's pairs to a peer hold past its share.
     reach = min(top_k, per_shard)
-    paired = _paired(experts, per_shard, shards, share, -(-most // share))
+    paired = _token_pairs(experts, per_shard, shards, share, -(-most // share))
     # Each pair's token row, the pairs peer by peer, each other slot's row past them sent by no run; its
     # reverse sums a token's routes wide (`_routes`).
     send = _routes(tokens, paired.order // top_k, paired.inverse.reshape(count, top_k))
@@ -1895,7 +1896,7 @@ def _exchange_combined[Parameters](
     slot_order = expert_order((paired.slot_round * (num_experts + 1) + experts).ravel(),
                               (-(-most // share) + 1) * (num_experts + 1))
     peer = jnp.minimum(experts.ravel()[slot_order] // per_shard, shards - 1)
-    index = paired.index[paired.placed.ravel()[slot_order]]
+    index = paired.in_run[paired.placed.ravel()[slot_order]]
     weights = _permute(input_weights.reshape(-1), slot_order, _inverted(slot_order))
     rounds = jax.lax.pmax(paired.taken, EXPERT_AXIS)
     landing, held = shards * share, shards * (share + reach - 1)

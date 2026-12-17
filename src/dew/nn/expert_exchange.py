@@ -2,8 +2,9 @@
 their experts and back in XLA's ragged all-to-all (`_exchanged`, each run cut into the updates a GPU's
 multiprocessors take, `exchange_updates`), each round of at most a balanced share a pair of devices
 (`exchange_share`), landing grouped by expert (`_landed`), a combined exchange's by its tokens' pairs with
-the shards they reach (`_paired`), and, under a recipe quantizing each row on its own, the rows a call takes
-no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s exchange dispatch runs them."""
+the shards they reach (`_token_pairs`), and, under a recipe quantizing each row on its own, the rows a call
+takes no derivative of moved as their codes and scales (`Wired`); `dew.nn.moe`'s exchange dispatch runs
+them."""
 
 import functools
 import math
@@ -279,20 +280,20 @@ def _landed(counts: jax.Array, start, share: int, base: jax.Array | None = None)
     return Landed(sent, received, mine, grouped)
 
 
-class Paired(NamedTuple):
-    """A combined exchange's pairs on one device (`_paired`), each a token's slots on one shard, which its
-    row reaches once and which are summed there into one row: `order` the slots sorted with each pair's lead
-    (the token's first slot on the shard) first, peer by peer and in token order within a peer, every other
-    slot past them, and `inverse` its inverse; at each sorted place, its pair's `peer` (the shards' count
-    past the pairs), its place in the peer's run (`index`) and its `round`; where each peer's run starts
-    (`base`); each slot's round, its pair's (`slot_round`, `[tokens, top_k]`), and its pair's place
+class TokenPairs(NamedTuple):
+    """A combined exchange's pairs on one device (`_token_pairs`), each a token's slots on one shard, which
+    its row reaches once and which are summed there into one row: `order` the slots sorted with each pair's
+    lead (the token's first slot on the shard) first, peer by peer and in token order within a peer, every
+    other slot past them, and `inverse` its inverse; at each sorted place, its pair's `peer` (the shards'
+    count past the pairs), its place in the peer's run (`in_run`) and its `round`; where each peer's run
+    starts (`base`); each slot's round, its pair's (`slot_round`, `[tokens, top_k]`), and its pair's place
     (`placed`); which slots lead their pairs (`lead`); and the rounds the device's pairs take (`taken`). A
-    place past the pairs, and a dropped slot, are of the round past every one (`_paired`'s `rounds`)."""
+    place past the pairs, and a dropped slot, are of the round past every one (`_token_pairs`'s `rounds`)."""
 
     order: jax.Array
     inverse: jax.Array
     peer: jax.Array
-    index: jax.Array
+    in_run: jax.Array
     round: jax.Array
     base: jax.Array
     slot_round: jax.Array
@@ -301,11 +302,11 @@ class Paired(NamedTuple):
     taken: jax.Array
 
 
-def _paired(experts: jax.Array, per_shard: int, shards: int, share: int, rounds: int) -> Paired:
+def _token_pairs(experts: jax.Array, per_shard: int, shards: int, share: int, rounds: int) -> TokenPairs:
     """The pairs of a device's slots `experts` (`[tokens, top_k]`, a dropped slot's the sentinel past every
-    expert) over `shards` shards of `per_shard` experts (`Paired`), each in the round of its peer's slots in
-    the pairs before it over `share`: a pair moves whole in one round, and a round's pairs to one peer are at
-    most `share` tokens of at most `share` slots past the last one's first, in `rounds` rounds at most."""
+    expert) over `shards` shards of `per_shard` experts (`TokenPairs`), each in the round of its peer's slots
+    in the pairs before it over `share`: a pair moves whole in one round, and a round's pairs to one peer are
+    at most `share` tokens of at most `share` slots past the last one's first, in `rounds` rounds at most."""
     count, top_k = experts.shape
     slots = count * top_k
     # In 32 bits, a router's 16-bit ids times the tokens past 16.
@@ -329,6 +330,6 @@ def _paired(experts: jax.Array, per_shard: int, shards: int, share: int, rounds:
     start = before[jnp.minimum(base[kept], slots - 1)]
     round_ = jnp.where(paired, (before - start) // share, rounds).astype(jnp.int32)
     placed = inverse.reshape(count, top_k)[token, first]
-    return Paired(order, inverse, peer, places - base[kept], round_, base,
+    return TokenPairs(order, inverse, peer, places - base[kept], round_, base,
                   jnp.where(shard < shards, round_[placed], rounds), placed, lead,
                   jnp.max(jnp.where(paired, round_ + 1, 0)))

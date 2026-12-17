@@ -216,6 +216,16 @@ def _exchange_project(calls: list | None = None):
     return project
 
 
+def _squares_summed(mapped):
+    """A step's loss over an exchange's mapped call (`mapped(x, indices, scales, weights)`): its output's
+    squares summed in fp32."""
+    def loss(x, indices, scales, weights):
+        out = mapped(x, indices, scales, weights).astype(jnp.float32)
+        return jnp.sum(out * out)
+
+    return loss
+
+
 def _exchange_shard_of(project):
     """`moe._exchange_shard` of four experts over four shards projected by `project`: its projected rows."""
     from dew.nn.moe import _exchange_shard
@@ -501,10 +511,7 @@ def test_an_exchanges_step_lowered_for_gpus_moves_its_rows_over_their_own_runs()
 
     mapped = jax.shard_map(_exchange_shard_of(_exchange_project()), in_specs=P("expert"),
                            out_specs=P("expert"))
-
-    def loss(x, indices, scales, weights):
-        out = mapped(x, indices, scales, weights).astype(jnp.float32)
-        return jnp.sum(out * out)
+    loss = _squares_summed(mapped)
 
     shapes = (jax.ShapeDtypeStruct((64, 16), jnp.bfloat16), jax.ShapeDtypeStruct((64, 2), jnp.int32),
               jax.ShapeDtypeStruct((4,), jnp.float32), jax.ShapeDtypeStruct((64, 2), jnp.float32))
@@ -557,11 +564,7 @@ def test_a_combined_exchanges_step_compiled_for_gpus_holds_no_more_rows_than_a_r
         return _exchange_combined(project, x, indices, scales, weights, num_experts=2 * shards, shards=shards,
                                   output_dtype=x.dtype, capacity=None)[0]
 
-    mapped = jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert"))
-
-    def loss(x, indices, scales, weights):
-        out = mapped(x, indices, scales, weights).astype(jnp.float32)
-        return jnp.sum(out * out)
+    loss = _squares_summed(jax.shard_map(combined, in_specs=P("expert"), out_specs=P("expert")))
 
     shapes = (jax.ShapeDtypeStruct((shards * count, width), jnp.bfloat16),
               jax.ShapeDtypeStruct((shards * count, top_k), jnp.int32),
