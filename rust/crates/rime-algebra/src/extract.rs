@@ -2576,14 +2576,15 @@ mod kani_proofs {
     /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph, from dirty scratch, feeds
     /// its accumulator exactly the raw values `ExtractGraph::add_node` was given, any `f64`s, for
     /// every chosen sequence of length `1..=4`, in sequence order, from a reset accumulator (the dirt
-    /// is gone). `ExactSum::add` and `finish` are stubbed by a recorder of the summands, so the model
-    /// checker never reasons about the Kulisch arithmetic: `add` is a function of the state and the
-    /// summand, so these summands from the reset state give the real accumulator their sum, whose
-    /// exactness, single rounding and order independence are Lean's `exact_sum_spec` and
-    /// `exact_sum_perm`.
+    /// is gone), finishes that accumulator once and returns its finish as the level's value.
+    /// `ExactSum::add` is stubbed by a recorder of the summands and `finish` by any nonnegative
+    /// finite value it notes, so the model checker never reasons about the Kulisch arithmetic: `add`
+    /// is a function of the state and the summand, so these summands from the reset state give the
+    /// real accumulator their sum, whose exactness, single rounding and order independence are
+    /// Lean's `exact_sum_spec` and `exact_sum_perm`, and the level's value is that sum's finish.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
-    #[kani::stub(ExactSum::finish, ExactSum::kani_unfinished)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
     #[kani::unwind(35)]
     fn kani_flat_graph_costs_price_vals_feeds_raw_values() {
         let raw: [f64; 6] = kani::any();
@@ -2620,6 +2621,9 @@ mod kani_proofs {
             assert!(acc.kani_recorded(1 + i) == raw[seq[i]].to_bits());
             i += 1;
         }
+        let (finishes, finished, value) = ExactSum::kani_finished();
+        assert!(finishes == 1 && finished == acc as *const ExactSum as usize);
+        assert!(out[0] == value);
     }
 
     /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754
