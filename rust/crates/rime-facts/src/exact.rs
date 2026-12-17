@@ -55,7 +55,7 @@ impl ExactSum {
         }
         let bits = x.to_bits();
         // A zero of either sign adds nothing (pricing adds every field of a sparse `Work`).
-        if bits % (1 << 63) == 0 {
+        if bits.is_multiple_of(1 << 63) {
             return;
         }
         let biased = (bits >> 52) % 0x800;

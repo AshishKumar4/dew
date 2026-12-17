@@ -277,23 +277,23 @@ def exact.ExactSum.add
   then
     let bits ← core.f64.F64.to_bits x
     let i ← 1#u64 <<< 63#i32
-    let i1 ← bits % i
-    if i1 = 0#u64
+    let b1 ← core.num.U64.is_multiple_of bits i
+    if b1
     then ok self
     else
-      let i2 ← bits >>> 52#i32
-      let biased ← i2 % 2048#u64
-      let i3 ← 1#u64 <<< 52#i32
-      let fraction ← bits % i3
+      let i1 ← bits >>> 52#i32
+      let biased ← i1 % 2048#u64
+      let i2 ← 1#u64 <<< 52#i32
+      let fraction ← bits % i2
       let (significand, shift) ←
         if biased = 0#u64
         then ok (fraction, 0#usize)
         else
           do
-          let i4 ← fraction + i3
-          let i5 ← biased - 1#u64
-          let i6 ← lift (UScalar.cast .Usize i5)
-          ok (i4, i6)
+          let i3 ← fraction + i2
+          let i4 ← biased - 1#u64
+          let i5 ← lift (UScalar.cast .Usize i4)
+          ok (i3, i5)
       let limb ← shift / 64#usize
       let offset ← shift % 64#usize
       let low ← significand <<< offset
@@ -301,10 +301,10 @@ def exact.ExactSum.add
         if offset = 0#usize
         then ok 0#u64
         else do
-             let i4 ← 64#usize - offset
-             significand >>> i4
-      let i4 ← bits >>> 63#i32
-      if i4 = 0#u64
+             let i3 ← 64#usize - offset
+             significand >>> i3
+      let i3 ← bits >>> 63#i32
+      if i3 = 0#u64
       then exact.ExactSum.add_at self limb low high
       else exact.ExactSum.subtract_at self limb low high
   else ok { self with non_finite := (IEEEFloat.add self.non_finite x) }
