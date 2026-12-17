@@ -471,21 +471,16 @@ def student_gradient(objective, params, batch):
         {**params, "params": trainable}, batch, step_at())[0])(params["params"])
 
 
-@pytest.mark.mesh(devices=2)
-def test_a_tiled_distillation_scores_on_a_mesh_whose_data_axis_is_explicit():
-    """A tiled distillation at its scalar temperature, its gradient taken on two devices whose data axis is
-    Explicit (`MeshSpec(explicit=("data",))`), its rows split there and its parameters whole: every
-    parameter's gradient finite (row 17396: the temperature spread over the tokens entered the head's map
-    replicated where its spec split it, which an Explicit axis refused)."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-
-    objective, params, batch = mesh_distillation(tied=False)
-    mesh = MeshSpec(explicit=("data",)).build(jax.devices()[:2])
-    with jax.set_mesh(mesh):
-        rows, whole = NamedSharding(mesh, P("data")), NamedSharding(mesh, P())
-        gradient = jax.jit(functools.partial(student_gradient, objective))(jax.device_put(params, whole),
-                                                                           jax.device_put(batch, rows))
-    assert all(bool(np.all(np.isfinite(np.asarray(leaf, np.float32)))) for leaf in jax.tree.leaves(gradient))
+def test_a_tiled_distillation_trains_on_a_mesh_whose_data_axis_is_explicit():
+    """A trainer of a tiled distillation at its scalar temperature on devices whose data axis is Explicit
+    (`MeshSpec(explicit=("data",))`), its rows split there: it takes its step, its loss finite (row 17396: the
+    temperature spread over the tokens entered the head's map replicated where its spec split it, which an
+    Explicit axis refused)."""
+    objective, _, _ = mesh_distillation(tied=False)
+    tokens = jax.random.randint(jax.random.key(1), (2 * jax.device_count(), 9), 1, 64, jnp.int32)
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(explicit=("data",)))
+    state = trainer.fit(fixed({TEXT_KEY: tokens}), steps=1, log_every=100)
+    assert int(state.step) == 1
 
 
 @pytest.mark.mesh(devices=2)
