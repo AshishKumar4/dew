@@ -247,7 +247,8 @@ def _sums(read: _Read, sources, rest: tuple, held: tuple, weights, queries, tabl
         return (), terms(values, rest_tiles, scalars[1:], weights_row, query, table_tiles[1:]), ()
 
     walk = rows.ColumnWalk(rowed=(*parts, *(1 for _ in rest)), scalars=(read.r, *(h.shape[1] for h in held)),
-                     tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count, accumulated=())
+                           tables=(read.r, *(t.shape[0] for t in tables)), outputs=(), sums=count,
+                           accumulated=())
     _, sums, _ = rows.column_walk((*sources, *rest), (weights, *held), (queries, *tables), body, walk,
                                   width=read.width, name=f"mixed_{read.kind}_sums", interpret=read.interpret)
     assert sums is not None  # a walk of `count` sums
@@ -294,8 +295,9 @@ def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known,
 
     parts = (read.n,) if read.stacked else (1,) * read.n
     outputs = ((1, jnp.float32),) * (2 if read.stream else 1)
-    walk = rows.ColumnWalk(rowed=parts, scalars=(read.r, row.shape[1], *(() if starts is None else (read.n,))),
-                     tables=tuple(t.shape[0] for t in tables), outputs=outputs, sums=0, accumulated=())
+    counts = (read.r, row.shape[1], *(() if starts is None else (read.n,)))
+    walk = rows.ColumnWalk(rowed=parts, scalars=counts, tables=tuple(t.shape[0] for t in tables),
+                           outputs=outputs, sums=0, accumulated=())
     mixed, _, _ = rows.column_walk(sources, held, tables, body, walk, width=read.width,
                                    name=f"mixed_{read.kind}", interpret=read.interpret)
     return mixed
@@ -474,9 +476,9 @@ def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, c
     dtypes = ((n, sources[0].dtype),) if read.stacked else tuple((1, source.dtype) for source in sources)
     accumulated = (read.r, *((read.r * n,) if anchored else (n,) if rectified else ()))
     walk = rows.ColumnWalk(rowed=(*parts, *(1 for _ in rests)),
-                     scalars=(read.r, row.shape[1], *(() if starts is None else (n,))),
-                     tables=tuple(t.shape[0] for t in tables), outputs=dtypes, sums=0,
-                     accumulated=accumulated)
+                           scalars=(read.r, row.shape[1], *(() if starts is None else (n,))),
+                           tables=tuple(t.shape[0] for t in tables), outputs=dtypes, sums=0,
+                           accumulated=accumulated)
     source_bars, _, partials = rows.column_walk((*sources, *rests), held, tables, body, walk,
                                                 width=read.width, name=f"mixed_{read.kind}_reverse",
                                                 interpret=read.interpret)
