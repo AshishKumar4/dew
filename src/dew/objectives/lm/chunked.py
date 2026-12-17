@@ -1758,15 +1758,18 @@ def _centered(z, ids, sampler, log_probs, ascent):
     head, target = ids[..., :-1], ids[..., -1]
     moving = (target >= 0) & (ascent != 0)
     valid = (head >= 0) & moving[..., None]
-    log_p = jnp.where(valid, z[..., :-1].astype(wide) - z[..., -1:].astype(wide)
-                      + jnp.where(moving, log_probs, 0.0).astype(wide)[..., None], 0.0)
-    p = jax.lax.stop_gradient(jnp.where(valid, jnp.exp(log_p), 0.0))
+    gaps = jnp.where(valid, z[..., :-1].astype(wide) - z[..., -1:].astype(wide), 0.0)
+    own = jnp.where(moving, log_probs, 0.0).astype(wide)
+    p = jax.lax.stop_gradient(jnp.where(valid, jnp.exp(gaps + own[..., None]), 0.0))
     q = jnp.where(valid, jnp.exp(sampler), 0.0)
     q_tail = jnp.maximum(1.0 - jnp.sum(q, axis=-1), 0.0)
     p_tail = jnp.maximum(1.0 - jnp.sum(p, axis=-1), 0.0)
     rho = jnp.where(p_tail > 0, q_tail / jnp.where(p_tail > 0, p_tail, 1.0), 0.0)
-    coefficient = jax.lax.stop_gradient(jnp.where(valid, q - rho[..., None] * p, 0.0))
-    correction = jnp.sum(jnp.where(moving, ascent.astype(wide), 0.0)[..., None] * coefficient * log_p)
+    weights = jax.lax.stop_gradient(jnp.where(moving, ascent.astype(wide), 0.0)[..., None]
+                                    * jnp.where(valid, q - rho[..., None] * p, 0.0))
+    # Each entry's `sg(c (q_v - rho p_v)) log p_v` with `log p_v = (z_v - z_y) + log p_y`, the token's own
+    # log-probability, which every entry shares, added once a token.
+    correction = jnp.sum(weights * gaps) + jnp.sum(jnp.sum(weights, axis=-1) * own)
     return correction, jnp.sum(jnp.where(moving, q_tail, 0.0)), jnp.sum(moving)
 
 

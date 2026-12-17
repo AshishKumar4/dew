@@ -1219,7 +1219,7 @@ def generate(model: nn.Module, params: Variables,
     rows, keys, budget = plan.place(request.padded()), plan.keys(request.key), jnp.int32(max_new_tokens)
     with plan.running():
         failure, output = compiled(model, storage, rows, keys, budget, scanned, sampling.pad, n, *components,
-                                   progress, packing, head=sampling.head)
+                                   progress, packing, sampling.head)
     # The error's flags are the one read a request waits on.
     jax.device_get(failure).throw()
     return replace(output, rows=plan.rows * n)
