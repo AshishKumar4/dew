@@ -27,7 +27,7 @@ import grain.experimental as gx
 import grain.python as pygrain
 import numpy as np
 
-from dew._records import integer
+from dew._position import PlanChanged
 from dew.batch import EXAMPLES_CONSUMED, VALID_ROWS, Batch
 from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
@@ -383,8 +383,9 @@ class _WholeBatches(pygrain.IterDataset[list[Batch]]):
     an earlier Dew published there untagged, its batches' own as it stands, or that of a read that gave their
     rows on and batched them again at that size (Grain's flat map of the batches under a batch of its rows,
     `LEGACY`: where the batches stood before the one it handed last and that batch's rows it handed, all or
-    none), told apart by how many flat maps' positions the live batches' own nests (`_legacy`), never a key's
-    name alone, which the batches' may hold too (row 17393: that position was refused)."""
+    none), which no field it holds tells from a position of the batches' own whose stage writes a flat map's
+    fields: an untagged position of those fields is refused as an earlier Dew's, any other the batches' own
+    (row 17497)."""
 
     def __init__(self, parent: pygrain.IterDataset[list[Batch]], size: int):
         super().__init__(parent)
@@ -402,29 +403,10 @@ LEGACY = frozenset({"parent", "next_index_in_buffer"})
 map's), untagged."""
 
 
-def _flat_maps(state: Mapping[str, object]) -> int:
-    """How many flat maps' positions (`LEGACY`'s fields, which Grain's flat map writes and no other) nest one
-    in another from `state` down: a count of the iterators a read's structure stacks, whatever fields the
-    stage under them writes as it reads."""
-    parent = state.get("parent")
-    return 1 + _flat_maps(parent) if frozenset(state) == LEGACY and isinstance(parent, Mapping) else 0
-
-
-def _legacy(state: Mapping[str, object], live: Mapping[str, object]) -> bool:
-    """Whether `state`, an untagged position at the delivered batches, is the flat map's (`LEGACY`) around the
-    batches' own, `live` their position as the live read opened them: one flat map more than the batches'
-    own position nests (`_flat_maps`), told apart by the read's structure alone, never by the fields of the
-    stage under its flat maps, which may grow as it reads (row 17497: a stage's field added after its first
-    read had a published envelope taken for the batches' own position)."""
-    return _flat_maps(state) == _flat_maps(live) + 1
-
-
 class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
     def __init__(self, parent: pygrain.DatasetIterator[list[Batch]], size: int):
         super().__init__(parent)
         self._batches, self._size = parent, size
-        # The batches' position as the read opened them, which an untagged position is told by (`_legacy`).
-        self._opened = parent.get_state()
 
     def __next__(self) -> list[Batch]:
         return next(self._batches)
@@ -441,19 +423,19 @@ class _WholeBatchesIterator(pygrain.DatasetIterator[list[Batch]]):
                                  "them; resume it with the chain that saved it")
             self._batches.set_state(parent)
             return
-        if not _legacy(state, self._opened):
-            # An earlier Dew's position of the batches' own, untagged: theirs to restore.
-            self._batches.set_state(state)
-            return
-        assert isinstance(parent, Mapping)
-        handed = integer(state["next_index_in_buffer"], "the rows of a delivered batch handed on")
-        if handed not in (0, self._size):
-            raise ValueError(f"a delivered batch of {self._size} rows is handed on whole or not at all, and "
-                             f"the saved position handed {handed} of its rows")
-        self._batches.set_state(parent)
-        if handed:
-            # The batch handed last, read again past (none where the batches ended there).
-            next(self._batches, None)
+        if set(state) == LEGACY:
+            # Untagged, its fields a flat map's: the envelope a read that batched the delivered batches' rows
+            # again published around their position, or a position of the batches' own whose stage writes
+            # those fields, which nothing an earlier Dew saved tells apart (row 17497: told apart by its
+            # fields, one was taken for the other and its cursor moved). Another Dew's position, which a
+            # relaxed resume starts the data again past, never read on a guess.
+            raise PlanChanged(("version",), "the saved position at this read's delivered batches is an "
+                              "earlier Dew's, a flat map's around them or their own, which this Dew cannot "
+                              "tell apart: resume it with the Dew that wrote it, or relaxed "
+                              "(`data_resume='relaxed'`), its data started again")
+        # An earlier Dew's position of the batches' own, untagged (no flat map's around them has other
+        # fields): theirs to restore.
+        self._batches.set_state(state)
 
     def close(self) -> None:
         self._batches.close()
