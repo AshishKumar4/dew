@@ -216,9 +216,11 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     each entry where it lies, as the two in turn filter the whole row off the mesh: over drawn rows, and rows
     whose ties at the cutoff span both vocabulary shards, the tail's left out by their places across the
     shards in one pass; its collectives gather no row's vocabulary, only the shards' `k` candidates and
-    their counts, and it loops over nothing (row 17288's review: a map over the rows alone gathered every
-    row's vocabulary onto each device; row 17384: a map over every axis gathered the Auto axis's rows; row
-    17387: the tied tail's places were found by a search a vocabulary scan and a collective a step)."""
+    their counts, and it loops over nothing, each entry compared where it lies with its row's last left out
+    (row 17288's review: a map over the rows alone gathered every row's vocabulary onto each device; row
+    17384: a map over every axis gathered the Auto axis's rows; row 17387: the tied tail's places were found
+    by a search a vocabulary scan and a collective a step; row 17468: what it left out was scattered into a
+    mask its shard wide)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
 
     from dew.telemetry import hlo
@@ -243,4 +245,29 @@ def test_a_top_k_followed_by_a_top_p_over_a_split_vocabulary_filters_each_shard_
     gathered = [(each.opcode, widest(each.proto.shape)) for each in ops
                 if each.opcode.startswith("all-gather")]
     assert gathered and all(size < width // 2 for _, size in gathered), gathered
-    assert not [each.opcode for each in ops if each.opcode == "while"]
+    assert not [each.opcode for each in ops if each.opcode in ("while", "scatter")]
+
+
+@pytest.mark.mesh(devices=4)
+@pytest.mark.parametrize("rows_axis", ["Explicit", "Auto"])
+def test_a_top_p_alone_over_a_split_vocabulary_filters_each_row_as_off_the_mesh(rows_axis):
+    """A sampling policy's top-p with no top-k (`Sampling(top_p=)`'s chain, `TopP` alone) over logits a
+    served batch's rows and an Explicit axis its vocabulary split, the rows' axis Explicit too or Auto,
+    filters each entry where it lies as `TopP` filters the whole row off the mesh: over drawn rows, and rows
+    whose ties span both vocabulary shards (row 17469: its sort of the row was refused the split axis)."""
+    from jax.sharding import AxisType, NamedSharding, PartitionSpec as P
+
+    from dew.sampling import Sampling
+
+    rng = np.random.default_rng(17469)
+    width = 212
+    drawn = np.concatenate([rng.normal(scale=2.0, size=(4, width)), rng.integers(-2, 2, (4, width))])
+    logits = jnp.asarray(drawn, jnp.float32)
+    chained = decoding.chain(Sampling(temperature=1.0, top_p=0.8).transforms())
+    mesh = jax.make_mesh((2, 2), ("data", "tensor"), axis_types=(AxisType[rows_axis], AxisType.Explicit),
+                         devices=jax.devices()[:4])
+    with jax.set_mesh(mesh):
+        rows = jax.device_put(logits, NamedSharding(mesh, P("data", "tensor")))
+        got = jax.jit(lambda logits: chained(None, logits))(rows)
+    # Its top-k keeping every entry, `TopP` alone off the mesh.
+    _assert_as_in_turn(jax.device_get(got), logits, width, 0.8, "top-p alone, split")
