@@ -2055,7 +2055,7 @@ mod tests {
             schedule: PriceSchedule::Fused,
             stable: false,
             forbid_derivation_markers: false,
-            forms_table: FormsTable::default(),
+            forms_table: FormsTable::from_name(None),
             leaves,
             params: vec![ParamPriceInfo {
                 prim_name: "add".into(),
