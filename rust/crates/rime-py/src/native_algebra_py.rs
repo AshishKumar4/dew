@@ -20,7 +20,7 @@ use rime_algebra::engine::{DEFAULT_SATURATION, Saturation};
 use rime_algebra::milp::{
     DiskVerdictCache, MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry,
 };
-use rime_algebra::pricing::ChunkPriceSpec;
+use rime_algebra::pricing::{ChunkPriceSpec, FormsTable};
 use rime_algebra::scan_rules::ChunkSpec;
 use rime_algebra::schema::{ALL_CTORS, ALL_FUNCS, ALL_RELS, CtorId};
 use rime_algebra::validate::{CheckedDag, CheckedOp};
@@ -872,7 +872,7 @@ fn native_algebra_saturate_and_extract_multi<'py>(
         price_spec.schedule = parse_schedule(&schedule)?;
         price_spec.stable = stable;
         price_spec.forbid_derivation_markers = forbid_derivation_markers;
-        price_spec.forms_kind = forms_kind;
+        price_spec.forms_table = FormsTable::from_name(forms_kind.as_deref());
         price_spec.expected_roots = expected_roots;
         parsed_ext.push(MultiRootExtractionSpec {
             root_name,
