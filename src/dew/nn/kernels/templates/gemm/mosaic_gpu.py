@@ -1172,9 +1172,12 @@ def _gmm_scheduled(index, *, table_gmem, lhs_gmem, matrix_gmems: dict, prologue_
     if reads_live_rows(family_of(tiles, dtype), tiles, dense=dense, transpose_lhs=transpose_lhs,
                        packed_rows=packed_rows, chained=chained_gmems is not None, rows=m, groups=groups):
         live = jnp.clip(group.actual_end - row_start, 0, tiles.block_m).astype(jnp.int32)
+        # The rows' view and each side's whose tile leads with the rows, a rung its tile's first rows
+        # (`rings.Live`); a side whose tile holds another axis first reads its whole tile.
         views = _live_views(views, live, gathered={'rows': gather_gmem is not None, **{
             f'side_{i}': isinstance(prologue_gmems[i], GatheredRange) for i, side in axes_of.items()
-            if 'rows' in side}})
+            if 'rows' in side and (isinstance(prologue_gmems[i], GatheredRange)
+                                   or axes.held(side)[:1] == ('rows',))}})
     if parts is not None:
         # The matrix's columns in parts, each its own stream's view (`MATRIX_TAIL` the rest's).
         (matrix, step), (widest, rest) = views['matrix'], parts
