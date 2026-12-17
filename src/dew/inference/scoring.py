@@ -164,7 +164,6 @@ class ScoringServer[Request, Row, Payload, Output, Answer]:
     Build one with `from_task`.
     """
 
-
     def __init__(self, task: Scoring[Request, Row, Payload, Output, Answer], variables: Variables, *,
                  rows: int | None = None) -> None:
         if rows is not None and rows < 1:
