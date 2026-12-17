@@ -351,16 +351,19 @@ def counted(call: Callable, passes: int | None, what: str) -> dict[str, int]:
     each a protocol an implementation written before a looped model's counts may hold without
     `loop_passes`) takes for a looped model's count of `passes`: none where no count is set, so such an
     implementation takes the call as it always did; `loop_passes` where one is, refused (`TypeError`, at the
-    call admitting the counted request) where `call` names no `loop_passes` and takes no keywords
-    (row 17569: a default rollout passed `loop_passes=None` to every one and failed on such an
-    implementation)."""
+    call admitting the counted request) where `call` takes no such keyword: it names `loop_passes` as a
+    keyword, or names none and takes any keywords; a positional-only `loop_passes` takes none, the keyword
+    passing it by into the others (row 17569: a default rollout passed `loop_passes=None` to every one and
+    failed on such an implementation)."""
     if passes is None:
         return {}
-    parameters = inspect.signature(call).parameters.values()
-    if not any(parameter.name == "loop_passes" or parameter.kind is inspect.Parameter.VAR_KEYWORD
-               for parameter in parameters):
+    parameters = inspect.signature(call).parameters
+    named = parameters.get("loop_passes")
+    keyword = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    if not (named.kind in keyword if named is not None
+            else any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values())):
         raise TypeError(f"a request at {passes} passes of a looped model needs {what} that takes "
-                        f"loop_passes; {call!r} takes none")
+                        f"loop_passes by keyword; {call!r} takes none")
     return {"loop_passes": passes}
 
 

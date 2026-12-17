@@ -151,11 +151,11 @@ from dew._coordination import agreed, agreed_count, from_every_process
 from dew.batch import LOOP_PASSES, VALID_ROWS, Batch, Variables
 from dew.data.dataset import DataPartition, Loader, rows_of, tapped
 from dew.distributed.batches import first_reader_batch, shard_batch
+from dew.inference.rollouts import counted
 from dew.nn.inputs import local_rows, mesh_of
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import Progress
 from dew.objectives.base import Objective, Shown, own_objective
-from dew.inference.rollouts import counted
 from dew.sampling.text import Sampling
 from dew.state import TrainState
 
