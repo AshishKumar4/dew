@@ -115,6 +115,9 @@ FOREIGN |= dict.fromkeys(("dew.nn.kernels.tuning", "dew.nn.kernels.templates.bas
                           "dew.training._lowering"),
                          ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled",
                           "dew.nn.kernels.tuning_run"))
+# The opt-in tuner loads no binary reader until a GPU candidate's binaries are read: a server settling its
+# picks (`serving.resident_formats`) or a CPU run tunes nothing that reads one.
+FOREIGN |= {"dew.nn.kernels.tuning_run": ("dew.nn.kernels.templates.assembled",)}
 
 # An activation's every user (a schedule's flow among them) loads no kernel until it asks a fused product
 # (`dew.nn.activations.gated_product`), so a toolkit edit re-keys none of its tests (row 6740's cache warmth).

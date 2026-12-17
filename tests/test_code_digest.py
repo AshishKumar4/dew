@@ -31,20 +31,46 @@ print(json.dumps({name: code_digest(*roots) for name, roots in (
 
 STORES = """
 import json
+
+import jax.numpy as jnp
+
 from dew._code import code_digest
-from dew.nn.kernels import verdict_store
+from dew.nn.kernels.templates import base, emission, launch_names
+from dew.nn.kernels.witnessed import Witnessed
+
+op = Witnessed()
+bound = op.bind(jnp.ones((8, 8), jnp.float32))
+with launch_names.launching(op, bound, 1):
+    named = launch_names.named("witnessed")
 
 
-def code(module):
-    return verdict_store.record_code(verdict_store.__name__, frozenset({module}))
+def derive():
+    return 1
 
 
-print(json.dumps({"derivation": code("dew.nn.kernels.templates.attention_mosaic"),
-                  "count": code("dew.nn.kernels.templates.emission"),
-                  "certification": code_digest("dew.nn.kernels.templates.report")}))
+keys = {"derivation": base._derivation_key(derive, op, bound, ("witnessed", None, (), False), ()),
+        "count": emission._kept_key(None, (named, "kernel", (), (), (1,), (), 128, None, "gpu", None, False,
+                                           None)),
+        "lowering": launch_names.kernel_identity(named)}
+assert None not in keys.values(), keys
+print(json.dumps({**keys, "certification": code_digest("dew.nn.kernels.templates.report")}))
 """
-"""The code a template's stored derivation and a stored count key on (`verdict_store.record_code`, as
-`stored_key` roots it), beside certification's own."""
+"""A launch of Dew's own code (`WITNESSED`) named and keyed as a template's is: its stored derivation's key
+(`base._derivation_key`), its kernel's stored count's (`emission._kept_key`) and its kernel's identity, which
+keys its kept lowerings (`launch_names.kernel_identity`), beside certification's own code."""
+WITNESSED = """from dew.nn.kernels import tuning
+
+
+class Witnessed(tuning.KernelOp):
+    name = "witnessed"
+    config_cls = int
+
+    def _fwd(self, x, *, config, return_residuals=False):
+        return x, None
+
+    def _get_heuristics_config(self, ba):
+        return 1
+"""
 READER = '''from typing import TYPE_CHECKING
 
 from dew.nn.kernels import gpu_target
@@ -98,9 +124,10 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model a stored
     derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118), as do Dew's products
     (`dew.nn.precision`), which a derivation reads only as the traced programs its key holds apart. An edit
-    of certification's code (`report`, the binaries it reads, the workers only it runs) keeps a template's
-    stored derivation and a stored count, which read its verdicts only as the refused configs their keys
-    hold; one of the template's base or of the counting moves them. No
+    of certification's code (`report`, the binaries it reads, the workers only it runs) keeps a launch's
+    stored derivation, its kernel's stored count and the identity its kept lowerings key on, which read its
+    verdicts only as the refused configs their keys hold; one of the launch's code moves its derivation and
+    lowerings, one of the counting its count. No
     store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged); a module
     importing by a computed name, through an alias of `import_module`, is the whole package's, its site
     logged."""
@@ -135,15 +162,17 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
-    templates = package / "nn" / "kernels" / "templates"
+    kernels = package / "nn" / "kernels"
+    (kernels / "witnessed.py").write_text(WITNESSED)
     stores = _edited_run(STORES, tree, tmp_path, ())
-    certified = _edited_run(STORES, tree, tmp_path, tuple(templates / name for name in (
+    certified = _edited_run(STORES, tree, tmp_path, tuple(kernels / "templates" / name for name in (
         "report.py", "assembled.py", "lowering_workers.py")))
-    assert certified["certification"] != stores["certification"]
-    assert (certified["derivation"], certified["count"]) == (stores["derivation"], stores["count"]), certified
-    derived = _edited_run(STORES, tree, tmp_path, (templates / "base.py",))
-    assert derived["derivation"] != certified["derivation"]
-    assert _edited_run(STORES, tree, tmp_path, (templates / "emission.py",))["count"] != derived["count"]
+    assert certified.pop("certification") != stores.pop("certification")
+    assert certified == stores
+    launched = _edited_run(STORES, tree, tmp_path, (kernels / "tuning.py",))
+    assert launched["derivation"] != stores["derivation"] and launched["lowering"] != stores["lowering"]
+    counted = _edited_run(STORES, tree, tmp_path, (kernels / "templates" / "emission.py",))
+    assert counted["count"] != launched["count"]
 
 
 READ = """

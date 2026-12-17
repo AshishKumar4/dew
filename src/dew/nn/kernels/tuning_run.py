@@ -16,7 +16,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import filelock
 import jax
@@ -30,7 +30,7 @@ from dew._records import JSON
 from dew.nn import programs
 from dew.nn.kernels import generation, targets, tuning, tuning_evidence
 from dew.nn.kernels.options import UNGRAPHED_OPTIONS, owned_program
-from dew.nn.kernels.templates import assembled, compiling, refusals
+from dew.nn.kernels.templates import compiling, refusals
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.tuning import (
     _TIMINGS,
@@ -55,6 +55,9 @@ from dew.nn.kernels.tuning import (
     seen,
     shapes,
 )
+
+if TYPE_CHECKING:
+    from dew.nn.kernels.templates import assembled
 
 _log = logging.getLogger(__name__)
 
@@ -391,6 +394,10 @@ def _measured(op: KernelOp, ba: tokamax.BoundArguments, calls: Sequence[Observed
                     # Judge the actual replay executable, not a certification at a different shape or
                     # a queued verdict from the enclosing capture. Never time a spilling candidate.
                     if jax.default_backend() == "gpu":
+                        # Its binaries read on a GPU alone: a CPU run or a server settling its picks loads no
+                        # binary reader.
+                        from dew.nn.kernels.templates import assembled
+
                         binaries = assembled.binaries(executable)
                         if past := past_block(binaries, generation.gpu_target().multiprocessor):
                             timings[config] = ValueError(f"candidate binaries no block launches: {past}")
