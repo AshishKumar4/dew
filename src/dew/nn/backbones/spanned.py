@@ -98,12 +98,11 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     and a plain run's in a pass the loop recomputes (`bank` None, `carry` its stream alone) reading none.
     It returns the stream past the last sub-block, beside the state past it where `carry` holds one, each
     sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Under a rung saying so
-    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, and
-    the forward, which keeps the endpoints alone, runs it outside it too (`decoder_block.span_phase`). What
-    the layers sow, each sub-block's, is stacked on the run's iteration axis, as the run's scan stacks it, a
-    box its module made naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the
-    stacked parameters and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of
-    the run cuts them (row 16971).
+    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, as
+    the forward keeping the endpoints alone runs it (`decoder_block.span_phase`). What the layers sow is
+    stacked on the run's iteration axis, as the run's scan stacks it, a box its module made naming that axis
+    none (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters and collections, a
+    box's names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -192,13 +191,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
 
         operands = (weights, others, rngs, rows, stream, initial, fixed, (read_weights, _cache.ambient()))
         # The sub-block's program, staged in the forward's context, and the values it closes over that a
-        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule each: the
-        # forward's, which keeps its pullbacks under the layers' checkpoint, or where the reverse recomputes
-        # the sub-block, its endpoints alone, the layers as their rung computes them (row 17115's review);
-        # the reverse's replay staged apart, its own values beside them (`span_phase`).
-        program, hoisted = _staged(row, operands, arrays, moving, phase=None if pulled else 'forward')
-        replay, held = (program, hoisted) if pulled else _staged(row, operands, arrays, moving,
-                                                                  phase='replay')
+        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule each: one
+        # keeping its pullbacks, or where the reverse recomputes it, the forward's and the replay's apart
+        # (`span_phase`, row 17115's review), each its own values beside it.
+        staged = functools.partial(_staged, row, operands, arrays, moving)
+        program, hoisted = staged(phase=None if pulled else 'forward')
+        replay, held = (program, hoisted) if pulled else staged(phase='replay')
         reverse = functools.partial(_pulled, _row_of(replay), count, moving)
         spanned = bind(
             Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
