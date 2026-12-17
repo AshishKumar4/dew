@@ -1086,15 +1086,16 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     program traced in its caller's mesh on the operands' own abstract values (`RowProgram.placed`,
     `forms.typed`), the payload-preserving placements alone set aside for its tiles (`locality._preserves`),
     so each gradient is the whole VJP's, where a program traced on no mesh scaled by one and one on unplaced
-    or invariant operands took the other branch."""
+    operands took the other branch; within the map, the launch's program read its rows varying, where one
+    traced on invariant operands read them not. That one is traced alone: an interpreted launch within a
+    checked map runs none (the interpreter's bounded loads pad a varying block with an invariant zero)."""
     from jax.sharding import AxisType, NamedSharding, PartitionSpec
 
     from dew.nn.kernels.templates.gemm import pulled
 
     draw = np.random.default_rng(16797)
-    # Each device's rows whole tiles of the launch's (128 of 64 columns on an H100), which an interpreted
-    # launch pads by no value of its own, invariant beside rows a checked map varies.
-    x, d = (jnp.asarray(draw.standard_normal((256, 64)), jnp.bfloat16) for _ in range(2))
+    x, d = (jnp.asarray(draw.standard_normal((16, 64)), jnp.bfloat16) for _ in range(2))
+    read = []
 
     def shared(rows):
         extent = jax.sharding.get_abstract_mesh().shape.get("fsdp", 1)
@@ -1108,10 +1109,11 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
     def varied(rows):
         # A branch on the axes a map's body varies the rows over, tripling them where they vary.
         varying = "fsdp" in jax.typeof(rows).manual_axis_type.varying
+        read.append(varying)
         return (rows.astype(jnp.float32) * (3.0 if varying else 1.0)).astype(rows.dtype)
 
     def mapped(d, x):
-        return pulled.launched(varied, jnp.bfloat16, d, x, (), None), jax.vjp(varied, x)[1](d)
+        return pulled.launched(varied, jnp.bfloat16, d, x, (), None)
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("fsdp",), axis_types=(AxisType.Explicit,))
     with generation.assumed("sm90", interpreted=True), jax.set_mesh(mesh), generation.routes() as routes:
@@ -1120,10 +1122,13 @@ def test_a_pullback_of_a_prologue_reading_its_mesh_on_the_rows_launch_is_its_who
         pulls = [(jax.jit(lambda d, x, fn=fn: pulled.launched(fn, jnp.bfloat16, d, x, (), None))(d, x),
                   jax.jit(lambda x, d, fn=fn: jax.vjp(fn, x)[1](d))(x, d)[0]) for fn in (shared, placed)]
         split = PartitionSpec("fsdp", None)
-        found, expected = jax.jit(jax.shard_map(mapped, in_specs=(split, split), out_specs=split))(d, x)
-        pulls.append((found, expected[0]))
-    taken = {each.kernel for each in routes if each.choice is generation.Choice.PROLOGUE_PULLBACK}
-    assert taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
+        with generation.routes() as within:
+            jax.make_jaxpr(jax.shard_map(mapped, in_specs=(split, split), out_specs=split))(d, x)
+    # A nested scope reports to its enclosing one: `routes` holds the map's route besides the others'.
+    taken, mapped_taken = ({each.kernel for each in seen if each.choice is generation.Choice.PROLOGUE_PULLBACK}
+                           for seen in (routes, within))
+    assert taken == mapped_taken == {"pallas"} and all(found is not None for found, _ in pulls), taken
+    assert read and all(read), read
     for found, expected in pulls:
         np.testing.assert_array_equal(np.asarray(found[0], np.float32), np.asarray(expected, np.float32))
 
