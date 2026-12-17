@@ -13,9 +13,10 @@ import functools
 import itertools
 import threading
 import types
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import ClassVar
 
+import grain.experimental as gx
 import grain.python as grain
 import numpy as np
 
@@ -26,7 +27,28 @@ from dew.data.plan import WINDOWS
 from dew.data.shards import Window, passed, permuted, served, shuffled
 
 
-class BlockShuffle(IndexedRows[Batch]):
+class Placed[Row](IndexedRows[Row]):
+    """Its rows, its first parent's, at other places, each of its places one of theirs (`placed`): a shuffle,
+    a cut, an order of delivery. As Grain's own reorders state theirs, its rows' spec is theirs
+    (`grain.experimental.get_element_spec`, which a `Pipeline.grain` step reads) and a batched read reads
+    theirs at once (`_getitems`)."""
+
+    @abc.abstractmethod
+    def placed(self, index: int) -> int:
+        """The place among its rows of its `index`th."""
+
+    def record(self, index: int) -> Row | None:
+        return self.parents[0][self.placed(index)]
+
+    def _getitems(self, indices: Sequence[int]) -> Sequence[Row | None]:
+        return self.parents[0]._getitems([self.placed(index) for index in indices])
+
+    @property
+    def _element_spec(self):
+        return gx.get_element_spec(self.parents[0])
+
+
+class BlockShuffle(Placed[Batch]):
     def __init__(self, parent: grain.MapDataset[Batch], sizes: tuple[int, ...], block: int, seed: int):
         super().__init__(parent)
         if not sizes or any(size < 0 for size in sizes) or sum(sizes) == 0:
@@ -66,7 +88,7 @@ class BlockShuffle(IndexedRows[Batch]):
                     self._epochs = {**dict(list(self._epochs.items())[-1:]), epoch: cached}
         return cached
 
-    def index(self, index: int) -> int:
+    def placed(self, index: int) -> int:
         epoch, position = divmod(index, self._total)
         order, blocks = self._epoch(epoch)
         block, place = blocks.locate(position)
@@ -81,11 +103,8 @@ class BlockShuffle(IndexedRows[Batch]):
             offset -= self._sizes[member]
         raise RuntimeError("physical shard block does not cover its record index")
 
-    def record(self, index: int) -> Batch | None:
-        return self._rows[self.index(index)]
 
-
-class PassWindows(IndexedRows[Batch]):
+class PassWindows(Placed[Batch]):
     """`parent`, an indexed order, shuffled within windows of `window` places, each pass's own: a pass's last
     window holds its remainder, so each pass of a finite order draws each of its rows once. Each window draws
     as Grain's window shuffle does (window k's places by `index_shuffle` under `seed + k`, four rounds), its
@@ -105,29 +124,31 @@ class PassWindows(IndexedRows[Batch]):
     def __len__(self) -> int:
         return len(self._rows)
 
-    def record(self, index: int) -> Batch | None:
+    def placed(self, index: int) -> int:
         size = len(self._rows)
         passes, place = divmod(index, size)
         number, offset = divmod(place, self._window)
         start = number * self._window
         seed = self._seed + passes * self._windows + number
-        drawn = permuted(offset, min(self._window, size - start) - 1, seed)
-        return self._rows[passes * size + start + drawn]
+        return passes * size + start + permuted(offset, min(self._window, size - start) - 1, seed)
 
 
 class WindowOrder(abc.ABC):
-    """How a windowed read (`Windowed`) gives each window of `size` records, named `name` to Grain's
-    statistics: in the order `given` puts the window's records read whole, or, for an order that `serves`
-    where the parent serves its next records by index (`dew.data.shards.Window`), each record read by index
-    as it is given, from its `place`."""
+    """How a windowed read (`Windowed`) gives each window of the records it holds (`sized`), named `name` to
+    Grain's statistics: in the order `given` puts the window's records read whole, or, for an order that
+    `serves` where the parent serves its next records by index (`dew.data.shards.Window`), each record read
+    by index as it is given, from its `place`."""
 
-    size: int
     name: ClassVar[str]
     serves: ClassVar[bool] = False
 
     @abc.abstractmethod
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         """`records`, the `window`th window's, in the order they are given."""
+
+    @abc.abstractmethod
+    def sized(self, window: int) -> int:
+        """The records the `window`th window holds."""
 
     def place(self, given: int, held: int, window: int) -> int:
         """The place among the `window`th window's `held` records, served by index, of the one given
@@ -148,6 +169,9 @@ class Shuffled(WindowOrder):
 
     def given(self, records: list[Batch], window: int) -> list[Batch]:
         return _reshuffled(records, self.seed + window)[::-1]
+
+    def sized(self, window: int) -> int:
+        return self.size
 
     def place(self, given: int, held: int, window: int) -> int:
         return shuffled(held - 1 - given, held - 1, self.seed + window)
@@ -177,7 +201,7 @@ def _reshuffled(records: list[Batch], seed: int) -> list[Batch]:
 
 
 class Windowed(grain.DatasetIterator[Batch]):
-    """A read's records given a window of `order.size` at a time in the window's order (`WindowOrder`: Grain's
+    """A read's records given a window at a time (`order.sized`) in the window's order (`WindowOrder`: Grain's
     window shuffle's, `Shuffled`, or a balance's, `dew.data.balance.Balanced`), over Grain's public iterator,
     with the state Grain's window shuffle saves (`grain.experimental.WindowShuffleIterDataset`: the parent's
     state at its window's start, the window's index and the position in it, so a checkpoint of either
@@ -216,7 +240,7 @@ class Windowed(grain.DatasetIterator[Batch]):
         stands at its start, no record of it read ahead; None where it serves none so."""
         if not self._order.serves or self._next is not None or self._ahead:
             return None
-        return served(self._rows, self._order.size)
+        return served(self._rows, self._order.sized(self._window_index))
 
     def _read_ahead(self, count: int) -> None:
         """Up to `count` of the parent's next records held, the parent marked ended where it ends first."""
@@ -230,7 +254,7 @@ class Windowed(grain.DatasetIterator[Batch]):
     def _fill(self) -> None:
         """The window from its start: served by index (none held), or read whole, those read ahead first, and
         put in its order."""
-        size = self._order.size
+        size = self._order.sized(self._window_index)
         self._served = self._indexed()
         if self._served is not None:
             self._parent_exhausted = self._served.held < size
@@ -260,7 +284,9 @@ class Windowed(grain.DatasetIterator[Batch]):
                     # Let go as given, its place kept: a window holds its records but once, beside the next
                     # one's read a record a record given (row 17072: a 16k-record window held two).
                     given, self._window[self._pos_in_window] = self._window[self._pos_in_window], _GIVEN
-                    if self._next is not None:
+                    # The next window's records, no more than it holds (a balance's under a ramp vary).
+                    following = self._order.sized(self._window_index + 1)
+                    if self._next is not None and len(self._ahead) < following:
                         self._read_ahead(1)
                 self._pos_in_window += 1
                 if self._pos_in_window == self._held():
@@ -282,8 +308,14 @@ class Windowed(grain.DatasetIterator[Batch]):
                 raise StopIteration
 
     def get_state(self) -> Mapping[str, object]:
-        return {"parent_window_start_state": copy.deepcopy(self._parent_window_start_iter_state),
-                "window_index": self._window_index, "pos_in_window": self._pos_in_window}
+        start, given = self._parent_window_start_iter_state, self._pos_in_window
+        if (self._served is None and given and given == len(self._window) and self._next is not None
+                and self._order.sized(self._window_index) != given):
+            # A window given whole before one of another size: the next one's start, none of it given. Grain's
+            # state there is the last window's start, which a restore would read the next window's size of.
+            start, given = self._next, 0
+        return {"parent_window_start_state": copy.deepcopy(start), "window_index": self._window_index,
+                "pos_in_window": given}
 
     def __str__(self) -> str:
         return self._order.name
@@ -477,7 +509,7 @@ class Places:
         return low
 
 
-class Skipping(IndexedRows[Batch]):
+class Skipping(Placed[Batch]):
     """`rows`, the places of a corpus from `start` on, with the places `skipped` left out, its `index`th row
     the `index`th of `rows` that is not among them: a corpus a phase of a global order continues past the
     places the run trained already (`dew.data.lowering._Build.skipped`), each counted by its rank among them,
@@ -491,6 +523,6 @@ class Skipping(IndexedRows[Batch]):
         end = self._start + len(self._rows)
         return len(self._rows) - (self._skipped.below(end) - self._skipped.below(self._start))
 
-    def record(self, index: int) -> Batch | None:
+    def placed(self, index: int) -> int:
         # The place before which `index + 1` places from `start` are not skipped is the one past it.
-        return self._rows[self._skipped.free(self._start, index + 1) - 1 - self._start]
+        return self._skipped.free(self._start, index + 1) - 1 - self._start

@@ -766,10 +766,10 @@ def plan(target: float, timings: dict, census: bool = False, reach: dict | None 
     every = ci.test_files()
     # The files a train runs on emulated GPUs alone (`EMULATED_LIST`), by their rows there.
     on_emulated = emulated_rows(ci.PYTHONS[0], emulated_files()) if not census else {}
-    # Every file's check-1 sites its marks shard, refused where one site's map tasks outnumber what its
-    # judges' job takes (`refused_sites`).
+    # Each file's check-1 sites, refused where one's map tasks pass one judges' job (`refused_sites`).
     shards = {name: held for name in every if (held := ci.run_keys.sites(name))}
-    ci.costs.refused_sites(shards)
+    if (refusal := ci.costs.refused_sites(shards)) is not None:
+        raise ci.session.Unplannable(refusal)
     # Every file's shared setups, read so a mark the plan cannot read refuses its file now
     # (`session.shared_setups`), not where a cut first reads it.
     for name in every:

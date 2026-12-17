@@ -33,20 +33,11 @@ import jax.numpy as jnp
 from flax import linen as nn
 
 from dew.artifacts import TokenScores
-from dew.batch import (
-    DOCUMENTS_FIELD,
-    TEXT_KEY,
-    Batch,
-    Variables,
-    counted_passes,
-    field_coordinates,
-    flat_field,
-    real_slots,
-    thaw,
-)
+from dew.batch import DOCUMENTS_FIELD, TEXT_KEY, Batch, Variables, counted_passes, thaw
 from dew.diffusion.discrete import MDLM_STEPS, REVEALED_UNDEFINED, Confident, DiscreteProcess, Unmask, aligned
 from dew.inference.tasks import MaskedGeneration, MaskedSettings, processor_settings
 from dew.inputs import Field, InputSpec, OutsideTable
+from dew.layout import field_coordinates, flat_field, real_slots
 from dew.nn.moe import ROUTER_COLLECTION
 from dew.nn.precision import at_least_fp32
 from dew.nn.progress import progressed
@@ -102,7 +93,7 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
     """Trains a masked diffusion model on the MDLM negative ELBO.
 
     A batch holds `[B, seq_len]` token ids under `batch["text"]`, and packed
-    windows also their `text_coordinates` (`dew.batch.Coordinates`).
+    windows also their `text_coordinates` (`dew.layout.Coordinates`).
     `head_chunks` and `head_tile` set how the head is scored, as an LM's
     (`LMObjective`). `balance` trains the routers of a mixture as an LM's does
     (`ExpertBalance`, `dew.objectives.routing`).
@@ -399,6 +390,12 @@ class MaskedDiffusionObjective(HeadedObjective[Ratio | RoutedStatistics, Variabl
         x_T = self.process.noise(key, (count, self.seq_len))
         sampled = sample(denoise, x_T, self.steps, solver=self.solver, key=key)
         return sampled, jnp.any(sampled == self.process.mask_id)
+
+    @property
+    def draws_preview(self) -> bool:
+        """Whether the preview draws a row (`samples`): one of none draws nothing, so a tracked run skips it
+        (`dew.config.RunConfig.skipped_preview`)."""
+        return self.samples > 0
 
     def preview(self, params, batch, step: Step, *, scored=None):
         """Generate `samples` rows on every process, then decode them on process zero.

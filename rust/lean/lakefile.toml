@@ -16,3 +16,11 @@ leanOptions = { warningAsError = true }
 [[lean_lib]]
 name = "RimeFacts"
 srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeCanon"
+srcDir = "Generated"
+
+[[lean_lib]]
+name = "RimeAlgebra"
+srcDir = "Generated"

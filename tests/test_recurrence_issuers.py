@@ -1,12 +1,13 @@
 """The recurrence template's issuers (`Tiles.issuers`, `Mosaic._issued`): each launch on the bundle its price
-holds least, each product's at its own tiles, and a forward alone's states ring (`Mosaic._ringed`)."""
+holds least, each product's at its own tiles, a forward alone's states ring (`Mosaic._ringed`), and the
+walks' rings and roles derived on the issuer they run on (`Issuers.walks`, `Mosaic.derived`'s candidates)."""
 
 import dataclasses
 
 import jax
 import jax.numpy as jnp
 import pytest
-from test_recurrence_mosaic import _form, resource_operands
+from test_recurrence_mosaic import _form, own_walks, resource_operands
 
 from dew.nn.kernels import generation
 from dew.nn.kernels.templates import bundles
@@ -15,18 +16,19 @@ from dew.nn.kernels.templates.recurrence import mainloop, template
 
 @pytest.mark.parametrize("generation_name", ["sm90", "sm100"])
 def test_a_forward_alone_runs_the_training_calls_block_at_its_own_states_ring(generation_name):
-    """Nemotron-H 4B's SSD (96 heads 80 wide over 4,096 tokens): its forward alone, its states launch past one
-    wave at its own tiles and the training call's, runs the training call's block and chunk at the ring its
-    own stage rule takes (`Mosaic._ringed`), in fewer waves than at the training call's: at the training
-    call's four stages an H100 held three of its 960 programs a multiprocessor in three waves, 157 us, where
-    two stages held four in two, 138 us (REC-states-ab3-h100-e81d55e9)."""
+    """Nemotron-H 4B's SSD (96 heads 80 wide over 4,096 tokens), its walks on the device's own bundle
+    (`own_walks`, as measured): its forward alone, its states launch past one wave at its own tiles and the
+    training call's, runs the training call's block and chunk at the ring its own stage rule takes
+    (`Mosaic._ringed`), in fewer waves than at the training call's: at the training call's four stages an
+    H100 held three of its 960 programs a multiprocessor in three waves, 157 us, where two stages held four
+    in two, 138 us (REC-states-ab3-h100-e81d55e9)."""
     q = k = jax.ShapeDtypeStruct((1, 4096, 8, 128), jnp.bfloat16)
     v = jax.ShapeDtypeStruct((1, 4096, 96, 80), jnp.bfloat16)
     g = beta = jax.ShapeDtypeStruct((1, 4096, 96), jnp.float32)
     bound = template.MOSAIC.bind(q, k, v, g, beta, delta=False, rounded=True)
     with generation.assumed(generation_name):
         target = generation.gpu_target()
-        tiles = template.MOSAIC.derived(bound, target)
+        tiles = own_walks(template.MOSAIC, bound, target)
 
         def waves(at: mainloop.Tiles) -> int:
             launches = template.MOSAIC._product_launches(bound, at, target, training=False)
@@ -151,3 +153,34 @@ def test_each_walk_takes_the_issuer_chosen_for_its_own_kernel(generation_name):
     families = {launch.name: launch.family.name for launch in launches if launch.family is not None}
     assert all(families.get(walk) == synchronous for walk in walks), families
     assert families.get('recurrence_output') != synchronous, families
+
+
+def test_a_packed_walks_states_ring_is_staged_on_the_issuer_its_walk_runs_on():
+    """Qwen3-Next's gated delta net trained over a packed 32k-token row (512 documents at most) on a B200: its
+    walks run on mma.sync, the candidate whose launches price least (`Mosaic.derived`), its ring derived on
+    mma.sync's states launch (`Issuers.walks`): as many programs a multiprocessor as one stage's, in as few
+    waves, with more of its loads in flight, where tcgen05's plan at that depth holds fewer. Staged on
+    tcgen05's plan and run on mma.sync, it trained two roles three deep, 2.2-2.9% slower over 1, 8 and 64
+    documents than one role two deep (REC-walkers-ab2-b200)."""
+    q = k = jax.ShapeDtypeStruct((1, 32768, 16, 128), jnp.bfloat16)
+    v = jax.ShapeDtypeStruct((1, 32768, 32, 128), jnp.bfloat16)
+    g = jax.ShapeDtypeStruct((1, 32768, 32), jnp.float32)
+    beta = jax.ShapeDtypeStruct((1, 32768, 32), jnp.bfloat16)
+    starts = jax.ShapeDtypeStruct((1, 32768), jnp.bool_)
+    bound = template.MOSAIC.bind(q, k, v, g, beta, None, starts, max_segments=512, bound=1.0,
+                                 rounded=True)
+    synchronous = bundles.groups('sm100', jnp.bfloat16, scoped=True)[1][0].name
+    with generation.assumed('sm100'):
+        target = generation.gpu_target()
+        trained = template.MOSAIC.derived(bound, target).product(training=True)
+
+        def states(at: mainloop.Tiles) -> mainloop.Launch:
+            launches = template.MOSAIC._product_launches(bound, at, target, training=True)
+            return template._states_launch(launches)
+
+        issued, shallow = states(trained), states(dataclasses.replace(trained, stages=1))
+        bundled = states(dataclasses.replace(trained, issuers=mainloop.Issuers()))
+    assert issued.family is not None and issued.family.name == synchronous, issued.family
+    assert trained.stages > 1 and issued.resident == shallow.resident > bundled.resident, (
+        trained.stages, issued.resident, shallow.resident, bundled.resident)
+    assert template._waves(issued, target) == template._waves(shallow, target)

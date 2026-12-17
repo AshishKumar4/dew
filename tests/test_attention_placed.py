@@ -25,7 +25,15 @@ from test_attention_mosaic import (
 
 from dew.nn import programs
 from dew.nn.kernels import generation, tuning
-from dew.nn.kernels.templates import assembled, attention as template, attention_mosaic, corrections
+from dew.nn.kernels.templates import (
+    assembled,
+    attention as template,
+    attention_mosaic,
+    corrections,
+    kernel_names,
+    placed,
+    refusals,
+)
 from dew.nn.kernels.templates.attention_mosaic_program import dq_joined
 from dew.nn.kernels.templates.hooks import Hook, Side
 
@@ -178,7 +186,7 @@ def test_the_forward_on_tcgen05s_rows_at_d256_holds_every_property_in_every_inte
     interleaving hold under `ring_protocol.explore`."""
     from ring_protocol import explore, programs
 
-    from dew.nn.kernels.templates import attention_mosaic_forward as forward_mod, placed
+    from dew.nn.kernels.templates import attention_mosaic_forward as forward_mod
 
     tmem = generation.gpu_target("sm100").tmem_columns
     if tiles == ROWS_TILES:
@@ -273,7 +281,6 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
     short-circuiting `proposes`."""
     from jax._src.pallas.mosaic_gpu import primitives as gpu_primitives
 
-    from dew.nn.kernels.templates import report
 
     def has_tmem_copy(jaxpr) -> bool:
         return any(eq.primitive is gpu_primitives.async_copy_smem_to_tmem_p
@@ -284,8 +291,8 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
         for eq in programs.equations(jaxpr):
             name = eq.params.get("name")
             if isinstance(name, str):
-                kernel, launch, _ = assembled.kernel_of(name)
-                if (launch is not None and (record := report.traced(launch)) is not None
+                kernel, launch, _ = kernel_names.kernel_of(name)
+                if (launch is not None and (record := refusals.traced(launch)) is not None
                         and getattr(record.config, "family", None) == "tcgen05.rows"
                         and kernel in record.kernels):
                     found.append(record.kernels[kernel])
@@ -319,8 +326,8 @@ def test_placed_forward_uses_rounded_tmem_residency_for_query_placement():
                 has_tmem_copy(sub) for sub in jax.extend.core.jaxprs_in_params(eq.params))
             for eq in programs.equations(jaxpr)
             if (isinstance(name := eq.params.get("name"), str)
-                and (launch := assembled.kernel_of(name)[1]) is not None
-                and (record := report.traced(launch)) is not None
+                and (launch := kernel_names.kernel_of(name)[1]) is not None
+                and (record := refusals.traced(launch)) is not None
                 and getattr(record.config, "family", None) == "tcgen05.rows")}
 
     q64, k64 = jnp.ones((1, 128, 1, 64), jnp.float16), jnp.ones((1, 256, 1, 64), jnp.float16)
@@ -563,13 +570,15 @@ def test_a_placed_keys_first_backward_in_the_folded_form_holds_check_1_interpret
 @INTERPRETS
 @pytest.mark.parametrize(("hooks", "width"), [("softcap", 128), ("softcap", 256), ("alibi", 128),
                                               ("key-bias", 128), ("temperature", 128),
-                                              ("softcap-sinks-alibi", 128)])
+                                              ("softcap-sinks-alibi", 128), ("tile-bias", 128),
+                                              ("band-bias", 128)])
 def test_a_blackwell_hooked_training_backward_walks_tcgen05_and_holds_check_1_interpreted(hooks, width):
     """A B200's hooked training backward (a softcap, Gemma 2's and Inkling's; ALiBi's head slopes, BLOOM's; a
-    key's bias; a query's temperature) derives tcgen05's role-placed walks, its dQ queries first and its dK
-    and dV keys first, each reading its hook's parameters a part at a time and summing their slopes, not
-    mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two query heads a
-    key head."""
+    key's bias; a query's temperature; a bias over every score, a tile's, and one over a band of them, T5's
+    and Swin's) derives tcgen05's role-placed walks, its dQ queries first and its dK and dV keys first, each
+    reading its hook's parameters a part at a time, summing their slopes and storing a tile's gradient a part
+    at a time, not mma.sync's, and its forward and backward hold Check 1 interpreted over a causal call of two
+    query heads a key head."""
     from test_attention_mosaic_compile import _gated_backward
     from test_attention_triton import SCORE_HOOKS
 
@@ -776,11 +785,10 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
     reader rung (`MosaicBackward.rungs`), as its certification climbed to it, again and again past each
     refused rung. Re-derived past the refusal alone, the step took the pair's walk and then two launches,
     1.488 ms against the 1.152 its one-CTA walk ran with no reader."""
-    from dew.nn.kernels.templates import report
 
     spans = template.spans(4096, 4096, 1, causal=True)
     query, key = _sd(1, 4096, 32, 128), _sd(1, 4096, 8, 128)
-    with generation.assumed("sm100"), report.refusals():
+    with generation.assumed("sm100"), refusals.scope():
         target = generation.gpu_target()
         op, ba = _bound_backward(query, key, spans, _abstract_residuals(query.shape))
         derived = op.derived(ba, target)
@@ -788,7 +796,7 @@ def test_a_fused_walk_whose_reader_is_refused_is_offered_again_at_its_next_rung(
         assert derived.fused and derived.dkv_family == "tcgen05.keys" and rungs, (derived, rungs)
         offered = []
         for refused in (derived, *rungs[:-1]):
-            report.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
+            refusals.refuse_launch(op, ba, refused, {"attention_dkv_fused"})
             offered.append(op.derived(ba, target))
     assert offered == rungs, (offered, rungs)
 
@@ -873,7 +881,10 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
     """A width-256 training backward's walked launches with its dK/dV over a pair of CTAs
     (`placed.Tcgen05PairedKeys`, its tensor memory allocated over the pair) compile spill-free on a B200 and
     a B300: as the derivation offers them, its dK/dV apart by output (a pass of dK and one of dV,
-    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares."""
+    `BackwardTiles.outputs`, dK and dV together past the pair's tensor memory), and in two column shares.
+    Apart by output, each pass is priced at its own walk (`MosaicBackward._launch_registers`, its register
+    model's), dK's below dV's (half a part of its turns a step, `Tcgen05Walked.step_part`), the call's
+    registers the most of its launches'."""
     from kernel_compile import compile_mosaic_kernels, mosaic_failures
     from test_attention_mosaic_compile import _fast_backward_case
 
@@ -883,6 +894,22 @@ def test_the_paired_keys_walk_compiles_spill_free_on_blackwell(target, apart):
     offered = _paired_offer(query, key, lambda: spans, target)
     assert offered.outputs, offered
     tiles = offered if apart else dataclasses.replace(offered, outputs=False, dkv_columns=2)
+    if apart:
+        priced = {}
+
+        def price():
+            op, ba = _bound_backward(query, key, spans)
+            gpu = generation.gpu_target()
+            priced.update(launches=[(placed.walked(entry.layout).kept_sums, registers)
+                                    for entry, registers in op._launch_registers(ba, tiles, gpu)],
+                          most=op.registers(ba, tiles, target=gpu))
+            return jnp.zeros(())
+
+        with generation.assumed(target):
+            jax.eval_shape(price)
+        passes = dict(priced["launches"])
+        assert passes[(placed.DK,)] < passes[(placed.DV,)], priced
+        assert priced["most"] == max(registers for _, registers in priced["launches"]), priced
     with generation.assumed(target):
         case = _fast_backward_case(f"paired-d256-{'outputs' if apart else 'columns'}", query, key, spans,
                                    _abstract_residuals(query.shape), tiles)
@@ -988,7 +1015,7 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
     launches a walk that spills none; no width refuses the rows walk ahead of its compile."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     q, k = (jax.ShapeDtypeStruct((2, 12288, heads, 256), jnp.bfloat16) for heads in (16, 4))
 
@@ -996,7 +1023,7 @@ def test_a_b300s_width_256_training_forward_over_documents_launches_unspilled(ke
         spans = template.spans(12288, 12288, 2, causal=True, segment_ids=segments)
         return attention_mosaic.forward(query, key, key, spans, None, residuals=kept)
 
-    with generation.assumed("sm103"), report.refusals():
+    with generation.assumed("sm103"), refusals.scope():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, jax.ShapeDtypeStruct((2, 12288), jnp.int32)), "sm103"), None)
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
@@ -1011,7 +1038,7 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
     refused at each of its five rungs) and every kernel it launches is unspilled."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     tokens = 8192
     q, k = (jax.ShapeDtypeStruct((1, tokens, heads, 128), jnp.bfloat16) for heads in (16, 4))
@@ -1023,10 +1050,10 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
                                           accurate=False)
         return grads.query, grads.key, grads.value
 
-    with generation.assumed("sm103"), report.refusals():
+    with generation.assumed("sm103"), refusals.scope():
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (
             q, k, q, jax.ShapeDtypeStruct((1, tokens), jnp.int32)), "sm103"), None)
-        refused = report.refused_launches()
+        refused = refusals.refused_launches()
     assert refused == (), refused
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
@@ -1035,15 +1062,18 @@ def test_a_b300s_width_128_training_backward_over_documents_launches_its_first_d
 @COMPILES_ON_CPU
 @pytest.mark.parametrize(("width", "hooks"), [
     *((width, hooks) for width in (64, 128)
-      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi")])
+      for hooks in ("sinks", "softcap", "alibi", "key-bias", "temperature")), (64, "softcap-sinks-alibi"),
+    (128, "tile-bias"), (128, "band-bias")])
 @pytest.mark.parametrize("target", ["sm100", "sm103"])
 def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwell(target, width, hooks):
     """A training step under attention sinks (gpt-oss's, its heads 64 wide), a softcap (Gemma 2's), ALiBi's
-    head slopes (BLOOM's), a key's bias, a query's temperature or, at width 64, a softcap, sinks and ALiBi at
-    once (4 query heads over 2, 4096 causal tokens) on a B200 and a B300: its backward's tcgen05 walks, a hook
-    applied and its parameters read a part at a time, lower and compile with no launch refused and every
-    kernel unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572
-    bytes, its launch stepping down at its first compile.)
+    head slopes (BLOOM's), a key's bias, a query's temperature, at width 64 a softcap, sinks and ALiBi at
+    once, or at width 128 a tile's or a band's bias (4 query heads over 2, 4096 causal tokens) on a B200 and a
+    B300: its backward takes tcgen05's walks, its dK and dV keys first and its dQ, apart, queries first (a
+    tile's bias took mma.sync's, a band's did not lower), a hook applied, its parameters read and a tile's
+    gradient stored a part at a time, and they lower and compile with no launch refused and every kernel
+    unspilled. (At width 128 the three at once spilled at every placed dQ walk on a B200, 64 to 572 bytes,
+    its launch stepping down at its first compile.)
     Its pair at 64 key rows a CTA takes a power-of-two step of queries alone, which its collective layout
     tiles (a width-64 walk's 192-query step did not lower), its register model reading its turn whole (a
     width-128 walk's 128-query step spilled 504 bytes under sinks and 3 KB under a softcap, refused); its dQ
@@ -1052,7 +1082,7 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
     from kernel_compile import lowered_for
     from test_attention_mosaic_compile import _gated_hooks
 
-    from dew.nn.kernels.templates import compiling, report
+    from dew.nn.kernels.templates import compiling
 
     tokens = 4096
     q, k = (jax.ShapeDtypeStruct((1, tokens, heads, width), jnp.bfloat16) for heads in (4, 2))
@@ -1063,12 +1093,15 @@ def test_a_hooked_training_step_compiles_its_tcgen05_walks_spill_free_on_blackwe
         _, *saved = attention_mosaic.forward(query, key, key, spans, hooked, residuals=template.Kept.SPLIT)
         grads = attention_mosaic.backward(query, key, key, spans, hooked, dout, residuals=tuple(saved),
                                           accurate=False)
-        return grads.query, grads.key, grads.value
+        return grads.query, grads.key, grads.value, grads.score_params
 
-    with generation.assumed(target), report.refusals():
+    with generation.assumed(target), refusals.scope(), tuning.seen() as seen:
         compiled = compiling.xla_compiled(lowered_for(jax.jit(trained), (q, k, q), target), None)
-        refused = report.refused_launches()
+        refused = refusals.refused_launches()
     assert refused == (), refused
+    taken = [each.config for each in seen if isinstance(each.config, attention_mosaic.BackwardTiles)]
+    assert taken and all(config.dkv.family.startswith("tcgen05.keys")
+                         and (config.fused or config.family == "tcgen05.queries") for config in taken), taken
     found = [binary for binary in assembled.binaries(compiled) if "attention_" in binary.kernel]
     assert found and all(binary.spills == 0 for binary in found), found
 

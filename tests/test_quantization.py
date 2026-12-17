@@ -748,7 +748,7 @@ def test_an_int8_models_paged_steps_read_their_rows_through_the_layers_attention
     pytest.importorskip("qwix")
     from model_support import TINY_DECODER
 
-    from dew.batch import coordinates
+    from dew.layout import coordinates
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.nn.inputs import Admitted
     from dew.nn.kernels import generation

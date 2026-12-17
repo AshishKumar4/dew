@@ -2,8 +2,8 @@
 a B200 step's RMS norms lowered twice, a replayed derivative certifying them in turn while their own block's
 captures waited on its pool): a block's capture, replayed on the block's pool (`report.capture`), or a
 certification in turn (`report.certified`: a replayed derivative's launch, a refusal's ladder), the other
-reading its result rather than lowering the launch again. Taken under `report._GUARD` where a caller reads the
-certified launches beside it, this module's lock always after that one."""
+reading its result rather than lowering the launch again. Taken under `refusals._GUARD` where a caller reads
+the certified launches beside it, this module's lock always after that one."""
 
 import threading
 from collections.abc import Callable
@@ -55,7 +55,7 @@ def ran(key: tuple, lowering: Lowering) -> None:
 
 def finished(key: tuple, lowering: Lowering, work: Callable[[], tuple[dict, str | None, bool]]) -> None:
     """`work`'s result, or its error, `lowering`'s: a failed one withdrawn, so the next asking lowers afresh,
-    its error raised to each reader (`report.certified`, `report._settled_aside`)."""
+    its error raised to each reader (`report.certified`, `refusals._settled_aside`)."""
     try:
         lowering.future.set_result(work())
     except BaseException as error:

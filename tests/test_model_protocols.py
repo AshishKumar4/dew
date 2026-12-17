@@ -63,8 +63,8 @@ from model_support import attending, float64_twin, floating_gradient, moved
 from reference_error import Followed, Rounded, as_given, assert_as_exact, dew_path, summed_as_run, widened
 from tiny_models import build_model, tiny_inputs
 
-from dew.batch import coordinates
 from dew.interop import Pretrained
+from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.precision import FP32_SUMS
 from dew.nn.protocols import IntervalModel, OutputTable, RequiresText, TimeScaled

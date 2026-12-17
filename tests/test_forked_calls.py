@@ -1,4 +1,4 @@
-"""A shared-prefix fork in the backbone call (`dew.batch.Forks`): documents that continue another, each
+"""A shared-prefix fork in the backbone call (`dew.layout.Forks`): documents that continue another, each
 reading its ancestors as its own beginning, so a prefix several rows share is computed once. Rows packed
 over their shared prefixes (`dew.data.forked_rows.ForkedRows`) score and train as the rows laid out whole
 on every mixer that reads forks; a cached call over a tree of candidates (tree speculative decoding's
@@ -18,8 +18,8 @@ from forks_support import LAYOUTS, assert_forks_as_own_rows
 from model_support import TINY_DECODER, float64_twin
 from reference_error import assert_as_exact, dew_path
 
-from dew.batch import Forks, coordinates
 from dew.data.forked_rows import ForkedRows
+from dew.layout import Forks, coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import Mixture
 from dew.nn.backbones.decoder_stack import Loop
@@ -357,7 +357,7 @@ sized by `seeds_for` on armada."""
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_the_per_layer_embedding_reads_each_documents_chain_over_forks(layout):
-    """Qwen4-Exp's per-layer embedding over documents that continue another (`dew.batch.Forks`) gives each
+    """Qwen4-Exp's per-layer embedding over documents that continue another (`dew.layout.Forks`) gives each
     document's tokens, and the gradients through them, what its own row of its chain and itself gives (check
     1): its dilated conv reads its chain's last gated values (`forked_conv`), across a short parent into its
     grandparent."""

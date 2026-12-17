@@ -14,7 +14,7 @@ from process_support import serve_mode, worker_parser
 def full_disk(args) -> dict:
     """Two processes fit the affine regression for six steps, saving every step into one directory whose
     room is short throughout (`Quota` of none). Each process's saves are refused alike, step 3's once and
-    step 5's twice: rank 0's as a store's wrapped error, rank 1's with no space. Reports the steps each
+    step 5's at every try: rank 0's as a store's wrapped error, rank 1's with no space. Reports the steps each
     process's saves were refused at, the steps it skipped, the steps the directory holds, the step the run
     ended at and the skips its tracker received (rank 0's alone receives any). As `full_disk_timeout`, the
     last step's save is refused past its 2 s wait instead: each process reports the failure it raised and
@@ -39,7 +39,7 @@ def full_disk(args) -> dict:
 
     timeout = args.mode == "full_disk_timeout"
     # The last step's save refused past any wait (`--mode full_disk_timeout`), else steps 3 and 5 refused.
-    refuses = scheduled({6: 1 << 30} if timeout else {3: 1, 5: 2})
+    refuses = scheduled({6: 1 << 30} if timeout else {3: 1, 5: 1 << 30})
     checkpoints = Quoted(str(args.out.parent / "run"), refuses, wrapped if rank == 0 else nospace,
                          room=Quota(0), keep=10, wait=2.0)
     tracker = RecordingTracker()

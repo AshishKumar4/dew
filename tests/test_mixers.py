@@ -25,7 +25,7 @@ from reference_error import assert_as_exact, dew_path, logits_operands, with_gra
 from residual_orders import orders, permuted, residual_width
 from selection_margins import MARGIN, capturing, clearing, margin
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.decoder_block import BlockWiring, DecoderBlock
 from dew.nn.backbones.layer_plan import LayerKind

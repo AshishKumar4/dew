@@ -906,7 +906,7 @@ class Kind(tuple, enum.Enum):
     WIDTH = ("heads", "width")
 
     def __repr__(self) -> str:
-        # `report._identity` keys ops by repr; print enum member name rather than raw axis tuple.
+        # `refusals._identity` keys ops by repr; print enum member name rather than raw axis tuple.
         return f"<{type(self).__name__}.{self.name}: {self.name.lower()!r}>"
 
 

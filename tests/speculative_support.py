@@ -1,8 +1,9 @@
-"""A block drafter's replay seam (row 13317): one speculative block run as `strategies.block_step` runs it,
+"""A block drafter's settled seam (row 13317): one speculative block run as `strategies.block_step` runs it,
 its drafted candidates controlled so its rows keep their own counts of the block, the target's accepted prefix
-replayed into the cache saved before the block and recorded into the drafter's windows as the block settles
-itself (`DecodeOps.verify`, `DecodeOps.record`); then the drafter's next draft from it, against the same draft
-from a fresh prefill of each row's emitted history."""
+kept of the block's one verify and recorded into the drafter's windows as the block settles itself
+(`DecodeOps.verify`, `DecodeOps.commit`, `DecodeOps.record`); then the drafter's next draft from it, against
+the same draft from a fresh prefill of each row's fed history: its emitted tokens but its last, which its next
+block feeds first (`DecoderState.pending`)."""
 
 import dataclasses
 
@@ -96,13 +97,13 @@ def _arms(model, params, *, mask_on_host: bool):
         return leaves
 
     def history(prompts, greedy, counts):
-        """Each row's history, the prompt and its kept tokens, left-padded to one width, its real ones, and
-        its emitted tokens as the block lays them."""
+        """Each row's fed history, the prompt and its emitted tokens but its last (`DecoderState.pending`),
+        left-padded to one width, its real ones, and its emitted tokens as the block lays them."""
         xp = np if mask_on_host else jnp
         kept = greedy[:, :-1]
         joined = xp.concatenate([prompts, kept], axis=1)
         counts = xp.asarray(counts)
-        source = xp.arange(joined.shape[1])[None, :] - (kept.shape[1] - counts[:, None])
+        source = xp.arange(joined.shape[1])[None, :] - (kept.shape[1] - (counts[:, None] - 1))
         valid = source >= 0
         emitted = xp.where(xp.arange(kept.shape[1])[None, :] < counts[:, None], kept, -1)
         return xp.where(valid, xp.take_along_axis(joined, xp.maximum(source, 0), axis=1), 0), valid, emitted

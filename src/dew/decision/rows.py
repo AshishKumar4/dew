@@ -14,7 +14,7 @@ import grain.python as pygrain
 import numpy as np
 
 from dew._records import ADDED, EARLIER_LAYOUTS, JSON, integer, record
-from dew.batch import DOCUMENTS_FIELD, Batch, coordinates, document_spans
+from dew.batch import DOCUMENTS_FIELD, Batch
 from dew.data.forked_rows import window_forks
 from dew.data.pipeline import DOCUMENT_ID, Pack, Rejected, composed, cut_counts
 from dew.data.text import Tokenizer
@@ -37,6 +37,7 @@ from dew.decision.layout import (
     with_context,
 )
 from dew.decision.questions import Choice, Question
+from dew.layout import coordinates, document_spans
 
 NONE_OF_THE_ABOVE = "none of the above"
 
@@ -887,7 +888,7 @@ def _unit_rows(element: Batch, units: np.ndarray, owned: np.ndarray
     """A window's rows, numbered from 1 in the order they stand and 0 for padding, from the packer's
     documents (`units`, `owned` each question's) and each token's and question's row in its unit
     (`row`, `question_row`; a unit of one row where the window holds none); each question's row; and
-    each token's position in its row, as `dew.batch.coordinates` counts a document's tokens."""
+    each token's position in its row, as `dew.layout.coordinates` counts a document's tokens."""
     if "row" not in element:
         return units, owned, np.asarray(element["tokens_positions"])
     numbered = _numbered(element, units)

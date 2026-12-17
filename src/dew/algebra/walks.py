@@ -16,11 +16,11 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from egglog import i64, i64Like
 from jax._src import core as jax_core
 
 from dew import _cache
 from dew._facts import Held
+from dew._rime.algebra import PatternVar
 from dew.algebra import derive as derivation, engine, records, rules, setting, terms
 from dew.algebra.forms import Accumulated, Added, Derived, Merged, Refused
 from dew.algebra.terms import Term
@@ -172,7 +172,7 @@ def value_of(term: Term, value: Callable[[Term], jax.Array], region_: terms.Regi
     if (args := terms.args_of(term, Term.literal)) is not None:
         return region_.literals[terms.integer(args[0])]
 
-    def bound(left: Term, right: Term, index: i64Like) -> jax.Array:
+    def bound(left: Term, right: Term, index: int | PatternVar) -> jax.Array:
         primitive, given = region_.params[terms.integer(index)]
         return primitive.bind(*jax_core.auto_insert_reshard(value(left), value(right)), **given)
 
@@ -326,7 +326,7 @@ def _binding(declaration: derivation.Reduction, *, accurate: bool, saturation: e
                      for reduction, aval, floor in zip(slot_terms, typed, slot_floors, strict=True))
 
     def carried(made: derivation._Forms, *states) -> dict:
-        return {terms.key(Term.state(i64(index), i64(side))): state[index]
+        return {terms.key(Term.state(index, side)): state[index]
                 for side, state in enumerate(states)
                 for index in range(len(made.steps))}
 

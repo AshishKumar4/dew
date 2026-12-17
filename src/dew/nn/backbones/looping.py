@@ -47,9 +47,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
-from flax.core import lift, meta
+from flax.core import meta
 from flax.core.scope import DenyList
-from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict, unflatten_dict
 
 from dew import _cache, _records
@@ -64,7 +63,6 @@ from ..cross_pass import MERGE_PREFIX, clocked, message_pass
 from ..dropout import adapter_dropout
 from ..kv_cache import row_axis
 from ..moe import pass_weighed, passed_with
-from ..nested import nested
 from ..pass_rules import (
     MemoryBank,
     ResidualReads,
@@ -135,6 +133,7 @@ from .loop_stopping import (
     gate_stop,
     sown_switch,
     stopped_on,
+    traced_once,
 )
 from .loop_window import counted_branch, cut_window, window_taken
 from .spanned import recomputed_pass
@@ -249,6 +248,8 @@ class PassStack:
     appended: frozenset[str] = frozenset()
     stacked: bool = True
     held: dict = dataclasses.field(default_factory=dict)
+    ran: jax.Array | None = None
+    """Whether each pass ran under a count given per call (`sows_appended`'s `ran`); None, every pass did."""
 
     def _per_pass(self, collection: str) -> bool:
         """Whether `collection` keeps each pass's layer entries apart, under the pass's own names: none of
@@ -284,7 +285,7 @@ class PassStack:
                 for name in separate:
                     kept[view.stored(name)] = entries.pop(name)
                 if entries:
-                    kept = sows_appended(kept, entries)
+                    kept = sows_appended(kept, entries, None if self.ran is None else self.ran[index])
             out[collection] = kept
         return out
 
@@ -586,6 +587,7 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     """What `layer` reads of its read beside its shifted input (`PassRead`): the shift `applied`, its
     feed-forward's read (`ResidualReads.sublayers`) of `read`'s sources and its sub-block's partial offset
     from the stream it opened at, under its row weights, as a read bank's layers take theirs (`ReadBank`),
+    through its site's own call where a watch, a provider or a quantization takes it (`watched_or_owned`),
     and whether its mixer differences against the stream before it (`differential_attention`); None where
     it reads none of it."""
     if not (reads.sublayers or reads.differential_attention):
@@ -597,7 +599,8 @@ def _pass_read(module, reads: ResidualReads, span: tuple[int, int], layer: int, 
     tables = site.read_parameters(loop_keys(module, reads, reads.source_slots(span, layer, mid=True)))
     bank = ReadBank(sources, opened, jnp.asarray(weights, jnp.float32), LayerRows(tables), layer,
                     site.anchored, site.norm_eps, site.scaled)
-    return PassRead(applied, bank, tables, reads.differential_attention)
+    return PassRead(applied, bank, tables, reads.differential_attention,
+                    site if watched_or_owned(site) else None)
 
 
 def _write_offsets(module, reads, point, lanes, anchor, entered, state, offsets, weights):
@@ -1679,37 +1682,27 @@ class _Passes:
         return x
 
     def sow_walk(self, module, bank, passes):
-        """Publish detached offsets. Counted walks keep at most one intermediate bank."""
+        """Publish the walk's endpoints, each whole and detached: a `FieldPoint`, its offsets, under memory
+        lanes a `MemoryBank` of them with its lanes and the total pending beside them (the first pass's, the
+        last's, each exit's stacked, the midpoint's), which an objective reads as it is
+        (`dew.objectives.refinement.walks`). Counted walks keep at most one intermediate bank."""
         def keep(name, value):
             if value is not None:
-                module.sow(REFINEMENT, name, jax.lax.stop_gradient(value))
+                module.sow(REFINEMENT, name, jax.tree.map(jax.lax.stop_gradient, value))
 
-        def kept(name, held):
-            # A memory's lanes and the total its next evaluation moves them toward, beside its point.
-            if isinstance(held, MemoryBank):
-                keep(f"lanes_{name}", held.lanes)
-                keep(f"pending_{name}", held.pending)
-
-        first = bank_point(self.first_offsets)
         keep("anchor", self.injected)
-        keep("first", first)
-        keep("last", bank_point(bank))
-        kept("last", bank)
+        keep("first", self.first_offsets)
+        keep("last", bank)
         keep("total_passes", jnp.asarray(self.loop.steps if passes is None else passes, jnp.int32))
         if self.estimates:
-            history = jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates)
-            estimates = bank_point(history)
-            keep("before", first if len(estimates) == 1 else estimates[-2])
-            keep("estimates", estimates)
-            kept("history", history)
+            keep("estimates", jax.tree.map(lambda *chunks: jnp.concatenate(chunks), *self.estimates))
         if self.mid is not None:
             # The midpoint's time is where the walk stands with it (`state_times`), from which a shortcut's
             # second half steps (`objectives.refinement._shortcut`): read as the time of the evaluation that
             # made it, both halves of a four-pass spread walk took time 0.
             plan = evaluation_plan(self.loop.sampler, self.loop.steps, self.loop.horizon)
             times = jnp.asarray(state_times(plan), jnp.float32)
-            keep("mid", bank_point(self.mid))
-            kept("mid", self.mid)
+            keep("mid", self.mid)
             keep("mid_time", times[self.mid_step])
             keep("mid_step", jnp.asarray(self.mid_step, jnp.int32))
 
@@ -1822,12 +1815,24 @@ class _Passes:
             scanned = range(1, 1)
         if len(scanned) == len(plan):
             return self.integrated(module, x, latest, len(plan))
+        # A decode's evaluations each a call of one program over its own collections (`form`'s `once`).
+        once, programs = not self.train and self.form(range(1, len(plan) + 1)) == "once", {}
 
         def evaluate(index, evaluation, point):
             nonlocal x
-            weights = reads.row_weights(index=index, tau=evaluation.tau)
-            x, offsets = self.unrolled(x, point, index + 1, self.own_view(index + 1), exit_stop=False,
-                                       enter_stop=False, theta=weights)
+            weights, step = reads.row_weights(index=index, tau=evaluation.tau), index + 1
+            if once and step <= len(plan) - self.last_apart:
+                exits = self.exits_before(step)
+                program = programs.get(exits) or programs.setdefault(exits, traced_once(
+                    self.stepped, exit_stop=False, enter_stop=False, exits=exits))
+                (x, offsets), (leaving, output, gated) = self.once_pass(program, (x, point), step, weights)
+                if output is not None or gated is not None:
+                    self.sown(self.model, output, gated, leaving)
+                if self.loop.walk.latest:
+                    self.remember(offsets, step)
+                return offsets
+            x, offsets = self.unrolled(x, point, step, self.own_view(step), exit_stop=False, enter_stop=False,
+                                       theta=weights)
             return offsets
         # The walk finished before its state is read: each evaluation moves it (`evaluate`).
         latest = walk(plan, first, evaluate, start=len(scanned), walked=(latest, slope), rows=rows,
@@ -1946,6 +1951,12 @@ class _Passes:
             # rounding; a decode's exits write their codas' caches pass by pass; a capture of any method
             # keeps what no scan stacks (a method's non-array return).
             return "unrolled"
+        if (self.decode and self.shared is None
+                and not ((self.train and dropped) or self.draws or model.is_initializing())):
+            # Each pass's cache where it lies, no scan stacking it (row 17288); a call drawing a stream (a
+            # training call's masks; a decode under no training draws none, whatever its rates) or its
+            # parameters keeps the scan, one program's call drawing from none (`once`, as below).
+            return "once"
         # Any other step whose block draws from a stream of the call's (`draws`, its first pass's: a memory
         # mixer's network's dropout, row 15800) keeps the scan too: one program's call draws from no stream
         # (`once`), which stacks no pass's residuals (the module's account), the block traced once for them.
@@ -2174,13 +2185,13 @@ class _Passes:
             out, bank, left = run(module, entered, bank, store=store, **inputs)
         return (_stepped(self.loop, out, entered, injected), bank), exited, left
 
-    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False
-                   ) -> tuple[PassStack, tuple[str, ...]]:
+    def pass_stack(self, steps: range, *, stacked: bool, exits_after: bool = False,
+                   ran: jax.Array | None = None) -> tuple[PassStack, tuple[str, ...]]:
         """What the passes `steps` write, as `PassStack` maps it, and the collections it maps: stacked for a
         scan of them (`scanned`), or unstacked, one pass's alone, for a call of the passes' program
         (`once`). Each pass's collections are its view's (`PassView`), under its coda's where the pass before
         it exits (`ExitingPass`, `exits_before`), or with `exits_after`, a stop's, the coda's its own exit
-        runs after it."""
+        runs after it; `ran`, whether each ran under a count given per call (`PassStack.ran`)."""
         model, loop = self.model, self.loop
         layers = model.num_layers
         first, end = self.span
@@ -2199,7 +2210,7 @@ class _Passes:
         # residual read's site, row 17096).
         appended = frozenset(collection for collection in (*model.variables, 'intermediates', INSPECTED)
                              if model.is_mutable_collection(collection)) - {*WRITTEN, 'params', 'constants'}
-        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked)
+        stack = PassStack(views, shared=self.shared is not None, appended=appended, stacked=stacked, ran=ran)
         return stack, (*WRITTEN, *sorted(appended))
 
     def once(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, exits: bool = True):
@@ -2207,16 +2218,12 @@ class _Passes:
         appends its own router and diagnostic output in pass order."""
         model, loop = self.model, self.loop
         rows = _theta(model, loop, steps, rows=True)
-        program = _traced_once(self, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits)
+        program = traced_once(self.stepped, exit_stop=exit_stop, enter_stop=enter_stop, exits=exits)
         passed = []
         for index, step in enumerate(steps):
-            view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
             theta = (_theta(model, loop, steps) if rows is None
                      else jax.tree.map(lambda row, index=index: row[index], rows))
-            run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
-                                   trans_out_fn=view.outside, mutable=True)
-            (x, bank), exited = run(model, (x, bank), theta, (self.inputs, self.prelude, self.injected),
-                                    jnp.asarray(step, jnp.int32))
+            (x, bank), exited = self.once_pass(program, (x, bank), step, theta)
             passed.append(exited)
             self.remember(bank, step)
         # Each pass's exit sown in pass order as an unrolled pass sows its own (`sown`), its gate reading
@@ -2226,6 +2233,14 @@ class _Passes:
             if output is not None or gated is not None:  # an exit a head, gate or threshold reads
                 self.sown(model, output, gated, leaving)
         return x, bank
+
+    def once_pass(self, program, carry, step: int, theta):
+        """Later pass `step` from `carry`: `program` (`traced_once`'s) over its own collections alone."""
+        view, mapped = self.pass_stack(range(step, step + 1), stacked=False)
+        run = nn.map_variables(program, mapped_collections=mapped, trans_in_fn=view.inside,
+                               trans_out_fn=view.outside, mutable=True)
+        return run(self.model, carry, theta, (self.inputs, self.prelude, self.injected),
+                   jnp.asarray(step, jnp.int32))
 
     def scanned(self, x, bank, steps: range, *, exit_stop: bool, enter_stop: bool, passes=None, walk=None,
                 exits: bool = True):
@@ -2273,6 +2288,7 @@ class _Passes:
             thetas = reads.row_weights(index=jnp.arange(steps.start - 1, steps.stop - 1), tau=rows.tau)
             bank = (latest, slope)
         xs = (thetas, jnp.arange(steps.start, steps.stop, dtype=jnp.int32), rows)
+        ran = None if passes is None or walk is not None else xs[1] < passes
         carry = (x, bank) if passes is None or walk is not None else (x, bank, exit_buffers(
             model, x, len(steps), *(exits and kept for kept in (self.exit_states, self.exit_outputs,
                                                                  self.gates_block))),
@@ -2288,11 +2304,11 @@ class _Passes:
                     take = step_inputs[1] == self.mid_step
                     mid = jax.tree.map(lambda new, old: jnp.where(take, new, old), current, mid)
                 return (ran, mid), (exited, current if self.estimates is not None else None)
-            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs)
+            (state, self.mid), (exited, estimates) = self.scan(keeping, steps, (carry, self.mid), xs, ran=ran)
             if self.estimates is not None:
                 self.estimates.append(estimates)
         else:
-            state, exited = self.scan(later, steps, carry, xs)
+            state, exited = self.scan(later, steps, carry, xs, ran=ran)
         return self.left_exits(state, exited, steps, passes, exits)
 
     def left_exits(self, state, exited, steps: range, passes, exits: bool):
@@ -2305,13 +2321,14 @@ class _Passes:
             self.exited.extend(_sown_exits(self.model, leavings, outputs, gated, ran, self.valid))
         return x, bank
 
-    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None):
+    def scan(self, later, steps: range, carry, xs, *, exits_after: bool = False, kept=None, ran=None):
         """`later(module, carry, x)` over the later passes `steps` under one scan of their collections
         (`pass_stack`, stacked; the coda each exit runs after it with `exits_after`), each pass's `x` its row
         of `xs`, a shared cache carried from pass to pass: the scan every scanning driver runs (`scanned`,
         `stop_scanned`). The carry the last pass left, and the passes' outputs stacked; with `kept(view,
-        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`)."""
-        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after)
+        variables)`, what they write is its to keep (`loop_window._scanned`), not appended (`PassStack`,
+        each pass's where it `ran`, under a count given per call)."""
+        view, mapped = self.pass_stack(steps, stacked=True, exits_after=exits_after, ran=ran)
         shared = self.shared is not None
         stacked = tuple(collection for collection in mapped if not shared or collection != 'cache')
         scan = nn.scan(later, variable_axes={stacked: 0}, variable_carry='cache' if shared else False,
@@ -2324,8 +2341,7 @@ class _Passes:
     def counted_step(self, module, carry, theta, step, passes, first: int = 1, *, exits: bool = True):
         """Run this pass below the count, its exit in row `step - first` of the carried exits, its parameters
         read through their carried taps (`gradient_taps`); the switch cuts gradients before the backprop."""
-        # The pass checkpointed, not its step's switch, its spans' endpoints kept (`spanned.recomputed_pass`);
-        # the pass the cut stops exits and enters stopped, where a static cut stops them (`fixed`).
+        # The pass checkpointed, not its switch (`spanned.recomputed_pass`), stopped at the cut (`fixed`).
         backprop = self.loop.backprop_steps
         at_cut = False if backprop is None else step == passes - backprop
 
@@ -2347,53 +2363,13 @@ class _Passes:
 
 
 def _draws(module: nn.Module) -> int:
-    """How many keys `module` and every module below it have drawn from the call's streams but `params`
-    (an initialization's, which draws parameters) so far (`make_rng`): Flax counts each scope's draws by
-    stream in a tree beside its children's, which a lifted transform shares with the scopes it lifts
-    (`flax.core.lift.pack`), so a pass that draws adds to it."""
+    """How many keys `module` and every module below it have drawn from the call's streams but `params` so
+    far (`make_rng`): Flax counts each scope's draws by stream in a tree beside its children's, which a lifted
+    transform shares with the scopes it lifts (`flax.core.lift.pack`), so a pass that draws adds to it."""
     def counted(counters) -> int:
         return sum(counted(held) if isinstance(held, dict) else 0 if stream == 'params' else held
                    for stream, held in counters.items())
     return 0 if module.scope is None else counted(module.scope.rng_counters)
-
-
-def _traced_once(passes: _Passes, *, exit_stop: bool, enter_stop: bool, exits: bool) -> Callable:
-    """A later pass of `passes` (its scan's body, `_Passes.stepped`) as a Flax module function
-    `(module, carry, theta, operands, step)`, each call of which runs one nested program (`dew.nn.nested`, a
-    jit within the step's trace) traced once for every call of the same form, as Flax's lifted jit runs a
-    module's function: the module's collections, the carry, θ, the operands every pass reads (the block's
-    per-layer inputs, the prelude's publications, its injected input) and its step (its routers' rows,
-    `Loop.router_weights`) its arguments, so the program holds no value of the trace around it and each
-    pass's call reuses the first's trace. A pass draws no randomness here (`_Passes.fixed`: a step whose
-    block draws from any stream keeps the scan, one rounding its quantized gradients stochastically traces
-    its passes apart), so the program takes no PRNG."""
-    held: dict[str, Callable] = {}
-
-    def program(variable_groups, carry, theta, operands, step):
-        scope = held["scope"](variable_groups, ())
-        return held["pass"](scope, carry, theta, operands, step), held["repack"](scope)
-
-    # Its equations inlined where each call binds them, from the one trace: the step's program is the passes'
-    # straight run, as XLA compiles it once a pass, where calls of one program each partitioned at their
-    # boundary compiled slower than the passes traced apart.
-    traced = nested(program, inline=True)
-
-    def one_pass(module, carry, theta, operands, step):
-        return passes.stepped(module, carry, theta, step=step, exit_stop=exit_stop, enter_stop=enter_stop,
-                              operands=operands, exits=exits)[:2]
-
-    def transform(each_pass, scope, carry, theta, operands, step):
-        def inner(scope_fn, repack_fn, variable_groups, rng_groups):
-            # The call's own scope functions, which the program reads where it is traced: the first call.
-            held.update({"scope": scope_fn, "repack": repack_fn, "pass": each_pass})
-            return traced(variable_groups, carry, theta, operands, step)
-
-        return lift.pack(inner, (True,), (True,), (False,), name='once')(scope)
-
-    def run(module, carry, theta, operands, step):
-        return lift_direct_transform(transform, (one_pass,), module, carry, theta, operands, step)
-
-    return run
 
 
 def _handed_on(model, exited, last, threshold: float) -> jax.Array:

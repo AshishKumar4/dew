@@ -13,6 +13,7 @@ import json
 import logging
 import platform
 import re
+import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
@@ -27,12 +28,11 @@ from dew._position import PER_SHARE, PlanChanged, unplaced
 from dew._records import (
     ADDED,
     JSON,
+    MOVED_PATHS,
     earlier_described_fields,
-    earlier_spelling,
+    earlier_spelled,
     json_value,
     listed,
-    moved_paths,
-    moved_spelling,
     record,
 )
 from dew._stated import Unestablished, stated
@@ -126,7 +126,7 @@ def _former_member(member: Mapping[str, object], digest: str,
         if all((name, config) == pair[:2] for (_, name, config), pair in zip(places, old, strict=True)):
             for (i, _, _), (_, _, written) in zip(places, old, strict=True):
                 steps[i]["config"] = written
-            if fingerprint({**member, "steps": steps}) == digest:
+            if described_fingerprint({**member, "steps": steps}) == digest:
                 return True
     return False
 
@@ -141,17 +141,18 @@ def _dtype_class(named: str) -> dict[str, JSON] | None:
     return None
 
 
-def _earlier_fields(value: JSON) -> JSON:
-    return earlier_described_fields(moved_paths(value), scalar_class=("jax.numpy.", _dtype_class))
+def _earlier_fields(value: JSON, made: Mapping[int, int] = types.MappingProxyType({})) -> JSON:
+    return earlier_described_fields(value, scalar_class=("jax.numpy.", _dtype_class), spelled=MOVED_PATHS.get,
+                                    made=made)
 
 
-def _read_saved(saved: Mapping[str, object],
-                earlier: Sequence[Callable[[JSON], JSON]] = ()) -> Mapping[str, object]:
+def _read_saved(saved: Mapping[str, object], earlier: Sequence[Callable[[JSON], JSON]] = (),
+                made: Mapping[int, int] = types.MappingProxyType({})) -> Mapping[str, object]:
     """A saved data plan in the shapes Dew describes now: its classes by the paths they have now
-    (`moved_paths`, row 5996), their descriptions without the fields their classes lost since
+    (`MOVED_PATHS`, row 5996), their descriptions without the fields their classes lost since
     (`earlier_described_fields`, row 11938), and descriptions of classes the live steps' classes read as
     they are now (`earlier`, `ReadsEarlier`, row 6140)."""
-    read = record(_earlier_fields(json_value(saved, "saved data plan")), "saved data plan")
+    read = record(_earlier_fields(json_value(saved, "saved data plan"), made), "saved data plan")
     for reader in earlier:
         read = record(reader(json_value(read, "saved data plan")), "saved data plan")
     return read
@@ -211,9 +212,11 @@ def _differing(saved: dict[str, JSON] | list[JSON] | str | int | float | bool | 
 
 
 def _canonical(value: JSON | Mapping[str, object]) -> bytes:
-    return json.dumps(
-        json_value(value, "data plan"), sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode()
+    return _written(json_value(value, "data plan")).encode()
+
+
+def _written(value: JSON) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class Digest(Protocol):
@@ -233,8 +236,7 @@ def array_digest(dtype: np.dtype, shape: Sequence[int]) -> Digest:
 
 
 def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
-    """Hash order metadata, including an array's shape and dtype; a moved class by the path an earlier Dew
-    wrote (`dew._records.earlier_spelling`), so a digest a position saved before it moved is this one."""
+    """Hash order metadata, including an array's shape and dtype."""
     if isinstance(value, np.ndarray):
         digest = array_digest(value.dtype, value.shape)
         if value.dtype.hasobject:
@@ -242,7 +244,14 @@ def fingerprint(value: JSON | Mapping[str, object] | np.ndarray) -> str:
         else:
             digest.update(np.ascontiguousarray(value).tobytes())
         return digest.hexdigest()
-    return hashlib.sha256(earlier_spelling(_canonical(value).decode()).encode()).hexdigest()
+    return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def described_fingerprint(value: JSON | Mapping[str, object]) -> str:
+    """`fingerprint` of `value`, a mix member's record, each moved class its typed parts name by the path an
+    earlier Dew wrote (`dew._records.earlier_spelled`), so a digest a position saved before it moved is this
+    one; its stores' own facts as they are (`dew._records.STORE_FACTS`)."""
+    return fingerprint(earlier_spelled(json_value(value, "data plan")))
 
 
 def identified(value: dict[str, JSON] | list[JSON] | str | int | float | bool | None) -> bool:
@@ -817,6 +826,12 @@ class Manifest:
     schema: int = 1
     environment: Environment = dataclasses.field(default_factory=Environment)
     """The code and machine it was made under, which its record holds field by field beside its own."""
+    made: Mapping[int, int] = dataclasses.field(default_factory=dict)
+    """The stores of `source` Dew's memory reads made (`dew.data.sources.base.materialized`), by their place
+    among its stores' facts, each the memory reads around the store's own facts: what this process's sources
+    are, which no record holds, so a plan's reader reads those stores' facts as Dew wrote them, the steps
+    they ran a plan's (`dew._records.earlier_described_fields`' `made`), and every other store's as
+    written whatever keys it holds (row 17385)."""
 
     @property
     def clean(self) -> bool:
@@ -831,6 +846,7 @@ class Manifest:
         *,
         ran: Sequence[StepIdentity] = (),
         fill: Mapping[str, object] | None = None,
+        made: Mapping[int, int] | None = None,
     ) -> Manifest:
         """The manifest of `source` through `steps`, under this process's code and machine
         (`running_environment`)."""
@@ -845,6 +861,7 @@ class Manifest:
                 if step.dependencies
             },
             environment=Environment.now(),
+            made={} if made is None else made,
         )
 
     def record(self) -> dict[str, JSON]:
@@ -855,7 +872,8 @@ class Manifest:
 
     def _fields(self) -> dict[str, JSON]:
         return {field.name: json_value(getattr(self, field.name), field.name)
-                for field in dataclasses.fields(self) if field.name not in ("steps", "ran", "environment")}
+                for field in dataclasses.fields(self)
+                if field.name not in ("steps", "ran", "environment", "made")}
 
     def semantic(self) -> dict[str, JSON]:
         return {**self._fields(), "steps": [step.semantic() for step in self.steps]}
@@ -1121,18 +1139,22 @@ def saved_identity(identity: str) -> str:
     """A plan's identity (`Plan.identity`) a position saved, as this Dew states it: one of 14 held its
     format's version among its parts, which no version this Dew reads tells rows apart by, so it is read
     without it; any other as saved (a phases' position's finished phases, `dew.data.dataset.StepPhases`);
-    a class an earlier Dew kept elsewhere by the path it has now (`moved_spelling`), its parts' digests
-    hashing the path it had (`fingerprint`)."""
-    moved = moved_spelling(identity)
-    order, separator, parts = moved.rpartition(" under plan ")
+    a class an earlier Dew kept elsewhere, where its order's descriptions name it, by the path it has now
+    (`dew._records.earlier_described_fields`), its parts' digests hashing the path it had (`fingerprint`)."""
+    order, separator, parts = identity.rpartition(" under plan ")
     try:
         held = json.loads(parts) if separator else None
     except json.JSONDecodeError:
-        return moved
-    if not isinstance(held, dict) or "version" not in held:
-        return moved
-    del held["version"]
-    return f"{order}{separator}{json.dumps(held, sort_keys=True)}"
+        return identity
+    if not isinstance(held, dict):
+        return identity
+    stages = json.loads(order)
+    if (moved := earlier_described_fields(stages, spelled=MOVED_PATHS.get)) != stages:
+        order = json.dumps(moved, sort_keys=True)
+    if "version" in held:
+        del held["version"]
+        parts = json.dumps(held, sort_keys=True)
+    return f"{order}{separator}{parts}"
 
 
 def read_by(version: int) -> int:
@@ -1288,8 +1310,9 @@ class Plan:
         topology = {name: value for name, value in self.topology.items() if name != "share"}
         recorded: dict[str, JSON] = {"rules": dict(self.rules), "lowering": self.lowering,
                                      **self._facts(topology)}
+        # Each manifest part read under its key as an earlier Dew spelled its moved classes, then digested.
         return {**{name: _digests(value) for name, value in recorded.items()},
-                **{f"manifest {name}": _digests(value)
+                **{f"manifest {name}": _digests(earlier_spelled(value, name, self.manifest.made))
                    for name, value in self.manifest.semantic().items()}}
 
     def check(
@@ -1326,7 +1349,8 @@ class Plan:
             if not isinstance(other, PlanOrderChanged) and any(
                     name in ("manifest.steps", "cache", "members") or name.startswith("members.")
                     for name in other.differs):
-                detail = _changed_config(_read_saved(saved, self.earlier), self.manifest.steps)
+                detail = _changed_config(_read_saved(saved, self.earlier, self.manifest.made),
+                                         self.manifest.steps)
                 if detail:
                     differs = (rules.differs if rules else ()) + other.differs
                     reason = f"{rules}; {other}" if rules else str(other)
@@ -1340,9 +1364,9 @@ class Plan:
 
     def _compared(self, saved: Mapping[str, object], resume: DataResume) -> tuple[str, ...]:
         """`check` of all but the version and the rules, the changed environment and members returned; the
-        saved plan's classes by the paths they have now (`moved_paths`, row 5996)."""
+        saved plan's classes by the paths they have now (`MOVED_PATHS`, row 5996)."""
         raw_saved = saved
-        saved = _read_saved(saved, self.earlier)
+        saved = _read_saved(saved, self.earlier, self.manifest.made)
         if (not self.manifest.exact or not saved.get("exact", False)) and resume != "relaxed":
             raise PlanChanged(
                 ("exact",),
@@ -1383,8 +1407,8 @@ class Plan:
             pools = record(topology.get("pools", {}), "data plan pools")
             saved_pools = record(saved_topology.get("pools", {}), "saved data plan pools")
             compared = set(pools) & set(saved_pools) if edited is not None else set(pools) | set(saved_pools)
-            # Where a balance dealt its batches (`balance`) binds a position inside a batch alone, which a
-            # ramp restoring one compares (`dew.data.ramp.RampedStream`): a batch's end resumes over any.
+            # The shares and row shards an earlier Dew's balance dealt over (`balance`), which binds no
+            # position: every one a run saves ends a step its balance dealt, its rows one set over any.
             apart = ("pools", "balance")
             if ({name: value for name, value in topology.items() if name not in apart}
                     != {name: value for name, value in saved_topology.items() if name not in apart}

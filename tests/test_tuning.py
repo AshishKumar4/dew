@@ -2,6 +2,7 @@
 a pin, a stored pick or a heuristic, stored and read back in a fresh process, and measured on a GPU a
 process has to itself."""
 
+import contextlib
 import dataclasses
 import functools
 import json
@@ -19,9 +20,10 @@ from process_support import READ_ONLY, fresh, keeping_picks
 from reference_error import equations
 from tuned import recorded
 
+from dew.nn import sharding
 from dew.nn.activations import gated_product
-from dew.nn.kernels import generation, norm_swiglu, options, tuning, verdict_store
-from dew.nn.kernels.templates import assembled, report
+from dew.nn.kernels import generation, norm_swiglu, options, tuning, tuning_run, verdict_store
+from dew.nn.kernels.templates import assembled, kernel_names, refusals
 from dew.nn.norms import stream_rms_normalized
 
 
@@ -73,8 +75,8 @@ def launches(rows: int) -> dict[str, list]:
 def launched(program) -> list[list]:
     """Each Pallas launch of the traced `program` (a closed jaxpr), its sub-programs' included, as
     `[kernel name, grid, warps]`, in the order traced."""
-    # Each kernel's name less its launch's digest (`report.named`).
-    return [[assembled.kernel_of(str(eqn.params["name"]))[0], list(eqn.params["grid_mapping"].grid),
+    # Each kernel's name less its launch's digest (`launch_names.named`).
+    return [[kernel_names.kernel_of(str(eqn.params["name"]))[0], list(eqn.params["grid_mapping"].grid),
              eqn.params["compiler_params"].num_warps]
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]
 
@@ -105,7 +107,7 @@ def with_foreign(text: str) -> str:
 READ = """
 import json, sys
 from test_tuning import launches, _shapes, step, stored_here
-from dew.nn.kernels import tuning, verdict_store
+from dew.nn.kernels import tuning, tuning_run, verdict_store
 # The picks argv[1] holds stored first, where given, and the path they are stored at.
 path = stored_here(sys.argv[1]) if len(sys.argv) > 1 else None
 with tuning.reading():
@@ -113,7 +115,7 @@ with tuning.reading():
     # Whether every launch of the step has a stored pick, every process taking process 0's (`_settle`).
     with tuning.seen() as traced:
         step().lower(*_shapes(15))
-    settled = bool(traced) and tuning._settle(tuning.Reach(tuple(traced), ()), measurer=None) == 0
+    settled = bool(traced) and tuning_run._settle(tuning_run.Reach(tuple(traced), ()), measurer=None) == 0
 print(json.dumps([found, settled, path]))
 """
 
@@ -130,14 +132,14 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
     assert set(ops) == {norm_swiglu.RmsForward, norm_swiglu.RmsBackward, norm_swiglu.SwigluForward,
                         norm_swiglu.SwigluBackward}
     # A norm launch refused at its heuristic takes twice the warps; refused at each step down, its last, kept.
-    with report.refusals():
+    with refusals.scope():
         for ba in (ops[norm_swiglu.RmsForward], ops[norm_swiglu.RmsBackward]):
             op = ba.op
             first = op.remaining(ba)
-            report.refuse_launch(op, ba, first, {"kernel"})
+            refusals.refuse_launch(op, ba, first, {"kernel"})
             assert op.remaining(ba) == dataclasses.replace(first, warps=2 * first.warps), op
             for config in norm_swiglu._relieving(first):
-                report.refuse_launch(op, ba, config, {"kernel"})
+                refusals.refuse_launch(op, ba, config, {"kernel"})
             assert not op.keeps(ba, first) and op.keeps(ba, op.remaining(ba)), op
     keys = {kind: dict(ba.autotuning_cache_key) for kind, ba in ops.items()}
     assert keys[norm_swiglu.RmsForward]["x"].shape == (16, 64)
@@ -185,7 +187,7 @@ def test_a_steps_launches_take_pins_stored_picks_and_heuristics(tmp_path):
                                    metadata={})
     # A plain norm's pick beside them: a launch with no branch, which the seam's nearest search passes over.
     [alone] = recorded(plain, _shapes(15)[0], _shapes(15)[2])
-    picks = tuning.dumps_picks(jax.devices()[0].device_kind, (
+    picks = tuning_run.dumps_picks(jax.devices()[0].device_kind, (
         *((ba, tuning.Timings({picked[type(ba.op)]: timing})) for ba in found),
         (alone, tuning.Timings({norm_swiglu.RowsConfig(16, 8): timing}))))
     flags = f"{keeping_picks()} {READ_ONLY}".strip()
@@ -219,13 +221,13 @@ def test_a_nested_keyword_call_keeps_its_span_across_unrelated_refusals():
         return span.params["call_jaxpr"]
 
     def adjusted(x):
-        return x + len(report.refused_launches())
+        return x + len(refusals.refused_launches())
 
     registry, x = owned_program(bound_span(Protected(), adjusted)), jnp.ones(3)
-    with report.refusals():
+    with refusals.scope():
         first, before = traced(), registry(x)
         assert traced() is first
-        report.refuse([("unrelated", 1, {"another"})])
+        refusals.refuse([("unrelated", 1, {"another"})])
         assert traced() is first
         assert jnp.array_equal(registry(x), before + 1)
 
@@ -246,25 +248,25 @@ def test_a_step_settles_each_distinct_launch_once():
     def norm(calls):
         return [call for call in calls if isinstance(call.op, norm_swiglu.RmsForward)]
 
-    with report.refusals(), generation.assumed("sm80"):
+    with refusals.scope(), generation.assumed("sm80"):
         one = observed(loss)
         first, = norm(one)
-        report.refuse([("unrelated", 1, {"another"})])
+        refusals.refuse([("unrelated", 1, {"another"})])
         two = observed(layers)
         # Replaying a held span reports its original keyed launch to each layer's tuner.
         left, right = norm(two)
         assert left.keyed is right.keyed is first.keyed
-        report.refuse_launch(first.op, first.arguments, first.config, {"rms_norm_forward"})
+        refusals.refuse_launch(first.op, first.arguments, first.config, {"rms_norm_forward"})
         changed, = norm(observed(loss))
         assert changed.config != first.config
     expected = signatures(one)
     assert expected and len(set(expected)) == len(expected)
     assert len(two) > len(one)
     for calls in (one, two):
-        reached = tuning.Reach(tuple(calls), ())
+        reached = tuning_run.Reach(tuple(calls), ())
         choices = signatures(reached.launches)
         assert len(choices) == len(expected) and set(choices) == set(expected)
-        _, groups = tuning._agreed_reach(reached)
+        _, groups = tuning_run._agreed_reach(reached)
         assert signatures(group[0] for group in groups) == choices
 
 
@@ -340,8 +342,8 @@ def _checkout_pick(path, op, operands, rows, warps):
                                    metadata={})
     pick = tuning.Timings({norm_swiglu.RowsConfig(rows, warps): timing})
     with patch.object(_cache, "kernel_picks_path", return_value=path):
-        tuning._store("gpu", {tuning._launch_key(launch): (tuning._described(launch), pick)})
-    read, foreign = tuning._read(path)
+        tuning_run._store("gpu", {tuning._launch_key(launch): (tuning_run._described(launch), pick)})
+    read, foreign = tuning_run._read(path)
     return [[sorted(ba.arguments), dataclasses.astuple(times.fastest_config)]
             for ba, _, times in read.values()], len(foreign)
 
@@ -377,12 +379,12 @@ print(json.dumps(_checkout_pick(sys.argv[1], versioned_op.Versioned(), 1, 2, 8))
 
 
 def test_a_launch_is_chosen_for_the_gpu_its_mesh_names():
-    """`tuning._mesh_kind` reads the context's placement through public jax, as tokamax keys its cache: under
-    a mesh of abstract A100s (`generation.gpu_mesh`) a launch is the A100's, whatever this host is."""
+    """`tuning_run._mesh_kind` reads the context's placement through public jax, as tokamax keys its cache:
+    under a mesh of abstract A100s (`generation.gpu_mesh`) a launch is the A100's, whatever this host is."""
     mesh = jax.make_mesh((1,), ("data",), axis_types=(jax.sharding.AxisType.Explicit,))
     with jax.sharding.use_abstract_mesh(generation.gpu_mesh(mesh, "sm80")):
-        assert tuning._mesh_kind(tuning.Placement.current()) == generation.gpu_target("sm80").device_kind
-    assert tuning._mesh_kind(tuning.Placement.current()) == jax.devices()[0].device_kind
+        assert tuning_run._mesh_kind(tuning.Placement.current()) == generation.gpu_target("sm80").device_kind
+    assert tuning_run._mesh_kind(tuning.Placement.current()) == jax.devices()[0].device_kind
 
 
 def _rtx_4080_placements() -> tuple[tuning.Placement, tuning.Placement]:
@@ -440,7 +442,7 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
     _Facted.REFUSED = _Facted.UNSPACED = None
     spaces, heuristics = [], set()
     for placed in _rtx_4080_placements():
-        with tuning._placed_in(placed):
+        with tuning_run._placed_in(placed):
             probe = tokamax.BoundArguments(op, norm.arguments)
             spaces.append(probe.autotuning_configs)
             heuristics.add(probe.heuristics_config)
@@ -450,9 +452,9 @@ def _facted_calls(*placements: tuning.Placement, rows: int = 15) -> list[tuning.
 
 
 def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
-    """A launch measured at its call's placement (`tuning._candidate_compiles`) reads its space and asks each
-    candidate there (`KernelOp.pinnable`), timing no config that GPU lacks or refuses, and compiles each on
-    a pool worker under that target and mesh, where they were read at the caller's context."""
+    """A launch measured at its call's placement (`tuning_run._candidate_compiles`) reads its space and asks
+    each candidate there (`KernelOp.pinnable`), timing no config that GPU lacks or refuses, and compiles each
+    on a pool worker under that target and mesh, where they were read at the caller's context."""
     catalog, own = _rtx_4080_placements()
     plain, call = _facted_calls(catalog, own)
     _Facted.asked.clear()
@@ -460,17 +462,17 @@ def test_a_launchs_candidates_are_read_taken_and_compiled_at_its_placement():
     def compiled(config):
         return threading.get_ident(), generation.assumption(), jax.sharding.get_abstract_mesh()
 
-    accepted = tuning._candidate_compiles(call.op, call.keyed, [call], compiled)
+    accepted = tuning_run._candidate_compiles(call.op, call.keyed, [call], compiled)
     ran = accepted.values()
     assert ran and set(_Facted.asked) == {76}
     assert all(thread != threading.get_ident() for thread, _, _ in ran)
     assert all((assumed, mesh) == (own.assumption, own.abstract) for _, assumed, mesh in ran)
     assert {_Facted.REFUSED, _Facted.UNSPACED}.isdisjoint(accepted)
-    allowed = tuning._candidate_compiles(plain.op, plain.keyed, [plain], compiled)
+    allowed = tuning_run._candidate_compiles(plain.op, plain.keyed, [plain], compiled)
     assert {_Facted.REFUSED, _Facted.UNSPACED} <= set(allowed)
     assert all(place[1:] == (catalog.assumption, catalog.abstract) for place in allowed.values())
-    _, [calls] = tuning._agreed_reach(tuning.Reach((plain, call, plain), ()))
-    shared = tuning._candidate_compiles(plain.op, plain.keyed, calls, compiled)
+    _, [calls] = tuning_run._agreed_reach(tuning_run.Reach((plain, call, plain), ()))
+    shared = tuning_run._candidate_compiles(plain.op, plain.keyed, calls, compiled)
     assert set(shared) == set(accepted) & set(allowed)
 
 
@@ -498,7 +500,7 @@ def test_a_launch_whose_hooks_mutable_default_changes_computes_it_as_it_is_then(
 @pytest.mark.parametrize("first", ["inside a program", "outside any"])
 def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(first):
     """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced inside a program or
-    outside any: the program making it traces it inside one wherever it is asked (`options.program_context`).
+    outside any: the program making it traces it inside one wherever it is asked (`options.launch_context`).
     A compile gate's certification lowers each launch in a program of its own and the gate traces the call
     in a plain jit; each launch was traced for both (row 17083: 86 traces of a GEMM gate's 45 cases)."""
     traced = []
@@ -515,6 +517,26 @@ def test_a_launchs_held_trace_is_taken_alike_inside_a_program_and_outside_any(fi
     inside, outside = (lambda: options.owned_program(call).trace(x)), (lambda: jax.jit(call).trace(x))
     for trace in (inside, outside) if first == "inside a program" else (outside, inside):
         assert jnp.array_equal(trace().lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
+    assert traced == [2.0]
+
+
+def test_a_launchs_held_trace_is_taken_alike_in_a_scanned_runs_layer_and_outside_it():
+    """A launch's held trace (`tuning.lowered_once`) is one whether its call is traced in a decoder's scanned
+    run (`sharding.scanned_run`, which places its layers' parameters) or outside it: no launch's trace reads
+    where parameters are stored (`sharding.STORING`, which `options.launch_context` leaves out). A frontier
+    step's launches were each traced outside its scanned run and again in it."""
+    traced = []
+
+    @tuning.lowered_once(("scale",))
+    def launch(x, *, scale):
+        traced.append(scale)
+        return x * scale
+
+    x = jax.ShapeDtypeStruct((4,), jnp.float32)
+    for scanned in (False, True):
+        with sharding.scanned_run(("layers",), 0, 1) if scanned else contextlib.nullcontext():
+            jitted = jax.jit(lambda x: launch(x, scale=2.0))
+            assert jnp.array_equal(jitted.trace(x).lower().compile()(jnp.arange(4.0)), 2 * jnp.arange(4.0))
     assert traced == [2.0]
 
 
@@ -593,7 +615,7 @@ def _derivation_call():
     from attention_matrix import _backward_op
     from kernel_matrix import covered
 
-    from dew.nn.kernels.templates import base, report
+    from dew.nn.kernels.templates import base
 
     contexts = base.derivation_contexts()
     for _, case in covered("attention"):
@@ -601,14 +623,14 @@ def _derivation_call():
             op, ba, target = _backward_op(case)
             derive = type(op).derived.__wrapped__
             if derive(op, ba, target) is not None:
-                return op, ba, target, report.derivation_inputs(op, ba, target), contexts, derive
+                return op, ba, target, refusals.derivation_inputs(op, ba, target), contexts, derive
     raise AssertionError("no declared attention cell's backward derives a config")
 
 
 def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_path, monkeypatch):
     """Only facts named by a key and unchanged during derivation can survive a restart, beside another
     launch's refusals read as none, read again at the restart."""
-    from dew.nn.kernels.templates import base, report
+    from dew.nn.kernels.templates import base
     from dew.nn.precision import WIDE_CPU_ARITHMETIC, wide_cpu_arithmetic
 
     op, ba, target, inputs, contexts, derive = _derivation_call()
@@ -632,12 +654,12 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
     # other fact its key does not state keeps it from the store.
     calls.clear()
     for _ in range(2):
-        kept("besides", observe=lambda: report.refusals_of("another launch"))
-        kept("unkeyed", observe=report.refusal_snapshot)
+        kept("besides", observe=lambda: refusals.refusals_of("another launch"))
+        kept("unkeyed", observe=refusals.refusal_snapshot)
     assert len(calls) == 3
-    with report.refusals():
-        report.refuse([("another launch", "a config", frozenset({"kernel"}))])
-        kept("besides", observe=lambda: report.refusals_of("another launch"))
+    with refusals.scope():
+        refusals.refuse([("another launch", "a config", frozenset({"kernel"}))])
+        kept("besides", observe=lambda: refusals.refusals_of("another launch"))
     assert len(calls) == 4
     calls.clear()
     for setting in ("1", "1", "0"):
@@ -646,9 +668,9 @@ def test_a_launchs_derived_config_is_kept_by_what_its_key_states_it_read(tmp_pat
     assert calls == [True, False]
 
     common = derive(op, ba, target)
-    with report.refusals():
-        stepped = kept("moved", observe=lambda: report.refuse([(inputs[0], common, frozenset({"kernel"}))]))
-    with report.refusals():
+    with refusals.scope():
+        stepped = kept("moved", observe=lambda: refusals.refuse([(inputs[0], common, frozenset({"kernel"}))]))
+    with refusals.scope():
         assert kept("moved") == common != stepped
 
 
@@ -754,4 +776,4 @@ def test_a_candidate_whose_block_no_multiprocessor_launches_is_named_before_it_r
             assembled.Binary("many", None, 32, 0, "triton", threads=2048),
             assembled.Binary("fits", None, 128, 0, "triton", threads=512),
             assembled.Binary("unstated", None, 255, 0, "triton")]
-    assert tuning.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]
+    assert tuning_run.past_block(made, generation.gpu_target("sm90").multiprocessor) == ["wide", "many"]

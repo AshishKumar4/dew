@@ -32,7 +32,6 @@ from dew.distributed.batches import PREFETCH_DEPTH, batch_shardings, prefetched_
 from dew.distributed.placement import Placement, Validation, allocation, device_bytes, placed_shapes
 from dew.held_updates import holds_back
 from dew.nn.backbones.looping import planned_gathering
-from dew.nn.kernels import tuning
 from dew.nn.kernels.generation import Route, assumed, gpu_mesh
 from dew.nn.kernels.options import (
     compiler_options,
@@ -634,7 +633,9 @@ def _candidate[LossT, EffectsT](stepping: Stepping[LossT, EffectsT], state: Trai
     tuned = settings.tune_kernels and platforms is None
     traced = None
     if tuned:
-        lowered, kernels = tuning.tune(lower, measure=True), lower.report()
+        from dew.nn.kernels import tuning_run
+
+        lowered, kernels = tuning_run.tune(lower, measure=True), lower.report()
     else:
         # The tuner is off: each launch takes its derived config, nothing settled or read.
         made, found = routed(lambda: noted(lambda: kept_trace(*apart(prepared), given, part)))

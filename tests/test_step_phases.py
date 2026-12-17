@@ -691,20 +691,26 @@ SAVED_BY_MAIN = Path(__file__).with_name("fixtures") / "positions" / "main-0c8cf
 read while its layout or its held shuffle holds counts."""
 
 
-@pytest.mark.parametrize("saved", ["step_phases", "step_phases_later", "bounded_mixture_strided",
-                                   "bounded_mixture_held"])
-def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(saved):
+@pytest.mark.parametrize(("main", "saved"), [
+    ("0c8cf2384", "step_phases"), ("0c8cf2384", "step_phases_later"),
+    ("0c8cf2384", "bounded_mixture_strided"), ("0c8cf2384", "bounded_mixture_held"),
+    ("cdc45f8f9", "conditioned_phases"), ("cdc45f8f9", "conditioned_mixture")])
+def test_a_position_main_saved_under_plan_14_resumes_as_it_was_read(main, saved):
     """A position main saved under plan 14, which described its order's stages in place, of phases on their
     own streams, in the first or past it (its finished phase named by its plan's identity, which held 14's
     version, `saved_identity`), or of a bounded mixture read while its layout or its held shuffle holds
-    counts, resumes, and reads what a read of the same chain stopped where it stopped reads after it."""
+    counts, resumes, and reads what a read of the same chain stopped where it stopped reads after it. Saved
+    at cdc45f8f9, before the condition encoders moved to dew.interop (row 5996), a phased read past its
+    first phase, its finished phase named by its parts' digests, and a mix keeping the member that holds
+    the step by its digest each hash the encoder's earlier path among the step's tokenizers, which this Dew
+    reads as that path and resumes (row 17385: a tokenizer's digest read its path as written)."""
     from resumed_support import resumed_as_read
     from saved_positions_support import SAVED
 
     loader, steps = SAVED[saved]
     # The rest of each read, the stopped one's and the restored one's, batch by batch, eight steps on.
-    stopped, restored = resumed_as_read(loader, steps, (SAVED_BY_MAIN / f"{saved}.position").read_bytes(),
-                                        _ids, 8)
+    position = (SAVED_BY_MAIN.with_name(f"main-{main}") / f"{saved}.position").read_bytes()
+    stopped, restored = resumed_as_read(loader, steps, position, _ids, 8)
     assert restored == stopped and stopped
 
 
@@ -1066,7 +1072,8 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
     their ends, no restart's shift. Saved after any step, a read resumes there exactly, the phase of each
     step its own, and saved again once restored, before a read, it is the same place (not that of the
     batch start a resume reopens its phase at). A restart at a step (the relaxed contract, `restarted`)
-    reads the phase the run stands in again from its start, at the ramp's own steps. A run whose first
+    reads the phase the run stands in again from its start, at the ramp's own steps, the phases after it
+    continuing past what it read after the restart; at a phase's end, it stands in the next. A run whose first
     phase ends before a saved position refuses it, and restarts there in its second phase; a ramp over
     phases of other batches is refused. An epoch of the first phase's corpus takes the ramp's steps: eight
     records two a step, then four a step (the review of 415455000f, F7: it took the phases' batch's)."""
@@ -1096,8 +1103,14 @@ def test_phases_under_a_ramp_end_after_the_ramps_steps(case, until, expected, sh
                                                                  for rows, phase in expected[steps:]]
         reread = [row for rows, phase in again if phase == finished for row in rows]
         assert reread == [row for rows, phase in expected if phase == finished for row in rows][:len(reread)]
+        # The phases after it continue past the rows it read after the restart, not past those it read
+        # before (row 17112): the corpus's rows, numbered in its order, as many back; at its end, as they
+        # were.
+        before = [row for rows, phase in expected[:steps] if phase == finished for row in rows]
+        moved = len(before) if reread else 0
         assert ([step for step in again if step[1] != finished]
-                == [step for step in expected[steps:] if step[1] != finished])
+                == [([row - moved for row in rows], phase) for rows, phase in expected[steps:]
+                    if phase != finished])
     if shortened is not None:
         # Its first phase a step shorter: the position after that phase's last step stands past its end.
         shorter = ramped_phases(case, until - 1).train
@@ -1221,8 +1234,8 @@ def test_a_later_phase_of_its_own_fields_fits_compiles_ahead_and_resumes_through
             super().set_state(state)
 
     def readers(share):
-        return Observed([(lambda _: data.phases[0].train(share), 16),
-                         (lambda _: data.phases[1].train(share), None)], READ.stop_seconds,
+        return Observed([(lambda *_: data.phases[0].train(share), 16),
+                         (lambda *_: data.phases[1].train(share), None)], READ.stop_seconds,
                         batches=(8, 8), steps=(2, None))
 
     run("resumed").fit(dataclasses.replace(data, train=readers), steps=4, checkpoint_every=None,

@@ -1963,13 +1963,13 @@ def concat(datasets: Sequence[Dataset]) -> Pipeline:
 
 def _token_places(batch: Batch) -> tuple[int, int]:
     """The places a batch's token rows under "text" hold, and those of them that pad a row, as a
-    model reads them (`dew.batch.real_slots`): segment 0 of a packed row and the places its
+    model reads them (`dew.layout.real_slots`): segment 0 of a packed row and the places its
     validity marks invalid, in its `text_coordinates` or in stored `text_segment_ids` and
     `text_attention_mask`; none where it holds no token ids."""
     tokens = batch.get("text")
     if not isinstance(tokens, np.ndarray) or tokens.dtype.kind not in "iu":
         return 0, 0
-    from dew.batch import real_slots, token_fields
+    from dew.layout import real_slots, token_fields
 
     real = real_slots(token_fields(batch, "text"), tokens.shape, xp=np)
     return int(tokens.size), int(tokens.size - np.count_nonzero(real))

@@ -9,6 +9,10 @@ from grain.python import IterDataset, MapDataset, MultiprocessingOptions, ReadOp
 T = TypeVar("T")
 
 
+def get_element_spec(ds: MapDataset[Any] | IterDataset[Any]) -> Any:
+    """The spec of the elements `ds` gives, a tree of their shapes and dtypes (its `_element_spec`)."""
+
+
 class FirstFitPackIterDataset(IterDataset[T], Generic[T]):
     """Whole records packed first-fit into fixed windows, in packing order."""
 

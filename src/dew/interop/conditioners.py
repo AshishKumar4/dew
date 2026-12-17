@@ -19,8 +19,9 @@ import jax.numpy as jnp
 import numpy as np
 from flax import linen as nn
 
-from dew.batch import Variables, coordinates
+from dew.batch import Variables
 from dew.inputs.condition import ConditionEncoder
+from dew.layout import coordinates
 from dew.nn.flops import ConditionWork, counted_flops, projection_flops
 from dew.nn.inputs import DenoisingCondition
 from dew.nn.precision import accumulated

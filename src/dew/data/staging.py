@@ -1,9 +1,11 @@
 """The stages a run reads its batches in: a batch ramp's (`Ramp`), growing its batch over the run's first
 records, and a read of phases' on the step clock (`PhaseStaging`), each where an update begins; and the
-steps a count of records takes through them (`steps_through`, `records_through`)."""
+steps a count of records takes through them (`steps_through`, `records_through`), and the stages a read
+opened partway through a run steps by (`stages_from`)."""
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import itertools
 from collections.abc import Sequence
@@ -225,3 +227,15 @@ def records_through(stages: Sequence[Stage], steps: int) -> int:
             return stage.records + steps * stage.batch
         steps -= held
     return stages[-1].records + steps * stages[-1].batch
+
+
+def stages_from(stages: Sequence[Stage], records: int) -> tuple[Stage, ...]:
+    """`stages` (a ramp's, from the run's first record) as a read the run opens at its record `records` steps
+    by them, in that read's own records: the stage holding `records` from the read's first, each later one
+    where it begins past it. `records` ends a step of them (a phase's start, a restart's), so the read's
+    steps are the run's."""
+    if not stages:
+        return ()
+    held = bisect.bisect_right([stage.records for stage in stages], records) - 1
+    return (Stage(stages[held].batch, 0),
+            *(Stage(stage.batch, stage.records - records) for stage in stages[held + 1:]))
