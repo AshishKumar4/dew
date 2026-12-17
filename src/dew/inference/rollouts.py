@@ -24,6 +24,7 @@ likelihood, which only the trainer's rescoring has.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -196,8 +197,13 @@ class Draw:
     each sampled id, the token ids the sampler's top-k/top-p filters kept
     (vLLM's `sampling_mask`). With a support, the behavior log-probability
     is the filtered one, and the trainer renormalizes over the same support.
-    None means no filter. Ids, likelihoods and records that do not match the
-    sampled ids one to one, or are not finite, raise ValueError.
+    None means no filter. `head_ids` and `head_log_probs` hold, for each
+    sampled id, the likeliest ids of the distribution that drew it and their
+    log-probabilities, as many for every id (`Sampling.head`), -1 and -inf
+    past the ids it gave mass, which score centering reads
+    (`dew.rl.surrogate.score_centering_terms`); None where the engine records
+    none. Ids, likelihoods and records that do not match the sampled ids one
+    to one, or are not finite, raise ValueError.
     """
 
     prompt: tuple[int, ...]
@@ -208,6 +214,8 @@ class Draw:
     raw_log_probs: tuple[float, ...] | None = None
     routed_experts: Routing | None = field(default=None, compare=False)
     support: tuple[tuple[int, ...], ...] | None = None
+    head_ids: tuple[tuple[int, ...], ...] | None = None
+    head_log_probs: tuple[tuple[float, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "prompt", _token_ids("a draw's prompt", self.prompt))
@@ -235,6 +243,23 @@ class Draw:
             for kept, token in zip(self.support, self.tokens, strict=True):
                 if token not in kept:
                     raise ValueError(f"sampled id {token} lies outside its recorded support")
+        if (self.head_ids is None) != (self.head_log_probs is None):
+            raise ValueError("a draw's head holds its ids and their log-probabilities together")
+        if self.head_ids is not None and self.head_log_probs is not None:
+            object.__setattr__(self, "head_ids", tuple(map(tuple, self.head_ids)))
+            object.__setattr__(self, "head_log_probs",
+                               tuple(tuple(map(float, each)) for each in self.head_log_probs))
+            sizes = {len(each) for each in (*self.head_ids, *self.head_log_probs)}
+            if len(self.head_ids) != count or len(self.head_log_probs) != count or len(sizes) > 1:
+                raise ValueError("a draw's head holds as many ids and log-probabilities for every sampled id")
+            for ids, logs in zip(self.head_ids, self.head_log_probs, strict=True):
+                for token, value in zip(ids, logs, strict=True):
+                    held = token != -1
+                    if held and (token_id(token, where="a draw's head") < 0 or not value <= 0.0):
+                        raise ValueError(f"a head's id {token} holds log-probability {value}, a finite "
+                                         "value at most zero")
+                    if not held and value != -math.inf:
+                        raise ValueError("a head's id of no mass (-1) holds log-probability -inf")
 
     @property
     def terminated(self) -> bool:
@@ -249,10 +274,14 @@ class Draw:
         ids past the row's padded prompt (`Generation.prompt_width`), each one's behavior and raw
         likelihood, and `stop` where a criterion ended it, else `length`, under policy `version`."""
         count, width = int(generation.lengths[row]), generation.prompt_width
+        heads = ({} if generation.head_ids is None or generation.head_log_probs is None else {
+            "head_ids": tuple(tuple(int(token) for token in ids) for ids in generation.head_ids[row, :count]),
+            "head_log_probs": tuple(tuple(float(value) for value in logs)
+                                    for logs in generation.head_log_probs[row, :count])})
         return cls(tuple(prompt), tuple(int(token) for token in generation.tokens[row, width:width + count]),
                    tuple(float(value) for value in generation.behavior_log_probs[row, :count]),
                    "stop" if bool(generation.terminated[row]) else "length", version,
-                   tuple(float(value) for value in generation.raw_log_probs[row, :count]))
+                   tuple(float(value) for value in generation.raw_log_probs[row, :count]), **heads)
 
     def checked(self, sampling: Sampling) -> Draw:
         """Admit a nonempty sampled action ending as `sampling` ends one (`check_ending`).
@@ -829,6 +858,10 @@ class _RequestServer:
             raise ValueError("a rollout samples; greedy decoding gives every group member the same draw")
         if type(workers) is not int or workers < 1:
             raise ValueError("workers must be a positive number of concurrent requests")
+        if sampling.head:
+            raise ValueError(f"Sampling(head={sampling.head}) records each draw's likeliest ids with their "
+                             "filtered log-probabilities, which no remote engine's route returns for its own "
+                             "sampler; serve the rollouts natively (NativeRolloutServer)")
         self._sampling = sampling
         self._weights = weights
         self._version = version
