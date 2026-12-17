@@ -60,9 +60,10 @@ from flax import linen as nn, struct
 from .dense import watched_or_owned
 from .derivatives import Realization, Statement, bind
 from .flops import projection_flops
+from .kernels.mixed_sources import mixed_sources
 from .norms import residual_rmsnorm
-from .precision import at_least_fp32, computed_einsum, rms_statistics
-from .sharding import constrained, declared
+from .precision import at_least_fp32, computed_einsum
+from .sharding import constrained, declared, residual_axes
 
 
 @dataclasses.dataclass(frozen=True)
@@ -256,8 +257,10 @@ class ReadTables(NamedTuple):
 class DepthAttention(nn.Module):
     """Mix `[B, S, n, D]` sources into `[B, S, D]` by one learned pseudo-query.
 
-    Both contractions run in the sources' compute dtype under the run's
-    precision (`depth_read`), their softmax and the keys' statistics in fp32.
+    Its scores and its mixture take float32 whatever the run's precision,
+    in one pass over the sources on a GPU (`kernels.mixed_sources`): a bf16
+    run's are float32's, no longer its Tensor Cores' bf16 products, and an
+    `ACCURATE` run's are as they were.
     With `normalize_values` the mixture sums the sources as their keys read
     them, each at unit RMS, rather than as they are (Inkling 2 Mini's
     `attn_res_normalize_values`). Its parameters are declared in `setup`, so
@@ -671,29 +674,30 @@ def shifted_input(state, departure) -> AppliedShift:
 def depth_attended(values: jax.Array, scale: jax.Array, kernel: jax.Array, *, norm_eps: float,
                    normalize_values: bool, scaled: bool = False) -> jax.Array:
     """`DepthAttention`'s mixture of `values` `[B, S, n, D]` by its query's `scale` `[D]` and `kernel`
-    `[D, 1]`, in `values`' dtype (`depth_read`'s of one query)."""
-    query = scale.astype(at_least_fp32(values.dtype)) * kernel[:, 0].astype(at_least_fp32(values.dtype))
-    return depth_read(values, query[:, None], norm_eps=norm_eps, normalize_values=normalize_values,
-                      scaled=scaled)[:, :, 0]
+    `[D, 1]`, in `values`' dtype: the softmax over the sources of their keys' scores (each source at unit
+    RMS against the query, over the root of the width where `scaled`), the sources (their keys where
+    `normalize_values`) summed by it, every value in at least float32 (`kernels.mixed_sources`' softmax
+    read, one pass over the sources on a GPU)."""
+    wide = at_least_fp32(values.dtype)
+    query = scale.astype(wide) * kernel[:, 0].astype(wide)
+    return mixed_sources(values, jnp.ones((1,), wide), query[None], kind="softmax", norm_eps=norm_eps,
+                         scaled=scaled, normalize_values=normalize_values,
+                         axes=residual_axes(values)).astype(values.dtype)
 
 
 def depth_rectified(values: jax.Array, scale: jax.Array, kernel: jax.Array, bias: jax.Array, *,
                     norm_eps: float, normalize_values: bool, scaled: bool = False) -> jax.Array:
     """A rectified site's read of `values` `[B, S, n, D]` (DCA's GRN-v3, Fig. 3): each source's keys at
-    unit RMS scored against the query `scale * kernel` `[D]` (the contraction `computed_einsum`'s, in the
-    sources' compute dtype under the run's precision, over the root of the width where `scaled`), each
-    source weighed feature by feature by the rectified sum of its score and its row of `bias` `[n, D]`, in
-    at least fp32, and the weighted sources (their keys where `normalize_values`) summed, in `values`'
-    dtype. A zero kernel with a unit bias sums the sources as they are."""
+    unit RMS scored against the query `scale * kernel` `[D]` (over the root of the width where `scaled`),
+    each source weighed feature by feature by the rectified sum of its score and its row of `bias` `[n, D]`,
+    and the weighted sources (their keys where `normalize_values`) summed, every value in at least float32
+    (`kernels.mixed_sources`' rectified read, one pass over the sources on a GPU), in `values`' dtype. A
+    zero kernel with a unit bias sums the sources as they are."""
     wide = at_least_fp32(values.dtype)
     query = scale.astype(wide) * kernel[:, 0].astype(wide)
-    keys = residual_rmsnorm(values, norm_eps)
-    scores = computed_einsum('bsnd,dq->bsnq', keys, query[:, None], dtype=values.dtype)[..., 0].astype(wide)
-    if scaled:
-        scores = scores * jnp.asarray(keys.shape[-1] ** -0.5, wide)
-    weights = jax.nn.relu(scores[..., None] + bias.astype(wide))
-    summed = (keys if normalize_values else values).astype(wide)
-    return jnp.sum(summed * weights, axis=2).astype(values.dtype)
+    return mixed_sources(values, jnp.ones((1,), wide), query[None], kind="rectified", bias=bias,
+                         norm_eps=norm_eps, scaled=scaled, normalize_values=normalize_values,
+                         axes=residual_axes(values)).astype(values.dtype)
 
 
 def depth_read(values: jax.Array, queries: jax.Array, *, norm_eps: float,
@@ -739,39 +743,6 @@ def _read(read, values, parameters, **options):
     return read(values, *parameters, **options)
 
 
-def source_scores(values, at, tables: ReadTables, *, norm_eps: float, scaled: bool,
-                  valid: jax.Array | None = None) -> jax.Array:
-    """A loop read's score of each of its sources `values` `[..., n]`, in at least float32: its content query
-    `q` against the source's normalized rows, over the root of the width where `scaled`, plus, where the read
-    holds identity queries, its identity query against the loop's key of the source,
-
-        score_s = q · RMSNorm(v_s) (/ √D) + q_loop · k_s,
-
-    each query its `tables`' rows weighed by `at` (one-hot by pass, hat weights by time); a source `valid`
-    zeroes, where given, scores minus infinity (no term of a softmax over them)."""
-    from .pass_rules import over_streams
-
-    wide = at_least_fp32(values[0].dtype)
-    at = over_streams(at, values[0].ndim).astype(wide)
-    query = jnp.einsum('...r,rd->...d', at, tables.queries.astype(wide))
-
-    def score(value):
-        # The source's normalized rows' dot with the query, its inverse RMS factored out of the sum: no
-        # normalized copy of the source is formed.
-        rows = value.astype(wide)
-        return jnp.sum(rows * query, axis=-1) * rms_statistics(rows, norm_eps)[1][..., 0]
-
-    scores = jnp.stack([score(value) for value in values], axis=-1)
-    if scaled:
-        scores = scores * jnp.asarray(tables.queries.shape[-1] ** -0.5, wide)
-    if tables.identities is not None:
-        assert tables.keys is not None  # an identity query reads the loop's keys (`read_parameters`)
-        # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
-        known = jnp.einsum('rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
-        scores = scores + jnp.einsum('...r,rn->...n', at, known)
-    return scores if valid is None else jnp.where(valid > 0, scores, -jnp.inf)
-
-
 def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: float, scaled: bool = True,
                        valid: jax.Array | None = None) -> jax.Array:
     """An anchored site's departure (`DepthAttention.anchored`) from the stream that gives each of its sources
@@ -780,9 +751,12 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
 
         D = Σ_s ((ω_s + β_s) alpha_s - ω_s) v_s,    alpha = n softmax_s(score_s),
 
-    `score` each source's (`source_scores`: its content query's score over the root of the width where
-    `scaled`, and its identity query's score of the loop's key of the source where the read holds one), `β`
-    the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. The softmax is taken over exactly its `n`
+    `score_s = q · RMSNorm(v_s) (/ √D) + q_loop · k_s` each source's: its content query `q` against its
+    normalized rows, over the root of the width where `scaled`, and where the read holds identity queries,
+    its identity query against the loop's key of the source (each query its `tables`' rows weighed by `at`);
+    `β` the `tables`' bias `[rows, n, D]` weighed by `at` `[..., rows]`. Every value is float32's (or wider
+    sources'), its scores and shares, the departure and the stream the adapters read all one pass over the
+    sources on a GPU (`kernels.mixed_sources`). The softmax is taken over exactly its `n`
     sources, as each one's exponent over their mean (one at equal scores, exactly, where `n` times a softmax
     would round), less their stopped maximum. At a zero query, identity query and bias every share is one and
     the departure exactly zero. A read of no bias is a mixture (`ResidualReads.anchored` False, LoopRes's):
@@ -793,33 +767,24 @@ def anchored_departure(values, starts, at, tables: ReadTables, *, norm_eps: floa
     over the ones it reads."""
     from .pass_rules import over_streams
 
+    values = tuple(values)
     wide = at_least_fp32(values[0].dtype)
-    scores = source_scores(values, at, tables, norm_eps=norm_eps, scaled=scaled, valid=valid)
-    at = over_streams(at, values[0].ndim).astype(wide)
-    shares = jnp.exp(scores - jax.lax.stop_gradient(jnp.max(scores, axis=-1, keepdims=True)))
-    if tables.bias is None:
-        shares = shares / jnp.sum(shares, axis=-1, keepdims=True)
-    elif valid is None:
-        shares = shares / jnp.mean(shares, axis=-1, keepdims=True)
-    else:
-        read = jnp.sum(valid.astype(wide))
-        shares = shares / (jnp.sum(shares, axis=-1, keepdims=True) / read)
+    # Each row's identity query against each source's key, `[rows, n]`, the token's rows weighing them.
+    known = None if tables.identities is None else jnp.einsum(
+        'rd,nd->rn', tables.identities.astype(wide), tables.keys.astype(wide))
     adapted = tables.adapter_a is not None and tables.adapter_b is not None
-    departed = jnp.zeros(values[0].shape, wide)
-    # The stream the starts weigh, which the adapters read, summed in the same pass over the sources.
-    stream = jnp.zeros(values[0].shape, wide) if adapted else None
-    for index, (value, start) in enumerate(zip(values, starts, strict=True)):
-        share, held, start = shares[..., index, None], value.astype(wide), jnp.asarray(start, wide)
-        if tables.bias is not None:
-            share = share * (start + jnp.einsum('...r,rd->...d', at, tables.bias[:, index].astype(wide)))
-        departed = departed + (share - start) * held
-        stream = None if stream is None else stream + start * held
-    if stream is not None:
-        # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
-        # cross terms between neighbouring rows. Each product the sources' compute dtype's
-        # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
-        compute = values[0].dtype
-        low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
-                              dtype=compute)
-        departed += computed_einsum('...rk,rkd->...d', low * at[..., None], tables.adapter_b, dtype=compute)
-    return departed
+    read = mixed_sources(values, at, tables.queries, kind="mixture" if tables.bias is None else "anchored",
+                         starts=starts, bias=tables.bias, known=known, valid=valid, norm_eps=norm_eps,
+                         scaled=scaled, stream=adapted, axes=residual_axes(values[0]))
+    if not adapted:
+        return read
+    # The stream the starts weigh, which the adapters read, summed in the read's pass over the sources.
+    departed, stream = read
+    # Interpolate the low-rank maps' results. Multiplying interpolated factors instead would introduce
+    # cross terms between neighbouring rows. Each product the sources' compute dtype's
+    # (`computed_einsum`: a bf16 run's Tensor Cores), summed in float32.
+    compute, weights = values[0].dtype, over_streams(at, values[0].ndim).astype(wide)
+    low = computed_einsum('...d,rdk->...rk', residual_rmsnorm(stream, norm_eps), tables.adapter_a,
+                          dtype=compute)
+    return departed + computed_einsum('...rk,rkd->...d', low * weights[..., None], tables.adapter_b,
+                                      dtype=compute)

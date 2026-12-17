@@ -536,7 +536,7 @@ class ResidualReads:
     identity_keys: bool = dataclasses.field(default=False, repr=False, metadata={ADDED: True})
     """Whether each source holds a learned key of where it lies among the loop's blocks and passes (the loop's
     `loop_keys`, one a source slot, `source_slots`), which each read's identity query, drawn at zero, scores
-    beside its content (`attention_residuals.source_scores`)."""
+    beside its content (`attention_residuals.anchored_departure`'s scores)."""
     scaled: bool = dataclasses.field(default=True, repr=False, metadata={ADDED: True})
     """Whether a read's content score is over the root of the width; unscaled, a unit-RMS source's score is
     its query's dot with it, as a softmax over normalized sources reads it."""
