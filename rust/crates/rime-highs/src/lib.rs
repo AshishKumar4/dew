@@ -3,23 +3,27 @@
 //! Architecture & trust boundary:
 //! - Isolated in a leaf crate depended on only by `rime-py` (and native compiler frontends),
 //!   keeping `rime-algebra` `#![forbid(unsafe_code)]`, Python-free, and C++-free.
-//! - Links pinned `highs-sys` built statically (`BUILD_SHARED_EXTRAS_LIB=OFF`, no `hipo`/BLAS).
+//! - Builds pinned MIT-licensed HiGHS statically via `build.rs` (`BUILD_SHARED_EXTRAS_LIB=OFF`,
+//!   static stubs, zero `dlopen`, zero `hipo`/BLAS, zero host `libclang` dependency) and verifies
+//!   all C API constants and function prototypes against `highs_c_api.h` at compile time.
 //! - Explicitly inside the process-memory TCB; `rime-algebra` treats every returned
 //!   `MilpProposal` as an untrusted primal/dual witness and verifies primal feasibility and
 //!   exact canonical cost before acceptance.
 
+mod ffi;
+
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 
-use highs_sys::{
+use ffi::{
     Highs_create, Highs_destroy, Highs_getBoolOptionValue, Highs_getDoubleInfoValue,
-    Highs_getDoubleOptionValue, Highs_getIntOptionValue, Highs_getModelStatus,
-    Highs_getOptionType, Highs_getSolution, Highs_getStringOptionValue, Highs_passMip, Highs_run,
+    Highs_getDoubleOptionValue, Highs_getIntOptionValue, Highs_getModelStatus, Highs_getOptionType,
+    Highs_getSolution, Highs_getStringOptionValue, Highs_passMip, Highs_run,
     Highs_setBoolOptionValue, Highs_setDoubleOptionValue, Highs_setIntOptionValue,
     Highs_setStringOptionValue, Highs_versionMajor, Highs_versionMinor, Highs_versionPatch,
-    kHighsMatrixFormatRowwise, kHighsModelStatusInfeasible, kHighsModelStatusOptimal,
-    kHighsObjSenseMinimize, kHighsOptionTypeBool, kHighsOptionTypeDouble, kHighsOptionTypeInt,
-    kHighsOptionTypeString, kHighsStatusError, kHighsStatusOk, kHighsStatusWarning,
-    kHighsVarTypeContinuous, kHighsVarTypeInteger,
+    K_HIGHS_MATRIX_FORMAT_ROWWISE, K_HIGHS_MODEL_STATUS_INFEASIBLE, K_HIGHS_MODEL_STATUS_OPTIMAL,
+    K_HIGHS_OBJ_SENSE_MINIMIZE, K_HIGHS_OPTION_TYPE_BOOL, K_HIGHS_OPTION_TYPE_DOUBLE,
+    K_HIGHS_OPTION_TYPE_INT, K_HIGHS_OPTION_TYPE_STRING, K_HIGHS_STATUS_ERROR, K_HIGHS_STATUS_OK,
+    K_HIGHS_STATUS_WARNING, K_HIGHS_VAR_TYPE_CONTINUOUS, K_HIGHS_VAR_TYPE_INTEGER,
 };
 use rime_algebra::milp::{
     MilpError, MilpOptionValue, MilpOracle, MilpProblem, MilpProposal, MilpSolverIdentity,
@@ -60,7 +64,7 @@ impl HighsHandle {
     }
 
     fn status_ok(code: c_int) -> bool {
-        code == kHighsStatusOk || code == kHighsStatusWarning
+        code == K_HIGHS_STATUS_OK || code == K_HIGHS_STATUS_WARNING
     }
 
     fn set_option(&mut self, name: &str, value: &MilpOptionValue) -> Result<(), MilpError> {
@@ -79,7 +83,7 @@ impl HighsHandle {
         };
         let cname = CString::new(canonical_name).map_err(|_| MilpError::InvalidOption {
             name: name.to_owned(),
-            code: kHighsStatusError,
+            code: K_HIGHS_STATUS_ERROR,
         })?;
         // SAFETY: `self.ptr` is a live `HighsHandle`; `cname` is a valid NUL-terminated string.
         let code = match canonical_val {
@@ -91,13 +95,13 @@ impl HighsHandle {
                 let type_rc = unsafe {
                     Highs_getOptionType(self.ptr, cname.as_ptr(), &mut opt_type as *mut c_int)
                 };
-                if Self::status_ok(type_rc) && opt_type == kHighsOptionTypeDouble {
+                if Self::status_ok(type_rc) && opt_type == K_HIGHS_OPTION_TYPE_DOUBLE {
                     unsafe { Highs_setDoubleOptionValue(self.ptr, cname.as_ptr(), i as c_double) }
                 } else {
                     let Ok(v) = c_int::try_from(i) else {
                         return Err(MilpError::InvalidOption {
                             name: name.to_owned(),
-                            code: kHighsStatusError,
+                            code: K_HIGHS_STATUS_ERROR,
                         });
                     };
                     unsafe { Highs_setIntOptionValue(self.ptr, cname.as_ptr(), v) }
@@ -110,11 +114,11 @@ impl HighsHandle {
                 let type_rc = unsafe {
                     Highs_getOptionType(self.ptr, cname.as_ptr(), &mut opt_type as *mut c_int)
                 };
-                if Self::status_ok(type_rc) && opt_type == kHighsOptionTypeInt {
+                if Self::status_ok(type_rc) && opt_type == K_HIGHS_OPTION_TYPE_INT {
                     if !f.is_finite() || f.fract() != 0.0 || f < (c_int::MIN as f64) || f > (c_int::MAX as f64) {
                         return Err(MilpError::InvalidOption {
                             name: name.to_owned(),
-                            code: kHighsStatusError,
+                            code: K_HIGHS_STATUS_ERROR,
                         });
                     }
                     unsafe { Highs_setIntOptionValue(self.ptr, cname.as_ptr(), f as c_int) }
@@ -125,7 +129,7 @@ impl HighsHandle {
             MilpOptionValue::Str(s) => {
                 let cval = CString::new(s).map_err(|_| MilpError::InvalidOption {
                     name: name.to_owned(),
-                    code: kHighsStatusError,
+                    code: K_HIGHS_STATUS_ERROR,
                 })?;
                 unsafe { Highs_setStringOptionValue(self.ptr, cname.as_ptr(), cval.as_ptr()) }
             }
@@ -142,7 +146,7 @@ impl HighsHandle {
     fn read_option(&self, name: &str) -> Result<MilpOptionValue, MilpError> {
         let cname = CString::new(name).map_err(|_| MilpError::InvalidOption {
             name: name.to_owned(),
-            code: kHighsStatusError,
+            code: K_HIGHS_STATUS_ERROR,
         })?;
         let mut opt_type: c_int = -1;
         // SAFETY: `self.ptr` is valid; `cname` is NUL-terminated; `opt_type` is valid writable storage.
@@ -156,7 +160,7 @@ impl HighsHandle {
             });
         }
         match opt_type {
-            t if t == kHighsOptionTypeBool => {
+            t if t == K_HIGHS_OPTION_TYPE_BOOL => {
                 let mut v: c_int = 0;
                 let grc = unsafe {
                     Highs_getBoolOptionValue(self.ptr, cname.as_ptr(), &mut v as *mut c_int)
@@ -169,7 +173,7 @@ impl HighsHandle {
                 }
                 Ok(MilpOptionValue::Bool(v != 0))
             }
-            t if t == kHighsOptionTypeInt => {
+            t if t == K_HIGHS_OPTION_TYPE_INT => {
                 let mut v: c_int = 0;
                 let grc = unsafe {
                     Highs_getIntOptionValue(self.ptr, cname.as_ptr(), &mut v as *mut c_int)
@@ -182,7 +186,7 @@ impl HighsHandle {
                 }
                 Ok(MilpOptionValue::Int(i64::from(v)))
             }
-            t if t == kHighsOptionTypeDouble => {
+            t if t == K_HIGHS_OPTION_TYPE_DOUBLE => {
                 let mut v: c_double = 0.0;
                 let grc = unsafe {
                     Highs_getDoubleOptionValue(self.ptr, cname.as_ptr(), &mut v as *mut c_double)
@@ -195,7 +199,7 @@ impl HighsHandle {
                 }
                 Ok(MilpOptionValue::Float(v))
             }
-            t if t == kHighsOptionTypeString => {
+            t if t == K_HIGHS_OPTION_TYPE_STRING => {
                 // HiGHS documents a 512-byte buffer (`kHighsMaximumStringLength`).
                 let mut buf = [0u8; 512];
                 let grc = unsafe {
@@ -221,7 +225,7 @@ impl HighsHandle {
             }
             _ => Err(MilpError::InvalidOption {
                 name: name.to_owned(),
-                code: kHighsStatusError,
+                code: K_HIGHS_STATUS_ERROR,
             }),
         }
     }
@@ -375,9 +379,9 @@ impl MilpOracle for HighsOracle {
             .map(|&flag| {
                 if flag != 0 {
                     has_integer = true;
-                    kHighsVarTypeInteger
+                    K_HIGHS_VAR_TYPE_INTEGER
                 } else {
-                    kHighsVarTypeContinuous
+                    K_HIGHS_VAR_TYPE_CONTINUOUS
                 }
             })
             .collect();
@@ -442,8 +446,8 @@ impl MilpOracle for HighsOracle {
                 num_col,
                 num_row,
                 num_nz,
-                kHighsMatrixFormatRowwise,
-                kHighsObjSenseMinimize,
+                K_HIGHS_MATRIX_FORMAT_ROWWISE,
+                K_HIGHS_OBJ_SENSE_MINIMIZE,
                 0.0,
                 col_cost_ptr,
                 col_lower_ptr,
@@ -465,12 +469,12 @@ impl MilpOracle for HighsOracle {
         // SAFETY: `handle.ptr` holds the validated MIP passed above.
         let run_rc = unsafe { Highs_run(handle.ptr) };
         let model_status = unsafe { Highs_getModelStatus(handle.ptr) };
-        if model_status == kHighsModelStatusInfeasible {
+        if model_status == K_HIGHS_MODEL_STATUS_INFEASIBLE {
             return Err(MilpError::Infeasible(
                 "HiGHS proved the extraction MILP infeasible".to_owned(),
             ));
         }
-        if !HighsHandle::status_ok(run_rc) || model_status != kHighsModelStatusOptimal {
+        if !HighsHandle::status_ok(run_rc) || model_status != K_HIGHS_MODEL_STATUS_OPTIMAL {
             return Err(MilpError::NotOptimal {
                 status: model_status as i32,
                 message: format!("HiGHS run_rc={run_rc}, model_status={model_status}"),
@@ -559,6 +563,8 @@ mod tests {
 
     #[test]
     fn solves_binary_mip_and_returns_dual_bound() {
+        // Verify compile-time-checked C API ABI constants match the linked HiGHS header.
+        assert_eq!(unsafe { ffi::rime_highs_abi_check() }, 1);
         // min 2*x0 + 5*x1 s.t. x0 + x1 >= 1, x0, x1 in {0, 1} => x0=1, x1=0, obj=2.
         let problem = MilpProblem {
             width: 2,
