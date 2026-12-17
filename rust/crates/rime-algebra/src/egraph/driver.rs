@@ -7,6 +7,7 @@
 //!  -> B&B / MilpSession + MilpOracle -> reconstruct_native_checked_dag -> CheckedDag`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rayon::prelude::*;
 
@@ -56,9 +57,9 @@ pub struct NativeExtractedRegion {
     pub before_cost: Option<MultiLevelCost>,
     pub before_work: Option<Work>,
     pub dag: CheckedDag,
-    pub stable_dag: Option<CheckedDag>,
-    pub variants: Vec<CheckedDag>,
-    pub per_root_variants: Vec<Vec<CheckedDag>>,
+    pub stable_dag: Option<(CheckedDag, MultiLevelCost)>,
+    pub variants: Vec<(CheckedDag, MultiLevelCost)>,
+    pub per_root_variants: Vec<Vec<(CheckedDag, MultiLevelCost)>>,
     pub total_cost: MultiLevelCost,
     pub total_work: Work,
     pub total_seq_work: Work,
@@ -77,6 +78,17 @@ pub struct NativeDerivationPlanResult {
     pub rescaling: Vec<usize>,
     pub merging: Vec<usize>,
     pub extraction: NativeExtractedRegion,
+}
+
+/// Per-root extraction spec for multi-root saturation (`carry.py`).
+#[derive(Debug, Clone)]
+pub struct MultiRootExtractionSpec {
+    pub root_name: String,
+    pub price_spec: RegionPriceSpec,
+    pub exact: bool,
+    pub exact_if_fired: Option<String>,
+    pub checked: bool,
+    pub exact_step_budget: usize,
 }
 
 /// Output of native chunked-scan derivation (`linear_scan.derive`).
@@ -267,14 +279,15 @@ pub fn native_extract_from_egraph(
             stable_spec.sum_nodes_to_cost(&stable_bundle.node_works, nodes)
         })
         .ok_or_else(|| AlgebraError::ExtractionFailed("stable greedy extraction failed".into()))?;
-        Some(reconstruct_and_validate_term(
+        let s_dag = reconstruct_and_validate_term(
             egraph,
             &stable_bundle,
             s_root,
             &s_res.chosen_by_class,
             &stable_spec,
             None,
-        )?)
+        )?;
+        Some((s_dag, s_res.total_cost))
     } else {
         None
     };
@@ -295,7 +308,7 @@ pub fn native_extract_from_egraph(
             )?;
             if !seen.contains(&vdag) {
                 seen.push(vdag.clone());
-                variants.push(vdag);
+                variants.push((vdag, res.total_cost));
             }
         }
     }
@@ -310,6 +323,7 @@ pub fn native_extract_from_egraph(
                 .and_then(|roots| roots.get(idx))
                 .map(|r| vec![r.clone()]);
             let mut elem_dags = Vec::new();
+            let mut seen_elem = Vec::new();
             for res in extract_multiple_with(&bundle.graph, elem_cls, per_root_variants, |nodes| {
                 price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)
             }) {
@@ -321,8 +335,9 @@ pub fn native_extract_from_egraph(
                     price_spec,
                     exp_one.as_deref(),
                 )?;
-                if !elem_dags.contains(&edag) {
-                    elem_dags.push(edag);
+                if !seen_elem.contains(&edag) {
+                    seen_elem.push(edag.clone());
+                    elem_dags.push((edag, res.total_cost));
                 }
             }
             per_root_out.push(elem_dags);
@@ -428,74 +443,121 @@ pub fn native_saturate_and_extract_region_full(
     )
 }
 
+/// One self-contained parallel region extraction job with optional runtime rulesets.
+#[derive(Debug, Clone)]
+pub struct NativeBatchRegionJob {
+    pub job: TypedRegionJob,
+    pub extra_rulesets: Vec<(String, Arc<CompiledRuleset>)>,
+    pub price_spec: RegionPriceSpec,
+    pub root_name: Option<String>,
+    pub compute_before: bool,
+    pub also_extract_stable: bool,
+    pub exact: bool,
+    pub exact_if_fired: Option<String>,
+    pub checked: bool,
+    pub exact_step_budget: usize,
+    pub max_variants: usize,
+    pub per_root_variants: usize,
+}
+
 /// Parallel `rayon` batch saturation + extraction over independent typed region jobs.
-#[allow(clippy::too_many_arguments)]
 pub fn native_saturate_and_extract_regions_parallel(
-    jobs: &[(TypedRegionJob, RegionPriceSpec, Option<String>)],
-    compute_before: bool,
-    also_extract_stable: bool,
-    exact: bool,
-    exact_if_fired: Option<&str>,
-    checked: bool,
-    exact_step_budget: usize,
-    max_variants: usize,
-    per_root_variants: usize,
+    jobs: &[NativeBatchRegionJob],
     oracle_cfg: NativeOracleConfig<'_>,
 ) -> Vec<Result<NativeExtractedRegion, AlgebraError>> {
     jobs.par_iter()
-        .map(|(job, spec, root_name)| {
+        .map(|entry| {
+            let extra_refs: Vec<(&str, &CompiledRuleset)> = entry
+                .extra_rulesets
+                .iter()
+                .map(|(n, rs)| (n.as_str(), rs.as_ref()))
+                .collect();
             native_saturate_and_extract_region_full(
-                job,
-                &[],
-                spec,
-                root_name.as_deref(),
-                compute_before,
-                also_extract_stable,
-                exact,
-                exact_if_fired,
-                checked,
-                exact_step_budget,
-                max_variants,
-                per_root_variants,
+                &entry.job,
+                &extra_refs,
+                &entry.price_spec,
+                entry.root_name.as_deref(),
+                entry.compute_before,
+                entry.also_extract_stable,
+                entry.exact,
+                entry.exact_if_fired.as_deref(),
+                entry.checked,
+                entry.exact_step_budget,
+                entry.max_variants,
+                entry.per_root_variants,
                 oracle_cfg,
             )
         })
         .collect()
 }
 
+fn resolve_builtin_term_ruleset_key(name: &str) -> Result<&'static str, AlgebraError> {
+    match name {
+        "facts" | "rs_facts" => Ok("rs_facts"),
+        "identities" | "rs_identities" => Ok("rs_identities"),
+        "contracted" | "rs_contracted" => Ok("rs_contracted"),
+        "stable" | "rs_stable" => Ok("rs_stable"),
+        "linear" | "rs_linear" => Ok("rs_linear"),
+        "reuse" | "rs_reuse" => Ok("rs_reuse"),
+        "joined" | "rs_joined" => Ok("rs_joined"),
+        "undifferentiated extrema" | "rs_undifferentiated_extrema" => {
+            Ok("rs_undifferentiated_extrema")
+        }
+        "carrying" | "rs_carrying" => Ok("rs_carrying"),
+        "carried" | "rs_carried" => Ok("rs_carried"),
+        "summed" | "rs_summed" => Ok("rs_summed"),
+        other => Err(AlgebraError::UnknownRuleset(other.to_owned())),
+    }
+}
+
 /// Native multi-root saturation + extraction (replaces `saturate_and_extract_multi_roots` for `carry.py`).
-#[allow(clippy::too_many_arguments)]
 pub fn native_saturate_and_extract_multi_roots(
     job: &TypedRegionJob,
-    price_spec: &RegionPriceSpec,
-    root_names: &[String],
-    exact: bool,
-    checked: bool,
-    exact_step_budget: usize,
+    fact_ruleset_names: &[String],
+    extra_rulesets: &[(&str, &CompiledRuleset)],
+    extractions: &[MultiRootExtractionSpec],
     oracle_cfg: NativeOracleConfig<'_>,
 ) -> Result<(SaturationReport, Vec<NativeExtractedRegion>), AlgebraError> {
     let mut sess = NativeSession::new();
     sess.ingest_region_job(job)
         .map_err(AlgebraError::ExtractionFailed)?;
-    let report = sess.saturate_term_region(
-        &job.admitted_rulesets,
-        &[],
+    let builtins = builtin_term_rulesets();
+    let mut fact_sets: Vec<&CompiledRuleset> = Vec::with_capacity(fact_ruleset_names.len());
+    for name in fact_ruleset_names {
+        let key = resolve_builtin_term_ruleset_key(name)?;
+        fact_sets.push(&builtins[key]);
+    }
+    let mut step_sets: Vec<(&str, &CompiledRuleset)> =
+        Vec::with_capacity(job.admitted_rulesets.len() + extra_rulesets.len());
+    for name in &job.admitted_rulesets {
+        let key = resolve_builtin_term_ruleset_key(name)?;
+        step_sets.push((name.as_str(), &builtins[key]));
+    }
+    step_sets.extend_from_slice(extra_rulesets);
+    let report = sess.saturate_rulesets(
+        &fact_sets,
+        &step_sets,
         job.equations,
         job.depth,
         job.saturation,
     )?;
-    let mut results = Vec::with_capacity(root_names.len());
-    for name in root_names {
+    let mut results = Vec::with_capacity(extractions.len());
+    for ext in extractions {
+        let use_exact = ext.exact
+            || ext
+                .exact_if_fired
+                .as_deref()
+                .is_some_and(|rs_name| report.fired.get(rs_name).copied().unwrap_or(0) > 0);
         let extracted = native_extract_from_egraph(
             &sess.egraph,
-            price_spec,
-            Some(name.as_str()),
+            &ext.price_spec,
+            Some(ext.root_name.as_str()),
             report.clone(),
             None,
             false,
-            exact,
-            checked,
-            exact_step_budget,
+            use_exact,
+            ext.checked,
+            ext.exact_step_budget,
             1,
             0,
             oracle_cfg,
@@ -534,6 +596,7 @@ pub fn native_price_traced_region(
 /// Native equivalence checker (replaces `check_equivalences` for `recognize.py`).
 pub fn native_check_equivalences(
     job: &TypedRegionJob,
+    extra_rulesets: &[(&str, &CompiledRuleset)],
     pairs: &[(String, String)],
 ) -> Result<Vec<bool>, AlgebraError> {
     let mut sess = NativeSession::new();
@@ -542,7 +605,7 @@ pub fn native_check_equivalences(
         .map_err(AlgebraError::ExtractionFailed)?;
     let _ = sess.saturate_term_region(
         &job.admitted_rulesets,
-        &[],
+        extra_rulesets,
         job.equations,
         job.depth,
         job.saturation,
@@ -829,7 +892,7 @@ impl NativeSession {
     }
 
     /// Runs the full multi-phase derivation plan (`derive.py`) directly on `NativeSession` with
-    /// dense `u32` handles, zero s-expressions, and direct `CheckedDag` extraction.
+    /// ingested `node_table` indices, zero s-expressions, and direct `CheckedDag` extraction.
     #[allow(clippy::too_many_arguments)]
     pub fn run_derivation_plan_native(
         &mut self,
@@ -837,18 +900,34 @@ impl NativeSession {
         rescaling_decoupled: bool,
         moments: bool,
         admitted_names: &[String],
+        extra_rulesets: &[(&str, &CompiledRuleset)],
         equations: usize,
         depth: usize,
         saturation: Saturation,
-        root_handles: &[u32],
-        step_handles: &[u32],
-        merge_handles: &[u32],
+        root_node_ids: &[usize],
+        step_node_ids: &[usize],
+        merge_node_ids: &[usize],
         price_spec: &RegionPriceSpec,
         exact: bool,
         checked: bool,
         exact_step_budget: usize,
         oracle_cfg: NativeOracleConfig<'_>,
     ) -> Result<NativeDerivationPlanResult, AlgebraError> {
+        let root_handles: Vec<u32> = root_node_ids
+            .iter()
+            .map(|&id| self.node_eclass(id))
+            .collect::<Result<_, _>>()
+            .map_err(AlgebraError::ExtractionFailed)?;
+        let step_handles: Vec<u32> = step_node_ids
+            .iter()
+            .map(|&id| self.node_eclass(id))
+            .collect::<Result<_, _>>()
+            .map_err(AlgebraError::ExtractionFailed)?;
+        let merge_handles: Vec<u32> = merge_node_ids
+            .iter()
+            .map(|&id| self.node_eclass(id))
+            .collect::<Result<_, _>>()
+            .map_err(AlgebraError::ExtractionFailed)?;
         let term = builtin_term_rulesets();
         let derive = builtin_derive_rulesets();
         let walking_rs = &derive[if scaled { "rs_walking_scaled" } else { "rs_walking" }];
@@ -921,23 +1000,10 @@ impl NativeSession {
         // 2. Saturate admitted Term rulesets + decoupled rulesets within saturation limits.
         let mut step_sets: Vec<(&str, &CompiledRuleset)> = Vec::new();
         for name in admitted_names {
-            let key = match name.as_str() {
-                "identities" | "rs_identities" => "rs_identities",
-                "contracted" | "rs_contracted" => "rs_contracted",
-                "stable" | "rs_stable" => "rs_stable",
-                "linear" | "rs_linear" => "rs_linear",
-                "reuse" | "rs_reuse" => "rs_reuse",
-                "joined" | "rs_joined" => "rs_joined",
-                "undifferentiated extrema" | "rs_undifferentiated_extrema" => {
-                    "rs_undifferentiated_extrema"
-                }
-                "carrying" | "rs_carrying" => "rs_carrying",
-                "carried" | "rs_carried" => "rs_carried",
-                "summed" | "rs_summed" => "rs_summed",
-                other => return Err(AlgebraError::UnknownRuleset(other.to_owned())),
-            };
+            let key = resolve_builtin_term_ruleset_key(name)?;
             step_sets.push((name.as_str(), &term[key]));
         }
+        step_sets.extend_from_slice(extra_rulesets);
         step_sets.push(("decoupled", decoupled_rs));
         if moments {
             step_sets.push(("moment decoupled", &derive["rs_moment_decoupled"]));

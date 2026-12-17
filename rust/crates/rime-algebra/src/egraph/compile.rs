@@ -1851,6 +1851,32 @@ pub fn compile_ruleset_spec(
     })
 }
 
+/// Statically type-checks and compiles an ephemeral runtime-registered ruleset (`rules.register`)
+/// against the closed schema. Every compiled rule carries `experimental = true` and `rule_id = 0`
+/// so proof checking treats dynamic rules explicitly as uncertified premises.
+pub fn compile_runtime_native_ruleset(
+    id: &str,
+    specs: &[(RuleSpec, BTreeMap<String, Sort>)],
+) -> Result<CompiledRuleset, (usize, CompileError)> {
+    let mut rules = Vec::new();
+    let mut idx_set: BTreeSet<(TableRef, ColMask)> = BTreeSet::new();
+    for (idx, (spec, declared_sorts)) in specs.iter().enumerate() {
+        let compiled = compile_rule_spec(0, spec, declared_sorts, true, true)
+            .map_err(|err| (idx, err))?;
+        for r in compiled {
+            for &req in &r.required_indices {
+                idx_set.insert(req);
+            }
+            rules.push(r);
+        }
+    }
+    Ok(CompiledRuleset {
+        id: id.to_owned(),
+        rules,
+        required_indices: idx_set.into_iter().collect(),
+    })
+}
+
 /// Static compiled plan registry for every built-in `Term` ruleset (compiled once via `OnceLock`).
 pub fn builtin_term_rulesets() -> &'static BTreeMap<String, CompiledRuleset> {
     static CACHE: OnceLock<BTreeMap<String, CompiledRuleset>> = OnceLock::new();

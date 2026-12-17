@@ -43,24 +43,24 @@ impl TypedArg {
     }
 }
 
-/// One typed fact, relation, or explicit caller-union seed installed before saturation.
+/// One typed fact, relation, or explicit caller-union seed referencing dense indices into
+/// `job.nodes` (or `NativeSession::node_table` for incremental `ingest_delta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypedSeed {
     Set {
         func: FuncId,
-        args: Vec<TypedArg>,
-        val: TypedArg,
+        args: Vec<usize>,
+        val: usize,
     },
     Fact {
         rel: RelId,
-        args: Vec<TypedArg>,
+        args: Vec<usize>,
     },
     /// Explicit caller-injected equality (recorded as [`UnionReason::InputUnion`] in the proof
     /// forest so downstream proof checking treats it as an explicit premise, never unconditional).
     Union {
-        sort: Sort,
-        lhs: u32,
-        rhs: u32,
+        lhs: usize,
+        rhs: usize,
     },
 }
 
@@ -90,10 +90,12 @@ pub struct TypedRegionJob {
     pub saturation: Saturation,
 }
 
-/// Interactive and batch native e-graph session with sequential seed/union provenance tracking.
+/// Interactive and batch native e-graph session with sequential seed/union provenance tracking
+/// and persistent postorder `node_table` for zero-s-expression incremental ingestion.
 #[derive(Debug, Default)]
 pub struct NativeSession {
     pub egraph: NativeEGraph,
+    node_table: Vec<(Sort, Val, Val)>,
     next_seed_idx: u32,
     next_union_idx: u32,
     buf: MatchBuffer,
@@ -103,6 +105,7 @@ impl NativeSession {
     pub fn new() -> Self {
         Self {
             egraph: NativeEGraph::new(),
+            node_table: Vec::new(),
             next_seed_idx: 0,
             next_union_idx: 0,
             buf: MatchBuffer::default(),
@@ -373,14 +376,104 @@ impl NativeSession {
         Ok(self.lookup_func_raw(func, args)?.map(|v| v as u32))
     }
 
-    /// Ingests one complete postorder [`TypedRegionJob`] directly into `self.egraph` without
-    /// formatting or parsing s-expressions, returning `root_name -> (canon_class, input_orig_enode)`.
-    pub fn ingest_region_job(
+    /// Resolves the canonical EQ-sort e-class handle for an ingested `node_table` index.
+    pub fn node_eclass(&self, node_idx: usize) -> Result<u32, String> {
+        let (sort, rv, _) = *self
+            .node_table
+            .get(node_idx)
+            .ok_or_else(|| format!("node index {node_idx} out of bounds"))?;
+        let si = sort
+            .eq_sort_index()
+            .ok_or_else(|| format!("node {node_idx} has non-EQ sort {sort:?}"))?;
+        Ok(self.egraph.uf[si].find_const(rv as u32))
+    }
+
+    /// O(1) relation membership check using ingested `node_table` indices.
+    pub fn check_rel_nodes(&self, rel: RelId, node_args: &[usize]) -> Result<bool, String> {
+        let sig = rel.sig();
+        if node_args.len() != sig.args.len() {
+            return Err(format!(
+                "relation {} expects {} args, got {}",
+                sig.name,
+                sig.args.len(),
+                node_args.len()
+            ));
+        }
+        let mut raw = [0u64; MAX_ARITY];
+        for (i, (&expected, &nidx)) in sig.args.iter().zip(node_args.iter()).enumerate() {
+            let (s, rv, _) = *self
+                .node_table
+                .get(nidx)
+                .ok_or_else(|| format!("relation {} arg {i} node {nidx} out of range", sig.name))?;
+            if s != expected {
+                return Err(format!(
+                    "relation {} arg {i} has sort {s:?}, expected {expected:?}",
+                    sig.name
+                ));
+            }
+            raw[i] = self.egraph.canonical_val_const(expected, rv);
+        }
+        Ok(self.egraph.has_rel(rel, &raw[..sig.args.len()]))
+    }
+
+    /// O(1) function lookup using ingested `node_table` indices.
+    fn lookup_func_nodes_raw(
+        &self,
+        func: FuncId,
+        node_args: &[usize],
+    ) -> Result<Option<Val>, String> {
+        let sig = func.sig();
+        if node_args.len() != sig.args.len() {
+            return Err(format!(
+                "function {} expects {} args, got {}",
+                sig.name,
+                sig.args.len(),
+                node_args.len()
+            ));
+        }
+        let mut raw = [0u64; MAX_ARITY];
+        for (i, (&expected, &nidx)) in sig.args.iter().zip(node_args.iter()).enumerate() {
+            let (s, rv, _) = *self
+                .node_table
+                .get(nidx)
+                .ok_or_else(|| format!("function {} arg {i} node {nidx} out of range", sig.name))?;
+            if s != expected {
+                return Err(format!(
+                    "function {} arg {i} has sort {s:?}, expected {expected:?}",
+                    sig.name
+                ));
+            }
+            raw[i] = self.egraph.canonical_val_const(expected, rv);
+        }
+        Ok(self.egraph.lookup_func(func, &raw[..sig.args.len()]))
+    }
+
+    pub fn has_func_nodes(&self, func: FuncId, node_args: &[usize]) -> Result<bool, String> {
+        Ok(self.lookup_func_nodes_raw(func, node_args)?.is_some())
+    }
+
+    pub fn lookup_i64_nodes(
+        &self,
+        func: FuncId,
+        node_args: &[usize],
+    ) -> Result<Option<i64>, String> {
+        if func.sig().ret != Sort::I64 {
+            return Err(format!("function {} does not return I64", func.sig().name));
+        }
+        Ok(self.lookup_func_nodes_raw(func, node_args)?.map(|v| v as i64))
+    }
+
+    /// Incrementally ingests postorder `new_nodes`, `new_seeds`, and `new_roots` into
+    /// `self.node_table` and `self.egraph` without formatting or parsing s-expressions.
+    pub fn ingest_delta(
         &mut self,
-        job: &TypedRegionJob,
+        new_nodes: &[TypedNodeDef],
+        new_seeds: &[TypedSeed],
+        new_roots: &[(String, usize)],
     ) -> Result<BTreeMap<String, (u32, u32)>, String> {
-        let mut built: Vec<(Sort, Val, Val)> = Vec::with_capacity(job.nodes.len());
-        for (idx, def) in job.nodes.iter().enumerate() {
+        self.node_table.reserve(new_nodes.len());
+        for def in new_nodes {
+            let idx = self.node_table.len();
             let entry = match def {
                 TypedNodeDef::Int(v) => (Sort::I64, *v as Val, *v as Val),
                 TypedNodeDef::Float(bits) => {
@@ -399,7 +492,7 @@ impl NativeSession {
                     let mut raw_cls = Vec::with_capacity(indices.len());
                     let mut orig_enodes = Vec::with_capacity(indices.len());
                     for &child_idx in indices {
-                        let (s, rv, ov) = *built.get(child_idx).ok_or_else(|| {
+                        let (s, rv, ov) = *self.node_table.get(child_idx).ok_or_else(|| {
                             format!("TermVec node {idx} references forward/invalid child {child_idx}")
                         })?;
                         if s != Sort::Term {
@@ -428,7 +521,7 @@ impl NativeSession {
                     for (ci, (&expected, &child_idx)) in
                         sig.args.iter().zip(children.iter()).enumerate()
                     {
-                        let (s, rv, ov) = *built.get(child_idx).ok_or_else(|| {
+                        let (s, rv, ov) = *self.node_table.get(child_idx).ok_or_else(|| {
                             format!(
                                 "node {idx} ({}) references forward/invalid child {child_idx}",
                                 sig.name
@@ -448,26 +541,122 @@ impl NativeSession {
                     (sig.ret, cls as Val, enode as Val)
                 }
             };
-            built.push(entry);
+            self.node_table.push(entry);
         }
 
-        for seed in &job.seeds {
+        let mut any_union = false;
+        for seed in new_seeds {
             match seed {
                 TypedSeed::Set { func, args, val } => {
-                    self.set_fact(*func, args, val)?;
+                    let sig = func.sig();
+                    if args.len() != sig.args.len() {
+                        return Err(format!(
+                            "function {} expects {} args, got {}",
+                            sig.name,
+                            sig.args.len(),
+                            args.len()
+                        ));
+                    }
+                    let mut raw = [0u64; MAX_ARITY];
+                    for (ci, (&expected, &nidx)) in sig.args.iter().zip(args.iter()).enumerate() {
+                        let (s, rv, _) = *self.node_table.get(nidx).ok_or_else(|| {
+                            format!("set {} arg {ci} index {nidx} out of range", sig.name)
+                        })?;
+                        if s != expected {
+                            return Err(format!(
+                                "set {} arg {ci} has sort {s:?}, expected {expected:?}",
+                                sig.name
+                            ));
+                        }
+                        raw[ci] = rv;
+                    }
+                    let (vs, vrv, _) = *self.node_table.get(*val).ok_or_else(|| {
+                        format!("set {} value index {val} out of range", sig.name)
+                    })?;
+                    if vs != sig.ret {
+                        return Err(format!(
+                            "set {} value has sort {vs:?}, expected {:?}",
+                            sig.name, sig.ret
+                        ));
+                    }
+                    let seed_idx = self.next_seed_idx;
+                    self.next_seed_idx += 1;
+                    self.egraph.set_func(
+                        *func,
+                        &raw[..sig.args.len()],
+                        vrv,
+                        FactWitness::InputSeed { seed_idx },
+                    );
                 }
                 TypedSeed::Fact { rel, args } => {
-                    self.add_rel(*rel, args)?;
+                    let sig = rel.sig();
+                    if args.len() != sig.args.len() {
+                        return Err(format!(
+                            "relation {} expects {} args, got {}",
+                            sig.name,
+                            sig.args.len(),
+                            args.len()
+                        ));
+                    }
+                    let mut raw = [0u64; MAX_ARITY];
+                    for (ci, (&expected, &nidx)) in sig.args.iter().zip(args.iter()).enumerate() {
+                        let (s, rv, _) = *self.node_table.get(nidx).ok_or_else(|| {
+                            format!("fact {} arg {ci} index {nidx} out of range", sig.name)
+                        })?;
+                        if s != expected {
+                            return Err(format!(
+                                "fact {} arg {ci} has sort {s:?}, expected {expected:?}",
+                                sig.name
+                            ));
+                        }
+                        raw[ci] = rv;
+                    }
+                    let seed_idx = self.next_seed_idx;
+                    self.next_seed_idx += 1;
+                    self.egraph.insert_rel(
+                        *rel,
+                        &raw[..sig.args.len()],
+                        FactWitness::InputSeed { seed_idx },
+                    );
                 }
-                TypedSeed::Union { sort, lhs, rhs } => {
-                    self.union_premise(*sort, *lhs, *rhs)?;
+                TypedSeed::Union { lhs, rhs } => {
+                    let (ls, lrv, lov) = *self
+                        .node_table
+                        .get(*lhs)
+                        .ok_or_else(|| format!("union lhs index {lhs} out of range"))?;
+                    let (rs, rrv, rov) = *self
+                        .node_table
+                        .get(*rhs)
+                        .ok_or_else(|| format!("union rhs index {rhs} out of range"))?;
+                    if ls != rs || ls.eq_sort_index().is_none() {
+                        return Err(format!(
+                            "union sort mismatch or non-EQ sort: lhs={ls:?}, rhs={rs:?}"
+                        ));
+                    }
+                    let union_idx = self.next_union_idx;
+                    self.next_union_idx += 1;
+                    if self.egraph.union_classes_with_proof(
+                        ls,
+                        lrv as u32,
+                        rrv as u32,
+                        lov as u32,
+                        rov as u32,
+                        UnionReason::InputUnion { union_idx },
+                    ) {
+                        any_union = true;
+                    }
                 }
             }
         }
+        if any_union {
+            self.egraph.epoch += 1;
+            self.egraph.rebuild();
+        }
 
         let mut root_map = BTreeMap::new();
-        for (name, root_idx) in &job.roots {
-            let (s, rv, ov) = *built
+        for (name, root_idx) in new_roots {
+            let (s, rv, ov) = *self
+                .node_table
                 .get(*root_idx)
                 .ok_or_else(|| format!("root {name:?} index {root_idx} out of range"))?;
             let root_func = match s {
@@ -490,6 +679,15 @@ impl NativeSession {
             root_map.insert(name.clone(), (rv as u32, ov as u32));
         }
         Ok(root_map)
+    }
+
+    /// Ingests one complete postorder [`TypedRegionJob`] directly into `self.egraph` without
+    /// formatting or parsing s-expressions, returning `root_name -> (canon_class, input_orig_enode)`.
+    pub fn ingest_region_job(
+        &mut self,
+        job: &TypedRegionJob,
+    ) -> Result<BTreeMap<String, (u32, u32)>, String> {
+        self.ingest_delta(&job.nodes, &job.seeds, &job.roots)
     }
 
     /// Runs the standard saturation schedule (`fact_rulesets` saturated before each step ruleset

@@ -13,6 +13,7 @@ Provides:
 
 from __future__ import annotations
 
+import functools
 import json
 import math
 import re
@@ -27,6 +28,7 @@ import jax
 import numpy as np
 from jax.extend import core as jcore
 
+import _rime
 from dew._rime import algebra_proofs as _rime_proofs, op_work as _rime_op_work
 from dew._rime.facts import Work
 from dew.nn.kernels.targets import GpuTarget
@@ -82,6 +84,27 @@ class ParamPricePayload(TypedDict):
 class ArenaPayload(TypedDict):
     root: int
     nodes: list[tuple[str, list[int]]]
+
+
+class CheckedDagPayload(TypedDict):
+    root: int
+    nodes: list[tuple[object, ...]]
+
+
+@functools.cache
+def _schema_ids() -> tuple[dict[str, int], dict[str, int], dict[str, int]]:
+    raw = _rime.algebra_schema_ids()
+    return dict(raw["ctors"]), dict(raw["funcs"]), dict(raw["rels"])
+
+
+def func_id(name: str) -> int:
+    """Returns the closed `FuncId` byte tag for `name` directly from `rime_algebra::schema`."""
+    return _schema_ids()[1][name]
+
+
+def rel_id(name: str) -> int:
+    """Returns the closed `RelId` byte tag for `name` directly from `rime_algebra::schema`."""
+    return _schema_ids()[2][name]
 
 
 _INTERN_LOCK = threading.Lock()
@@ -797,6 +820,229 @@ class RawSExpr:
 
 def shape_sexpr(extent: Sequence[int]) -> RawSExpr:
     return RawSExpr(_format_i64_vec(extent))
+
+
+class TypedJobBuilder:
+    """Iterative O(V+E) postorder typed DAG & fact builder for Rime's native e-graph.
+
+    Replaces `ProgramBuilder` s-expression formatting with dense integer node indices and closed
+    schema `(CtorId, FuncId, RelId)` tags sourced directly from `_rime.algebra_schema_ids()`.
+    Supports both one-shot batch calls (`build()`) and incremental multi-phase sessions
+    (`take_delta()`).
+    """
+
+    def __init__(self) -> None:
+        self._ctor_ids, self._func_ids, self._rel_ids = _schema_ids()
+        self._nodes: list[tuple[object, ...]] = []
+        self._seeds: list[tuple[object, ...]] = []
+        self._roots: list[tuple[str, int]] = []
+        self._next_id = 0
+        self._node_ids: dict[AlgebraNode, int] = {}
+        self._int_ids: dict[int, int] = {}
+        self._float_ids: dict[bytes, int] = {}
+        self._str_ids: dict[str, int] = {}
+        self._ivec_ids: dict[tuple[int, ...], int] = {}
+        self._tvec_ids: dict[tuple[int, ...], int] = {}
+
+    def _emit_node(self, entry: tuple[object, ...]) -> int:
+        idx = self._next_id
+        self._next_id += 1
+        self._nodes.append(entry)
+        return idx
+
+    def _bind_int(self, value: int) -> int:
+        v = int(value)
+        existing = self._int_ids.get(v)
+        if existing is not None:
+            return existing
+        idx = self._emit_node((0, v))
+        self._int_ids[v] = idx
+        return idx
+
+    def _bind_float(self, value: float) -> int:
+        f = float(value)
+        key = b"nan" if math.isnan(f) else struct.pack(">d", f)
+        existing = self._float_ids.get(key)
+        if existing is not None:
+            return existing
+        idx = self._emit_node((1, f))
+        self._float_ids[key] = idx
+        return idx
+
+    def _bind_str(self, value: str) -> int:
+        existing = self._str_ids.get(value)
+        if existing is not None:
+            return existing
+        idx = self._emit_node((2, value))
+        self._str_ids[value] = idx
+        return idx
+
+    def _bind_int_vec(self, values: Sequence[int]) -> int:
+        key = tuple(int(v) for v in values)
+        existing = self._ivec_ids.get(key)
+        if existing is not None:
+            return existing
+        idx = self._emit_node((3, list(key)))
+        self._ivec_ids[key] = idx
+        return idx
+
+    def _bind_term_vec(self, child_ids: Sequence[int]) -> int:
+        key = tuple(child_ids)
+        existing = self._tvec_ids.get(key)
+        if existing is not None:
+            return existing
+        idx = self._emit_node((4, list(key)))
+        self._tvec_ids[key] = idx
+        return idx
+
+    def bind(self, node: AlgebraNode) -> int:
+        """Emits postorder typed node definitions for `node` and returns its dense node index."""
+        existing = self._node_ids.get(node)
+        if existing is not None:
+            return existing
+        stack: list[tuple[AlgebraNode, bool]] = [(node, False)]
+        while stack:
+            cur, ready = stack.pop()
+            if cur in self._node_ids:
+                continue
+            if not ready:
+                stack.append((cur, True))
+                for arg in reversed(cur.args):
+                    if isinstance(arg, AlgebraNode):
+                        if arg not in self._node_ids:
+                            stack.append((arg, False))
+                    elif isinstance(arg, tuple):
+                        stack.extend(
+                            (member, False)
+                            for member in reversed(arg)
+                            if isinstance(member, AlgebraNode) and member not in self._node_ids
+                        )
+                continue
+            if cur.op == "TermBundle":
+                elems = cur.args[0]
+                if not isinstance(elems, tuple):
+                    raise TypeError(f"TermBundle expects tuple of Terms, got {elems!r}")
+                tvec_id = self._bind_term_vec(
+                    [self._node_ids[m] for m in elems if isinstance(m, AlgebraNode)]
+                )
+                child_ids = [tvec_id]
+            else:
+                child_ids = [self._bind_arg_already_traversed(arg) for arg in cur.args]
+            ctor_id = self._ctor_ids[cur.op]
+            self._node_ids[cur] = self._emit_node((5, ctor_id, child_ids))
+        return self._node_ids[node]
+
+    def _bind_arg_already_traversed(self, arg: NodeArg) -> int:
+        if isinstance(arg, AlgebraNode):
+            return self._node_ids[arg]
+        if isinstance(arg, bool):
+            return self._bind_int(1 if arg else 0)
+        if isinstance(arg, int):
+            return self._bind_int(arg)
+        if isinstance(arg, float):
+            return self._bind_float(arg)
+        if isinstance(arg, str):
+            return self._bind_str(arg)
+        if isinstance(arg, tuple):
+            if arg and isinstance(arg[0], AlgebraNode):
+                return self._bind_term_vec(
+                    [self._node_ids[m] for m in arg if isinstance(m, AlgebraNode)]
+                )
+            return self._bind_int_vec([int(m) for m in arg if isinstance(m, int)])
+        raise TypeError(f"unsupported typed algebra argument {arg!r} of type {type(arg).__name__}")
+
+    def bind_value(self, arg: NodeArg) -> int:
+        """Binds any `AlgebraNode`, scalar, or `I64Vec`/`TermVec` tuple to its dense node index."""
+        if isinstance(arg, AlgebraNode):
+            return self.bind(arg)
+        if isinstance(arg, bool):
+            return self._bind_int(1 if arg else 0)
+        if isinstance(arg, int):
+            return self._bind_int(arg)
+        if isinstance(arg, float):
+            return self._bind_float(arg)
+        if isinstance(arg, str):
+            return self._bind_str(arg)
+        if isinstance(arg, tuple):
+            if arg and isinstance(arg[0], AlgebraNode):
+                return self._bind_term_vec([self.bind(m) for m in arg if isinstance(m, AlgebraNode)])
+            return self._bind_int_vec([int(m) for m in arg if isinstance(m, int)])
+        raise TypeError(f"unsupported typed fact argument {arg!r} of type {type(arg).__name__}")
+
+    def bind_form_of(self, token: Token) -> int:
+        """Emits the search-only `(form_of token)` Affine root node for scan token recognition."""
+        tok_id = self.bind(token)
+        return self._emit_node((5, self._ctor_ids["form_of"], [tok_id]))
+
+    def emit_relation(self, name: str, *args: NodeArg) -> None:
+        self._seeds.append((1, self._rel_ids[name], [self.bind_value(a) for a in args]))
+
+    def emit_set(self, func: str, args: Sequence[NodeArg], rhs: NodeArg) -> None:
+        self._seeds.append(
+            (0, self._func_ids[func], [self.bind_value(a) for a in args], self.bind_value(rhs))
+        )
+
+    def emit_union(self, lhs: AlgebraNode, rhs: AlgebraNode) -> None:
+        self._seeds.append((2, self.bind(lhs), self.bind(rhs)))
+
+    def emit_root(self, name: str, target: AlgebraNode | int) -> None:
+        target_id = self.bind(target) if isinstance(target, AlgebraNode) else int(target)
+        self._roots.append((name, target_id))
+
+    def handle_of(self, node: AlgebraNode) -> int | None:
+        return self._node_ids.get(node)
+
+    def has_pending(self) -> bool:
+        return bool(self._nodes or self._seeds or self._roots)
+
+    def take_delta(self) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[tuple[str, int]]]:
+        """Takes pending `(nodes, seeds, roots)` for incremental `RimeNativeSession.ingest_delta`."""
+        nodes = list(self._nodes)
+        seeds = list(self._seeds)
+        roots = list(self._roots)
+        self._nodes.clear()
+        self._seeds.clear()
+        self._roots.clear()
+        return nodes, seeds, roots
+
+    def build(self) -> tuple[list[tuple[object, ...]], list[tuple[object, ...]], list[tuple[str, int]]]:
+        """Returns `(nodes, seeds, roots)` for one-shot native e-graph submission."""
+        return self._nodes, self._seeds, self._roots
+
+
+def decode_checked_dag(payload: CheckedDagPayload | Mapping[str, object]) -> ArenaValue:
+    """Iterative O(V+E) postorder decoder turning a validated Rust `CheckedDag` payload directly
+    into a hash-consed `AlgebraNode`, tuple, or scalar with zero regex or JSON atom parsing."""
+    raw_nodes = payload["nodes"]
+    root_index = payload["root"]
+    if not isinstance(raw_nodes, list) or not isinstance(root_index, int):
+        raise TypeError("malformed CheckedDag payload")
+    decoded: list[ArenaValue] = [0] * len(raw_nodes)
+    for idx, entry in enumerate(raw_nodes):
+        if not isinstance(entry, tuple) or not entry:
+            raise TypeError(f"malformed CheckedDag entry at index {idx}: {entry!r}")
+        tag = entry[0]
+        if tag in (0, 1, 2):
+            val = entry[1]
+            if not isinstance(val, (int, float, str)):
+                raise TypeError(f"malformed CheckedDag atom at index {idx}: {val!r}")
+            decoded[idx] = val
+        elif tag == 3:
+            decoded[idx] = ()
+        elif tag == 4:
+            child_ids = entry[1]
+            if not isinstance(child_ids, list):
+                raise TypeError(f"malformed CheckedDag VecOf children at index {idx}: {child_ids!r}")
+            decoded[idx] = tuple(decoded[int(c)] for c in child_ids)
+        elif tag == 5:
+            op = entry[1]
+            child_ids = entry[2]
+            if not isinstance(op, str) or not isinstance(child_ids, list):
+                raise TypeError(f"malformed CheckedDag ctor at index {idx}: {entry!r}")
+            decoded[idx] = _OP_TO_CLS[op](op, tuple(_as_node_arg(decoded[int(c)]) for c in child_ids))
+        else:
+            raise ValueError(f"unknown CheckedDag node tag {tag!r} at index {idx}")
+    return decoded[root_index]
 
 
 def _as_node_arg(value: ArenaValue) -> NodeArg:

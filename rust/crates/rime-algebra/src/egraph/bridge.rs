@@ -1334,12 +1334,13 @@ mod tests {
                     ctor: CtorId::TermBinary,
                     children: vec![8, 4, 9, 1],
                 }, // 10: (a*b) + (a*c)
+                TypedNodeDef::Int(126),                                             // 11: reach
             ],
             roots: vec![("main".into(), 10)],
             seeds: vec![
-                TypedSeed::Set { func: FuncId::Reach, args: vec![], val: TypedArg::Int(126) },
-                TypedSeed::Fact { rel: RelId::Plain, args: vec![TypedArg::Int(0)] },
-                TypedSeed::Fact { rel: RelId::Plain, args: vec![TypedArg::Int(1)] },
+                TypedSeed::Set { func: FuncId::Reach, args: vec![], val: 11 },
+                TypedSeed::Fact { rel: RelId::Plain, args: vec![0] },
+                TypedSeed::Fact { rel: RelId::Plain, args: vec![1] },
             ],
             equations: 6,
             depth: 3,

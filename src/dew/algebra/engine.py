@@ -18,7 +18,7 @@ from jax._src import ad_util
 
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
-from dew._rime.algebra import ArenaValue, ProgramBuilder, shape_sexpr
+from dew._rime.algebra import ArenaValue, ProgramBuilder, TypedJobBuilder
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -159,8 +159,13 @@ def dtype_parameter(
     return ("set", ("param_dtype", index), _rime_proofs._dtype_name(dtype))
 
 
-def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed: bool = False) -> None:
-    """Emits `region`'s terms and facts into `builder` via iterative postorder `(let ...)` sharing."""
+def emit_region(
+    builder: ProgramBuilder | TypedJobBuilder,
+    region: terms.Region,
+    *,
+    include_summed: bool = False,
+) -> None:
+    """Emits `region`'s terms and facts into `builder` via iterative postorder sharing."""
     arithmetic = (jax.lax.add_p, ad_util.add_jaxvals_p, jax.lax.mul_p, jax.lax.sub_p, jax.lax.div_p)
     for index, (primitive, params) in enumerate(region.params):
         if primitive in arithmetic and params.get("out_dtype") is None:
@@ -189,7 +194,7 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
             continue
         seen_terms.add(named)
         builder.bind(term)
-        builder.emit_set("shape", (term,), shape_sexpr(tuple(extent)))
+        builder.emit_set("shape", (term,), tuple(extent))
         magnitude = region.magnitudes.get(named)
         dtype = region.dtypes.get(named)
         cast = terms.args_of(term, terms.Term.convert) if dtype == jnp.float32 else None
@@ -229,7 +234,7 @@ def emit_region(builder: ProgramBuilder, region: terms.Region, *, include_summed
 
 
 def emit_bundle(
-    builder: ProgramBuilder,
+    builder: ProgramBuilder | TypedJobBuilder,
     region: terms.Region,
     roots: Sequence[terms.Term] | None = None,
     *,
@@ -240,7 +245,10 @@ def emit_bundle(
     resolved = list(region.roots()) if roots is None else list(roots)
     emit_region(builder, region, include_summed=include_summed)
     bundle = terms.Term.bundle(resolved)
-    builder.emit_root("rime_root", root_name, bundle)
+    if isinstance(builder, TypedJobBuilder):
+        builder.emit_root(root_name, bundle)
+    else:
+        builder.emit_root("rime_root", root_name, bundle)
     return bundle, resolved
 
 
@@ -333,7 +341,7 @@ def _sums_exactly(params: Mapping, dtype) -> bool:
             or programs.canonical_precision(precision) == programs.own_preset(dtype))
 
 
-def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_summed(builder: ProgramBuilder | TypedJobBuilder, region: terms.Region) -> None:
     """Emits `summed_*` facts for 16-bit products that sum exactly in float32."""
     planned = {terms.key(term): args for term, _ in region.shapes
                if (args := terms.args_of(term, terms.Term.dot)) is not None}
@@ -344,9 +352,9 @@ def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
             continue
         shapes = tuple(region.shape(operand) for operand in args[:2])
         plan = sums_plan(region.params[index][1]["dimension_numbers"], *shapes)
-        key = (index, shape_sexpr(shapes[0]), shape_sexpr(shapes[1]))
-        builder.emit_set("summed_extent", key, shape_sexpr(plan.extent))
-        builder.emit_set("summed_axes", key, shape_sexpr(plan.axes))
+        key = (index, tuple(shapes[0]), tuple(shapes[1]))
+        builder.emit_set("summed_extent", key, tuple(plan.extent))
+        builder.emit_set("summed_axes", key, tuple(plan.axes))
         builder.emit_set(
             "summed_sum",
             key,
@@ -373,7 +381,7 @@ def _emit_summed(builder: ProgramBuilder, region: terms.Region) -> None:
             builder.emit_set(
                 "summed_laid_extent",
                 (*key, side),
-                shape_sexpr(tuple(shape[axis] for axis in permutation)),
+                tuple(shape[axis] for axis in permutation),
             )
 
 
@@ -406,7 +414,7 @@ def sums_plan(dimension_numbers, left: tuple[int, ...], right: tuple[int, ...]) 
     )
 
 
-def _emit_products(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_products(builder: ProgramBuilder | TypedJobBuilder, region: terms.Region) -> None:
     """Emits product, matrix, lifted-broadcast, and positive/unit literal facts for `region`."""
     for term, extent in region.shapes:
         if len(extent) == 2:
@@ -435,11 +443,10 @@ def _emit_products(builder: ProgramBuilder, region: terms.Region) -> None:
                         builder.emit_relation("exact_int8_product", term)
     matrices = {tuple(extent) for _, extent in region.shapes if len(extent) == 2}
     for extent in sorted(matrices):
-        lifted_shape = shape_sexpr(extent)
         for axis in (0, 1):
             region.params.append((jax.lax.broadcast_in_dim_p, {
                 "shape": extent, "broadcast_dimensions": (axis,), "sharding": None}))
-            builder.emit_set("lifted", (lifted_shape, axis), len(region.params) - 1)
+            builder.emit_set("lifted", (extent, axis), len(region.params) - 1)
     for index, value in enumerate(region.literals):
         if terms.typed_key(value):
             continue

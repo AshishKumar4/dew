@@ -865,3 +865,187 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
     assert derived_catalogue._foreign({}, held_with_foreign, cat_dir) == {Path("notes.txt")}
     with pytest.raises(FileExistsError), _files.swapped(cat_dir, derived_catalogue._foreign):
         pass
+
+
+def test_native_egraph_end_to_end_parity_and_perf():
+    """End-to-end differential parity across native `TypedJobBuilder` / `RimeNativeSession` /
+    `decode_checked_dag` and the legacy egglog bridge on real traced JAX regions, scan tokens,
+    scan chunks, equivalence checks, and runtime-registered rulesets."""
+    import time
+
+    from dew._rime.algebra import (
+        Affine,
+        Chunk,
+        ProgramBuilder,
+        Token,
+        TypedJobBuilder,
+        decode_arena,
+        decode_checked_dag,
+        func_id,
+        rel_id,
+    )
+    from dew.algebra import cost, engine, linear_scan
+
+    target = setting.target("sm90")
+    admitted = [rs.name for rs in rules.admitted(accurate=False)]
+
+    # 1. Real traced JAX regions: logsumexp stability + dot distributivity + RMSNorm-style reduce.
+    workloads = [
+        (
+            "logsumexp",
+            lambda x: jnp.log(jnp.sum(jnp.exp(x), axis=-1)),
+            (ShapedArray((16, 64), jnp.float32),),
+        ),
+        (
+            "dot_distrib",
+            lambda a, b, c: (a @ c) + (b @ c),
+            (
+                ShapedArray((32, 64), jnp.bfloat16),
+                ShapedArray((32, 64), jnp.bfloat16),
+                ShapedArray((64, 32), jnp.bfloat16),
+            ),
+        ),
+        (
+            "rmsnorm",
+            lambda x, w: x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + 1e-6) * w,
+            (ShapedArray((16, 64), jnp.float32), ShapedArray((64,), jnp.float32)),
+        ),
+    ]
+    for label, fn, avals in workloads:
+        closed = jax.make_jaxpr(fn)(*avals)
+        reg_legacy = terms.region(closed)
+        reg_native = terms.region(closed)
+
+        pb = ProgramBuilder()
+        _, roots_l = engine.emit_bundle(pb, reg_legacy, root_name="main", include_summed=True)
+        leaves_l, params_l = cost.region_payload(reg_legacy, target)
+        lits_l, exp_l = cost.region_contract(reg_legacy, roots=roots_l)
+
+        tb = TypedJobBuilder()
+        _, roots_n = engine.emit_bundle(tb, reg_native, root_name="main", include_summed=True)
+        leaves_n, params_n = cost.region_payload(reg_native, target)
+        lits_n, exp_n = cost.region_contract(reg_native, roots=roots_n)
+        n_nodes, n_seeds, n_roots = tb.build()
+
+        t0 = time.perf_counter()
+        out_legacy = _rime.algebra_saturate_and_extract(
+            pb.build(), reg_legacy.equations, reg_legacy.depth, admitted, target, "fused",
+            leaves_l, params_l, root_name="main", compute_before=True, also_extract_stable=True,
+            per_root_variants=4, literals=lits_l, expected_roots=exp_l,
+        )
+        t_legacy = (time.perf_counter() - t0) * 1000.0
+
+        t1 = time.perf_counter()
+        out_native = _rime.native_algebra_saturate_and_extract(
+            n_nodes, n_seeds, n_roots, reg_native.equations, reg_native.depth, admitted, target,
+            "fused", leaves_n, params_n, root_name="main", compute_before=True,
+            also_extract_stable=True, per_root_variants=4, literals=lits_n, expected_roots=exp_n,
+        )
+        t_native = (time.perf_counter() - t1) * 1000.0
+
+        assert out_legacy["status"] == "complete"
+        assert decode_arena(out_legacy["arena"]) == decode_checked_dag(out_native["dag"])
+        assert np.isclose(
+            out_legacy["total_cost"][0]["valued"], out_native["total_cost"][0]["valued"], rtol=0.0, atol=1e-12
+        )
+        assert out_legacy["total_work"] == out_native["total_work"]
+        assert (out_legacy["stable"] is None) == (out_native["stable"] is None)
+        if out_legacy["stable"] is not None and out_native["stable"] is not None:
+            assert decode_arena(out_legacy["stable"][0]) == decode_checked_dag(out_native["stable"][0])
+        assert len(out_legacy["per_root_variants"]) == len(out_native["per_root_variants"])
+        print(f"NATIVE_PY_BENCH {label}: legacy={t_legacy:.2f}ms native={t_native:.2f}ms speedup={t_legacy / max(t_native, 1e-6):.2f}x")
+
+        # Priced traced region parity
+        p_leg = _rime.algebra_price_traced_region(
+            pb.build(), target, "fused", leaves_l, params_l, root_name="main",
+            literals=lits_l, expected_roots=exp_l,
+        )
+        p_nat = _rime.native_algebra_price_traced_region(
+            n_nodes, n_seeds, n_roots, target, "fused", leaves_n, params_n, root_name="main",
+            literals=lits_n, expected_roots=exp_n,
+        )
+        assert p_leg["work"] == p_nat["work"]
+        assert np.isclose(p_leg["cost"][0]["valued"], p_nat["cost"][0]["valued"], rtol=0.0, atol=1e-12)
+
+    # 2. Equivalence checking parity (distributivity).
+    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a @ c) + (b @ c), (a + b) @ c))(
+        ShapedArray((16, 32), jnp.bfloat16),
+        ShapedArray((16, 32), jnp.bfloat16),
+        ShapedArray((32, 16), jnp.bfloat16),
+    )
+    reg_eq = terms.region(closed_eq)
+    tb_eq = TypedJobBuilder()
+    engine.emit_region(tb_eq, reg_eq, include_summed=True)
+    r0, r1 = reg_eq.outputs[0], reg_eq.outputs[1]
+    assert r0 is not None and r1 is not None
+    tb_eq.emit_root("lhs", r0)
+    tb_eq.emit_root("rhs", r1)
+    eq_nodes, eq_seeds, eq_roots = tb_eq.build()
+    assert _rime.native_algebra_check_equivalences(
+        eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted, [("lhs", "rhs")]
+    ) == [True]
+
+    # 3. Scan token affine recognition parity via `TypedJobBuilder.bind_form_of`.
+    tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
+        Token.column(Token.value(1)).times(Token.row(Token.value(2)))
+    )
+    tok_read = Token.read(Token.value(3), Token.state())
+    pb_tok = ProgramBuilder()
+    h_u = pb_tok.bind(tok_update)
+    h_r = pb_tok.bind(tok_read)
+    pb_tok.emit_raw(f'(set (rime_token_root "update") (form_of {h_u}))')
+    pb_tok.emit_raw(f'(set (rime_token_root "readout") (form_of {h_r}))')
+    tok_leg = _rime.algebra_derive_scan_token(False, pb_tok.build(), 4, ["update", "readout"])
+
+    tb_tok = TypedJobBuilder()
+    tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
+    tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
+    tn, ts, tr = tb_tok.build()
+    tok_res = _rime.native_algebra_derive_scan_token(False, tn, ts, tr, 4, ["update", "readout"])
+    assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
+    assert tok_leg["arenas"][0] is not None and tok_leg["arenas"][1] is not None
+    assert decode_checked_dag(tok_res["dags"][0]) == decode_arena(tok_leg["arenas"][0])
+    assert decode_checked_dag(tok_res["dags"][1]) == decode_arena(tok_leg["arenas"][1])
+    assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
+    assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
+
+    # 4. Scan chunk derivation parity.
+    extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
+    chunk_loop = Chunk.plain(Chunk.token("U"))
+    chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
+    pb_ch = ProgramBuilder()
+    pb_ch.emit_root("rime_chunk_root", "root", chunk_root)
+    tb_ch = TypedJobBuilder()
+    tb_ch.emit_root("root", chunk_root)
+    for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
+        pb_ch.emit_set("rows_of", (val_node,), rows)
+        pb_ch.emit_set("columns_of", (val_node,), cols)
+        tb_ch.emit_set("rows_of", (val_node,), rows)
+        tb_ch.emit_set("columns_of", (val_node,), cols)
+    ch_leg = _rime.algebra_derive_scan_chunk(
+        False, False, 0, False, False, False, 64, 32, 32, 1, 1,
+        target, "fused", ["default"], True, None, pb_ch.build(), 4,
+    )
+    cn, cs, cr = tb_ch.build()
+    ch_res = _rime.native_algebra_derive_scan_chunk(
+        False, False, 0, False, False, False, 64, 32, 32, 1, 1,
+        target, "fused", ["default"], True, None, cn, cs, cr, 4,
+    )
+    assert ch_leg["status"] == "complete"
+    assert decode_checked_dag(ch_res["dag"]) == decode_arena(ch_leg["arena"])
+    assert ch_res["critical_work"] == ch_leg["critical_work"]
+    assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
+
+    # 5. Interactive `RimeNativeSession` delta ingestion + O(1) relation/function queries.
+    with _rime.RimeNativeSession() as sess:
+        tb_s = TypedJobBuilder()
+        x = Term.leaf(0)
+        x_id = tb_s.bind(x)
+        tb_s.emit_set("walked", (x,), 1)
+        tb_s.emit_relation("local", x)
+        dn, ds, dr = tb_s.take_delta()
+        sess.ingest_delta(dn, ds, dr)
+        assert sess.check_rel(rel_id("local"), [x_id]) is True
+        assert sess.has_func(func_id("walked"), [x_id]) is True
+        assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
+        assert sess.node_count() > 0

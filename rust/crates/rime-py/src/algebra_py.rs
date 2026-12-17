@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyOSError, PyValueError};
 use pyo3::prelude::*;
@@ -17,7 +18,7 @@ use rime_algebra::ast::{
     Action, Expr, Fact, RuleFamilySpec, RuleSpec, RulesetSpec, compile_runtime_ruleset,
 };
 use rime_algebra::derive_rules;
-use rime_algebra::egraph::compile::compile_rule_spec;
+use rime_algebra::egraph::compile::compile_runtime_native_ruleset;
 use rime_algebra::engine::{
     AlgebraError, ChunkDeriveOutcome, DEFAULT_SATURATION, DerivationPlanResult, EGraphSession,
     ExtractedRegionOutcome, ExtractedRegionResult, MilpSession, MilpStepProblem, RegionExtractJob,
@@ -44,11 +45,12 @@ use rime_canon::framing::from_hex;
 use rime_facts::op_work::{DotArithmeticSpec, FormsTable};
 
 use crate::facts_py::{PyWork, extract_target};
+use crate::native_algebra_py::PyCompiledRuleset;
 
 pyo3::create_exception!(_rime, GreedyDearerError, PyValueError);
 pyo3::create_exception!(_rime, StoreTornError, PyValueError);
 
-fn val_err(msg: impl ToString) -> PyErr {
+pub(crate) fn val_err(msg: impl ToString) -> PyErr {
     PyValueError::new_err(msg.to_string())
 }
 
@@ -60,7 +62,7 @@ fn store_err(err: StoreError) -> PyErr {
     }
 }
 
-fn alg_err(err: AlgebraError) -> PyErr {
+pub(crate) fn alg_err(err: AlgebraError) -> PyErr {
     match err {
         AlgebraError::GreedyDearerThanExact { .. } => GreedyDearerError::new_err(err.to_string()),
         other => PyValueError::new_err(other.to_string()),
@@ -437,18 +439,28 @@ fn algebra_compile_runtime_ruleset<'py>(
     egglog_id: &str,
     rules_ast: &Bound<'_, PyList>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let mut parsed_with_sorts = Vec::with_capacity(rules_ast.len());
     let mut parsed = Vec::with_capacity(rules_ast.len());
-    for (idx, item) in rules_ast.iter().enumerate() {
+    for item in rules_ast.iter() {
         let (spec, declared_sorts) = py_to_rule(&item)?;
-        // Statically type-check every runtime rule against the closed schema BEFORE installation
-        // (unknown symbols, arities, declared variable sorts, bound action vars, and action sorts).
-        compile_rule_spec(idx as u32, &spec, &declared_sorts, true, true)
-            .map_err(|err| val_err(format!("invalid runtime rule {idx} in {egglog_id:?}: {err}")))?;
-        parsed.push(spec);
+        parsed.push(spec.clone());
+        parsed_with_sorts.push((spec, declared_sorts));
     }
+    // Statically type-check and compile every runtime rule against the closed schema BEFORE
+    // installation (unknown symbols, arities, declared variable sorts, bound vars, action sorts).
+    let native_ruleset = compile_runtime_native_ruleset(egglog_id, &parsed_with_sorts)
+        .map_err(|(idx, err)| {
+            val_err(format!("invalid runtime rule {idx} in {egglog_id:?}: {err}"))
+        })?;
     let compiled = compile_runtime_ruleset(egglog_id, &parsed);
     let out = PyDict::new(py);
     out.set_item("egglog_source", compiled.egglog_source)?;
+    out.set_item(
+        "compiled",
+        PyCompiledRuleset {
+            inner: Arc::new(native_ruleset),
+        },
+    )?;
     let hp = PyDict::new(py);
     for (root, pats) in compiled.head_patterns {
         hp.set_item(root, pats)?;
@@ -747,7 +759,7 @@ fn algebra_scan_chunk_header(
 // Native saturation + pricing + DAG extraction + parallel rayon batch
 // ---------------------------------------------------------------------------
 
-fn parse_schedule(name: &str) -> PyResult<PriceSchedule> {
+pub(crate) fn parse_schedule(name: &str) -> PyResult<PriceSchedule> {
     match name {
         "fused" => Ok(PriceSchedule::Fused),
         "walk" => Ok(PriceSchedule::Walk),
@@ -929,7 +941,7 @@ fn parse_params(obj: &Bound<'_, PyList>) -> PyResult<Vec<ParamPriceInfo>> {
     Ok(out)
 }
 
-fn report_to_py<'py>(py: Python<'py>, rep: &SaturationReport) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn report_to_py<'py>(py: Python<'py>, rep: &SaturationReport) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("equations", rep.equations)?;
     d.set_item("admitted", rep.admitted.clone())?;
@@ -946,7 +958,7 @@ fn report_to_py<'py>(py: Python<'py>, rep: &SaturationReport) -> PyResult<Bound<
     Ok(d)
 }
 
-fn cost_to_py<'py>(py: Python<'py>, cost: &MultiLevelCost) -> PyResult<Bound<'py, PyList>> {
+pub(crate) fn cost_to_py<'py>(py: Python<'py>, cost: &MultiLevelCost) -> PyResult<Bound<'py, PyList>> {
     let out = PyList::empty(py);
     for lvl in &cost.levels {
         let d = PyDict::new(py);
@@ -1273,7 +1285,7 @@ fn algebra_product_work(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_price_spec(
+pub(crate) fn build_price_spec(
     target: &Bound<'_, PyAny>,
     schedule: &str,
     stable: bool,
