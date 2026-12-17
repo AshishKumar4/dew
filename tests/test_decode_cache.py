@@ -418,8 +418,8 @@ def test_a_server_draws_each_request_at_its_own_count_of_a_looped_models_passes(
     token and the prompts in one row, each token at its row's count, and over a pool of pages; a later
     round at other counts on the one program its first count compiled (row 17291). Over one cache its
     passes share too, each row's last pass's entries kept at its tokens' slots, through the pages its table
-    names over a pool (`kv_retention.kept_rows`; row 17480: a pool of pages kept no row's own, and a fewer count
-    was refused at the request)."""
+    names over a pool (`kv_retention.kept_rows`; row 17480: a pool of pages kept no row's own, and a fewer
+    count was refused at the request)."""
     from steady_state import steady_state
 
     from dew.inference import TextGeneration

@@ -305,11 +305,11 @@ def a_softcapped_model_decodes_a_paged_cache_on_par_with_its_compact_cache():
 
 
 def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_places_them():
-    """A retention of each row's last pass over a pool of pages (`kv_retention.kept_rows`, a stopping or counted
-    loop's over a cache its passes share): the slots a call's tokens of an exited row took, after its cursor
-    as the call found it, read back from the held pool through the pages its table names, a token crossing
-    into its next page among them; every other slot, a row still running's and the pool's rest, as the
-    latest pass left it (row 17480's review: an exit's witness left the pooled retention unread)."""
+    """A retention of each row's last pass over a pool of pages (`kv_retention.kept_rows`, a stopping or
+    counted loop's over a cache its passes share): the slots a call's tokens of an exited row took, after its
+    cursor as the call found it, read back from the held pool through the pages its table names, a token
+    crossing into its next page among them; every other slot, a row still running's and the pool's rest, as
+    the latest pass left it (row 17480's review: an exit's witness left the pooled retention unread)."""
     from dew.nn.kv_cache import CURSOR, TABLE
     from dew.nn.kv_retention import CallTokens, kept_rows
 
@@ -330,6 +330,47 @@ def test_a_retention_restores_each_exited_rows_written_slots_where_its_table_pla
     for page, offset in ((2, 3), (0, 0)):
         expected[:, page, offset] = np.asarray(held_pool)[:, page, offset]
     np.testing.assert_array_equal(pool, expected)
+
+
+@pytest.mark.parametrize("offloaded", [False, True], ids=["device", "offloaded"])
+def test_a_retention_restores_a_slot_leafs_windows_its_exited_rows_tokens_closed(offloaded):
+    """A retention (`kv_retention.kept_rows`) of a paged store's slot leaf of an entry a run of four slots
+    (`SlotLeaf(per=4)`, a QSA indexer's compressed windows, `INDEX_WINDOWS`) in pages of eight slots, two
+    entries a page: an exited row's tokens closing a window at slot 7 and running into slot 8 have its
+    entries as the held pass left them at the pages those slots lie in, the window slot 7 closed at its
+    page's second entry (`kv_cache._entry_at`), on the device or offloaded; a running row's, and every other
+    page's, as the latest pass left them (row 17480's review: a retention read a slot leaf's entries as a
+    page's slots, its window at another's entry)."""
+    from jax.sharding import SingleDeviceSharding
+
+    from dew.nn.kv_cache import CURSOR, INDEX_WINDOWS, TABLE
+    from dew.nn.kv_retention import CallTokens, kept_rows
+
+    pages, size, per, width = 4, 8, 4, 3
+    keys = jnp.zeros((1, pages, size, 2), jnp.float32)
+    entries = (1, pages, size // per, width)
+    held = jnp.arange(np.prod(entries), dtype=jnp.float32).reshape(entries) + 1
+    latest = -held
+    if offloaded:
+        host = SingleDeviceSharding(jax.devices()[0], memory_kind="pinned_host")
+        held, latest = jax.device_put(held, host), jax.device_put(latest, host)
+    table = jnp.asarray([[2, 0], [1, 3]], jnp.int32)
+    entering = jnp.asarray([6, 2], jnp.int32)
+
+    def store(windows, cursor):
+        return {"layers_0": {"attention": {"cached_key": keys, INDEX_WINDOWS: windows, TABLE: table,
+                                           CURSOR: cursor}}}
+
+    kept = kept_rows(store(held, entering + 3), store(latest, entering + 3), jnp.asarray([True, False]),
+                     store(held, entering), CallTokens((2, 3)))
+    windows = np.asarray(jax.device_get(kept["layers_0"]["attention"][INDEX_WINDOWS]))
+    expected = np.asarray(jax.device_get(latest)).copy()
+    # Row 0's tokens at slots 6, 7 and 8: its first page (2) whole, the window slot 7 closed its second entry,
+    # and its second page (0), slot 8's.
+    for page in (2, 0):
+        expected[:, page] = np.asarray(jax.device_get(held))[:, page]
+    np.testing.assert_array_equal(windows, expected)
+    np.testing.assert_array_equal(windows[:, 2, 7 % size // per], np.asarray(jax.device_get(held))[:, 2, 1])
 
 
 def test_a_retention_of_an_offloaded_pool_moves_its_restored_slots_alone():

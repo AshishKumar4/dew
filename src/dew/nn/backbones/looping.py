@@ -2126,9 +2126,9 @@ class _Passes:
         under `exit_by='row'`; the last its count reaches over a cache its passes share,
         `loop_window.counted_passes`): `chosen`, the entries as the passes before left them for the rows
         already `exited` (or past their count), `latest`'s, this pass's, for the rest, a pool of pages at the
-        slots the call's `tokens` `[B, S]` of those rows took (`kv_retention.kept_rows`); a later call's tokens
-        read each earlier row's last pass's keys, values and states. One cache beside the working one, never
-        one a pass (row 13059)."""
+        slots the call's `tokens` `[B, S]` of those rows took (`kv_retention.kept_rows`); a later call's
+        tokens read each earlier row's last pass's keys, values and states. One cache beside the working one,
+        never one a pass (row 13059)."""
         metadata = self.inputs.get('attention_metadata')
         call = CallTokens(tokens, self.valid, None if metadata is None else metadata.admitted,
                           self.model.kv_cache.groups)
