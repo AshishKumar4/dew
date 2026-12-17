@@ -2282,9 +2282,8 @@ class _Build:
             rows = _repeated(rows, None, _name(pipeline), self.loading)
         elif self.training and not (self.lowering.records_unending or self.lowering.rooted) and drop:
             rows = rows[: len(rows) // batch_stage.size * batch_stage.size]
-        written: dict[int, pygrain.MapDataset] = {}
         if self.training and batch_stage.balance is not None:
-            rows, after, written = balancing.delivered(self, rows, pipeline, partition, batch_stage.size)
+            rows, after = balancing.delivered(self, rows, pipeline, partition, batch_stage.size)
             rows = balancing.ordered(self, rows, pipeline, partition)
         whole = rows
         # The records after a resume's count go to the shares in turn from the first of them on
@@ -2301,7 +2300,7 @@ class _Build:
             batches = batches.map(FilledBatch(size, real=real, marked=evened))
             if evened and len(whole):
                 batches = _evened(batches, whole, -(-len(whole) // batch_stage.size), size, batch_stage)
-        batches = balancing.payloads(self, batches, pipeline, partition, after, written)
+        batches = self.placed(batches, pipeline, partition, after)
         batches = batches[offset // batch_stage.size :]
         # A count of records that ends inside a batch, as a batch ramp saves, resumes past the
         # records of that batch the run read, in the order it read its batches: the share's rows

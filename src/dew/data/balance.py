@@ -20,8 +20,7 @@ import bisect
 import dataclasses
 import functools
 import sys
-import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar, Literal
 
 import grain.experimental as gx
@@ -33,17 +32,7 @@ from dew.data.analysis import _written
 from dew.data.completion import ROWS, Completed, Numbered, evenly, released_in_place
 from dew.data.dataset import DataPartition, IndexedRows
 from dew.data.ordering import Placed, Windowed, WindowOrder
-from dew.data.pipeline import (
-    CONSUMED,
-    TOKEN_FIELDS,
-    MapWithIndex,
-    Pack,
-    PackedLayout,
-    Pipeline,
-    RandomMap,
-    Shuffle,
-    WorkBalance,
-)
+from dew.data.pipeline import CONSUMED, TOKEN_FIELDS, Pack, PackedLayout, Pipeline, Shuffle, WorkBalance
 from dew.data.staging import Stage
 
 if TYPE_CHECKING:
@@ -334,82 +323,24 @@ def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: 
     return Delivered(rows, order, size)
 
 
-class _Slot(pygrain.MapDataset[Batch]):
-    """The batch a stage reads at every index (`Written`): the one this thread set last, so the stage draws
-    at the index it is asked for, whichever batch it makes."""
-
-    def __init__(self):
-        super().__init__([])
-        self.held = threading.local()
-
-    def __len__(self) -> int:
-        return sys.maxsize
-
-    def __getitem__(self, index):
-        return self.held.batch
-
-    def __str__(self) -> str:
-        return "_Slot()"
-
-
-class Written(IndexedRows[Batch]):
-    """`batches`, delivered (`delivered`), through a stage written before a stage that moved them, each at
-    the place it holds in the order written at that stage (`numbers`, each delivered batch's): a random
-    step draws for each batch as the written pipeline draws for it, and a step reading its index reads that
-    place (`staged`, the stage over the batch at each index, `_Slot`)."""
-
-    def __init__(self, batches: pygrain.MapDataset, numbers: pygrain.MapDataset,
-                 staged: Callable[[pygrain.MapDataset], pygrain.MapDataset]):
-        super().__init__([batches, numbers])
-        self._batches, self._numbers, self._slot = batches, numbers, _Slot()
-        self._staged = staged(self._slot)
-
-    def __len__(self) -> int:
-        return len(self._batches)
-
-    def record(self, index: int) -> Batch | None:
-        batch = self._batches[index]
-        if batch is None:
-            return None
-        self._slot.held.batch = batch
-        return self._staged[int(np.asarray(self._numbers[index]))]
-
-
-def payloads(build: _Build, batches: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition,
-             after: tuple[int, ...], written: Mapping[int, pygrain.MapDataset]) -> pygrain.MapDataset:
-    """`batches` through the stages after their batch at `after` that hold a place in them (`_Build.placed`):
-    a stage that reads its index (a random step's draws, a map of the index) written before a stage that
-    moved them, which their delivery ran first (`delivered`), at each batch's place in the order written
-    at it (`written`, `Written`); every other stage where it stands, an index-free one commuting with the
-    moves."""
-    for at in after:
-        if at not in written:
-            batches = build.placed(batches, pipeline, partition, (at,))
-            continue
-        batches = Written(batches, written[at], functools.partial(
-            build.stage, stage=pipeline.stages[at], pipeline=pipeline, partition=partition, at=at))
-    return batches
-
-
 def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, partition: DataPartition,
               size: int, *, counted: bool = True, repeats: Repeats | None = None
-              ) -> tuple[pygrain.MapDataset, tuple[int, ...], dict[int, pygrain.MapDataset]]:
+              ) -> tuple[pygrain.MapDataset, tuple[int, ...]]:
     """A global order's `rows` in the order the stages after its batch of `size` deliver them (`Delivered`),
     where a batch ramp's steps, which a balance deals, cut them (`DataPartition.ramp`): the places the stages
     that move its batches (`_MOVES`) draw over their numbers, a short last batch filled as the read fills one
     (`Filled`, its repeats as `repeats` says: marked where `counted`, the read's own rows, else kept), each
     rows' counts held where the stage holds
     a batch's (`dew.data.completion`, a row at a time, over the batches a window draws; none where not
-    `counted`); the stages after the batch left to run, in their order: those that hold no place in it, and
-    those that make each batch's payload (a map), which run on the batches the balance deals; and, for each
-    of those that reads its index (`RandomMap`'s draws, `MapWithIndex`) written before a stage that moves the
-    batches, each delivered batch's place in the order written at it (`payloads`). With no ramp, or no stage
-    that moves the batches, `rows` as they are: a balance deals each batch whole wherever it goes."""
+    `counted`); and the stages after the batch left to run, in their order: those that hold no place in it,
+    and those that make each batch's payload (a map), which run on the batches the balance deals. With no
+    ramp, or no stage that moves the batches, `rows` as they are: a balance deals each batch whole wherever
+    it goes."""
     from dew.data.lowering import _MOVES
 
     after = pipeline.after_batch
     if not partition.ramp or not delivers(pipeline):
-        return rows, after, {}
+        return rows, after
     placing = [at for at in after if isinstance(pipeline.stages[at], _MOVES)]
     if len(rows) != sys.maxsize and len(rows) % size:
         # A short last batch dropped where the batch drops it, else filled as the read fills one.
@@ -430,19 +361,7 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
             blocks = evenly(None if window is None else window * size)
             placing_order = functools.partial(_delivered_as, order=order, size=size)
             rows = released_in_place(rows, placing_order, hold, ROWS, blocks=blocks)
-    # Each delivered batch's place in the order a stage reading its index is written over: its moves before
-    # it run on the batches' numbers, its moves after it give each delivered batch its number there.
-    count = sys.maxsize if len(rows) == sys.maxsize else len(rows) // size
-    written: dict[int, pygrain.MapDataset] = {}
-    for at in after:
-        later = tuple(move for move in placing if move > at)
-        if not later or not isinstance(pipeline.stages[at], (RandomMap, MapWithIndex)):
-            continue
-        before = tuple(move for move in placing if move < at)
-        reached = build.placed(pygrain.MapDataset.range(count), pipeline, partition, before, counted=False)
-        written[at] = build.placed(pygrain.MapDataset.range(len(reached)), pipeline, partition, later,
-                                   counted=False)
-    return rows, tuple(at for at in after if at not in placing), written
+    return rows, tuple(at for at in after if at not in placing)
 
 
 @dataclasses.dataclass(frozen=True)
