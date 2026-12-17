@@ -270,10 +270,13 @@ def test_a_cached_greedy_continuation_reads_each_cache_as_vllm_keeps_it(mode, lo
 @pytest.mark.compiles_at_run(reason="a step's program's structure, no check-1 site")
 @pytest.mark.parametrize('mode', ['per_loop', 'last_loop'])
 def test_a_cached_step_runs_its_later_passes_as_one_body(mode):
-    """A decode step runs its block's later passes as one scan over them (`looping.run_loop`, ledger
-    642): at four loops and at eight, one scan of three and seven passes with the same body; under the
-    last-loop cache, whose last pass keeps its writes, of two and six, the last after it. So a step's
-    program holds the first pass, one later pass and, under that cache, the last, whatever the count."""
+    """A decode step runs its block's later passes as one body (`looping.run_loop`, ledger 642), whatever the
+    count: under the per-loop cache each later pass a call of the one program traced once, its equations the
+    step's straight run (`loop_stopping.traced_once`), each pass adding the same equations and no scan
+    stacking every pass's cache (row 17288: a stacked decode cache cost a device copy a token); under the
+    last-loop cache, whose last pass keeps its writes, one scan of two and six passes at four loops and at
+    eight with the same body, the last after it. So a step's program holds the first pass, one later pass
+    and, under that cache, the last."""
     loaded = load()
     ids = jnp.asarray(REFERENCE['input_ids'][:, :1])
 
@@ -282,13 +285,20 @@ def test_a_cached_step_runs_its_later_passes_as_one_body(mode):
         cache = model.init(jax.random.key(0), ids, decode=True)['cache']
         graph = jax.make_jaxpr(lambda variables, cache: model.apply(
             {**variables, 'cache': cache}, ids, decode=True, mutable=['cache']))(loaded.variables, cache)
-        (scan,) = (equation for equation in graph.jaxpr.eqns if equation.primitive.name == 'scan')
+        scans = [equation for equation in graph.jaxpr.eqns if equation.primitive.name == 'scan']
+        if mode == 'per_loop':
+            assert not scans
+            return len(graph.jaxpr.eqns)
+        (scan,) = scans
         body = sorted(str(equation.primitive) for equation in scan.params['jaxpr'].eqns)
         return scan.params['length'], body
 
+    if mode == 'per_loop':
+        four, five, eight = program(4), program(5), program(8)
+        assert eight - four == 4 * (five - four) > 0
+        return
     (four, body), (eight, deep) = program(4), program(8)
-    kept = mode == 'last_loop'
-    assert (four, eight) == (3 - kept, 7 - kept) and body == deep
+    assert (four, eight) == (2, 6) and body == deep
 
 
 @attending("xla")
