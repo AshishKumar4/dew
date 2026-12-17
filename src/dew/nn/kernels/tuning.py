@@ -349,14 +349,15 @@ def _located(name: str) -> type:
 
 
 _KINDS = (
+    # A host constant by its values (`traced_operand`'s none), which its launch reads as it traces: before a
+    # shape and dtype, whose tags its object carries too.
+    _Kind("host", lambda value: isinstance(value, np.ndarray), lambda value: value.tobytes().hex(),
+          _host_array, beside=lambda value: {"shape": list(value.shape), "dtype": str(value.dtype)}),
     # A shape and dtype before a dtype, whose tag its object carries too.
     _Kind("shape", lambda value: isinstance(value, jax.ShapeDtypeStruct), lambda value: list(value.shape),
          lambda stored: jax.ShapeDtypeStruct(_field(_records.integers, stored.get("shape"), "shape"),
                                              _dtype(_field(_records.text, stored.get("dtype"), "dtype"))),
          beside=lambda value: {"dtype": str(value.dtype)}),
-    # A host constant by its values (`traced_operand`'s none), which its launch reads as it traces.
-    _Kind("host", lambda value: isinstance(value, np.ndarray), lambda value: value.tobytes().hex(),
-          _host_array, beside=lambda value: {"shape": list(value.shape), "dtype": str(value.dtype)}),
     _Kind("dtype", lambda value: isinstance(value, np.dtype), str,
          lambda stored: _dtype(_field(_records.text, stored.get("dtype"), "dtype"))),
     # Built-in bytes alone (a packed matrix's form digest): a bytes-valued enum member stays an enum's.
