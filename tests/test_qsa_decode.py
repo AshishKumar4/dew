@@ -140,7 +140,9 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
     five keys it keeps, so no product reads the cache's 96 keys (where its selection scored every slot and
     its attention read them all), and its documents' first slots are carried by the slots it writes and
     its document continues the slot's before it, so no running scan, sort, top-k or reduction reads them
-    (where each step ran a running maximum over the cache's documents, and a maximum over its row's)."""
+    (where each step ran a running maximum over the cache's documents, and a maximum over its row's), and
+    its windows wait normed and turned (`cached_windows`), so no root or rotary angle is taken over the 48
+    (where each step normed and turned every window again)."""
     from jax._src.interpreters import partial_eval
 
     capacity = 96
@@ -158,10 +160,13 @@ def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_cap
             for var in eq.invars if isinstance(var.aval, ShapedArray)]
     products = [shape for name, shape in read if name == "dot_general"]
     scans = [(name, shape) for name, shape in read if capacity in shape and name in SCANS]
+    windows = capacity // QSA_FIELDS["indexer_compress_ratio"]
+    rebuilt = [(name, shape) for name, shape in read if name in ("rsqrt", "cos", "sin") and windows in shape]
     assert products and not [shape for shape in products if capacity in shape], products
     budget = QSA_FIELDS["indexer_budget"] + QSA_FIELDS["indexer_compress_ratio"] - 1
     assert [shape for shape in products if budget in shape], products
     assert not scans, scans
+    assert not rebuilt, rebuilt
 
 
 def test_a_cached_qsa_prefill_pools_the_windows_it_closes_alone():
