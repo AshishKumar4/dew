@@ -1534,7 +1534,8 @@ def test_a_read_norms_reverse_takes_its_streams_cotangents_consumers_in_its_hook
 
 
 @pytest.mark.mesh(devices=2)
-@pytest.mark.parametrize("mix", ["given comb", "comb of the streams", "bf16 product", "tf32 product"])
+@pytest.mark.parametrize("mix", ["given comb", "comb of the streams", "bf16 product", "tf32 product",
+                                 "read raw and rounded"])
 @pytest.mark.parametrize("placed", ["one device", "tokens split"])
 def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_streams(placed, mix):
     """A hyper-connection read's norm (`norm_swiglu.collapsed_rms_norm`, interpreted as an H100 runs it)
@@ -1550,7 +1551,9 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
     digits); one stating TF32's products stays XLA's (`precision.exact_products`). A comb of the streams
     zeroes most rows of the mix, where the step stores the reverse's own cotangent, whose row sums a hooked
     launch's narrower tiles order apart from a plain one's: that step holds check 1 against the step as
-    written."""
+    written. A mix in fp32 its consumers read both as it is and rounded to bf16 is a side of the hook as
+    XLA writes it, its rounding formed in the hook from it: the mix's product kept, never a side whose
+    making the hook's region took."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
     from reference_error import assert_as_exact
@@ -1570,6 +1573,10 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
                 mixing = jnp.einsum("bsjd,bskd->bsjk", *mixing, preferred_element_type=wide)
             outputs, pull = jax.vjp(lambda each: read(each, pre, scale), streams)
             (dstreams,) = pull(outputs)
+            if mix == "read raw and rounded":
+                residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
+                                      preferred_element_type=wide)
+                return (dstreams.astype(wide) + residual + residual.astype(narrow).astype(wide)).astype(narrow)
             if mix == "tf32 product":
                 residual = jnp.einsum("bsjk,bskd->bsjd", mixing, following.astype(wide),
                                       preferred_element_type=wide,
@@ -1617,10 +1624,12 @@ def test_a_read_norms_reverse_forms_its_hooks_residual_cotangent_from_the_next_s
         elif mix != "tf32 product":
             assert_equal(dew.jit(step)(*drawn(0)), jax.jit(step)(*drawn(0)))
     # Where its hook forms the mix, the reverse reads the comb a pair of streams at a time and the next
-    # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix.
+    # streams' cotangent a row's streams (`norm_swiglu`'s parted roles), never the mix; a TF32 mix, the mix;
+    # a mix read raw and rounded, the mix twice: as it is, and to form its rounding from.
     sides = {tuple(sorted(each.arguments.arguments["side_parts"])) for each in launches
              if isinstance(each.op, norm_swiglu.RmsBackward) and each.arguments.arguments.get("cotangent")}
-    assert sides == {("rows",) if mix == "tf32 product" else ("rows", *("values",) * 4)}, sides
+    expected = {"tf32 product": ("rows",), "read raw and rounded": ("rows", "rows")}
+    assert sides == {expected.get(mix, ("rows", *("values",) * 4))}, sides
 
 
 def test_a_seams_reverse_for_its_weight_alone_takes_no_hook():

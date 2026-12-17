@@ -287,8 +287,9 @@ def _region(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
     # Its identity: the region over the values its equations read (a side's as the program reads it, its
     # broadcast's result), each side's array and the dimensions of the result it spans, and its pullback's.
     bounded = (*pullback.inputs, *(side.read for side in sided), *leaves)
+    # Each formed side by its place among the region's (`structure`'s order), so alike layers share a trace.
     key = ("hooked", pullback.identity, tuple((forms.aval(side.value), side.spans) for side in sided),
-           tuple((each.read, each.rows) for each in forming),
+           tuple((places.index(index.producer[each.read]), each.rows) for each in forming),
            index.structure(bounded, places, (*outputs, *pullback.rest)))
     return Written(places, inputs, (*outputs, *pullback.rest), at, call, key)
 
@@ -345,10 +346,11 @@ def _formed(index: Index, place: int, pullback: _Reached, chain: Sequence[tuple[
 def _forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts: int, columns: int,
              held: set[int], pulled: set[jcore.Var]) -> _Forming | None:
     """The region making `read` that its hook may form (`_Forming`): `read` made by an equation `parted`
-    binds, read by `readers` alone, and every equation before it of such making a value the region and
-    `readers` alone read; the values it reads from elsewhere its sides, each led by `read`'s rows and holding
-    past them a row's parts, a pair of them, its columns or nothing (`parted.ROLES`), none of the pullback's
-    results (`pulled`); None where no such region is."""
+    binds, read by `readers` alone, and every equation before it of such making a value the region alone
+    reads (one `readers` read too is a side of the hook, which the program then makes as written: a residual
+    the chain reads both as it is and rounded); the values it reads from elsewhere its sides, each led by
+    `read`'s rows and holding past them a row's parts, a pair of them, its columns or nothing
+    (`parted.ROLES`), none of the pullback's results (`pulled`); None where no such region is."""
     jaxpr, shape = index.jaxpr, shape_of(read)
     if read in index.escaping or not index.readers.get(read, set()) <= readers or read not in index.producer:
         return None
@@ -368,7 +370,8 @@ def _forming(index: Index, read: jcore.Var, readers: set[int], rows: int, parts:
         pending += [index.producer[var] for var in jaxpr.eqns[at].invars
                     if isinstance(var, jcore.Var) and var in index.producer]
     while read_out := {at for at in region for var in jaxpr.eqns[at].outvars
-                       if var in index.escaping or not index.readers.get(var, set()) <= region | readers}:
+                       if var in index.escaping
+                       or not index.readers.get(var, set()) <= (region | readers if var is read else region)}:
         region -= read_out
     if index.producer[read] not in region:
         return None
