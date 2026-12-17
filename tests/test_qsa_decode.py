@@ -440,6 +440,37 @@ def test_a_qsa_cached_call_past_its_rows_slots_scores_the_windows_its_cache_keep
 
 
 @attending("reference")
+@pytest.mark.parametrize("queries", [4, 8])
+def test_a_cached_qsa_call_hiding_a_key_selects_over_the_keys_it_sees(queries):
+    """Row 17613: a QSA layer's cached call of `queries` tokens over 32 slots past its budget, prefilled with
+    ten, hiding a key it sees (`attention_key_valid`): bit for bit the call over the pairwise mask it means
+    (its causal keys, the hidden one out), whose windows pool the keys it sees (`qsa_selection`), and not the
+    call hiding none. Four queries' kept keys gather (`_gathered`) and eight's pack as bits (`_bits_kept`),
+    each over the windows its cache keeps, the hidden key among them, where the call hid nothing."""
+    from dew.nn.inputs import AttentionMetadata, MixerCall
+    from dew.nn.mixers import MixerContext
+
+    prefill, capacity = 10, 32
+    context = MixerContext(emb_features=32, num_heads=4, num_kv_heads=2, head_dim=8, max_seq_len=capacity)
+    layer = mixers.build("qsa_attention", **QSA_FIELDS).build(context)()
+    x = jax.random.normal(jax.random.key(23), (2, prefill + queries, 32))
+    variables = layer.init(jax.random.key(22), x[:, :1], MixerCall(decode=True))
+    _, held = layer.apply(variables, x[:, :prefill], MixerCall(decode=True), mutable=["cache"])
+    valid = jnp.ones((2, capacity), bool).at[:, 2].set(False)
+    slots = jnp.arange(capacity)
+    seen = (slots[None, None, :] <= prefill + jnp.arange(queries)[None, :, None]) & valid[:, None, :]
+
+    def call(**metadata):
+        out, _ = layer.apply({**variables, "cache": held["cache"]}, x[:, prefill:],
+                             MixerCall(AttentionMetadata(**metadata), decode=True), mutable=["cache"])
+        return np.asarray(out)
+
+    hidden = call(key_valid=valid)
+    assert hidden.tobytes() == call(pairwise_mask=seen).tobytes()
+    assert hidden.tobytes() != call().tobytes()
+
+
+@attending("reference")
 def test_a_cached_qsa_prefill_of_packed_documents_reads_each_documents_own_keys():
     """A QSA decoder's cached prefill of two packed documents over 16 slots, windows of four and one kept
     (`[A, A, A, B, B, B, B]`: its queries' kept keys, seven of seven, past the row's slots, so its selections

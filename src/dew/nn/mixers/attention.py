@@ -1589,15 +1589,19 @@ class CausalSelfAttention(nn.Module):
         document holds no more windows than it keeps."""
         assert self.qsa is not None
         if queries == 1:
-            return masking.mask is masking.cursor
+            return masking.mask is masking.cursor and masking.valid is None
         kept = self.qsa.blocks * self.qsa.indexer_compress_ratio + self.qsa.indexer_compress_ratio - 1
         return self._ordinary(masking) and queries * kept <= self.ctx.max_seq_len
 
     @staticmethod
     def _ordinary(masking: _Masking) -> bool:
         """Whether a cached call's queries see their own documents' keys alone (a speculative block, a
-        continuation), no mask, runs or fork's ancestors among their keys (`_gathered`, `_bits_kept`)."""
-        return masking.mask is None and masking.runs is None and masking.query_slots is None
+        continuation), no mask, runs, key validity or fork's ancestors among their keys (`_gathered`,
+        `_bits_kept`): the windows its cache keeps are each document's keys in turn (`closed_windows`),
+        where a query's windows are the keys it sees (the module doc of `dew.nn.qsa`), so a call hiding
+        keys among them (`attention_key_valid`) selects over those it sees (`qsa_selection`)."""
+        return (masking.mask is None and masking.runs is None and masking.valid is None
+                and masking.query_slots is None)
 
     def _bits_kept(self, masking: _Masking, query, store: KVStore, append, windows) -> _Masking:
         """An ordinary cached call whose queries' kept keys outnumber a row's slots (`_gathers_each`): each
