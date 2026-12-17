@@ -501,6 +501,48 @@ def test_a_staged_call_keeps_no_overwrite_of_its_last_token_alone():
         assert (STAGED in held) == (written == "every token"), (written, held)
 
 
+def _drawn_away(params):
+    """`params` each drawn a little away from its init, where a residual read's gates and a block's output
+    projections are zero and its passes would compute alike."""
+    leaves, tree = jax.tree.flatten(params)
+    return jax.tree.unflatten(tree, [
+        leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
+        for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
+
+
+def test_an_euler_loops_draft_walks_its_first_passes_short_and_verifies_every_pass():
+    """A speculative draft through the first passes of an Euler loop (`Loop.euler`, each pass moving its state
+    a share of the loop's steps) runs those passes alone, the short walk it asks for: its step writes the
+    more of the cache the more passes it runs and less than a step of every pass, its logits other than
+    every pass's, and the blocks it drafts emit the greedy walk each verify of every pass checks (row 17290's
+    review: the draft was refused, as a count that would leave the block's output short)."""
+    from dew.nn.backbones.decoder_stack import Loop
+    from dew.nn.inputs import ModelInputs
+    from dew.sampling.text import decode_ops, prefill_state
+
+    model = predictor("attention", num_nextn_predict_layers=0, loop=Loop(4, step_norm=False, euler=True))
+    prompts = jnp.asarray([[1, 2, 3], [4, 5, 6]], jnp.int32)
+    params = _drawn_away(jax.jit(model.init)(jax.random.key(0), prompts))
+    ops = decode_ops(model, params, 0, None)
+    state, _ = prefill_state(model, params, ModelInputs(prompts), ops)
+    token, active = jnp.asarray([7, 8], jnp.int32), jnp.ones(2, bool)
+
+    def written(after) -> int:
+        return sum(int(np.sum(np.asarray(new) != np.asarray(old)))
+                   for new, old in zip(jax.tree.leaves(after.cache), jax.tree.leaves(state.cache), strict=True))
+
+    drafts = [ops.shallow(state, token, active, passes) for passes in (1, 2, 3)]
+    full = ops.advance(state, token, active)
+    counts = [written(drafted) for drafted, _ in drafts]
+    assert 0 < counts[0] < counts[1] < counts[2] < written(full), counts
+    assert drafts[1][1].shape == full.logits.shape
+    assert not np.array_equal(np.asarray(drafts[1][1]), np.asarray(full.logits))
+    speculated = generate(model, params, prompts, 6, key=jax.random.key(0),
+                          sampling=Sampling(temperature=0, strategy=Speculative(block=3, draft_passes=2)))
+    np.testing.assert_array_equal(np.asarray(speculated.tokens)[:, prompts.shape[1]:],
+                                  greedy_walk(model, params, prompts, 6))
+
+
 def looped_predictor():
     """A tiny decoder of two layers its loop runs three times over (`Loop`, Ouro's whole stack looped), with
     no prediction depth: a loop's own first passes draft for it (`Speculative.draft_passes`)."""
@@ -553,10 +595,7 @@ def test_a_draft_of_a_sampled_loops_first_passes_runs_its_plans_first_evaluation
     params = jax.jit(model.init)(jax.random.key(0), jnp.ones((2, 3), jnp.int32))
     # Every weight drawn away from its init (the reads' gates zero there), so each evaluation's read of the
     # walk moves what it computes.
-    leaves, tree = jax.tree.flatten(params)
-    params = jax.tree.unflatten(tree, [
-        leaf + 0.05 * jax.random.normal(key, leaf.shape, leaf.dtype)
-        for leaf, key in zip(leaves, jax.random.split(jax.random.key(1), len(leaves)), strict=True)])
+    params = _drawn_away(params)
 
     @jax.jit
     def drafted(prompts, token):
