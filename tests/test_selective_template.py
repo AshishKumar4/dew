@@ -1073,13 +1073,15 @@ def test_the_forward_chunk_hides_latency_as_its_family_does(generation_name):
 @pytest.mark.parametrize('packed', [False, True], ids=['one sequence', 'packed'])
 def test_the_forwards_shared_memory_is_what_mosaic_allocates(packed):
     """The forward's shared memory as the template counts it (`forward_scope`, `resources.scratch_bytes`) the
-    scratch Pallas states its kernel lowered for an H100 allocates (`lowered.mosaic_launch`), at the derived
+    scratch Pallas states its kernel lowered for an H100 allocates (`lowered_reads.mosaic_launch`), at the derived
     chunk, of a call from a zero state through the public dispatch (`recurrence_selective.selective_scan`, the
     template named), which hands the launch no state, so it streams none (`selective.Scan.entering`); and
     counted for an A100's family, whose walks scope their streams (row 3854, 3859)."""
     from kernel_compile import lowered_for
 
-    from dew.nn.kernels.lowered import kernel_calls, mosaic_launch
+    from lowered_reads import mosaic_launch
+
+    from dew.nn.kernels.lowered import kernel_calls
     from dew.nn.kernels.templates import kernel_names, resources
 
     length, states = 2048, 16
