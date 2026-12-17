@@ -37,7 +37,7 @@ from ..programs import holes
 from ..protocols import fixed_remat
 from ..scoped import applied_in_scope, row_streams
 from ..sharding import scanned_run, with_stacked_axes, with_unstacked_axes
-from .decoder_block import RematPolicy, Rematted, local_period_remat, scanned_remat
+from .decoder_block import RematPolicy, Rematted, SpanPhase, scanned_remat, span_phase
 
 SPANNED_ENDPOINTS = "spanned_endpoints"
 """The name a spanned pass's endpoints and sows take (`spanned_run`): what its reverse reads, which a
@@ -98,11 +98,12 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
     and a plain run's in a pass the loop recomputes (`bank` None, `carry` its stream alone) reading none.
     It returns the stream past the last sub-block, beside the state past it where `carry` holds one, each
     sub-block's offset written in the state's dtypes (`SpanState.closed`'s). Under a rung saying so
-    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint
-    (`decoder_block.local_period_remat`). What the layers sow, each sub-block's, is stacked
-    on the run's iteration axis, as the run's scan stacks it, a box its module made naming that axis none
-    (`with_stacked_axes`), and each sub-block reads its row of the stacked parameters and collections, a box's
-    names its row's (`with_unstacked_axes`), as Flax's scan of the run cuts them (row 16971).
+    (`RematPolicy.spanned_local`), the reverse recomputes each sub-block outside its layers' checkpoint, and
+    the forward, which keeps the endpoints alone, runs it outside it too (`decoder_block.span_phase`). What
+    the layers sow, each sub-block's, is stacked on the run's iteration axis, as the run's scan stacks it, a
+    box its module made naming that axis none (`with_stacked_axes`), and each sub-block reads its row of the
+    stacked parameters and collections, a box's names its row's (`with_unstacked_axes`), as Flax's scan of
+    the run cuts them (row 16971).
     The reverse reaches every operand a sub-block's derivative moves: what it sows takes its own cotangent
     (a router's scores a balance loss reads), and the metadata's floats (a cross-attention's context) sum
     theirs over the sub-blocks; what the model's own context holds for its layers (`_cache.ambient`: its
@@ -190,12 +191,14 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
             return (endpoints, sown), (endpoints, pulls)
 
         operands = (weights, others, rngs, rows, stream, initial, fixed, (read_weights, _cache.ambient()))
-        # The sub-block's program, staged in the forward's context under the layers' own checkpoint, and the
-        # values it closes over that a derivative moves (an interceptor's trainable coefficient), operands of
-        # the span's rule each; its reverse's replay staged apart, outside that checkpoint where the layers'
-        # rung says so (`local_period_remat`), its own values beside them (row 17115's review).
-        program, hoisted = _staged(row, operands, arrays, moving, replayed=False)
-        replay, held = (program, hoisted) if pulled else _staged(row, operands, arrays, moving, replayed=True)
+        # The sub-block's program, staged in the forward's context, and the values it closes over that a
+        # derivative moves (an interceptor's trainable coefficient), operands of the span's rule each: the
+        # forward's, which keeps its pullbacks under the layers' checkpoint, or where the reverse recomputes
+        # the sub-block, its endpoints alone, the layers as their rung computes them (row 17115's review);
+        # the reverse's replay staged apart, its own values beside them (`span_phase`).
+        program, hoisted = _staged(row, operands, arrays, moving, phase=None if pulled else 'forward')
+        replay, held = (program, hoisted) if pulled else _staged(row, operands, arrays, moving,
+                                                                  phase='replay')
         reverse = functools.partial(_pulled, _row_of(replay), count, moving)
         spanned = bind(
             Statement("test_a_residual_read_pass_holds_every_order_through_its_span", meaning=value),
@@ -210,18 +213,18 @@ def spanned_run(run: nn.Module, carry: SpanCarry | jax.Array, bank: SpanReads | 
 
 
 def _staged(row: Callable, operands: tuple, metadata: list, moving: tuple[int, ...], *,
-            replayed: bool) -> tuple[Callable, list]:
+            phase: SpanPhase | None) -> tuple[Callable, list]:
     """The program of a span's sub-block `row` that its reverse recomputes (`_pulled`), staged where the
     forward calls it (`jax.closure_convert`) over the first of the span's stacked `operands` (its weights,
     collections, streams and rows; its stream, initial offsets, fixed sources and row weights whole), in the
     forward's own context: the method interceptors installed around the call and a quantization's hooks (a
     direct `qwix.quantize_model`'s, installed for the model's call alone), which a reverse run after that call
-    returned no longer meets (row 17115's review); where the reverse `replayed` it, outside the layers'
-    checkpoint where their rung says so (`local_period_remat`). The program, and the values it closes over
-    that a derivative moves, which the span's rule takes as operands, their cotangents its own."""
+    returned no longer meets (row 17115's review); in a `phase` of a span whose reverse recomputes it, its
+    layers outside their checkpoint where their rung says so (`span_phase`). The program, and the values it
+    closes over that a derivative moves, which the span's rule takes as operands, their cotangents its own."""
     weights, others, rngs, rows, stream, initial, fixed, row_weights = operands
     first = functools.partial(jax.tree.map, lambda leaf: leaf[0])
-    with local_period_remat() if replayed else contextlib.nullcontext():
+    with contextlib.nullcontext() if phase is None else span_phase(phase):
         return jax.closure_convert(row, jnp.zeros((), jnp.int32), first(others), first(rngs), metadata,
                                    first(weights), first(rows), stream, initial, fixed, row_weights,
                                    [metadata[place] for place in moving])

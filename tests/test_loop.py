@@ -1832,8 +1832,8 @@ def test_a_recomputed_loop_under_a_local_save_list_computes_the_products_no_rung
         with jax.set_mesh(Mesh(compile_only_gpus("sm103", 1), ("data",))):
             return jax.jit(jax.grad(loss)).lower(params).compile().memory_analysis().temp_size_in_bytes
 
-    # A bf16 step's forward, compiled for a GPU, keeps its layers' checkpoint under the local list, so it
-    # holds no more (row 17115's review: the replay's program, staged outside it, ran the forward outside it).
+    # A bf16 step's span forward, compiled for a GPU, computes its layers as their rung does under the local
+    # list, so it holds no more (row 17115's review: the replay's program ran the forward as no rung does).
     assert temporaries(local) <= temporaries(listed)
 
 
