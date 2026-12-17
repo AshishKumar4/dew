@@ -583,6 +583,35 @@ def test_a_b200s_scattered_down_projection_takes_its_pairs_tile_each_cta_storing
     _compile_tiles("sm100", launch.op, launch.arguments, [("scattered down projection on a pair", tile)])
 
 
+@COMPILES_ON_CPU
+@lowers("sm100")
+def test_a_b200s_gathered_decode_of_tokens_eight_rows_do_not_divide_compiles():
+    """Row 17374: a decode step's 63 tokens, top-8 of 16 experts (three empty), read through their table by a
+    B200's gathered tcgen05 launch. TMA's four-row gathers address the tokens by the source's own extents
+    (the kernel argument's descriptor, untiled), which hold any count of rows; the copy's 8-row tiling of
+    the source only checks a view of it, rounded down, where it refused the 63 rows 8 does not divide. Its
+    kernel compiles within the B200's resources."""
+    from test_kernel_configs import _compile_tiles
+
+    bf16, experts, depth, width, tokens = jnp.bfloat16, 16, 512, 512, 63
+    sizes = jnp.asarray(np.bincount(np.arange(8 * tokens) % 13, minlength=experts), jnp.int32)
+    table = jnp.arange(8 * tokens, dtype=jnp.int32) % tokens
+
+    def product(x, w):
+        return gemm.gemm(x, w, sizes, compute=bf16, out_dtype=bf16, gather=table)
+
+    shapes = (jax.ShapeDtypeStruct((tokens, depth), bf16), jax.ShapeDtypeStruct((experts, depth, width), bf16))
+    with generation.assumed("sm100"), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launches:
+        jax.make_jaxpr(product)(*shapes)
+    mosaic_launches = [each for each in launches if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    [tile] = {each.config for each in mosaic_launches}
+    assert isinstance(tile, tiling.Tiles) and tile.family.startswith("tcgen05"), tile
+    launch = mosaic_launches[0]
+    held = launch.arguments.arguments["tokens"].shape
+    assert held[0] == tokens, held
+    _compile_tiles("sm100", launch.op, launch.arguments, [("gathered decode of 63 tokens", tile)])
+
+
 def test_a_spilled_gathered_tiles_first_rung_leaves_its_consumers_their_model():
     """`producers.rungs` of a gathered warpgroup MMA tile a compile refused at its producer's least, its
     consumers' model past the program's entry share (a fused gated paired launch at 128 x 128, its pair read
