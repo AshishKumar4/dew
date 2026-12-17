@@ -26,6 +26,7 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     Call,
     Held,
     Laid,
+    Laying,
     Operand,
     Tiles,
     chunk_liveness,
@@ -930,15 +931,14 @@ def _reverse_keyed(call: Call, h) -> tuple[Operand, object]:
 
 
 def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: int, *,
-                      table: Table | None, walks: int, walk_call: Call, looping: bool = False):
-    """`_reverse`'s `program` launched (`launch_kernel`): its outputs, its walked streams and its final
-    memories' streams, a program walking `tiles.walkers` value blocks of `walk_call`'s keys (a key block of
-    them where the states walk takes one, `states.walked_keys`); the corrected values' gradient where
-    it forms them (`Call.walks_values`), under a decay a key dimension the memory decay's sums, and a forked
-    call's `table`'s (`table_returned`); its staging and landing tiles, its walk over `sequences` lanes'
-    mean of chunks (a sequence each, its walks' table the `walks`-th operand, `sequence_live`; or, `looping`,
-    each lane's live sequences in turn, `lane_walks`) and its register model (`_reverse_held`,
-    `table_held`)."""
+                      table: Table | None, walks: int, walk_call: Call):
+    """`_reverse`'s `program(lanes, ...)` launched (`launch_kernel`): its outputs, its walked streams and its
+    final memories' streams, a program walking `tiles.walkers` value blocks of `walk_call`'s keys (a key
+    block of them where the states walk takes one, `states.walked_keys`); the corrected values' gradient
+    where it forms them (`Call.walks_values`), under a decay a key dimension the memory decay's sums, and a
+    forked call's `table`'s (`table_returned`); its staging and landing tiles, its walk over its lanes of the
+    table's `sequences` (`walk_lanes`, as `states._states_launched`'s), their mean of chunks, and its register
+    model (`_reverse_held`, `table_held`)."""
     chunk, bv = call.chunk, tiles.block_v
     walked_width = bv * tiles.walkers
     width, value_width, given = call.width, call.value_width, call.given
@@ -961,34 +961,35 @@ def _reverse_launched(program, call: Call, tiles: Tiles, batch: int, sequences: 
     finals = stream_blocks(**{f"final{i}": ((call.block, walked_width), final)
                               for i in range(key_width // call.block)})
     out_type = (*out_type, *(() if table is None else table_returned(call, table, batch)))
-    # The memory's carried gradient: three memory products a chunk, two without the delta rule's weights.
-    steps = call.chunks / sequences
     held = call.held
     final_landing, after = final_memory_landing(call, bv)
     # A sequence and head's value blocks adjacent in the launch's order, reading its keys while L2 holds them,
     # and a value block's key blocks reading its output's gradient (`states._states_launched`).
-    grid = {"sequences": sequences, "heads": call.heads, "blocks": value_width // walked_width}
+    grid = {"heads": call.heads, "blocks": value_width // walked_width}
     if key_width != width:
         grid["key_blocks"] = width // key_width
-    return launch_kernel(program, call, rows=0, out_type=out_type, grid=tuple(grid.values()),
-                         # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys
-                         # overflow an H100's block.
-                         grid_names=tuple(grid), blocks=blocks, stages=(1, 2),
-                         walks_roles=True,
-                         steps=steps, model=2 * (1 + call.walks_values + call.delta) * chunk * key_width
-                         * walked_width * steps,
-                         held=table_held(_reverse_held(walk_call, bv), call, table, bv),
-                         consumers=tiles.walkers, reducing=_coarse_reads(call),
-                         live=walked_live(walks, looping),
-                         staging=(*staging_tiles(call.family, held,
-                                                 *dict.fromkeys(((call.block, bv), (call.pair, bv)))),
-                                  (call.family.staged_memory((call.pair, bv), held.stored),)),
-                         once=finals,
-                         landing={**memory_landing(walk_call, bv),
-                                  **{f"corrected{b}": values.landing(call.pair, bv)
-                                     for b in range(call.pair_blocks if call.walks_values else 0)},
-                                  **final_landing, **table_landing(call, table is not None, bv)},
-                         after=after)
+    # Two deep where the block holds both, else one: fp32's two parts and 256-wide keys overflow an H100's
+    # block.
+    staged = dict.fromkeys(((call.block, bv), (call.pair, bv)))
+    landing = {**memory_landing(walk_call, bv),
+               **{f"corrected{b}": values.landing(call.pair, bv)
+                  for b in range(call.pair_blocks if call.walks_values else 0)},
+               **final_landing, **table_landing(call, table is not None, bv)}
+    laying: Laying = {"blocks": blocks, "stages": (1, 2), "consumers": tiles.walkers,
+                      "reducing": _coarse_reads(call), "once": finals, "after": after, "landing": landing,
+                      "staging": (*staging_tiles(call.family, held, *staged),
+                                  (call.family.staged_memory((call.pair, bv), held.stored),))}
+    modelled = table_held(_reverse_held(walk_call, bv), call, table, bv)
+    lanes, laid = walk_lanes(call, "recurrence_reverse", modelled, grid, sequences, laying,
+                             loops=table is None)
+    grid = {"sequences": lanes, **grid}
+    # The memory's carried gradient: three memory products a chunk, two without the delta rule's weights.
+    steps = call.chunks / lanes
+    return launch_kernel(functools.partial(program, lanes), call, name="recurrence_reverse", laid=laid,
+                         rows=0, out_type=out_type, grid=tuple(grid.values()), grid_names=tuple(grid),
+                         walks_roles=True, steps=steps,
+                         model=2 * (1 + call.walks_values + call.delta) * chunk * key_width * walked_width
+                         * steps, held=modelled, live=walked_live(walks, lanes < sequences), **laying)
 
 
 @lowered_once
@@ -1026,10 +1027,8 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
         "the walk takes the memories under a live decay a key dimension")
     returns = 0 if table is None else 1 + (table.held > 0)
     bound = sequences.shape[0]
-    lanes = walk_lanes(call, call.heads * (value_width // walked_width) * (width // key_width), bound,
-                       loops=table is None)
 
-    def program(at, q_ref, k_ref, w_ref, do_ref, local_ref, *refs, streams, staging, landing):
+    def program(lanes, at, q_ref, k_ref, w_ref, do_ref, local_ref, *refs, streams, staging, landing):
         prefix_refs, (dht_ref, seq_ref, *refs) = refs[:len(prefix)], refs[len(prefix):]
         entered_ref, refs = (refs[0], refs[1:]) if key_decays else (None, refs)
         taken = 0 if table is None else len(table.returning)
@@ -1106,8 +1105,8 @@ def _reverse(q, k, w, do, local, prefix: tuple, dht, sequences, call: Call, tile
     walked = (q, k, k if w is None else w, do, do if local is None else local, *prefix, dht, sequences)
     operands, walks = (*walked, *(() if memory is None else (memory,)),
                        *(() if table is None else table.returning)), len(walked) - 1
-    launched = _reverse_launched(program, call, tiles, batch, lanes, table=table, walks=walks,
-                                 walk_call=walk_call, looping=lanes < bound)(*operands)
+    launched = _reverse_launched(program, call, tiles, batch, bound, table=table, walks=walks,
+                                 walk_call=walk_call)(*operands)
     # A forked call's stored slots' gathered gradients the walk alone reads.
     return launched[:-1] if returns == 2 else launched
 

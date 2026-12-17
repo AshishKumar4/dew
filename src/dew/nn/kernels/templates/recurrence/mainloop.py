@@ -55,7 +55,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, Required, TypedDict
 
 import jax
 import jax.numpy as jnp
@@ -1504,6 +1504,22 @@ def _claims(call: Call, name: str, grid_names: tuple, consumers: int) -> tuple:
     return claimed, persisted, max(producer or 0, CLAIMING_REGISTERS)
 
 
+class Laying(TypedDict, total=False):
+    """A walk launch's description beside its grid and register model, as `walk_lanes` lays it and
+    `launch_kernel` launches it (their arguments' meanings `launch_kernel`'s)."""
+
+    blocks: Required[dict]
+    stages: Required[int | tuple]
+    staging: tuple
+    landing: dict | None
+    once: dict | None
+    consumers: int
+    reduces: bool
+    reducing: bool
+    after: tuple
+    sums: tuple[int, ...]
+
+
 def laid_launch(call: Call, name: str, held: Held, blocks: dict, grid: tuple, stages, **laid) -> Laid:
     """The launch `name` (`recurrence...`, as `named` names it for `call`) laid and planned as `launch_kernel`
     lays it from the same description (`_laid_launch`'s, its plan its ring depth and the programs a
@@ -2087,11 +2103,12 @@ class Walked[C: tables.Column](NamedTuple):
 
 def walks_table(walked: Walked) -> jax.Array:
     """The walks' table `[N, 8]` int32 of `walked`'s sequences (its `live` column unread): those of chunks
-    past zero first, in their order, then the rest, each row's `live` their count. A table sized by its
+    past zero first, the longest first, then the rest, each row's `live` their count. A table sized by its
     documents' bound holds mostly empty sequences (at a 32k-token row without one, 512 a row, its documents a
-    few dozen), which its walks walk none of (`lane_walks`, `sequence_live`)."""
+    few dozen), which its walks walk none of (`lane_walks`, `sequence_live`); a lane taking every lanes-th
+    of them, longest first, walks at most the longest one's chunks past their mean a lane."""
     chunks = jnp.asarray(walked.chunks)
-    order = jnp.argsort(chunks <= 0, stable=True)
+    order = jnp.argsort(-chunks, stable=True)
     count = jnp.broadcast_to(jnp.sum(chunks > 0, dtype=jnp.int32), chunks.shape)
     return tables.packed(Walked._make([*(jnp.asarray(column)[order] for column in walked[:-1]), count]))
 
@@ -2196,18 +2213,26 @@ def memory_walking(call: Call, once, name: str, given: Operand, given_ref, out_r
     return walking
 
 
-def walk_lanes(call: Call, tiles: int, sequences: int, *, loops: bool = True) -> int:
-    """The lanes of a walk's sequences (its grid's `sequences` axis): each program walks the live sequences
-    of its lane in turn (`lane_walks`), as many lanes as fill the device's programs twice over a sequence's
-    `tiles` programs (its heads', value and key blocks'), at most the table's `sequences`, each program one
-    where they are as many, or where it `loops` none (a forked or kept walk); one where the device's
-    multiprocessors are unknown. A grid a sequence each,
-    sized by the documents' bound, launched its every empty sequence's programs (a 32k-token row's walks
-    without a bound: 65,536 programs a row for a few dozen documents' few thousand)."""
-    multiprocessors = call.target.multiprocessors
-    if not loops:
-        return sequences
-    return min(sequences, -(-2 * multiprocessors // tiles) if multiprocessors else 1)
+def walk_lanes(call: Call, name: str, held: Held, grid: dict, sequences: int, laying: Laying, *,
+               loops: bool) -> tuple[int, Laid]:
+    """A states or reverse walk's lanes, its grid's `sequences` axis beside `grid`'s, and its launch laid
+    over them (`laid_launch`, `laying` the rest of its description): each program walks its lane's live
+    sequences in turn (`lane_walks`), as many lanes as the device holds at once of a lane's programs
+    (`grid`'s tiles: its heads', value and key blocks'), at the plan's residency (`cost.wave`), at least one
+    and at most the table's `sequences`; each program one where they are as many, or where it `loops`
+    none (a forked or kept walk). A grid a sequence each, sized by the documents' bound, launched its every
+    empty sequence's programs (a 32k-token row's walks without a bound: 65,536 programs a row for a few
+    dozen documents' few thousand); a wave and a part, its last programs walked their lanes after the
+    rest."""
+    tiles = math.prod(grid.values())
+    rest = {key: value for key, value in laying.items() if key not in ("blocks", "stages")}
+    laid = laid_launch(call, name, held, laying["blocks"], (tiles,), laying["stages"], **rest)
+    lanes = sequences
+    if loops:
+        wave = cost.wave(call.target.multiprocessors or None, laid.plan.programs if laid.plan else 1)
+        lanes = max(1, min(sequences, wave // tiles))
+    # Its plan its residency's alone, whatever its grid; its programs its lanes' tiles.
+    return lanes, laid._replace(programs=lanes * tiles)
 
 
 def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, walks: Walks, bv: int, *,
