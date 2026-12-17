@@ -3,20 +3,18 @@
 Provides:
 - Hash-consed immutable DAG nodes (`Term`, `Token`, `Affine`, `Chunk`) with O(1) identity
   equality and hashing and zero diamond blowup.
-- Iterative O(V+E) postorder egglog s-expression emission (`ProgramBuilder`) sharing every
-  subterm once via `(let ...)`.
-- Iterative O(V+E) postorder decoder (`decode_arena`) turning Rust `ExtractedTermArena`
-  payloads back into hash-consed nodes.
+- Iterative O(V+E) postorder typed DAG and fact builder (`TypedJobBuilder`) emitting closed
+  `(CtorId, FuncId, RelId)` tags with zero s-expression formatting.
+- Iterative O(V+E) postorder decoder (`decode_checked_dag`) turning validated Rust `CheckedDag`
+  payloads directly back into hash-consed nodes.
 - Region pricing payload packing (`build_region_price_payload`) for `rime-algebra`'s native
-  cost model, branch-and-bound extractor, and sparse CSR ILP export.
+  cost model, branch-and-bound extractor, and in-process HiGHS MILP solver.
 """
 
 from __future__ import annotations
 
 import functools
-import json
 import math
-import re
 import struct
 import threading
 import types
@@ -35,15 +33,12 @@ from dew.nn.kernels.targets import GpuTarget
 
 type ScalarArg = int | float | str | bool | tuple[int, ...] | tuple[AlgebraNode, ...]
 type NodeArg = AlgebraNode | ScalarArg | type
-type FactArg = NodeArg | RawSExpr | FactCall
 type ArenaValue = AlgebraNode | int | float | str | tuple[ArenaValue, ...]
 type SortClass = type[AlgebraNode] | type
 type ConstructorRef = Callable[..., AlgebraNode] | str
 type PatternExpr = AlgebraNode | FactCall | int | float | str | bool | tuple[PatternExpr, ...]
 type RuleFactClause = EqFact | FactCall | AlgebraNode
 type RuleActionClause = UnionAction | SetAction | FactCall | AlgebraNode
-
-_INT_LITERAL_RE = re.compile(r"-?[0-9]+")
 
 
 class ProductPricePayload(TypedDict):
@@ -81,11 +76,6 @@ class ParamPricePayload(TypedDict):
     shaped_axes: list[int]
 
 
-class ArenaPayload(TypedDict):
-    root: int
-    nodes: list[tuple[str, list[int]]]
-
-
 class CheckedDagPayload(TypedDict):
     root: int
     nodes: list[tuple[object, ...]]
@@ -119,25 +109,6 @@ def _arg_key(arg: NodeArg) -> tuple | AlgebraNode:
     if isinstance(arg, tuple):
         return tuple(_arg_key(member) for member in arg)
     return (type(arg), arg)
-
-
-def _format_float(value: float) -> str:
-    if not math.isfinite(value):
-        raise ValueError(f"non-finite float literal cannot enter egglog: {value!r}")
-    text = repr(float(value))
-    if "." not in text and "e" not in text and "E" not in text:
-        text += ".0"
-    return text
-
-
-def _quote_str(value: str) -> str:
-    return json.dumps(value)
-
-
-def _format_i64_vec(values: Sequence[int]) -> str:
-    if not values:
-        return "(vec-empty)"
-    return "(vec-of " + " ".join(str(int(entry)) for entry in values) + ")"
 
 
 class AlgebraNode:
@@ -713,115 +684,6 @@ def iter_subterms(roots: Sequence[AlgebraNode]) -> list[AlgebraNode]:
     return order
 
 
-class ProgramBuilder:
-    """Iterative O(V+E) postorder egglog s-expression emitter with shared `(let ...)` handles."""
-
-    def __init__(self, prefix: str = "t") -> None:
-        self._prefix = prefix
-        self._handles: dict[AlgebraNode, str] = {}
-        self._lines: list[str] = []
-
-    def bind(self, node: AlgebraNode) -> str:
-        """Emits postorder `(let ...)` definitions for `node` and returns its handle."""
-        if node in self._handles:
-            return self._handles[node]
-        stack: list[tuple[AlgebraNode, bool]] = [(node, False)]
-        while stack:
-            cur, ready = stack.pop()
-            if cur in self._handles:
-                continue
-            if not ready:
-                stack.append((cur, True))
-                for arg in reversed(cur.args):
-                    if isinstance(arg, AlgebraNode):
-                        if arg not in self._handles:
-                            stack.append((arg, False))
-                    elif isinstance(arg, tuple):
-                        stack.extend(
-                            (member, False)
-                            for member in reversed(arg)
-                            if isinstance(member, AlgebraNode) and member not in self._handles
-                        )
-                continue
-            rendered_args = [self._render_arg(arg) for arg in cur.args]
-            expr = f"({cur.op})" if not rendered_args else f"({cur.op} {' '.join(rendered_args)})"
-            handle = f"{self._prefix}{len(self._handles)}"
-            self._handles[cur] = handle
-            self._lines.append(f"(let {handle} {expr})")
-        return self._handles[node]
-
-    def _render_arg(self, arg: FactArg) -> str:
-        if isinstance(arg, AlgebraNode):
-            return self._handles[arg]
-        if isinstance(arg, bool):
-            return "1" if arg else "0"
-        if isinstance(arg, int):
-            return str(arg)
-        if isinstance(arg, float):
-            return _format_float(arg)
-        if isinstance(arg, str):
-            return _quote_str(arg)
-        if isinstance(arg, tuple):
-            if not arg:
-                return "(vec-empty)"
-            return "(vec-of " + " ".join(self._render_arg(member) for member in arg) + ")"
-        raise TypeError(f"unsupported egglog argument {arg!r} of type {type(arg).__name__}")
-
-    def emit_raw(self, line: str) -> None:
-        self._lines.append(line)
-
-    def emit_relation(self, name: str, *args: FactArg) -> None:
-        rendered = [self._render_fact_arg(arg) for arg in args]
-        self._lines.append(f"({name} {' '.join(rendered)})" if rendered else f"({name})")
-
-    def emit_set(self, func: str, args: Sequence[FactArg], rhs: FactArg) -> None:
-        rendered = [self._render_fact_arg(arg) for arg in args]
-        lhs = f"({func} {' '.join(rendered)})" if rendered else f"({func})"
-        self._lines.append(f"(set {lhs} {self._render_fact_arg(rhs)})")
-
-    def emit_union(self, lhs: FactArg, rhs: FactArg) -> None:
-        self._lines.append(f"(union {self._render_fact_arg(lhs)} {self._render_fact_arg(rhs)})")
-
-    def emit_root(self, root_func: str, name: str, target: AlgebraNode | str) -> None:
-        rhs = self.bind(target) if isinstance(target, AlgebraNode) else target
-        self._lines.append(f"(set ({root_func} {_quote_str(name)}) {rhs})")
-
-    def _render_fact_arg(self, arg: FactArg) -> str:
-        if isinstance(arg, AlgebraNode):
-            return self.bind(arg)
-        if isinstance(arg, RawSExpr):
-            return arg.text
-        if isinstance(arg, tuple):
-            if not arg:
-                return "(vec-empty)"
-            return "(vec-of " + " ".join(self._render_fact_arg(member) for member in arg) + ")"
-        return self._render_arg(arg)
-
-    def handle_of(self, node: AlgebraNode) -> str | None:
-        return self._handles.get(node)
-
-    def take_program(self) -> str:
-        text = "\n".join(self._lines)
-        self._lines.clear()
-        return text
-
-    def build(self) -> str:
-        return "\n".join(self._lines)
-
-
-class RawSExpr:
-    """Explicit wrapper for pre-formatted egglog s-expressions passed to `ProgramBuilder`."""
-
-    __slots__ = ("text",)
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-
-def shape_sexpr(extent: Sequence[int]) -> RawSExpr:
-    return RawSExpr(_format_i64_vec(extent))
-
-
 class TypedJobBuilder:
     """Iterative O(V+E) postorder typed DAG & fact builder for Rime's native e-graph.
 
@@ -1053,48 +915,6 @@ def _as_node_arg(value: ArenaValue) -> NodeArg:
     if all(isinstance(child, int) for child in value):
         return tuple(child for child in value if isinstance(child, int))
     raise TypeError(f"unsupported extracted arena tuple child {value!r}")
-
-
-def _decode_node(op: str, children: tuple[ArenaValue, ...]) -> ArenaValue:
-    """Decodes one arena node `(op, children)` into a hash-consed `AlgebraNode`, tuple, or atom."""
-    if op == "vec-empty":
-        return ()
-    if op == "vec-of":
-        return children
-    if op in _OP_TO_CLS:
-        return _OP_TO_CLS[op](op, tuple(_as_node_arg(child) for child in children))
-    if not children:
-        return _parse_atom(op)
-    raise ValueError(f"unknown extracted algebra constructor {op!r} with {len(children)} children")
-
-
-def decode_arena(arena: ArenaPayload | Mapping[str, object]) -> ArenaValue:
-    """Iterative O(V+E) postorder decoder turning a Rust `ExtractedTermArena` dict into a node."""
-    raw_nodes = arena["nodes"]
-    root_index = arena["root"]
-    if not isinstance(raw_nodes, list) or not isinstance(root_index, int):
-        raise TypeError("malformed ExtractedTermArena payload")
-    decoded: list[ArenaValue] = [0] * len(raw_nodes)
-    for node_index, entry in enumerate(raw_nodes):
-        op, child_ids = entry
-        if not isinstance(op, str):
-            raise TypeError(f"malformed arena op {op!r}")
-        decoded[node_index] = _decode_node(op, tuple(decoded[child] for child in child_ids))
-    return decoded[root_index]
-
-
-def _parse_atom(op: str) -> int | float | str:
-    if len(op) >= 2 and op[0] == '"' and op[-1] == '"':
-        parsed = json.loads(op)
-        if not isinstance(parsed, str):
-            raise ValueError(f"expected string literal, got {op!r}")
-        return parsed
-    if _INT_LITERAL_RE.fullmatch(op):
-        return int(op)
-    try:
-        return float(op)
-    except ValueError as err:
-        raise ValueError(f"cannot decode arena atom {op!r}") from err
 
 
 class _OutsideEq(Protocol):

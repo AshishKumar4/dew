@@ -9,16 +9,14 @@ use rime_facts::work::{Work, step_latency};
 
 use crate::engine::AlgebraError;
 use crate::extract::{
-    ExactExtraction, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK,
-    MultiLevelCost, SparseMilpBase, extract_exact_dag_monotone_slice, prune_and_check_acyclic,
-    reconstruct_term_dag,
+    ExactExtraction, ExtractGraph, FEASIBLE_SLACK, MultiLevelCost, SparseMilpBase,
+    extract_exact_dag_monotone_slice, prune_and_check_acyclic,
 };
 use crate::pricing::{
     ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
     RegionRawWorkEvaluator, lower_bound_margin_down, lower_div_real, raw_work_milp_level,
     schedule_certifiability, sum_chosen_work,
 };
-use crate::validate::{validate_extracted_chunk_arena, validate_extracted_term_arena};
 
 /// One sparse CSR MILP step ready for an external solver (`scipy.optimize.milp` / HiGHS).
 #[derive(Debug, Clone)]
@@ -46,28 +44,6 @@ pub struct ResolvedMilpChoices {
     pub total_extra: f64,
     pub solver_within_tol: bool,
     pub certified_global: bool,
-    pub certified_lower_bounds: Vec<Option<f64>>,
-}
-
-/// Final resolved output from `MilpSession::finish` / `MilpSession::finish_certified` /
-/// `MilpSession::finish_feasible`.
-#[derive(Debug, Clone)]
-pub struct ResolvedMilpOutcome {
-    pub arena: ExtractedTermArena,
-    pub total_cost: MultiLevelCost,
-    pub total_work: Work,
-    pub total_seq_work: Work,
-    pub total_extra: f64,
-    /// `true` iff the external solver reported dual lower bounds within numerical MILP gap
-    /// tolerance (`FEASIBLE_SLACK`) on every resolved level (numerical solver optimality, distinct
-    /// from exact mathematical global certification).
-    pub solver_within_tol: bool,
-    /// `true` iff the **exact DAG returned in `arena`** is independently certified in pure Rust
-    /// to have zero strictly cheaper feasible DAGs (via exact zero floor or exact residual search;
-    /// NEVER inferred from a `1e-6` solver tolerance, an unverified external float, or a strictly
-    /// dearer greedy DAG in checked mode).
-    pub certified_global: bool,
-    /// Per-level directed-downward solver lower bounds (in raw level units) reported by HiGHS.
     pub certified_lower_bounds: Vec<Option<f64>>,
 }
 
@@ -1474,57 +1450,1364 @@ impl MilpSession {
         })
     }
 
-    fn finish_inner(
-        &mut self,
-        require_solver_tol: bool,
-        require_exact_certified: bool,
-    ) -> Result<ResolvedMilpOutcome, AlgebraError> {
-        let resolved = self.finish_choices(require_solver_tol, require_exact_certified)?;
-        let mut chosen_nodes: Vec<usize> = resolved.chosen_by_class.values().copied().collect();
-        chosen_nodes.sort_unstable();
-        chosen_nodes.dedup();
-        let res = ExtractionResult {
-            chosen_by_class: resolved.chosen_by_class,
-            chosen_nodes,
-            total_cost: resolved.total_cost.clone(),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Saturation;
+    use crate::extract::{Level, extract_greedy_dag, extract_greedy_dag_with};
+    #[test]
+    fn milp_session_searches_optimal_prefix_with_nogood_cut_and_enforces_contract() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+
+        // Real hardware-Work counterexample on SM90 `Walk`:
+        // - Level 0 = max(cuda, special, ...) seconds; Level 1 = sum(cuda + special + ...) seconds.
+        // - Candidate A: large span (pure level-0 peak T on Walk) + larger operations (large level-1 tiebreak).
+        // - Candidate B: same span (exact same level-0 peak T) + smaller operations (smaller level-1 tiebreak -> true optimum!).
+        // - Candidate C: slightly larger span (`*(1 + 1e-7)`, admitted under FEASIBLE_SLACK=1e-6) + 0 operations (lowest level 1!).
+        // Also add Candidate D with `extra = +inf` to exercise `InfProbe` strict reply validation.
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        let spec = RegionPriceSpec {
+            target: target.clone(),
+            schedule: PriceSchedule::Walk,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
         };
-        let arena = reconstruct_term_dag(&self.extract_graph, self.root_class, &res)
-            .ok_or_else(|| {
-                AlgebraError::ExtractionFailed("MILP DAG reconstruction failed".into())
-            })?;
-        if let Some(ref spec) = self.region_spec {
-            let _ = validate_extracted_term_arena(&arena, spec, None)?;
-        } else {
-            let _ = validate_extracted_chunk_arena(&arena)?;
-        }
-        Ok(ResolvedMilpOutcome {
-            arena,
-            total_cost: resolved.total_cost,
-            total_work: resolved.total_work,
-            total_seq_work: resolved.total_seq_work,
-            total_extra: resolved.total_extra,
-            solver_within_tol: resolved.solver_within_tol,
-            certified_global: resolved.certified_global,
-            certified_lower_bounds: resolved.certified_lower_bounds,
+        let work_a = Work {
+            span: 1_000_000_000.0,
+            operations: 100_000.0,
+            ..Work::default()
+        };
+        let work_b = Work {
+            span: 1_000_000_000.0,
+            operations: 10_000.0,
+            ..Work::default()
+        };
+        let work_c = Work {
+            span: 1_000_000_100.0, // +1e-7 relative -> admitted under FEASIBLE_SLACK=1e-6
+            operations: 0.0,
+            ..Work::default()
+        };
+        let work_inf = Work {
+            operations: 1.0,
+            ..Work::default()
+        };
+        let node_works = vec![
+            (work_a.clone(), false, 0.0),
+            (work_b.clone(), false, 0.0),
+            (work_c.clone(), false, 0.0),
+            (work_inf.clone(), false, f64::INFINITY),
+            (Work::default(), false, 0.0),
+        ];
+
+        let mut g = ExtractGraph::new(2, 2);
+        let na = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_a, 0.0, false));
+        let nb = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_b, 0.0, false));
+        let nc = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_c, 0.0, false));
+        let nd = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_inf, f64::INFINITY, false));
+        let nlit = g.add_node(1, "0", vec![], MultiLevelCost::zero(2));
+        assert_eq!((na, nb, nc, nd, nlit), (0, 1, 2, 3, 4));
+
+        // Verify the real SM90 Work ordering matches the counterexample structure:
+        // level 0: A == B < C (within 1e-6); level 1: C < B < A!
+        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na]).unwrap();
+        let cost_b = spec.sum_nodes_to_cost(&node_works, &[nb]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc]).unwrap();
+        assert_eq!(cost_a.levels[0].valued(), cost_b.levels[0].valued());
+        assert!(cost_c.levels[0].valued() > cost_a.levels[0].valued());
+        assert!(cost_c.levels[0].valued() < cost_a.levels[0].valued() * (1.0 + FEASIBLE_SLACK));
+        assert!(cost_c.levels[1].valued() < cost_b.levels[1].valued());
+        assert!(cost_b.levels[1].valued() < cost_a.levels[1].valued());
+
+        // Empty Work table MUST be rejected (zero empty-work production alternative).
+        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns).unwrap()).unwrap();
+        let base_empty = build_milp_base(&g, 0);
+        assert!(
+            MilpSession::new_region(
+                g.clone(),
+                Vec::new(),
+                spec.clone(),
+                0,
+                true,
+                false,
+                greedy.clone(),
+                greedy.total_cost.clone(),
+                Work::default(),
+                Work::default(),
+                0.0,
+                base_empty,
+            )
+            .is_err()
+        );
+
+        let build_valid_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[pick_col] = 1.0;
+            sol[nlit] = 1.0;
+            // Populate continuous level bound variables strictly satisfying every `-val*y + b >= 0` row.
+            let n_rows = step.row_lower.len();
+            for r in 0..n_rows {
+                let start = step.row_indptr[r] as usize;
+                let end = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut rhs_needed = 0.0f64;
+                for k in start..end {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                        bound_col = Some(c);
+                    } else if (c == pick_col || c == nlit) && a < 0.0 {
+                        rhs_needed += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && rhs_needed > sol[bc]
+                {
+                    sol[bc] = rhs_needed;
+                }
+            }
+            let mut obj = 0.0;
+            for j in 0..step.width {
+                obj += step.cost_vec[j] * sol[j];
+            }
+            (obj, sol)
+        };
+
+        let base = build_milp_base(&g, 0);
+        let mut sess = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            greedy.clone(),
+            greedy.total_cost.clone(),
+            work_b.clone(),
+            Work::default(),
+            0.0,
+            base,
+        )
+        .unwrap();
+
+        // Premature finish before solving MUST fail (no silent greedy fallback).
+        assert!(sess.finish_choices(true, false).is_err());
+
+        // Step 0: InfProbe for candidate D (`extra = +inf`).
+        let inf_step = sess.next_step().unwrap().expect("InfProbe step");
+        // Calling next_step again while pending MUST fail!
+        assert!(sess.next_step().is_err());
+        // InfProbe with opt_value <= 0.5 MUST still validate the mask (all-zero mask rejected!).
+        assert!(sess.submit_solution(0.0, &vec![0.0; inf_step.width], Some(0.0)).is_err());
+        // InfProbe claiming opt_value=0.0 while selecting the infinite col MUST fail!
+        let mut bad_inf = vec![0.0; inf_step.width];
+        bad_inf[nd] = 1.0;
+        assert!(sess.submit_solution(0.0, &bad_inf, Some(0.0)).is_err());
+        // Valid finite witness (candidate A) resolves InfProbe cleanly and fixes D's upper bound to 0.
+        let (inf_obj, inf_sol) = build_valid_sol(&inf_step, na);
+        assert_eq!(inf_obj, 0.0);
+        sess.submit_solution(inf_obj, &inf_sol, Some(0.0)).unwrap();
+
+        // Level 0 solve: test strict reply validation before accepting candidate A.
+        let step0 = sess.next_step().unwrap().expect("level 0 step");
+        assert!(sess.next_step().is_err());
+        let (obj_a0, sol_a0) = build_valid_sol(&step0, na);
+        // Zeroed bound variable despite positive level-0 cost MUST be rejected!
+        let mut zero_bound = vec![0.0; step0.width];
+        zero_bound[na] = 1.0;
+        assert!(sess.submit_solution(0.0, &zero_bound, Some(0.0)).is_err());
+        // Mismatched opt_value != c·x MUST be rejected!
+        assert!(sess.submit_solution(obj_a0 + 0.5, &sol_a0, Some(obj_a0)).is_err());
+        // Dual bound > opt_value MUST be rejected!
+        assert!(sess.submit_solution(obj_a0, &sol_a0, Some(obj_a0 + 0.5)).is_err());
+        // Non-binary & duplicate & NaN MUST be rejected!
+        let mut nonbin = sol_a0.clone();
+        nonbin[na] = 0.6;
+        assert!(sess.submit_solution(obj_a0, &nonbin, Some(obj_a0)).is_err());
+        let mut dup = sol_a0.clone();
+        dup[nb] = 1.0;
+        assert!(sess.submit_solution(obj_a0, &dup, Some(obj_a0)).is_err());
+        assert!(sess.submit_solution(f64::NAN, &sol_a0, Some(obj_a0)).is_err());
+        // Valid certified submission of A at level 0.
+        sess.submit_solution(obj_a0, &sol_a0, Some(obj_a0)).unwrap();
+        assert!(sess.finish_choices(true, false).is_err());
+
+        // Level 1 solve (attempt 1): solver picks slack-admitted C (worse level 0, cheaper level 1).
+        let step1 = sess.next_step().unwrap().expect("level 1 step");
+        let rows_before_cut = step1.row_lower.len();
+        let (obj_c1, sol_c1) = build_valid_sol(&step1, nc);
+        sess.submit_solution(obj_c1, &sol_c1, Some(obj_c1)).unwrap();
+
+        // Session MUST retry level 1 with an added no-good cut excluding C!
+        let step1_retry = sess
+            .next_step()
+            .unwrap()
+            .expect("must retry level 1 with no-good cut instead of abandoning level");
+        assert!(step1_retry.row_lower.len() > rows_before_cut);
+        // Re-submitting excluded C MUST now be rejected by CSR cut residual validation!
+        assert!(sess.submit_solution(obj_c1, &sol_c1, Some(obj_c1)).is_err());
+
+        // Retry submission picks exact optimum B with certified dual bound.
+        let (obj_b1, sol_b1) = build_valid_sol(&step1_retry, nb);
+        sess.submit_solution(obj_b1, &sol_b1, Some(obj_b1)).unwrap();
+        assert!(sess.next_step().unwrap().is_none());
+        assert!(sess.is_certified());
+
+        let outcome = sess.finish_choices(true, false).expect("certified MilpSession finishes cleanly");
+        assert!(outcome.certified_global);
+        assert_eq!(outcome.total_cost.levels[0].valued(), cost_b.levels[0].valued());
+        assert_eq!(outcome.total_cost.levels[1].valued(), cost_b.levels[1].valued());
+
+        // Also verify feasible-only (no dual bound) vs globally certified distinction:
+        let base2 = build_milp_base(&g, 0);
+        let mut sess_feas = MilpSession::new_region(
+            g,
+            node_works,
+            spec,
+            0,
+            true,
+            false,
+            greedy.clone(),
+            greedy.total_cost,
+            work_b,
+            Work::default(),
+            0.0,
+            base2,
+        )
+        .unwrap();
+        let s_inf = sess_feas.next_step().unwrap().unwrap();
+        let (o_i, x_i) = build_valid_sol(&s_inf, na);
+        sess_feas.submit_solution(o_i, &x_i, None).unwrap();
+        let s0 = sess_feas.next_step().unwrap().unwrap();
+        let (o0, x0) = build_valid_sol(&s0, nb);
+        sess_feas.submit_solution(o0, &x0, None).unwrap();
+        let s1 = sess_feas.next_step().unwrap().unwrap();
+        let (o1, x1) = build_valid_sol(&s1, nb);
+        sess_feas.submit_solution(o1, &x1, None).unwrap();
+        assert!(sess_feas.next_step().unwrap().is_none());
+        assert!(!sess_feas.is_certified());
+        // Strict `finish()` refuses uncertified feasible-only replies; `finish_feasible()` reports `certified_global == false`.
+        assert!(sess_feas.finish_choices(true, false).is_err());
+        let feas_out = sess_feas.finish_choices(false, false).unwrap();
+        assert!(!feas_out.certified_global);
+
+        // Saturation::checked_limits rejects usize overflow loudly.
+        let huge = Saturation::new(usize::MAX, 4).unwrap();
+        assert!(huge.checked_limits(2, 1).is_err());
+        assert!(Saturation::new(0, 4).is_err());
+    }
+
+    #[test]
+    fn chunk_selection_milp_and_reporting_use_unified_dependency_chain_span() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+
+        // Construct a Chunk e-graph comparing:
+        // - Candidate 0 (root -> class 1): `ChunkPlain(ChunkSubstituted)` where EACH has `span = 2*64 = 128`,
+        //   so dependency-chain span = `256` (while max individual span was falsely `128`), and low ops.
+        // - Candidate 1 (root leaf): single loop with `span = 128` and slightly higher ops (still strictly
+        //   latency-bound on H100 Walk schedule so total span 128 beats total span 256!).
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        let cspec = ChunkPriceSpec {
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            decay_keys: 1,
+            apart: 1,
+            across: false,
+            readout_stride: 1,
+            target: target.clone(),
+            schedule: PriceSchedule::Walk,
+            precision_names: vec!["default".into()],
+            asks_default: true,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let w_plain = Work {
+            operations: 100.0,
+            span: 128.0,
+            ..Work::default()
+        };
+        let w_sub = Work {
+            operations: 100.0,
+            span: 128.0,
+            ..Work::default()
+        };
+        let w_single = Work {
+            operations: 400.0,
+            span: 128.0,
+            ..Work::default()
+        };
+
+        let mut g = ExtractGraph::new(2, 2);
+        let n_chain = g.add_node(0, "ChunkPlain", vec![1], MultiLevelCost::from_walk(&w_plain, &target, 0.0));
+        let n_single = g.add_node(0, "ChunkPrefix", vec![], MultiLevelCost::from_walk(&w_single, &target, 0.0));
+        let n_sub = g.add_node(1, "ChunkEntering", vec![], MultiLevelCost::from_walk(&w_sub, &target, 0.0));
+        let cworks = vec![(w_plain, 0.0), (w_single, 0.0), (w_sub, 0.0)];
+
+        // 1. Greedy with dependency-chain span MUST pick `n_single` (span 128 < span 256).
+        let greedy = extract_greedy_dag_with_choices(&g, 0, |choices, _nodes, cls| {
+            cspec.price_dag_work_and_cost(&g, &cworks, choices, cls).unwrap().1
         })
+        .unwrap();
+        assert_eq!(greedy.chosen_by_class.get(&0), Some(&n_single));
+
+        // 2. Zero-allocation B&B (`ChunkCriticalPathEvaluator`) MUST agree and pick `n_single`.
+        let mut ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+        let ExactExtraction::Solved(exact_res) = extract_exact_dag_monotone_slice(
+            &g,
+            0,
+            1024,
+            ceval.can_prune(),
+            greedy.clone(),
+            |chosen_by_cls, nodes, len, out| ceval.eval_into(chosen_by_cls, &nodes[..len], 0, out),
+            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&g, &cworks, chosen_by_cls, 0).unwrap().1,
+        )
+        .unwrap() else {
+            panic!("expected solved chunk B&B");
+        };
+        assert_eq!(exact_res.chosen_by_class.get(&0), Some(&n_single));
+        let (rep_work, rep_cost) =
+            cspec.price_dag_work_and_cost(&g, &cworks, &exact_res.chosen_by_class, 0).unwrap();
+        assert_eq!(rep_work.span, 128.0);
+        assert_eq!(rep_cost, exact_res.total_cost);
+
+        // 3. Chunk MILP MUST include `t_c` span propagation rows forcing `t_root >= 256` when
+        //    `n_chain + n_sub` is chosen (so a bogus `t_root = 128` for `n_chain + n_sub` is REJECTED!).
+        let base = build_milp_base(&g, 0);
+        let mut sess = MilpSession::new_chunk(
+            g.clone(),
+            cworks.clone(),
+            cspec.clone(),
+            0,
+            true,
+            greedy.clone(),
+            greedy.total_cost.clone(),
+            rep_work,
+            base,
+        )
+        .unwrap();
+        let step0 = sess.next_step().unwrap().unwrap();
+        assert!(
+            step0.width > sess.base.width,
+            "Chunk MILP must allocate linear critical-path span variables t_c"
+        );
+        // Find column indices for `n_chain`, `n_sub`, `n_single`.
+        let col_chain = sess.base.candidate_node_ids.iter().position(|&id| id == n_chain).unwrap();
+        let col_sub = sess.base.candidate_node_ids.iter().position(|&id| id == n_sub).unwrap();
+        let col_single = sess.base.candidate_node_ids.iter().position(|&id| id == n_single).unwrap();
+        let bound_col = sess.base.candidate_node_ids.len() + sess.base.num_order_vars;
+        let t_root = sess.chunk_root_span_var.unwrap();
+        // Attempting to claim `t_root = 128` for `n_chain + n_sub` MUST be rejected by span propagation!
+        let mut fake_chain = vec![0.0; step0.width];
+        fake_chain[col_chain] = 1.0;
+        fake_chain[col_sub] = 1.0;
+        fake_chain[t_root] = 128.0;
+        fake_chain[t_root + 1] = 128.0;
+        fake_chain[bound_col] = 1.0;
+        assert!(sess.submit_solution(1.0, &fake_chain, Some(1.0)).is_err());
+
+        // Valid assignment for `n_single` (`t_root = 128`) MUST pass all CSR checks cleanly!
+        let mut ok_single = vec![0.0; step0.width];
+        ok_single[col_single] = 1.0;
+        ok_single[t_root] = 128.0;
+        // Compute exact bound_var required by CSR rows for `ok_single`.
+        for r in 0..step0.row_lower.len() {
+            let s = step0.row_indptr[r] as usize;
+            let e = step0.row_indptr[r + 1] as usize;
+            let mut has_b = false;
+            let mut req = 0.0f64;
+            for k in s..e {
+                let c = step0.row_indices[k] as usize;
+                let a = step0.row_data[k];
+                if c == bound_col && a == 1.0 {
+                    has_b = true;
+                } else if a < 0.0 {
+                    req += -a * ok_single[c];
+                }
+            }
+            if has_b && req > ok_single[bound_col] {
+                ok_single[bound_col] = req;
+            }
+        }
+        let obj0 = ok_single[bound_col];
+        sess.submit_solution(obj0, &ok_single, Some(obj0)).unwrap();
     }
 
-    /// Finalizes the MILP session, enforcing complete level resolution, numerical solver dual-bound
-    /// convergence within `FEASIBLE_SLACK` (rejecting feasible-only replies), `Dearer` on `checked`
-    /// mode, and honestly reporting independent exact global certification in `outcome.certified_global`.
-    pub fn finish(&mut self) -> Result<ResolvedMilpOutcome, AlgebraError> {
-        self.finish_inner(true, false)
+    #[test]
+    fn milp_session_separates_numerical_tolerance_from_exact_certification_and_greedy_flag() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        let spec = RegionPriceSpec {
+            target: target.clone(),
+            schedule: PriceSchedule::Fused,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
+        };
+        // Two feasible DAGs separated by `2^-24` (strictly ordered, well within `FEASIBLE_SLACK = 1e-6`).
+        let work_worse = Work {
+            operations: 1_000_000_000.0,
+            ..Work::default()
+        };
+        let work_better = Work {
+            operations: 1_000_000_000.0 * (1.0 - f64::from_bits(0x3E70_0000_0000_0000)), // 1 - 2^-24
+            ..Work::default()
+        };
+        let node_works = vec![
+            (work_worse.clone(), false, 0.0),
+            (work_better.clone(), false, 0.0),
+            (Work::default(), false, 0.0),
+        ];
+
+        let mut g = ExtractGraph::new(2, 2);
+        let n_worse = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_worse, 0.0, false));
+        let n_better = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&work_better, 0.0, false));
+        let n_lit = g.add_node(1, "0", vec![], MultiLevelCost::zero(2));
+        let cost_worse = spec.sum_nodes_to_cost(&node_works, &[n_worse, n_lit]).unwrap();
+        let cost_better = spec.sum_nodes_to_cost(&node_works, &[n_better, n_lit]).unwrap();
+        assert_eq!(cost_better.cmp_exact(&cost_worse), std::cmp::Ordering::Less);
+        assert!(!cost_worse.is_dearer_than(&cost_better));
+
+        let build_sol = |step: &MilpStepProblem, pick_col: usize| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[pick_col] = 1.0;
+            sol[n_lit] = 1.0;
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                        bound_col = Some(c);
+                    } else if (c == pick_col || c == n_lit) && a < 0.0 {
+                        req += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            (obj, sol)
+        };
+
+        let greedy_worse = ExtractionResult {
+            chosen_by_class: BTreeMap::from([(0, n_worse), (1, n_lit)]),
+            chosen_nodes: vec![n_worse, n_lit],
+            total_cost: cost_worse.clone(),
+        };
+
+        // 1. Suboptimal reply (`n_worse`) with truthful dual bound (`obj_better`, gap `2^-24 < 1e-6`):
+        //    numerical solver converged (`solver_within_tol == true`), but exact global certification MUST be false!
+        let mut sess_gap = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            greedy_worse.clone(),
+            cost_worse.clone(),
+            work_worse.clone(),
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        while let Some(step) = sess_gap.next_step().unwrap() {
+            let (obj_w, sol_w) = build_sol(&step, n_worse);
+            let (obj_b, _) = build_sol(&step, n_better);
+            sess_gap.submit_solution(obj_w, &sol_w, Some(obj_b)).unwrap();
+        }
+        assert!(sess_gap.is_solver_within_tol());
+        assert!(!sess_gap.is_certified());
+        assert!(sess_gap.finish_choices(true, true).is_err());
+        let gap_out = sess_gap.finish_choices(true, false).unwrap();
+        assert!(gap_out.solver_within_tol);
+        assert!(!gap_out.certified_global);
+
+        // 2. Spoofed primal-as-dual (`dual_bound == Some(obj_w)`) on suboptimal `n_worse`:
+        //    independent pure-Rust verification STILL catches `n_better` and refuses `certified_global`!
+        let mut sess_spoof = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            greedy_worse.clone(),
+            cost_worse.clone(),
+            work_worse.clone(),
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        while let Some(step) = sess_spoof.next_step().unwrap() {
+            let (obj_w, sol_w) = build_sol(&step, n_worse);
+            sess_spoof.submit_solution(obj_w, &sol_w, Some(obj_w)).unwrap();
+        }
+        assert!(!sess_spoof.is_certified());
+        assert!(sess_spoof.finish_choices(true, true).is_err());
+        assert!(!sess_spoof.finish_choices(true, false).unwrap().certified_global);
+
+        // 3. True optimum (`n_better`) passes independent exact verification (`finish_certified` succeeds).
+        let mut sess_opt = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            greedy_worse.clone(),
+            cost_worse.clone(),
+            work_worse.clone(),
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        while let Some(step) = sess_opt.next_step().unwrap() {
+            let (obj_b, sol_b) = build_sol(&step, n_better);
+            sess_opt.submit_solution(obj_b, &sol_b, Some(obj_b)).unwrap();
+        }
+        assert!(sess_opt.is_certified());
+        let opt_out = sess_opt.finish_choices(true, true).unwrap();
+        assert!(opt_out.certified_global);
+        assert_eq!(opt_out.total_cost.levels[0].valued(), cost_better.levels[0].valued());
+
+        // 4. Checked mode (`exact = false, checked = true`) returning strictly dearer greedy (`n_worse`)
+        //    within `is_dearer_than`'s tolerance MUST NOT attach the optimum's `certified_global` flag!
+        let mut sess_checked = MilpSession::new_region(
+            g.clone(),
+            node_works,
+            spec,
+            0,
+            false,
+            true,
+            greedy_worse,
+            cost_worse.clone(),
+            work_worse,
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        while let Some(step) = sess_checked.next_step().unwrap() {
+            let (obj_b, sol_b) = build_sol(&step, n_better);
+            sess_checked.submit_solution(obj_b, &sol_b, Some(obj_b)).unwrap();
+        }
+        assert!(sess_checked.is_solver_within_tol());
+        assert!(!sess_checked.is_certified());
+        assert!(sess_checked.finish_choices(true, true).is_err());
+        let chk_out = sess_checked.finish_choices(true, false).unwrap();
+        assert!(chk_out.solver_within_tol);
+        assert!(!chk_out.certified_global);
+        assert_eq!(chk_out.total_cost.levels[0].valued(), cost_worse.levels[0].valued());
     }
 
-    /// Finalizes the MILP session requiring an independent pure-Rust exact global optimality proof
-    /// for the exact returned DAG (`outcome.certified_global == true`).
-    pub fn finish_certified(&mut self) -> Result<ResolvedMilpOutcome, AlgebraError> {
-        self.finish_inner(true, true)
+    #[test]
+    fn milp_session_carry_inf_probe_rejects_worse_prefix_without_disabling_optimal_inf_branch() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+
+        // `Carry` schedule (4 levels: `[seq0, seq1, main0, main1]`):
+        // - Branch A (`na_root -> na_main`): `seq0 = T`, `seq1 = 0`, `main0 = +inf`, `main1 = 0`.
+        // - Branch C (`nc_root` leaf):       `seq0 = T*(1 + 1e-7)` (admitted under level-0 slack),
+        //                                    `seq1 = 0`, `main0 = 0`, `main1 = 0`.
+        // Lexicographically `A < C` because level 0 of A is strictly cheaper than C!
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        let spec = RegionPriceSpec {
+            target,
+            schedule: PriceSchedule::Carry,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
+        };
+        let work_a_seq = Work {
+            operations: 1_000_000_000.0,
+            ..Work::default()
+        };
+        let work_a_main = Work::default();
+        let work_c_seq = Work {
+            operations: 1_000_000_100.0, // +1e-7 relative -> inside level-0 FEASIBLE_SLACK
+            ..Work::default()
+        };
+
+        let mut g = ExtractGraph::new(3, 4);
+        let na_root = g.add_node(0, "TermClamp", vec![1, 1, 1], spec.work_to_cost(&work_a_seq, 0.0, true));
+        let nc_root = g.add_node(0, "TermLeaf", vec![2], spec.work_to_cost(&work_c_seq, 0.0, true));
+        let na_main = g.add_node(
+            1,
+            "TermLeaf",
+            vec![2],
+            spec.work_to_cost(&work_a_main, f64::INFINITY, false),
+        );
+        let n_lit = g.add_node(2, "0", vec![], MultiLevelCost::zero(4));
+        let node_works = vec![
+            (work_a_seq.clone(), true, 0.0),
+            (work_c_seq.clone(), true, 0.0),
+            (work_a_main.clone(), false, f64::INFINITY),
+            (Work::default(), false, 0.0),
+        ];
+
+        let cost_a = spec.sum_nodes_to_cost(&node_works, &[na_root, na_main, n_lit]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[nc_root, n_lit]).unwrap();
+        assert!(cost_a.levels[0].valued() < cost_c.levels[0].valued());
+        assert!(cost_c.levels[0].valued() < cost_a.levels[0].valued() * (1.0 + FEASIBLE_SLACK));
+        assert!(cost_a.levels[2].valued().is_infinite());
+        assert_eq!(cost_c.levels[2].valued(), 0.0);
+
+        let greedy = extract_greedy_dag_with(&g, 0, |ns| spec.sum_nodes_to_cost(&node_works, ns).unwrap()).unwrap();
+        let base = build_milp_base(&g, 0);
+        let col_of = |nid: usize| base.candidate_node_ids.iter().position(|&id| id == nid).unwrap();
+        let col_a_root = col_of(na_root);
+        let col_c_root = col_of(nc_root);
+        let col_a_main = col_of(na_main);
+        let col_lit = col_of(n_lit);
+
+        let build_branch_sol = |step: &MilpStepProblem, active_cols: &[usize]| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[col_lit] = 1.0;
+            for &c in active_cols {
+                sol[c] = 1.0;
+            }
+            // Assign valid topological order if the base graph contains cyclic order vars.
+            if base.num_order_vars >= 2 && active_cols.contains(&col_a_main) {
+                let order_base = base.candidate_node_ids.len();
+                sol[order_base] = 1.0;
+                sol[order_base + 1] = 0.0;
+            }
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5 && a == 1.0 && step.row_lower[r] == 0.0 && step.row_upper[r].is_infinite() {
+                        bound_col = Some(c);
+                    } else if a < 0.0 && sol[c] > 0.0 {
+                        req += -a * sol[c];
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            (obj, sol)
+        };
+
+        let mut sess = MilpSession::new_region(
+            g,
+            node_works,
+            spec,
+            0,
+            true,
+            false,
+            greedy.clone(),
+            greedy.total_cost,
+            work_a_main,
+            work_a_seq,
+            f64::INFINITY,
+            base.clone(),
+        )
+        .unwrap();
+
+        // Depth 0: optimal branch A.
+        let s0 = sess.next_step().unwrap().expect("depth 0");
+        let (o0, x0) = build_branch_sol(&s0, &[col_a_root, col_a_main]);
+        sess.submit_solution(o0, &x0, Some(o0)).unwrap();
+
+        // Depth 1: optimal branch A (`seq1 = 0`).
+        let s1 = sess.next_step().unwrap().expect("depth 1");
+        let (o1, x1) = build_branch_sol(&s1, &[col_a_root, col_a_main]);
+        sess.submit_solution(o1, &x1, Some(o1)).unwrap();
+
+        // Depth 2 `InfProbe`: `na_main` has `+inf` at level 2. Solver returns slack-admitted C!
+        let s2_inf = sess.next_step().unwrap().expect("depth 2 InfProbe");
+        assert_eq!(s2_inf.cost_vec[col_a_main], 1.0);
+        let rows_before = s2_inf.row_lower.len();
+        let (o_c, x_c) = build_branch_sol(&s2_inf, &[col_c_root]);
+        assert_eq!(o_c, 0.0);
+        sess.submit_solution(o_c, &x_c, Some(0.0)).unwrap();
+
+        // Session MUST retry `InfProbe` with an exact no-good cut excluding C, WITHOUT disabling `na_main`!
+        let s2_retry = sess.next_step().unwrap().expect("retried depth 2 InfProbe");
+        assert!(s2_retry.row_lower.len() > rows_before);
+        assert_eq!(s2_retry.var_upper[col_a_main], 1.0);
+        assert_eq!(s2_retry.cost_vec[col_a_main], 1.0);
+        // Re-submitting excluded C MUST be rejected!
+        assert!(sess.submit_solution(o_c, &x_c, Some(0.0)).is_err());
+
+        // Now only branch A is feasible (`opt_value = 1.0`, `dual_bound = 1.0`).
+        let (o_a, x_a) = build_branch_sol(&s2_retry, &[col_a_root, col_a_main]);
+        assert_eq!(o_a, 1.0);
+        sess.submit_solution(o_a, &x_a, Some(1.0)).unwrap();
+
+        // Depth 3: optimal branch A (`main1 = 0`).
+        let s3 = sess.next_step().unwrap().expect("depth 3");
+        let (o3, x3) = build_branch_sol(&s3, &[col_a_root, col_a_main]);
+        sess.submit_solution(o3, &x3, Some(o3)).unwrap();
+        assert!(sess.next_step().unwrap().is_none());
+
+        let outcome = sess.finish_choices(true, true).expect("branch A exact-certified globally optimal");
+        assert!(outcome.certified_global);
+        assert_eq!(outcome.total_cost.levels[0].valued(), cost_a.levels[0].valued());
+        assert!(outcome.total_cost.levels[2].valued().is_infinite());
     }
 
-    /// Finalizes the MILP session returning the best verified feasible DAG and explicitly
-    /// reporting `outcome.solver_within_tol` and `outcome.certified_global`.
-    pub fn finish_feasible(&mut self) -> Result<ResolvedMilpOutcome, AlgebraError> {
-        self.finish_inner(false, false)
+    #[test]
+    fn validate_milp_primal_reply_enforces_exact_large_nogood_cuts_and_finiteness() {
+        // 1. Large binary no-good cut (`k = 100_002`, where `PRIMAL_TOL * 100_001 > 1.0` would let
+        //    an excluded all-ones binary mask pass floating-point CSR slack): exact integer check rejects!
+        let k = 100_002usize;
+        let cut_cols: Vec<usize> = (0..k).collect();
+        let step_cut = MilpStepProblem {
+            width: k,
+            cost_vec: vec![0.0; k],
+            row_data: vec![1.0; k],
+            row_indices: (0..k as i32).collect(),
+            row_indptr: vec![0, k as i32],
+            row_lower: vec![f64::NEG_INFINITY],
+            row_upper: vec![(k - 1) as f64],
+            integrality: vec![1.0; k],
+            var_lower: vec![0.0; k],
+            var_upper: vec![1.0; k],
+        };
+        let all_ones = vec![1.0; k];
+        assert!(
+            validate_milp_primal_reply(&step_cut, std::slice::from_ref(&cut_cols), 0.0, &all_ones, Some(0.0))
+                .is_err(),
+            "exact binary no-good cut check must reject excluded assignment even at k=100,002"
+        );
+        let mut valid = all_ones;
+        valid[0] = 0.0;
+        validate_milp_primal_reply(&step_cut, &[cut_cols], 0.0, &valid, Some(0.0))
+            .expect("dropping one variable satisfies the exact binary no-good cut");
+
+        // 2. Non-finite CSR row `lhs` (`f64::MAX + f64::MAX -> +inf`) MUST be rejected!
+        let step_row_inf = MilpStepProblem {
+            width: 2,
+            cost_vec: vec![0.0, 0.0],
+            row_data: vec![f64::MAX, f64::MAX],
+            row_indices: vec![0, 1],
+            row_indptr: vec![0, 2],
+            row_lower: vec![0.0],
+            row_upper: vec![f64::INFINITY],
+            integrality: vec![1.0, 1.0],
+            var_lower: vec![0.0, 0.0],
+            var_upper: vec![1.0, 1.0],
+        };
+        assert!(
+            validate_milp_primal_reply(&step_row_inf, &[], 0.0, &[1.0, 1.0], Some(0.0)).is_err(),
+            "non-finite CSR row lhs must be rejected"
+        );
+
+        // 3. Non-finite objective `c · x` (`f64::MAX + f64::MAX -> +inf`) MUST be rejected!
+        let step_obj_inf = MilpStepProblem {
+            width: 2,
+            cost_vec: vec![f64::MAX, f64::MAX],
+            row_data: Vec::new(),
+            row_indices: Vec::new(),
+            row_indptr: vec![0],
+            row_lower: Vec::new(),
+            row_upper: Vec::new(),
+            integrality: vec![1.0, 1.0],
+            var_lower: vec![0.0, 0.0],
+            var_upper: vec![1.0, 1.0],
+        };
+        assert!(
+            validate_milp_primal_reply(&step_obj_inf, &[], f64::MAX, &[1.0, 1.0], Some(f64::MAX))
+                .is_err(),
+            "non-finite objective evaluation must be rejected"
+        );
     }
+
+    #[test]
+    fn milp_and_bnb_verify_canonical_chain_price_for_outlasted_dearer_chain() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+        use rime_facts::work::Chain;
+
+        // A target whose product latency is negative (`-1.0`), outside the monotone domain:
+        // - Leaf A: chain `(exposed=2.5)` -> alone `chained(A) == 2.5`.
+        // - Leaf B: chain `(exposed=2.5, products=0.5)` -> alone `chained(B) == 2.0`.
+        // - In DAG `A + B`, `B.outlasts(A)` prunes `A` in canonical `parallel_chains`, so canonical
+        //   price of `A + B` is `2.0` (NOT `max(2.5, 2.0) = 2.5`).
+        // - Competing leaf C: `(exposed=2.0 + 2^-24)` -> `2.0 + 2^-24 > 2.0`.
+        // Both pure-Rust B&B and `MilpSession::finish_certified` MUST NEVER prune `A + B` or
+        // falsely certify `C` (across both Region Walk and Chunk Walk schedules).
+        let mut facts = target_by_generation("sm90").unwrap();
+        for clocks in facts.clocked.values_mut() {
+            clocks.product = Some((-1.0, 0.0));
+        }
+        let target = PricedTarget::new(facts).unwrap();
+        let chain_a = Chain {
+            exposed: 2.5,
+            ..Chain::default()
+        };
+        let chain_b = Chain {
+            exposed: 2.5,
+            products: 0.5,
+            ..Chain::default()
+        };
+        let chain_c = Chain {
+            exposed: 2.0 + f64::from_bits(0x3E70_0000_0000_0000), // 2 + 2^-24
+            ..Chain::default()
+        };
+        assert!(chain_a.validate().is_ok());
+        assert!(chain_b.validate().is_ok());
+        assert!(chain_b.outlasts(&chain_a));
+
+        let work_zero = Work::default();
+        let work_a = Work {
+            chains: vec![chain_a],
+            ..Work::default()
+        };
+        let work_b = Work {
+            chains: vec![chain_b],
+            ..Work::default()
+        };
+        let work_c = Work {
+            chains: vec![chain_c],
+            ..Work::default()
+        };
+
+        // 1. Region Walk schedule:
+        let spec = RegionPriceSpec {
+            target: target.clone(),
+            schedule: PriceSchedule::Walk,
+            stable: false,
+            forbid_derivation_markers: false,
+            forms_table: rime_facts::op_work::FormsTable::None,
+            leaves: BTreeMap::from([(
+                0,
+                crate::pricing::LeafPriceInfo {
+                    shape: vec![4],
+                    dtype: "float32".into(),
+                    itemsize_override: None,
+                    outside_work: None,
+                },
+            )]),
+            params: Vec::new(),
+            literals: None,
+            expected_roots: None,
+            states: Vec::new(),
+            allowed_state_sides: None,
+            rescaled_ops: Vec::new(),
+        };
+        let mut g = ExtractGraph::new(4, 2);
+        let n_ab = g.add_node(0, "TermClamp", vec![1, 2, 2], spec.work_to_cost(&work_zero, 0.0, false));
+        let n_c = g.add_node(0, "TermLeaf", vec![3], spec.work_to_cost(&work_c, 0.0, false));
+        let n_a = g.add_node(1, "TermLeaf", vec![3], spec.work_to_cost(&work_a, 0.0, false));
+        let n_b = g.add_node(2, "TermLeaf", vec![3], spec.work_to_cost(&work_b, 0.0, false));
+        let n_lit = g.add_node(3, "0", vec![], MultiLevelCost::zero(2));
+        let node_works = vec![
+            (work_zero.clone(), false, 0.0),
+            (work_c.clone(), false, 0.0),
+            (work_a.clone(), false, 0.0),
+            (work_b.clone(), false, 0.0),
+            (Work::default(), false, 0.0),
+        ];
+
+        let cost_ab = spec.sum_nodes_to_cost(&node_works, &[n_ab, n_a, n_b, n_lit]).unwrap();
+        let cost_c = spec.sum_nodes_to_cost(&node_works, &[n_c, n_lit]).unwrap();
+        assert_eq!(cost_ab.levels[0].valued(), 2.0);
+        assert_eq!(cost_ab.cmp_exact(&cost_c), std::cmp::Ordering::Less);
+
+        // RegionRawWorkEvaluator disables subset pruning and evaluates canonical `A + B == 2.0`.
+        let mut reg_eval = RegionRawWorkEvaluator::new(&spec, &node_works);
+        assert!(!reg_eval.can_prune());
+        let seed_c = ExtractionResult {
+            chosen_by_class: BTreeMap::from([(0, n_c), (3, n_lit)]),
+            chosen_nodes: vec![n_c, n_lit],
+            total_cost: cost_c.clone(),
+        };
+        let solved_reg = extract_exact_dag_monotone_slice(
+            &g,
+            0,
+            1024,
+            reg_eval.can_prune(),
+            seed_c.clone(),
+            |_chosen, nodes, len, out| reg_eval.eval_into(&nodes[..len], out),
+            |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes).unwrap(),
+        )
+        .unwrap();
+        match solved_reg {
+            ExactExtraction::Solved(best) => {
+                assert_eq!(best.chosen_by_class.get(&0), Some(&n_ab));
+                assert_eq!(best.total_cost.levels[0].valued(), 2.0);
+            }
+            other => panic!("expected Solved(A+B), got {other:?}"),
+        }
+
+        // Helper to build a feasible MILP solution picking column `pick_col` (plus optional lit col).
+        let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[pick_col] = 1.0;
+            if let Some(ec) = extra_col {
+                sol[ec] = 1.0;
+            }
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5
+                        && a == 1.0
+                        && step.row_lower[r] == 0.0
+                        && step.row_upper[r].is_infinite()
+                    {
+                        bound_col = Some(c);
+                    } else if (c == pick_col || extra_col == Some(c)) && a < 0.0 {
+                        req += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            (obj, sol)
+        };
+
+        // Region `MilpSession::finish_certified()` MUST refuse suboptimal `C` even with spoofed dual!
+        let mut sess_reg = MilpSession::new_region(
+            g.clone(),
+            node_works.clone(),
+            spec.clone(),
+            0,
+            true,
+            false,
+            seed_c.clone(),
+            cost_c.clone(),
+            work_c.clone(),
+            Work::default(),
+            0.0,
+            build_milp_base(&g, 0),
+        )
+        .unwrap();
+        let col_c = sess_reg
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == n_c)
+            .unwrap();
+        let col_lit = sess_reg
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == n_lit)
+            .unwrap();
+        while let Some(step) = sess_reg.next_step().unwrap() {
+            let (obj_c, sol_c) = build_leaf_sol(&step, col_c, Some(col_lit));
+            sess_reg.submit_solution(obj_c, &sol_c, Some(obj_c)).unwrap();
+        }
+        assert!(!sess_reg.is_certified());
+        assert!(sess_reg.finish_choices(true, true).is_err());
+        assert!(!sess_reg.finish_choices(false, false).unwrap().certified_global);
+
+        // 2. Chunk Walk schedule analogue:
+        let cspec = ChunkPriceSpec {
+            tokens: 64,
+            keys: 64,
+            values: 64,
+            decay_keys: 0,
+            apart: 0,
+            across: false,
+            readout_stride: 1,
+            target,
+            schedule: PriceSchedule::Walk,
+            precision_names: Vec::new(),
+            asks_default: true,
+            dot_arith: None,
+            dot_tpu_preset: None,
+        };
+        let mut cg = ExtractGraph::new(3, 2);
+        let cn_ab = cg.add_node(0, "ChunkPair", vec![1, 2], cspec.work_to_cost(&work_zero, 0.0));
+        let cn_c = cg.add_node(0, "ChunkPrefix", vec![], cspec.work_to_cost(&work_c, 0.0));
+        let _cn_a = cg.add_node(1, "ChunkEntering", vec![], cspec.work_to_cost(&work_a, 0.0));
+        let _cn_b = cg.add_node(2, "ChunkEntering", vec![], cspec.work_to_cost(&work_b, 0.0));
+        let cworks = vec![
+            (work_zero, 0.0),
+            (work_c.clone(), 0.0),
+            (work_a, 0.0),
+            (work_b, 0.0),
+        ];
+        let cseed_c = ExtractionResult {
+            chosen_by_class: BTreeMap::from([(0, cn_c)]),
+            chosen_nodes: vec![cn_c],
+            total_cost: cost_c.clone(),
+        };
+        let mut chunk_eval = ChunkCriticalPathEvaluator::new(&cg, &cspec, &cworks);
+        assert!(!chunk_eval.can_prune());
+        let solved_chunk = extract_exact_dag_monotone_slice(
+            &cg,
+            0,
+            1024,
+            chunk_eval.can_prune(),
+            cseed_c.clone(),
+            |chosen_by_cls, nodes, len, out| chunk_eval.eval_into(chosen_by_cls, &nodes[..len], 0, out),
+            |chosen_by_cls, _nodes| cspec.price_dag_work_and_cost(&cg, &cworks, chosen_by_cls, 0).unwrap().1,
+        )
+        .unwrap();
+        match solved_chunk {
+            ExactExtraction::Solved(best) => {
+                assert_eq!(best.chosen_by_class.get(&0), Some(&cn_ab));
+                assert_eq!(best.total_cost.levels[0].valued(), 2.0);
+            }
+            other => panic!("expected Solved(A+B) in Chunk Walk, got {other:?}"),
+        }
+
+        let mut sess_chunk = MilpSession::new_chunk(
+            cg.clone(),
+            cworks,
+            cspec,
+            0,
+            false,
+            cseed_c,
+            cost_c,
+            work_c,
+            build_milp_base(&cg, 0),
+        )
+        .unwrap();
+        let col_c_chunk = sess_chunk
+            .base
+            .candidate_node_ids
+            .iter()
+            .position(|&nid| nid == cn_c)
+            .unwrap();
+        while let Some(step) = sess_chunk.next_step().unwrap() {
+            let (obj_c, sol_c) = build_leaf_sol(&step, col_c_chunk, None);
+            sess_chunk
+                .submit_solution(obj_c, &sol_c, Some(obj_c))
+                .unwrap();
+        }
+        assert!(!sess_chunk.is_certified());
+        assert!(sess_chunk.finish_choices(true, true).is_err());
+        assert!(!sess_chunk.finish_choices(false, false).unwrap().certified_global);
+    }
+
+    #[test]
+    fn fused_and_carry_milp_and_bnb_ignore_unpriced_non_monotone_chains() {
+        use crate::extract::build_milp_base;
+        use rime_facts::catalog::target_by_generation;
+        use rime_facts::work::PricedTarget;
+        use rime_facts::work::Chain;
+
+        let target = PricedTarget::new(target_by_generation("sm90").unwrap()).unwrap();
+        // A chain outside Walk's monotone domain (a negative exposed latency): Fused and Carry never
+        // price chains, so it must neither disable pruning nor certification.
+        let non_monotone_chain = Chain {
+            exposed: -1.0,
+            ..Chain::default()
+        };
+        assert!(!crate::pricing::chain_is_monotone_and_certifiable(&non_monotone_chain));
+
+        let build_leaf_sol = |step: &MilpStepProblem, pick_col: usize, extra_col: Option<usize>| -> (f64, Vec<f64>) {
+            let mut sol = vec![0.0; step.width];
+            sol[pick_col] = 1.0;
+            if let Some(ec) = extra_col {
+                sol[ec] = 1.0;
+            }
+            for r in 0..step.row_lower.len() {
+                let s = step.row_indptr[r] as usize;
+                let e = step.row_indptr[r + 1] as usize;
+                let mut bound_col = None;
+                let mut req = 0.0f64;
+                for k in s..e {
+                    let c = step.row_indices[k] as usize;
+                    let a = step.row_data[k];
+                    if step.integrality[c] < 0.5
+                        && a == 1.0
+                        && step.row_lower[r] == 0.0
+                        && step.row_upper[r].is_infinite()
+                    {
+                        bound_col = Some(c);
+                    } else if (c == pick_col || extra_col == Some(c)) && a < 0.0 {
+                        req += -a;
+                    }
+                }
+                if let Some(bc) = bound_col
+                    && req > sol[bc]
+                {
+                    sol[bc] = req;
+                }
+            }
+            let obj: f64 = (0..step.width).map(|j| step.cost_vec[j] * sol[j]).sum();
+            (obj, sol)
+        };
+
+        for schedule in [PriceSchedule::Fused, PriceSchedule::Carry] {
+            let spec = RegionPriceSpec {
+                target: target.clone(),
+                schedule,
+                stable: false,
+                forbid_derivation_markers: false,
+                forms_table: rime_facts::op_work::FormsTable::None,
+                leaves: BTreeMap::from([(
+                    0,
+                    crate::pricing::LeafPriceInfo {
+                        shape: vec![4],
+                        dtype: "float32".into(),
+                        itemsize_override: None,
+                        outside_work: None,
+                    },
+                )]),
+                params: Vec::new(),
+                literals: None,
+                expected_roots: None,
+                states: Vec::new(),
+                allowed_state_sides: None,
+                rescaled_ops: Vec::new(),
+            };
+            let run_case = |with_chain: bool| -> MultiLevelCost {
+                let chains = if with_chain {
+                    vec![non_monotone_chain]
+                } else {
+                    Vec::new()
+                };
+                let w_fast = Work {
+                    operations: 1024.0,
+                    device_bytes: 4096.0,
+                    chains: chains.clone(),
+                    ..Work::default()
+                };
+                let w_slow = Work {
+                    operations: 8192.0,
+                    device_bytes: 16384.0,
+                    chains,
+                    ..Work::default()
+                };
+                let mut g = ExtractGraph::new(2, 2);
+                let n_fast = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&w_fast, 0.0, false));
+                let n_slow = g.add_node(0, "TermLeaf", vec![1], spec.work_to_cost(&w_slow, 0.0, false));
+                let n_lit = g.add_node(1, "0", vec![], MultiLevelCost::zero(2));
+                let node_works = vec![
+                    (w_fast.clone(), false, 0.0),
+                    (w_slow.clone(), false, 0.0),
+                    (Work::default(), false, 0.0),
+                ];
+
+                // B&B stays prunable and finds the exact optimum (`n_fast`).
+                let mut eval = RegionRawWorkEvaluator::new(&spec, &node_works);
+                assert!(eval.can_prune());
+                let cost_slow = spec.sum_nodes_to_cost(&node_works, &[n_slow, n_lit]).unwrap();
+                let seed_slow = ExtractionResult {
+                    chosen_by_class: BTreeMap::from([(0, n_slow), (1, n_lit)]),
+                    chosen_nodes: vec![n_slow, n_lit],
+                    total_cost: cost_slow.clone(),
+                };
+                let solved = extract_exact_dag_monotone_slice(
+                    &g,
+                    0,
+                    1024,
+                    eval.can_prune(),
+                    seed_slow.clone(),
+                    |_chosen, nodes, len, out| eval.eval_into(&nodes[..len], out),
+                    |_chosen, nodes| spec.sum_nodes_to_cost(&node_works, nodes).unwrap(),
+                )
+                .unwrap();
+                let bnb_cost = match solved {
+                    ExactExtraction::Solved(best) => {
+                        assert_eq!(best.chosen_by_class.get(&0), Some(&n_fast));
+                        best.total_cost
+                    }
+                    other => panic!("expected Solved(n_fast), got {other:?}"),
+                };
+
+                // Forced MILP (`exact=true`, `solver_within_tol` starts true) finishes cleanly.
+                let mut sess = MilpSession::new_region(
+                    g.clone(),
+                    node_works,
+                    spec.clone(),
+                    0,
+                    true,
+                    false,
+                    seed_slow,
+                    cost_slow,
+                    w_slow,
+                    Work::default(),
+                    0.0,
+                    build_milp_base(&g, 0),
+                )
+                .unwrap();
+                let col_fast = sess
+                    .base
+                    .candidate_node_ids
+                    .iter()
+                    .position(|&nid| nid == n_fast)
+                    .unwrap();
+                let col_lit = sess
+                    .base
+                    .candidate_node_ids
+                    .iter()
+                    .position(|&nid| nid == n_lit)
+                    .unwrap();
+                while let Some(step) = sess.next_step().unwrap() {
+                    let (obj, sol) = build_leaf_sol(&step, col_fast, Some(col_lit));
+                    sess.submit_solution(obj, &sol, Some(obj)).unwrap();
+                }
+                let outcome = sess.finish_choices(true, false).unwrap();
+                assert!(outcome.solver_within_tol);
+                assert!(outcome.certified_global);
+                assert_eq!(outcome.total_cost, bnb_cost);
+                outcome.total_cost
+            };
+
+            let clean_cost = run_case(false);
+            let chained_cost = run_case(true);
+            assert_eq!(clean_cost, chained_cost);
+
+            // Chunk analogue under `Fused` and `Carry` also ignores unpriced non-monotone chains.
+            let cspec = ChunkPriceSpec {
+                tokens: 64,
+                keys: 64,
+                values: 64,
+                decay_keys: 0,
+                apart: 0,
+                across: false,
+                readout_stride: 1,
+                target: target.clone(),
+                schedule,
+                precision_names: Vec::new(),
+                asks_default: true,
+                dot_arith: None,
+                dot_tpu_preset: None,
+            };
+            let run_chunk_case = |with_chain: bool| -> MultiLevelCost {
+                let chains = if with_chain {
+                    vec![non_monotone_chain]
+                } else {
+                    Vec::new()
+                };
+                let w_fast = Work {
+                    operations: 1024.0,
+                    device_bytes: 4096.0,
+                    chains: chains.clone(),
+                    ..Work::default()
+                };
+                let w_slow = Work {
+                    operations: 8192.0,
+                    device_bytes: 16384.0,
+                    chains,
+                    ..Work::default()
+                };
+                let mut g = ExtractGraph::new(1, 2);
+                let n_fast = g.add_node(0, "ChunkEntering", vec![], cspec.work_to_cost(&w_fast, 0.0));
+                let _n_slow = g.add_node(0, "ChunkPrefix", vec![], cspec.work_to_cost(&w_slow, 0.0));
+                let cworks = vec![(w_fast.clone(), 0.0), (w_slow, 0.0)];
+                let ceval = ChunkCriticalPathEvaluator::new(&g, &cspec, &cworks);
+                assert!(ceval.can_prune());
+                let opt_cost = cspec
+                    .price_dag_work_and_cost(&g, &cworks, &BTreeMap::from([(0, n_fast)]), 0)
+                    .unwrap()
+                    .1;
+                let seed_fast = ExtractionResult {
+                    chosen_by_class: BTreeMap::from([(0, n_fast)]),
+                    chosen_nodes: vec![n_fast],
+                    total_cost: opt_cost.clone(),
+                };
+                let mut sess = MilpSession::new_chunk(
+                    g.clone(),
+                    cworks,
+                    cspec.clone(),
+                    0,
+                    true,
+                    seed_fast,
+                    opt_cost,
+                    w_fast,
+                    build_milp_base(&g, 0),
+                )
+                .unwrap();
+                let col_fast = sess
+                    .base
+                    .candidate_node_ids
+                    .iter()
+                    .position(|&nid| nid == n_fast)
+                    .unwrap();
+                while let Some(step) = sess.next_step().unwrap() {
+                    let (obj, sol) = build_leaf_sol(&step, col_fast, None);
+                    sess.submit_solution(obj, &sol, Some(obj)).unwrap();
+                }
+                let outcome = sess.finish_choices(true, false).unwrap();
+                assert!(outcome.solver_within_tol);
+                assert!(outcome.certified_global);
+                outcome.total_cost
+            };
+            assert_eq!(run_chunk_case(false), run_chunk_case(true));
+        }
+    }
+
 }

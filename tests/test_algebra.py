@@ -76,155 +76,92 @@ def test_each_rewrites_right_side_holds_check_2():
         assert_certified(right, rows, name, seeds=2)
 
 
-EXTRACTED_IN_A_PROCESS = """import dataclasses, hashlib, json, os, sys
-import jax, jax.numpy as jnp, scipy.optimize
+EXTRACTED_IN_A_PROCESS = """import dataclasses, json, sys
+import jax, jax.numpy as jnp
 import _rime
 from dew._cache import ALGEBRA
-from dew._rime.algebra import ProgramBuilder
-from dew.algebra import cost, engine, extract, setting, terms
+from dew._rime.algebra import TypedJobBuilder
+from dew.algebra import cost, engine, extract, records, setting, terms
 
-# A function of the extraction's, its code changed (`CHANGED_CODE`'s, `CHANGED_AS` where named): the class or
-# module it is of given it.
-if (changed := os.environ.get("CHANGED_FUNCTION")):
-    import changed_code
-    owner, _, function = changed.rpartition(".")
-    setattr(getattr(extract, owner) if owner else extract, function,
-            getattr(changed_code, os.environ.get("CHANGED_AS", function)))
-
-programs = []
-solve = scipy.optimize.milp
-
-def milp(cost_vec, *, constraints, integrality, bounds, options):
-    matrix, lower, upper = constraints
-    digest = hashlib.sha256()
-    for array in (cost_vec, matrix.data, matrix.indices, matrix.indptr, lower, upper, integrality, *bounds):
-        digest.update(memoryview(array.astype(float, copy=False).tobytes()))
-    programs.append(digest.hexdigest())
-    return solve(cost_vec, constraints=constraints, integrality=integrality, bounds=bounds, options=options)
-
-scipy.optimize.milp = milp
 closed = jax.make_jaxpr(lambda a, b, c, d: (a + b) + (c + d))(
     *(jax.ShapeDtypeStruct((16,), jnp.float32) for _ in range(4)))
 region = terms.region(closed)
 target = setting.target("sm90")
 leaves, params = cost.region_payload(region, target)
-builder = ProgramBuilder()
-engine.emit_bundle(builder, region)
-program_src, equations, depth = builder.build(), region.equations, region.depth
-# Force branch-and-bound budget=0 so the production Rust SparseMilpBase -> HiGHS + verdict store path runs.
-raw = _rime.algebra_saturate_and_extract(
-    program_src, equations, depth, ["identities"], target, "fused", leaves, params,
-    exact=True, exact_step_budget=0,
-)
-# A time limit as its argument names one: another option of its solves (`extract.oracle`).
+builder = TypedJobBuilder()
+_, roots = engine.emit_bundle(builder, region, root_name="main")
+literals, expected = cost.region_contract(region, roots=roots)
+nodes, seeds, root_refs = builder.build()
 limited = (("time_limit", float(sys.argv[1])),) if len(sys.argv) > 1 else ()
 with ALGEBRA(dataclasses.replace(ALGEBRA.value, oracle=(*ALGEBRA.value.oracle, *limited))):
-    form, levels, *_ = extract.resolve_outcome(raw, exact=True)
-from dew.algebra import records
-print(json.dumps([programs, repr(form), float(levels[0]["valued"]), records.verdicts()]))
+    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
+    with records.scope():
+        raw = _rime.native_algebra_saturate_and_extract(
+            nodes, seeds, root_refs, region.equations, region.depth, ["identities"], target, "fused",
+            leaves, params, root_name="main", exact=True, exact_step_budget=0,
+            literals=literals, expected_roots=expected,
+            oracle_options=list(ALGEBRA.value.oracle),
+            verdict_writable_dir=writable_dir,
+            verdict_fallback_dirs=fallback_dirs,
+        )
+        form, levels, *_ = extract.resolve_native_outcome(raw)
+        verdicts = records.verdicts()
+print(json.dumps([repr(form), float(levels[0]["valued"]), verdicts]))
 """
 
 
-def _extracted_in_a_process(store, *arguments, **options) -> list:
-    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
-    (`_ran_in_a_process`): the digests of the programs it solved, the form it took and its price."""
-    return _ran_in_a_process(store, *arguments, **options)[:3]
-
-
-def _verdicts_in_a_process(store, *arguments, **options) -> dict:
-    """`EXTRACTED_IN_A_PROCESS` run in a process of its own keeping the derived store at `store`
-    (`_ran_in_a_process`): its solves by their verdicts' outcome (`dew.algebra.records.verdicts`)."""
-    return _ran_in_a_process(store, *arguments, **options)[3]
-
-
-def _ran_in_a_process(store, *arguments, seed: str = "1", changed: tuple[str, Path] | None = None,
-                      changed_as: str | None = None) -> list:
-    """`EXTRACTED_IN_A_PROCESS` in a process of its own keeping the store at `store`: digests, form, price and
-    solves by verdict; `changed` swaps a function's code for `CHANGED_CODE`'s."""
+def _ran_in_a_process(store, *arguments, seed: str = "1", derivations: Path | None = None) -> list:
+    """`EXTRACTED_IN_A_PROCESS` in a process of its own keeping the store at `store`: form, price, and
+    in-process HiGHS verdict telemetry."""
     env = {**os.environ, "PYTHONHASHSEED": seed, "JAX_PLATFORMS": "cpu", "DEW_DERIVED_DIR": str(store)}
-    if changed is not None:
-        function, directory = changed
-        (directory / "changed_code.py").write_text(CHANGED_CODE)
-        env.update(CHANGED_FUNCTION=function,
-                   PYTHONPATH=os.pathsep.join(filter(None, (str(directory), env.get("PYTHONPATH")))))
-        if changed_as is not None:
-            env["CHANGED_AS"] = changed_as
+    if derivations is not None:
+        env["DEW_DERIVATIONS"] = str(derivations)
     done = subprocess.run([sys.executable, "-c", EXTRACTED_IN_A_PROCESS, *arguments], capture_output=True,
                           text=True, check=False, env=env)
     assert done.returncode == 0, done.stderr[-3000:]
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-CHANGED_CODE = '''from dew.algebra import extract
-
-_solved_before, _drive_before = extract._solved, extract._drive_milp_session
-
-
-def _solved(*arguments):
-    """The verdict's writer (`extract._solved`), its code changed and its behaviour not."""
-    return _solved_before(*arguments)
-
-
-def _drive_milp_session(*arguments):
-    """The MILP session driver, its code changed and its behaviour not."""
-    return _drive_before(*arguments)
-
-
-# The verdict's writer as a sourceless import holds it: its code runs, its source is nowhere to read.
-_unsourced = {}
-exec(compile("def _solved(*arguments):\\n    return _solved_before(*arguments)\\n", "<unsourced>", "exec"),
-     {"_solved_before": _solved_before}, _unsourced)
-_solved_unsourced = _unsourced["_solved"]
-'''
-"""Extraction functions with their code changed, each computing what it stands for."""
-
-
 def test_an_exact_extractions_verdict_is_read_only_where_its_solve_would_be_the_same(tmp_path):
-    """The exact extractor, a process each run: one integer program for one e-graph in every process whatever
-    its hash seed; its verdict kept in the store and read by a process sharing it (another option or another
-    store solves again: row 15743); named by the code that solves and keeps it, so another writer solves again
-    and a restated program does not (row 15797); an unreadable writer source reads and keeps none; every
-    solve recorded by its outcome (row 15830)."""
+    """The exact in-process HiGHS extractor, a process each run: deterministic across hash seeds;
+    its binary `RIMEMLP1` verdict kept in the store and replayed by a process sharing it; another
+    option or another store solves again; a read-only shipped store matching `DEW_DERIVED_DIR` is
+    never written; a torn verdict file is refused and re-solved."""
     store = tmp_path / "shared"
-    *made, cold = _ran_in_a_process(store)
-    programs, form, price = made
-    assert programs, "the extraction solved no program"
+    form, price, cold = _ran_in_a_process(store)
     assert set(cold) == {"solved"} and cold["solved"] >= 1, cold
+    kept = sorted((store / "verdicts").glob("*.bin"))
+    assert len(kept) == cold["solved"]
+
     for seed in ("2", "3"):
-        assert _extracted_in_a_process(tmp_path / seed, seed=seed) == made
-    assert _ran_in_a_process(store) == [[], form, price, {"held": cold["solved"]}]
-    assert _extracted_in_a_process(store, "1e6")[0] == programs
-    assert _extracted_in_a_process(tmp_path / "elsewhere")[0] == programs
-    assert _extracted_in_a_process(store, changed=("_solved", tmp_path))[0] == programs
-    assert _extracted_in_a_process(store, changed=("_drive_milp_session", tmp_path)) == [[], form, price]
-    kept = sorted((store / "verdicts").iterdir())
-    unsourced = _ran_in_a_process(store, changed=("_solved", tmp_path), changed_as="_solved_unsourced")
-    assert unsourced == [*made, {"unkeyable": cold["solved"]}]
-    assert sorted((store / "verdicts").iterdir()) == kept
+        f_seed, p_seed, v_seed = _ran_in_a_process(store, seed=seed)
+        assert (f_seed, p_seed) == (form, price)
+        assert v_seed == {"held": cold["solved"]}
+
+    f_opt, p_opt, v_opt = _ran_in_a_process(store, "1e6")
+    assert (f_opt, p_opt) == (form, price)
+    assert v_opt == {"solved": cold["solved"]}
+
+    elsewhere = tmp_path / "elsewhere"
+    f_else, p_else, v_else = _ran_in_a_process(elsewhere)
+    assert (f_else, p_else) == (form, price)
+    assert v_else == {"solved": cold["solved"]}
+
+    # When DEW_DERIVED_DIR resolves to read-only DEW_DERIVATIONS, verdict solves never write into it.
+    ro_store = tmp_path / "readonly_shipped"
+    ro_store.mkdir()
+    f_ro, p_ro, v_ro = _ran_in_a_process(ro_store, derivations=ro_store)
+    assert (f_ro, p_ro) == (form, price)
+    assert v_ro == {"solved": cold["solved"]}
+    assert not (ro_store / "verdicts").exists()
+
+    # Corrupting a stored `.bin` verdict causes Rust replay to refuse it, re-solve, and repair.
     for each in kept:
-        each.write_text("not a verdict's own text")
-    assert _verdicts_in_a_process(store) == {"refused": cold["solved"]}
-
-
-def test_a_verdict_kept_by_another_process_after_a_miss_counts_the_solve_as_cold(tmp_path, monkeypatch):
-    """A concurrent store hit after a miss still counts the solve as cold (row 15830)."""
-    from scipy.sparse import csr_array
-
-    from dew.algebra import extract, records, stored
-
-    monkeypatch.setenv("DEW_DERIVED_DIR", str(tmp_path))
-
-    def raced(name, width):
-        found = stored.verdict(name, width)
-        stored.keep_verdict(name, 1.0, np.ones(width))
-        return found
-
-    one = np.ones(1)
-    with records.scope():
-        optimum, _ = extract._solved("0" * 40, 1, one, csr_array(np.ones((1, 1))), one, np.asarray([np.inf]),
-                                     one, (np.zeros(1), np.full(1, 2.0)), read=raced)
-        assert records.verdicts() == {"solved": 1}, records.verdicts()
-    assert optimum == 1.0
+        each.write_bytes(b"not a verdict's own bytes")
+    f_fix, p_fix, v_fix = _ran_in_a_process(store)
+    assert (f_fix, p_fix) == (form, price)
+    assert v_fix == {"refused": cold["solved"]}
+    assert _ran_in_a_process(store)[2] == {"held": cold["solved"]}
 
 
 def test_a_reciprocal_chain_past_the_views_degree_is_never_written_dividing_past_it():

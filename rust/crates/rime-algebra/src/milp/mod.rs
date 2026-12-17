@@ -15,7 +15,7 @@
 
 mod session;
 
-pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices, ResolvedMilpOutcome};
+pub use session::{MilpSession, MilpStepProblem, ResolvedMilpChoices};
 #[cfg(test)]
 pub(crate) use session::validate_milp_primal_reply;
 
@@ -430,7 +430,7 @@ impl MilpSession {
 
     /// Drives every lexicographic step of `self` using `oracle` + optional `cache`, returning
     /// verified `chosen_by_class`, exact cost/work, certification flags, and cache telemetry
-    /// (for direct `CheckedDag` reconstruction without legacy `ExtractedTermArena`).
+    /// (for direct `CheckedDag` reconstruction).
     pub fn solve_choices_with_oracle(
         &mut self,
         oracle: &dyn MilpOracle,
@@ -439,19 +439,6 @@ impl MilpSession {
     ) -> Result<(ResolvedMilpChoices, VerdictTelemetry), AlgebraError> {
         let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
         let resolved = self.finish_choices(true, false)?;
-        Ok((resolved, telemetry))
-    }
-
-    /// Drives every lexicographic step of `self` to completion using an in-process [`MilpOracle`]
-    /// and optional content-addressed [`VerdictCache`].
-    pub fn solve_all_with_oracle(
-        &mut self,
-        oracle: &dyn MilpOracle,
-        options: &[(String, MilpOptionValue)],
-        cache: Option<&dyn VerdictCache>,
-    ) -> Result<(ResolvedMilpOutcome, VerdictTelemetry), AlgebraError> {
-        let telemetry = self.run_steps_with_oracle(oracle, options, cache)?;
-        let resolved = self.finish()?;
         Ok((resolved, telemetry))
     }
 }
@@ -764,14 +751,14 @@ mod tests {
     }
 
     #[test]
-    fn solve_all_with_oracle_caches_replays_refuses_poisoned_cache_and_rejects_bad_oracle() {
+    fn solve_choices_with_oracle_caches_replays_refuses_poisoned_cache_and_rejects_bad_oracle() {
         let cache = MemoryVerdictCache::new();
         let oracle = SmallExactOracle::new(false);
 
         // 1. Fresh solve populates cache.
         let mut s1 = build_two_leaf_session();
         let (res1, tel1) = s1
-            .solve_all_with_oracle(&oracle, &[], Some(&cache))
+            .solve_choices_with_oracle(&oracle, &[], Some(&cache))
             .expect("fresh solve");
         assert!(tel1.solved >= 1 && tel1.held == 0 && tel1.refused == 0);
         assert_eq!(*oracle.calls.borrow(), tel1.solved);
@@ -781,7 +768,7 @@ mod tests {
         let calls_before = *oracle.calls.borrow();
         let mut s2 = build_two_leaf_session();
         let (res2, tel2) = s2
-            .solve_all_with_oracle(&oracle, &[], Some(&cache))
+            .solve_choices_with_oracle(&oracle, &[], Some(&cache))
             .expect("cached solve");
         assert_eq!(*oracle.calls.borrow(), calls_before);
         assert_eq!(tel2.held, tel1.solved);
@@ -805,7 +792,7 @@ mod tests {
         }
         let mut s3 = build_two_leaf_session();
         let (res3, tel3) = s3
-            .solve_all_with_oracle(&oracle, &[], Some(&cache))
+            .solve_choices_with_oracle(&oracle, &[], Some(&cache))
             .expect("refused poisoned cache must recover via fresh solve");
         assert_eq!(tel3.refused, tel1.solved);
         assert_eq!(tel3.held, 0);
@@ -815,7 +802,7 @@ mod tests {
         let bad_oracle = SmallExactOracle::new(true);
         let mut s4 = build_two_leaf_session();
         assert!(
-            s4.solve_all_with_oracle(&bad_oracle, &[], None).is_err(),
+            s4.solve_choices_with_oracle(&bad_oracle, &[], None).is_err(),
             "infeasible oracle proposal must fail loudly"
         );
     }

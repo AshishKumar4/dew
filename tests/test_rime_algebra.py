@@ -22,7 +22,18 @@ from reference_error import assert_as_exact
 
 import _rime
 from dew import algebra
-from dew._rime.algebra import ProgramBuilder, Term, rewrite, var
+from dew._rime.algebra import (
+    Affine,
+    Chunk,
+    Term,
+    Token,
+    TypedJobBuilder,
+    decode_checked_dag,
+    func_id,
+    rel_id,
+    rewrite,
+    var,
+)
 from dew.algebra import (
     carry,
     cost,
@@ -37,25 +48,27 @@ from dew.algebra import (
     terms,
 )
 from dew.nn import activations
+from dew.nn.kernels.templates import report
 
 
 def test_algebra_runs_end_to_end_without_python_egglog():
-    """Importing and running Dew's full algebra pass never loads the Python `egglog` package."""
-    def fn(x, w, b):
-        shifted = x - jnp.max(x, axis=-1, keepdims=True)
-        return jnp.sum((x @ w) + b, axis=-1) + jnp.sum(jnp.exp(shifted), axis=-1)
+    """Dew's full algebra pass splices a cheaper form end-to-end without loading Python `egglog`."""
+    def fn(a, b, c):
+        return (a * c) + (b * c)
 
     rewritten = algebra.rewritten(fn)
 
     def draw(seed: int):
         rng = np.random.default_rng(seed)
-        return (
-            jnp.asarray(rng.standard_normal((8, 16)) * 0.25, jnp.float32),
-            jnp.asarray(rng.standard_normal((16, 16)) * 0.1, jnp.float32),
-            jnp.asarray(rng.standard_normal((16,)) * 0.05, jnp.float32),
+        return tuple(
+            jnp.asarray(rng.standard_normal((16, 64)) * 0.25, jnp.float32) for _ in range(3)
         )
 
-    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime stage2b end-to-end", seeds=8)
+    with report.refusals():
+        jax.make_jaxpr(rewritten)(*(jax.ShapeDtypeStruct((16, 64), jnp.float32) for _ in range(3)))
+        assert any(made.spliced and made.after < made.before for made in report.rewrites())
+
+    assert_as_exact(jax.jit(rewritten), jax.jit(fn), draw, "rime native e-graph end-to-end", seeds=8)
     assert "egglog" not in sys.modules
 
 
@@ -104,7 +117,8 @@ def test_rimeder1_unified_store_roundtrip_and_tamper_rejection(tmp_path):
 
 
 def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
-    """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B, and MILP."""
+    """Shared-choice extraction agrees bit-for-bit on full reachable `Work` across greedy, B&B,
+    and in-process HiGHS MILP (`exact_step_budget=0`)."""
     def shared_expr(a, b, c):
         # Shared subexpression `(a * c) + (b * c)` with a second consumer reusing `(a * c)`
         # creates a genuine shared-DAG tradeoff under `linear` distributivity.
@@ -117,61 +131,41 @@ def test_native_algebra_exact_milp_shared_choice_and_schedule_fidelity():
     region = terms.region(closed, {0: 4.0, 1: 4.0, 2: 4.0})
     target_h100 = setting.target("sm90")
     leaves, params = cost.region_payload(region, target_h100)
-    builder = ProgramBuilder()
-    engine.emit_bundle(builder, region)
-    prog, eqs, depth = builder.build(), region.equations, region.depth
+    builder = TypedJobBuilder()
+    _, roots = engine.emit_bundle(builder, region, root_name="main")
+    literals, expected = cost.region_contract(region, roots=roots)
+    nodes, seeds, root_refs = builder.build()
 
-    greedy = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    greedy = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=False, checked=True, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
     )
-    bnb = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    bnb = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=True, exact_step_budget=50_000,
+        literals=literals, expected_roots=expected,
     )
-    milp = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    milp = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=True, exact_step_budget=0,
+        literals=literals, expected_roots=expected,
     )
-    checked_milp = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
+    checked_milp = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_refs, region.equations, region.depth, ["identities", "linear"],
+        target_h100, "fused", leaves, params, root_name="main",
         exact=False, checked=True, exact_step_budget=0,
+        literals=literals, expected_roots=expected,
     )
-    assert greedy["status"] == "complete"
-    assert bnb["status"] == "complete"
-    assert milp["status"] == "needs_external_milp"
-    assert checked_milp["status"] == "needs_external_milp"
-    assert isinstance(milp["session"], _rime.RimeMilpSession)
+    assert milp["verdict_telemetry"]["solved"] >= 1
+    assert checked_milp["verdict_telemetry"]["solved"] >= 1
 
-    # Strict MilpSession contract: premature finish, malformed/nonbinary/duplicate/NaN solver
-    # decisions MUST raise `ValueError` rather than silently falling back to greedy or overwriting.
-    adversarial = _rime.algebra_saturate_and_extract(
-        prog, eqs, depth, ["identities", "linear"], target_h100, "fused", leaves, params,
-        exact=True, exact_step_budget=0,
-    )
-    assert adversarial["status"] == "needs_external_milp"
-    adv_sess = adversarial["session"]
-    with pytest.raises(ValueError):
-        adv_sess.finish()
-    adv_step = adv_sess.next_step()
-    assert adv_step is not None
-    with pytest.raises(ValueError):
-        adv_sess.next_step()
-    adv_w = int(adv_step["width"])
-    nonbin = [0.0] * adv_w
-    nonbin[0] = 0.6
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(0.0, nonbin)
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(float("nan"), [0.0] * adv_w)
-    with pytest.raises(ValueError):
-        adv_sess.submit_solution(0.0, [1.0] * adv_w)
-    with pytest.raises(ValueError):
-        adv_sess.finish()
-
-    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_outcome(bnb, exact=True)
-    node_milp, levels_milp, work_milp, _, _ = extract.resolve_outcome(milp, exact=True)
-    node_chk, _, work_chk, _, _ = extract.resolve_outcome(checked_milp, checked=True)
+    node_bnb, levels_bnb, work_bnb, _, _ = extract.resolve_native_outcome(bnb)
+    node_milp, levels_milp, work_milp, _, _ = extract.resolve_native_outcome(milp)
+    node_chk, _, work_chk, _, _ = extract.resolve_native_outcome(checked_milp)
     assert node_bnb is not None and node_milp is not None and node_chk is not None
     assert float(levels_bnb[0]["valued"]) == float(levels_milp[0]["valued"])
     assert work_bnb == work_milp
@@ -196,13 +190,17 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         _rime.algebra_product_work(
             1, 1, 1, 1, "unknown_fake_dtype", [], asks_default=True, dot_arith=None, target=target_h100
         )
+    tb_bad_dt = TypedJobBuilder()
+    tb_bad_dt.emit_root("main", Term.bundle((Term.leaf(0),)))
+    bd_nodes, bd_seeds, bd_roots = tb_bad_dt.build()
     with pytest.raises(ValueError):
-        _rime.algebra_price_traced_region(
-            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+        _rime.native_algebra_price_traced_region(
+            bd_nodes, bd_seeds, bd_roots,
             target_h100,
             "fused",
             {0: {"shape": [4], "dtype": "unknown_fake_dtype"}},
             [],
+            root_name="main",
         )
     planned = engine.sums_plan((((1,), (0,)), ((), ())), (16, 32), (32, 8))
     assert (
@@ -211,6 +209,8 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
         and planned.spreads == ((0, 1), (1, 2))
         and planned.laid is None
     )
+    # Behavioral witness for runtime-compiled rules: double negation splices when enabled,
+    # and stays untouched when omitted.
     x_var, p_var = var("x", Term), var("p", int)
     runtime_rs = rules.Rules.declared(
         "test_runtime_compile",
@@ -219,8 +219,25 @@ def test_native_algebra_product_work_sums_rules_and_scan_schedule():
                           rules.Drawn(((4,),))),),
         "test",
     )
-    assert "(ruleset custom_rs_" in str(runtime_rs.egglog_source)
-    assert runtime_rs._rust_roots == frozenset({"neg"})
+    assert runtime_rs.compiled is not None
+    neg_closed = jax.make_jaxpr(lambda x: -(-x))(jax.ShapeDtypeStruct((16,), jnp.float32))
+    neg_region = terms.region(neg_closed)
+    neg_leaves, neg_params = cost.region_payload(neg_region, target_h100)
+    tb_neg = TypedJobBuilder()
+    _, neg_roots = engine.emit_bundle(tb_neg, neg_region, root_name="main")
+    neg_lits, neg_exp = cost.region_contract(neg_region, roots=neg_roots)
+    nn, ns, nr = tb_neg.build()
+    without_rt = _rime.native_algebra_saturate_and_extract(
+        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
+        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
+    )
+    with_rt = _rime.native_algebra_saturate_and_extract(
+        nn, ns, nr, neg_region.equations, neg_region.depth, [], target_h100, "fused",
+        neg_leaves, neg_params, root_name="main", literals=neg_lits, expected_roots=neg_exp,
+        extra_rulesets=[("double_neg", runtime_rs.compiled)],
+    )
+    assert decode_checked_dag(without_rt["dag"]) != Term.bundle((Term.leaf(0),))
+    assert decode_checked_dag(with_rt["dag"]) == Term.bundle((Term.leaf(0),))
 
     # `linear_scan.derive` uses `schedule.facts` (never ambient target) and rejects unknown Schedule types.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
@@ -550,9 +567,12 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
         deep_term = deep_term.unary("neg", 0)
     deep_region.outputs = [deep_term]
     assert derive._lag_cancels(deep_region, (), 1.0) is True
+    tb_lim = TypedJobBuilder()
+    tb_lim.emit_root("main", Term.bundle((Term.leaf(0),)))
+    ln, ls, lr = tb_lim.build()
     with pytest.raises(ValueError):
-        _rime.algebra_saturate_and_extract(
-            '(let x (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of x)))',
+        _rime.native_algebra_saturate_and_extract(
+            ln, ls, lr,
             4,
             1,
             ["identities"],
@@ -560,6 +580,7 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
             "fused",
             {0: {"shape": [4], "dtype": "float32"}},
             [],
+            root_name="main",
             growth=(1 << 63) - 1,
         )
 
@@ -567,13 +588,16 @@ def test_pyo3_proof_and_query_boundary_is_panic_free_and_fails_distinctly():
     with pytest.raises(ValueError):
         sm.record_reduce_max(0, 1, 2, [3])
 
-    # Malformed query fails loudly with `ValueError` instead of returning `False`; missing named root fails.
-    header = _rime.algebra_term_header(["identities"])
-    with _rime.RimeEGraph(header) as session:
-        session.run('(let leaf (TermLeaf 0)) (set (rime_root "main") (TermBundle (vec-of leaf)))')
-        assert session.check("(positive leaf)") is False
+    # Unknown rel/func id or missing named root fails loudly with `ValueError`.
+    with _rime.RimeNativeSession() as session:
+        tb_q = TypedJobBuilder()
+        leaf_id = tb_q.bind(Term.leaf(0))
+        tb_q.emit_root("main", Term.bundle((Term.leaf(0),)))
+        qn, qs, qr = tb_q.take_delta()
+        session.ingest_delta(qn, qs, qr)
+        assert session.check_rel(rel_id("positive"), [leaf_id]) is False
         with pytest.raises(ValueError):
-            session.check("(((")
+            session.check_rel(255, [leaf_id])
         target = setting.target("sm90")
         with pytest.raises(ValueError):
             session.extract_priced(target, "fused", {}, [], root_name="missing_root")
@@ -598,7 +622,6 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
     """`Fused` and `Carry` forced MILP (`exact=True, exact_step_budget=0`) ignore unpriced chains
     outside Walk's monotone domain (a negative exposed latency) and return the exact same optimal
     price with or without them; a chain of no stages is no chain."""
-    header = _rime.algebra_term_header(["identities"])
     target = setting.target("sm90")
     with pytest.raises(ValueError):
         _rime.Chain(exposed=1.0, stages=0)
@@ -627,48 +650,41 @@ def test_fused_and_carry_forced_milp_accepts_unpriced_non_monotone_chain():
             "outside_work": _rime.Work(operations=8192.0, device_bytes=16384.0, chains=(non_monotone_chain,)),
         },
     }
-    program_src = (
-        '(let x (TermLeaf 0))'
-        '(let y (TermLeaf 1))'
-        '(union x y)'
-        '(set (rime_root "main") (TermBundle (vec-of x)))'
-    )
+    tb = TypedJobBuilder()
+    lx, ly = Term.leaf(0), Term.leaf(1)
+    tb.emit_union(lx, ly)
+    tb.emit_root("main", Term.bundle((lx,)))
+    nodes, seeds, root_refs = tb.build()
+
     for schedule in ("fused", "carry"):
-        with _rime.RimeEGraph(header) as s_clean, _rime.RimeEGraph(header) as s_chained:
-            s_clean.run(program_src)
-            s_chained.run(program_src)
-            out_clean = s_clean.extract_priced(
-                target, schedule, leaves_clean, [], exact=True, exact_step_budget=0
-            )
-            out_chained = s_chained.extract_priced(
-                target, schedule, leaves_chained, [], exact=True, exact_step_budget=0
-            )
-            assert out_clean["status"] == "needs_external_milp"
-            assert out_chained["status"] == "needs_external_milp"
-            node_clean, cost_clean, work_clean, _, _ = extract.resolve_outcome(
-                out_clean, exact=True, carry_mode=schedule == "carry"
-            )
-            node_chained, cost_chained, work_chained, _, _ = extract.resolve_outcome(
-                out_chained, exact=True, carry_mode=schedule == "carry"
-            )
-            assert cost_clean == cost_chained
-            assert node_clean == node_chained
-            assert work_clean.operations == 1024.0
-            assert work_chained.operations == 1024.0
-            active_level = 2 if schedule == "carry" else 0
-            assert sum(cost_clean[active_level]["summed"]) > 0.0
+        out_clean = _rime.native_algebra_saturate_and_extract(
+            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_clean, [],
+            root_name="main", exact=True, exact_step_budget=0,
+        )
+        out_chained = _rime.native_algebra_saturate_and_extract(
+            nodes, seeds, root_refs, 2, 1, ["identities"], target, schedule, leaves_chained, [],
+            root_name="main", exact=True, exact_step_budget=0,
+        )
+        node_clean, cost_clean, work_clean, _, _ = extract.resolve_native_outcome(out_clean)
+        node_chained, cost_chained, work_chained, _, _ = extract.resolve_native_outcome(out_chained)
+        assert cost_clean == cost_chained
+        assert node_clean == node_chained
+        assert work_clean.operations == 1024.0
+        assert work_chained.operations == 1024.0
+        active_level = 2 if schedule == "carry" else 0
+        assert sum(cost_clean[active_level]["summed"]) > 0.0
 
 
 def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_isolated():
-    """Fresh EGraph isolation prevents cross-call state aliasing and `CheckedDag` rejects malformed
-    `TermDot`/leaf/root outputs at the Rust boundary before returning to Python."""
+    """Distinct interleaved jobs stay strictly isolated and `CheckedDag` rejects malformed
+    `TermDot`/leaf/literal/root outputs at the Rust boundary before returning to Python."""
     target = setting.target("sm90")
-    leaves = {
+    leaves_a = {
         1: {"shape": [8, 6, 16], "dtype": "float32"},
         2: {"shape": [8, 6, 16], "dtype": "float32"},
         6: {"shape": [16, 8], "dtype": "float32"},
     }
-    params = [
+    params_a = [
         {"prim_name": "mul", "reduce_axes": [], "convert_new_dtype": None, "product": None},
         {
             "prim_name": "dot_general",
@@ -685,52 +701,72 @@ def test_boundary_validator_rejects_corrupted_dot_and_consecutive_calls_stay_iso
             },
         },
     ]
-    valid_prog = (
-        '(set (reach) 126) (plain 0)'
-        ' (let t1 (TermLeaf 6)) (let t10 (TermLeaf 1)) (let t13 (TermLeaf 2))'
-        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
-        ' (set (shape t10) (vec-of 8 6 16)) (set (dtype t10) "float32")'
-        ' (set (shape t13) (vec-of 8 6 16)) (set (dtype t13) "float32")'
-        ' (let t14 (TermBinary t10 "mul" t13 0))'
-        ' (let t15 (TermDot t14 t1 1))'
-        ' (set (shape t14) (vec-of 8 6 16)) (set (dtype t14) "float32")'
-        ' (set (shape t15) (vec-of 8 6 8)) (set (dtype t15) "float32")'
-        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
-    )
+
+    def build_valid_a():
+        tb = TypedJobBuilder()
+        t1, t10, t13 = Term.leaf(6), Term.leaf(1), Term.leaf(2)
+        t14 = t10.binary("mul", t13, 0)
+        t15 = t14.dot(t1, 1)
+        tb.emit_set("reach", (), 126)
+        tb.emit_relation("plain", 0)
+        for node, shp in ((t1, (16, 8)), (t10, (8, 6, 16)), (t13, (8, 6, 16)), (t14, (8, 6, 16)), (t15, (8, 6, 8))):
+            tb.emit_set("shape", (node,), shp)
+            tb.emit_set("dtype", (node,), "float32")
+        tb.emit_root("main", Term.bundle((t15,)))
+        return tb.build()
+
+    a_nodes, a_seeds, a_roots = build_valid_a()
     expected_ok = [([8, 6, 8], "float32")]
 
-    # 1. 12 consecutive calls share header key and must match a fresh call bit-for-bit.
-    fresh = _rime.algebra_saturate_and_extract(
-        valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
-        extra_rulesets=[("fresh", "rs_fresh", "(ruleset rs_fresh)")],
-        root_name="main", literals=[], expected_roots=expected_ok,
+    # Distinct A -> B -> A semantic isolation across different shapes, params, and rulesets.
+    closed_b = jax.make_jaxpr(lambda a, b, c: (a * c) + (b * c))(
+        *(jax.ShapeDtypeStruct((16, 32), jnp.bfloat16) for _ in range(3))
     )
-    assert fresh["status"] == "complete"
-    for _ in range(12):
-        res = _rime.algebra_saturate_and_extract(
-            valid_prog, 4, 3, ["identities", "contracted", "summed"], target, "fused", leaves, params,
-            root_name="main", literals=[], expected_roots=expected_ok,
-        )
-        assert res["arena"] == fresh["arena"]
+    reg_b = terms.region(closed_b)
+    leaves_b, params_b = cost.region_payload(reg_b, target)
+    tb_b = TypedJobBuilder()
+    _, roots_b = engine.emit_bundle(tb_b, reg_b, root_name="main")
+    lits_b, exp_b = cost.region_contract(reg_b, roots=roots_b)
+    b_nodes, b_seeds, b_roots = tb_b.build()
 
-    # 2. Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
-    bad_dot_prog = (
-        '(let t1 (TermLeaf 6))'
-        ' (set (shape t1) (vec-of 16 8)) (set (dtype t1) "float32")'
-        ' (let t15 (TermDot t1 t1 1))'
-        ' (set (rime_root "main") (TermBundle (vec-of t15)))'
+    res_a1 = _rime.native_algebra_saturate_and_extract(
+        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
+        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
     )
-    bad_leaf_prog = '(let x (TermLeaf 99)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    bad_lit_prog = '(let x (TermLiteral 0)) (set (rime_root "main") (TermBundle (vec-of x)))'
-    for bad_prog in (bad_dot_prog, bad_leaf_prog, bad_lit_prog):
+    res_b = _rime.native_algebra_saturate_and_extract(
+        b_nodes, b_seeds, b_roots, reg_b.equations, reg_b.depth, ["identities", "linear"], target, "fused",
+        leaves_b, params_b, root_name="main", literals=lits_b, expected_roots=exp_b,
+    )
+    res_a2 = _rime.native_algebra_saturate_and_extract(
+        a_nodes, a_seeds, a_roots, 4, 3, ["identities", "contracted", "summed"], target, "fused",
+        leaves_a, params_a, root_name="main", literals=[], expected_roots=expected_ok,
+    )
+    assert decode_checked_dag(res_a1["dag"]) == decode_checked_dag(res_a2["dag"])
+    assert decode_checked_dag(res_b["dag"]) != decode_checked_dag(res_a1["dag"])
+
+    # Boundary validator rejects rank-2 TermDot, unknown leaf, out-of-bounds literal, and root mismatches.
+    tb_bad_dot = TypedJobBuilder()
+    t1_bad = Term.leaf(6)
+    tb_bad_dot.emit_set("shape", (t1_bad,), (16, 8))
+    tb_bad_dot.emit_set("dtype", (t1_bad,), "float32")
+    tb_bad_dot.emit_root("main", Term.bundle((t1_bad.dot(t1_bad, 1),)))
+
+    tb_bad_leaf = TypedJobBuilder()
+    tb_bad_leaf.emit_root("main", Term.bundle((Term.leaf(99),)))
+
+    tb_bad_lit = TypedJobBuilder()
+    tb_bad_lit.emit_root("main", Term.bundle((Term.literal(0),)))
+
+    for bad_tb in (tb_bad_dot, tb_bad_leaf, tb_bad_lit):
+        bn, bs, br = bad_tb.build()
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                bad_prog, 2, 1, [], target, "fused", leaves, params, root_name="main", literals=[]
+            _rime.native_algebra_saturate_and_extract(
+                bn, bs, br, 2, 1, [], target, "fused", leaves_a, params_a, root_name="main", literals=[]
             )
     for bad_expected in ([([8, 6, 16], "float32")], [([8, 6, 8], "bfloat16")]):
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                valid_prog, 4, 3, [], target, "fused", leaves, params,
+            _rime.native_algebra_saturate_and_extract(
+                a_nodes, a_seeds, a_roots, 4, 3, [], target, "fused", leaves_a, params_a,
                 root_name="main", literals=[], expected_roots=bad_expected,
             )
 
@@ -768,45 +804,33 @@ def test_boundary_validator_enforces_pow_select_param_op_and_scoped_state():
             "product": None,
         },
     ]
-    bad_cmp_with_add = (
-        '(let x (TermLeaf 0)) (let c (TermCompare x "lt" x 0))'
-        ' (set (rime_root "main") (TermBundle (vec-of c)))'
+
+    def bundle_job(expr: Term):
+        tb = TypedJobBuilder()
+        tb.emit_root("main", Term.bundle((expr,)))
+        return tb.build()
+
+    lx, lp = Term.leaf(0), Term.leaf(1)
+    bad_cases = (
+        (lx.compare("lt", lx, 0), [([16, 8], "bool")]),
+        (lx.binary("add", lx, 1), [([16, 8], "float32")]),
+        (Term.select(lx, lx, lx), [([16, 8], "float32")]),
+        (Term.select(lp, Term.state(999, 7), lx), [([16, 8], "float32")]),
     )
-    bad_foreign_op = (
-        '(let x (TermLeaf 0)) (let y (TermBinary x "add" x 1))'
-        ' (set (rime_root "main") (TermBundle (vec-of y)))'
-    )
-    bad_f32_select = (
-        '(let x (TermLeaf 0)) (let s (TermSelect x x x))'
-        ' (set (rime_root "main") (TermBundle (vec-of s)))'
-    )
-    bad_nested_state = (
-        '(let p (TermLeaf 1)) (let x (TermLeaf 0))'
-        ' (let s (TermSelect p (TermState 999 7) x))'
-        ' (set (rime_root "main") (TermBundle (vec-of s)))'
-    )
-    for prog, exp in (
-        (bad_cmp_with_add, [([16, 8], "bool")]),
-        (bad_foreign_op, [([16, 8], "float32")]),
-        (bad_f32_select, [([16, 8], "float32")]),
-        (bad_nested_state, [([16, 8], "float32")]),
-    ):
+    for bad_expr, exp in bad_cases:
+        bn, bs, br = bundle_job(bad_expr)
         with pytest.raises(ValueError):
-            _rime.algebra_saturate_and_extract(
-                prog, 2, 1, [], target, "fused", typed_leaves, typed_params,
+            _rime.native_algebra_saturate_and_extract(
+                bn, bs, br, 2, 1, [], target, "fused", typed_leaves, typed_params,
                 root_name="main", literals=[], expected_roots=exp,
             )
     for pred_leaf in (1, 2):
-        ok_select = (
-            f'(let p (TermLeaf {pred_leaf})) (let x (TermLeaf 0))'
-            ' (let s (TermSelect p x x))'
-            ' (set (rime_root "main") (TermBundle (vec-of s)))'
-        )
-        ok_res = _rime.algebra_saturate_and_extract(
-            ok_select, 2, 1, [], target, "fused", typed_leaves, typed_params,
+        ok_n, ok_s, ok_r = bundle_job(Term.select(Term.leaf(pred_leaf), lx, lx))
+        ok_res = _rime.native_algebra_saturate_and_extract(
+            ok_n, ok_s, ok_r, 2, 1, [], target, "fused", typed_leaves, typed_params,
             root_name="main", literals=[], expected_roots=[([16, 8], "float32")],
         )
-        assert ok_res["status"] == "complete"
+        assert decode_checked_dag(ok_res["dag"]) == Term.bundle((Term.select(Term.leaf(pred_leaf), lx, lx),))
 
 
 def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_path):
@@ -870,24 +894,12 @@ def test_fp6_proof_lowering_runtime_rule_typecheck_and_catalogue_ownership(tmp_p
         pass
 
 
-def test_native_egraph_end_to_end_parity_and_perf():
-    """End-to-end differential parity across native `TypedJobBuilder` / `RimeNativeSession` /
-    `decode_checked_dag` and the legacy egglog bridge on real traced JAX regions, scan tokens,
-    scan chunks, equivalence checks, and runtime-registered rulesets."""
-    import time
+def test_native_egraph_end_to_end_pipeline_and_gil_detach():
+    """End-to-end behavioral verification of native `TypedJobBuilder`, `RimeNativeSession`,
+    `decode_checked_dag`, scan token/chunk derivation, unified lossless-cast table, and GIL detach."""
+    import threading
 
-    from dew._rime.algebra import (
-        Affine,
-        Chunk,
-        ProgramBuilder,
-        Token,
-        TypedJobBuilder,
-        decode_arena,
-        decode_checked_dag,
-        func_id,
-        rel_id,
-    )
-    from dew.algebra import cost, engine, linear_scan
+    from dew.nn.precision_values import dtype_lossless_in
 
     target = setting.target("sm90")
     admitted = [rs.name for rs in rules.admitted(accurate=False)]
@@ -914,132 +926,97 @@ def test_native_egraph_end_to_end_parity_and_perf():
             (ShapedArray((16, 64), jnp.float32), ShapedArray((64,), jnp.float32)),
         ),
     ]
-    for label, fn, avals in workloads:
+    built_jobs = []
+    for _label, fn, avals in workloads:
         closed = jax.make_jaxpr(fn)(*avals)
-        reg_legacy = terms.region(closed)
-        reg_native = terms.region(closed)
-
-        pb = ProgramBuilder()
-        _, roots_l = engine.emit_bundle(pb, reg_legacy, root_name="main", include_summed=True)
-        leaves_l, params_l = cost.region_payload(reg_legacy, target)
-        lits_l, exp_l = cost.region_contract(reg_legacy, roots=roots_l)
-
+        reg = terms.region(closed)
         tb = TypedJobBuilder()
-        _, roots_n = engine.emit_bundle(tb, reg_native, root_name="main", include_summed=True)
-        leaves_n, params_n = cost.region_payload(reg_native, target)
-        lits_n, exp_n = cost.region_contract(reg_native, roots=roots_n)
+        _, roots = engine.emit_bundle(tb, reg, root_name="main", include_summed=True)
+        leaves, params = cost.region_payload(reg, target)
+        lits, exp = cost.region_contract(reg, roots=roots)
         n_nodes, n_seeds, n_roots = tb.build()
 
-        t0 = time.perf_counter()
-        out_legacy = _rime.algebra_saturate_and_extract(
-            pb.build(), reg_legacy.equations, reg_legacy.depth, admitted, target, "fused",
-            leaves_l, params_l, root_name="main", compute_before=True, also_extract_stable=True,
-            per_root_variants=4, literals=lits_l, expected_roots=exp_l,
+        out = _rime.native_algebra_saturate_and_extract(
+            n_nodes, n_seeds, n_roots, reg.equations, reg.depth, admitted, target,
+            "fused", leaves, params, root_name="main", compute_before=True,
+            also_extract_stable=True, per_root_variants=4, literals=lits, expected_roots=exp,
         )
-        t_legacy = (time.perf_counter() - t0) * 1000.0
-
-        t1 = time.perf_counter()
-        out_native = _rime.native_algebra_saturate_and_extract(
-            n_nodes, n_seeds, n_roots, reg_native.equations, reg_native.depth, admitted, target,
-            "fused", leaves_n, params_n, root_name="main", compute_before=True,
-            also_extract_stable=True, per_root_variants=4, literals=lits_n, expected_roots=exp_n,
-        )
-        t_native = (time.perf_counter() - t1) * 1000.0
-
-        assert out_legacy["status"] == "complete"
-        assert decode_arena(out_legacy["arena"]) == decode_checked_dag(out_native["dag"])
-        assert np.isclose(
-            out_legacy["total_cost"][0]["valued"], out_native["total_cost"][0]["valued"], rtol=0.0, atol=1e-12
-        )
-        assert out_legacy["total_work"] == out_native["total_work"]
-        assert (out_legacy["stable"] is None) == (out_native["stable"] is None)
-        if out_legacy["stable"] is not None and out_native["stable"] is not None:
-            assert decode_arena(out_legacy["stable"][0]) == decode_checked_dag(out_native["stable"][0])
-        assert len(out_legacy["per_root_variants"]) == len(out_native["per_root_variants"])
-        print(f"NATIVE_PY_BENCH {label}: legacy={t_legacy:.2f}ms native={t_native:.2f}ms speedup={t_legacy / max(t_native, 1e-6):.2f}x")
-
-        # Priced traced region parity
-        p_leg = _rime.algebra_price_traced_region(
-            pb.build(), target, "fused", leaves_l, params_l, root_name="main",
-            literals=lits_l, expected_roots=exp_l,
-        )
+        assert decode_checked_dag(out["dag"]) is not None
+        assert out["total_cost"][0]["valued"] > 0.0
+        assert out["before_cost"] is not None
+        assert out["total_cost"][0]["valued"] <= out["before_cost"][0]["valued"] + 1e-12
+        assert len(out["per_root_variants"]) == len(roots)
         p_nat = _rime.native_algebra_price_traced_region(
-            n_nodes, n_seeds, n_roots, target, "fused", leaves_n, params_n, root_name="main",
-            literals=lits_n, expected_roots=exp_n,
+            n_nodes, n_seeds, n_roots, target, "fused", leaves, params, root_name="main",
+            literals=lits, expected_roots=exp,
         )
-        assert p_leg["work"] == p_nat["work"]
-        assert np.isclose(p_leg["cost"][0]["valued"], p_nat["cost"][0]["valued"], rtol=0.0, atol=1e-12)
+        assert np.isclose(
+            p_nat["cost"][0]["valued"], out["before_cost"][0]["valued"], rtol=0.0, atol=1e-12
+        )
+        built_jobs.append((n_nodes, n_seeds, n_roots, reg.equations, reg.depth, leaves, params, lits, exp))
 
-    # 2. Equivalence checking parity (distributivity).
-    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a @ c) + (b @ c), (a + b) @ c))(
-        ShapedArray((16, 32), jnp.bfloat16),
-        ShapedArray((16, 32), jnp.bfloat16),
-        ShapedArray((32, 16), jnp.bfloat16),
+    # 2. Equivalence checking (bounded distributivity `a*c + b*c == (a+b)*c`, vs distinct `a`).
+    closed_eq = jax.make_jaxpr(lambda a, b, c: ((a * c) + (b * c), (a + b) * c, a))(
+        ShapedArray((16, 32), jnp.float32),
+        ShapedArray((16, 32), jnp.float32),
+        ShapedArray((16, 32), jnp.float32),
     )
-    reg_eq = terms.region(closed_eq)
+    reg_eq = terms.region(closed_eq, {0: 4.0, 1: 4.0, 2: 4.0})
     tb_eq = TypedJobBuilder()
     engine.emit_region(tb_eq, reg_eq, include_summed=True)
-    r0, r1 = reg_eq.outputs[0], reg_eq.outputs[1]
-    assert r0 is not None and r1 is not None
+    r0, r1, r2 = reg_eq.outputs[0], reg_eq.outputs[1], reg_eq.outputs[2]
+    assert r0 is not None and r1 is not None and r2 is not None
     tb_eq.emit_root("lhs", r0)
     tb_eq.emit_root("rhs", r1)
+    tb_eq.emit_root("other", r2)
     eq_nodes, eq_seeds, eq_roots = tb_eq.build()
     assert _rime.native_algebra_check_equivalences(
-        eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted, [("lhs", "rhs")]
-    ) == [True]
+        eq_nodes, eq_seeds, eq_roots, reg_eq.equations, reg_eq.depth, admitted,
+        [("lhs", "rhs"), ("lhs", "other")],
+    ) == [True, False]
 
-    # 3. Scan token affine recognition parity via `TypedJobBuilder.bind_form_of`.
+    # 3. Scan token affine recognition via `TypedJobBuilder.bind_form_of` (FormOf excluded from CheckedDag).
     tok_update = Token.scalar(Token.exp(Token.value(0))).times(Token.state()).plus(
         Token.column(Token.value(1)).times(Token.row(Token.value(2)))
     )
     tok_read = Token.read(Token.value(3), Token.state())
-    pb_tok = ProgramBuilder()
-    h_u = pb_tok.bind(tok_update)
-    h_r = pb_tok.bind(tok_read)
-    pb_tok.emit_raw(f'(set (rime_token_root "update") (form_of {h_u}))')
-    pb_tok.emit_raw(f'(set (rime_token_root "readout") (form_of {h_r}))')
-    tok_leg = _rime.algebra_derive_scan_token(False, pb_tok.build(), 4, ["update", "readout"])
-
     tb_tok = TypedJobBuilder()
     tb_tok.emit_root("update", tb_tok.bind_form_of(tok_update))
     tb_tok.emit_root("readout", tb_tok.bind_form_of(tok_read))
     tn, ts, tr = tb_tok.build()
     tok_res = _rime.native_algebra_derive_scan_token(False, tn, ts, tr, 4, ["update", "readout"])
     assert tok_res["dags"][0] is not None and tok_res["dags"][1] is not None
-    assert tok_leg["arenas"][0] is not None and tok_leg["arenas"][1] is not None
-    assert decode_checked_dag(tok_res["dags"][0]) == decode_arena(tok_leg["arenas"][0])
-    assert decode_checked_dag(tok_res["dags"][1]) == decode_arena(tok_leg["arenas"][1])
     assert isinstance(decode_checked_dag(tok_res["dags"][0]), Affine)
     assert isinstance(decode_checked_dag(tok_res["dags"][1]), Affine)
 
-    # 4. Scan chunk derivation parity.
+    # 4. Scan chunk derivation.
     extents = linear_scan.Extents(tokens=64, keys=32, values=32, decay_keys=1)
     chunk_loop = Chunk.plain(Chunk.token("U"))
     chunk_root = Chunk.pair(chunk_loop.outputs(), chunk_loop.state())
-    pb_ch = ProgramBuilder()
-    pb_ch.emit_root("rime_chunk_root", "root", chunk_root)
     tb_ch = TypedJobBuilder()
     tb_ch.emit_root("root", chunk_root)
     for val_node, (rows, cols) in linear_scan._leaf_shapes(extents).items():
-        pb_ch.emit_set("rows_of", (val_node,), rows)
-        pb_ch.emit_set("columns_of", (val_node,), cols)
         tb_ch.emit_set("rows_of", (val_node,), rows)
         tb_ch.emit_set("columns_of", (val_node,), cols)
-    ch_leg = _rime.algebra_derive_scan_chunk(
-        False, False, 0, False, False, False, 64, 32, 32, 1, 1,
-        target, "fused", ["default"], True, None, pb_ch.build(), 4,
-    )
     cn, cs, cr = tb_ch.build()
     ch_res = _rime.native_algebra_derive_scan_chunk(
         False, False, 0, False, False, False, 64, 32, 32, 1, 1,
         target, "fused", ["default"], True, None, cn, cs, cr, 4,
     )
-    assert ch_leg["status"] == "complete"
-    assert decode_checked_dag(ch_res["dag"]) == decode_arena(ch_leg["arena"])
-    assert ch_res["critical_work"] == ch_leg["critical_work"]
     assert isinstance(decode_checked_dag(ch_res["dag"]), Chunk)
+    assert ch_res["critical_work"].flops > 0.0
 
-    # 5. Interactive `RimeNativeSession` delta ingestion + O(1) relation/function queries.
+    # 5. Unified lossless dtype containment matches Rust `DtypeInfo::lossless_in` (incl. FP8/FP6/complex).
+    assert dtype_lossless_in(jnp.bfloat16, jnp.float32) is True
+    assert dtype_lossless_in(jnp.float16, jnp.bfloat16) is False
+    assert dtype_lossless_in(jnp.float6_e2m3fn, jnp.float32) is True
+    assert dtype_lossless_in(jnp.float6_e3m2fn, jnp.float16) is True
+    assert dtype_lossless_in(jnp.float32, jnp.complex64) is True
+    assert dtype_lossless_in(jnp.complex64, jnp.float32) is False
+    assert dtype_lossless_in(jnp.int16, jnp.float32) is True
+    assert dtype_lossless_in(jnp.int32, jnp.float32) is False
+
+    # 6. Interactive `RimeNativeSession` delta ingestion, O(1) queries, and GIL detach overlap.
     with _rime.RimeNativeSession() as sess:
         tb_s = TypedJobBuilder()
         x = Term.leaf(0)
@@ -1052,3 +1029,31 @@ def test_native_egraph_end_to_end_parity_and_perf():
         assert sess.has_func(func_id("walked"), [x_id]) is True
         assert sess.lookup_i64(func_id("walked"), [x_id]) == 1
         assert sess.node_count() > 0
+
+    started = threading.Event()
+    done = threading.Event()
+    worker_errors: list[BaseException] = []
+    n0, s0, r0_refs, eq0, dep0, lv0, pm0, lt0, ex0 = built_jobs[1]
+
+    def _bg_saturate() -> None:
+        try:
+            started.set()
+            for _ in range(16):
+                _rime.native_algebra_saturate_and_extract(
+                    n0, s0, r0_refs, eq0, dep0, admitted, target, "fused", lv0, pm0,
+                    root_name="main", literals=lt0, expected_roots=ex0,
+                )
+        except BaseException as exc:
+            worker_errors.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_bg_saturate)
+    worker.start()
+    assert started.wait(timeout=5.0)
+    fg_ticks = 0
+    while not done.is_set():
+        fg_ticks += 1
+    worker.join(timeout=30.0)
+    assert not worker_errors, worker_errors
+    assert fg_ticks > 0

@@ -5,10 +5,8 @@
 //! WalkSchedule}` over a single [`PricingNodeView`] / [`ChunkNodeView`] seam.
 
 mod bounds;
-mod serialize;
 
 pub use bounds::*;
-pub use serialize::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1392,8 +1390,11 @@ pub fn chunk_critical_path_work(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{DEFAULT_SATURATION, RegionSaturationInput, saturate_and_price_region};
-    use crate::extract::{ExactExtraction, extract_exact_dag};
+    use crate::egraph::driver::{NativeOracleConfig, native_saturate_and_extract_region};
+    use crate::egraph::session::{TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
+    use crate::engine::DEFAULT_SATURATION;
+    use crate::schema::{CtorId, FuncId, RelId};
+    use crate::validate::CheckedOp;
     use rime_facts::catalog::target_by_sku;
 
     /// A chunk product a TPU precision prices fails on an unknown precision (it priced zero work).
@@ -1481,53 +1482,99 @@ mod tests {
             rescaled_ops: Vec::new(),
         };
 
-        let region_program = r#"
-(set (reach) 100)
-(plain 0)
-(plain 1)
-(let a (TermLeaf 0))
-(let x (TermLeaf 1))
-(let y (TermLeaf 2))
-(set (shape a) (vec-of 1024 1024))
-(set (shape x) (vec-of 1024 1024))
-(set (shape y) (vec-of 1024 1024))
-(set (dtype a) "float32")
-(set (dtype x) "float32")
-(set (dtype y) "float32")
-(set (log2_bound a) 4)
-(set (log2_bound x) 4)
-(set (log2_bound y) 4)
-(let ax (TermBinary a "mul" x 0))
-(let ay (TermBinary a "mul" y 0))
-(let root_expr (TermBinary ax "add" ay 1))
-(let root (TermBundle (vec-of root_expr)))
-"#
-        .to_string();
+        // Build `(a * x) + (a * y)` directly in the native typed e-graph.
+        let i0 = 0usize;
+        let i1 = 1usize;
+        let i2 = 2usize;
+        let i4 = 3usize;
+        let i100 = 4usize;
+        let s_mul = 5usize;
+        let s_add = 6usize;
+        let s_f32 = 7usize;
+        let v_shape = 8usize;
+        let n_a = 9usize;
+        let n_x = 10usize;
+        let n_y = 11usize;
+        let n_ax = 12usize;
+        let n_ay = 13usize;
+        let n_root_expr = 14usize;
+        let v_bundle = 15usize;
+        let n_bundle = 16usize;
 
-        let inp = RegionSaturationInput {
-            region_program,
+        let nodes = vec![
+            TypedNodeDef::Int(0),
+            TypedNodeDef::Int(1),
+            TypedNodeDef::Int(2),
+            TypedNodeDef::Int(4),
+            TypedNodeDef::Int(100),
+            TypedNodeDef::Str("mul".into()),
+            TypedNodeDef::Str("add".into()),
+            TypedNodeDef::Str("float32".into()),
+            TypedNodeDef::IntVec(vec![1024, 1024]),
+            TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![i0] },
+            TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![i1] },
+            TypedNodeDef::Ctor { ctor: CtorId::TermLeaf, children: vec![i2] },
+            TypedNodeDef::Ctor { ctor: CtorId::TermBinary, children: vec![n_a, s_mul, n_x, i0] },
+            TypedNodeDef::Ctor { ctor: CtorId::TermBinary, children: vec![n_a, s_mul, n_y, i0] },
+            TypedNodeDef::Ctor { ctor: CtorId::TermBinary, children: vec![n_ax, s_add, n_ay, i1] },
+            TypedNodeDef::TermVec(vec![n_root_expr]),
+            TypedNodeDef::Ctor { ctor: CtorId::TermBundle, children: vec![v_bundle] },
+        ];
+        let mut seeds = vec![
+            TypedSeed::SetFunc { func: FuncId::Reach, args: vec![], rhs: TypedArg::Node(i100) },
+            TypedSeed::Rel { rel: RelId::Plain, args: vec![TypedArg::Node(i0)] },
+            TypedSeed::Rel { rel: RelId::Plain, args: vec![TypedArg::Node(i1)] },
+        ];
+        for n in [n_a, n_x, n_y, n_ax, n_ay, n_root_expr] {
+            seeds.push(TypedSeed::SetFunc {
+                func: FuncId::Shape,
+                args: vec![TypedArg::Node(n)],
+                rhs: TypedArg::Node(v_shape),
+            });
+            seeds.push(TypedSeed::SetFunc {
+                func: FuncId::Dtype,
+                args: vec![TypedArg::Node(n)],
+                rhs: TypedArg::Node(s_f32),
+            });
+            seeds.push(TypedSeed::SetFunc {
+                func: FuncId::Log2Bound,
+                args: vec![TypedArg::Node(n)],
+                rhs: TypedArg::Node(i4),
+            });
+        }
+        let job = TypedRegionJob {
+            nodes,
+            seeds,
+            roots: vec![("main".into(), n_bundle)],
             equations: 3,
             depth: 2,
             admitted_rulesets: vec!["identities".into(), "linear".into()],
             extra_rulesets: Vec::new(),
             saturation: DEFAULT_SATURATION,
         };
-
-        let sat = saturate_and_price_region(&inp, &price_spec).unwrap();
-        let root_cls = sat.root_class.expect("root class");
-        let ExactExtraction::Solved(ext) = extract_exact_dag(&sat.extract_graph, root_cls, 50_000)
-            .expect("exact extraction")
-        else {
-            panic!("expected solved");
-        };
+        let ext = native_saturate_and_extract_region(
+            &job,
+            &price_spec,
+            "main",
+            false,
+            false,
+            0,
+            0,
+            true,
+            false,
+            50_000,
+            NativeOracleConfig::default(),
+        )
+        .expect("native exact extraction");
         // Three 1024x1024 float32 leaf reads (12 MiB) + 2 elementwise ops (factored a*(x+y))
         // must be strictly cheaper than 3 elementwise ops (a*x + a*y) and > 0 seconds!
         assert!(ext.total_cost.levels[0].valued() > 0.0);
         // Verify factored choice uses 2 TermBinary nodes instead of 3.
         let binary_count = ext
-            .chosen_nodes
+            .dag
+            .ops
             .iter()
-            .filter(|&&nid| sat.extract_graph.nodes[nid].op == "TermBinary")
+            .filter(|op| matches!(op, CheckedOp::TermBinary))
             .count();
         assert_eq!(binary_count, 2);
     }

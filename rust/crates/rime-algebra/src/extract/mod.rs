@@ -717,66 +717,6 @@ pub(crate) fn prune_and_check_acyclic(
     Some(pruned)
 }
 
-/// One node in a reconstructed shared-DAG extracted term (`O(V+E)`, zero tree blowup).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedNode {
-    pub op: String,
-    /// Positional child node indices into `ExtractedTermArena::nodes`.
-    pub children: Vec<u32>,
-}
-
-/// Flat postorder-indexed shared DAG of an extracted term (eliminates exponential tree expansion
-/// and Python recursion-stack overflow on deep shared chunk/scan terms).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExtractedTermArena {
-    pub nodes: Vec<ExtractedNode>,
-    pub root: u32,
-}
-
-/// Reconstructs an `ExtractedTermArena` in `O(V+E)` iterative postorder from `result`.
-pub fn reconstruct_term_dag(
-    graph: &ExtractGraph,
-    root: usize,
-    result: &ExtractionResult,
-) -> Option<ExtractedTermArena> {
-    let mut class_to_arena: BTreeMap<usize, u32> = BTreeMap::new();
-    let mut nodes: Vec<ExtractedNode> = Vec::with_capacity(result.chosen_by_class.len());
-    let mut stack: Vec<(usize, bool)> = vec![(root, false)];
-
-    while let Some((cls, ready)) = stack.pop() {
-        if class_to_arena.contains_key(&cls) {
-            continue;
-        }
-        let &nid = result.chosen_by_class.get(&cls)?;
-        let node = &graph.nodes[nid];
-        if ready {
-            let mut children = Vec::with_capacity(node.children.len());
-            for &ch_cls in &node.children {
-                children.push(*class_to_arena.get(&ch_cls)?);
-            }
-            let arena_id = nodes.len() as u32;
-            nodes.push(ExtractedNode {
-                op: node.op.clone(),
-                children,
-            });
-            class_to_arena.insert(cls, arena_id);
-        } else {
-            stack.push((cls, true));
-            for &ch_cls in node.unique_children.iter().rev() {
-                if !class_to_arena.contains_key(&ch_cls) {
-                    stack.push((ch_cls, false));
-                }
-            }
-        }
-    }
-
-    let root_id = *class_to_arena.get(&root)?;
-    Some(ExtractedTermArena {
-        nodes,
-        root: root_id,
-    })
-}
-
 /// Extracts up to `max_variants` distinct valid acyclic DAGs for `root` ordered by cost using
 /// caller-supplied exact DAG pricing.
 pub fn extract_multiple_with<F>(

@@ -22,8 +22,7 @@
 
 use thiserror::Error;
 
-use crate::extract::ExtractedTermArena;
-use crate::pricing::{RegionPriceSpec, ShapedParamKind, parse_string_op};
+use crate::pricing::{RegionPriceSpec, ShapedParamKind};
 
 /// Closed dtype family classification matching JAX's `lax` typing rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2381,148 +2380,6 @@ pub fn validate_checked_structural_dag(dag: &CheckedDag) -> Result<Vec<NodeType>
     Ok(types)
 }
 
-fn parse_checked_op(
-    idx: usize,
-    op: &str,
-    arity: usize,
-    str_bytes: &mut Vec<u8>,
-    str_indptr: &mut Vec<usize>,
-) -> Result<CheckedOp, ValidationError> {
-    let known = match op {
-        "vec-empty" => Some(CheckedOp::VecEmpty),
-        "vec-of" => Some(CheckedOp::VecOf),
-        "TermLeaf" => Some(CheckedOp::TermLeaf),
-        "TermLiteral" => Some(CheckedOp::TermLiteral),
-        "TermBinary" => Some(CheckedOp::TermBinary),
-        "TermCompare" => Some(CheckedOp::TermCompare),
-        "TermUnary" => Some(CheckedOp::TermUnary),
-        "TermSelect" => Some(CheckedOp::TermSelect),
-        "TermClamp" => Some(CheckedOp::TermClamp),
-        "TermConvert" => Some(CheckedOp::TermConvert),
-        "TermShaped" => Some(CheckedOp::TermShaped),
-        "TermReduce" => Some(CheckedOp::TermReduce),
-        "TermDot" => Some(CheckedOp::TermDot),
-        "TermState" => Some(CheckedOp::TermState),
-        "TermHeld" => Some(CheckedOp::TermHeld),
-        "TermStepped" => Some(CheckedOp::TermStepped),
-        "TermMerged" => Some(CheckedOp::TermMerged),
-        "TermFinished" => Some(CheckedOp::TermFinished),
-        "TermBundle" => Some(CheckedOp::TermBundle),
-        "TokenState" => Some(CheckedOp::TokenState),
-        "TokenSecond" => Some(CheckedOp::TokenSecond),
-        "TokenPair" => Some(CheckedOp::TokenPair),
-        "TokenValue" => Some(CheckedOp::TokenValue),
-        "TokenLiteral" => Some(CheckedOp::TokenLiteral),
-        "TokenZero" => Some(CheckedOp::TokenZero),
-        "TokenScalar" => Some(CheckedOp::TokenScalar),
-        "TokenColumn" => Some(CheckedOp::TokenColumn),
-        "TokenRow" => Some(CheckedOp::TokenRow),
-        "TokenTimes" => Some(CheckedOp::TokenTimes),
-        "TokenPlus" => Some(CheckedOp::TokenPlus),
-        "TokenRead" => Some(CheckedOp::TokenRead),
-        "TokenApplied" => Some(CheckedOp::TokenApplied),
-        "TokenExp" => Some(CheckedOp::TokenExp),
-        "TokenExp2" => Some(CheckedOp::TokenExp2),
-        "AffineDecayed" => Some(CheckedOp::AffineDecayed),
-        "AffineDecayedAcross" => Some(CheckedOp::AffineDecayedAcross),
-        "AffineCorrected" => Some(CheckedOp::AffineCorrected),
-        "AffineErasedBefore" => Some(CheckedOp::AffineErasedBefore),
-        "AffineCorrectedBefore" => Some(CheckedOp::AffineCorrectedBefore),
-        "AffineCoupled" => Some(CheckedOp::AffineCoupled),
-        "AffineReadout" => Some(CheckedOp::AffineReadout),
-        "AffineApplied" => Some(CheckedOp::AffineApplied),
-        "ChunkToken" => Some(CheckedOp::ChunkToken),
-        "ChunkEntering" => Some(CheckedOp::ChunkEntering),
-        "ChunkPrefix" => Some(CheckedOp::ChunkPrefix),
-        "ChunkDecay" => Some(CheckedOp::ChunkDecay),
-        "ChunkAcrossPrefix" => Some(CheckedOp::ChunkAcrossPrefix),
-        "ChunkAcross" => Some(CheckedOp::ChunkAcross),
-        "ChunkLoop" => Some(CheckedOp::ChunkLoop),
-        "ChunkPlain" => Some(CheckedOp::ChunkPlain),
-        "ChunkPair" => Some(CheckedOp::ChunkPair),
-        "ChunkOutputs" => Some(CheckedOp::ChunkOutputs),
-        "ChunkState" => Some(CheckedOp::ChunkState),
-        "ChunkGram" => Some(CheckedOp::ChunkGram),
-        "ChunkRows" => Some(CheckedOp::ChunkRows),
-        "ChunkTimes" => Some(CheckedOp::ChunkTimes),
-        "ChunkMatmul" => Some(CheckedOp::ChunkMatmul),
-        "ChunkPlus" => Some(CheckedOp::ChunkPlus),
-        "ChunkMinus" => Some(CheckedOp::ChunkMinus),
-        "ChunkSpread" => Some(CheckedOp::ChunkSpread),
-        "ChunkWeighed" => Some(CheckedOp::ChunkWeighed),
-        "ChunkColumns" => Some(CheckedOp::ChunkColumns),
-        "ChunkApplied" => Some(CheckedOp::ChunkApplied),
-        "ChunkDecayed" => Some(CheckedOp::ChunkDecayed),
-        "ChunkWritten" => Some(CheckedOp::ChunkWritten),
-        "ChunkSolve" => Some(CheckedOp::ChunkSolve),
-        "ChunkDoubled" => Some(CheckedOp::ChunkDoubled),
-        "ChunkSubstituted" => Some(CheckedOp::ChunkSubstituted),
-        _ => None,
-    };
-    if let Some(parsed) = known {
-        return Ok(parsed);
-    }
-    if arity == 0 {
-        let trimmed = op.trim();
-        if let Ok(v) = trimmed.parse::<i64>() {
-            return Ok(CheckedOp::IntLit(v));
-        }
-        if let Some(unescaped) = parse_string_op(trimmed) {
-            let sid = u32::try_from(str_indptr.len().saturating_sub(1)).map_err(|_| {
-                ValidationError::MalformedCsr
-            })?;
-            str_bytes.extend_from_slice(unescaped.as_bytes());
-            str_indptr.push(str_bytes.len());
-            return Ok(CheckedOp::StrLit(sid));
-        }
-        if let Ok(v) = trimmed.parse::<f64>() {
-            return Ok(CheckedOp::FloatLit(v.to_bits()));
-        }
-    }
-    Err(ValidationError::UnknownOrMalformedOp {
-        node: idx,
-        op: op.to_owned(),
-        arity,
-    })
-}
-
-/// Converts a raw untrusted `ExtractedTermArena` into a flat-CSR `CheckedDag`.
-pub fn arena_to_checked_dag(arena: &ExtractedTermArena) -> Result<CheckedDag, ValidationError> {
-    let n = arena.nodes.len();
-    let mut ops = Vec::with_capacity(n);
-    let mut child_indptr = Vec::with_capacity(n + 1);
-    let mut child_indices = Vec::new();
-    let mut str_bytes = Vec::new();
-    let mut str_indptr = vec![0usize];
-    child_indptr.push(0);
-    let mut i = 0usize;
-    while i < n {
-        let node = &arena.nodes[i];
-        ops.push(parse_checked_op(
-            i,
-            &node.op,
-            node.children.len(),
-            &mut str_bytes,
-            &mut str_indptr,
-        )?);
-        let mut k = 0usize;
-        while k < node.children.len() {
-            child_indices.push(node.children[k] as usize);
-            k += 1;
-        }
-        child_indptr.push(child_indices.len());
-        i += 1;
-    }
-    Ok(CheckedDag {
-        ops,
-        child_indptr,
-        child_indices,
-        str_bytes,
-        str_indptr,
-        root: arena.root as usize,
-    })
-}
-
 fn intern_dtype(table: &mut Vec<String>, kinds: &mut Vec<DtypeKind>, dt: &str) -> u32 {
     let mut i = 0usize;
     while i < table.len() {
@@ -2667,43 +2524,6 @@ pub fn validate_checked_term_dag_with_spec(
         expected_vec.as_deref(),
         policy,
     )
-}
-
-pub fn validate_extracted_term_arena(
-    arena: &ExtractedTermArena,
-    spec: &RegionPriceSpec,
-    expected_root_override: Option<&[(Option<Vec<usize>>, Option<String>)]>,
-) -> Result<CheckedDag, ValidationError> {
-    let dag = arena_to_checked_dag(arena)?;
-    let _ = validate_checked_term_dag_with_spec(&dag, spec, expected_root_override)?;
-    Ok(dag)
-}
-
-/// Validates an extracted `Token`/`Affine` `ExtractedTermArena` before returning it to Python.
-pub fn validate_extracted_token_arena(
-    arena: &ExtractedTermArena,
-) -> Result<CheckedDag, ValidationError> {
-    let dag = arena_to_checked_dag(arena)?;
-    let _ = validate_checked_token_dag(&dag)?;
-    Ok(dag)
-}
-
-/// Validates an extracted `Chunk` `ExtractedTermArena` before returning it to Python.
-pub fn validate_extracted_chunk_arena(
-    arena: &ExtractedTermArena,
-) -> Result<CheckedDag, ValidationError> {
-    let dag = arena_to_checked_dag(arena)?;
-    let _ = validate_checked_chunk_dag(&dag)?;
-    Ok(dag)
-}
-
-/// Validates an unpriced `EGraphSession::extract_default` arena across all closed languages.
-pub fn validate_extracted_structural_arena(
-    arena: &ExtractedTermArena,
-) -> Result<CheckedDag, ValidationError> {
-    let dag = arena_to_checked_dag(arena)?;
-    let _ = validate_checked_structural_dag(&dag)?;
-    Ok(dag)
 }
 
 #[cfg(test)]

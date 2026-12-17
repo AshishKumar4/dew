@@ -1,7 +1,6 @@
 """The engine's e-graph bridge (docs/design/algebra.md §6.6): emits a region's terms and facts once via
-iterative O(V+E) postorder `ProgramBuilder` and executes saturation, `rime-facts` pricing, and DAG
-extraction natively in Rust (`_rime`, `rime-algebra`) with fresh per-job e-graphs and zero Python
-per-node callbacks."""
+iterative O(V+E) postorder `TypedJobBuilder` and executes saturation, `rime-facts` pricing, in-process
+HiGHS MILP/B&B extraction, and `CheckedDag` validation natively in Rust (`_rime`, `rime-algebra`)."""
 
 from __future__ import annotations
 
@@ -18,7 +17,7 @@ from jax._src import ad_util
 
 import _rime
 from dew._rime import algebra_proofs as _rime_proofs
-from dew._rime.algebra import ArenaValue, ProgramBuilder, TypedJobBuilder
+from dew._rime.algebra import ArenaValue, TypedJobBuilder
 from dew.algebra import cost, rules, terms
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -160,7 +159,7 @@ def dtype_parameter(
 
 
 def emit_region(
-    builder: ProgramBuilder | TypedJobBuilder,
+    builder: TypedJobBuilder,
     region: terms.Region,
     *,
     include_summed: bool = False,
@@ -234,7 +233,7 @@ def emit_region(
 
 
 def emit_bundle(
-    builder: ProgramBuilder | TypedJobBuilder,
+    builder: TypedJobBuilder,
     region: terms.Region,
     roots: Sequence[terms.Term] | None = None,
     *,
@@ -404,7 +403,7 @@ def _sums_exactly(params: Mapping, dtype) -> bool:
             or programs.canonical_precision(precision) == programs.own_preset(dtype))
 
 
-def _emit_summed(builder: ProgramBuilder | TypedJobBuilder, region: terms.Region) -> None:
+def _emit_summed(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits `summed_*` facts for 16-bit products that sum exactly in float32."""
     planned = {terms.key(term): args for term, _ in region.shapes
                if (args := terms.args_of(term, terms.Term.dot)) is not None}
@@ -477,7 +476,7 @@ def sums_plan(dimension_numbers, left: tuple[int, ...], right: tuple[int, ...]) 
     )
 
 
-def _emit_products(builder: ProgramBuilder | TypedJobBuilder, region: terms.Region) -> None:
+def _emit_products(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits product, matrix, lifted-broadcast, and positive/unit literal facts for `region`."""
     for term, extent in region.shapes:
         if len(extent) == 2:

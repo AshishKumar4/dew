@@ -1091,7 +1091,6 @@ pub fn count_extractable_nodes(egraph: &NativeEGraph, sort: Sort) -> usize {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::Instant;
 
     use super::*;
     use crate::ast::{Action, Expr, Fact, RuleSpec};
@@ -1232,7 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn native_egraph_matches_egglog_on_distributivity_emits_forward_cert_and_benchmarks_faster() {
+    fn native_egraph_proves_distributivity_and_emits_forward_cert() {
         // Real Term distributivity & factoring workload: `(a*b) + (a*c) <=> a * (b + c)`.
         let run_native = || -> (NativeEGraph, u32, u32, u32, u32) {
             let mut eg = NativeEGraph::new();
@@ -1329,69 +1328,12 @@ mod tests {
         let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal_step);
         assert!(cert.check_forward_pass(), "emitted EquationalCert must satisfy ref_step < cur_step");
         assert!(!cert.term_args.is_empty(), "emitted EquationalCert must populate concrete subst/fact args");
-
-        let build_header = |names: &[&str]| -> String {
-            let owned: Vec<String> = names.iter().map(|s| (*s).to_owned()).collect();
-            let sets = crate::engine::resolve_rulesets(&owned).expect("resolve rulesets");
-            let mut out = crate::rules::declare_term_language();
-            crate::rules::facts_ruleset().write_egglog(&mut out);
-            for rs in &sets {
-                rs.write_egglog(&mut out);
-            }
-            out
-        };
-
-        // Compare equivalence & wall-clock speed against upstream `egglog 3.0`.
-        let header = build_header(&["identities", "linear"]);
-        let prog = r#"
-            (set (reach) 126) (plain 0) (plain 1)
-            (let a (TermLeaf 0)) (let b (TermLeaf 1)) (let c (TermLeaf 2))
-            (let ab (TermBinary a "mul" b 0)) (let ac (TermBinary a "mul" c 0))
-            (let root (TermBinary ab "add" ac 1))
-            (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4)
-            (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4)
-            (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4)
-            (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4)
-            (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4)
-            (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4)
-            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_identities) (run rs_linear) (saturate rs_facts))))
-            (check (= root (TermBinary a "mul" (TermBinary b "add" c 1) 0)))
-        "#;
-        let run_egglog = || {
-            let mut s = crate::engine::EGraphSession::open(&header).expect("egglog init");
-            s.run_program(prog).expect("egglog distributivity check");
-        };
-        run_egglog(); // warm header cache
-
-        let t_native = Instant::now();
-        for _ in 0..10 {
-            let _ = run_native();
-        }
-        let native_us = t_native.elapsed().as_micros() as u64 / 10;
-
-        let t_egglog = Instant::now();
-        for _ in 0..10 {
-            run_egglog();
-        }
-        let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
-
-        eprintln!(
-            "NATIVE_EGRAPH_BENCH distributivity: native={}us egglog={}us speedup={:.2}x cert_steps={}",
-            native_us,
-            egglog_us,
-            (egglog_us as f64) / (native_us.max(1) as f64),
-            cert.steps.len()
-        );
-        assert!(
-            native_us < egglog_us,
-            "expected native e-graph ({native_us}us) faster than egglog ({egglog_us}us)"
-        );
     }
 
     #[test]
-    fn native_session_end_to_end_extract_checked_dag_and_cost_parity_vs_egglog() {
+    fn native_session_end_to_end_extract_checked_dag_and_cost() {
         use crate::egraph::session::{NativeSession, TypedArg, TypedNodeDef, TypedRegionJob, TypedSeed};
-        use crate::engine::{RegionSaturationInput, Saturation, saturate_and_extract_region};
+        use crate::engine::Saturation;
         use crate::extract::extract_greedy_dag_with;
         use crate::pricing::{LeafPriceInfo, ParamPriceInfo, ShapedParamKind, sum_chosen_work};
         use crate::validate::validate_checked_term_dag_with_spec;
@@ -1553,48 +1495,14 @@ mod tests {
         let out_t = emitter.lower_enode(chosen_orig_enode);
         let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
         assert!(cert.check_forward_pass());
-
-        // 2. Compare exact total cost & total work against `egglog 3.0` (`saturate_and_extract_region`).
-        let egg_input = RegionSaturationInput {
-            region_program: r#"
-                (set (reach) 126) (plain 0) (plain 1)
-                (let a (TermLeaf 0)) (let b (TermLeaf 1)) (let c (TermLeaf 2))
-                (let ab (TermBinary a "mul" b 0)) (let ac (TermBinary a "mul" c 0))
-                (let root (TermBinary ab "add" ac 1))
-                (set (rime_root "main") root)
-                (set (shape a) (vec-of 64 64)) (set (dtype a) "float32") (set (log2_bound a) 4)
-                (set (shape b) (vec-of 64 64)) (set (dtype b) "float32") (set (log2_bound b) 4)
-                (set (shape c) (vec-of 64 64)) (set (dtype c) "float32") (set (log2_bound c) 4)
-                (set (shape ab) (vec-of 64 64)) (set (dtype ab) "float32") (set (log2_bound ab) 4)
-                (set (shape ac) (vec-of 64 64)) (set (dtype ac) "float32") (set (log2_bound ac) 4)
-                (set (shape root) (vec-of 64 64)) (set (dtype root) "float32") (set (log2_bound root) 4)
-            "#
-            .into(),
-            equations: 6,
-            depth: 3,
-            admitted_rulesets: vec!["identities".into(), "linear".into()],
-            extra_rulesets: vec![],
-            saturation: Saturation::new(64, 4).unwrap(),
-        };
-        let egg_out = saturate_and_extract_region(&egg_input, &spec, false, false, 0, 0)
-            .expect("egglog region extraction");
-        let egg_extracted = match egg_out {
-            crate::engine::ExtractedRegionOutcome::Complete(res) => res,
-            crate::engine::ExtractedRegionOutcome::NeedsExternalMilp { .. } => {
-                panic!("greedy extraction must complete without MILP")
-            }
-        };
-        assert_eq!(native_work.operations, egg_extracted.total_work.operations);
-        assert_eq!(native_work.device_bytes, egg_extracted.total_work.device_bytes);
-        assert_eq!(native_extra, egg_extracted.total_extra);
-        assert_eq!(
-            extracted.total_cost.levels[0].valued(),
-            egg_extracted.total_cost.levels[0].valued()
-        );
+        // Factored form `a * (b + c)` uses 2 binary ops instead of 3, so operations = 2 * 64 * 64.
+        assert_eq!(native_work.operations, 2.0 * 64.0 * 64.0);
+        assert_eq!(native_extra, 0.0);
+        assert!(extracted.total_cost.levels[0].valued() > 0.0);
     }
 
     #[test]
-    fn native_egraph_matches_egglog_on_stable_softmax_reduce_and_reuse() {
+    fn native_egraph_proves_stable_softmax_reduce_and_reuse() {
         use crate::egraph::session::{NativeSession, TypedArg};
         use crate::engine::Saturation;
 
@@ -1771,59 +1679,10 @@ mod tests {
         let out_t = emitter.lower_enode(div_enode);
         let cert = emitter.finish(JudgmentKind::TermReorders, in_t, out_t, goal);
         assert!(cert.check_forward_pass());
-
-        let mut header = crate::rules::declare_term_language();
-        crate::rules::facts_ruleset().write_egglog(&mut header);
-        for rs in crate::engine::resolve_rulesets(&["stable".into(), "reuse".into()]).unwrap() {
-            rs.write_egglog(&mut header);
-        }
-        let prog = r#"
-            (set (reach) 126) (set (stock "div") 5) (set (stock "log1p") 6) (plain 1) (plain 2)
-            (let x (TermLeaf 0)) (let m (TermLeaf 1)) (let t (TermLeaf 2)) (let one (TermLiteral 0))
-            (unit one)
-            (set (shape x) (vec-of 32 64)) (set (dtype x) "float32")
-            (set (shape m) (vec-of 32 64)) (set (dtype m) "float32")
-            (set (shape t) (vec-of 32 64)) (set (dtype t) "float32")
-            (let root (TermUnary (TermBinary x "sub" (TermBinary m "add" (TermUnary t "log" 0) 1) 2) "exp" 3))
-            (let red (TermReduce root "sum" (vec-of 1) 4))
-            (let lp (TermUnary (TermBinary one "add" red 1) "log" 0))
-            (run-schedule (repeat 4 (seq (saturate rs_facts) (run rs_stable) (saturate rs_facts) (run rs_reuse) (saturate rs_facts))))
-            (check (= root (TermBinary (TermUnary (TermBinary x "sub" m 2) "exp" 3) "div" t 5)))
-            (check (= lp (TermUnary red "log1p" 6)))
-        "#;
-        let run_egglog = || {
-            let mut eg = crate::engine::EGraphSession::open(&header).expect("egglog init");
-            eg.run_program(prog).expect("egglog stable+reuse check");
-        };
-        run_egglog();
-
-        let t_native = Instant::now();
-        for _ in 0..10 {
-            let _ = run_native();
-        }
-        let native_us = t_native.elapsed().as_micros() as u64 / 10;
-
-        let t_egglog = Instant::now();
-        for _ in 0..10 {
-            run_egglog();
-        }
-        let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
-
-        eprintln!(
-            "NATIVE_EGRAPH_BENCH stable_reduce: native={}us egglog={}us speedup={:.2}x cert_steps={}",
-            native_us,
-            egglog_us,
-            (egglog_us as f64) / (native_us.max(1) as f64),
-            cert.steps.len()
-        );
-        assert!(
-            native_us < egglog_us,
-            "expected native stable_reduce ({native_us}us) faster than egglog ({egglog_us}us)"
-        );
     }
 
     #[test]
-    fn native_egraph_matches_egglog_on_scan_token_affine_and_excludes_form_of() {
+    fn native_egraph_proves_scan_token_affine_and_excludes_form_of() {
         use crate::egraph::session::{NativeSession, TypedArg};
         use crate::engine::Saturation;
 
@@ -1907,44 +1766,5 @@ mod tests {
         assert_eq!(tok_dag.ops[tok_dag.root], CheckedOp::AffineDecayed);
         crate::validate::validate_checked_token_dag(&tok_dag)
             .expect("native Affine CheckedDag must pass token boundary validator");
-
-        let mut header = crate::scan_rules::declare_token_language();
-        crate::scan_rules::token_affine_ruleset(false).write_egglog(&mut header);
-        let prog = r#"
-            (let z (TokenValue 0)) (let a (TokenValue 1)) (let b (TokenValue 2))
-            (free z) (free a) (free b)
-            (let t (TokenPlus (TokenTimes (TokenScalar (TokenExp z)) (TokenState)) (TokenTimes (TokenColumn a) (TokenRow b))))
-            (let f (form_of t))
-            (run-schedule (repeat 4 (run rs_token_affine)))
-            (check (= f (AffineDecayed 0 0 z a b)))
-        "#;
-        let run_egglog = || {
-            let mut eg = crate::engine::EGraphSession::open(&header).expect("egglog init");
-            eg.run_program(prog).expect("egglog token_affine check");
-        };
-        run_egglog();
-
-        let t_native = Instant::now();
-        for _ in 0..10 {
-            let _ = run_native();
-        }
-        let native_us = t_native.elapsed().as_micros() as u64 / 10;
-
-        let t_egglog = Instant::now();
-        for _ in 0..10 {
-            run_egglog();
-        }
-        let egglog_us = t_egglog.elapsed().as_micros() as u64 / 10;
-
-        eprintln!(
-            "NATIVE_EGRAPH_BENCH token_affine: native={}us egglog={}us speedup={:.2}x",
-            native_us,
-            egglog_us,
-            (egglog_us as f64) / (native_us.max(1) as f64),
-        );
-        assert!(
-            native_us < egglog_us,
-            "expected native token_affine ({native_us}us) faster than egglog ({egglog_us}us)"
-        );
     }
 }
