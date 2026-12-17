@@ -349,7 +349,7 @@ pub fn token_affine_ruleset(coupled: bool) -> RulesetSpec {
 }
 
 /// Parameters governing chunked-scan derivation (`linear_scan.Extents`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChunkSpec {
     pub corrects: bool,
     pub scalar: bool,

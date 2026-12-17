@@ -913,19 +913,19 @@ fn eval_build_expr(
                 changed |= c;
             }
             match prim {
-                PrimId::Add => {
+                PrimId::AddI64 => {
                     let res = (vals[0] as i64).checked_add(vals[1] as i64)? as Val;
                     Some((res, res, changed))
                 }
-                PrimId::Sub => {
+                PrimId::SubI64 => {
                     let res = (vals[0] as i64).checked_sub(vals[1] as i64)? as Val;
                     Some((res, res, changed))
                 }
-                PrimId::Max => {
+                PrimId::MaxI64 => {
                     let res = (vals[0] as i64).max(vals[1] as i64) as Val;
                     Some((res, res, changed))
                 }
-                PrimId::Le => None,
+                PrimId::LeI64 => None,
                 PrimId::VecEmpty => Some((0, 0, changed)),
                 PrimId::VecOf => match sort {
                     Sort::I64Vec => {

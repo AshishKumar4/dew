@@ -1853,15 +1853,18 @@ pub fn compile_ruleset_spec(
     let mut rules = Vec::new();
     let mut idx_set: BTreeSet<(TableRef, ColMask)> = BTreeSet::new();
     let mut next_id = base_rule_id;
-    for rule_spec in &spec.rules {
-        let compiled = compile_rule_spec(next_id, rule_spec, declared_sorts, experimental, false)?;
-        for r in compiled {
-            for &req in &r.required_indices {
-                idx_set.insert(req);
+    for family in &spec.families {
+        for rule_spec in &family.rules {
+            let compiled =
+                compile_rule_spec(next_id, rule_spec, declared_sorts, experimental, false)?;
+            for r in compiled {
+                for &req in &r.required_indices {
+                    idx_set.insert(req);
+                }
+                rules.push(r);
             }
-            rules.push(r);
+            next_id += 1;
         }
-        next_id += 1;
     }
     Ok(CompiledRuleset {
         id: spec.egglog_id.to_owned(),
@@ -1908,7 +1911,7 @@ pub fn builtin_term_rulesets() -> &'static BTreeMap<String, CompiledRuleset> {
         for rs in crate::rules::sourced_rulesets() {
             let compiled = compile_ruleset_spec(next_rule_id, &rs, &empty, false)
                 .unwrap_or_else(|e| panic!("built-in ruleset {} failed to compile: {e:?}", rs.egglog_id));
-            next_rule_id += rs.rules.len() as u32;
+            next_rule_id += rs.families.iter().map(|f| f.rules.len()).sum::<usize>() as u32;
             map.insert(rs.egglog_id.to_owned(), compiled);
         }
 
@@ -1916,7 +1919,7 @@ pub fn builtin_term_rulesets() -> &'static BTreeMap<String, CompiledRuleset> {
         for rs in [carrying, carried] {
             let compiled = compile_ruleset_spec(next_rule_id, &rs, &empty, false)
                 .unwrap_or_else(|e| panic!("built-in carry ruleset {} failed to compile: {e:?}", rs.egglog_id));
-            next_rule_id += rs.rules.len() as u32;
+            next_rule_id += rs.families.iter().map(|f| f.rules.len()).sum::<usize>() as u32;
             map.insert(rs.egglog_id.to_owned(), compiled);
         }
 
@@ -1952,7 +1955,7 @@ pub fn builtin_derive_rulesets() -> &'static BTreeMap<String, CompiledRuleset> {
         for rs in specs {
             let compiled = compile_ruleset_spec(next_rule_id, &rs, &empty, false)
                 .unwrap_or_else(|e| panic!("built-in derive ruleset {} failed to compile: {e:?}", rs.egglog_id));
-            next_rule_id += rs.rules.len() as u32;
+            next_rule_id += rs.families.iter().map(|f| f.rules.len()).sum::<usize>() as u32;
             map.insert(rs.egglog_id.to_owned(), compiled);
         }
         map
@@ -1974,7 +1977,7 @@ pub fn builtin_scan_static_rulesets() -> &'static BTreeMap<String, CompiledRules
         for rs in specs {
             let compiled = compile_ruleset_spec(next_rule_id, &rs, &empty, false)
                 .unwrap_or_else(|e| panic!("built-in scan ruleset {} failed to compile: {e:?}", rs.egglog_id));
-            next_rule_id += rs.rules.len() as u32;
+            next_rule_id += rs.families.iter().map(|f| f.rules.len()).sum::<usize>() as u32;
             map.insert(rs.egglog_id.to_owned(), compiled);
         }
         map

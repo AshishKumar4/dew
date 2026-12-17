@@ -506,10 +506,13 @@ impl NativeEGraph {
                     }
                     let key = self.term_vecs[tv_id].canon_classes.clone();
                     if let Some(&existing) = self.term_vec_index.get(&key) {
-                        if self.term_vec_uf.union(existing, tv_id as u32).is_some() {
+                        if let Some((winner, loser)) = self.term_vec_uf.union(existing, tv_id as u32) {
                             round_merged = true;
+                            self.term_vecs[loser as usize].alive = false;
+                            self.term_vec_index.insert(key, winner);
+                        } else {
+                            self.term_vecs[tv_id].alive = false;
                         }
-                        self.term_vecs[tv_id].alive = false;
                     } else {
                         self.term_vec_index.insert(key, tv_id as u32);
                         if changed {

@@ -1621,7 +1621,7 @@ mod tests {
         assert!(ceval.can_prune());
         // Partial DAG (only root chosen) must be <= full DAG (subset monotonicity).
         let mut partial_vals = [0.0; 2];
-        ceval.eval_into(&[n_plain, UNCHOSEN], &[n_plain], 0, &mut partial_vals);
+        ceval.eval_into(&[n_plain, crate::extract::UNCHOSEN], &[n_plain], 0, &mut partial_vals);
         let mut full_vals = [0.0; 2];
         ceval.eval_into(&[n_plain, n_sub], &[n_plain, n_sub], 0, &mut full_vals);
         assert!(partial_vals[0] <= full_vals[0] && partial_vals[1] <= full_vals[1]);

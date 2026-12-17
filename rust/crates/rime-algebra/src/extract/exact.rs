@@ -188,7 +188,7 @@ fn contains_usize_bounded(haystack: &[usize], max_len: usize, needle: usize) -> 
     false
 }
 
-fn contains_usize(haystack: &[usize], needle: usize) -> bool {
+pub(super) fn contains_usize(haystack: &[usize], needle: usize) -> bool {
     contains_usize_bounded(haystack, haystack.len(), needle)
 }
 

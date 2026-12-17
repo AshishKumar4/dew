@@ -290,7 +290,7 @@ impl ExtractGraph {
         if children.len() <= 8 {
             for &c in &children {
                 assert!(c < self.num_classes, "child class out of bounds");
-                if !contains_usize(&unique_children, c) {
+                if !exact::contains_usize(&unique_children, c) {
                     unique_children.push(c);
                 }
             }

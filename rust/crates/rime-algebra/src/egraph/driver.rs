@@ -251,7 +251,7 @@ pub fn native_extract_from_egraph(
                 let (resolved, tel) = milp_session.solve_choices_with_oracle(
                     oracle,
                     oracle_cfg.options,
-                    oracle_cfg.cache,
+                    oracle_cfg.cache.map(|c| c as &dyn VerdictCache),
                 )?;
                 final_choices = resolved.chosen_by_class;
                 final_cost = resolved.total_cost;
@@ -826,7 +826,7 @@ pub fn native_derive_scan_chunk(
                 let (_, tel) = milp_session.solve_choices_with_oracle(
                     oracle,
                     oracle_cfg.options,
-                    oracle_cfg.cache,
+                    oracle_cfg.cache.map(|c| c as &dyn VerdictCache),
                 )?;
                 verdict_telemetry = tel;
             }

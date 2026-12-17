@@ -9,12 +9,14 @@ use rime_facts::work::{Work, step_latency};
 
 use crate::engine::AlgebraError;
 use crate::extract::{
-    ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK, MultiLevelCost,
-    SparseMilpBase, prune_and_check_acyclic, reconstruct_term_dag,
+    ExactExtraction, ExtractGraph, ExtractedTermArena, ExtractionResult, FEASIBLE_SLACK,
+    MultiLevelCost, SparseMilpBase, extract_exact_dag_monotone_slice, prune_and_check_acyclic,
+    reconstruct_term_dag,
 };
 use crate::pricing::{
-    ChunkPriceSpec, PriceSchedule, RegionPriceSpec, lower_bound_margin_down, lower_div_real,
-    raw_work_milp_level, schedule_certifiability, sum_chosen_work,
+    ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
+    RegionRawWorkEvaluator, lower_bound_margin_down, lower_div_real, raw_work_milp_level,
+    schedule_certifiability, sum_chosen_work,
 };
 use crate::validate::{validate_extracted_chunk_arena, validate_extracted_term_arena};
 
@@ -284,11 +286,11 @@ pub struct MilpSession {
     greedy_work: Work,
     greedy_seq_work: Work,
     greedy_extra: f64,
-    base: SparseMilpBase,
+    pub(crate) base: SparseMilpBase,
     /// Total MILP column width (`base.width + num_chunk_span_vars`).
     total_width: usize,
     /// Optional column index of `t_{root_class}` for Chunk dependency-chain span propagation.
-    chunk_root_span_var: Option<usize>,
+    pub(crate) chunk_root_span_var: Option<usize>,
     /// Precomputed step latency for Chunk dependency-chain span bound (`Some(lat)` when > 0).
     chunk_step_lat: Option<f64>,
     extra_row_data: Vec<f64>,
