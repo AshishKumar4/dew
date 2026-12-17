@@ -40,7 +40,7 @@ from dew._distributions import wellformed
 from dew._records import finite
 from dew.batch import token_ids
 from dew.layout import valid_order
-from dew.mesh import explicit_placement, spec_axes
+from dew.mesh import explicit_placement, row_axes, spec_axes
 from dew.nn import categorical
 from dew.nn.scatter import DROPPED
 from dew.sampling.vocabulary import (
@@ -338,13 +338,17 @@ def top_k_top_p_kept(scores: jax.Array, k: int, excluded_mass) -> jax.Array:
     `TopP` sorted every entry (248K a row a decode step): the `k` highest read by `lax.top_k`, each
     vocabulary shard's own then the `k` of theirs where an Explicit axis splits the vocabulary, the scores
     tied at the cutoff counted (`psum`) and weighed as their count (`nucleus_tail`), and each entry
-    filtered where it lies, a map over the Explicit axes splitting the scores alone: the shards' `k`
-    candidates and their counts the one collective, no temporary a row's vocabulary wide but the entries'
-    own, and an Auto axis (a mixed mesh's data) left to the partitioner, its rows split as it splits them
-    (row 17384: a map over every axis gathered the Auto axis's rows into each of its groups)."""
+    filtered where it lies, a map over the axes splitting the scores: the shards' `k` candidates and their
+    counts the one collective, no temporary a row's vocabulary wide but the entries' own, and rows an Auto
+    axis splits (a mixed mesh's data) split over the axes a batch's rows take (`row_axes`), mapped as they
+    lie and left split (row 17384: a map that held the Auto axis whole gathered its rows into each group)."""
     placed = explicit_placement(jax.typeof(scores))
     spec = (*placed.spec, None, None) if placed is not None else (None, None)
     rows, vocab = spec[0], spec[1]
+    if placed is not None and rows is None:
+        automatic = set(placed.mesh.axis_names) - set(placed.mesh.explicit_axes)
+        taken = row_axes(scores.shape[0], mesh=placed.mesh)
+        rows = tuple(axis for axis in taken if axis in automatic) or None
     width = scores.shape[-1]
 
     def filtered(values: jax.Array) -> jax.Array:
