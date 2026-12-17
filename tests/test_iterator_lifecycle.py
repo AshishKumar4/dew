@@ -1081,13 +1081,20 @@ def test_a_live_mix_rolled_back_to_where_it_opened_no_corpus_counts_none():
         assert all(value == 0 for value in counted)
 
 
-@pytest.mark.parametrize("failure", ["caused", "grouped"])
+class Several(Exception):
+    """An error of a library's own naming `exceptions` that is no exception group."""
+
+    exceptions = None
+
+
+@pytest.mark.parametrize("failure", ["caused", "grouped", "named"])
 def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_quoting_source(failure):
     """A failed run's end record (`FitEnded.outcome`) holds its failure's traceback as Python writes one,
     each frame by its file, line and function, with its cause, or an exception group's every member and
-    theirs (row 17471: a group's members were left out), and touches no frame's file, which reading every
-    frame's file made a wait of its own where a source path is slow to reach (its review: a cached file's
-    check stats it)."""
+    theirs (row 17471: a group's members were left out), an error of its own naming `exceptions` as any
+    other (its review: its `exceptions` were read as a group's), and touches no frame's file, which reading
+    every frame's file made a wait of its own where a source path is slow to reach (a cached file's check
+    stats it)."""
     import traceback
     from unittest import mock
 
@@ -1103,6 +1110,8 @@ def test_a_failed_runs_end_record_writes_its_traceback_as_python_does_without_qu
                 except Exception as each:
                     raised.append(each)
             raise ExceptionGroup("the run's tasks failed", raised)
+        if failure == "named":
+            reading(Several, "a library's failure")
         try:
             reading(KeyError, "a key this run cannot read")
         except KeyError as missing:
