@@ -101,6 +101,11 @@ pub fn persistent_cache_dir() -> Option<PathBuf> {
     persistent_location().map(|loc| loc.full_dir())
 }
 
+/// Returns the currently configured `(root, subdir)` trust-boundary pair, if any.
+pub fn persistent_cache_location() -> Option<(PathBuf, Option<PathBuf>)> {
+    persistent_location().map(|loc| (loc.root, loc.subdir))
+}
+
 fn cache_entry_filename(digest: &[u8; 32]) -> String {
     format!("{}.rimekb", to_hex(digest))
 }

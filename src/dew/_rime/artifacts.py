@@ -13,7 +13,6 @@ import functools
 import importlib.metadata
 import importlib.util
 import json
-import math
 import os
 import tempfile
 import threading
@@ -43,6 +42,9 @@ CPU_ABI_TARGET_NAME: str = _rime.CPU_ABI_TARGET_NAME
 GEMM_BF16_LEAF_SYMBOL: str = _rime.GEMM_BF16_LEAF_SYMBOL
 GEMM_LEAF_TILE: int = _rime.GEMM_LEAF_TILE
 GEMM_LEAF_SMEM_BYTES: int = _rime.GEMM_LEAF_SMEM_BYTES
+CUDA_MAX_GRID_X: int = _rime.CUDA_MAX_GRID_X
+CUDA_MAX_GRID_Y: int = _rime.CUDA_MAX_GRID_Y
+CUDA_MAX_GRID_Z: int = _rime.CUDA_MAX_GRID_Z
 FLAG_ACCUMULATE_INPLACE: int = _rime.FLAG_ACCUMULATE_INPLACE
 FLAG_TRANSPOSE_A: int = _rime.FLAG_TRANSPOSE_A
 FLAG_TRANSPOSE_B: int = _rime.FLAG_TRANSPOSE_B
@@ -51,11 +53,13 @@ blake3_domain_bytes = _rime.blake3_domain_bytes
 blake3_file = _rime.blake3_file
 derive_target_artifact_key = _rime.derive_target_artifact_key
 emit_gemm_bf16_leaf = _rime.emit_gemm_bf16_leaf
+gemm_leaf_grid = _rime.gemm_leaf_grid
 install_verified_image = _rime.install_verified_image
 encode_launch_descriptor = _rime.encode_launch_descriptor
 decode_launch_descriptor = _rime.decode_launch_descriptor
 set_persistent_cache_dir = _rime.set_persistent_cache_dir
 persistent_cache_dir = _rime.persistent_cache_dir
+persistent_cache_location = _rime.persistent_cache_location
 install_schedule_ref = _rime.install_schedule_ref
 lookup_schedule_ref_verified = _rime.lookup_schedule_ref_verified
 export_kernel_bundle = _rime.export_kernel_bundle
@@ -211,12 +215,7 @@ class GemmLaunchPlan:
             raise ValueError(f"gemm_bf16_leaf expects non-negative dimensions: {a_shape} vs {b_shape}")
         if k != k_b:
             raise ValueError(f"gemm_bf16_leaf contracting dimension mismatch: {a_shape} vs {b_shape}")
-        grid_x = math.ceil(n / GEMM_LEAF_TILE)
-        grid_y = math.ceil(m / GEMM_LEAF_TILE)
-        if grid_x > 0xFFFF_FFFF or grid_y > 0xFFFF_FFFF:
-            raise ValueError(
-                f"gemm_bf16_leaf grid ({grid_x}, {grid_y}, 1) exceeds CUDA 32-bit launch dimension limit"
-            )
+        grid = gemm_leaf_grid(m, n)
         a_view = TensorView(
             shape=(m, k),
             dtype=dtype,
@@ -252,7 +251,7 @@ class GemmLaunchPlan:
             input_layouts=tuple(view.jax_ffi_layout() for view in operand_views),
             output_layout=c_view.jax_ffi_layout(),
             input_output_aliases={2: 0} if accumulate_inplace else None,
-            grid=(grid_x, grid_y, 1),
+            grid=grid,
             block=(GEMM_LEAF_TILE, GEMM_LEAF_TILE, 1),
             cluster=(0, 0, 0),
             smem_bytes=GEMM_LEAF_SMEM_BYTES,
@@ -442,13 +441,13 @@ def sync_persistent_cache_dir() -> str | None:
     import jax
 
     base = jax.config.jax_compilation_cache_dir or os.environ.get("JAX_COMPILATION_CACHE_DIR") or None
-    target = str(Path(base) / "rime_images") if base else None
-    if target != persistent_cache_dir():
-        if base:
-            set_persistent_cache_dir(base, "rime_images")
+    desired: tuple[str, str | None] | None = (base, "rime_images") if base else None
+    if persistent_cache_location() != desired:
+        if desired is not None:
+            set_persistent_cache_dir(desired[0], desired[1])
         else:
             set_persistent_cache_dir(None, None)
-    return target
+    return str(Path(base) / "rime_images") if base else None
 
 
 _CUDA_RECORD_STAGE_REGISTERED: bool = False
@@ -727,9 +726,32 @@ def gemm_bf16_leaf(
         else resolve_gemm_bf16_leaf_image(target_sm, ptxas_path=ptxas_path, scratch_dir=scratch_dir)
     )
     if isinstance(image, CompiledKernelImage):
+        if not image.kernels:
+            raise ValueError("compiled_image carries no parsed CUBIN kernel entries")
+        primary = image.kernels[0]
+        image_ref = image.ref
+    else:
+        primary = None
+        image_ref = image
+
+    if image_ref.entry_symbol != GEMM_BF16_LEAF_SYMBOL:
+        raise ValueError(
+            f"compiled_image entry symbol {image_ref.entry_symbol!r} is incompatible with "
+            f"current leaf ABI symbol {GEMM_BF16_LEAF_SYMBOL!r}"
+        )
+    if image_ref.target_sm != plan.target_sm:
+        raise ValueError(
+            f"compiled_image target {image_ref.target_sm!r} does not match launch target {plan.target_sm!r}"
+        )
+    if image_ref.smem_bytes < plan.smem_bytes:
+        raise ValueError(
+            f"compiled_image smem_bytes={image_ref.smem_bytes} is below required {plan.smem_bytes}"
+        )
+
+    if isinstance(image, CompiledKernelImage):
+        assert primary is not None
         # Idempotent per-digest installation so restoring artifact A never skips installing image B.
         if not has_verified_image(image.image_digest):
-            primary = image.kernels[0]
             install_verified_image(
                 image.cubin,
                 image.recipe_key,
@@ -741,9 +763,6 @@ def gemm_bf16_leaf(
                 uses_pdl=False,
                 required_features=0,
             )
-        image_ref = image.ref
-    else:
-        image_ref = image
 
     operands: tuple[jax.Array, ...] = (a, b) if c_init is None else (a, b, c_init)
     launch_desc = encode_launch_descriptor(

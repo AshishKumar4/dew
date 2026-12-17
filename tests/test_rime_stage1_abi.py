@@ -1136,10 +1136,11 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     )
     assert img_a.image_digest != img_b.image_digest
 
-    # Persistent-cache write failure must propagate loudly.
+    # Persistent-cache write failure must propagate loudly, and sync_persistent_cache_dir() must
+    # switch from a direct root (`subdir=None`) to the root-anchored `(base, "rime_images")` pair.
     not_a_dir = tmp_path / "occupied_file_not_dir"
     not_a_dir.write_bytes(b"occupied")
-    prev_pdir = _rime.persistent_cache_dir()
+    prev_loc = _rime.persistent_cache_location()
     try:
         _rime.set_persistent_cache_dir(str(not_a_dir))
         with pytest.raises(ValueError):
@@ -1152,8 +1153,61 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
                 img_a.kernels[0].registers,
                 img_a.kernels[0].frame_bytes,
             )
+
+        linked_outside = tmp_path / "linked_outside_imgs"
+        linked_outside.mkdir()
+        cache_base = tmp_path / "cache_boundary_base"
+        cache_base.mkdir()
+        linked_subdir = cache_base / "rime_images"
+        linked_subdir.symlink_to(linked_outside)
+        _rime.set_persistent_cache_dir(str(linked_subdir))
+        assert _rime.persistent_cache_location() == (str(linked_subdir), None)
+        prev_jax_cache = jax.config.jax_compilation_cache_dir
+        try:
+            jax.config.update("jax_compilation_cache_dir", str(cache_base))
+            _rime.sync_persistent_cache_dir()
+            assert _rime.persistent_cache_location() == (str(cache_base), "rime_images")
+            with pytest.raises(ValueError):
+                _rime.install_verified_image(
+                    img_a.cubin,
+                    img_a.recipe_key,
+                    "sm_90a",
+                    _rime.GEMM_BF16_LEAF_SYMBOL,
+                    _rime.GEMM_LEAF_SMEM_BYTES,
+                    img_a.kernels[0].registers,
+                    img_a.kernels[0].frame_bytes,
+                )
+        finally:
+            jax.config.update("jax_compilation_cache_dir", prev_jax_cache)
     finally:
-        _rime.set_persistent_cache_dir(prev_pdir)
+        if prev_loc is None:
+            _rime.set_persistent_cache_dir(None)
+        else:
+            _rime.set_persistent_cache_dir(prev_loc[0], prev_loc[1])
+
+    # Real CUBIN claiming a wrong/legacy entry symbol is rejected at install time.
+    with pytest.raises(ValueError):
+        _rime.install_verified_image(
+            img_a.cubin,
+            img_a.recipe_key,
+            "sm_90a",
+            "rime_gemm_bf16_leaf",
+            _rime.GEMM_LEAF_SMEM_BYTES,
+            img_a.kernels[0].registers,
+            img_a.kernels[0].frame_bytes,
+        )
+
+    # Skinny matrix M = 1_048_561, N = K = 1 maps onto legal CUDA grid (1, 65_535, 1).
+    skinny_plan = _rime.GemmLaunchPlan.derive(
+        (1_048_561, 1),
+        (1, 1),
+        dtype="bfloat16",
+        transpose_a=False,
+        transpose_b=False,
+        accumulate_inplace=False,
+        target_sm="sm_90a",
+    )
+    assert skinny_plan.grid == (1, _rime.CUDA_MAX_GRID_Y, 1)
 
     valid_desc_hex = _rime.encode_launch_descriptor(
         img_a.image_digest,
@@ -1207,11 +1261,35 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
     tampered[-1] ^= 0x01
     with pytest.raises(ValueError):
         _rime.install_kernel_bundle(bytes(tampered))
+
+    # Legacy v1 bundle (schema_version == 1) must be rejected on both install_bundle_refs and restore,
+    # and a legacy-symbol KernelImageRef must be rejected on explicit gemm_bf16_leaf(compiled_image=...).
+    v1_bundle = bytearray(exec_pkg.kernel_bundle)
+    v1_bundle[8:12] = (1).to_bytes(4, "little")
+    with pytest.raises(ValueError):
+        _rime.install_bundle_refs(bytes(v1_bundle))
+    v1_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(v1_bundle))
+    legacy_ref = dataclasses.replace(img_a.ref, entry_symbol="rime_gemm_bf16_leaf")
+    with pytest.raises(ValueError):
+        _rime.gemm_bf16_leaf(
+            jnp.zeros((_M, _K), dtype=jnp.bfloat16),
+            jnp.zeros((_K, _N), dtype=jnp.bfloat16),
+            target_sm="sm_90a",
+            platform="cpu",
+            compiled_image=legacy_ref,
+        )
+
     tampered_pkg = dataclasses.replace(exec_pkg, kernel_bundle=bytes(tampered))
     missing_pkg = dataclasses.replace(exec_pkg, kernel_bundle=None)
-    prev_cache = _rime.persistent_cache_dir()
+    prev_cache_loc = _rime.persistent_cache_location()
     try:
         _rime.set_persistent_cache_dir(None)
+        _rime.clear_image_registry()
+        _rime.reset_ffi_probe()
+        with pytest.raises(ValueError):
+            v1_pkg.loaded(jax.devices("cpu")[:1])
+        assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
+
         _rime.clear_image_registry()
         _rime.reset_ffi_probe()
         with pytest.raises(ValueError):
@@ -1224,7 +1302,10 @@ def test_abi_proof_bundle_tampering_and_idempotent_install(tmp_path) -> None:
             missing_pkg.loaded(jax.devices("cpu")[:1])
         assert _rime.ffi_probe_snapshot()["execute_calls"] == 0
     finally:
-        _rime.set_persistent_cache_dir(prev_cache)
+        if prev_cache_loc is None:
+            _rime.set_persistent_cache_dir(None)
+        else:
+            _rime.set_persistent_cache_dir(prev_cache_loc[0], prev_cache_loc[1])
 
     _rime.clear_image_registry()
     exec_pkg.loaded(jax.devices("cpu")[:1])

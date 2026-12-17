@@ -46,34 +46,30 @@ fn has_trailing_separator(path: &Path) -> bool {
     }
 }
 
-/// Strips redundant trailing directory separators from a configured store root path so opening the
-/// root with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` inspects the root link itself rather
-/// than traversing through a trailing separator.
-fn strip_root_trailing_separators(root: &Path) -> PathBuf {
-    let raw = root.as_os_str().as_encoded_bytes();
-    if raw.is_empty() {
+/// Lexically normalizes a configured store root path without touching the filesystem or resolving
+/// symlinks: strips redundant trailing separators AND trailing/redundant `.` (`CurDir`) components
+/// so opening the root with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` inspects the root link
+/// itself (e.g. `linked_root/.` -> `linked_root`) rather than traversing through `.`.
+fn normalize_root_anchor(root: &Path) -> PathBuf {
+    if root.as_os_str().is_empty() {
         return PathBuf::from(".");
     }
-    let mut end = raw.len();
-    while end > 1 {
-        let b = raw[end - 1];
-        let is_sep = if cfg!(windows) {
-            b == b'/' || b == b'\\'
-        } else {
-            b == b'/'
-        };
-        if !is_sep {
-            break;
+    let mut out = PathBuf::new();
+    for comp in root.components() {
+        match comp {
+            Component::CurDir => {
+                if out.as_os_str().is_empty() {
+                    out.push(Component::CurDir);
+                }
+            }
+            other => out.push(other),
         }
-        #[cfg(windows)]
-        if end == 3 && raw[1] == b':' {
-            break;
-        }
-        end -= 1;
     }
-    // SAFETY: `end` cuts only ASCII `/` or `\` bytes at the end of a valid OsStr encoding.
-    let trimmed = unsafe { OsStr::from_encoded_bytes_unchecked(&raw[..end]) };
-    PathBuf::from(trimmed)
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 /// Splits a relative entry path beneath a store root into `(managed_subdirs, file_name)`, rejecting
@@ -232,6 +228,10 @@ pub fn read_regular_file(
 
 /// Pins `root` with no-follow and walks every managed subdirectory component in `subdirs`
 /// handle-relative without following symlinks or reparse points.
+///
+/// Opens existing directories with traversal/read-attribute rights first (and `FILE_ADD_FILE` only
+/// on the final directory when `for_write` is true); subdirectory creation rights are requested
+/// lazily ONLY if a managed subdirectory does not yet exist and `create` is true.
 fn open_dir_confined(
     root: &Path,
     subdirs: &[&OsStr],
@@ -239,23 +239,16 @@ fn open_dir_confined(
     for_write: bool,
     missing_display: &Path,
 ) -> Result<platform::PinnedDir, FsError> {
-    let normalized_root = strip_root_trailing_separators(root);
+    let normalized_root = normalize_root_anchor(root);
     let mut cur = platform::pin_dir_root(
         &normalized_root,
         create,
         for_write && subdirs.is_empty(),
-        !subdirs.is_empty() && create,
         missing_display,
     )?;
     for (idx, &seg) in subdirs.iter().enumerate() {
         let is_last = idx + 1 == subdirs.len();
-        cur = cur.open_child_dir(
-            seg,
-            create,
-            for_write && is_last,
-            !is_last && create,
-            missing_display,
-        )?;
+        cur = cur.open_child_dir(seg, create, for_write && is_last, missing_display)?;
     }
     Ok(cur)
 }
@@ -394,6 +387,87 @@ fn pack_rename_info_buffer(
     (buf, payload_bytes)
 }
 
+#[cfg(any(windows, test))]
+const SECURITY_DESCRIPTOR_REVISION: u8 = 1;
+#[cfg(any(windows, test))]
+const SE_DACL_PRESENT: u16 = 0x0004;
+#[cfg(any(windows, test))]
+const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
+#[cfg(any(windows, test))]
+const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
+#[cfg(any(windows, test))]
+const SE_DACL_PROTECTED: u16 = 0x1000;
+#[cfg(any(windows, test))]
+const SE_SELF_RELATIVE: u16 = 0x8000;
+#[cfg(any(windows, test))]
+const ACE_FLAG_INHERITED_ACE: u8 = 0x10;
+
+/// Marks a Windows self-relative `SECURITY_DESCRIPTOR` as `SE_DACL_PROTECTED` and converts any
+/// `INHERITED_ACE` entries in its DACL into explicit ACEs so passing the descriptor to
+/// `NtCreateFile` blocks merging broader inheritable parent ACEs onto the temp or published file.
+///
+/// Compiled on Windows and in tests so Miri and unit tests verify the exact wire transformation on
+/// Linux as well as Windows.
+#[cfg(any(windows, test))]
+fn protect_self_relative_dacl_bytes(bytes: &mut [u8]) -> Result<(), FsError> {
+    if bytes.len() < 20 {
+        return Err(FsError::Io(
+            "destination security descriptor shorter than self-relative header".into(),
+        ));
+    }
+    if bytes[0] != SECURITY_DESCRIPTOR_REVISION {
+        return Err(FsError::Io(format!(
+            "unsupported destination security descriptor revision {}",
+            bytes[0]
+        )));
+    }
+    let control = u16::from_le_bytes([bytes[2], bytes[3]]);
+    if (control & SE_SELF_RELATIVE) == 0 || (control & SE_DACL_PRESENT) == 0 {
+        return Err(FsError::Io(
+            "destination security descriptor is not self-relative with a DACL".into(),
+        ));
+    }
+    let dacl_off = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    if dacl_off != 0 {
+        let Some(hdr_end) = dacl_off.checked_add(8) else {
+            return Err(FsError::Io("destination DACL header offset overflow".into()));
+        };
+        if dacl_off < 20 || hdr_end > bytes.len() {
+            return Err(FsError::Io("destination DACL header out of bounds".into()));
+        }
+        let acl_size = u16::from_le_bytes([bytes[dacl_off + 2], bytes[dacl_off + 3]]) as usize;
+        let ace_count = u16::from_le_bytes([bytes[dacl_off + 4], bytes[dacl_off + 5]]) as usize;
+        let Some(acl_end) = dacl_off.checked_add(acl_size) else {
+            return Err(FsError::Io("destination DACL size overflow".into()));
+        };
+        if acl_size < 8 || acl_end > bytes.len() {
+            return Err(FsError::Io("destination DACL out of bounds".into()));
+        }
+        let mut pos = hdr_end;
+        for _ in 0..ace_count {
+            let Some(ace_hdr_end) = pos.checked_add(4) else {
+                return Err(FsError::Io("destination DACL ACE header overflow".into()));
+            };
+            if ace_hdr_end > acl_end {
+                return Err(FsError::Io("destination DACL ACE header out of bounds".into()));
+            }
+            let ace_size = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            let Some(next_pos) = pos.checked_add(ace_size) else {
+                return Err(FsError::Io("destination DACL ACE size overflow".into()));
+            };
+            if ace_size < 4 || next_pos > acl_end {
+                return Err(FsError::Io("destination DACL ACE out of bounds".into()));
+            }
+            bytes[pos + 1] &= !ACE_FLAG_INHERITED_ACE;
+            pos = next_pos;
+        }
+    }
+    let protected =
+        (control & !(SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED)) | SE_DACL_PROTECTED;
+    bytes[2..4].copy_from_slice(&protected.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::{CString, OsStr};
@@ -467,7 +541,6 @@ mod platform {
         root: &Path,
         create: bool,
         _for_write: bool,
-        _need_create_child: bool,
         missing_display: &Path,
     ) -> Result<PinnedDir, FsError> {
         match open_root_nofollow(root, missing_display) {
@@ -525,7 +598,6 @@ mod platform {
             name: &OsStr,
             create: bool,
             _for_write: bool,
-            _need_create_child: bool,
             missing_display: &Path,
         ) -> Result<PinnedDir, FsError> {
             let c_name = c_component(name)?;
@@ -717,7 +789,7 @@ mod platform {
     use std::path::Path;
     use std::ptr::null_mut;
 
-    use super::{FsError, pack_rename_info_buffer};
+    use super::{FsError, pack_rename_info_buffer, protect_self_relative_dacl_bytes};
 
     const FILE_ADD_FILE: u32 = 0x0000_0002;
     const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
@@ -880,13 +952,10 @@ mod platform {
         Ok(units)
     }
 
-    fn dir_access(for_write: bool, need_create_child: bool) -> u32 {
+    fn dir_access(for_write: bool) -> u32 {
         let mut access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
         if for_write {
             access |= FILE_ADD_FILE;
-        }
-        if need_create_child {
-            access |= FILE_ADD_SUBDIRECTORY;
         }
         access
     }
@@ -894,11 +963,10 @@ mod platform {
     fn open_root_nofollow(
         root: &Path,
         for_write: bool,
-        need_create_child: bool,
         missing_display: &Path,
     ) -> Result<PinnedDir, FsError> {
         let dir = match std::fs::OpenOptions::new()
-            .access_mode(dir_access(for_write, need_create_child))
+            .access_mode(dir_access(for_write))
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(root)
         {
@@ -921,10 +989,9 @@ mod platform {
         root: &Path,
         create: bool,
         for_write: bool,
-        need_create_child: bool,
         missing_display: &Path,
     ) -> Result<PinnedDir, FsError> {
-        match open_root_nofollow(root, for_write, need_create_child, missing_display) {
+        match open_root_nofollow(root, for_write, missing_display) {
             Ok(dir) => return Ok(dir),
             Err(FsError::NotFound(_)) if create => {}
             Err(err) => return Err(err),
@@ -939,7 +1006,7 @@ mod platform {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(FsError::Io(err.to_string())),
         }
-        open_root_nofollow(root, for_write, need_create_child, missing_display)
+        open_root_nofollow(root, for_write, missing_display)
     }
 
     fn nt_open_relative(
@@ -956,13 +1023,22 @@ mod platform {
         let mut ustr = UnicodeString {
             length: byte_len,
             maximum_length: byte_len,
-            buffer: name_utf16.as_mut_ptr(),
+            buffer: if name_utf16.is_empty() {
+                null_mut()
+            } else {
+                name_utf16.as_mut_ptr()
+            },
+        };
+        let oa_attrs = if name_utf16.is_empty() {
+            OBJ_CASE_INSENSITIVE
+        } else {
+            OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE
         };
         let mut oa = ObjectAttributes {
             length: std::mem::size_of::<ObjectAttributes>() as u32,
             root_directory: dir.as_raw_handle(),
             object_name: &mut ustr,
-            attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+            attributes: oa_attrs,
             security_descriptor,
             security_quality_of_service: null_mut(),
         };
@@ -1036,6 +1112,16 @@ mod platform {
                 nt_status_message(status)
             )));
         }
+        let byte_len = actual as usize;
+        if byte_len > words.len() * std::mem::size_of::<usize>() {
+            return Err(FsError::Io(
+                "queried destination DACL length exceeds allocated buffer".into(),
+            ));
+        }
+        // SAFETY: `words` is initialized for `words.len() * size_of::<usize>() >= byte_len` bytes.
+        let sd_bytes =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), byte_len) };
+        protect_self_relative_dacl_bytes(sd_bytes)?;
         Ok(words)
     }
 
@@ -1118,27 +1204,65 @@ mod platform {
     }
 
     impl PinnedDir {
+        /// Opens existing managed child directory handle-relative using traversal rights first,
+        /// lazily upgrading this pinned directory handle to `FILE_ADD_SUBDIRECTORY` ONLY when the
+        /// child does not yet exist and `create` is true.
         pub fn open_child_dir(
             &self,
             name: &OsStr,
             create: bool,
             for_write: bool,
-            need_create_child: bool,
             missing_display: &Path,
         ) -> Result<PinnedDir, FsError> {
             let mut name_utf16 = encode_single_utf16_component(name)?;
-            let disp = if create { FILE_OPEN_IF } else { FILE_OPEN };
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+            let opts = FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
             let child = match nt_open_relative(
                 &self.file,
                 &mut name_utf16,
-                dir_access(for_write, need_create_child),
+                dir_access(for_write),
                 FILE_ATTRIBUTE_DIRECTORY,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                disp,
-                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                share,
+                FILE_OPEN,
+                opts,
                 null_mut(),
             ) {
                 Ok(dir) => dir,
+                Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) if create => {
+                    let parent_for_create = nt_open_relative(
+                        &self.file,
+                        &mut [],
+                        FILE_TRAVERSE | FILE_READ_ATTRIBUTES | FILE_ADD_SUBDIRECTORY | SYNCHRONIZE,
+                        FILE_ATTRIBUTE_DIRECTORY,
+                        share,
+                        FILE_OPEN,
+                        opts,
+                        null_mut(),
+                    )
+                    .map_err(|status| FsError::Io(nt_status_message(status)))?;
+                    match nt_open_relative(
+                        &parent_for_create,
+                        &mut name_utf16,
+                        dir_access(for_write),
+                        FILE_ATTRIBUTE_DIRECTORY,
+                        share,
+                        FILE_OPEN_IF,
+                        opts,
+                        null_mut(),
+                    ) {
+                        Ok(dir) => dir,
+                        Err(
+                            STATUS_REPARSE_POINT_ENCOUNTERED
+                            | STATUS_STOPPED_ON_SYMLINK
+                            | STATUS_NOT_A_DIRECTORY,
+                        ) => {
+                            return Err(FsError::Refused(
+                                "managed directory is a reparse point or non-directory".into(),
+                            ));
+                        }
+                        Err(status) => return Err(FsError::Io(nt_status_message(status))),
+                    }
+                }
                 Err(STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND) => {
                     return Err(FsError::NotFound(missing_display.display().to_string()));
                 }
@@ -1337,13 +1461,68 @@ mod tests {
             );
         }
         assert_eq!(
-            strip_root_trailing_separators(Path::new("/tmp/cache///")),
+            normalize_root_anchor(Path::new("/tmp/cache///")),
             PathBuf::from("/tmp/cache")
         );
         assert_eq!(
-            strip_root_trailing_separators(Path::new("/")),
-            PathBuf::from("/")
+            normalize_root_anchor(Path::new("/tmp/cache/.")),
+            PathBuf::from("/tmp/cache")
         );
+        assert_eq!(
+            normalize_root_anchor(Path::new("/tmp/cache/././")),
+            PathBuf::from("/tmp/cache")
+        );
+        assert_eq!(
+            normalize_root_anchor(Path::new("./cache/.")),
+            PathBuf::from("./cache")
+        );
+        assert_eq!(normalize_root_anchor(Path::new("/.")), PathBuf::from("/"));
+        assert_eq!(normalize_root_anchor(Path::new("")), PathBuf::from("."));
+    }
+
+    #[test]
+    fn windows_dacl_protection_sets_protected_clears_inherited_flags_and_rejects_malformed() {
+        // Synthetic self-relative SECURITY_DESCRIPTOR: 20-byte header + 8-byte ACL + 2 ACEs (12 B each).
+        let mut sd = vec![0u8; 20 + 8 + 24];
+        sd[0] = SECURITY_DESCRIPTOR_REVISION;
+        let orig_ctrl = SE_SELF_RELATIVE | SE_DACL_PRESENT | SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+        sd[2..4].copy_from_slice(&orig_ctrl.to_le_bytes());
+        sd[16..20].copy_from_slice(&20u32.to_le_bytes()); // dacl offset = 20
+        // ACL header at [20..28]
+        sd[20] = 2; // ACL_REVISION
+        sd[22..24].copy_from_slice(&32u16.to_le_bytes()); // AclSize = 8 + 24
+        sd[24..26].copy_from_slice(&2u16.to_le_bytes()); // AceCount = 2
+        // ACE 0 at [28..40] with INHERITED_ACE | OBJECT_INHERIT_ACE (0x11)
+        sd[28] = 0; // ACCESS_ALLOWED_ACE_TYPE
+        sd[29] = ACE_FLAG_INHERITED_ACE | 0x01;
+        sd[30..32].copy_from_slice(&12u16.to_le_bytes());
+        sd[32..40].copy_from_slice(&[0xaa; 8]);
+        // ACE 1 at [40..52] with INHERITED_ACE only (0x10)
+        sd[40] = 1; // ACCESS_DENIED_ACE_TYPE
+        sd[41] = ACE_FLAG_INHERITED_ACE;
+        sd[42..44].copy_from_slice(&12u16.to_le_bytes());
+        sd[44..52].copy_from_slice(&[0xbb; 8]);
+
+        protect_self_relative_dacl_bytes(&mut sd).unwrap();
+        let new_ctrl = u16::from_le_bytes([sd[2], sd[3]]);
+        assert_ne!(new_ctrl & SE_DACL_PROTECTED, 0);
+        assert_ne!(new_ctrl & SE_DACL_PRESENT, 0);
+        assert_ne!(new_ctrl & SE_SELF_RELATIVE, 0);
+        assert_eq!(new_ctrl & (SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED), 0);
+        assert_eq!(sd[29], 0x01, "INHERITED_ACE must be cleared while preserving other flags");
+        assert_eq!(sd[41], 0x00, "INHERITED_ACE must be cleared on second ACE");
+        assert_eq!(&sd[32..40], &[0xaa; 8]);
+        assert_eq!(&sd[44..52], &[0xbb; 8]);
+
+        // Truncated, non-self-relative, missing-DACL, and out-of-bounds ACL descriptors fail closed.
+        assert!(protect_self_relative_dacl_bytes(&mut [0u8; 19]).is_err());
+        let mut no_dacl = vec![0u8; 20];
+        no_dacl[0] = SECURITY_DESCRIPTOR_REVISION;
+        no_dacl[2..4].copy_from_slice(&SE_SELF_RELATIVE.to_le_bytes());
+        assert!(protect_self_relative_dacl_bytes(&mut no_dacl).is_err());
+        let mut bad_acl = sd.clone();
+        bad_acl[22..24].copy_from_slice(&400u16.to_le_bytes());
+        assert!(protect_self_relative_dacl_bytes(&mut bad_acl).is_err());
     }
 
     #[test]
@@ -1475,12 +1654,15 @@ mod tests {
         );
 
         // 2. Configured store root ITSELF being a symlink (even with a real `verdicts/` beneath it,
-        //    and even with a trailing `/`) is refused on both read and write without mutating target.
+        //    and even with trailing `/` or `/.` or `/./.`) is refused on both read and write without
+        //    mutating target.
         let linked_store_root = base.join("linked_store_root");
         symlink(&outside_root, &linked_store_root).unwrap();
         for root_variant in [
             linked_store_root.clone(),
             PathBuf::from(format!("{}/", linked_store_root.display())),
+            PathBuf::from(format!("{}/.", linked_store_root.display())),
+            PathBuf::from(format!("{}/./.", linked_store_root.display())),
         ] {
             assert!(matches!(
                 read_regular_under(&root_variant, Path::new("verdicts/target.bin"), None),

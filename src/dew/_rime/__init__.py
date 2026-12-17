@@ -50,6 +50,9 @@ CPU_ABI_TARGET_NAME: str = _rime.CPU_ABI_TARGET_NAME
 GEMM_BF16_LEAF_SYMBOL: str = _rime.GEMM_BF16_LEAF_SYMBOL
 GEMM_LEAF_TILE: int = _rime.GEMM_LEAF_TILE
 GEMM_LEAF_SMEM_BYTES: int = _rime.GEMM_LEAF_SMEM_BYTES
+CUDA_MAX_GRID_X: int = _rime.CUDA_MAX_GRID_X
+CUDA_MAX_GRID_Y: int = _rime.CUDA_MAX_GRID_Y
+CUDA_MAX_GRID_Z: int = _rime.CUDA_MAX_GRID_Z
 FLAG_ACCUMULATE_INPLACE: int = _rime.FLAG_ACCUMULATE_INPLACE
 FLAG_TRANSPOSE_A: int = _rime.FLAG_TRANSPOSE_A
 FLAG_TRANSPOSE_B: int = _rime.FLAG_TRANSPOSE_B
@@ -64,6 +67,7 @@ blake3_file = _rime.blake3_file
 derive_target_artifact_key = _rime.derive_target_artifact_key
 fresh_local_exec_key = _rime.fresh_local_exec_key
 emit_gemm_bf16_leaf = _rime.emit_gemm_bf16_leaf
+gemm_leaf_grid = _rime.gemm_leaf_grid
 probe_ptxas_binary = _rime.probe_ptxas_binary
 assemble_and_inspect = _rime.assemble_and_inspect
 inspect_cubin_bytes = _rime.inspect_cubin_bytes
@@ -72,6 +76,7 @@ encode_launch_descriptor = _rime.encode_launch_descriptor
 decode_launch_descriptor = _rime.decode_launch_descriptor
 set_persistent_cache_dir = _rime.set_persistent_cache_dir
 persistent_cache_dir = _rime.persistent_cache_dir
+persistent_cache_location = _rime.persistent_cache_location
 install_schedule_ref = _rime.install_schedule_ref
 lookup_schedule_ref_verified = _rime.lookup_schedule_ref_verified
 export_kernel_bundle = _rime.export_kernel_bundle
@@ -89,6 +94,9 @@ __all__ = [
     "CANON_NODE_KINDS",
     "CANON_VERSION",
     "CPU_ABI_TARGET_NAME",
+    "CUDA_MAX_GRID_X",
+    "CUDA_MAX_GRID_Y",
+    "CUDA_MAX_GRID_Z",
     "CUDA_TARGET_NAME",
     "FLAG_ACCUMULATE_INPLACE",
     "FLAG_TRANSPOSE_A",
@@ -135,6 +143,7 @@ __all__ = [
     "fresh_local_exec_key",
     "gemm_bf16_leaf",
     "gemm_bf16_leaf_schedule_key",
+    "gemm_leaf_grid",
     "has_verified_image",
     "image_registry_count",
     "inspect_cubin_bytes",
@@ -147,6 +156,7 @@ __all__ = [
     "lookup_schedule_ref_verified",
     "lowered_artifact_stats",
     "persistent_cache_dir",
+    "persistent_cache_location",
     "probe_ptxas_binary",
     "record_compiled_manifest",
     "registered",

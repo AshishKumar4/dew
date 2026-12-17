@@ -28,8 +28,9 @@ use rime_ffi::handler::{
 use rime_ffi::registry;
 use rime_ptx::cubin::{audit_sass, inspect_cubin};
 use rime_ptx::leaf::{
-    FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A, FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL,
-    GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE, emit_gemm_bf16_leaf_ptx,
+    CUDA_MAX_GRID_X, CUDA_MAX_GRID_Y, CUDA_MAX_GRID_Z, FLAG_ACCUMULATE_INPLACE, FLAG_TRANSPOSE_A,
+    FLAG_TRANSPOSE_B, GEMM_BF16_LEAF_SYMBOL, GEMM_LEAF_SMEM_BYTES, GEMM_LEAF_TILE,
+    emit_gemm_bf16_leaf_ptx, gemm_leaf_grid_dims,
 };
 use rime_ptx::ptxas::{assemble_ptx, fingerprint_ptxas};
 
@@ -432,6 +433,14 @@ fn emit_gemm_bf16_leaf(target_sm: &str) -> PyResult<String> {
     emit_gemm_bf16_leaf_ptx(sm).map_err(val_err)
 }
 
+/// Derives legal CUDA grid dimensions `(grid_x, grid_y, grid_z)` for the 2D grid-stride BF16 GEMM
+/// leaf within architectural limits (`grid_x <= 2^31 - 1`, `grid_y <= 65_535`, `grid_z == 1`).
+#[pyfunction]
+fn gemm_leaf_grid(m: u64, n: u64) -> (u32, u32, u32) {
+    let [gx, gy, gz] = gemm_leaf_grid_dims(m, n);
+    (gx, gy, gz)
+}
+
 /// Fingerprints an explicit `ptxas` executable (`--version` + binary BLAKE3 + flags).
 #[pyfunction]
 fn probe_ptxas_binary<'py>(
@@ -658,6 +667,16 @@ fn persistent_cache_dir() -> Option<String> {
     registry::persistent_cache_dir().map(|p| p.to_string_lossy().into_owned())
 }
 
+#[pyfunction]
+fn persistent_cache_location() -> Option<(String, Option<String>)> {
+    registry::persistent_cache_location().map(|(root, subdir)| {
+        (
+            root.to_string_lossy().into_owned(),
+            subdir.map(|s| s.to_string_lossy().into_owned()),
+        )
+    })
+}
+
 /// Records an authenticated persistent mapping from a compiler-free `schedule_key` to a verified
 /// `image_digest`. Propagates any IO error loudly.
 #[pyfunction]
@@ -824,6 +843,9 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("GEMM_BF16_LEAF_SYMBOL", GEMM_BF16_LEAF_SYMBOL)?;
     m.add("GEMM_LEAF_TILE", GEMM_LEAF_TILE)?;
     m.add("GEMM_LEAF_SMEM_BYTES", GEMM_LEAF_SMEM_BYTES)?;
+    m.add("CUDA_MAX_GRID_X", CUDA_MAX_GRID_X)?;
+    m.add("CUDA_MAX_GRID_Y", CUDA_MAX_GRID_Y)?;
+    m.add("CUDA_MAX_GRID_Z", CUDA_MAX_GRID_Z)?;
     m.add("FLAG_ACCUMULATE_INPLACE", FLAG_ACCUMULATE_INPLACE)?;
     m.add("FLAG_TRANSPOSE_A", FLAG_TRANSPOSE_A)?;
     m.add("FLAG_TRANSPOSE_B", FLAG_TRANSPOSE_B)?;
@@ -843,6 +865,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(derive_target_artifact_key, m)?)?;
     m.add_function(wrap_pyfunction!(fresh_local_exec_key, m)?)?;
     m.add_function(wrap_pyfunction!(emit_gemm_bf16_leaf, m)?)?;
+    m.add_function(wrap_pyfunction!(gemm_leaf_grid, m)?)?;
     m.add_function(wrap_pyfunction!(probe_ptxas_binary, m)?)?;
     m.add_function(wrap_pyfunction!(assemble_and_inspect, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_cubin_bytes, m)?)?;
@@ -851,6 +874,7 @@ fn _rime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_launch_descriptor, m)?)?;
     m.add_function(wrap_pyfunction!(set_persistent_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(persistent_cache_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(persistent_cache_location, m)?)?;
     m.add_function(wrap_pyfunction!(install_schedule_ref, m)?)?;
     m.add_function(wrap_pyfunction!(lookup_schedule_ref_verified, m)?)?;
     m.add_function(wrap_pyfunction!(export_kernel_bundle, m)?)?;

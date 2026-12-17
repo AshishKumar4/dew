@@ -227,6 +227,18 @@ pub fn write_bounded_framed_under(
     Ok(true)
 }
 
+/// Reads and BLAKE3-verifies one `RIMEDER1` frame at relative path `rel` beneath configured store
+/// `root`, pinning `root` first and refusing symlinks/reparse points at `root`, any managed
+/// subdirectory beneath `root`, and the entry itself (and rejecting absolute/`..` escapes).
+pub fn read_framed_under(
+    root: &Path,
+    rel: &Path,
+    key_digest: &[u8; 32],
+) -> Result<Vec<u8>, StoreError> {
+    let raw = rime_fs::read_regular_under(root, rel, None)?;
+    Ok(decode_entry(key_digest, &raw)?.to_vec())
+}
+
 /// Reads and BLAKE3-verifies one `RIMEDER1` frame at `path` via `rime-fs` (returning
 /// `StoreError::NotFound` if absent and `StoreError::Torn` if truncated/corrupted/wrong-key or
 /// refused as a symlink/non-regular file).
@@ -286,18 +298,18 @@ pub fn read_bounded_regular_framed_file(
     Ok(decode_bounded_entry(key_digest, &raw, max_bytes)?.to_vec())
 }
 
-/// Searches `dirs` in priority order for `filename`, reading and BLAKE3-verifying the first found
-/// file (`Ok(None)` when absent in every directory; `Err(StoreError::Torn)` if the found entry is
-/// torn/corrupted or refused as a symlink/non-regular file).
+/// Searches `dirs` in priority order for relative `filename`, reading and BLAKE3-verifying the
+/// first found file through `read_framed_under` so every supplied directory root is pinned and
+/// absolute, traversal (`..`), and symlinked root/subdirectory/file escapes are refused.
 pub fn read_framed_from_dirs(
     dirs: &[&Path],
     filename: &str,
     key_digest: &[u8; 32],
 ) -> Result<Option<(PathBuf, Vec<u8>)>, StoreError> {
+    let rel = Path::new(filename);
     for dir in dirs {
-        let path = dir.join(filename);
-        match read_framed_file(&path, key_digest) {
-            Ok(payload) => return Ok(Some((path, payload))),
+        match read_framed_under(dir, rel, key_digest) {
+            Ok(payload) => return Ok(Some((dir.join(rel), payload))),
             Err(StoreError::NotFound(_)) => continue,
             Err(err) => return Err(err),
         }
@@ -347,6 +359,36 @@ mod tests {
             .expect("shipped fallback hit");
         assert_eq!(found.0, shipped_file);
         assert_eq!(found.1, payload);
+
+        // `read_framed_from_dirs` must refuse absolute paths, `..` traversal, and symlinked roots/subdirs.
+        assert!(matches!(
+            read_framed_from_dirs(&[&dir_a], shipped_file.to_str().unwrap(), &key),
+            Err(StoreError::Torn(_))
+        ));
+        assert!(matches!(
+            read_framed_from_dirs(&[&dir_a], "../shipped/entry.json", &key),
+            Err(StoreError::Torn(_))
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let linked_dir = base.join("linked_shipped");
+            symlink(&dir_b, &linked_dir).unwrap();
+            let linked_dir_dot = PathBuf::from(format!("{}/.", linked_dir.display()));
+            for bad_root in [&linked_dir, &linked_dir_dot] {
+                assert!(matches!(
+                    read_framed_from_dirs(&[bad_root.as_path()], "entry.json", &key),
+                    Err(StoreError::Torn(_))
+                ));
+            }
+            let nested_parent = base.join("nested_root");
+            std::fs::create_dir_all(&nested_parent).unwrap();
+            symlink(&dir_b, nested_parent.join("sub")).unwrap();
+            assert!(matches!(
+                read_framed_from_dirs(&[nested_parent.as_path()], "sub/entry.json", &key),
+                Err(StoreError::Torn(_))
+            ));
+        }
 
         let derived = derive_entry_key("0123456789abcdef0123456789abcdef01234567");
         let reg_file = dir_a.join("derived_key.json");

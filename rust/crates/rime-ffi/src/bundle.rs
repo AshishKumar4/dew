@@ -17,10 +17,12 @@ use rime_facts::TargetSm;
 
 use crate::FfiError;
 
-/// Provisional bundle wire schema version (unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
-pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
-/// Provisional launch descriptor ABI version (unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
-pub const LAUNCH_ABI_VERSION: u32 = 1;
+/// Provisional bundle wire schema version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
+/// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
+pub const BUNDLE_SCHEMA_VERSION: u32 = 2;
+/// Provisional launch descriptor ABI version (bumped to 2 for 64-byte `GemmLeafMeta` + grid-stride
+/// leaf ABI; unfrozen until Stage 4 Hopper/Blackwell TMA+cluster ABI proof).
+pub const LAUNCH_ABI_VERSION: u32 = 2;
 
 const BUNDLE_MAGIC: &[u8; 8] = b"RIMEKB01";
 const LAUNCH_MAGIC: &[u8; 4] = b"DWLD";
@@ -208,8 +210,16 @@ impl ImageEntry {
                 computed: to_hex(&computed),
             });
         }
-        // Verify ELF64 magic and structure via `rime_ptx::cubin::inspect_cubin`.
-        rime_ptx::cubin::inspect_cubin(&self.cubin)?;
+        // Verify ELF64 magic, structure, and (for real CUBINs carrying kernel sections) that the
+        // claimed entry symbol is actually defined inside the binary so an older ABI CUBIN cannot
+        // masquerade under a newer entry symbol.
+        let info = rime_ptx::cubin::inspect_cubin(&self.cubin)?;
+        if !info.kernels.is_empty() && !info.kernels.iter().any(|k| k.name == self.entry_symbol) {
+            return Err(FfiError::InvalidBundle(Cow::Owned(format!(
+                "CUBIN does not define claimed entry symbol {:?}",
+                self.entry_symbol
+            ))));
+        }
         Ok(())
     }
 }
@@ -677,10 +687,10 @@ pub(crate) mod tests {
             flags: 0,
             expected_args: 2,
             expected_rets: 1,
-            entry_symbol: "rime_gemm_bf16_leaf".into(),
+            entry_symbol: rime_ptx::leaf::GEMM_BF16_LEAF_SYMBOL.into(),
         };
         let raw = desc.encode_bytes();
-        assert!(raw.len() < 160, "launch descriptor bloated: {} B", raw.len());
+        assert!(raw.len() < 164, "launch descriptor bloated: {} B", raw.len());
         let hex = desc.encode_hex();
         let decoded = LaunchDescriptor::decode_hex(&hex).unwrap();
         assert_eq!(decoded, desc);
@@ -690,6 +700,24 @@ pub(crate) mod tests {
         bad_raw[20] ^= 0x01;
         assert!(LaunchDescriptor::decode_bytes(&bad_raw).is_err());
         assert!(LaunchDescriptor::decode_bytes(&raw[..raw.len() - 1]).is_err());
+
+        // Legacy v1 LaunchDescriptor (abi_version == 1) must be rejected before launch.
+        let legacy_desc = LaunchDescriptor {
+            abi_version: 1,
+            ..desc.clone()
+        };
+        assert!(matches!(
+            LaunchDescriptor::decode_bytes(&legacy_desc.encode_bytes()),
+            Err(FfiError::UnsupportedLaunchAbi { got: 1, expected: LAUNCH_ABI_VERSION })
+        ));
+
+        // Legacy v1 KernelBundle (schema_version == 1) must be rejected on restore.
+        let mut legacy_bundle = KernelBundle::new();
+        legacy_bundle.schema_version = 1;
+        assert!(matches!(
+            KernelBundle::decode_and_verify(&legacy_bundle.encode()),
+            Err(FfiError::UnsupportedBundleSchema { got: 1, expected: BUNDLE_SCHEMA_VERSION })
+        ));
     }
 
     #[test]
