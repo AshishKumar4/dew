@@ -159,8 +159,9 @@ def _keeps_launch(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple, summed
 
 WEIGHT_BLOCKS = (64, 32, 16, 8)
 """The column blocks a combined input gradient's epilogue sums its routes' weights' partial sums over
-(`combined_pulled`), widest first: the first dividing the rows' width, a block a row stored
-(`PulledCombined`)."""
+(`combined_pulled`), widest first: the widest dividing the rows' width whose launch keeps the plain one's
+(a tcgen05 epilogue reading its accumulator a block at a time holds a 64-column block of the pullback's
+terms past its registers where a 32-column one fits), a block a row stored (`PulledCombined`)."""
 
 
 def prologue_pulled(prologue, lhs, arrays: tuple, d, matrix, group_sizes, prior, compute, options: dict, *,
@@ -199,20 +200,20 @@ def combined_pulled(prologue, lhs, arrays: tuple, axes_of: tuple, d, matrices: t
     `[slots, depth]` wide product stored. None where a block names the prologue's pullback apart
     (`generation.Choice.PROLOGUE_PULLBACK`), the call is no plain product's in `compute` (a pair or matrices
     beside, rows or a cotangent of another dtype), the rows' width holds no `WEIGHT_BLOCKS`, or the hook
-    would move the product off its plain launch (`_pulled_launch`)."""
+    would move the product off its plain launch at every block (`_pulled_launch`)."""
     dtype = jnp.dtype(compute)
-    block = next((each for each in WEIGHT_BLOCKS if lhs.shape[1] % each == 0), None)
-    if (generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None or block is None
+    blocks = tuple(each for each in WEIGHT_BLOCKS if lhs.shape[1] % each == 0)
+    if (generation.kernel_named(generation.Choice.PROLOGUE_PULLBACK) is not None or not blocks
             or len(matrices) != 1 or {jnp.dtype(lhs.dtype), jnp.dtype(d.dtype)} != {dtype}
             or not _entrywise(lhs, prologue, arrays, axes_of, {**options, 'gather': None})):
         return None
-    pulled = PulledCombined(_meaning_of(prologue), dtype, prior=False, grouped=not options['dense'],
-                            emit_operand=True, gradients=1 + len(arrays), block=block)
     outs = (jnp.dtype(lhs.dtype), *(jnp.dtype(array.dtype) for array in arrays), dtype,
             jnp.dtype(jnp.float32))
-    found = _pulled_launch(prologue, pulled, (lhs, *arrays, combine.scales),
-                           (('rows', 'columns'),) * (1 + len(arrays)) + (('rows',),), d, matrices[0],
-                           group_sizes, outs, options)
+    found = next((made for made in (_pulled_launch(
+        prologue, PulledCombined(_meaning_of(prologue), dtype, prior=False, grouped=not options['dense'],
+                                 emit_operand=True, gradients=1 + len(arrays), block=block),
+        (lhs, *arrays, combine.scales), (('rows', 'columns'),) * (1 + len(arrays)) + (('rows',),), d,
+        matrices[0], group_sizes, outs, options) for block in blocks) if made is not None), None)
     if found is None:
         return None
     d_lhs, *found = found

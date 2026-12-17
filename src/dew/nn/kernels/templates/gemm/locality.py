@@ -701,7 +701,9 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
     gather = ba.get('gather')
     tables = gather if isinstance(gather, tuple) else (gather,)
     routed = next((a.shape[0] for a in tables if a is not None), ba['tokens'].shape[0])
-    def bind(name, rows, columns, dtype, accumulators, unit):
+    def bind(name, rows, columns, dtype, accumulators, unit, by_group=False):
+        # `by_group`: a kernel gradient's epilogue, each side tile at its tile's group, its groups' axis
+        # indexed away (`sides.GRADIENT_AXES`, `mosaic_tgmm._side_tiles`).
         hook = getattr(hooks, name)
         restored, named = getattr(hooks, name + '_broadcast'), getattr(hooks, name + '_axes')
         # A declared hook is bound as it is only where its sides reach it at their own shapes: a side the
@@ -720,9 +722,10 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         # a range's `[rows, columns]`.
         ranged = hooks.ranges - 1 if name == 'prologue' else 0
         for i, (side, names) in enumerate(zip(ba.get(name+'_operands', ()), named, strict=True)):
-            dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n in names]
-            extents = ([rows, columns] if i < ranged
-                       else [rows if n=='groups' else s for n,s in zip(names, side.shape, strict=True)])
+            held = [(n, s) for n, s in zip(names, side.shape, strict=True)
+                    if not (by_group and n == 'groups')]
+            dims: list[int | None] = [0 if n in ('rows', 'groups') else 1 for n, _ in held]
+            extents = ([rows, columns] if i < ranged else [rows if n == 'groups' else s for n, s in held])
             for position in restored[i] if restored else ():
                 dims.insert(position, None)
                 extents.insert(position, 1)
@@ -755,7 +758,7 @@ def bound(hooks, ba, *, epilogue: bool | None = None):
         width = ba['kernel'].shape[-2 if ba.get('trans_rhs') else -1] if kernel else ba['cotangent'].shape[-1]
         forms = forms_of(hooks.out_forms, hooks.out_dtypes or ())
         unit = math.lcm(*(form.unit for form in forms if form is not None))
-        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit)
+        after = bind('epilogue', extent, width, jnp.float32, hooks.accumulators, unit, by_group=not kernel)
         if not ba.get('dense') and not _restricts_whole(after):
             # No fragment computes it: bound as handed off whole, never a tiled launch's (row 15319).
             after, handed = None, hooks.epilogue
