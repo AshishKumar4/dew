@@ -1336,15 +1336,17 @@ class _Stamps:
     stack its prefix and that one's traceback its own; each body a call of the body holds its occurrence's
     own (`calls`: a body two calls share stamped twice, by each call's twin, slot for slot), so one rewrite
     of a body every call shares takes each twin's call's provenance, one object a twin body's calls share
-    (`stamped`, by the body, the twin and the rewrite). The source information it states derived as
-    its rewrite's was (`lineage`, the stamped rewrite's)."""
+    (`stamped`, by the body, the twin and the rewrite); one walker a body's provenance and its twin
+    (`walkers`), made once however many calls hold the pair, before any is entered. The source information
+    it states derived as its rewrite's was (`lineage`, the stamped rewrite's)."""
 
     def __init__(self, source: _Provenance, derived: records.DerivedSources, twin: jcore.Jaxpr,
                  lineage: records.DerivedSources, body: int | None = None,
                  stamped: dict[tuple[int | None, int, int], tuple[jcore.Jaxpr, jcore.Jaxpr, jcore.Jaxpr]]
-                 | None = None):
+                 | None = None, walkers: dict[tuple[int, int, int | None], _Stamps] | None = None):
         self.derived, self.twin, self.body, self.lineage = derived, twin, body, lineage
         self.stamped = {} if stamped is None else stamped
+        walkers = {} if walkers is None else walkers  # Construction's alone: no walker holds it after.
         self.debug = source.debug
         self.equations: dict[int, jcore.JaxprEqn] = {}
         self.infos: dict[int, source_info_util.SourceInfo | None] = {}
@@ -1359,9 +1361,18 @@ class _Stamps:
             self.infos[id(mine)] = (stated if self.infos.get(id(mine), stated) is stated else None)
             if mine.traceback is not None:
                 self.tracebacks.setdefault(id(mine.traceback), []).append((mine, stated))
-            self.calls[id(mine)] = [
-                _Stamps(inner, derived, other, lineage, kept, self.stamped)
-                for (kept, inner), other in zip(nested, jcore.jaxprs_in_params(theirs.params), strict=True)]
+            self.calls[id(mine)] = [self._walker(inner, other, kept, walkers) for (kept, inner), other
+                                    in zip(nested, jcore.jaxprs_in_params(theirs.params), strict=True)]
+
+    def _walker(self, source: _Provenance, twin: jcore.Jaxpr, body: int | None,
+                walkers: dict[tuple[int, int, int | None], _Stamps]) -> _Stamps:
+        """The walker of a body's occurrence (`source`, its identity `body`) as `twin` states it, one a pair
+        (`walkers`, the construction's): a nested body every call of a shared one holds walked once."""
+        key = (id(source), id(twin), body)
+        if (found := walkers.get(key)) is None:
+            found = walkers[key] = _Stamps(source, self.derived, twin, self.lineage, body, self.stamped,
+                                           walkers)
+        return found
 
     def applied(self, made: jcore.Jaxpr) -> jcore.Jaxpr:
         """`made`, a rewrite of this occurrence's body, with the twin's provenance: the body itself where the

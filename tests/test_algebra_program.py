@@ -840,6 +840,27 @@ def test_a_twins_calls_of_one_twin_body_hold_one_stamped_body():
     assert once is twice and once is not written and once is not made
 
 
+def test_a_twins_stamping_walks_a_shared_nested_body_once_however_many_calls_hold_it():
+    """A step calling, at `n` sites, a jitted block that calls a jitted layer twice, and its twin likewise in
+    a scope of its own: the twin's stamp of the step (`program._Stamps`) walks the block's occurrences and the
+    layer's once each, one walker a body and twin pair (`walkers`, its construction's), as many at eight sites
+    as at two."""
+    x, w = jax.ShapeDtypeStruct((256, 512), jnp.bfloat16), jax.ShapeDtypeStruct((512, 512), jnp.bfloat16)
+
+    def stepped(scope: str, sites: int):
+        layer = _projected_layer(scope)
+        block = jax.jit(lambda x, w: layer(x, w) + layer(x, w))
+        return jax.make_jaxpr(lambda x, w: sum(block(x, w) for _ in range(sites)))(x, w).jaxpr
+
+    walked = []
+    for sites in (2, 8):
+        walkers = {}
+        program._Stamps(program._Provenance.of(stepped("proj", sites)), {}, stepped("gate", sites), {},
+                        walkers=walkers)
+        walked.append(len(walkers))
+    assert walked == [2, 2], walked
+
+
 @jax.jit
 def _layer(x, w):
     """A jitted layer a model calls at each of its call sites: one body JAX shares across them."""
