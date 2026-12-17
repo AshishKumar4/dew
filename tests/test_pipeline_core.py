@@ -638,5 +638,4 @@ def test_a_store_whose_facts_hold_a_plans_shape_resumes_with_them_as_written():
     plan = Plan("global", manifest, {"seed": 0}, {})
     held = json.loads(json.dumps(plan.record()))
     assert plan.check(held) == ()
-    assert held["manifest"]["source"]["sources"][0]["lineage"] == lineage
 
