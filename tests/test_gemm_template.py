@@ -495,8 +495,8 @@ def test_a_b200s_three_head_indexer_scores_compile_within_the_shared_memory_thei
               jax.ShapeDtypeStruct((2, 128, 192), jnp.bfloat16))
     with generation.assumed("sm100"), tuning.seen() as launched:
         jax.eval_shape(scores, *shapes)
-    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
-    assert "mma.sync" in launch.config.family and launch.config.staging is not None, launch.config
+    [tile] = [each.config for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert isinstance(tile, tiling.Tiles) and "mma.sync" in tile.family and tile.staging is not None, tile
     found = kc.compile_mosaic_kernels([KernelCase("three-head indexer scores", lambda: (scores, shapes))],
                                       "sm100")
     assert len(found) == 1 and found[0].get("kernels"), [each.get("error") for each in found]
