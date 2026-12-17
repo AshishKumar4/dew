@@ -1118,38 +1118,31 @@ def _prologued(family: mosaic.Family, staged: tuple, hooks: Hooks, refs: tuple, 
     assert not has_trig(program.jaxpr), "unrewritten trigonometric op reached _prologued"
     # Its chunks' stores published once, together (`Family.staged_together`), before any reader past them.
     with family.staged_together():
-        _chunks_prologued(family, program, read, hooks, refs, (row, head), first, q_smem, rows, home, power)
+        for start in range(0, q_smem.shape[0], rows):
+            chunk = q_smem if rows == q_smem.shape[0] else q_smem.at[pl.ds(start, rows)]
+            at = first + start
+            tile = family.tile_of(chunk, home.layout)
 
+            def loader(ref, kind: Kind, at=at, tile=tile) -> Callable[[], jax.Array]:
+                # Its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
+                if kind is Kind.HEAD:
+                    return lambda: ref[head]
+                if kind is Kind.WIDTH:
+                    return lambda: algebra.across(
+                        family.columns_of(ref.at[head if ref.shape[0] > 1 else 0], home.column), tile)
+                if kind is Kind.OUTPUT:
+                    kept_row, kept_head = (row if ref.shape[0] > 1 else 0), (head if ref.shape[2] > 1 else 0)
+                    return lambda: family.tile_of(ref.at[kept_row, pl.ds(at, rows), kept_head], home.layout)
+                shared_row, shared_head = shared_place(ref.shape, row, head)
+                return lambda: algebra.expand(
+                    family.rows_of(ref.at[shared_row, shared_head, pl.ds(at, rows)], home.row), tile)
 
-def _chunks_prologued(family: mosaic.Family, program, read, hooks: Hooks, refs: tuple, place: tuple, first,
-                      q_smem, rows: int, home, power: float) -> None:
-    row, head = place
-    for start in range(0, q_smem.shape[0], rows):
-        chunk = q_smem if rows == q_smem.shape[0] else q_smem.at[pl.ds(start, rows)]
-        at = first + start
-        tile = family.tile_of(chunk, home.layout)
-
-        def loader(ref, kind: Kind, at=at, tile=tile) -> Callable[[], jax.Array]:
-            # Its load, a width's and a query's broadcast in the tile's layout (`algebra.across`).
-            if kind is Kind.HEAD:
-                return lambda: ref[head]
-            if kind is Kind.WIDTH:
-                return lambda: algebra.across(
-                    family.columns_of(ref.at[head if ref.shape[0] > 1 else 0], home.column), tile)
-            if kind is Kind.OUTPUT:
-                return lambda: family.tile_of(
-                    ref.at[row if ref.shape[0] > 1 else 0, pl.ds(at, rows), head if ref.shape[2] > 1 else 0],
-                    home.layout)
-            shared_row, shared_head = shared_place(ref.shape, row, head)
-            return lambda: algebra.expand(
-                family.rows_of(ref.at[shared_row, shared_head, pl.ds(at, rows)], home.row), tile)
-
-        loads = [loader(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
-        positions = ((at + jnp.arange(rows, dtype=jnp.int32))[:, None] if read[1]
-                     else jnp.zeros((rows, 1), jnp.int32))
-        taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
-        taken = taken.astype(q_smem.dtype)
-        family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), chunk)
+            loads = [loader(ref, kind_of(value)) for ref, value in zip(refs, hooks.query.sides, strict=True)]
+            positions = ((at + jnp.arange(rows, dtype=jnp.int32))[:, None] if read[1]
+                         else jnp.zeros((rows, 1), jnp.int32))
+            taken = on_first_read(program.jaxpr, program.consts, (tile, positions), loads)[0]
+            taken = taken.astype(q_smem.dtype)
+            family.staged(taken if power == 1.0 else taken * jnp.asarray(power, q_smem.dtype), chunk)
 
 
 def _consumer(program: _Program, spec: algebra.Forward, consumer, q_view, stored: Callable,

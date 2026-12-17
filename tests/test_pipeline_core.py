@@ -419,7 +419,7 @@ def test_block_shuffle_is_a_complete_bounded_physical_order_and_resumes():
     start = 0
     original_ends = np.cumsum(stored.physical)
     for end in blocks.ends:
-        selected = {int(np.searchsorted(original_ends, blocked.index(index), side="right"))
+        selected = {int(np.searchsorted(original_ends, blocked.placed(index), side="right"))
                     for index in range(start, int(end))}
         assert len(selected) <= 2
         start = int(end)

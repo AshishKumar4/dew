@@ -64,16 +64,14 @@ from dew.batch import (
     POSITIONS_FIELD,
     VALIDITY_FIELD,
     Variables,
-    laid_coordinates,
     thaw,
-    token_positions,
-    token_validity,
     under_roots,
 )
 from dew.diffusion.block import BlockProcess, CanvasGeneration, refuse_non_denoiser
 from dew.diffusion.discrete import MDLM_STEPS, Confident, DiscreteProcess, Unmask, refuse_causal
 from dew.interop.sources import SourceReference
 from dew.interop.weights import Storage, decoding_storage
+from dew.layout import laid_coordinates, token_positions, token_validity
 from dew.nn.backbones.layer_names import scanned_store
 from dew.nn.host_memory import on_host
 from dew.nn.inputs import Media, ModelInputs, default_placement, mesh_of, pad_token_rows, request_key

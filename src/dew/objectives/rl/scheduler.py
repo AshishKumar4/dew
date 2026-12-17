@@ -597,18 +597,17 @@ class Scorer(Protocol):
 def reads_reference[L, E](objective: Scorer | Objective[L, E]) -> bool:
     """Whether a rollout for `objective` reads its reference, the frozen tree a run's `TrainState.ema`
     holds: a reward that pays its reward-side reference penalty where it states one
-    (`GRPOObjective.reward_kl`). The one rule a collection's rows (`_trained_by`, `penalized`) and a
+    (`GRPOObjective.reward_kl`). The one rule a call's reward (`RolloutScheduler`, `_penalized`) and a
     rollout's copy of the run's weights onto its devices (`dew.training.rollout.on_devices`) read."""
     return isinstance(objective, GRPOObjective) and objective.reward_kl > 0
 
 
-def _trained_by(objective: Scorer) -> tuple[bool, bool]:
-    """What a collection's rows owe the objective they train, one policy every factory reads: rescored at
-    the step's weights where a GRPO objective's ratio reads its policy at another `sampling_temperature`
-    than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights give a ratio of 1; and
-    a reward that pays its reward-side reference penalty (`reads_reference`, `penalized`)."""
-    grpo = isinstance(objective, GRPOObjective)
-    return grpo and objective.sampling_temperature != 1.0, reads_reference(objective)
+def _rescores(objective: Scorer) -> bool:
+    """Whether a collection's rows are rescored for the objective they train, one policy every factory
+    reads: at the step's weights where a GRPO objective's ratio reads its policy at another
+    `sampling_temperature` than the proximal likelihoods' 1 (`Synchronous.rescores`), so unchanged weights
+    give a ratio of 1."""
+    return isinstance(objective, GRPOObjective) and objective.sampling_temperature != 1.0
 
 
 class RolloutScheduler:
@@ -631,10 +630,10 @@ class RolloutScheduler:
       (`sessions.overlong_penalty`). `generation_batches` is the most data
       batches a call admits groups from, its step's and those it draws
       further (`further`, the trainer's read of its stream).
-    - `penalized` says each call's reward pays the step's objective's reward-side
-      reference penalty (`GRPOObjective.reward_kl`) before the estimator compares
-      returns: the packed rows are scored under its reference, the state's frozen
-      starting policy, and priced by `sessions.SampledCalls`.
+    - Each call's reward pays the step's objective's reward-side reference penalty
+      where it states one (`GRPOObjective.reward_kl`, `reads_reference`) before the
+      estimator compares returns: the packed rows are scored under its reference,
+      the state's frozen starting policy, and priced by `sessions.SampledCalls`.
     - `scorer` is the objective that trains on the packed rows: where its model computes a shared prefix
       as each chain's own, as each call packs them (`shares_prefixes(train=True)`), the prompt a group's
       chains begin with is packed once (`pack`'s `share`); None packs each chain whole. `sampled`,
@@ -656,8 +655,8 @@ class RolloutScheduler:
                  admit: int | None = None, estimator: str = "group", truncation: str = "mask",
                  credit: str = "session", support_capacity: int | None = None,
                  log: Callable[[SchedulerRecord], None] | None = None, varied: bool = False,
-                 overlong: tuple[int, int] | None = None, penalized: bool = False,
-                 generation_batches: int = 1, scorer: Scorer | None = None):
+                 overlong: tuple[int, int] | None = None, generation_batches: int = 1,
+                 scorer: Scorer | None = None):
         for name, value, least in (("groups", groups, 2), ("oversample", oversample, 0),
                                    ("generation_batches", generation_batches, 1)):
             if type(value) is not int or value < least:
@@ -675,7 +674,6 @@ class RolloutScheduler:
         if overlong is not None and not (len(overlong) == 2 and 0 < overlong[1] <= overlong[0]):
             raise ValueError("overlong is (L_max, L_cache), a positive cache within the budget")
         self.overlong = overlong
-        self.penalized = penalized
         self.generation_batches = generation_batches
         if (isinstance(acquisition, Synchronous) and isinstance(acquisition.collector, EpisodeCollector)
                 and scorer is None):
@@ -726,11 +724,10 @@ class RolloutScheduler:
         collection's are, so its unchanged weights give a ratio of 1."""
         collector = PolicyCollector(objective, reward, decode, max_new_tokens,
                                     Sampling() if sampling is None else sampling)
-        rescores, penalized = _trained_by(objective)
-        return cls(Synchronous(collector, rescores=rescores),
+        return cls(Synchronous(collector, rescores=_rescores(objective)),
                    tasks=prompt_tasks, groups=groups, estimator=estimator, truncation=truncation, log=log,
-                   varied=varied, overlong=overlong, admit=admit, penalized=penalized,
-                   generation_batches=generation_batches, scorer=objective)
+                   varied=varied, overlong=overlong, admit=admit, generation_batches=generation_batches,
+                   scorer=objective)
 
     @classmethod
     def served(cls, objective: GRPOObjective, reward: Reward, *, tasks: int, slots: int,
@@ -775,8 +772,7 @@ class RolloutScheduler:
                                    max_lag=max_lag, sync_every=sync_every)
         scheduler = cls(acquisition, tasks=prompt_tasks, groups=groups, estimator=estimator,
                         truncation=truncation, log=log, varied=varied, overlong=overlong, admit=admit,
-                        penalized=_trained_by(objective)[1], generation_batches=generation_batches,
-                        scorer=objective)
+                        generation_batches=generation_batches, scorer=objective)
         # The source and the server it built end with it: the reward pool, then the engine.
         scheduler._owned = (source.close, server.close)
         return scheduler
@@ -816,9 +812,8 @@ class RolloutScheduler:
         cache = PagedKV(layout=layout) if layout is not None and layout.page_size is not None else None
         collector = EpisodeCollector(policy, environment, verifier, max_prompt_tokens, max_new_tokens,
                                      max_turns, sampling, record, journal, cache=cache)
-        rescores, penalized = _trained_by(objective)
-        return cls(Synchronous(collector, rescores=rescores), groups=groups, credit=credit, log=log,
-                   penalized=penalized, scorer=objective)
+        return cls(Synchronous(collector, rescores=_rescores(objective)), groups=groups, credit=credit,
+                   log=log, scorer=objective)
 
     @property
     def share(self) -> bool:
@@ -1028,12 +1023,12 @@ class RolloutScheduler:
                              "its stream (further=), and this call was handed none")
         self._own_policy(objective)
         grpo = objective if isinstance(objective, GRPOObjective) else None
-        if (self.acquisition.rescores or self.penalized) and grpo is None:
-            raise TypeError("the call rescores its rows or pays a reward-side penalty, a GRPO objective's, "
-                            f"and the step trains a {type(objective).__name__}")
-        if self.penalized and not (grpo is not None and grpo.reward_kl > 0):
-            raise ValueError("the rewards pay the step's objective's reward-side penalty (penalized), and "
-                             "its reward_kl is 0")
+        if self.acquisition.rescores and grpo is None:
+            raise TypeError("the call rescores its rows, a GRPO objective's, and the step trains a "
+                            f"{type(objective).__name__}")
+        # The reward pays the step's objective's reference penalty where it states one: the rule the trainer
+        # reads to copy the reference onto the devices the call samples on (`reads_reference`).
+        penalized = reads_reference(objective)
         mesh = mesh_of(state.variables)
         partition = DataPartition() if mesh is None else DataPartition.of(mesh)
         snapshot = Snapshot(state.variables, int(state.step), int(state.updates), key, self._branch,
@@ -1047,7 +1042,7 @@ class RolloutScheduler:
         mine = rollouts if sampling else []
         # Rewards that pay the reference penalty are known once the packed rows are scored (`_penalized`).
         whitening = (self._whitening(mesh, mine, None)
-                     if self.estimator == "global" and not self.penalized else None)
+                     if self.estimator == "global" and not penalized else None)
         # A share's packing that fails (a support past its capacity) fails every process, not one.
         packed = _within(mesh, "rollout packing",
                          lambda: self._packed(entries[0], rollouts, whitening=whitening) if sampling else {})
@@ -1056,7 +1051,7 @@ class RolloutScheduler:
         if self.acquisition.rescores and grpo is not None:
             # At the updates the step's loss reads its policy at (`Objective.progress`).
             packed[OLD_LOG_PROBS_KEY] = scored_rows(grpo, state.variables, packed, Progress(state.updates))
-        if self.penalized and grpo is not None:
+        if penalized and grpo is not None:
             packed = self._penalized(state, mesh, mine if sampling else None, packed, grpo)
         if sampling:
             updates = snapshot.updates

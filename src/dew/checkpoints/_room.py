@@ -203,6 +203,8 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
     `Checkpoints._writing`, which the save counts as it writes them), the attempt then forgotten and its
     partial write cleared; any other failure raised."""
     failed, stored = None, True
+    # This attempt meets the save's failures, a pinned-host save's landing in place among them (`save`).
+    checkpoints._attempting = step
     try:
         write()
     except Exception as failure:
@@ -215,6 +217,8 @@ def attempted(checkpoints: Checkpoints, step: int, write: Callable[[], None], *,
                 checkpoints._open().wait_until_finished()
             except Exception as failure:
                 failed = failure
+    finally:
+        checkpoints._attempting = None
     lacking = agreed_short(checkpoints, failed, checkpoints._writing if stored else 0)
     if lacking is not None:
         checkpoints._unlanded = None

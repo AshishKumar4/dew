@@ -68,7 +68,8 @@ def test_a_prompt_laid_out_by_its_coordinates_generates_as_its_fields_do(rng):
     given positions generates, token for token, what the same prompt as a
     validity and a positions field does, its response's positions read from and
     written to its `Coordinates` (audit AT-04)."""
-    from dew.batch import COORDINATES_FIELD, coordinates
+    from dew.batch import COORDINATES_FIELD
+    from dew.layout import coordinates
     from dew.nn.inputs import ModelInputs
 
     model = transformer(causal=False)

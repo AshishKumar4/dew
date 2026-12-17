@@ -53,7 +53,7 @@ from jax.extend.core import Literal, primitives
 
 from dew import _records
 from dew._records import JSON, scoped
-from dew.batch import COORDINATES_FIELD, Coordinates, Variables, real_slots, token_coordinates
+from dew.batch import COORDINATES_FIELD, Variables
 from dew.distributed.placement import Layout
 from dew.interop import sources, verify
 from dew.interop.decoder_parts import context_lengths
@@ -71,6 +71,7 @@ from dew.interop.sequence_causality import (
 from dew.interop.streaming import SourceLeaf
 from dew.interop.torchax_kernels import kernel_parts
 from dew.interop.weights import AUTO, checkpoint_dtype
+from dew.layout import Coordinates, real_slots, token_coordinates
 from dew.mesh import LogicalAxes
 from dew.nn.attention import AttentionImpl, chosen_attention
 from dew.nn.backbones.decoder_stack import Loop

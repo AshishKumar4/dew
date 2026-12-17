@@ -16,10 +16,11 @@ import kernel_compile as kc
 import numpy as np
 import pytest
 from generation_support import COMPILES_ON_CPU
+from jax.core import ShapedArray
 from process_support import fresh
 
 from dew.nn.kernels import gemm, generation
-from dew.nn.kernels.templates import lowering_workers, report
+from dew.nn.kernels.templates import kept_lowerings, lowering_workers, report
 
 
 def _certified_aside(rows: int, *, portable: bool = False, assumed: bool = True) -> collections.Counter:
@@ -345,3 +346,20 @@ def test_dews_kernels_import_where_the_system_states_no_resource_module():
                "import dew.nn.dense, dew.nn.projections, dew.nn.kernels.templates.lowering_workers")
     ran = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, check=False)
     assert ran.returncode == 0, ran.stderr[-2000:]
+
+
+def test_an_operands_type_keys_a_lowering_alike_on_any_mesh_around_its_launch():
+    """A lowering's operand types key it (`kept_lowerings.lowering_key`) by shape, dtype and the device
+    their abstract mesh holds, never the names of the mesh around the launch: a worker lowering a launch on a
+    mesh of its own (`('launch',)`) and its program on the run's (`('fsdp', 'tensor')`) key it alike, another
+    GPU's apart (row 17284: every grouped GEMM and split decode attention keyed apart in its operand types,
+    lowered again on the tracing thread)."""
+    def typed(axes: tuple[str, ...], chip: str):
+        held = generation.gpu_mesh(jax.sharding.AbstractMesh((1,) * len(axes), axes), chip)
+        aval = ShapedArray((64, 128), jnp.bfloat16,
+                           sharding=jax.sharding.NamedSharding(held, jax.sharding.PartitionSpec()))
+        return kept_lowerings._typed(aval)
+
+    run = typed(("fsdp", "tensor"), "sm90")
+    assert typed(("launch",), "sm90") == run != typed(("launch",), "sm100")
+

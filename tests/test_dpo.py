@@ -100,7 +100,7 @@ def test_packed_pairs_train_as_each_pair_a_row(share):
     (`pair_numbers`)."""
     from model_support import float64_twin
 
-    from dew.batch import coordinates
+    from dew.layout import coordinates
     from dew.nn.backbones.causal_transformer import CausalTransformer
     from dew.objectives.lm.objective import LMObjective
     from dew.rl.surrogate import preference_logsigmoid_terms

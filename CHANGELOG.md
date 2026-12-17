@@ -7,6 +7,11 @@ tools/changelog_releases.json, and a new entry goes under `## Unreleased`.
 
 ## Unreleased
 
+- How a batch's token fields lay out its rows moves from `dew.batch` to `dew.layout`: `Coordinates`,
+  `coordinates`, `Forks`, `SegmentBound`, the document spans, starts and ranks, the prefix scans and
+  blocks, the token-field readers (`token_layout`, `laid_coordinates`, `real_slots`, ...) and
+  `scored_targets`. `dew.batch` keeps the batch contract, its types, its fields' names and the variables
+  tree's paths, and imports nothing of Dew's.
 - Dew's JAX build is 0.12.2.post17 across `jax`, `jaxlib` (Linux x86_64 and aarch64, macOS arm64,
   and Windows x86_64), and the Linux CUDA 12 and CUDA 13 plugins and PJRT plugins, built on
   upstream JAX of 2026-12-09 and its XLA. It keeps Pallas's Triton backend, which upstream removed

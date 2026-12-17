@@ -45,15 +45,12 @@ import jax.numpy as jnp
 from flax import linen as nn
 from flax.core import unfreeze
 
-from dew.batch import (
-    BLOCKS_FIELD,
-    COORDINATES_FIELD,
-    Variables,
+from dew.batch import BLOCKS_FIELD, COORDINATES_FIELD, Variables, thaw
+from dew.layout import (
     document_ranks,
     document_starts,
     prefix_sum,
     real_slots,
-    thaw,
     token_coordinates,
     token_layout,
 )

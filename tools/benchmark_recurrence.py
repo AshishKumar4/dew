@@ -7,7 +7,7 @@ Arms, each on the same operands:
 - `template`: `recurrence_chunk.chunk`, its route as the GPU's row picks it (the short conv's is `hand`'s,
   `linear.causal_conv1d`, the template's conv; log-linear attention's `log_linear.log_linear_attention`);
 - `mosaic`: the same call with the recurrence template named (`generation.chosen`), on the cells whose route
-  takes a port (`recurrence_chunk.PORT_CELLS`) as on the rest;
+  takes another kernel (a measured cell, `recurrence_selective.PORTABLE_CELLS`) as on the rest;
 - `hand`: the kernel the template replaces, called directly: the delta rule's port (`fla_rule`,
   `fla_gdn` or `fla_kda`), mamba_ssm's port (`mamba_ssd.ssd_scan`, a refusal where it does not take
   the shape), the short conv's kernel (`linear.causal_conv1d`);
@@ -295,7 +295,7 @@ def jax_parts(shape: Shape, host: bool = False) -> tuple[dict, dict, tuple, obje
                 return template(*args)
 
         def mosaic(*args):
-            # The template named, on the cells its route gives a port (`recurrence_chunk.PORT_CELLS`).
+            # The template named, on the cells its route gives another kernel.
             with generation.chosen(gated_delta_rule='mosaic_gpu', ssd='mosaic_gpu',
                                    selective_scan='mosaic_gpu'):
                 return template(*args)

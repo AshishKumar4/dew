@@ -19,7 +19,7 @@ from flax import linen as nn
 from flax.typing import Dtype, PrecisionLike, VariableDict
 
 from dew._model_types import LAYER_SCALAR_COLLECTIONS
-from dew.batch import Coordinates, token_coordinates
+from dew.layout import Coordinates, token_coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.mlp import GatedMLP
 from dew.nn.multimodal import VisionConditioner

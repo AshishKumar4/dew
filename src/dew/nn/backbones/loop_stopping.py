@@ -27,7 +27,7 @@ from flax.linen.transforms import lift_direct_transform
 from flax.traverse_util import flatten_dict
 from jax.sharding import NamedSharding
 
-from dew.batch import Coordinates
+from dew.layout import Coordinates
 
 from ..nested import nested
 from ..pass_rules import MemoryBank
@@ -357,7 +357,7 @@ def _token_aligned(tree, batch: int, length: int) -> bool:
 
 
 def _coordinates(node) -> bool:
-    """Whether `node` is a call's token coordinates (`dew.batch.Coordinates`), whose arrays are its rows'
+    """Whether `node` is a call's token coordinates (`dew.layout.Coordinates`), whose arrays are its rows'
     own (its tokens' fields `[B, S]`, its documents' `firsts` and forks' parents `[B, D]`, each numbered
     within its row) but for positions every row shares (`[S]`, `Coordinates.places`): `compacted` gathers
     them by row (`_coordinates_of_rows`)."""
@@ -523,12 +523,13 @@ def _recounted(tree: dict, counts: dict):
 def _shaped_like(value, shape):
     """`value` (a branch's collections) in `shape`'s tree (the pass's, `jax.eval_shape`'s): each entry
     `value` holds at a place of `shape` kept, each it lacks zeros of its shape; each container rebuilt as
-    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree."""
+    `shape`'s own type (a `FrozenDict`, a `dict`, a tuple of sows), so the branches' trees agree. A sown
+    value that is a structure of its own (a walk's `MemoryBank`) is an entry whole."""
     rebuilt: Callable[..., object] = type(shape)
     if isinstance(shape, Mapping):
         held = value if isinstance(value, Mapping) else {}
         return rebuilt({key: _shaped_like(held.get(key), each) for key, each in shape.items()})
-    if isinstance(shape, (tuple, list)):
+    if type(shape) in (tuple, list):
         held = value if isinstance(value, (tuple, list)) else ()
         return rebuilt([_shaped_like(held[index] if index < len(held) else None, each)
                         for index, each in enumerate(shape)])

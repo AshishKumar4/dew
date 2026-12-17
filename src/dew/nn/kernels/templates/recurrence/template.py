@@ -489,7 +489,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
     the forward's tiles. Its operands are the rule's: queries and keys `[B, T, H, Dk]`, values
     `[B, T, HV, Dv]`, the log decay a head's `[B, T, HV]` or a key dimension's `[B, T, HV, Dk]`, the write
     gate `[B, T, HV]`, each row's initial memory and packed documents' first tokens, and their rows'
-    documents' first slots as the batch built them (`firsts`, `dew.batch.Coordinates.firsts`); a forked
+    documents' first slots as the batch built them (`firsts`, `dew.layout.Coordinates.firsts`); a forked
     call's documents (`forked`, `chunked_launch.Forked`), its initial memories its table's given ones."""
 
     name: ClassVar[str] = "mosaic_gpu"
@@ -787,8 +787,18 @@ class Mosaic(base.Template[mainloop.Tiles]):
           they run the states launch in one wave and the training call's do not; past one wave either way
           the training call's at its own states ring (`_ringed`); at a longer chunk of its own where its
           launches there price less (`_chunked`);
-        - issuers: each launch taking its bundle from its tiles (`mainloop.issuing`) on the device's other
-          issuer where its launch prices less there (`_issued`).
+        - issuers: the walks' (`Issuers.walks`) a candidate's each, every rule above taking its launches on
+          it from the first tiles it plans (`_fitting`), the call's bundle's and each of the device's other
+          issuers' whose operands' parts match (`_issuers`); each product on the candidate whose launches for
+          it price least (`priced_seconds`, as chunks are chosen): the training call's of those whose fast
+          backward holds, the forward alone's (`Tiles.forward`) of every candidate's at the training call's
+          chunk or past it (a forked call's at it, `_derived_on`); then each other launch on the other issuer
+          where it prices less there (`_issued`). A walk's ring and roles are its issuer's: staged on
+          tcgen05's plan (256
+          threads, 119,948 bytes two deep, one program a multiprocessor) and run on mma.sync (128 threads,
+          114,816 bytes, two), a B200's packed 32k-token Qwen3-Next layer trained 2.2-2.9% slower over 1, 8
+          and 64 documents than on mma.sync's own derivation, one role two deep, Kimi delta attention 1.2-1.8%
+          over 1 and 8 (REC-walkers-ab2-b200).
         None where no block is legal: the launch refuses the call.
 
         A compile that refused the joined tiles (`_refusals`: kernels of the launch spilled) refuses
@@ -798,6 +808,42 @@ class Mosaic(base.Template[mainloop.Tiles]):
         family = bundle(target, _dtype(ba))
         if family is None:
             return None
+        quoted: dict[tuple[mainloop.Tiles, bool], float] = {}
+        candidates = [found for walks in (None, *self._issuers(ba, target))
+                      if (found := self._derived_on(ba, target, mainloop.Issuers(walks=walks), quoted))]
+        if len(candidates) < 2:
+            return self._issued(ba, candidates[0], target) if candidates else None
+
+        def priced(tiles: mainloop.Tiles, *, training: bool) -> float:
+            return self._priced(ba, tiles, target, training=training, quoted=quoted)
+
+        # Each product on its own candidate: the training call on the least priced whose fast backward holds,
+        # as each candidate's chunks are held (`_derived_on`), and the forward alone on the least priced of
+        # every candidate's (`Tiles.product`), its chunk the training call's or past it, a forked call's the
+        # training call's, whose table lays its documents at it. Training on one candidate's walks priced a
+        # B200's packed 32k-token Nemotron-H 4B layer 7.68 ms on mma.sync against 8.22 on tcgen05, its
+        # forward alone 2.51 against 1.54.
+        held = [tiles for tiles in candidates if _trains_form(ba) and self._backward_holds(ba, tiles, target)]
+        if not held:
+            return self._issued(ba, min(candidates, key=lambda tiles: priced(tiles, training=False)), target)
+        trained = min(held, key=lambda tiles: priced(tiles, training=True))
+        forked = ba.arguments.get("forked") is not None
+        alone = [tiles.product(training=False) for tiles in candidates]
+        forward = min((tiles for tiles in alone if tiles.chunk == trained.chunk
+                       or (tiles.chunk > trained.chunk and not forked)),
+                      key=lambda tiles: priced(tiles, training=False))
+        if forward == trained.product(training=False):
+            return self._issued(ba, trained, target)
+        joined = self._settled(ba, dataclasses.replace(trained, forward=forward), target)
+        # A compile that refused a kernel of the joined tiles keeps the training call's own forward alone.
+        return self._issued(ba, trained if _refused_kernels(self, ba, joined, target) else joined, target)
+
+    def _derived_on(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, issuers: mainloop.Issuers,
+                    quoted: dict[tuple[mainloop.Tiles, bool], float]) -> mainloop.Tiles | None:
+        """`derived`'s rules with the walks on `issuers` (`Issuers.walks`, the call's bundle where None): its
+        tiles at the chunk whose launches price least, before the other launches' issuers (`_issued`)."""
+        family = bundle(target, _dtype(ba))
+        assert family is not None
         # The role's rows where the device states no multiprocessors to price launches at (an interpreter's
         # with no device assumed, its programs run one after another).
         longest = longest_chunk(ba, family) if target.multiprocessors is not None else family.role_rows
@@ -809,10 +855,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # a longer chunk staging more. Priced as the call runs: its training call where the fast backward
         # takes its form, else its forward alone, whose gradient another kernel trains (`trains`: an fp16
         # SSD's, the port's) or which runs none (a gated norm in its output launch).
-        held, quoted, chunk, shortest = [], {}, family.role_rows, None
+        held, chunk, shortest = [], family.role_rows, None
         # A longer forward can serve several training chunks. Each product asks the same resource
         # question at each length until a compiler refusal changes its set of available tiles.
-        derive = functools.cache(functools.partial(self._derive, ba, target))
+        derive = functools.cache(functools.partial(self._derive, ba, target, issuers=issuers))
         refused = report.refusals_at(self, ba, target)
 
         @functools.cache
@@ -821,7 +867,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             # Only a failure to fit even the shallowest ring bounds what a longer chunk can stage.
             if not refused:
                 return derive(size, training=training, refused=frozenset()) is None
-            return not any(next(self._fitting(ba, block, target, size, training=training), None)
+            return not any(next(self._fitting(ba, block, target, size, training=training, issuers=issuers),
+                                None)
                            for block in self._blocks(ba, family, training=training))
 
         while chunk <= longest:
@@ -833,12 +880,9 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 break
             chunk *= 2
         if len(held) < 2:
-            chosen = held[0] if held else shortest
-        else:
-            training = _trains_form(ba)
-            chosen = min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training,
-                                                                quoted=quoted))
-        return None if chosen is None else self._issued(ba, chosen, target)
+            return held[0] if held else shortest
+        training = _trains_form(ba)
+        return min(held, key=lambda tiles: self._priced(ba, tiles, target, training=training, quoted=quoted))
 
     def _chunked(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, alone_chunk: int,
                  quoted: dict[tuple[mainloop.Tiles, bool], float], derive, exhausted
@@ -910,11 +954,25 @@ class Mosaic(base.Template[mainloop.Tiles]):
             for tiles_refused, tiles in ran:
                 tiles_refused.add(tiles)
 
+    def _issuers(self, ba: tokamax.BoundArguments, target: targets.GpuTarget) -> tuple[str, ...]:
+        """The device's issuers past the call's bundle's (`bundles.groups`) a launch of the call may take
+        instead (`_issued`, `derived`'s walks): each group's first bundle copying operands as the call's does
+        and in the same parts under either forms; none where the device states no multiprocessors to price
+        launches at."""
+        family, dtype = bundle(target, _dtype(ba)), _dtype(ba)
+        if family is None or target.multiprocessors is None:
+            return ()
+        groups = bundles.groups(target.generation, mainloop.bundle_dtype(dtype), scoped=True)[1:]
+        return tuple(group[0].name for group in groups
+                     if group[0].copies_in_pieces == family.copies_in_pieces
+                     and all(mainloop._parts(dtype, group[0], fast) == mainloop._parts(dtype, family, fast)
+                             for fast in (False, True)))
+
     def _issued(self, ba: tokamax.BoundArguments, tiles: mainloop.Tiles, target: targets.GpuTarget
                 ) -> mainloop.Tiles:
-        """`tiles` with each launch taking its bundle from its tiles (`mainloop.issuing`: every launch, the
-        states and reverse walks among them) on the device's other issuers' first bundle (`bundles.groups`)
-        where its launch prices less there (`launch_prices`), each product's at its own tiles
+        """`tiles` with each launch but the walks (theirs their candidate's, `derived`) taking its bundle from
+        its tiles (`mainloop.issuing`) on the device's other issuers' first bundle (`_issuers`) where its
+        launch prices less there (`launch_prices`), each product's at its own tiles
         (`Tiles.product`): where the operands' parts are the same on both (an fp32 call's TF32 on mma.sync one
         part, two or three on a warpgroup MMA), the product holds the call's resources at its own tiles and
         at the trial (a training call's backward among them), the product's whole price falls (a launch's
@@ -925,14 +983,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         mma.sync, and its solve 241 against 158 (REC-states-ab3-h100-e81d55e9); on a B200 its reverse walk
         751 on tcgen05, 469 on mma.sync, and its states walk 396 against 270
         (REC-states-ab3-b200-162e05ab)."""
-        family, dtype = bundle(target, _dtype(ba)), _dtype(ba)
-        if family is None or target.multiprocessors is None:
-            return tiles
-        others = [group[0] for group in bundles.groups(target.generation, mainloop.bundle_dtype(dtype),
-                                                       scoped=True)[1:]
-                  if group[0].copies_in_pieces == family.copies_in_pieces
-                  and all(mainloop._parts(dtype, group[0], fast) == mainloop._parts(dtype, family, fast)
-                          for fast in (False, True))]
+        others = self._issuers(ba, target)
         if not others:
             return tiles
 
@@ -951,10 +1002,11 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 continue
             cheaper: dict[str, tuple[float, str]] = {}
             for other in others:
-                trial = _issuing(tiles, mainloop.Issuers(every=other.name), training=training)
+                # Its walks on the issuer their candidate staged them on (`Issuers.walks`, `derived`).
+                trial = _issuing(tiles, mainloop.Issuers(every=other), training=training)
                 for name, seconds in (prices(trial, training) or {}).items():
                     if seconds < min(own.get(name, 0.0), cheaper.get(name, (math.inf,))[0]):
-                        cheaper[name] = seconds, other.name
+                        cheaper[name] = seconds, other
             if not cheaper:
                 continue
             chosen = _issuing(joined, mainloop.Issuers(tuple(sorted(
@@ -975,7 +1027,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         held four, two waves, 138 us (REC-states-ab3-h100-e81d55e9); on a B200 its 576 one a multiprocessor,
         four waves, where three stages hold two, two waves."""
         staged = self._staged(ba, trained.block_v, target, trained.chunk, walkers=trained.walkers,
-                              wide=trained.block_o or trained.block_v, refused=refused)
+                              wide=trained.block_o or trained.block_v, refused=refused,
+                              issuers=trained.issuers)
         if staged is None or staged.stages == trained.stages:
             return trained
         ringed = dataclasses.replace(trained, stages=staged.stages)
@@ -1173,9 +1226,10 @@ class Mosaic(base.Template[mainloop.Tiles]):
                     launch.consumers), launch.consumers, launch.resident)]
 
     def _derive(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
-                training: bool, refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles | None:
+                training: bool, refused: Set[mainloop.Tiles] = frozenset(),
+                issuers: mainloop.Issuers | None = None) -> mainloop.Tiles | None:
         """`derived`'s rules at `chunk`, the fast backward's with them where `training`, past the tiles a
-        compile `refused` (`_staged`)."""
+        compile `refused` (`_staged`), the walks on `issuers`' (`_derived_on`)."""
         family = bundle(target, _dtype(ba))
         if family is None:
             return None
@@ -1185,7 +1239,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # backward holds where it holds at any narrower, then the narrowest still running the states
         # launch in one wave.
         staged = functools.cache(lambda index: self._staged(ba, blocks[index], target, chunk,
-                                                            training=training, refused=refused))
+                                                            training=training, refused=refused,
+                                                            issuers=issuers))
         start = next((index for index in range(len(blocks)) if staged(index) is not None), None)
         if start is None:
             return None
@@ -1233,7 +1288,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         its tiles say (`states._split_keys`): its tiles keep the flag unset, so one plan keys its launches."""
         if not training:
             return tiles
-        family = bundle(target, _dtype(ba))
+        family = self._states(ba, tiles, target, training=training).family
         resident = family is not None and family.warpgroups(1) == 1
         split = dataclasses.replace(tiles, split_keys=True)
         if split in refused or (self._programs(ba, split, target, training=training)
@@ -1269,14 +1324,16 @@ class Mosaic(base.Template[mainloop.Tiles]):
         chains' latency: roles splitting a head's value blocks fill more of the device at once, within the
         registers both the states and the reverse launch need, and read the head's keys once for all."""
         family = bundle(target, _dtype(ba))
-        assert family is not None
+        walking = self._states(ba, tiles, target, training=training).family
+        assert family is not None and walking is not None
         _, columns, _ = _widths(ba, family, training=training)
         blocks = columns // tiles.block_v
-        for walkers in range(min(walk_roles(family), waves), 1, -1):
+        for walkers in range(min(walk_roles(walking), waves), 1, -1):
             if blocks % walkers:
                 continue
             grouped = self._staged(ba, tiles.block_v, target, tiles.chunk, walkers=walkers,
-                                   wide=tiles.block_o or tiles.block_v, training=training, refused=refused)
+                                   wide=tiles.block_o or tiles.block_v, training=training, refused=refused,
+                                   issuers=tiles.issuers)
             if grouped is not None and (not training or self._backward_holds(ba, grouped, target)
                                         == self._backward_holds(ba, tiles, target)):
                 return grouped
@@ -1327,10 +1384,12 @@ class Mosaic(base.Template[mainloop.Tiles]):
         return [block for block in range(columns - columns % unit, 0, -unit) if columns % block == 0]
 
     def _fitting(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int,
-                 *, training: bool, walkers: int = 1, wide: int | None = None
+                 *, training: bool, walkers: int = 1, wide: int | None = None,
+                 issuers: mainloop.Issuers | None = None
                  ) -> Iterator[tuple[mainloop.Tiles, tuple[mainloop.Launch, ...]]]:
-        """Shallow rings fitting the device, before any compilation. Prefer a fused score gradient,
-        then wider output blocks within each schedule. Only these resource limits grow with the chunk."""
+        """Shallow rings fitting the device, before any compilation, their launches on `issuers`. Prefer a
+        fused score gradient, then wider output blocks within each schedule. Only these resource limits grow
+        with the chunk."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         widths = self._blocks(ba, family, training=training) if wide is None else [wide]
@@ -1342,15 +1401,18 @@ class Mosaic(base.Template[mainloop.Tiles]):
             for width in widths:
                 tiles = mainloop.Tiles(block, 1, None if width == block else width, walkers, chunk=chunk,
                                        rate_boundary=boundary, grouped_read=grouped,
-                                       local_scores=local_scores, grouped_terms=terms)
+                                       local_scores=local_scores, grouped_terms=terms,
+                                       issuers=mainloop.Issuers() if issuers is None else issuers)
                 launches = self._product_launches(ba, tiles, target, training=training)
                 if self._product_fits(ba, tiles, target, training=training, launches=launches):
                     yield tiles, launches
 
     def _staged(self, ba: tokamax.BoundArguments, block: int, target: targets.GpuTarget, chunk: int, *,
                 walkers: int = 1, wide: int | None = None, training: bool = False,
-                refused: Set[mainloop.Tiles] = frozenset()) -> mainloop.Tiles | None:
-        """`block`'s tiles at `chunk` and `walkers` walk roles (`Tiles.walkers`) with the output block legal
+                refused: Set[mainloop.Tiles] = frozenset(), issuers: mainloop.Issuers | None = None
+                ) -> mainloop.Tiles | None:
+        """`block`'s tiles at `chunk` and `walkers` walk roles (`Tiles.walkers`), their launches on `issuers`
+        (`derived`'s candidate's walks; the bundle's where None), with the output block legal
         beside it whose output launch hides any latency, the widest where none does (`Tiles.block_o`,
         `_output_hides`; `wide` where given), at the ring of the states launch's steps,
         within the GPU's block (`targets.shared_budget`) over a step's bytes, whose plan hides the most
@@ -1365,7 +1427,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         # width's launches planned once, for its fit, its output's latency and its rings alike.
         shallowest = None
         for tiles, launches in self._fitting(ba, block, target, chunk, training=training, walkers=walkers,
-                                            wide=wide):
+                                            wide=wide, issuers=issuers):
             if shallowest is not None and tiles.local_scores != shallowest[0].local_scores:
                 break
             if tiles in refused or self._refused(ba, tiles, target, training=training):
@@ -1378,7 +1440,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return None
         tiles, launches = shallowest
         states = _states_launch(launches)
-        order = resources.hidden(family, states.consumers)
+        # Ranked as the family the walk issues by hides latency (`Issuers.walks`), the bundle's where none.
+        order = resources.hidden(states.family or family, states.consumers)
         # Use the same plan at every depth here and in the wave count and price.
         rings = [(tiles, launches)]
         for stages in range(2, min(_states_ring_limit(ba, chunk),
@@ -1411,8 +1474,8 @@ class Mosaic(base.Template[mainloop.Tiles]):
         assert family is not None
         blocks = self._blocks(ba, family)
         at = blocks.index(config.block_v)
-        beside = [self._staged(ba, blocks[index], target, config.chunk) for index in (at - 1, at + 1)
-                  if 0 <= index < len(blocks)]
+        beside = [self._staged(ba, blocks[index], target, config.chunk, issuers=config.issuers)
+                  for index in (at - 1, at + 1) if 0 <= index < len(blocks)]
         stages = config.stages - 1 if config.stages > 1 else 2
         if stages <= _states_ring_limit(ba, config.chunk):
             beside.append(dataclasses.replace(config, stages=stages))
@@ -1563,10 +1626,12 @@ def _stated_caps(launches: Sequence[mainloop.Launch], family: mosaic.Family) -> 
 
 def _issuing(tiles: mainloop.Tiles, issuers: mainloop.Issuers, *, training: bool) -> mainloop.Tiles:
     """`tiles` with `issuers` on the product `training` runs at (`Tiles.product`: a forward alone's own tiles
-    where it has them), beside the choices those tiles hold."""
+    where it has them), beside the choices those tiles hold, their walks' issuer theirs where `issuers` names
+    none (`Issuers.walks`)."""
     def chosen(each: mainloop.Tiles) -> mainloop.Tiles:
         held = {**dict(each.issuers.chosen), **dict(issuers.chosen)}
-        return dataclasses.replace(each, issuers=mainloop.Issuers(tuple(sorted(held.items())), issuers.every))
+        return dataclasses.replace(each, issuers=mainloop.Issuers(
+            tuple(sorted(held.items())), issuers.every, issuers.walks or each.issuers.walks))
 
     if training or tiles.forward is None:
         return chosen(tiles)

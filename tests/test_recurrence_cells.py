@@ -1,9 +1,8 @@
-"""The recurrence's routes: a receipt's cells route the device generation and the geometry it timed alone
-(`recurrence_chunk.PORT_CELLS`): every other call, and the same call on a sibling generation of
-the same instruction family, takes the template (docs/design/kernel-templates.md: a declared cell is a
-device generation's, never an instruction family's); and inside a `shard_map` that checks varying axes
-(`recurrence_chunk._varying`) each route takes the call on its own kernel natively, its launches typing
-their results as its operands vary and its operands varying alike before it
+"""The recurrence's routes: a B200's gated delta nets and Kimi delta attention take the template, no receipt
+routing a cell to fla's port; a selective scan's receipt-backed cells route the device generation and the
+geometry they timed alone (`recurrence_selective.PORTABLE_CELLS`); and inside a `shard_map` that checks
+varying axes (`recurrence_chunk._varying`) each route takes the call on its own kernel natively, its launches
+typing their results as its operands vary and its operands varying alike before it
 (`recurrence_chunk._per_product`), the replicated parameters' gradients summed over the map by their
 varying casts' transposes; interpreted, a named kernel refuses it."""
 
@@ -40,8 +39,8 @@ def _measured_routes(choice, generation_name: str, run, *shapes, mesh=None) -> l
             for route in found if route.choice == choice]
 
 
-PORTED, TEMPLATE = {('fla', True)}, {('mosaic_gpu', False)}
-"""A call's routes where its receipt's cell runs it on the port (measured), and where the template does."""
+TEMPLATE = {('mosaic_gpu', False)}
+"""A call's routes where the template runs it, no receipt overriding its kernels' order."""
 
 
 def _delta_rule(product: str):
@@ -55,45 +54,34 @@ def _delta_rule(product: str):
         lambda *operands: forward(*operands).astype(jnp.float32).sum(), argnums=(0, 1, 2))
 
 
-@pytest.mark.parametrize(('device', 'rows', 'tokens', 'product', 'packed', 'mesh', 'routes'), [
-    ('sm100', 1, 4096, 'forward', False, None, PORTED),
-    ('sm100', 1, 4096, 'training', False, None, PORTED | TEMPLATE),
-    ('sm100', 2, 4096, 'forward', False, None, TEMPLATE),
-    ('sm100', 1, 8192, 'forward', False, None, TEMPLATE),
-    ('sm100', 1, 4096, 'forward', True, None, TEMPLATE),
-    ('sm100', 2, 4096, 'forward', False, ('data', 2), PORTED),
-    ('sm100', 1, 4096, 'forward', False, ('tensor', 2), TEMPLATE),
-    ('sm103', 1, 4096, 'forward', False, None, TEMPLATE)],
-    ids=['timed forward', 'timed training', 'two rows', 'longer', 'packed', 'two rows split', 'heads split',
-         'timed forward on a B300'])
-def test_a_b200s_port_cell_overrides_only_the_extent_its_receipt_timed(device, rows, tokens, product, packed,
-                                                                     mesh, routes):
-    """A bf16 gated delta net of Qwen3.5-27B's heads (16 key heads, 48 value heads, 128 wide) on a B200,
-    whose forward a receipt timed on fla's port at one unpacked row of 4096 tokens, its training the
-    template's (the port's ran past a B200's tensor memory) (`recurrence_chunk.PORT_CELLS`, `TIMED`): the
-    delta rule's selector runs the port by that receipt where
-    each launch's shard computes that (two rows split over two devices among them), and for more rows,
-    other tokens, packed documents or heads split apart no receipt overrides its kernels' order, where
-    every length, batch and split at those heads took the port (row 8991): the template's, as a B300's
-    (sm103, the same family's) at the timed shape: a declared cell is a device generation's."""
+@pytest.mark.parametrize(('device', 'values', 'rows', 'product', 'mesh'), [
+    ('sm100', 48, 1, 'forward', None),
+    ('sm100', 48, 1, 'training', None),
+    ('sm100', 32, 1, 'forward', None),
+    ('sm100', 48, 2, 'forward', ('data', 2)),
+    ('sm103', 48, 1, 'forward', None)],
+    ids=['27b forward', '27b training', 'qwen3-next forward', 'two rows split', 'on a B300'])
+def test_a_blackwells_gated_delta_nets_take_the_template(device, values, rows, product, mesh):
+    """A bf16 gated delta net of Qwen3.5-27B's heads (16 key heads, 48 value heads, 128 wide) or Qwen3-Next's
+    (32 value heads), one unpacked row of 4096 tokens a launch's shard, on a B200 or a B300: the template, its
+    forward and training alike, no declared cell routing either to fla's port, where a B200 receipt once did
+    (the template's forward launches now ran Qwen3.5-27B's in 322 us against the port's 390, row 17163)."""
     # A training step's mesh, its axes automatic: the rules place each operand (`sharding.grouped_heads`).
     mesh = None if mesh is None else jax.sharding.AbstractMesh((mesh[1],), (mesh[0],),
                                                                axis_types=(jax.sharding.AxisType.Auto,))
-    gates = (jax.ShapeDtypeStruct((rows, tokens, 48), jnp.float32),
-             jax.ShapeDtypeStruct((rows, tokens, 48), jnp.bfloat16))
-    shapes = [jax.ShapeDtypeStruct((rows, tokens, heads, 128), jnp.bfloat16) for heads in (16, 16, 48)]
-    starts = [jax.ShapeDtypeStruct((rows, tokens), jnp.bool_)] if packed else []
+    gates = (jax.ShapeDtypeStruct((rows, 4096, values), jnp.float32),
+             jax.ShapeDtypeStruct((rows, 4096, values), jnp.bfloat16))
+    shapes = [jax.ShapeDtypeStruct((rows, 4096, heads, 128), jnp.bfloat16) for heads in (16, 16, values)]
     found = _measured_routes(recurrence_chunk.GATED_DELTA.choice, device, _delta_rule(product), *shapes,
-                             *gates, *starts, mesh=mesh)
-    assert set(found) == routes, found
+                             *gates, mesh=mesh)
+    assert set(found) == TEMPLATE, found
 
 
 @pytest.mark.parametrize('product', ['forward', 'training'])
 def test_kimi_delta_attention_on_a_b200_takes_the_template(product):
     """Kimi Linear's delta attention (32 heads of 128, a decay a key dimension) at one bf16 row of 4096
     tokens on a B200, a cell a receipt once routed to fla's port: the template, whose forward and training
-    ran there in 0.61 and 2.31 ms against the port's 1.10 and 4.84 (REC-b200-port-cells-162e05ab), no
-    declared cell overriding its kernels' order (`recurrence_chunk.PORT_CELLS`)."""
+    ran there in 0.61 and 2.31 ms against the port's 1.10 and 4.84 (REC-b200-port-cells-162e05ab)."""
     shapes = [jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.bfloat16) for _ in range(3)]
     gates = (jax.ShapeDtypeStruct((1, 4096, 32, 128), jnp.float32),
              jax.ShapeDtypeStruct((1, 4096, 32), jnp.bfloat16))

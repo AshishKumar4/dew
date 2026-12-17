@@ -1383,8 +1383,8 @@ class Plan:
             pools = record(topology.get("pools", {}), "data plan pools")
             saved_pools = record(saved_topology.get("pools", {}), "saved data plan pools")
             compared = set(pools) & set(saved_pools) if edited is not None else set(pools) | set(saved_pools)
-            # Where a balance dealt its batches (`balance`) binds a position inside a batch alone, which a
-            # ramp restoring one compares (`dew.data.ramp.RampedStream`): a batch's end resumes over any.
+            # The shares and row shards an earlier Dew's balance dealt over (`balance`), which binds no
+            # position: every one a run saves ends a step its balance dealt, its rows one set over any.
             apart = ("pools", "balance")
             if ({name: value for name, value in topology.items() if name not in apart}
                     != {name: value for name, value in saved_topology.items() if name not in apart}

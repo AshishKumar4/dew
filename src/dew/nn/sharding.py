@@ -1655,6 +1655,9 @@ _STORED_AT: contextvars.ContextVar[Suffix] = _cache.outside_pricing(
     contextvars.ContextVar("stored_at", default=()))
 _SCANNED_RUNS: contextvars.ContextVar[tuple[tuple[Suffix, int, int], ...]] = _cache.outside_pricing(
     contextvars.ContextVar("scanned_runs", default=()))
+STORING = frozenset({_STORED_AT, _SCANNED_RUNS})
+"""Where a module's parameters are stored (`stored_at`, `scanned_run`): an outer trace's state, which no
+kernel launch's trace reads (`options.launch_context` leaves it out)."""
 
 
 @contextlib.contextmanager

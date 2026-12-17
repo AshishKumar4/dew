@@ -1465,18 +1465,16 @@ def _blocked(name: str, asked: int, kind: str) -> "Binary":
 
 
 def _traced_for(device) -> bool:
-    """Whether the trace calling a launch lowers its Mosaic GPU kernels for `device`: the architecture
-    Mosaic GPU infers where the trace runs (`mosaic.gpu.utils.get_arch`, from its abstract mesh's device or
-    the default device, Hopper's where neither states one) is the device's capability, so its call is
-    replayed for `device` (`capture`). A trace lowering for another needs a fresh trace on the target
-    (`lowered_launch`)."""
-    from jax.experimental.mosaic.gpu import utils as mosaic_utils
-
+    """Whether the trace calling a launch lowers its Mosaic GPU kernels for `device`: the capability its
+    kernels lower for (`generation.lowering_capability`, as Mosaic GPU infers it where the trace runs) is the
+    device's, so its call is replayed for `device` (`capture`). A trace lowering for another needs a fresh
+    trace on the target (`lowered_launch`). Read from the trace's target and placement, never from MLIR's
+    insertion point, whose block a lowering's `mlir.lower_fun` holds detached (row 17282: Mosaic GPU's
+    `get_arch` raised there, a split decode attention's launches uncompiled)."""
     capability = targets.capability(generation.device_target(device).generation)
     if capability is None:  # no GPU's: a TPU's launches lower for the device the trace names
         return True
-    arch = mosaic_utils.get_arch()
-    return (arch.major, arch.minor) == capability
+    return generation.lowering_capability() == capability
 
 
 def _uncertified_launch(key: tuple, op, config: Hashable, error: Exception) -> None:
