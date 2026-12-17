@@ -479,7 +479,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # `call()`'s value, whether its launch keeps the residency of the same launch of the bare product
         # (`hooked_resident`) and the forms it compiles its hooks' special functions in
         # (`special_forms`), where `analysis` collects the region.
-        with grouped_matmul.weighed() as hooked:
+        with grouped_matmul.weighed_facts() as hooked:
             value = call()
         return value, hooked_resident(hooked, unhooked), special_forms(hooked)
 
@@ -488,7 +488,7 @@ def _product(transpose_rhs: bool, interpret_on_cpu: bool, dense: bool, has_gathe
         # call's named kernel refuses unhooked has no launch to weigh (as `gemm_route._keeps_launch` reads a
         # call a chosen kernel refuses).
         try:
-            with generation.routes(alone=True), grouped_matmul.weighed() as found:
+            with generation.routes(alone=True), grouped_matmul.weighed_facts() as found:
                 bare()
         except KernelRefused:
             return []
@@ -1704,10 +1704,10 @@ def _unchecked(on_tiles: bool):
     return jax_config._check_vma(new_val=False) if on_tiles else contextlib.nullcontext()
 
 
-def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
-                    unhooked: Callable[[], Sequence[tuple[base.Call, str]]]) -> bool:
+def hooked_resident(hooked: Sequence[grouped_matmul.Weighed],
+                    unhooked: Callable[[], Sequence[grouped_matmul.Weighed]]) -> bool:
     """Whether a product's Mosaic launch with its hooks keeps the residency the same launch takes without
-    them, each the last call `grouped_matmul.weighed` collected, `unhooked`'s weighed only where
+    them, each the last call `grouped_matmul.weighed_facts` collected, `unhooked`'s weighed only where
     `hooked`'s is a Mosaic launch (kernel-templates §4: a neighbour joins the kernel where the kernel with
     it still holds its residency and stays spill-free; row 9032): the programs a
     multiprocessor of the tile it derives (`Template.derived`, its plan's: the residency
@@ -1721,43 +1721,27 @@ def hooked_resident(hooked: Sequence[tuple[base.Call, str]],
     launched = _mosaic_launch(hooked)
     if launched is None:
         return True
-    kernel, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
+    config = launched.mosaic
     if config is None:
         return False
     bare = unhooked()
     if not bare:
         return True
-    plain_template, plain_ba = bare[-1][0].bound[kernel]
-    plain = plain_template.derived(plain_ba, target)
+    plain = bare[-1].mosaic
     return plain is None or plain.family != config.family or config.programs >= plain.programs
 
 
-def special_forms(hooked: Sequence[tuple[base.Call, str]]) -> Mapping | None:
-    """The special functions' forms the last launch `grouped_matmul.weighed` collected compiles its hooks'
-    in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for any
-    other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
-
+def special_forms(hooked: Sequence[grouped_matmul.Weighed]) -> Mapping | None:
+    """The special functions' forms the last launch `grouped_matmul.weighed_facts` collected compiles its
+    hooks' in, where it is a Mosaic template's at a tile it derives: its family's (`hook_forms`); None for
+    any other launch, or none (one MUFU an element, `operation_work.operation_work`)."""
     launched = _mosaic_launch(hooked)
-    if launched is None:
+    if launched is None or launched.mosaic is None or launched.tokens is None:
         return None
-    _, template, ba = launched
-    target = generation.gpu_target()
-    config = template.derived(ba, target)
-    if config is None:
-        return None
-    return hook_forms(pricing.family_of(config, ba.arguments['tokens'].dtype, target))
+    return hook_forms(pricing.family_of(launched.mosaic, launched.tokens, generation.gpu_target()))
 
 
-def _mosaic_launch(hooked: Sequence[tuple[base.Call, str]]
-                   ) -> "tuple[str, base.Template, tokamax.BoundArguments] | None":
-    """The last launch `grouped_matmul.weighed` collected where it is a Mosaic template's: its kernel's
-    name, its template and its call's bindings; None for any other launch, or none."""
-    if not hooked:
-        return None
-    call, kernel = hooked[-1]
-    if kernel != 'mosaic' or kernel not in call.bound:
-        return None
-    template, ba = call.bound[kernel]
-    return kernel, template, ba
+def _mosaic_launch(hooked: Sequence[grouped_matmul.Weighed]) -> grouped_matmul.Weighed | None:
+    """The last launch `grouped_matmul.weighed_facts` collected where it is a Mosaic template's; None for any
+    other launch, or none."""
+    return hooked[-1] if hooked and hooked[-1].kernel == 'mosaic' else None

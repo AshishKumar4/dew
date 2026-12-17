@@ -222,13 +222,13 @@ def test_a_marked_span_reading_a_manual_axis_is_held_for_its_next_call():
 
 
 def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_into_each():
-    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) traced while a weighing
-    collects the calls its trace selects (`grouped_matmul.weighed`, as the fusion pass weighs each region it
-    prices, each its own collection) is held for the next weighing, its caller traced afresh (its key states
-    that one collects, never which: `_cache.collecting`), and collects into each weighing that takes it the
-    calls it selected as their receipts (`grouped_matmul._receipt`: each binding its shape, dtype and
-    placement, no array or tracer of the trace that made it), alike in both, the first's as its trace made
-    them; traced again where none collects."""
+    """A marked span holding a product (`gemm.gemm`, an H100's launch interpreted) whose epilogue closes over
+    a scalar the span makes, traced while a weighing collects the calls its trace selects
+    (`grouped_matmul.weighed_facts`, as the fusion pass weighs each region it prices, each its own
+    collection), is held for the next weighing, its caller traced afresh (its key states that one collects,
+    never which: `_cache.collecting`), and collects into each weighing that takes it the calls it selected
+    as data alone (`grouped_matmul.Weighed`: each launch, its derived tile and its tokens' dtype; no binding,
+    hook or closure of the trace that made it), alike in both; traced again where none collects."""
     import contextlib
 
     from jax.core import Tracer
@@ -236,21 +236,22 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
     from dew.nn import derivatives
     from dew.nn.derivative_kinds import Algebra
     from dew.nn.kernels import gemm, generation, grouped_matmul
+    from dew.nn.kernels.templates.hooks import Hook
 
-    span = derivatives.marked(Algebra(), lambda x, w: gemm.gemm(x, w, out_dtype=jnp.float32,
-                                                                 interpret_on_cpu=True))
+    def spanned(x, w):
+        # A scalar of the span's own trace, no constant of the span's, closed over by the epilogue.
+        scale = jnp.sum(x.astype(jnp.float32))
+        return gemm.gemm(x, w, out_dtype=jnp.float32, interpret_on_cpu=True,
+                         epilogue=Hook(lambda tile: tile * scale))
+
+    span = derivatives.marked(Algebra(), spanned)
     operands = (jnp.ones((128, 64), jnp.bfloat16), jnp.ones((64, 128), jnp.bfloat16))
 
     def run(*, weighing: bool) -> list:
         """What the weighing around the span collected, its caller traced afresh."""
-        with grouped_matmul.weighed() if weighing else contextlib.nullcontext([]) as found:
+        with grouped_matmul.weighed_facts() if weighing else contextlib.nullcontext([]) as found:
             jax.jit(lambda x, w: span(x, w)).trace(*operands)
             return list(found)
-
-    def bindings(found: list) -> list:
-        # Each binding's leaves (tokamax's immutabledict of them is no pytree: a dict of them is).
-        return [leaf for call, _ in found for _, bound in call.bound.values()
-                for leaf in jax.tree.leaves(dict(bound.arguments))]
 
     with generation.assumed("sm90", interpreted=True):
         before = set(derivatives._SPANS.held)
@@ -259,16 +260,11 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
         second = run(weighing=True)
         held = set(derivatives._SPANS.held)
         unweighed = run(weighing=False)
-    assert first and [kernel for _, kernel in first] == [kernel for _, kernel in second], (first, second)
+    assert first and first == second, (first, second)
+    assert all(isinstance(each, grouped_matmul.Weighed) for each in first), first
+    assert not [leaf for leaf in jax.tree.leaves(first + second)
+                if callable(leaf) or isinstance(leaf, (Tracer, jax.Array))]
     assert traced > before and held == traced and set(derivatives._SPANS.held) > held
-    # The weighing that traced the span read its calls as the trace made them; the next, the held receipts.
-    assert not [leaf for leaf in bindings(second) if isinstance(leaf, (Tracer, jax.Array))]
-
-    def typed(found: list) -> list:
-        return [(each.shape, each.dtype) for each in bindings(found)
-                if isinstance(each, (Tracer, jax.Array, jax.ShapeDtypeStruct))]
-
-    assert typed(first) == typed(second) != []
     assert unweighed == []
 
 

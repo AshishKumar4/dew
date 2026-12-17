@@ -25,6 +25,7 @@ import contextlib
 import dataclasses
 import functools
 from collections.abc import Callable, Iterator
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -53,6 +54,7 @@ from .grouped_launch import _GroupedLaunch, tgmm_gather, walked_rows
 from .grouped_mosaic import MosaicGmm, _Mosaic
 from .grouped_mosaic_tgmm import MosaicTgmm
 from .templates import base
+from .templates.gemm import tiling
 from .templates.gemm.hooks import NO_HOOKS, Hooks, StatedEpilogue, StatedPrologue, given_hook
 from .templates.product import Product
 
@@ -505,6 +507,7 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     route = generation.published(selected)
     if (collected := _cache.KERNEL_WEIGHED.value) is not None:
         collected.found.append((case.call, route.kernel))
+        collected.facts.append(_weighed(case.call, route.kernel))
     if finish is not None:
         return finish
     if route.kernel == APART.name:
@@ -517,54 +520,72 @@ def launched(launches, arguments, options, *, product: Product, whole: bool,
     return functools.partial(implementation, *bound.args, **bound.kwargs)
 
 
+class Weighed(NamedTuple):
+    """A call a weighing collected (`weighed_facts`) as a pass weighing a region reads it
+    (`fused_gemm.hooked_resident`, `fused_gemm.special_forms`): the launch it selected (a template's name,
+    'xla' or `APART`'s), the tile its Mosaic binding derives on the target it was traced for
+    (`Template.derived`; None where it binds none or derives none) and its tokens' dtype. Data alone, taken
+    while the call is bound: no binding, hook or closure of the trace that made it, so a held trace keeps it
+    as it is (`_cache.collecting`)."""
+
+    kernel: str
+    mosaic: tiling.Tiles | None
+    tokens: jnp.dtype | None
+
+
 class _Weighed:
-    """The calls a `weighed` block collected; hashed by identity, as `dew._cache.KERNEL_WEIGHED` keys on
-    it."""
+    """The calls a weighing block collected; hashed by identity, as `dew._cache.KERNEL_WEIGHED` keys on it:
+    this block's own traces' calls as they were bound (`found`, `weighed`'s), and every call as data
+    (`facts`, `Weighed`), a held trace's taken here too."""
 
     def __init__(self) -> None:
         self.found: list[tuple[base.Call, str]] = []
+        self.facts: list[Weighed] = []
 
 
-def _receipt(entry: tuple[base.Call, str]) -> tuple[base.Call, str]:
-    """A weighed call (`weighed`) as a held trace keeps it (`_cache.collecting`): its templates' bindings,
-    each array an abstract value of its shape, dtype, weak type and placement (`jax.ShapeDtypeStruct`), a
-    NumPy array (a table's stated sizes) as it is: what a weighing reads of the call (its template's derived
-    tile, its launch's residency), none of the arrays or hook sides of the trace that made it."""
-    call, kernel = entry
-    # Over the bindings as a dict: tokamax holds them in an immutabledict, which no pytree registry flattens,
-    # so mapped whole it was one leaf, kept as it was, the trace's arrays within it.
-    return base.Call({name: (template, tokamax.BoundArguments(ba.op,
-                                                              jax.tree.map(_abstract, dict(ba.arguments))))
-                      for name, (template, ba) in call.bound.items()}, call.target), kernel
+def _weighed(call: base.Call, kernel: str) -> Weighed:
+    """`call`, which selected `kernel`, as a weighing reads it (`Weighed`)."""
+    if (bound := call.bound.get(MosaicGmm.name)) is None:
+        return Weighed(kernel, None, None)
+    template, ba = bound
+    return Weighed(kernel, template.derived(ba, generation.gpu_target()),
+                   jnp.dtype(ba.arguments["tokens"].dtype))
 
 
-def _abstract(leaf):
-    """`leaf` as `_receipt` keeps it: an array (a tracer among them) its abstract value, another as it is."""
-    if not isinstance(leaf, jax.Array):
-        return leaf
-    held = jax.typeof(leaf)
-    return jax.ShapeDtypeStruct(held.shape, held.dtype, weak_type=held.weak_type, sharding=held.sharding,
-                                manual_axis_type=held.mat)
+_cache.collecting(_cache.KERNEL_WEIGHED, "facts")
 
 
-_cache.collecting(_cache.KERNEL_WEIGHED, "found", receipt=_receipt)
+@contextlib.contextmanager
+def _weighing() -> Iterator[_Weighed]:
+    """A fresh collection JAX keys its traces on (`dew._cache.KERNEL_WEIGHED`), so a product traced before
+    traces, and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its
+    first trace, weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a
+    program)."""
+    collected = _Weighed()
+    with _cache.KERNEL_WEIGHED(collected):
+        yield collected
 
 
 @contextlib.contextmanager
 def weighed() -> Iterator[list[tuple[base.Call, str]]]:
     """Each call traced in the block that `launched` selects for, in order, as its templates' bindings
-    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s): what a pass weighing a
-    region reads of the launches it would make (`fused_gemm.analysis`), whether or not they are built. A
-    fresh collection JAX keys its traces on (`dew._cache.KERNEL_WEIGHED`), so a product traced before traces,
-    and is weighed, again: under JAX 0.12.1.post8 a fusion pass's bare product, cached from its first trace,
-    weighed nothing, its residency left unjudged (test_algebra_fusion's neighbour costing a program)."""
-    collected = _Weighed()
-    try:
-        with _cache.KERNEL_WEIGHED(collected):
+    (`base.Call`) and the launch it selected (a template's name, 'xla' or `APART`'s), whether or not they are
+    built (`_weighing`): the block's own traces' calls, a held trace's none (`weighed_facts`)."""
+    with _weighing() as collected:
+        try:
             yield collected.found
-    finally:
-        # The collection a cached trace's key keeps past the block holds none of its calls' operands.
-        collected.found = []
+        finally:
+            # The collection a cached trace's key keeps past the block holds none of its calls' operands.
+            collected.found = []
+
+
+@contextlib.contextmanager
+def weighed_facts() -> Iterator[list[Weighed]]:
+    """Each call traced in the block that `launched` selects for, in order, as data (`Weighed`), a held
+    trace's too (`_cache.collect_again`): what a pass weighing a region reads of the launches it would make
+    (`fused_gemm.analysis`), whether or not they are built (`_weighing`)."""
+    with _weighing() as collected:
+        yield collected.facts
 
 
 def gmm_call(tokens, kernel, sizes, prologue_operands: tuple = (), epilogue_operands: tuple = (),
