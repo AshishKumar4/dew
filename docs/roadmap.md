@@ -77,7 +77,6 @@ This page groups open public references under theme subjects or, when unthemed, 
 ## Algebra
 
 - One assertion generation: every float site on check 1, the one-draw rules and floor judges deleted. [4813, 1305, 1569, 5234, 5235, 5239]
-- P1 findings. [17439]
 - algebra.md and the engine agree. [17447, 17448]
 - Released checkpoints judged on GPUs. [1703, 1549, 11674]
 - One token layout, and every layout and placement trains and serves. [1903, 14631]
