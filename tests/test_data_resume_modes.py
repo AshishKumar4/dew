@@ -75,7 +75,8 @@ def test_a_ramped_run_resumed_under_a_ramp_no_step_of_which_ends_at_its_position
     (x,) = records(0)
 
     def fit(ramp: Ramp, steps: int, data_resume: str):
-        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32)), ramp)
+        loader = ramped(compile(Pipeline(Memory({"x": x})).shuffle(seed=1).repeat().batch(32),
+                                resume=data_resume), ramp)
         trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
                           advanced=TrainerAdvanced(data_resume=data_resume))
         return trainer.fit(loader, steps=steps, log_every=1, checkpoint_every=1)
@@ -110,7 +111,8 @@ def test_a_ramped_run_over_an_elastic_read_resumed_over_a_global_order_restarts_
     def fit(chain, steps: int, data_resume: str):
         trainer = Trainer(Pulled(), OptimConfig(lr=PEAK), key=0, checkpoints=Checkpoints(str(tmp_path)),
                           advanced=TrainerAdvanced(data_resume=data_resume))
-        return trainer.fit(ramped(compile(chain), ramp), steps=steps, log_every=1, checkpoint_every=1)
+        return trainer.fit(ramped(compile(chain, resume=data_resume), ramp), steps=steps, log_every=1,
+                           checkpoint_every=1)
 
     elastic = Pipeline(Memory({"x": x})).repeat().filter(every, identity="every@1").batch(32).elastic()
     fit(elastic, 1, "relaxed")
