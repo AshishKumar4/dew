@@ -1,7 +1,7 @@
-"""The identity each kernel's name states in this process (`report.named`): what the body a launch traced
-under that name is traced from, which keys the lowerings and counts a run keeps of it
-(`report.kernel_identity`, `report.named_here`), and the pricing traces whose names yield to a run's
-(`pricing`)."""
+"""The identity each kernel's name states in this process (`launch_names.named`): what the body a launch
+traced under that name is traced from, which keys the lowerings and counts a run keeps of it
+(`launch_names.kernel_identity`, `launch_names.named_here`), and the pricing traces whose names yield to a
+run's (`pricing`)."""
 
 import contextlib
 import contextvars
@@ -49,13 +49,13 @@ MOSAIC_TARGET = b"mosaic_gpu_v2"
 """The custom call target of a Mosaic GPU kernel, which a lowered module and its thunk name (`assembled`)."""
 
 _STATED: dict[str, tuple[str, frozenset[str] | None] | None] = {}
-"""Each kernel name `report.named` gave in this process, by that name: the full digest of all its body is
-traced from (its launch's identity, the part of its config its emission reads, its form, its own name and the
-portable state its launch was entered in, `report._Pending.context`) and the modules of Dew's whose code it
-runs (`refusals.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40 bits of
-`refusals._digest` a name holds being shared), or one traced in a state no process can state: no lowering or
-count of a kernel of that name is served or kept (`report.kernel_identity`). Read and written under
-`refusals._GUARD`."""
+"""Each kernel name `launch_names.named` gave in this process, by that name: the full digest of all its body
+is traced from (its launch's identity, the part of its config its emission reads, its form, its own name and
+the portable state its launch was entered in, `launch_names._Pending.context`) and the modules of Dew's whose
+code it runs (`refusals.Launch.provenance`). None for a name two kernels traced from other inputs took (the 40
+bits of `refusals._digest` a name holds being shared), or one traced in a state no process can state: no
+lowering or count of a kernel of that name is served or kept (`launch_names.kernel_identity`). Read and
+written under `refusals._GUARD`."""
 
 _PRICED: set[str] = set()
 """The names of `_STATED` whose identity a pricing trace stated (`pricing`), which a run's naming replaces."""

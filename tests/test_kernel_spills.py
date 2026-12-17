@@ -40,7 +40,7 @@ from dew.nn.attention import scaled_dot_product_attention
 from dew.nn.kernels import generation, grouped_matmul, tuning, verdict_store
 from dew.nn.kernels.generation import compile_only_gpus, routes
 from dew.nn.kernels.options import Fetched, compiled_with, owned_program, program, program_digest, taking
-from dew.nn.kernels.templates import assembled, compiling, kernel_names, refusals, report, sass
+from dew.nn.kernels.templates import assembled, compiling, kernel_names, launch_names, refusals, report, sass
 from dew.nn.kernels.templates.gemm.hooks import Hooks
 from dew.nn.norms import stream_rms_normalized
 from dew.nn.numerics import Numerics
@@ -1075,7 +1075,7 @@ def test_a_refusal_another_thread_records_as_a_trace_reads_it_retraces_the_progr
 
 class TwoKernels(grouped_matmul.MosaicGmm):
     """The grouped forward launching its kernel again over half its rows: one launch of two Mosaic GPU
-    kernels of the one name its launch gives them (`report.named`)."""
+    kernels of the one name its launch gives them (`launch_names.named`)."""
 
     @functools.wraps(grouped_matmul.MosaicGmm._fwd)  # its binding reads its forward's signature
     def _fwd(self, tokens, kernel, sizes, *args, **kwargs):
@@ -1175,7 +1175,7 @@ def test_two_kernels_of_one_launch_are_two_names_each_certified_on_its_own(tmp_p
         # second replay to the measurement of the two padded calls' one shared trace.
         with generation.assumed(target), jax.sharding.use_abstract_mesh(abstract):
             for function in (two, mapped):
-                with report.naming() as rebound:
+                with launch_names.naming() as rebound:
                     lowered_two = jax.jit(function).trace(*operands).lower()
                 assert len(rebound) == 1, (target, rebound)
                 calls = [c for c in kernel_calls(lowered_two, unrun=True) if c.kind == "mosaic_gpu"]

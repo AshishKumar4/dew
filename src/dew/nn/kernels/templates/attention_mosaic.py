@@ -905,11 +905,11 @@ class MosaicForward(_Mainloop[Tiles]):
     def price_config(self, ba: tokamax.BoundArguments, config: Tiles, target: targets.GpuTarget, *,
                      issued: bool = False) -> float | None:
         """Price `config`'s main launch on `target` (`cost.launch_seconds` over `emission.work_of`), traced
-        through `tuning.lowered_once` under `report.launching`; with `issued`, include warp issue-interval
-        hiding (`emission.warps_of`, `Multiprocessor.issue_interval`, returning None if the target states no
-        issue interval). Priced hookless so fingerprint-keyed calls (`KernelOp.keyed`) price identically to
-        live calls, and spans calls price as full calls of the same shapes (`MosaicBackward.price_config`):
-        the sum of its launches' prices (`launch_prices`)."""
+        through `tuning.lowered_once` under `launch_names.launching`; with `issued`, include warp
+        issue-interval hiding (`emission.warps_of`, `Multiprocessor.issue_interval`, returning None if the
+        target states no issue interval). Priced hookless so fingerprint-keyed calls (`KernelOp.keyed`) price
+        identically to live calls, and spans calls price as full calls of the same shapes
+        (`MosaicBackward.price_config`): the sum of its launches' prices (`launch_prices`)."""
         prices = self.launch_prices(ba, config, target, issued=issued)
         return None if prices is None else sum(seconds for _, seconds in prices)
 
@@ -2484,7 +2484,7 @@ def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans
                        natural: bool = NATURAL, accurate: bool = True, interpret: bool = False
                        ) -> tuple[Gradients, BackwardRows, BackwardTiles]:
     """Test-only backward witness returning `(gradients, BackwardRows, config)` at derived tiles."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
     op, ba = bind_backward(query, key, value, spans, hooks, dout, residuals=residuals, interpret=interpret,
                            scale=scale, natural=natural, accurate=accurate, certify=True)
     target = generation.gpu_target()
@@ -2492,8 +2492,8 @@ def backward_certified(query: jax.Array, key: jax.Array, value: jax.Array, spans
     if config is None:
         raise ValueError(f"the Mosaic backward declines the call: {op.declined(ba, target)}")
     kwargs = {name: value for name, value in ba.kwargs.items() if name != "return_residuals"}
-    # Its kernels named and refused as its own launch's (`report.launching`), as a call's are.
-    with report.launching(op, ba, config):
+    # Its kernels named and refused as its own launch's (`launch_names.launching`), as a call's are.
+    with launch_names.launching(op, ba, config):
         def finish(launch, *args, **params) -> tuple[Gradients, BackwardRows]:
             return gradients(launch, *args, rounded=op.rounded, certify=True, **params)
         found, rows = op._gradient_call(finish, *ba.args, config=config, certify=True, **kwargs)

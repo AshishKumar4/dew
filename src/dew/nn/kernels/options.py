@@ -1672,11 +1672,11 @@ class PriceContext:
 
 
 def kernel_context() -> PriceContext | None:
-    """The state a launch's kernels are traced in, as their names key it (`report.named`), whether a
+    """The state a launch's kernels are traced in, as their names key it (`launch_names.named`), whether a
     program traces them or certification replays them alone: inside a program (`_PASSING`), which changes no
-    kernel's body but its hooks', whose traced programs their names hold (`report.called_name`), and under no
-    judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their binaries,
-    never the module a kernel lowers to; under no route choices, pins or stored picks read
+    kernel's body but its hooks', whose traced programs their names hold (`launch_names.called_name`), and
+    under no judge (`report.judging`), whose verdicts pick a tile their names hold too and remake their
+    binaries, never the module a kernel lowers to; under no route choices, pins or stored picks read
     (`generation.chosen`, `tuning.pinned`, `tuning.reading`; a tuned pick's count no price states,
     `_cache.KERNEL_TUNES`) and lowered as written
     (`LOWERED_AS_REWRITTEN`), which choose a program's launches and their configs, each a part of its

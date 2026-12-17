@@ -75,7 +75,7 @@ def launches(rows: int) -> dict[str, list]:
 def launched(program) -> list[list]:
     """Each Pallas launch of the traced `program` (a closed jaxpr), its sub-programs' included, as
     `[kernel name, grid, warps]`, in the order traced."""
-    # Each kernel's name less its launch's digest (`report.named`).
+    # Each kernel's name less its launch's digest (`launch_names.named`).
     return [[kernel_names.kernel_of(str(eqn.params["name"]))[0], list(eqn.params["grid_mapping"].grid),
              eqn.params["compiler_params"].num_warps]
             for eqn in equations(program.jaxpr) if eqn.primitive.name == "pallas_call"]

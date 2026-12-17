@@ -562,7 +562,7 @@ def _route(lowered, module: bytes, mesh: Mesh) -> dict:
     calls = kernel_calls(lowered)
     shards: dict[str, list] = {}
     for call in calls:
-        # By its kernel's name less its launch's digest (`report.named`), as a route states it.
+        # By its kernel's name less its launch's digest (`launch_names.named`), as a route states it.
         kernel = kernel_names.kernel_of(call.name)[0]
         shards.setdefault(kernel, []).append([list(shape) for shape in call.operands])
     return {"launches": sorted(shards), "shards": shards,

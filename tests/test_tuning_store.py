@@ -22,7 +22,7 @@ from tuned import recorded
 
 from dew import _cache
 from dew.nn.kernels import generation, launches, norm_swiglu, tuning, tuning_run
-from dew.nn.kernels.templates import attention, refusals, report
+from dew.nn.kernels.templates import attention, launch_names, refusals
 from dew.nn.numerics import Numerics
 from dew.telemetry import compiles
 
@@ -319,11 +319,11 @@ def test_two_hooks_share_an_identity_only_where_they_lower_to_one_program():
     arguments = op.bind(TILE, _Hooks(doubled, ()))
 
     def kernel_names(hook, calls):
-        with generation.assumed("sm90"), report.launching(op, arguments, 1):
-            provisional = report.named("hooked_kernel")
+        with generation.assumed("sm90"), launch_names.launching(op, arguments, 1):
+            provisional = launch_names.named("hooked_kernel")
             kernel = triton_kernel(hook, TILE, provisional)
             traced = jax.make_jaxpr(lambda x: tuple(kernel(x) for _ in range(calls)))(TILE)
-            named = report.kernels_renamed(traced.jaxpr)
+            named = launch_names.kernels_renamed(traced.jaxpr)
             return provisional, [eqn.params["name"] for eqn in programs.equations(named)
                                  if eqn.primitive in programs.NATIVE_KERNELS]
 
@@ -345,7 +345,7 @@ def test_a_hook_is_traced_once_while_it_lives_under_one_configuration():
     another object of one code, apart; a bundle rebuilt around the same callable (a bind's), traced once for
     it; arbitrary callable dataclasses, once an object; under another random bits' construction, apart where
     its program differs; let go, the hook is released, its identity holding no reference to it. The whole
-    identity, its kernels' names (`report.launching`), reads it alike."""
+    identity, its kernels' names (`launch_names.launching`), reads it alike."""
     def scaling(scale):
         def hook(tile):
             return tile * scale
@@ -438,8 +438,8 @@ def test_a_retained_score_hook_keys_each_run_precisions_program(forms):
             assert held == direct
             programs.append(held)
             identities.append(refusals._identity(op, bound, generation.gpu_target()))
-            with report.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
-                names.append(report.named("attention"))
+            with launch_names.launching(op, bound, Tiles(16, 16, 2, 1, family="wgmma")):
+                names.append(launch_names.named("attention"))
             value = contextual(jnp.ones((1, 1)), None, None)
             expected = np.full((1, 1), 2.0 if form == "accurate" else 3.0)
             assert_computes_the_oracle(value, expected, form, roundings=0)
@@ -507,43 +507,44 @@ def test_a_cyclic_hook_graph_names_its_finite_program(bundled):
                               np.full(TILE.shape, 2.0), "cyclic hook", roundings=0)
     launch = _HookedKernel(prologue=None if bundled else hook)
     bound = launch.bind(TILE, graph if bundled else _Hooks(None, ()))
-    with report.launching(launch, bound, 1):
-        assert report.named("hooked") is not None
+    with launch_names.launching(launch, bound, 1):
+        assert launch_names.named("hooked") is not None
 
 
 def test_a_kernel_a_pricing_trace_named_keeps_its_identity_where_its_launch_names_it_on_a_mesh():
     """A derivation's pricing trace (`launches.priced_trace`, meshless) names a launch's kernel at the config
     a certification then names it at on its launch's mesh (`Mesh([device], ('launch',))`): the run's naming
     replaces the price's (`kernel_names.state`), the kernel keyed for every process
-    (`report.kernel_identity`). Named from the two contexts, it was kept by none: the 4B gated delta net's
-    training launch, priced at its derived tiles, lowered each of its kernels unkeyed at every rung."""
+    (`launch_names.kernel_identity`). Named from the two contexts, it was kept by none: the 4B gated delta
+    net's training launch, priced at its derived tiles, lowered each of its kernels unkeyed at every rung."""
     launch = _HookedKernel()
     bound = launch.bind(TILE, _Hooks(None, ()))
     priced = []
 
     def pricing(tile):
-        priced.append(report.named("priced_kernel"))
+        priced.append(launch_names.named("priced_kernel"))
         return tile
 
-    with report.launching(launch, bound, 1):
+    with launch_names.launching(launch, bound, 1):
         launches.priced_trace(pricing, TILE)
-    with jax.set_mesh(jax.sharding.Mesh(jax.devices()[:1], ("launch",))), report.launching(launch, bound, 1):
-        run = report.named("priced_kernel")
-    assert priced == [run] and report.kernel_identity(run) is not None
+    with (jax.set_mesh(jax.sharding.Mesh(jax.devices()[:1], ("launch",))),
+          launch_names.launching(launch, bound, 1)):
+        run = launch_names.named("priced_kernel")
+    assert priced == [run] and launch_names.kernel_identity(run) is not None
 
 
 def test_a_kernel_named_where_launches_read_stored_picks_is_named_as_elsewhere_and_keyed():
     """A launch's kernel named where launches read stored picks (`tuning.reading`: a tuned server's calls)
     is named as outside such a run, its pick's config being part of its name already, and keyed for every
-    process (`report.kernel_identity`): with that state no price stated, no kernel named there was keyed,
-    and no lowering worker or stored lowering served it (row 17283)."""
+    process (`launch_names.kernel_identity`): with that state no price stated, no kernel named there was
+    keyed, and no lowering worker or stored lowering served it (row 17283)."""
     launch = _HookedKernel()
     bound = launch.bind(TILE, _Hooks(None, ()))
-    with report.launching(launch, bound, 1):
-        outside = report.named("read_kernel")
-    with tuning.reading(), report.launching(launch, bound, 1):
-        inside = report.named("read_kernel")
-    assert inside == outside and report.kernel_identity(inside) is not None
+    with launch_names.launching(launch, bound, 1):
+        outside = launch_names.named("read_kernel")
+    with tuning.reading(), launch_names.launching(launch, bound, 1):
+        inside = launch_names.named("read_kernel")
+    assert inside == outside and launch_names.kernel_identity(inside) is not None
 
 
 def _scaled_hook(tile):

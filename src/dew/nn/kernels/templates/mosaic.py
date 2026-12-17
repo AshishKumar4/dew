@@ -87,7 +87,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     its body's exponentials over the special-function units and lanes (`exponentials.Emulation`).
     `settled`, the places among its call's operands of those it reads ahead of its wait
     (`compiling.settled_declared`)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
     axes: dict = {} if warpgroups is None else {"num_threads": warpgroups, "thread_name": "wg"}
     if cluster > 1:
@@ -95,7 +95,7 @@ def kernel(entry, *, out_type, grid: tuple, grid_names: tuple, warpgroups: int |
     if not interpret:
         _cache.keep_lowerings()
     launched = bodies.dependent(entry, interpret, prefetched=prefetched, roles=roles)
-    took = report.named(name, model=model, carried=refusals.launch_tracing())
+    took = launch_names.named(name, model=model, carried=refusals.launch_tracing())
     built = launches.kernel(launched, name=name or family, out_type=outputs.structs(out_type), grid=grid,
                             grid_names=grid_names, scratch_types=scratch, compiler_params=compiled,
                             interpret=bodies.interpreted(interpret), kernel_name=took,
@@ -121,7 +121,7 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
     schedule moves registers for (`bodies.MOVED`) are its kernel's, by its traced name `took`
     (`sass.moved_roles`). The operands it reads ahead of its wait are declared on its call
     (`compiling.settled_declared`)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
     declared = {**model_declared(model_flops), **compiling.settled_declared(settled)}
 
@@ -132,7 +132,7 @@ def checked(built: Callable, kernel: str, resident: int = 1, model_flops: int | 
             raise ValueError(f"{kernel} adds into two refs of one shape and dtype ({kinds}): XLA may take "
                              "their zeros for one value and pass one buffer for both (row 3180); stack them "
                              "into one ref (`stacked.zeros`)")
-        stated = {**declared, **report.launch_declared(), **outputs.declared(out_type, operands)}
+        stated = {**declared, **launch_names.launch_declared(), **outputs.declared(out_type, operands)}
         metadata = set_xla_metadata(**stated) if stated else contextlib.nullcontext()
         moved: dict[int, set[str]] = {}
         with (metadata, _records.scoped(bodies.RESIDENT, resident), _records.scoped(bodies.MOVES, moves),

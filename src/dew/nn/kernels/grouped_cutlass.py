@@ -31,12 +31,12 @@ def _cutlass_call(target: int, out: jax.ShapeDtypeStruct, *operands, **attribute
     layer's matrices sliced at each device's own layer (`CutlassGmm._fwd`) were typed the same on every
     device. It carries the digest of the launch tracing it (`instrumentation.LAUNCH`),
     which a tuning run reads its reach by (`tuning_run.reach`)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
     name = importlib.import_module('dew_cutlass').TARGETS[target]
     call = jax.ffi.ffi_call(name, sharding.computed_from(out, *operands), vmap_method='sequential')
     # Its launch's digest a frontend attribute (`instrumentation.LAUNCH`): its target names no launch.
-    if (digest := report.launch_digest()) is None:
+    if (digest := launch_names.launch_digest()) is None:
         return call(*sharding.varied_alike(operands), **attributes)
     with set_xla_metadata(**{LAUNCH: digest}):
         return call(*sharding.varied_alike(operands), **attributes)

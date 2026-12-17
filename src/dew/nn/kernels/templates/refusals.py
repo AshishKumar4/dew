@@ -39,7 +39,8 @@ if TYPE_CHECKING:
     from dew.nn.kernels import targets
     from dew.nn.kernels.lowered import KernelCall
     from dew.nn.kernels.templates.assembled import Binary
-    from dew.nn.kernels.templates.report import _AsideLaunch, _Pending
+    from dew.nn.kernels.templates.launch_names import _Pending
+    from dew.nn.kernels.templates.report import _AsideLaunch
     from dew.nn.kernels.templates.resources import RegisterModel
 
 _log = logging.getLogger("dew.kernels")
@@ -466,7 +467,7 @@ class Aside:
     """The launches a block certified aside (`certifying_aside`), by `report.certified`'s key, compiling on
     its pool (`report._submitted`, opened at the first launch it certifies, so a block capturing none reads
     no CPU quota and starts no thread); and each whose call the block's trace has not reached yet
-    (`awaiting`), by its launch's digest (`report.launch_digest`) and mode: its `pending` key."""
+    (`awaiting`), by its launch's digest (`launch_names.launch_digest`) and mode: its `pending` key."""
     opened: ThreadPoolExecutor | None = None
     pending: dict[tuple, _AsideLaunch] = dataclasses.field(default_factory=dict)
     awaiting: dict[tuple[str, bool], tuple] = dataclasses.field(default_factory=dict)

@@ -1,7 +1,7 @@
 """What a compiled program's kernels assembled to, read from the executable's thunks: each Mosaic GPU
 and Pallas-Triton kernel's binary (`binaries`), its registers, stack frame, spills, shared memory and
 ptxas's notes (`Binary`), and the thunks and custom kernels a run launches. A kernel's name carries the
-launch that traced it (`LAUNCH_SUFFIX`, `report.named`), so a binary names its launch and config.
+launch that traced it (`LAUNCH_SUFFIX`, `launch_names.named`), so a binary names its launch and config.
 Certification and the compile gate read them (`report.certified`, tests/kernel_compile.py)."""
 
 import dataclasses

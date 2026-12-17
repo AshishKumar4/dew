@@ -47,7 +47,7 @@ class KernelCall:
     kernel's IR as Pallas serialized it (Triton IR or Mosaic's module bytecode), its `config` (Triton's
     warps and stages, a Mosaic GPU kernel's hash), its kernel's stated FLOPs (its cost estimate) or None,
     and the digest its kernel's name (a Mosaic GPU call's location) carries: its kernel's identity within
-    the launch that traced it (`report.named`), or None."""
+    the launch that traced it (`launch_names.named`), or None."""
 
     kind: str | None
     name: str
@@ -66,9 +66,9 @@ class KernelCall:
     """Whether a Pallas kernel declares the work it states the most its data takes, not its count
     (`instrumentation.BOUNDED`, its launch's `bounded`: a grouped GEMM's)."""
     caller: str | None = None
-    """The launch that traced a Mosaic GPU kernel, as its call's caller states it (`report.launch_declared`),
-    beside its name, or an FFI kernel, as its call's frontend attribute states it (`instrumentation.LAUNCH`);
-    None where its call states none."""
+    """The launch that traced a Mosaic GPU kernel, as its call's caller states it
+    (`launch_names.launch_declared`), beside its name, or an FFI kernel, as its call's frontend attribute
+    states it (`instrumentation.LAUNCH`); None where its call states none."""
 
     @property
     def operands(self) -> tuple[tuple[int, ...], ...]:
@@ -78,7 +78,8 @@ class KernelCall:
     @property
     def launched(self) -> str | None:
         """The digest of the launch that traced the call's kernel: its caller's, else its name's, which is its
-        launch's where the launch states no kernel's part (`report.named`; a Triton kernel's name whole)."""
+        launch's where the launch states no kernel's part (`launch_names.named`; a Triton kernel's name
+        whole)."""
         return self.caller or self.launch or kernel_names.kernel_of(self.name)[1]
 
 
@@ -420,7 +421,8 @@ def _kernel_name(location: ir.Location) -> tuple[str, str | None] | None:
     if named is None:
         return None
     stack = named.split("/")
-    # Less the launch the kernel's name carries (`report.named`), so a kernel reads as itself in every call.
+    # Less the launch the kernel's name carries (`launch_names.named`), so a kernel reads as itself in every
+    # call.
     return kernel_names.kernel_of(stack[-2] if len(stack) > 1 and stack[-1] == "mpmd_map" else stack[-1])[:2]
 
 

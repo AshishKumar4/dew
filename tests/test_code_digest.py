@@ -29,6 +29,22 @@ print(json.dumps({name: code_digest(*roots) for name, roots in (
        "logged": logged, "sites": closure("dew._computed")[1]}))
 """
 
+STORES = """
+import json
+from dew._code import code_digest
+from dew.nn.kernels import verdict_store
+
+
+def code(module):
+    return verdict_store.record_code(verdict_store.__name__, frozenset({module}))
+
+
+print(json.dumps({"derivation": code("dew.nn.kernels.templates.attention_mosaic"),
+                  "count": code("dew.nn.kernels.templates.emission"),
+                  "certification": code_digest("dew.nn.kernels.templates.report")}))
+"""
+"""The code a template's stored derivation and a stored count key on (`verdict_store.record_code`, as
+`stored_key` roots it), beside certification's own."""
 READER = '''from typing import TYPE_CHECKING
 
 from dew.nn.kernels import gpu_target
@@ -81,7 +97,10 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     function's own import or a nested guard's `else` changes the digest of the code importing it, one of a GPU
     family's template (`mosaic_sm90`) the certification's, and one of the rules or the cost model a stored
     derivation's, which a kernel's dispatch or a scan's derivation leaves (row 16118), as do Dew's products
-    (`dew.nn.precision`), which a derivation reads only as the traced programs its key holds apart. No
+    (`dew.nn.precision`), which a derivation reads only as the traced programs its key holds apart. An edit
+    of certification's code (`report`, the binaries it reads, the workers only it runs) keeps a template's
+    stored derivation and a stored count, which read its verdicts only as the refused configs their keys
+    hold; one of the template's base or of the counting moves them. No
     store's code holds an unreviewed dynamic import (none is the whole package's; nothing logged); a module
     importing by a computed name, through an alias of `import_module`, is the whole package's, its site
     logged."""
@@ -116,6 +135,15 @@ def test_a_stores_digest_follows_its_code_and_an_unreviewed_import_keys_the_whol
     now = digests(package / "nn" / "kernels" / "templates" / "mosaic_sm90.py")
     assert now["certification"] != kept["certification"] and now["derivation"] == kept["derivation"]
     assert digests(package / "nn" / "precision.py")["stored"] == now["stored"]
+    templates = package / "nn" / "kernels" / "templates"
+    stores = _edited_run(STORES, tree, tmp_path, ())
+    certified = _edited_run(STORES, tree, tmp_path, tuple(templates / name for name in (
+        "report.py", "assembled.py", "lowering_workers.py")))
+    assert certified["certification"] != stores["certification"]
+    assert (certified["derivation"], certified["count"]) == (stores["derivation"], stores["count"]), certified
+    derived = _edited_run(STORES, tree, tmp_path, (templates / "base.py",))
+    assert derived["derivation"] != certified["derivation"]
+    assert _edited_run(STORES, tree, tmp_path, (templates / "emission.py",))["count"] != derived["count"]
 
 
 READ = """

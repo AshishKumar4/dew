@@ -614,10 +614,10 @@ def reach(found: Seen, lowered: jax.stages.Lowered) -> Reach:
     """The launches of `found` and the foreign kernels a run of `lowered` may make, read in one walk of its
     reached calls (`lowered.reached_calls`): a call carrying a launch's digest is Dew's, one carrying none
     foreign. A call stating its caller (`KernelCall.caller`: a Mosaic GPU or FFI kernel's) reaches the
-    launch of that digest alone, its mode among it (`report.launch_digest`: a scan's reverse launch is not
-    its forward's, however alike their shapes and config); one naming its launch by its kernel's name alone
-    (a Triton or TPU call's, `report.named`), which states no mode, reaches the launches of its identity and
-    config in either."""
+    launch of that digest alone, its mode among it (`launch_names.launch_digest`: a scan's reverse launch is
+    not its forward's, however alike their shapes and config); one naming its launch by its kernel's name
+    alone (a Triton or TPU call's, `launch_names.named`), which states no mode, reaches the launches of its
+    identity and config in either."""
     from dew.nn.kernels.lowered import reached_calls
 
     called, named, foreign = set(), set(), {}

@@ -319,7 +319,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
     (`recurrence.Hooks.erase` 'read', `chunk_forward.forward`'s), which take their gradient. A `normed`
     call's output leaves through its gated norm in the output launch, a forward without a gradient's alone
     (`trained_form`)."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
 
     dtype = jnp.result_type(query, key, value)
@@ -348,15 +348,15 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
                                    values_gated=values_gated, unit_write=unit_write)
     trainable = trained_form(delta or erasing, rounded, dtype, per_key=g.ndim == 4, wide=wide, normed=normed)
 
-    # The launch tracing the forward (`report.launch_digest`), whose name the fast backward's kernels carry
-    # too (`report.relaunched`): JAX traces the backward after that launch's scope ended.
-    launch = report.launch_digest()
+    # The launch tracing the forward (`launch_names.launch_digest`), whose name the fast backward's kernels
+    # carry too (`launch_names.relaunched`): JAX traces the backward after that launch's scope ended.
+    launch = launch_names.launch_digest()
 
     def execute(operands, *, keeps):
         # A standalone forward may have wider tiles. Training and replay share the same layout.
         sides = dict(zip(_KEYED, operands[6:], strict=True))
         config = tiles if keeps else tiles.forward or tiles
-        with report.relaunched(launch):
+        with launch_names.relaunched(launch):
             return chunk_forward.kept_forward(*operands[:6], **sides, normed=normed, wide=wide,
                                               keeps=keeps, tiles=config, **run)
 
@@ -380,7 +380,7 @@ def mosaic_rule(query, key, value, g, beta, state=None, *, tiles, starts=None,
         if residuals is None:
             raise _refused_backward(dtype, delta, g)
         inverse, kept = residuals
-        with report.relaunched(launch):
+        with launch_names.relaunched(launch):
             *grads, dh0, dskip, dentries, dreads = mainloop_backward.gradients(
                 query, key, value, g, beta, state, *grads, starts=starts, firsts=firsts,
                 inverse=inverse, kept=kept, skip=skip, forked=table, reads=reads, decayed=decayed,
@@ -550,7 +550,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         """`priced_seconds`' each launch's, by its kernel's name (`kernel_names.kernel_of`: a forward alone's
         apart, `mainloop.named`), a name's launches summed; None where its emission counts a launch's work in
         none."""
-        from dew.nn.kernels.templates import emission, kernel_names, report
+        from dew.nn.kernels.templates import emission, kernel_names, launch_names
 
         joined = tiles.product(training)
         arrays, fill = programs.holes(dict(ba.arguments), lambda leaf: isinstance(leaf, _ARRAYS))
@@ -568,7 +568,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
             return pull(out)
 
         shapes = [jax.ShapeDtypeStruct(x.shape, x.dtype) for x in arrays]
-        with generation.assumed(target), report.launching(self, ba, joined):
+        with generation.assumed(target), launch_names.launching(self, ba, joined):
             traced = priced_trace(product, *shapes)
         if not (counted := emission.launched_kernels(traced.jaxpr)):
             return None

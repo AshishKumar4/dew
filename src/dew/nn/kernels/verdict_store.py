@@ -298,16 +298,30 @@ def store_choice(target: str, key: str, choice: Hashable) -> None:
         _queued_choices(target, directory, {key: envelope})
 
 
+CERTIFICATION = ("dew.nn.kernels.templates.report", "dew.nn.kernels.templates.assembled")
+"""The code a certification runs: a launch's kernels compiled alone and judged (`report`), their binaries
+read (`assembled`). A stored kernel record reads what it decides only as the values its key holds (a
+derivation's configs refused, `base._derivation_key`), so its code keys none of them (`record_code`)."""
+
+
+def record_code(root: str, provenance: frozenset[str] | None) -> list[str]:
+    """The code a stored kernel record of `root`'s keys on, of values whose `provenance` it names
+    (`dew._code.provenance_code`): theirs but certification's and what only it imports (`CERTIFICATION`,
+    `code_digest`'s `apart`), so an edit of certification keeps every lowering
+    (`launch_names.kernel_identity`), derivation and count (`stored_key`) its records hold, and one of the
+    code that makes them moves them."""
+    return provenance_code(root, provenance, apart=CERTIFICATION)
+
+
 def stored_key(provenance: frozenset[str] | None, *fields) -> str | None:
-    """What decides a stored launch decision (`base._derivation_key`, a launch's derived config) for a compile
-    target before it traces: its code (`dew._code.provenance_code`: an edit invalidates the stored entry),
-    the installed JAX, jaxlib and CUDA plugins, whose Mosaic GPU and XLA lower and compile it
-    (`dew._builds.installation`), caller-specific `fields`, and the environment a kernel's lowering and
-    compile read (`_keyed_environment`). None where the installation has no identity (an edited or source JAX
-    install, whose code no key states): decisions are not stored."""
-    # Rooted at certification's module as its keys always were (`report`, whose source the digest reads and
-    # never imports): every stored decision keyed as before.
-    return sealed_key(lambda: (provenance_code("dew.nn.kernels.templates.report", provenance), *fields))
+    """What decides a stored launch decision (`base._derivation_key`, a launch's derived config;
+    `emission._kept_key`, a kernel's count) for a compile target before it traces: its code (`record_code`:
+    an edit of it invalidates the stored entry, one of certification's none), the installed JAX, jaxlib and
+    CUDA plugins, whose Mosaic GPU and XLA lower and compile it (`dew._builds.installation`),
+    caller-specific `fields`, and the environment a kernel's lowering and compile read (`_keyed_environment`).
+    None where the installation has no identity (an edited or source JAX install, whose code no key states):
+    decisions are not stored."""
+    return sealed_key(lambda: (record_code(__name__, provenance), *fields))
 
 
 def sealed_key(stated: Callable[[], tuple | None]) -> str | None:

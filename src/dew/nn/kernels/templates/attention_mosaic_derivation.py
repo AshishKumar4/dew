@@ -299,7 +299,7 @@ the same tile shapes. Only the grid, work per slice and output lengths change wi
 def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, target: targets.GpuTarget,
                   residuals: Kept | None = None):
     """Count the primary forward or backward launches at the op's typed operands."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
     def call(*args):
         if residuals is None:
@@ -311,7 +311,7 @@ def _trace_priced(op, ba: tokamax.BoundArguments, operands: tuple, config, targe
     identity = refusals._identity(op, ba, target)
     call.__name__ = call.__qualname__ = (
         f"priced_{type(op).__name__}_l{refusals._digest(identity)}_c{refusals._digest(repr(config))}")
-    with report.launching(op, ba, config):
+    with launch_names.launching(op, ba, config):
         return emission.launched_kernels(launches.priced_trace(call, *operands).jaxpr)
 
 

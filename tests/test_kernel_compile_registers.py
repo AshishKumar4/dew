@@ -14,7 +14,7 @@ import pytest
 from fla_gdn_support import KernelCase
 from generation_support import COMPILES_ON_CPU, lowers
 
-from dew.nn.kernels.templates import assembled, kernel_names, refusals, report, sass
+from dew.nn.kernels.templates import assembled, kernel_names, launch_names, refusals, report, sass
 
 
 def _exchange_thunks(directory):
@@ -421,7 +421,8 @@ def _lowered_twice(*contexts) -> list[list[str]]:
     from dew.nn.kernels.templates import kept_lowerings
 
     launch, operands = _grouped_product()
-    previous = lowering_provider.set_provider(kept_lowerings.PallasLowerings(None, report.kernel_identity))
+    previous = lowering_provider.set_provider(
+        kept_lowerings.PallasLowerings(None, launch_names.kernel_identity))
     events = []
     try:
         for context, program in zip(contexts, (launch, lambda *values: launch(*values)), strict=True):

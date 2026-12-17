@@ -155,7 +155,7 @@ def _named(launch: str, products: tuple[str, ...]) -> str:
     """The name of `launch`'s walk of `products`: its own where it walks every output (the scores and the
     system), else `<launch>_<output>`, so a walk of one output is a kernel of its own name beside the walk of
     both, which a training call's backward and forward each launch (a kernel's name is its identity,
-    `report.named`: two bodies under one name are read as one)."""
+    `launch_names.named`: two bodies under one name are read as one)."""
     return launch if len(products) > 1 else "_".join((launch, *products))
 
 

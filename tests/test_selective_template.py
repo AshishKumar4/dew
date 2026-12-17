@@ -819,7 +819,7 @@ def test_a_routed_forked_training_step_compiles_spill_free(target):
 def test_a_launchs_backward_kernel_carries_its_launch(split):
     """The selective scan's training step lowered for an H100 (`kernel_compile.lowered_for`), pinned to its
     channel walk and to its split float2 forward: its backward kernel, which JAX traces on the pullback after
-    the launch's scope ended, carries the launch that traced its forward (`report.relaunched`), as every
+    the launch's scope ended, carries the launch that traced its forward (`launch_names.relaunched`), as every
     kernel of the launch does, the split forward's repair of flagged channels (`selective_repair`) beside its
     scan there, so a compile that finds it spilling refuses that launch and steps the backward's tokens down
     (row 3851). Each forward's kernels are its own: the split's scan, repair and backward, the walk's scan and
@@ -903,7 +903,7 @@ def test_a_decode_steps_scan_lowers_on_the_template(product, length, target):
     backward the channel walk's (`selective.walked_backward`) below a chunk, which its derivation prices
     below the blocked backward's 128-token block a channel, and the blocked one at a chunk's 32 tokens, past
     a thread's registers (`selective.walked_back_registers`); and every kernel carries the launch that traced
-    its forward (`report.relaunched`), so a compile that finds one spilling refuses that launch."""
+    its forward (`launch_names.relaunched`), so a compile that finds one spilling refuses that launch."""
     from kernel_compile import lowered_for
 
     from dew.nn.kernels.lowered import kernel_calls

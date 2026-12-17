@@ -545,7 +545,7 @@ class KernelOp(tokamax.Op):
 
     def run_bound(self, ba: tokamax.BoundArguments):
         """Execute this op on its bound arguments, including config selection and launch observation."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import launch_names, report
 
         config = self.config
         collected = keyed = admission = None
@@ -561,13 +561,13 @@ class KernelOp(tokamax.Op):
             config = self._checked(ba, self.completed(ba, config))
         # The launch runs on its bound arguments (the facts a template's `bind` states from its operands, as
         # its key reads them); its kernels carry it in their names, so a compile's reports name it
-        # (`report.launching`).
-        with report.launching(self, ba, config) as hooks:
+        # (`launch_names.launching`).
+        with launch_names.launching(self, ba, config) as hooks:
             if collected is not None and keyed is not None:
                 # Recorded whole once its config resolves: its key, its config and the launch as its kernels
                 # name it, which `tune` joins to the calls a run may make.
                 knobs = self.tuning_config(config)
-                collected.found.append(Observed(self, keyed, knobs, shaped(ba), report.launch_digest(),
+                collected.found.append(Observed(self, keyed, knobs, shaped(ba), launch_names.launch_digest(),
                                                 Placement.current(), admission))
             awaiting = report.awaiting()
             walk = None if awaiting is None else self.certified_walk(ba, config)
@@ -587,7 +587,7 @@ class KernelOp(tokamax.Op):
                   walk: Callable | None, awaiting: tuple | None = None):
         """Name hooked kernels from the programs their bodies ran, both in the call and when lowered
         alone. A certification captures the actual call unless the op states a narrower walk."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import launch_names, report
 
         if awaiting is None and not hooked:
             return walk(args, kwargs) if walk is not None else self._fwd(*args, config=config, **kwargs)[0]
@@ -601,7 +601,7 @@ class KernelOp(tokamax.Op):
                 return self._fwd(*args, config=config, **kwargs)[0]
 
             closed, shapes = jax.make_jaxpr(call, return_shape=True)(*arrays)
-            return closed.replace(jaxpr=report.kernels_renamed(closed.jaxpr)), shapes
+            return closed.replace(jaxpr=launch_names.kernels_renamed(closed.jaxpr)), shapes
 
         closed, shapes = renamed(walk)
         if awaiting is not None:
@@ -695,9 +695,9 @@ class KernelOp(tokamax.Op):
 
     def emitted(self, config: Hashable, kernel: str) -> Hashable:
         """What the kernel named `kernel` reads of `config` as it is emitted, its identity's part beside its
-        launch's (`report.named`): the whole config unless the op states a part each kernel reads alone, so a
-        change to one kernel's part leaves every other kernel's module unchanged. A stated part omitting what
-        its kernel reads serves a stale kernel; the gate's property holds it (test_recurrence_mosaic)."""
+        launch's (`launch_names.named`): the whole config unless the op states a part each kernel reads alone,
+        so a change to one kernel's part leaves every other kernel's module unchanged. A stated part omitting
+        what its kernel reads serves a stale kernel; the gate's property holds it (test_recurrence_mosaic)."""
         del kernel
         return config
 
@@ -877,7 +877,7 @@ class KernelOp(tokamax.Op):
         their abstract values, each of its array's manual axis type in its call's map
         (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
         compiled, not interpreted, where the launch takes `interpret`."""
-        from dew.nn.kernels.templates import report
+        from dew.nn.kernels.templates import launch_names
 
         dynamic, fill = programs.holes((ba.args, ba.kwargs),
                                        lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
@@ -891,7 +891,7 @@ class KernelOp(tokamax.Op):
                 return self(*args, **kwargs)
             # Traced as a call of it is (`__call__`): its kernels carry the launch's digest and state the
             # launch's register models (`refusals.Launch.kernels`).
-            with report.launching(self, ba, config) as hooks:
+            with launch_names.launching(self, ba, config) as hooks:
                 return self._captured(config, args, kwargs, hooks, walk)
 
         typed = [jax.typeof(leaf) for leaf in dynamic]
@@ -973,9 +973,9 @@ inside another (`dew.nn.kernels.options._Structure`)."""
 @dataclasses.dataclass(eq=False)
 class _Held:
     """A launch's held trace (`lowered_once`): its program, its outputs' structure, the kernels it named
-    (`report.naming`) and the launch whose trace made it (`caller`); the facts it read are its holder's
+    (`launch_names.naming`) and the launch whose trace made it (`caller`); the facts it read are its holder's
     (`_cache.holding`). `identity`, the launch whose trace it is alone, where the trace read its launch past
-    its carried kernels (`report.reading_launch`); None where it read none, any launch taking it."""
+    its carried kernels (`launch_names.reading_launch`); None where it read none, any launch taking it."""
 
     jaxpr: jax_core.Jaxpr
     outputs: _Structure
@@ -986,13 +986,13 @@ class _Held:
         default_factory=collections.OrderedDict)
 
     def bound(self, launched: str | None) -> Callable:
-        """Its jit for the launch `launched`, its kernels' calls carrying it (`report.recalled`); those of the
-        `LAUNCHES_BOUND` launches that took it last kept (`_cache.holding`)."""
-        from dew.nn.kernels.templates import report
+        """Its jit for the launch `launched`, its kernels' calls carrying it (`launch_names.recalled`); those
+        of the `LAUNCHES_BOUND` launches that took it last kept (`_cache.holding`)."""
+        from dew.nn.kernels.templates import launch_names
 
         def made() -> Callable:
             (outputs,) = self.outputs
-            run = jax_core.jaxpr_as_fun(report.recalled(self.jaxpr, self.caller, launched))
+            run = jax_core.jaxpr_as_fun(launch_names.recalled(self.jaxpr, self.caller, launched))
             return owned_program(lambda *xs: jax.tree.unflatten(outputs, run(*xs)))
 
         return _cache.holding(self.called, launched, made, LAUNCHES_BOUND)
@@ -1011,11 +1011,11 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     no operand held. Its trace is held under those and the trace state as the program tracing it reads it
     (`options.launch_context`), taken where
     each fact it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics
-    and operand types meet take one trace, its Mosaic GPU kernels named by its body (`report.held_body`) and
-    each call binding it, their calls carrying its own launch (`_Held.bound`), so a spill refuses each launch
-    that compiled it; a trace that read its launch past them (`report.reading_launch`: a Triton kernel's name)
-    is held under the tracing launch's identity too (`report.launch_identity`), its kernels named for it
-    (`report.renamed`). A call whose static arguments reach a
+    and operand types meet take one trace, its Mosaic GPU kernels named by its body (`launch_names.held_body`)
+    and each call binding it, their calls carrying its own launch (`_Held.bound`), so a spill refuses each
+    launch that compiled it; a trace that read its launch past them (`launch_names.reading_launch`: a Triton
+    kernel's name) is held under the tracing launch's identity too (`launch_names.launch_identity`), its
+    kernels named for it (`launch_names.renamed`). A call whose static arguments reach a
     closure (`holdable`), or one `unless` names, runs the launch itself: jit's cache would keep the closure,
     and any array it reaches, alive. Its kernels are of the form its statics state but the `configured`
     ones, those the template says its config carries (read by kernel names through `KernelOp.emitted`;
@@ -1037,7 +1037,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
         @functools.wraps(launch)
         def called(*args, **kwargs):
             # Certification loads where a launch traces, never as a template's module is imported.
-            from dew.nn.kernels.templates import report
+            from dew.nn.kernels.templates import launch_names
 
             given = dict(signature.bind(*args, **kwargs).arguments)
             builds = None if kernels is None else frozenset(kernels(launch, given))
@@ -1050,21 +1050,21 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
             # identity, which keys hooks by what they compute rather than their qualified names.
             use = _StaticUse()
             use.visit(stated)
-            identified = (stated, report.launch_identity().decode()) if use.unnamed else stated
+            identified = (stated, launch_names.launch_identity().decode()) if use.unnamed else stated
             form = opaque(parameter_key(identified))
             with refusals.forming(form, at=None if at is None else given.get(at)):
                 if unless() or not use.stable or any(
                         not holdable(statics[name]) for name in configured if name in statics):
-                    report.read_launch()
+                    launch_names.read_launch()
                     return calling(given)
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
                                                      if name not in statics})
                 # As the program tracing it reads it (`options.launch_context`): one trace held whether or
                 # not a program encloses the call (certification's lowering of it alone and a plain jit's).
-                with report.replayed():
+                with launch_names.replayed():
                     state = options.launch_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
-                caller, identity = report.launch_declared().get(LAUNCH), report.launch_identity()
+                caller, identity = launch_names.launch_declared().get(LAUNCH), launch_names.launch_identity()
                 types = tuple(map(jax.typeof, leaves))
                 key = (tuple(statics.items()), operands, types, state)
                 # What the trace's kernels read but their launch: its function and its operands' types, its
@@ -1076,7 +1076,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     def traced(*values):
                         return calling({**statics, **jax.tree.unflatten(operands, values)})
 
-                    with report.naming() as named, report.reading_launch() as read:
+                    with launch_names.naming() as named, launch_names.reading_launch() as read:
                         program = owned_program(traced).trace(*leaves)
                     strays = {kernel_names.kernel_of(took)[0] for *_, took in named if took is not None
                               and builds is not None and kernel_names.kernel_of(took)[0] not in builds}
@@ -1091,26 +1091,27 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                         return None
                     # Finalize each hook at the boundary that owns the trace. Renaming a held
                     # body's kernels on every bind would give MLIR a different callee per layer.
-                    lowered = report.kernels_renamed(program.jaxpr)
+                    lowered = launch_names.kernels_renamed(program.jaxpr)
                     made.append(_Held(lowered, (jax.tree.structure(program.out_info),), tuple(named), caller,
                                       identity if read else None))
                     return made[-1]
 
-                with report.held_body(body):
+                with launch_names.held_body(body):
                     found = _cache.holding(held, key, making, LAUNCHES_HELD)
                     # A held trace another launch made reading itself: this launch's own, held beside it.
                     if found is not None and not made and found.identity not in (None, identity):
                         found = _cache.holding(held, (key, identity), making, LAUNCHES_HELD)
                     # A held trace taken whose kernels this launch names otherwise read what its key leaves
                     # out (a nested launch's part): this launch's own, held beside it by those names.
-                    if found is not None and not made and (now := report.renamed(found.named)) is not None:
+                    if (found is not None and not made
+                            and (now := launch_names.renamed(found.named)) is not None):
                         found = _cache.holding(held, (key, now), making, LAUNCHES_HELD)
                         if found is not None and not made:
                             # Its own kernels' models registered on this launch, over the first trace's.
-                            report.renamed(found.named)
+                            launch_names.renamed(found.named)
                 if found is None or found.identity is not None:
                     # Run itself, or its launch's own trace: a trace holding it reads this launch.
-                    report.read_launch()
+                    launch_names.read_launch()
                 return calling(given) if found is None else found.bound(caller)(*leaves)
 
         return called
@@ -1337,8 +1338,8 @@ def shapes(value):
 class Observed(NamedTuple):
     """One launch traced under `seen`: its op and arguments as its key reads them (`KernelOp.keyed`), the
     config it took (`KernelOp.taken`: a pin, its key's pick or its heuristic) and the arguments it took it for
-    (its shapes, which its heuristic reads), its digest (`report.launch_digest`) and its placement, the GPU
-    it was chosen for (`Placement`: a compile-only GPU's, which no launch states once the trace ends)."""
+    (its shapes, which its heuristic reads), its digest (`launch_names.launch_digest`) and its placement, the
+    GPU it was chosen for (`Placement`: a compile-only GPU's, which no launch states once the trace ends)."""
 
     op: KernelOp
     keyed: tokamax.BoundArguments

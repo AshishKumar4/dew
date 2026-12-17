@@ -627,7 +627,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
     import tokamax
     from flax import linen as nn
 
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names, report
 
     placed = recipe.placement.certifying()
     mesh = placed.mesh
@@ -635,7 +635,7 @@ def _lowered(recipe: Recipe, began: float) -> Lowered:
                                                               jax.sharding.AxisType.Manual))
     arguments = tokamax.BoundArguments(recipe.op, jax.tree.map(
         lambda leaf: leaf.spec(held) if isinstance(leaf, _Array) else leaf, recipe.arguments))
-    provider = _Making(recipe.directory, report.kernel_identity)
+    provider = _Making(recipe.directory, launch_names.kernel_identity)
 
     devices = {device.id: device for device in mesh.devices.flat}
 

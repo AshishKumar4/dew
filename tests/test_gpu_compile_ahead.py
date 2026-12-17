@@ -519,7 +519,8 @@ compile_ = jax.stages.Lowered.compile
 
 
 def recorded(lowered, compiler_options=None, *args, **kwargs):
-    # A certification's own program (`report.named`'s `certified_` name), the options JAX compiles it under.
+    # A certification's own program (`launch_names.named`'s `certified_` name), the options JAX compiles it
+    # under.
     if "certified_" in lowered._lowering.stablehlo().operation.attributes["sym_name"].value:
         stated.append(compiler_options)
     return compile_(lowered, compiler_options, *args, **kwargs)

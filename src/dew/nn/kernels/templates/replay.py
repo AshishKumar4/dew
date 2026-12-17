@@ -87,9 +87,9 @@ def typed_map(run, avals: Sequence, mesh: jax.sharding.Mesh, manual: frozenset, 
     spec, on axes the map's mesh then states Explicit, as JAX states those only on; varying by JAX's cast);
     the boundary checking variance where the call's map did (`checked`, as its trace recorded it) or any
     operand is of a type (a checked map's variance an unchecked one within it keeps), the launch itself traced
-    under the call's own check, so its kernels are named and keyed as the program's (`report._named`); each
-    output stated whole (reduced cast to vary, varying summed, unreduced finished by its kind's collective).
-    The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
+    under the call's own check, so its kernels are named and keyed as the program's (`launch_names._named`);
+    each output stated whole (reduced cast to vary, varying summed, unreduced finished by its kind's
+    collective). The one construction both certifications of a launch in a map lower (`report.lowered_launch`,
     `replayed`)."""
     typed = [aval.mat for aval in avals]
     along = frozenset().union(*(each.reduced | each.unreduced for each in typed))

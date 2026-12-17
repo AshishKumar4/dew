@@ -147,7 +147,7 @@ def split_launch(launch, unit: int, alike: tuple[tuple[int, ...], ...] | None = 
     rewritten, no part of it traced again (a body's products and arrivals issued once, its Python state
     touched once); `launch` itself where `unit` is 0. `mosaic.kernel` builds every launch through it, so a
     derived form's own exponential splits where no call site reaches it."""
-    from dew.nn.kernels.templates import report
+    from dew.nn.kernels.templates import launch_names
 
     if unit <= 0:
         return launch
@@ -162,7 +162,7 @@ def split_launch(launch, unit: int, alike: tuple[tuple[int, ...], ...] | None = 
     @functools.wraps(launch)
     def split(*operands):
         closed, shape = jax.make_jaxpr(launch, return_shape=True)(*operands)
-        rewritten = type(closed)(report.rewrite_calls(closed.jaxpr, bodies_split), closed.consts)
+        rewritten = type(closed)(launch_names.rewrite_calls(closed.jaxpr, bodies_split), closed.consts)
         return jax.tree.unflatten(jax.tree.structure(shape), jcore.jaxpr_as_fun(rewritten)(
             *jax.tree.leaves(operands)))
 

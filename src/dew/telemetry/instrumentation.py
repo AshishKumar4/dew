@@ -730,7 +730,7 @@ def _instruction_flops(instruction: _Instruction, shapes: dict[str, tuple[int, .
 
 
 LAUNCH = "dew_launch"
-"""The frontend attribute an FFI kernel's call carries its launch's digest by (`report.launch_digest`):
+"""The frontend attribute an FFI kernel's call carries its launch's digest by (`launch_names.launch_digest`):
 dew_cutlass's, whose target names no launch (`lowered.KernelCall.launched`)."""
 
 MODEL_FLOPS = "dew_model_flops"

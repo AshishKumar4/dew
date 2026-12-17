@@ -68,7 +68,16 @@ from dew.nn.kda import KimiDeltaAttention
 from dew.nn.kernels import generation, recurrence, recurrence_chunk, targets
 from dew.nn.kernels.recurrence_chunk import Chunk, chunk, chunk_rounding, fast_rounding, simple_gla
 from dew.nn.kernels.selection import KernelRefused
-from dew.nn.kernels.templates import emission, kernel_names, mosaic, product, refusals, report, resources
+from dew.nn.kernels.templates import (
+    emission,
+    kernel_names,
+    launch_names,
+    mosaic,
+    product,
+    refusals,
+    report,
+    resources,
+)
 from dew.nn.kernels.templates.base import Unfitted
 from dew.nn.kernels.templates.recurrence import chunk_forward, intra, mainloop, mainloop_backward, template
 from dew.nn.kernels.templates.recurrence.template import mosaic_rule
@@ -1069,8 +1078,8 @@ def resource_operands(name: str, dtype, rows: int, length: int) -> list[jax.Shap
 def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
     """The 27B gated delta net's forward launched twice in one program on an H100, at the derived forward's
     tiles (`_ran`) and the first variant's at another value block, which each of its kernels reads: a
-    kernel's name compiled under both launches (`report.launching`) is gated on each launch's evidence, the
-    second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
+    kernel's name compiled under both launches (`launch_names.launching`) is gated on each launch's evidence,
+    the second's shared memory its own; one read by its name kept one's. The first variant's distinct tiles at
     the derived forward's block, the solve's issuer alone apart (`Tiles.issuers`), named every other kernel
     as the derived forward did."""
     target = 'sm90'
@@ -1086,7 +1095,7 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
         def fn(*operands):
             launched = []
             for tiles in (derived, variant):
-                with report.launching(template.MOSAIC, bound, tiles):
+                with launch_names.launching(template.MOSAIC, bound, tiles):
                     launched.append(chunk_forward.forward(*operands, tiles=tiles, starts=None,
                                                           max_segments=None, family=family))
             return launched
@@ -1106,7 +1115,7 @@ def test_the_resource_gate_reads_each_launch_of_one_kernel_apart():
 @lowers('sm90')
 def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
     """The 27B gated delta net's forward over 4089 tokens and over 4096 in one program on an H100, each at its
-    derived forward's tiles (`_ran`) under its own launch (`report.launching`): the mainloop pads both
+    derived forward's tiles (`_ran`) under its own launch (`launch_names.launching`): the mainloop pads both
     lengths to the same chunks, so its launches' statics meet, and each launch's kernels still carry its own
     launch's digest (`tuning.lowered_once` keys a trace on the launch tracing it). They shared one trace and
     the second's kernels were named for the first, a spill of one refused as the other (row 2941)."""
@@ -1127,7 +1136,7 @@ def test_two_launches_whose_padded_lengths_meet_name_their_own_kernels():
         outputs, at = [], 0
         for length in lengths:
             bound, tiles = launches[length]
-            with report.launching(template.MOSAIC, bound, tiles):
+            with launch_names.launching(template.MOSAIC, bound, tiles):
                 outputs.append(chunk_forward.forward(*flat[at:at + 6], tiles=tiles, starts=None,
                                                      max_segments=None, family=family))
             at += 6
@@ -1161,7 +1170,7 @@ def test_two_launches_apart_only_where_neither_builds_trace_once_each_naming_its
     def both(*flat):
         outputs = []
         for config in (tiles, capped):
-            with report.launching(template.MOSAIC, bound, config):
+            with launch_names.launching(template.MOSAIC, bound, config):
                 outputs.append(chunk_forward.forward(*flat, tiles=config, starts=None, max_segments=None,
                                                      family=family))
         return outputs
@@ -1880,9 +1889,9 @@ def stepped_down(target: str, group: tuple, refused: list, build: str) -> tuple:
 @pytest.mark.parametrize("first", [False, True], ids=["forward first", "gradient first"])
 def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_order(first):
     """A recurrence launch traced as its call runs it and as a gradient's product (`refusals.pulled`), in
-    either order in one process: each its own launch (`report.launch_digest`, its calls' caller), read back in
-    its own mode (`refusals.traced`, which a program's refusal's verdict keys on, `_held`), the two verdict
-    keys apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training
+    either order in one process: each its own launch (`launch_names.launch_digest`, its calls' caller), read
+    back in its own mode (`refusals.traced`, which a program's refusal's verdict keys on, `_held`), the two
+    verdict keys apart (`_verdict_key`). One digest for both, the registry kept the first mode, and a training
     program's refusal was stored as the forward's verdict, a later start meeting it again by a whole-program
     compile."""
     name, dtype = 'kimi-linear-kda', jnp.bfloat16
@@ -1897,8 +1906,8 @@ def test_a_launchs_call_and_its_gradients_product_are_two_launches_in_either_ord
         with contextlib.ExitStack() as scope:
             if reverse:
                 scope.enter_context(refusals.pulled())
-            with report.launching(template.MOSAIC, bound, tiles):
-                return report.launch_digest()
+            with launch_names.launching(template.MOSAIC, bound, tiles):
+                return launch_names.launch_digest()
 
     digests = {reverse: digest(reverse) for reverse in (first, not first)}
     assert digests[False] != digests[True]
@@ -1951,7 +1960,7 @@ def test_a_packed_key_decay_training_call_checks_forward_and_recomputed_kernels(
 def test_a_training_launchs_backward_kernels_carry_its_launch():
     """The gated delta rule's 16-bit training step on the template lowered for an H100: its fast backward's
     kernels, which JAX traces on the pullback after the launch's scope ended and a forward alone does not
-    run, carry the launch that traced its forward (`report.relaunched`), so a compile that finds one
+    run, carry the launch that traced its forward (`launch_names.relaunched`), so a compile that finds one
     spilling refuses that launch and steps its training tiles (row 3851)."""
     from kernel_compile import lowered_for
 
@@ -2201,7 +2210,7 @@ its last was."""
 def test_a_ladders_rung_reads_every_kernel_but_the_raised_one_from_the_lowering_cache(tmp_path):
     """In a process that keeps its lowerings as a run does (`RUNG_LOWERED`), the reverse walk's next
     rung lowers only the kernel its producer changed: every other kernel of the launch is the module it was
-    at the floor (its identity, `report.named`), read back from the lowerings a run keeps
+    at the floor (its identity, `launch_names.named`), read back from the lowerings a run keeps
     (`kept_lowerings.PallasLowerings`), whose key holds no caller metadata. Named by their launch's whole
     config, each rung lowered all nine of the launch's kernels again in Python. A rung that spills is
     refused, never the one kept: the template's that holds taken (`report.certified`)."""
