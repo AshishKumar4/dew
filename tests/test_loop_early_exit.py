@@ -234,8 +234,8 @@ def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_i
         return model.apply(entering, ids[:, 4:], decode=True, mutable=["cache", *collections], **given)[1]
 
     # Each row's first pass's gate, every pass run (`EXITS`): the threshold between them.
-    gates = decoded(paged, EXITS)[EXITS]["logits"][0]
-    first = np.asarray(jax.nn.sigmoid(gates), np.float64).reshape(2, -1)[:, -1]
+    every = decoded(paged, EXITS)
+    first = np.asarray(jax.nn.sigmoid(every[EXITS]["logits"][0]), np.float64).reshape(2, -1)[:, -1]
     early, late = int(np.argmax(first)), int(np.argmin(first))
     assert first[early] > first[late], first
     stopping = paged.clone(loop=dataclasses.replace(loop, exit_threshold=float(first.mean())))
@@ -252,6 +252,8 @@ def test_a_cached_token_exiting_early_keeps_its_exiting_passs_keys_at_its_slot_i
         (table,) = [leaf for path, leaf in named.items() if path.endswith(f"['{TABLE}']")]
         return np.asarray(keys)[:, int(np.asarray(table)[early, 1]), 0]
 
+    # The later passes rewrite that slot, which every pass run leaves other than its first pass's.
+    assert not np.array_equal(keys_at(every["cache"]), keys_at(once["cache"]))
     np.testing.assert_array_equal(keys_at(stopped["cache"]), keys_at(once["cache"]))
 
 
