@@ -628,7 +628,10 @@ mod tests {
     }
 
     fn build_two_leaf_session() -> MilpSession {
-        let target = target_by_generation("sm90").expect("sm90 target");
+        let target = rime_facts::work::PricedTarget::new(
+            target_by_generation("sm90").expect("sm90 target"),
+        )
+        .expect("valid sm90 target");
         let spec = RegionPriceSpec {
             target,
             schedule: PriceSchedule::Fused,
@@ -681,8 +684,10 @@ mod tests {
             (Work::default(), false, 0.0),
             (Work::default(), false, 0.0),
         ];
-        let greedy =
-            extract_greedy_dag_with(&graph, 0, |ns| spec.sum_nodes_to_cost(&works, ns)).unwrap();
+        let greedy = extract_greedy_dag_with(&graph, 0, |ns| {
+            spec.sum_nodes_to_cost(&works, ns).expect("sum_nodes_to_cost")
+        })
+        .unwrap();
         let greedy_cost = greedy.total_cost.clone();
         let base = build_milp_base(&graph, 0);
         MilpSession::new_region(

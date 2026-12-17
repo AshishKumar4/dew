@@ -37,11 +37,11 @@ from typing_extensions import TypeVar
 from dew._hashing import array_fingerprint
 from dew._records import JSON, finite
 from dew._stated import Unestablished, stated
-from dew.batch import (
-    BLOCKS_FIELD,
-    VALIDITY_FIELD,
+from dew.batch import BLOCKS_FIELD, VALIDITY_FIELD, Variables
+from dew.inputs.spec import Field
+from dew.interop.weights import decoding_storage
+from dew.layout import (
     Coordinates,
-    Variables,
     coordinates as laid_out,
     flat_field,
     prefix_sum,
@@ -50,8 +50,6 @@ from dew.batch import (
     valid_order,
     with_validity,
 )
-from dew.inputs.spec import Field
-from dew.interop.weights import decoding_storage
 from dew.nn.inputs import ModelInputs, PredictionPhase, Request, host_rows, local_rows, mesh_of, next_position
 from dew.nn.kernels.options import program
 from dew.nn.kv_cache import (

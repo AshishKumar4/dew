@@ -19,10 +19,13 @@ from pathlib import Path
 
 CORE = "libcudnn.so.9"
 
-STAMPS = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "dew" / "cudnn-owned"
-"""A stamp a set of library files found whole (`owns`), named by their identities as they stand (`identity`):
-a launch over the same files reads none of them again (row 17167: each launch hashed every library of an
-unchanged install)."""
+
+def stamps() -> Path:
+    """Where a stamp holds a set of library files found whole (`owns`), named by their identities as they
+    stand (`identity`), so a launch over the same files reads none of them again (row 17167: each launch
+    hashed every library of an unchanged install): the emulator's own cache, which its runner requires (row
+    17205: the user's cache, read-only on a host, failed a first launch whose own caches were writable)."""
+    return Path(os.environ["NVGPU_LEAN_CACHE"]) / "cudnn-owned"
 
 
 def distribution(name: str) -> importlib.metadata.Distribution | None:
@@ -59,7 +62,7 @@ def identity(held: list[tuple[Path, str]]) -> str:
 def owns(dist: importlib.metadata.Distribution, lib: Path) -> bool:
     """Whether `lib` holds `dist`'s libraries whole, the core among them, each as its RECORD hashes it (two
     wheels installed into one place share their paths, and the one installed last wins each file): hashed once
-    for the files as they stand, which a stamp then holds (`STAMPS`), and stamped only where they stood the
+    for the files as they stand, which a stamp then holds (`stamps`), and stamped only where they stood the
     same from before the hashing to after it."""
     files = [(file, Path(str(dist.locate_file(file)))) for file in dist.files or ()]
     mine = [(file, path) for file, path in files if path.parent.resolve() == lib.resolve()]
@@ -67,13 +70,13 @@ def owns(dist: importlib.metadata.Distribution, lib: Path) -> bool:
             if (record := file.hash) is not None and record.mode == "sha256" and path.is_file()]
     if not any(path.name == CORE for path, _ in held) or len(held) != len(mine):
         return False
-    before = identity(held)
-    if (STAMPS / before).is_file():
+    before, stamped = identity(held), stamps()
+    if (stamped / before).is_file():
         return True
     if not all(sha256(path) == recorded for path, recorded in held) or identity(held) != before:
         return False
-    STAMPS.mkdir(parents=True, exist_ok=True)
-    (STAMPS / before).touch()
+    stamped.mkdir(parents=True, exist_ok=True)
+    (stamped / before).touch()
     return True
 
 

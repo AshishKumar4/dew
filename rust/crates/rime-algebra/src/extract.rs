@@ -8,8 +8,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rime_canon::cert::{GraphView, tarjan_reachable};
-use rime_facts::catalog::TargetSpec;
-use rime_facts::work::{FusedSchedule, WalkSchedule, Work};
+use rime_facts::work::{FusedSchedule, PricedTarget, WalkSchedule, Work};
 
 /// Relative slack matching `extract.FEASIBLE` (1e-6) for lexicographic level bounds.
 pub const FEASIBLE_SLACK: f64 = 1e-6;
@@ -611,6 +610,13 @@ pub struct MultiLevelCost {
 }
 
 impl MultiLevelCost {
+    /// A cost no other is dearer than: +∞ at its first level.
+    pub fn unpayable() -> Self {
+        Self {
+            levels: vec![Level::new(Vec::new(), f64::INFINITY, 0.0)],
+        }
+    }
+
     pub fn zero(num_levels: usize) -> Self {
         Self {
             levels: vec![Level::default(); num_levels],
@@ -619,10 +625,8 @@ impl MultiLevelCost {
 
     /// Builds the 2-level `Fused` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
-    pub fn from_fused(work: &Work, target: &TargetSpec, extra: f64) -> Self {
-        let sched = FusedSchedule {
-            facts: target.clone(),
-        };
+    pub fn from_fused(work: &Work, target: &PricedTarget, extra: f64) -> Self {
+        let sched = FusedSchedule { facts: target };
         let pieces = sched.pieces(work);
         let peak = sched.spanned(work);
         let tie = sched.tiebreak(work);
@@ -636,10 +640,8 @@ impl MultiLevelCost {
 
     /// Builds the 2-level `Walk` schedule price directly from `rime-facts::Work`
     /// (matching `cost.Seconds.levels()`).
-    pub fn from_walk(work: &Work, target: &TargetSpec, extra: f64) -> Self {
-        let sched = WalkSchedule {
-            facts: target.clone(),
-        };
+    pub fn from_walk(work: &Work, target: &PricedTarget, extra: f64) -> Self {
+        let sched = WalkSchedule { facts: target };
         let pieces = sched.pieces(work);
         let peak = sched.spanned(work);
         let tie = sched.tiebreak(work);
@@ -2663,7 +2665,7 @@ mod tests {
 
     #[test]
     fn multi_level_fused_and_walk_costs_compose_from_rime_facts() {
-        let h100 = rime_facts::catalog::target_by_generation("sm90").unwrap();
+        let h100 = PricedTarget::new(rime_facts::catalog::target_by_generation("sm90").unwrap()).unwrap();
         let w_cheap = Work {
             flops: 1e9,
             ..Work::default()

@@ -574,6 +574,12 @@ def reads_picks() -> bool:
     return _READING.get()
 
 
+def price_settings() -> tuple[contextvars.ContextVar, ...]:
+    """The tuner's state a price states by its value (`options.price_settings`): whether launches read stored
+    picks (`reading`), which a priced choice leaves to them."""
+    return (_READING,)
+
+
 @contextlib.contextmanager
 def reading() -> Iterator[None]:
     """Launches traced within take the picks stored for their keys, as an opt-in tuning run's do (`tune`,
@@ -1034,7 +1040,9 @@ class KernelOp(tokamax.Op):
         None at the config `__call__` takes (derived; where a device certifies launches as it traces,
         `report.certified`, a config whose kernels spill refused for the next): a function of the call's
         arrays making this launch's kernels alone (its walk where it states one, `certified_walk`) and
-        their abstract values; compiled, not interpreted, where the launch takes `interpret`."""
+        their abstract values, each of its array's manual axis type in its call's map
+        (`programs.manual_spec`), which a certification's map casts it to (`report.lowered_launch`);
+        compiled, not interpreted, where the launch takes `interpret`."""
         dynamic, fill = programs.holes((ba.args, ba.kwargs),
                                        lambda leaf: hasattr(leaf, "shape") and hasattr(leaf, "dtype"))
         walk = None if config is None else self.certified_walk(ba, config)
@@ -1050,7 +1058,9 @@ class KernelOp(tokamax.Op):
             with report.launching(self, ba, config) as hooks:
                 return self._captured(config, args, kwargs, hooks, walk)
 
-        return fn, tuple(jax.ShapeDtypeStruct(leaf.shape, leaf.dtype) for leaf in dynamic)
+        typed = [jax.typeof(leaf) for leaf in dynamic]
+        return fn, tuple(programs.manual_spec(leaf.shape, leaf.dtype, each.mat, each.sharding.mesh)
+                         for leaf, each in zip(dynamic, typed, strict=True))
 
     def operands(self, specs: list[jax.ShapeDtypeStruct], seed: int) -> list[jax.Array]:
         """Arrays at `specs` to time the launch on: normal floats, zero integers."""
@@ -1161,7 +1171,7 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
     """A kernel launch jitted with the arguments its signature names among `static` static: JAX keys its
     program on them and its operands' shapes and dtypes, so each configuration is traced and lowered once,
     no operand held. Its trace is held under those and the trace state as the program tracing it reads it
-    (`options.program_context`), taken where
+    (`options.launch_context`), taken where
     each fact it read answers as it did (`_cache.holding`; `LAUNCHES_HELD` of them): launches whose statics
     and operand types meet take one trace, its Mosaic GPU kernels named by its body (`report.held_body`) and
     each call binding it, their calls carrying its own launch (`_Held.bound`), so a spill refuses each launch
@@ -1208,10 +1218,10 @@ def lowered_once(static: tuple[str, ...], *, configured: tuple[str, ...] = (), a
                     return calling(given)
                 leaves, operands = jax.tree.flatten({name: value for name, value in given.items()
                                                      if name not in statics})
-                # As the program tracing it reads it (`options.program_context`): one trace held whether or
+                # As the program tracing it reads it (`options.launch_context`): one trace held whether or
                 # not a program encloses the call (certification's lowering of it alone and a plain jit's).
                 with report.replayed():
-                    state = options.program_context()
+                    state = options.launch_context()
                 # Its statics its config's part: a launch apart in another kernel's alone takes it, rebound.
                 caller, identity = report.launch_declared().get(LAUNCH), report.launch_identity()
                 types = tuple(map(jax.typeof, leaves))

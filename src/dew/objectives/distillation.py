@@ -46,7 +46,7 @@ from typing_extensions import TypeVar
 
 from dew._records import UNREAD
 from dew.artifacts import Artifacts
-from dew.batch import Batch, Variables, without
+from dew.batch import LOOP_PASSES, Batch, Variables, without
 from dew.nn import categorical
 from dew.nn.precision import accumulated, at_least_fp32
 from dew.nn.protocols import OutputTable, StatesVocabulary, logits_width
@@ -280,13 +280,19 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
 
     @property
     def reads_pass_counts(self) -> bool:
-        """Its loss runs the student and a looped teacher at a microbatch's count, as each model's own loss
-        does (`predict`), the two holding one count as a phase's passes hold them (`PhasePasses`)."""
-        return self.student.reads_pass_counts and self.teacher.reads_pass_counts
+        """Its loss runs the student at a microbatch's count, as the student's own loss does (`predict`);
+        the frozen teacher runs its own passes (`counted_programs`)."""
+        return self.student.reads_pass_counts
 
     def counted_forward(self, module: nn.Module) -> str | None:
-        """The method the student's or the teacher's loss reads `module` by, which takes a call's count."""
-        return self.student.counted_forward(module) or self.teacher.counted_forward(module)
+        """The method the student's loss reads `module` by, which takes a call's count."""
+        return self.student.counted_forward(module)
+
+    def counted_programs(self) -> tuple[bool, ...]:
+        """The student's modules as the student counts them; the frozen teacher's none, which run their own
+        passes whatever count the run draws for the student, so neither the run's admission of its counts
+        nor its copies at each count nor their work resize them (`dew.training.phase_passes`)."""
+        return (*self.student.counted_programs(), *(False,) * len(self.teacher.program_key()))
 
     def substitute(self, modules: Sequence[nn.Module]) -> None:
         count = len(self.student.program_key())
@@ -403,8 +409,11 @@ class DistillationObjective(Objective[Loss, Effects], Generic[Loss, Effects]):
         statistics, aux, student = self.student.predict(
             student_variables, batch, self._student_step(step), train=step.training,
             layers=tuple(student_layer for _, student_layer in self.features), logits=whole)
+        # The frozen teacher runs its own passes: the count a run drew for the student's microbatch
+        # (`LOOP_PASSES`) is the student's, which a teacher of no loop, or of another, never reads.
         _, _, teacher = self.teacher.predict(
-            params[TEACHER], batch, replace(step, ema=None, training=False), train=False,
+            params[TEACHER], {name: value for name, value in batch.items() if name != LOOP_PASSES},
+            replace(step, ema=None, training=False), train=False,
             layers=tuple(teacher_layer for teacher_layer, _ in self.features), logits=whole)
         if (student.logits is not None and teacher.logits is not None
                 and student.logits.shape[-1] != teacher.logits.shape[-1]):

@@ -9,7 +9,7 @@ import pytest
 from memory_support import layer
 from model_support import TINY_DECODER, attending
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.backbones.causal_transformer import CausalTransformer
 from dew.nn.backbones.layer_plan import LayerKind
 from dew.nn.inputs import Admitted

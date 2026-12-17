@@ -148,29 +148,101 @@ def test_a_bf16_layers_chunked_form_is_as_exact_as_mamba_ssm(site, kernel):
     mamba3_sites.the_chunked_form_is_as_exact_as_mamba_ssm(kernel, site)
 
 
+def _layer(tokens: int, heads: int, width: int, groups: int, state: int, chunk: int) -> tuple:
+    """A bf16 layer's call (`chunk_mamba3`) of one row of `tokens`, `heads` heads of `width`, `groups` groups
+    of `state`: its forward's program, its gradient's, and their operands' shapes."""
+    row = (1, tokens)
+    headed, keys = (*row, heads), (*row, 1, groups, state)
+    operands = (jax.ShapeDtypeStruct((*row, 1, heads, width), jnp.bfloat16),
+                *(jax.ShapeDtypeStruct(headed, jnp.float32) for _ in range(2)),
+                *(jax.ShapeDtypeStruct(keys, jnp.bfloat16) for _ in range(2)),
+                jax.ShapeDtypeStruct(headed, jnp.float32),
+                jax.ShapeDtypeStruct((*row, groups, state // 4), jnp.float32))
+
+    def loss(*operands):
+        out, carried = chunk_mamba3(*operands, chunk_size=chunk)
+        return out.astype(jnp.float32).sum() + carried.state.sum()
+
+    return loss, jax.grad(loss, argnums=tuple(range(len(operands)))), operands
+
+
+def _launched(target: str, program, operands) -> set[str]:
+    """The kernels `program` launches traced for `target` (`programs.NATIVE_KERNELS`), by name, at any depth
+    (`programs.equations`)."""
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+
+    with generation.assumed(target):
+        traced = jax.make_jaxpr(program)(*operands)
+    return {str(equation.params.get("name_and_src_info", equation.params.get("name")))
+            for equation in programs.equations(traced.jaxpr) if equation.primitive in programs.NATIVE_KERNELS}
+
+
 def test_a_bf16_layer_trains_on_the_template():
     """A bf16 layer's call (`chunk_mamba3`) on an H100: its forward and its gradient each on the recurrence
     template (`generation.routes`), its op's output in bf16 as mamba_ssm's `y`, which the template's fast
     backward takes. Asked in fp32, its gradient fell to the portable math (row 16681)."""
     from dew.nn.kernels import generation
 
-    sites, tokens = mamba3_sites, (1, 256)
-    heads, keys = (*tokens, sites.HEADS), (*tokens, 1, sites.GROUPS, sites.STATE)
-    operands = (jax.ShapeDtypeStruct((*tokens, 1, sites.HEADS, sites.WIDTH), jnp.bfloat16),
-                *(jax.ShapeDtypeStruct(heads, jnp.float32) for _ in range(2)),
-                *(jax.ShapeDtypeStruct(keys, jnp.bfloat16) for _ in range(2)),
-                jax.ShapeDtypeStruct(heads, jnp.float32),
-                jax.ShapeDtypeStruct((*tokens, sites.GROUPS, sites.PAIRS), jnp.float32))
-
-    def loss(*operands):
-        out, carried = chunk_mamba3(*operands, chunk_size=sites.CHUNK)
-        return out.astype(jnp.float32).sum() + carried.state.sum()
-
-    for product in (loss, jax.grad(loss, argnums=tuple(range(len(operands))))):
+    sites = mamba3_sites
+    loss, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
+    for product in (loss, trained):
         with generation.assumed("sm90"), generation.routes() as found:
             jax.eval_shape(product, *operands)
         kernels = {route.kernel for route in found if route.choice == "gated_delta_rule"}
         assert kernels == {"mosaic_gpu"}, found
+
+
+def test_a_tpus_automatic_route_forwards_a_layer_on_its_scan_and_trains_it_on_the_template():
+    """A bf16 layer's call at mamba_ssm's Mamba3 defaults (64 heads of 64, state 128, one row of 2048 tokens:
+    the scoreboard's `mamba3-siso`) on a v5e: its forward launches the TPU's Pallas scan alone
+    (`recurrence_chunk.TPU_PORT`), 6.33 ms against the template's 6.46, and its gradient the recurrence
+    template's launches alone, 19.17 ms against the scan's forward and the portable math's gradient, 101.85
+    (REC-tputheme-v5e1-081dcb1f, row 17160)."""
+    loss, trained, operands = _layer(2048, 64, 64, 1, 128, 64)
+    forward, training = (_launched("v5e", program, operands) for program in (loss, trained))
+    assert forward and all(name.startswith("ssd") for name in forward), forward
+    assert training and all(name.startswith("recurrence") for name in training), training
+
+
+def _query_key_commits(forms: str) -> int:
+    """The warpgroup MMA groups a bf16 layer's gradient (`chunk_mamba3`) on the template commits in its
+    query/key launch, lowered for an H100 under the run's `forms`."""
+    import dataclasses
+
+    import jax.experimental.mosaic.gpu as mgpu
+    from jax.extend.mlir import ir
+    from kernel_compile import lowered_for
+
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.lowered import kernel_calls
+
+    sites = mamba3_sites
+    _, trained, operands = _layer(256, sites.HEADS, sites.WIDTH, sites.GROUPS, sites.STATE, sites.CHUNK)
+    numerics = dataclasses.replace(generation.numerics(), forms=forms)
+    with generation.run_precision(numerics), generation.chosen(gated_delta_rule="mosaic_gpu"):
+        lowered = lowered_for(trained, operands, "sm90")
+    (kernel,) = [call for call in kernel_calls(lowered)
+                 if call.kind == "mosaic_gpu" and call.name.startswith("recurrence_query_key")]
+    module, commits = mgpu.deserialized(kernel.ir), []
+
+    def counted(operation):
+        if operation.name == "llvm.inline_asm":
+            commits.append("wgmma.commit_group" in ir.StringAttr(operation.attributes["asm_string"]).value)
+        return ir.WalkResult.ADVANCE
+
+    with module.context:
+        module.operation.walk(counted)
+    return sum(commits)
+
+
+def test_a_bf16_layers_keys_gradient_sums_descending_under_the_accurate_forms_alone():
+    """A bf16 layer's gradient (`chunk_mamba3`) on the template on an H100: its keys' scores' gradient
+    summed from the chunk's last token (`issuer.Issuer.descended`, a warpgroup MMA group a 16-deep step) under
+    the run's accurate forms alone, its query/key launch committing more groups there than under its fast
+    forms, the default, which sum as mamba_ssm does, a group a product, though the call keeps fp32's parts
+    there (row 17319: both forms summed descending, alike)."""
+    assert _query_key_commits("accurate") > _query_key_commits("fast")
 
 
 def test_an_fp16_calls_reads_past_fp16s_range_stay_finite():

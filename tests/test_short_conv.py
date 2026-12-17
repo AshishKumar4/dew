@@ -267,6 +267,33 @@ def computes_causal_conv1d(dtype, out, shape, parts, taps, bias, valid, packed, 
     assert_rounds_where_the_reference_does(got_grads[0], want_grads[0], exact_grads[0], "dx")
 
 
+def test_a_one_turn_forward_plans_the_residency_its_walk_holds():
+    """A decode step's conv (eight tokens: one turn of its walk, which loads no next turn, `conv.ahead_turns`)
+    plans its forward's registers without a turn ahead (row 17297): Qwen3.5's normalised conv pieces, bf16
+    and unbiased, compiled for a B200 (compile-only), run unspilled within a cap that holds six programs a
+    multiprocessor, where a turn ahead charged to it planned 92 registers and five."""
+    from fla_gdn_support import KernelCase
+    from kernel_compile import compile_mosaic_kernels, mosaic_failures
+
+    from dew.nn.kernels.targets import TARGETS
+    from dew.nn.kernels.templates import scan
+
+    pieces = ((2048, 128), (2048, 128), (4096, None))
+
+    def forward(x, taps):
+        return short_conv.conv(x, taps, None, None, None, pieces, activation=True, eps=1e-6,
+                               dtype=jnp.bfloat16, interpret=False)
+
+    operands = (jax.ShapeDtypeStruct((1, 8, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((8192, 4), jnp.float32))
+    (record,) = compile_mosaic_kernels([KernelCase("a decode step's conv", lambda: (forward, operands))],
+                                       "sm100")
+    assert not mosaic_failures([record]), mosaic_failures([record])
+    (kernel,) = [k for k in record["kernels"] if "backward" not in k["kernel"]]
+    held = TARGETS["sm100"].multiprocessor.registers
+    assert kernel["spilled"] == 0 and kernel["cap"] * scan.THREADS * 6 <= held, kernel
+
+
 def test_the_backward_walks_a_b300_rows_spans_within_a_tenth_of_its_waves_least():
     """The short conv backward's spans (`conv.span`) for a row of Qwen3.5-9B's 12,288 tokens and its 8,192
     bf16 channels on a B300 (sm103: 148 multiprocessors), at two programs a multiprocessor (a 296-program
@@ -439,7 +466,7 @@ their gradient in each layout's own float32 order, past the gate's bound from it
 
 @pytest.mark.parametrize("layout", list(LAYOUTS))
 def test_documents_that_continue_another_convolve_after_their_chain_as_their_own_rows_do(layout):
-    """LFM2's gated short convolution over forks (`dew.batch.Forks`) gives each document's tokens, and the
+    """LFM2's gated short convolution over forks (`dew.layout.Forks`) gives each document's tokens, and the
     gradients through them, what its own row of its ancestors and itself gives (check 1;
     `forks_support`): each convolves after its chain's last tokens (`forked_conv`), through a parent shorter
     than the conv reads behind."""

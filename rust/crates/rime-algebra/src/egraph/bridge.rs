@@ -535,7 +535,7 @@ pub fn build_native_priced_term_graph(
             ctor,
             row,
         };
-        let (done, extra) = node_work_and_extra_view(&view, spec);
+        let (done, extra) = node_work_and_extra_view(&view, spec).map_err(|e| e.to_string())?;
         let reads_state = spec.schedule == PriceSchedule::Carry
             && child_eclasses
                 .iter()
@@ -737,7 +737,7 @@ pub fn build_native_priced_chunk_graph(
             ctor,
             row,
         };
-        let (done, extra) = chunk_node_work_and_extra_view(&view, spec);
+        let (done, extra) = chunk_node_work_and_extra_view(&view, spec).map_err(|e| e.to_string())?;
         let cost = spec.work_to_cost(&done, extra);
         graph.add_node(owner, sig.name, children, cost);
         node_refs.push(ExtractNodeRef {
@@ -1364,8 +1364,10 @@ mod tests {
         use crate::validate::validate_checked_term_dag_with_spec;
         use rime_facts::catalog::target_by_generation;
         use rime_facts::op_work::FormsTable;
+        use rime_facts::work::PricedTarget;
 
-        let target = target_by_generation("sm90").expect("sm90 target");
+        let target = PricedTarget::new(target_by_generation("sm90").expect("sm90 target"))
+            .expect("valid sm90 target");
         let leaf_info = LeafPriceInfo {
             shape: vec![64, 64],
             dtype: "float32".into(),
@@ -1482,6 +1484,7 @@ mod tests {
 
         let extracted = extract_greedy_dag_with(&bundle.graph, root_cls, |nodes| {
             spec.sum_nodes_to_cost(&bundle.node_works, nodes)
+                .expect("sum_nodes_to_cost")
         })
         .expect("greedy extraction");
         let (native_work, _, native_extra, _) = sum_chosen_work(
@@ -1490,7 +1493,8 @@ mod tests {
             &extracted.chosen_by_class,
             root_cls,
             false,
-        );
+        )
+        .expect("sum_chosen_work");
         let (checked_dag, chosen_orig_enode) = reconstruct_native_checked_dag(
             &sess.egraph,
             &bundle,

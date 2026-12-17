@@ -1521,9 +1521,12 @@ def _recurrence_kernels(call: Callable, operands: Sequence[jcore.Var], options: 
 
 def _recurrence_route_admits(call, operands, options, facts, source_dtype, common, seq_len) -> bool:
     """Check the actual forward and pullback layouts after proving token equivalence: the Mosaic template's as
-    its launch held them, fla's at the operands' common dtype, the TPU Pallas scan's fp32 (`_tpu_layout`)."""
+    its launch held them, fla's at the operands' common dtype, the TPU Pallas scan's fp32 (`_tpu_layout`).
+    The forward's alone at the compile point, past every derivative (`fusion.LOWERED_AS_REWRITTEN`): its
+    pullback, which no derivative there forms, cannot refuse it (a TPU's training kernel holds an fp32 state
+    in bf16 parts its forward's scan does not, row 17274)."""
     layouts = set()
-    for vjp in (False, True):
+    for vjp in (False,) if fusion.LOWERED_AS_REWRITTEN.get() else (False, True):
         admitted, kernels, captured = _recurrence_kernels(call, operands, options, vjp=vjp)
         if not admitted:
             return False

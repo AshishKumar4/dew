@@ -15,8 +15,8 @@ from model_support import attending, draft_taps
 from reference_error import assert_as_exact, declared_seeds, indexed_recording, recording, widened
 from speculative_support import assert_replay_drafts_as_a_prefill, block_draw, greedy_walk
 
-from dew.batch import coordinates as laid_out
 from dew.interop import Pretrained
+from dew.layout import coordinates as laid_out
 from dew.nn.inputs import ModelInputs
 from dew.sampling import Sample, Sampling, Speculative, generate
 

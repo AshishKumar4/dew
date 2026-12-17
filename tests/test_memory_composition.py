@@ -15,7 +15,7 @@ from model_support import attending, scanning, unrolled
 from port_support import row_names_port
 from reference_error import as_given, assert_as_exact, dew_path, equations, widened
 
-from dew.batch import coordinates
+from dew.layout import coordinates
 from dew.nn.inputs import AttentionMetadata, MixerCall
 from dew.nn.memory import CARRY, CHUNK, Gate, InContextMemory, MLPMemory
 

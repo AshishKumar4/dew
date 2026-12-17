@@ -32,7 +32,7 @@ use crate::extract::{
 };
 use crate::milp::{MilpOptionValue, MilpOracle, VerdictCache, VerdictTelemetry};
 use crate::pricing::{
-    ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, RegionPriceSpec,
+    ChunkCriticalPathEvaluator, ChunkPriceSpec, PriceSchedule, PricingFailure, RegionPriceSpec,
     RegionRawWorkEvaluator, sum_chosen_work,
 };
 use crate::scan_rules::ChunkSpec;
@@ -150,10 +150,12 @@ pub fn native_extract_from_egraph(
     })?;
     let carry_mode = price_spec.schedule == PriceSchedule::Carry;
 
+    let failed = PricingFailure::default();
     let greedy = extract_greedy_dag_with(&bundle.graph, root_cls, |nodes| {
-        price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)
-    })
-    .ok_or_else(|| {
+        failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes))
+    });
+    failed.checked()?;
+    let greedy = greedy.ok_or_else(|| {
         AlgebraError::ExtractionFailed("native greedy extraction found no acyclic DAG".into())
     })?;
 
@@ -163,7 +165,7 @@ pub fn native_extract_from_egraph(
         &greedy.chosen_by_class,
         root_cls,
         carry_mode,
-    );
+    )?;
     let greedy_cost =
         price_spec.summed_work_to_cost(&greedy_work, &greedy_seq_work, greedy_main_ex, greedy_seq_ex);
 
@@ -178,16 +180,19 @@ pub fn native_extract_from_egraph(
 
     if exact || checked {
         let mut evaluator = RegionRawWorkEvaluator::new(price_spec, &bundle.node_works);
-        match extract_exact_dag_monotone_slice(
+        let bnb_failed = PricingFailure::default();
+        let exact_out = extract_exact_dag_monotone_slice(
             &bundle.graph,
             root_cls,
             exact_step_budget,
             evaluator.can_prune(),
             greedy.clone(),
             |_chosen, nodes, len, out| evaluator.eval_into(&nodes[..len], out),
-            |_chosen, nodes| price_spec.sum_nodes_to_cost(&bundle.node_works, nodes),
-        )
-        .ok_or_else(|| {
+            |_chosen, nodes| bnb_failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)),
+        );
+        evaluator.failure()?;
+        bnb_failed.checked()?;
+        match exact_out.ok_or_else(|| {
             AlgebraError::ExtractionFailed("native exact B&B extraction found no acyclic DAG".into())
         })? {
             ExactExtraction::Solved(opt) => {
@@ -197,7 +202,7 @@ pub fn native_extract_from_egraph(
                     &opt.chosen_by_class,
                     root_cls,
                     carry_mode,
-                );
+                )?;
                 let opt_cost = price_spec.summed_work_to_cost(&w, &sw, me, se);
                 if checked && greedy_cost.is_dearer_than(&opt_cost) {
                     return Err(AlgebraError::GreedyDearerThanExact {
@@ -277,10 +282,13 @@ pub fn native_extract_from_egraph(
         let s_root = stable_bundle.root_class.ok_or_else(|| {
             AlgebraError::ExtractionFailed("missing root for stable extraction".into())
         })?;
+        let s_failed = PricingFailure::default();
         let s_res = extract_greedy_dag_with(&stable_bundle.graph, s_root, |nodes| {
-            stable_spec.sum_nodes_to_cost(&stable_bundle.node_works, nodes)
-        })
-        .ok_or_else(|| AlgebraError::ExtractionFailed("stable greedy extraction failed".into()))?;
+            s_failed.cost(stable_spec.sum_nodes_to_cost(&stable_bundle.node_works, nodes))
+        });
+        s_failed.checked()?;
+        let s_res = s_res
+            .ok_or_else(|| AlgebraError::ExtractionFailed("stable greedy extraction failed".into()))?;
         let s_dag = reconstruct_and_validate_term(
             egraph,
             &stable_bundle,
@@ -297,9 +305,12 @@ pub fn native_extract_from_egraph(
     let mut variants = Vec::new();
     if max_variants > 1 {
         let mut seen = Vec::new();
-        for res in extract_multiple_with(&bundle.graph, root_cls, max_variants, |nodes| {
-            price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)
-        }) {
+        let v_failed = PricingFailure::default();
+        let extracted_variants = extract_multiple_with(&bundle.graph, root_cls, max_variants, |nodes| {
+            v_failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes))
+        });
+        v_failed.checked()?;
+        for res in extracted_variants {
             let vdag = reconstruct_and_validate_term(
                 egraph,
                 &bundle,
@@ -326,9 +337,13 @@ pub fn native_extract_from_egraph(
                 .map(|r| vec![r.clone()]);
             let mut elem_dags = Vec::new();
             let mut seen_elem = Vec::new();
-            for res in extract_multiple_with(&bundle.graph, elem_cls, per_root_variants, |nodes| {
-                price_spec.sum_nodes_to_cost(&bundle.node_works, nodes)
-            }) {
+            let e_failed = PricingFailure::default();
+            let extracted_elem =
+                extract_multiple_with(&bundle.graph, elem_cls, per_root_variants, |nodes| {
+                    e_failed.cost(price_spec.sum_nodes_to_cost(&bundle.node_works, nodes))
+                });
+            e_failed.checked()?;
+            for res in extracted_elem {
                 let edag = reconstruct_and_validate_term(
                     egraph,
                     &bundle,
@@ -399,22 +414,28 @@ pub fn native_saturate_and_extract_region_full(
         let pre_bundle =
             build_native_priced_term_graph(&sess.egraph, &pre_facts, price_spec, root_name)
                 .map_err(AlgebraError::ExtractionFailed)?;
-        pre_bundle.root_class.and_then(|r| {
-            extract_greedy_dag_with(&pre_bundle.graph, r, |nodes| {
-                price_spec.sum_nodes_to_cost(&pre_bundle.node_works, nodes)
-            })
-            .map(|res| {
+        if let Some(r) = pre_bundle.root_class {
+            let pre_failed = PricingFailure::default();
+            let pre_res = extract_greedy_dag_with(&pre_bundle.graph, r, |nodes| {
+                pre_failed.cost(price_spec.sum_nodes_to_cost(&pre_bundle.node_works, nodes))
+            });
+            pre_failed.checked()?;
+            if let Some(res) = pre_res {
                 let (w, sw, me, se) = sum_chosen_work(
                     &pre_bundle.graph,
                     &pre_bundle.node_works,
                     &res.chosen_by_class,
                     r,
                     price_spec.schedule == PriceSchedule::Carry,
-                );
+                )?;
                 let cost = price_spec.summed_work_to_cost(&w, &sw, me, se);
-                (cost, w, me + se)
-            })
-        })
+                Some((cost, w, me + se))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -726,17 +747,23 @@ pub fn native_derive_scan_chunk(
         limited,
     };
 
+    let greedy_failed = PricingFailure::default();
     let greedy = extract_greedy_dag_with_choices(&bundle.graph, root_cls, |choices, _nodes, cls| {
-        price_spec
-            .price_dag_work_and_cost(&bundle.graph, &chunk_works, choices, cls)
-            .1
-    })
-    .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk greedy extraction failed".into()))?;
+        greedy_failed.cost(
+            price_spec
+                .price_dag_work_and_cost(&bundle.graph, &chunk_works, choices, cls)
+                .map(|(_, c)| c),
+        )
+    });
+    greedy_failed.checked()?;
+    let greedy = greedy
+        .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk greedy extraction failed".into()))?;
 
     let mut verdict_telemetry = VerdictTelemetry::default();
     if checked {
         let mut evaluator = ChunkCriticalPathEvaluator::new(&bundle.graph, price_spec, &chunk_works);
-        match extract_exact_dag_monotone_slice(
+        let bnb_failed = PricingFailure::default();
+        let exact_out = extract_exact_dag_monotone_slice(
             &bundle.graph,
             root_cls,
             exact_step_budget,
@@ -744,12 +771,17 @@ pub fn native_derive_scan_chunk(
             greedy.clone(),
             |chosen, nodes, len, out| evaluator.eval_into(chosen, &nodes[..len], root_cls, out),
             |chosen, _nodes| {
-                price_spec
-                    .price_dag_work_and_cost(&bundle.graph, &chunk_works, chosen, root_cls)
-                    .1
+                bnb_failed.cost(
+                    price_spec
+                        .price_dag_work_and_cost(&bundle.graph, &chunk_works, chosen, root_cls)
+                        .map(|(_, c)| c),
+                )
             },
-        )
-        .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk exact oracle returned None".into()))?
+        );
+        evaluator.failure()?;
+        bnb_failed.checked()?;
+        match exact_out
+            .ok_or_else(|| AlgebraError::ExtractionFailed("Chunk exact oracle returned None".into()))?
         {
             ExactExtraction::Solved(opt) => {
                 let (_, opt_cost) = price_spec.price_dag_work_and_cost(
@@ -757,7 +789,7 @@ pub fn native_derive_scan_chunk(
                     &chunk_works,
                     &opt.chosen_by_class,
                     root_cls,
-                );
+                )?;
                 if greedy.total_cost.is_dearer_than(&opt_cost) {
                     return Err(AlgebraError::GreedyDearerThanExact {
                         greedy: greedy.total_cost.levels[0].valued(),
@@ -779,7 +811,7 @@ pub fn native_derive_scan_chunk(
                     &chunk_works,
                     &greedy_fallback.chosen_by_class,
                     root_cls,
-                );
+                )?;
                 let mut milp_session = MilpSession::new_chunk(
                     bundle.graph.clone(),
                     chunk_works.clone(),
@@ -814,7 +846,7 @@ pub fn native_derive_scan_chunk(
         &chunk_works,
         &greedy.chosen_by_class,
         root_cls,
-    );
+    )?;
     Ok(NativeChunkDeriveResult {
         report,
         dag,

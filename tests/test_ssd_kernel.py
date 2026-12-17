@@ -537,8 +537,9 @@ def _narrowed_entries(hooks, seed: int):
 @pytest.mark.parametrize("case", ["siso", "mimo", "packed", "forked"])
 def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
     """Row 7940: turned scalar-decay calls (Mamba-3 SISO `apart=1`, MIMO `apart=2`, packed, and forked with
-    entry writes and load rotations) route to `'tpu'` under `GATED_DELTA` on an assumed v5e and lower both
-    forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
+    entry writes and load rotations), the TPU's scan named (a training call's automatic route takes the
+    template where it trains the call, row 17160), route to `'tpu'` under `GATED_DELTA` on an assumed v5e and
+    lower both forward and backward to Mosaic TPU `ssd_forward` and `ssd_backward` kernels."""
     from jax.sharding import AbstractDevice, AbstractMesh, AxisType
     from test_recurrence_chunk import TURNED, entering_documents
 
@@ -575,7 +576,8 @@ def test_turned_calls_route_to_tpu_and_lower_for_v5e(case):
 
     device = AbstractDevice(device_kind=TARGETS["v5e"].device_kind, num_cores=None, platform="tpu")
     mesh = AbstractMesh((1,), ("data",), axis_types=(AxisType.Auto,), abstract_device=device)
-    with assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.routes() as found:
+    with (assumed("v5e"), jax.sharding.use_abstract_mesh(mesh), generation.chosen(gated_delta_rule="tpu"),
+          generation.routes() as found):
         lowered = jax.jit(gradient).trace(operands, seeded).lower(lowering_platforms=("tpu",))
     routed = {taken.kernel for taken in found if taken.choice == recurrence_chunk.GATED_DELTA.choice}
     assert routed == {"tpu"}, (case, routed)
@@ -813,8 +815,9 @@ def test_v5e_forked_cancelling_entries_and_packed_scan_compile_without_vmem_oom_
 @pytest.mark.usefixtures("libtpu_shared")
 def test_v5e_turned_forked_and_oversized_rotations_compile():
     """Compile-only libtpu v5e qualification for the turned TPU route (row 7940):
-    (1) a turned forked call with entry writes (`entries=True`) and load rotations lowers and compiles both
-    `ssd_forward` and `ssd_backward` within v5e's 16 MiB scoped VMEM;
+    (1) a turned forked call with entry writes (`entries=True`) and load rotations, the TPU's scan named (a
+    training call's automatic route is the template's, row 17160), lowers and compiles both `ssd_forward`
+    and `ssd_backward` within v5e's 16 MiB scoped VMEM;
     (2) a 3,000-document turned forked call (`C=64, P=N=16`, 2 given slots, each document adding the other
     (`Chunk.adds`), no held/entries) whose rotation tables alone exceed physical `(8, 128)` VMEM tiles routes
     off the TPU's scan (to the template, whose table walk reads its slots from HBM, each added slot scaled
@@ -826,10 +829,11 @@ def test_v5e_turned_forked_and_oversized_rotations_compile():
     turned_cot = (turned_cot[0].astype(turned_op.value.dtype), turned_cot[1])
     turned_shapes = jax.tree.map(lambda leaf: jax.ShapeDtypeStruct(leaf.shape, leaf.dtype),
                                  (turned_op, turned_cot))
-    _compile_v5e(
-        lambda op, cot: with_gradients(lambda given: recurrence_chunk.chunk(TURNED, given, chunk_size=64))(
-            op, cot),
-        turned_shapes)
+    def scanned(op, cot):
+        with generation.chosen(gated_delta_rule="tpu"):
+            return with_gradients(lambda given: recurrence_chunk.chunk(TURNED, given, chunk_size=64))(op, cot)
+
+    _compile_v5e(scanned, turned_shapes)
 
     chunk_size, width, docs, seq_len = 64, 16, 3000, 3008
     rot_hooks = recurrence.Hooks(decay="scalar", delta=False, write_gate=True, scale=1.0, turns=4)

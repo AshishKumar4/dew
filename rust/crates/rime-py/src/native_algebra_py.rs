@@ -1346,7 +1346,7 @@ fn native_algebra_derive_scan_chunk<'py>(
         apart,
         across,
         readout_stride,
-        target: handle.spec.clone(),
+        target: handle.priced.clone(),
         schedule: parse_schedule(schedule)?,
         precision_names,
         asks_default,

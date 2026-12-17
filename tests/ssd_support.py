@@ -356,7 +356,7 @@ def mamba2_model_variables(arrays):
 
 def mamba2_model_hidden(model, variables, tokens, **fields):
     """The model's final normalized states over `tokens` `[B, S]`, its token `fields` laid out once."""
-    from dew.batch import field_coordinates
+    from dew.layout import field_coordinates
     from dew.nn.backbones.causal_transformer import CausalTransformer
 
     return model.apply(variables, tokens, method=CausalTransformer.hidden_and_mtp_inputs,

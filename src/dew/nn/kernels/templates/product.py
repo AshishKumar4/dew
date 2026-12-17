@@ -7,7 +7,7 @@ import dataclasses
 import functools
 import itertools
 from collections.abc import Callable, Iterator, Sequence
-from typing import NamedTuple, overload
+from typing import NamedTuple, Protocol, overload
 
 import jax
 import jax.numpy as jnp
@@ -389,12 +389,36 @@ class Support:
         return self._tiles[geometry]
 
 
+class Shaped(Protocol):
+    """An operand a product reads, its shape stated: a value, a tile in memory or a view of one."""
+
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+
+class Descending(NamedTuple):
+    """The product `lhs @ rhs` named `name`, its contraction summed from its last depths to its first
+    (`Issuer.descending`): over the tokens at and past a pair's own, a chunk's scores' gradient against its
+    queries (`recurrence_algebra.memory_gradients`' keys' product), whose terms fall with their token's
+    decay from the pair's own, so the smallest meet first. Summed from the first, each later term rounds
+    onto the pair's own at its size: a Mamba-2 rated scan's keys' gradient, trained under the accurate forms
+    over 128-token chunks, lay 1.82 times the recurrence's distance from float64, 0.94 times summed from
+    the last of its 16-row steps (private/rec-ratedqk-6, ledger 17126)."""
+
+    name: str
+    lhs: Shaped
+    rhs: Shaped
+
+
 class Blocks:
     """`count` products named `name` to sum, `left(j) @ right(j)` a block `j` (tiles in memory): one a
     block, which a mainloop may issue as a loop over `j`, its operands' fragments loaded a block at a time
     (`operands.Issuer.summed`), where unrolled ptxas held every block's at once. `count` an int, or a
     traced count (a looped walk's, its blocks to a traced row's diagonal): a traced count always loops
-    (`Issuer._entries`)."""
+    (`Issuer._entries`). `descending`: the blocks summed from the last to the first, each block's a
+    `Descending` product."""
 
-    def __init__(self, name: str, left: Callable, right: Callable, count: int | jax.Array):
+    def __init__(self, name: str, left: Callable, right: Callable, count: int | jax.Array, *,
+                 descending: bool = False):
         self.name, self.left, self.right, self.count = name, left, right, count
+        self.descending = descending
