@@ -24,7 +24,7 @@ variable [Division]
 set_option linter.concreteInstances false
 
 /-- [rime_algebra::validate::kernel::DtypeKind]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 315:0-322:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 316:0-324:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.DtypeKind where
@@ -33,10 +33,11 @@ inductive validate.kernel.DtypeKind where
 | Uint : validate.kernel.DtypeKind
 | Float : validate.kernel.DtypeKind
 | Complex : validate.kernel.DtypeKind
+| Extended : validate.kernel.DtypeKind
 | Opaque : validate.kernel.DtypeKind
 
 /-- [rime_algebra::validate::kernel::DtypeInfo]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 327:0-331:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 329:0-333:1
     Visibility: public -/
 structure validate.kernel.DtypeInfo where
   kind : validate.kernel.DtypeKind
@@ -44,14 +45,14 @@ structure validate.kernel.DtypeInfo where
   real : Std.U32
 
 /-- [rime_algebra::validate::kernel::Aval]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 335:0-338:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 337:0-340:1
     Visibility: public -/
 structure validate.kernel.Aval where
   dims : alloc.vec.Vec Std.Usize
   dtype : Std.U32
 
 /-- [rime_algebra::validate::kernel::BinaryPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 343:0-361:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 345:0-363:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.BinaryPrim where
@@ -74,7 +75,7 @@ inductive validate.kernel.BinaryPrim where
 | Rescale : validate.kernel.BinaryPrim
 
 /-- [rime_algebra::validate::kernel::ComparePrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 365:0-372:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 367:0-374:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.ComparePrim where
@@ -86,7 +87,7 @@ inductive validate.kernel.ComparePrim where
 | Gt : validate.kernel.ComparePrim
 
 /-- [rime_algebra::validate::kernel::UnaryPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 376:0-403:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 378:0-405:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.UnaryPrim where
@@ -118,7 +119,7 @@ inductive validate.kernel.UnaryPrim where
 | Not : validate.kernel.UnaryPrim
 
 /-- [rime_algebra::validate::kernel::ShapedPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 407:0-412:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 409:0-414:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.ShapedPrim where
@@ -128,7 +129,7 @@ inductive validate.kernel.ShapedPrim where
 | Squeeze : validate.kernel.ShapedPrim
 
 /-- [rime_algebra::validate::kernel::ReducePrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 416:0-420:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 418:0-422:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.ReducePrim where
@@ -137,7 +138,7 @@ inductive validate.kernel.ReducePrim where
 | Min : validate.kernel.ReducePrim
 
 /-- [rime_algebra::validate::kernel::ParamPrim]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 425:0-433:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 427:0-439:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.ParamPrim where
@@ -148,9 +149,10 @@ inductive validate.kernel.ParamPrim where
 | Reduce : validate.kernel.ReducePrim → validate.kernel.ParamPrim
 | Convert : validate.kernel.ParamPrim
 | Dot : validate.kernel.ParamPrim
+| AddAny : validate.kernel.ParamPrim
 
 /-- [rime_algebra::validate::kernel::DotContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 437:0-445:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 443:0-451:1
     Visibility: public -/
 structure validate.kernel.DotContract where
   lhs_batch : alloc.vec.Vec Std.Usize
@@ -162,18 +164,25 @@ structure validate.kernel.DotContract where
   made_dtype : Std.U32
 
 /-- [rime_algebra::validate::kernel::ParamContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 449:0-462:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 455:0-469:1
     Visibility: public -/
 structure validate.kernel.ParamContract where
   prim : validate.kernel.ParamPrim
   axes : alloc.vec.Vec Std.Usize
   dims : alloc.vec.Vec Std.Usize
-  new_dtype : Option Std.U32
+  out_dtype : Option Std.U32
   exponent : Std.I64
   dot : Option validate.kernel.DotContract
 
+/-- [rime_algebra::validate::kernel::Sides]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 474:0-477:1
+    Visibility: public -/
+structure validate.kernel.Sides where
+  first : Bool
+  second : Bool
+
 /-- [rime_algebra::validate::kernel::TermContract]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 469:0-478:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 488:0-500:1
     Visibility: public -/
 structure validate.kernel.TermContract where
   dtypes : alloc.vec.Vec validate.kernel.DtypeInfo
@@ -184,9 +193,12 @@ structure validate.kernel.TermContract where
   params : alloc.vec.Vec validate.kernel.ParamContract
   roots : alloc.vec.Vec validate.kernel.Aval
   trailing_roots : Bool
+  rescaled : alloc.vec.Vec validate.kernel.UnaryPrim
+  markers : Bool
+  root_sides : Option (alloc.vec.Vec validate.kernel.Sides)
 
 /-- [rime_algebra::validate::kernel::CheckedOp]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 484:0-556:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 506:0-578:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.CheckedOp where
@@ -263,7 +275,7 @@ inductive validate.kernel.CheckedOp where
 | ChunkSubstituted : validate.kernel.CheckedOp
 
 /-- [rime_algebra::validate::kernel::CheckedDag]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 561:0-568:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 583:0-590:1
     Visibility: public -/
 structure validate.kernel.CheckedDag where
   ops : alloc.vec.Vec validate.kernel.CheckedOp
@@ -274,7 +286,7 @@ structure validate.kernel.CheckedDag where
   root : Std.Usize
 
 /-- [rime_algebra::validate::kernel::NodeType]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 572:0-584:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 594:0-606:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.NodeType where
@@ -291,7 +303,7 @@ inductive validate.kernel.NodeType where
 | Chunk : validate.kernel.NodeType
 
 /-- [rime_algebra::validate::kernel::Fault]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 588:0-608:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 610:0-633:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.Fault where
@@ -305,26 +317,27 @@ inductive validate.kernel.Fault where
 | Dtype : validate.kernel.Fault
 | Shape : validate.kernel.Fault
 | Roots : validate.kernel.Fault
+| Phase : validate.kernel.Fault
 
 /-- [rime_algebra::validate::kernel::Rejected]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 612:0-615:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 637:0-640:1
     Visibility: public -/
 structure validate.kernel.Rejected where
   node : Std.Usize
   fault : validate.kernel.Fault
 
 /-- [rime_algebra::validate::kernel::Want]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1464:0-1471:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1655:0-1661:1 -/
 @[discriminant isize]
 inductive validate.kernel.Want where
 | Int : validate.kernel.Want
-| Number : validate.kernel.Want
+| Float : validate.kernel.Want
 | Str : validate.kernel.Want
 | Token : validate.kernel.Want
 | Chunk : validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::Language]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1542:0-1547:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1732:0-1737:1
     Visibility: public -/
 @[discriminant isize]
 inductive validate.kernel.Language where

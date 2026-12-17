@@ -309,8 +309,9 @@ pub fn dot_shape(
 // shape rules), every leaf, literal, state and parameter reads the frozen tables, and the root
 // has the frozen roots' abstract values.
 
-/// A dtype's kind, as JAX's dtype classes split them. `Opaque` is a value no arithmetic takes (an
-/// effect token, a PRNG key, `float0`): it only passes through.
+/// A dtype's kind, as JAX's dtype classes split them. No arithmetic takes an `Extended` dtype
+/// (`dtypes.extended`: a PRNG key) or an `Opaque` one (`float0`, a void dtype, an effect token);
+/// `eq` and `ne` take an extended one, never an opaque one; the shape primitives pass both through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DtypeKind {
     Bool,
@@ -318,6 +319,7 @@ pub enum DtypeKind {
     Uint,
     Float,
     Complex,
+    Extended,
     Opaque,
 }
 
@@ -430,6 +432,10 @@ pub enum ParamPrim {
     Reduce(ReducePrim),
     Convert,
     Dot,
+    /// `add_any` (`ad_util.add_jaxvals_p`), the sum of two tangents a `TermBinary(Add)` labels
+    /// (and `Fadd`, once contracted): operands of one shape and dtype (`add_abstract`'s
+    /// `typematch`, whose placement the producer keeps), never broadcast.
+    AddAny,
 }
 
 /// `dot_general`'s dimension numbers and dtypes as its equation states them.
@@ -453,18 +459,31 @@ pub struct ParamContract {
     pub axes: Vec<usize>,
     /// `broadcast_in_dim`'s `shape`, `reshape`'s `new_sizes`.
     pub dims: Vec<usize>,
-    /// `convert_element_type`'s and `bitcast_convert_type`'s `new_dtype`.
-    pub new_dtype: Option<u32>,
+    /// The result dtype the entry's equation fixes: `convert_element_type`'s and
+    /// `bitcast_convert_type`'s `new_dtype`, `mul`'s `out_dtype`.
+    pub out_dtype: Option<u32>,
     /// `integer_pow`'s `y`.
     pub exponent: i64,
     /// `dot_general`'s.
     pub dot: Option<DotContract>,
 }
 
+/// The sides of reduction state a value reads: the first (the running value) and the second (a
+/// merge's other operand).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sides {
+    pub first: bool,
+    pub second: bool,
+}
+
 /// What a `Term` DAG is checked against, frozen before saturation: the interned dtypes (`bool_dtype`
 /// the one comparisons make), each leaf's, literal's and reduction state's abstract value (dense
 /// by index), the parameter entries, and the roots' abstract values; with `trailing_roots`, a
-/// bundle may carry further roots after them (a derivation's helpers), each still typed.
+/// bundle may carry further roots after them (a derivation's helpers), each still typed. A
+/// derivation also declares the exponentials its `rescale` binds (`rescaled`, none outside a
+/// rescaled one), whether its markers (`TermHeld`, `TermStepped`, `TermMerged`, `TermFinished`)
+/// may appear, and the sides of state each of its roots' phase reads (`root_sides`: a reduction
+/// none, a step or a finish the first, a merge both).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TermContract {
     pub dtypes: Vec<DtypeInfo>,
@@ -475,6 +494,9 @@ pub struct TermContract {
     pub params: Vec<ParamContract>,
     pub roots: Vec<Aval>,
     pub trailing_roots: bool,
+    pub rescaled: Vec<UnaryPrim>,
+    pub markers: bool,
+    pub root_sides: Option<Vec<Sides>>,
 }
 
 /// Every extractable constructor of `Term`, `Token`/`Affine` and `Chunk`, with the atoms and
@@ -605,6 +627,9 @@ pub enum Fault {
     Shape,
     /// The root's abstract values are not the frozen roots'.
     Roots,
+    /// A derivation marker outside a derivation, or a root reading a side of state its phase
+    /// does not.
+    Phase,
 }
 
 /// The node a check rejects and why.
@@ -760,7 +785,7 @@ fn is_num(k: DtypeKind) -> bool {
 
 /// `_any`: every kind but an opaque one.
 fn is_any(k: DtypeKind) -> bool {
-    !matches!(k, DtypeKind::Opaque)
+    !matches!(k, DtypeKind::Extended | DtypeKind::Opaque)
 }
 
 /// `_ordered`.
@@ -861,16 +886,28 @@ fn reduce_code(p: ReducePrim) -> u8 {
     }
 }
 
+/// Whether a derivation declares `rescale` bound as the exponential `u`.
+fn rescales(c: &TermContract, u: UnaryPrim) -> bool {
+    let mut i = 0;
+    while i < c.rescaled.len() && unary_code(c.rescaled[i]) != unary_code(u) {
+        i += 1;
+    }
+    i < c.rescaled.len()
+}
+
 /// Whether a `TermBinary(prim)` node may name an entry binding `bound`: its own primitive, the
-/// plain one a contracted primitive is bound as, or `rescale`'s exponential.
-fn binary_binds(prim: BinaryPrim, bound: ParamPrim) -> bool {
+/// plain one a contracted primitive is bound as, `add_any` for `add` (or `fadd`), or the
+/// exponential the derivation declares its `rescale` as.
+fn binary_binds(c: &TermContract, prim: BinaryPrim, bound: ParamPrim) -> bool {
     match (prim, bound) {
         (BinaryPrim::Fadd, ParamPrim::Binary(q)) => binary_code(q) == binary_code(BinaryPrim::Add),
         (BinaryPrim::Fsub, ParamPrim::Binary(q)) => binary_code(q) == binary_code(BinaryPrim::Sub),
         (BinaryPrim::Fmul, ParamPrim::Binary(q)) => binary_code(q) == binary_code(BinaryPrim::Mul),
+        (BinaryPrim::Add | BinaryPrim::Fadd, ParamPrim::AddAny) => true,
         (BinaryPrim::Rescale, ParamPrim::Unary(u)) => {
-            unary_code(u) == unary_code(UnaryPrim::Exp)
-                || unary_code(u) == unary_code(UnaryPrim::Exp2)
+            (unary_code(u) == unary_code(UnaryPrim::Exp)
+                || unary_code(u) == unary_code(UnaryPrim::Exp2))
+                && rescales(c, u)
         }
         (BinaryPrim::Rescale, _) => false,
         (_, ParamPrim::Binary(q)) => binary_code(q) == binary_code(prim),
@@ -896,8 +933,9 @@ fn binary_accepts(prim: BinaryPrim, k: DtypeKind) -> bool {
     }
 }
 
-/// Whether operands of kinds `lk` and `rk` (of one dtype where `same`) fit `standard_naryop`'s
-/// dtype rule (`naryop_dtype_rule`), or `pow`'s (`_pow_dtype_rule`).
+/// Whether operands of kinds `lk` and `rk` fit `standard_naryop`'s dtype rule
+/// (`naryop_dtype_rule`), or `pow`'s (`_pow_dtype_rule`); `same` where they pass its
+/// `check_same_dtypes` (one dtype, or an entry fixing the result's).
 fn binary_kinds_ok(prim: BinaryPrim, lk: DtypeKind, rk: DtypeKind, same: bool) -> bool {
     match prim {
         BinaryPrim::Pow => is_inexact(lk) && is_num(rk) && (is_int(rk) || same),
@@ -905,21 +943,49 @@ fn binary_kinds_ok(prim: BinaryPrim, lk: DtypeKind, rk: DtypeKind, same: bool) -
     }
 }
 
-/// A binary node's dtype: its first operand's (`input_dtype`, `_pow_dtype_rule`).
-fn binary_dtype(c: &TermContract, prim: BinaryPrim, l: u32, r: u32) -> Result<u32, Fault> {
-    let lk = kind_of(c, l)?;
-    let rk = kind_of(c, r)?;
-    if binary_kinds_ok(prim, lk, rk, l == r) {
-        Ok(l)
-    } else {
-        Err(Fault::Dtype)
+/// The result dtype a `mul` entry fixes (`out_dtype`), which only `mul` binds.
+fn mul_out(p: &ParamContract) -> Option<u32> {
+    match p.prim {
+        ParamPrim::Binary(BinaryPrim::Mul) => p.out_dtype,
+        _ => None,
     }
 }
 
-/// The kinds a comparison takes: `eq` and `ne` any (an opaque value too), the orderings `_ordered`.
+/// A binary node's dtype: the one its `mul` entry fixes (`out`, which exempts the operands from
+/// sharing a dtype), else its first operand's (`input_dtype`, `_pow_dtype_rule`).
+fn binary_dtype(
+    c: &TermContract,
+    prim: BinaryPrim,
+    l: u32,
+    r: u32,
+    out: Option<u32>,
+) -> Result<u32, Fault> {
+    let lk = kind_of(c, l)?;
+    let rk = kind_of(c, r)?;
+    match out {
+        Some(d) => {
+            kind_of(c, d)?;
+            if binary_kinds_ok(prim, lk, rk, true) {
+                Ok(d)
+            } else {
+                Err(Fault::Dtype)
+            }
+        }
+        None => {
+            if binary_kinds_ok(prim, lk, rk, l == r) {
+                Ok(l)
+            } else {
+                Err(Fault::Dtype)
+            }
+        }
+    }
+}
+
+/// The kinds a comparison takes: `eq` and `ne` any or an extended one (`allow_extended_dtype`,
+/// never an opaque one such as `float0`), the orderings `_ordered`.
 fn compare_accepts(prim: ComparePrim, k: DtypeKind) -> bool {
     match prim {
-        ComparePrim::Eq | ComparePrim::Ne => true,
+        ComparePrim::Eq | ComparePrim::Ne => is_any(k) || matches!(k, DtypeKind::Extended),
         ComparePrim::Lt | ComparePrim::Le | ComparePrim::Ge | ComparePrim::Gt => is_ordered(k),
     }
 }
@@ -955,7 +1021,7 @@ fn reduce_binds(prim: ReducePrim, bound: ParamPrim) -> bool {
 
 /// A `convert_element_type` entry's `new_dtype`.
 fn convert_target(p: &ParamContract) -> Option<u32> {
-    match (p.prim, p.new_dtype) {
+    match (p.prim, p.out_dtype) {
         (ParamPrim::Convert, Some(d)) => Some(d),
         _ => None,
     }
@@ -1051,6 +1117,22 @@ fn same_aval(a: &Aval, b: &Aval) -> bool {
     a.dtype == b.dtype && same_dims(&a.dims, &b.dims)
 }
 
+/// `add_any`'s operands, of one shape and dtype (`typematch`'s), and its result.
+fn typematch(l: &Aval, r: &Aval) -> Result<NodeType, Fault> {
+    if l.dtype != r.dtype {
+        Err(Fault::Dtype)
+    } else if same_dims(&l.dims, &r.dims) {
+        Ok(NodeType::Term(copy_aval(l)))
+    } else {
+        Err(Fault::Shape)
+    }
+}
+
+/// A derivation marker, which only a derivation's contract admits.
+fn marked(c: &TermContract) -> Result<(), Fault> {
+    if c.markers { Ok(()) } else { Err(Fault::Phase) }
+}
+
 fn term(dims: Option<Vec<usize>>, dtype: u32) -> Result<NodeType, Fault> {
     match dims {
         Some(dims) => Ok(NodeType::Term(Aval { dims, dtype })),
@@ -1128,7 +1210,7 @@ fn unary(
             }
             _ => term(Some(copy_dims(&x.dims)), x.dtype),
         },
-        UnaryPrim::BitcastConvertType => bitcast(c, x, p.new_dtype),
+        UnaryPrim::BitcastConvertType => bitcast(c, x, p.out_dtype),
         _ => term(Some(copy_dims(&x.dims)), x.dtype),
     }
 }
@@ -1259,11 +1341,16 @@ fn term_node(
             let l = term_at(types, ch[0])?;
             let r = term_at(types, ch[1])?;
             let p = param_at(c, types, ch[2])?;
-            if !binary_binds(prim, p.prim) {
+            if !binary_binds(c, prim, p.prim) {
                 return Err(Fault::Param);
             }
-            let dtype = binary_dtype(c, prim, l.dtype, r.dtype)?;
-            term(broadcast2(&l.dims, &r.dims), dtype)
+            match p.prim {
+                ParamPrim::AddAny => typematch(l, r),
+                _ => {
+                    let dtype = binary_dtype(c, prim, l.dtype, r.dtype, mul_out(p))?;
+                    term(broadcast2(&l.dims, &r.dims), dtype)
+                }
+            }
         }
         CheckedOp::TermCompare(prim) => {
             arity(ch, 3)?;
@@ -1379,12 +1466,14 @@ fn term_node(
         }
         CheckedOp::TermHeld => {
             arity(ch, 2)?;
+            marked(c)?;
             let x = term_at(types, ch[0])?;
             side_ok(int_at(types, ch[1])?)?;
             Ok(NodeType::Term(copy_aval(x)))
         }
         CheckedOp::TermStepped | CheckedOp::TermMerged | CheckedOp::TermFinished => {
             arity(ch, 1)?;
+            marked(c)?;
             Ok(NodeType::Term(copy_aval(term_at(types, ch[0])?)))
         }
         CheckedOp::TermBundle => {
@@ -1426,9 +1515,8 @@ fn root_ok(c: &TermContract, root: &NodeType) -> bool {
     }
 }
 
-/// Types a `Term` DAG against its frozen contract: every node's abstract value by JAX's rules
-/// (`Rime.Algebra.Typing` states them), in node order, and the root's the frozen roots'.
-pub fn type_term_dag(dag: &CheckedDag, c: &TermContract) -> Result<Vec<NodeType>, Rejected> {
+/// Every node's abstract value by JAX's rules, in node order, and the root's the frozen roots'.
+fn type_nodes(dag: &CheckedDag, c: &TermContract) -> Result<Vec<NodeType>, Rejected> {
     check_layout(dag)?;
     let n = dag.ops.len();
     let mut types: Vec<NodeType> = Vec::new();
@@ -1459,12 +1547,110 @@ pub fn type_term_dag(dag: &CheckedDag, c: &TermContract) -> Result<Vec<NodeType>
     }
 }
 
+/// The side a `TermState` or `TermHeld` node reads, by its side atom.
+fn own_sides(dag: &CheckedDag, op: CheckedOp, ch: &[usize]) -> Sides {
+    let side = match op {
+        CheckedOp::TermState | CheckedOp::TermHeld if ch.len() == 2 => match dag.ops[ch[1]] {
+            CheckedOp::IntLit(v) => v,
+            _ => -1,
+        },
+        _ => -1,
+    };
+    Sides {
+        first: side == 0,
+        second: side == 1,
+    }
+}
+
+/// The sides either of two values reads.
+fn joined(a: Sides, b: Sides) -> Sides {
+    Sides {
+        first: a.first || b.first,
+        second: a.second || b.second,
+    }
+}
+
+/// The sides of state every node reads, in node order: its own and its children's.
+fn node_sides(dag: &CheckedDag) -> Vec<Sides> {
+    let n = dag.ops.len();
+    let mut reads: Vec<Sides> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let ch = &dag.child_indices[dag.child_indptr[i]..dag.child_indptr[i + 1]];
+        let mut r = own_sides(dag, dag.ops[i], ch);
+        let mut k = 0;
+        while k < ch.len() {
+            r = joined(r, reads[ch[k]]);
+            k += 1;
+        }
+        reads.push(r);
+        i += 1;
+    }
+    reads
+}
+
+/// Whether reading `got` stays within the sides `allowed`.
+fn within(got: Sides, allowed: Sides) -> bool {
+    (!got.first || allowed.first) && (!got.second || allowed.second)
+}
+
+/// Whether each root `roots[j]` reads only the sides `allowed[j]`.
+fn within_each(reads: &[Sides], roots: &[usize], allowed: &[Sides]) -> bool {
+    if roots.len() != allowed.len() {
+        return false;
+    }
+    let mut j = 0;
+    while j < roots.len() && within(reads[roots[j]], allowed[j]) {
+        j += 1;
+    }
+    j == roots.len()
+}
+
+/// Whether each root reads only the sides of state its phase allows: a bundle's elements (its
+/// vector's children), or the root itself.
+fn phases_ok(dag: &CheckedDag, allowed: &[Sides]) -> bool {
+    let reads = node_sides(dag);
+    let r = dag.root;
+    match dag.ops[r] {
+        CheckedOp::TermBundle => {
+            let kids = &dag.child_indices[dag.child_indptr[r]..dag.child_indptr[r + 1]];
+            if kids.is_empty() {
+                allowed.is_empty()
+            } else {
+                let v = kids[0];
+                let elems = &dag.child_indices[dag.child_indptr[v]..dag.child_indptr[v + 1]];
+                within_each(&reads, elems, allowed)
+            }
+        }
+        _ => allowed.len() == 1 && within(reads[r], allowed[0]),
+    }
+}
+
+/// Types a `Term` DAG against its frozen contract: every node's abstract value by JAX's rules
+/// (`Rime.Algebra.Typing` states them), in node order, the root's the frozen roots', and each
+/// root reading only the sides of state its phase does.
+pub fn type_term_dag(dag: &CheckedDag, c: &TermContract) -> Result<Vec<NodeType>, Rejected> {
+    let types = type_nodes(dag, c)?;
+    match &c.root_sides {
+        Some(allowed) => {
+            if phases_ok(dag, allowed) {
+                Ok(types)
+            } else {
+                Err(Rejected {
+                    node: dag.root,
+                    fault: Fault::Phase,
+                })
+            }
+        }
+        None => Ok(types),
+    }
+}
+
 /// A child sort a `Token`/`Affine` or `Chunk` constructor expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Want {
     Int,
-    /// A float atom, or an integer one.
-    Number,
+    Float,
     Str,
     Token,
     Chunk,
@@ -1474,7 +1660,7 @@ fn wanted(want: Want, t: &NodeType) -> bool {
     matches!(
         (want, t),
         (Want::Int, NodeType::Int(_))
-            | (Want::Number, NodeType::Int(_) | NodeType::Float)
+            | (Want::Float, NodeType::Float)
             | (Want::Str, NodeType::Str)
             | (Want::Token, NodeType::Token)
             | (Want::Chunk, NodeType::Chunk)
@@ -1499,7 +1685,7 @@ fn sorts(types: &[NodeType], ch: &[usize], wants: &[Want]) -> Result<(), Fault> 
 
 const NONE: [Want; 0] = [];
 const INT: [Want; 1] = [Want::Int];
-const NUMBER: [Want; 1] = [Want::Number];
+const FLOAT: [Want; 1] = [Want::Float];
 const STR: [Want; 1] = [Want::Str];
 const TOKEN: [Want; 1] = [Want::Token];
 const TOKEN2: [Want; 2] = [Want::Token, Want::Token];
@@ -1579,7 +1765,7 @@ fn sort_node(
             Ok(NodeType::Token)
         }
         (Language::Token, CheckedOp::TokenLiteral) => {
-            sorts(types, ch, &NUMBER)?;
+            sorts(types, ch, &FLOAT)?;
             Ok(NodeType::Token)
         }
         (
@@ -1737,6 +1923,9 @@ mod tests {
     const BOOL: u32 = 1;
     const U16: u32 = 2;
     const F64: u32 = 3;
+    const BF16: u32 = 4;
+    const KEY: u32 = 5;
+    const FLOAT0: u32 = 6;
 
     fn aval(dims: &[usize], dtype: u32) -> Aval {
         Aval {
@@ -1750,7 +1939,7 @@ mod tests {
             prim,
             axes: vec![],
             dims: vec![],
-            new_dtype: None,
+            out_dtype: None,
             exponent: 0,
             dot: None,
         }
@@ -1779,6 +1968,21 @@ mod tests {
                     bits: 64,
                     real: F64,
                 },
+                DtypeInfo {
+                    kind: DtypeKind::Float,
+                    bits: 16,
+                    real: BF16,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Extended,
+                    bits: 64,
+                    real: KEY,
+                },
+                DtypeInfo {
+                    kind: DtypeKind::Opaque,
+                    bits: 8,
+                    real: FLOAT0,
+                },
             ],
             bool_dtype: BOOL,
             leaves,
@@ -1787,6 +1991,9 @@ mod tests {
             params,
             roots,
             trailing_roots: false,
+            rescaled: vec![],
+            markers: false,
+            root_sides: None,
         }
     }
 
@@ -1890,7 +2097,7 @@ mod tests {
     fn bitcast_convert_type_follows_the_bit_widths() {
         let bitcast = |x: Aval, new: u32| {
             let mut p = param(ParamPrim::Unary(UnaryPrim::BitcastConvertType));
-            p.new_dtype = Some(new);
+            p.out_dtype = Some(new);
             let d = dag(&[
                 (CheckedOp::IntLit(0), &[]),
                 (CheckedOp::TermLeaf, &[0]),
@@ -1934,10 +2141,9 @@ mod tests {
         let roots = vec![aval(&[2], F32)];
         let typed = |op: BinaryPrim, bound: ParamPrim| {
             let d = over_two_leaves(CheckedOp::TermBinary(op), true);
-            root_of(
-                &d,
-                &contract(leaves.clone(), vec![param(bound)], roots.clone()),
-            )
+            let mut c = contract(leaves.clone(), vec![param(bound)], roots.clone());
+            c.rescaled = vec![UnaryPrim::Exp2];
+            root_of(&d, &c)
         };
         let added = Ok(NodeType::Term(aval(&[2], F32)));
         let unbound = Err(Rejected {
@@ -1964,6 +2170,140 @@ mod tests {
             typed(BinaryPrim::Rescale, ParamPrim::Binary(BinaryPrim::Mul)),
             unbound
         );
+        assert_eq!(
+            typed(BinaryPrim::Rescale, ParamPrim::Unary(UnaryPrim::Exp)),
+            unbound
+        );
+        assert_eq!(typed(BinaryPrim::Fadd, ParamPrim::AddAny), added);
+        assert_eq!(typed(BinaryPrim::Sub, ParamPrim::AddAny), unbound);
+    }
+
+    #[test]
+    fn mul_out_dtype_fixes_the_result_of_operands_of_any_number_dtypes() {
+        let typed = |l: Aval, r: Aval, out: Option<u32>| {
+            let mut p = param(ParamPrim::Binary(BinaryPrim::Mul));
+            p.out_dtype = out;
+            let d = over_two_leaves(CheckedOp::TermBinary(BinaryPrim::Fmul), true);
+            root_of(&d, &contract(vec![l, r], vec![p], vec![aval(&[8], F32)]))
+        };
+        let widened = Ok(NodeType::Term(aval(&[8], F32)));
+        assert_eq!(
+            typed(aval(&[8], BF16), aval(&[8], BF16), Some(F32)),
+            widened
+        );
+        assert_eq!(typed(aval(&[8], BF16), aval(&[8], F32), Some(F32)), widened);
+        assert_eq!(
+            typed(aval(&[8], BF16), aval(&[8], F32), None),
+            Err(Rejected {
+                node: 4,
+                fault: Fault::Dtype
+            })
+        );
+        assert_eq!(
+            typed(aval(&[8], BF16), aval(&[8], BOOL), Some(F32)),
+            Err(Rejected {
+                node: 4,
+                fault: Fault::Dtype
+            })
+        );
+    }
+
+    #[test]
+    fn add_any_takes_one_shape_and_dtype_where_add_broadcasts() {
+        let typed = |bound: ParamPrim| {
+            let d = over_two_leaves(CheckedOp::TermBinary(BinaryPrim::Fadd), true);
+            let leaves = vec![aval(&[], F32), aval(&[8], F32)];
+            root_of(
+                &d,
+                &contract(leaves, vec![param(bound)], vec![aval(&[8], F32)]),
+            )
+        };
+        assert_eq!(
+            typed(ParamPrim::Binary(BinaryPrim::Add)),
+            Ok(NodeType::Term(aval(&[8], F32)))
+        );
+        assert_eq!(
+            typed(ParamPrim::AddAny),
+            Err(Rejected {
+                node: 4,
+                fault: Fault::Shape
+            })
+        );
+        let tangents = over_two_leaves(CheckedOp::TermBinary(BinaryPrim::Add), true);
+        let same = contract(
+            vec![aval(&[8], FLOAT0), aval(&[8], FLOAT0)],
+            vec![param(ParamPrim::AddAny)],
+            vec![aval(&[8], FLOAT0)],
+        );
+        assert_eq!(
+            root_of(&tangents, &same),
+            Ok(NodeType::Term(aval(&[8], FLOAT0)))
+        );
+    }
+
+    #[test]
+    fn equality_takes_an_extended_dtype_but_never_an_opaque_one() {
+        let compared = |prim: ComparePrim, dtype: u32| {
+            let d = over_two_leaves(CheckedOp::TermCompare(prim), true);
+            let leaves = vec![aval(&[4], dtype), aval(&[4], dtype)];
+            let p = param(ParamPrim::Compare(prim));
+            root_of(&d, &contract(leaves, vec![p], vec![aval(&[4], BOOL)]))
+        };
+        let rejected = Err(Rejected {
+            node: 4,
+            fault: Fault::Dtype,
+        });
+        assert_eq!(
+            compared(ComparePrim::Eq, KEY),
+            Ok(NodeType::Term(aval(&[4], BOOL)))
+        );
+        assert_eq!(compared(ComparePrim::Ne, FLOAT0), rejected);
+        assert_eq!(compared(ComparePrim::Lt, KEY), rejected);
+    }
+
+    #[test]
+    fn a_derivation_admits_only_the_markers_and_state_sides_it_declares() {
+        // Root 0 `stepped(x + state(0, side 1))`, nested; root 1 `state(0, side 0)`.
+        let d = dag(&[
+            (CheckedOp::IntLit(0), &[]),
+            (CheckedOp::TermLeaf, &[0]),
+            (CheckedOp::IntLit(1), &[]),
+            (CheckedOp::TermState, &[0, 2]),
+            (CheckedOp::TermBinary(BinaryPrim::Add), &[1, 3, 0]),
+            (CheckedOp::TermStepped, &[4]),
+            (CheckedOp::TermState, &[0, 0]),
+            (CheckedOp::VecOf, &[5, 6]),
+            (CheckedOp::TermBundle, &[7]),
+        ]);
+        let first = Sides {
+            first: true,
+            second: false,
+        };
+        let both = Sides {
+            first: true,
+            second: true,
+        };
+        let checked = |markers: bool, root_sides: Option<Vec<Sides>>| {
+            let mut c = contract(
+                vec![aval(&[2], F32)],
+                vec![param(ParamPrim::Binary(BinaryPrim::Add))],
+                vec![aval(&[2], F32), aval(&[2], F32)],
+            );
+            c.states = vec![aval(&[2], F32)];
+            c.markers = markers;
+            c.root_sides = root_sides;
+            type_term_dag(&d, &c).map(|_| ())
+        };
+        let phase = |node| {
+            Err(Rejected {
+                node,
+                fault: Fault::Phase,
+            })
+        };
+        assert_eq!(checked(false, None), phase(5));
+        assert_eq!(checked(true, Some(vec![both, first])), Ok(()));
+        assert_eq!(checked(true, Some(vec![first, both])), phase(8));
+        assert_eq!(checked(true, Some(vec![both])), phase(8));
     }
 
     #[test]
@@ -2032,6 +2372,19 @@ mod tests {
                 node: 0,
                 fault: Fault::Sort
             })
+        );
+        let integral = dag(&[(CheckedOp::IntLit(1), &[]), (CheckedOp::TokenLiteral, &[0])]);
+        assert_eq!(
+            sort_dag(&integral, Language::Token),
+            Err(Rejected {
+                node: 1,
+                fault: Fault::Sort
+            })
+        );
+        let value = dag(&[(CheckedOp::IntLit(1), &[]), (CheckedOp::TokenValue, &[0])]);
+        assert_eq!(
+            sort_dag(&value, Language::Token).map(|t| t[1].clone()),
+            Ok(NodeType::Token)
         );
         let gram = dag(&[
             (CheckedOp::ChunkEntering, &[]),

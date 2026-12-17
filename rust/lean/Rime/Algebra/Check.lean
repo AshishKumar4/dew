@@ -70,29 +70,143 @@ theorem reduce_accepts_eq (p : ReducePrim) (k : DtypeKind) :
     reduce_accepts p k = ok (reduceAcceptsK p k) := by
   cases p <;> cases k <;> simp [reduce_accepts, reduceAcceptsK]
 
-theorem binary_binds_eq (p : BinaryPrim) (b : ParamPrim) :
-    binary_binds p b = ok (binaryBindsP p b) := by
-  cases p <;> rcases b with q | q | q | q | q | _ | _ <;> (try cases q) <;>
+/-- `unary_code`'s value. -/
+def ucode : UnaryPrim → Std.U8
+  | .Sign => 0#u8
+  | .IntegerPow => 1#u8
+  | .Square => 2#u8
+  | .ErfInv => 3#u8
+  | .IsFinite => 4#u8
+  | .OptimizationBarrier => 5#u8
+  | .BitcastConvertType => 6#u8
+  | .Neg => 7#u8
+  | .Abs => 8#u8
+  | .Exp => 9#u8
+  | .Exp2 => 10#u8
+  | .Log => 11#u8
+  | .Log2 => 12#u8
+  | .Log1p => 13#u8
+  | .Expm1 => 14#u8
+  | .Sqrt => 15#u8
+  | .Rsqrt => 16#u8
+  | .Tanh => 17#u8
+  | .Logistic => 18#u8
+  | .Sin => 19#u8
+  | .Cos => 20#u8
+  | .Erf => 21#u8
+  | .Floor => 22#u8
+  | .Ceil => 23#u8
+  | .Round => 24#u8
+  | .Not => 25#u8
+
+theorem unary_code_eq (p : UnaryPrim) : unary_code p = ok (ucode p) := by
+  cases p <;> rfl
+
+/-- `ucode`'s left inverse. -/
+def unaryOfCode : ℕ → UnaryPrim
+  | 0 => .Sign | 1 => .IntegerPow | 2 => .Square | 3 => .ErfInv | 4 => .IsFinite
+  | 5 => .OptimizationBarrier | 6 => .BitcastConvertType | 7 => .Neg | 8 => .Abs | 9 => .Exp
+  | 10 => .Exp2 | 11 => .Log | 12 => .Log2 | 13 => .Log1p | 14 => .Expm1 | 15 => .Sqrt
+  | 16 => .Rsqrt | 17 => .Tanh | 18 => .Logistic | 19 => .Sin | 20 => .Cos | 21 => .Erf
+  | 22 => .Floor | 23 => .Ceil | 24 => .Round | _ => .Not
+
+theorem unaryOfCode_ucode (p : UnaryPrim) : unaryOfCode (ucode p).val = p := by
+  cases p <;> rfl
+
+theorem ucode_inj {p q : UnaryPrim} (h : ucode p = ucode q) : p = q := by
+  rw [← unaryOfCode_ucode p, h, unaryOfCode_ucode]
+
+instance : Inhabited UnaryPrim := ⟨.Sign⟩
+
+theorem vlt_len_iff {α : Type} (i : Std.Usize) (v : alloc.vec.Vec α) :
+    i < alloc.vec.Vec.len v ↔ i.val < v.length := by
+  constructor
+  · intro h; have := (UScalar.lt_equiv i (alloc.vec.Vec.len v)).mp h
+    rwa [alloc.vec.Vec.len_val] at this
+  · intro h
+    exact (UScalar.lt_equiv i (alloc.vec.Vec.len v)).mpr (by rw [alloc.vec.Vec.len_val]; exact h)
+
+/-- `rescales`' loop: no declared exponential before `i` is `u`. -/
+def Unrescaled (c : TermContract) (u : UnaryPrim) (i : Std.Usize) : Prop :=
+  i.val ≤ c.rescaled.length ∧ ∀ j < i.val, c.rescaled.val[j]! ≠ u
+
+/-- Whether the derivation declares `rescale` bound as `u`. -/
+theorem rescales_spec (c : TermContract) (u : UnaryPrim) :
+    rescales c u ⦃ b => b = c.rescaled.val.contains u ⦄ := by
+  unfold rescales
+  have hrl : c.rescaled.length = c.rescaled.val.length := rfl
+  apply WP.spec_bind (Pₘ := fun (vi : alloc.vec.Vec UnaryPrim × Std.Usize) =>
+    vi.1 = c.rescaled ∧ Unrescaled c u vi.2 ∧
+      (vi.2.val < c.rescaled.length → c.rescaled.val[vi.2.val]! = u))
+  · unfold rescales_loop
+    apply loop.spec_decr_nat (fun (i : Std.Usize) => c.rescaled.length - i.val) (Unrescaled c u)
+    · rintro i ⟨hi, hne⟩
+      unfold rescales_loop.body
+      by_cases hlt : i.val < c.rescaled.length
+      · rw [if_pos' ((vlt_len_iff _ _).mpr hlt)]
+        step with alloc.vec.Vec.index_usize_spec as ⟨up, hup⟩
+        simp only [unary_code_eq, bind_ok]
+        have hat : c.rescaled.val[i.val]! = up := by
+          rw [getElem!_pos c.rescaled.val i.val (by omega), hup]
+        by_cases hpu : up = u
+        · rw [if_neg' (by simp [hpu])]
+          simp only [WP.spec_ok]
+          exact ⟨trivial, ⟨hi, hne⟩, fun _ => by rw [hat]; exact hpu⟩
+        · rw [if_pos' (bne_iff_ne.mpr (fun h => hpu (ucode_inj h)))]
+          step as ⟨i4, hi4⟩
+          have hinv : Unrescaled c u i4 := by
+            refine ⟨by omega, fun j hj => ?_⟩
+            by_cases hji : j = i.val
+            · rw [hji, hat]; exact hpu
+            · exact hne j (by omega)
+          exact ⟨hinv, by omega⟩
+      · rw [if_neg' (fun h => hlt ((vlt_len_iff _ _).mp h))]
+        simp only [WP.spec_ok]
+        exact ⟨trivial, ⟨hi, hne⟩, fun h => absurd h hlt⟩
+    · exact ⟨by simp, fun j hj => absurd hj (by simp)⟩
+  · rintro ⟨v, i⟩ ⟨hv, ⟨hi, hne⟩, hstop⟩
+    dsimp only at hv hi hne hstop ⊢
+    subst hv
+    have hc : c.rescaled.val.contains u = decide (u ∈ c.rescaled.val) := by simp
+    rw [hc]
+    show (ok (decide (i < alloc.vec.Vec.len c.rescaled)) : Result Bool) ⦃ b =>
+      b = decide (u ∈ c.rescaled.val) ⦄
+    simp only [WP.spec_ok, decide_eq_decide]
+    by_cases hlt : i.val < c.rescaled.length
+    · have hin : u ∈ c.rescaled.val := by
+        rw [← hstop hlt, getElem!_pos c.rescaled.val i.val (by omega)]
+        exact List.getElem_mem _
+      exact ⟨fun _ => hin, fun _ => (vlt_len_iff _ _).mpr hlt⟩
+    · have hout : u ∉ c.rescaled.val := by
+        intro hm
+        obtain ⟨j, hj, hju⟩ := List.getElem_of_mem hm
+        exact hne j (by omega) (by rw [getElem!_pos c.rescaled.val j hj]; exact hju)
+      exact ⟨fun h => absurd ((vlt_len_iff _ _).mp h) hlt, fun h => absurd h hout⟩
+
+theorem binary_binds_spec (c : TermContract) (p : BinaryPrim) (b : ParamPrim) :
+    binary_binds c p b ⦃ x => x = binaryBindsP c.rescaled.val p b ⦄ := by
+  cases p <;> rcases b with q | q | q | q | q | _ | _ | _ <;> (try cases q) <;>
     simp (config := { decide := true }) [binary_binds, binary_code, unary_code, binaryBindsP]
+  all_goals exact WP.spec_mono (rescales_spec c _) (fun r hr => by simp [hr])
 
 theorem compare_binds_eq (p : ComparePrim) (b : ParamPrim) :
     compare_binds p b = ok (compareBindsP p b) := by
-  cases p <;> rcases b with q | q | q | q | q | _ | _ <;> (try cases q) <;>
+  cases p <;> rcases b with q | q | q | q | q | _ | _ | _ <;> (try cases q) <;>
     simp (config := { decide := true }) [compare_binds, compare_code, compareBindsP]
 
 theorem unary_binds_eq (p : UnaryPrim) (b : ParamPrim) :
     unary_binds p b = ok (unaryBindsP p b) := by
-  cases p <;> rcases b with q | q | q | q | q | _ | _ <;> (try cases q) <;>
+  cases p <;> rcases b with q | q | q | q | q | _ | _ | _ <;> (try cases q) <;>
     simp (config := { decide := true }) [unary_binds, unary_code, unaryBindsP]
 
 theorem shaped_binds_eq (p : ShapedPrim) (b : ParamPrim) :
     shaped_binds p b = ok (shapedBindsP p b) := by
-  cases p <;> rcases b with q | q | q | q | q | _ | _ <;> (try cases q) <;>
+  cases p <;> rcases b with q | q | q | q | q | _ | _ | _ <;> (try cases q) <;>
     simp (config := { decide := true }) [shaped_binds, shaped_code, shapedBindsP]
 
 theorem reduce_binds_eq (p : ReducePrim) (b : ParamPrim) :
     reduce_binds p b = ok (reduceBindsP p b) := by
-  cases p <;> rcases b with q | q | q | q | q | _ | _ <;> (try cases q) <;>
+  cases p <;> rcases b with q | q | q | q | q | _ | _ | _ <;> (try cases q) <;>
     simp (config := { decide := true }) [reduce_binds, reduce_code, reduceBindsP]
 
 /-! ## The kernel's small checks -/
@@ -200,12 +314,20 @@ theorem some_bind' {α β : Type} (a : α) (f : α → Option β) : (some a >>= 
 theorem u32_eq_iff (a b : Std.U32) : a = b ↔ a.val = b.val :=
   ⟨fun h => by rw [h], fun h => scalar_eq_of_val h⟩
 
-theorem binary_dtype_spec (c : TermContract) (p : BinaryPrim) (l r : Std.U32) :
-    binary_dtype c p l r ⦃ x => (okv x).map (·.val) = do
-      let lk ← kindAt c l.val
-      let rk ← kindAt c r.val
-      if binaryKindsOk p lk rk (l.val == r.val) then some l.val else none ⦄ := by
-  unfold binary_dtype
+theorem mul_out_eq (p : ParamContract) : mul_out p = ok (mulOut p) := by
+  obtain ⟨prim, _, _, _, _, _⟩ := p
+  cases prim with
+  | Binary q => cases q <;> rfl
+  | _ => rfl
+
+theorem binary_dtype_spec (c : TermContract) (p : BinaryPrim) (l r : Std.U32)
+    (out : Option Std.U32) :
+    binary_dtype c p l r out ⦃ x => (okv x).map (·.val) = binaryDt c p l.val r.val out ⦄ := by
+  unfold binary_dtype binaryDt
+  have hs : decide (l = r) = (l.val == r.val) := by
+    by_cases h : l.val = r.val
+    · simp [(u32_eq_iff l r).mpr h]
+    · simp [h]
   step with kind_of_spec as ⟨r1, h1⟩
   rcases r1 with lk | f
   · simp only [okv_ok] at h1
@@ -213,17 +335,25 @@ theorem binary_dtype_spec (c : TermContract) (p : BinaryPrim) (l r : Std.U32) :
     step with kind_of_spec as ⟨r2, h2⟩
     rcases r2 with rk | f
     · simp only [okv_ok] at h2
-      simp only [branch_ok, bind_ok, binary_kinds_ok_eq, ← h1, ← h2]
-      have hs : decide (l = r) = (l.val == r.val) := by
-        by_cases h : l.val = r.val
-        · simp [(u32_eq_iff l r).mpr h]
-        · simp [h]
-      rw [hs]
-      split <;> rename_i hc <;> simp [hc]
+      simp only [branch_ok, bind_ok, ← h1, ← h2, some_bind']
+      cases out with
+      | none =>
+        simp only [binary_kinds_ok_eq, bind_ok, hs, Option.isSome_none, Bool.false_or]
+        split <;> simp
+      | some d =>
+        step with kind_of_spec as ⟨r3, h3⟩
+        rcases r3 with dk | f
+        · simp only [okv_ok] at h3
+          simp only [branch_ok, bind_ok, ← h3, Option.map_some, some_bind', Option.isSome_some,
+            Bool.true_or, binary_kinds_ok_eq]
+          split <;> simp
+        · simp only [okv_err] at h3
+          simp [branch_err, from_residual_err, ← h3]
     · simp only [okv_err] at h2
       simp [branch_err, from_residual_err, ← h1, ← h2]
   · simp only [okv_err] at h1
     simp [branch_err, from_residual_err, ← h1]
+
 
 theorem term_eq (o : Option (alloc.vec.Vec Std.Usize)) (d : Std.U32) :
     term o d = ok (match o with
@@ -257,11 +387,11 @@ theorem str_atom_spec (dag : CheckedDag) (s : Std.U32) (h : 0 < dag.str_indptr.l
     simp only [WP.spec_ok]
 
 theorem convert_target_eq (p : ParamContract) :
-    convert_target p = ok (match p.prim, p.new_dtype with
+    convert_target p = ok (match p.prim, p.out_dtype with
       | .Convert, some d => some d
       | _, _ => none) := by
   unfold convert_target
-  cases p.prim <;> cases p.new_dtype <;> rfl
+  cases p.prim <;> cases p.out_dtype <;> rfl
 
 theorem dot_of_eq (p : ParamContract) :
     dot_of p = ok (match p.prim, p.dot with
@@ -373,6 +503,33 @@ theorem same_aval_spec (a b : Aval) : same_aval a b ⦃ r => r = decide (av a = 
     simp only [WP.spec_ok]
     have : ¬ av a = av b := fun e => hd ((u32_eq_iff _ _).mpr (congrArg Prod.snd e))
     simp [this]
+
+theorem typematch_spec (l r : Aval) :
+    typematch l r ⦃ x => (okv x).map ty =
+      if (vdims l.dims, l.dtype.val) = (vdims r.dims, r.dtype.val) then
+        some (.term (vdims l.dims, l.dtype.val))
+      else none ⦄ := by
+  unfold typematch
+  by_cases hd : l.dtype = r.dtype
+  · rw [if_neg' (by simp [hd])]
+    step with same_dims_spec as ⟨b, hb⟩
+    rw [hb, deref_dims, deref_dims]
+    by_cases hdims : vdims l.dims = vdims r.dims
+    · rw [if_pos' (by simpa using hdims)]
+      step with copy_aval_spec as ⟨a, ha⟩
+      simp only [okv_ok, Option.map_some, ty]
+      rw [ha]
+      simp [av, hdims, hd]
+    · rw [if_neg' (by simpa using hdims)]
+      simp [hdims]
+  · rw [if_pos' (bne_iff_ne.mpr hd)]
+    have : ¬ l.dtype.val = r.dtype.val := fun e => hd ((u32_eq_iff _ _).mpr e)
+    simp [this]
+
+theorem marked_eq (c : TermContract) :
+    marked c = ok (if c.markers then .Ok () else .Err .Phase) := by
+  unfold marked
+  cases c.markers <;> rfl
 
 theorem shaped_spec (p : ShapedPrim) (x : Slice Std.Usize) (pc : ParamContract) :
     shaped p x pc ⦃ o => o.map vdims = shapedRule p (dims x) pc ⦄ := by

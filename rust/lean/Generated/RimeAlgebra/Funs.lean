@@ -837,7 +837,7 @@ def validate.kernel.dot_shape
           else ok none
 
 /-- [rime_algebra::validate::kernel::spans_ok]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 623:4-625:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
 @[rust_loop_body]
 def validate.kernel.spans_ok_loop.body
   (indptr : Slice Std.Usize) (k : Std.Usize) :
@@ -856,7 +856,7 @@ def validate.kernel.spans_ok_loop.body
   else ok (done k)
 
 /-- [rime_algebra::validate::kernel::spans_ok]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 623:4-625:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 648:4-650:5 -/
 @[rust_loop]
 def validate.kernel.spans_ok_loop
   (indptr : Slice Std.Usize) (k : Std.Usize) : Result Std.Usize := do
@@ -865,7 +865,7 @@ def validate.kernel.spans_ok_loop
     k
 
 /-- [rime_algebra::validate::kernel::spans_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 618:0-627:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 643:0-652:1 -/
 def validate.kernel.spans_ok
   (indptr : Slice Std.Usize) (len : Std.Usize) : Result Bool := do
   let b ← core.slice.Slice.is_empty indptr
@@ -887,7 +887,7 @@ def validate.kernel.spans_ok
         ok (k = i4)
 
 /-- [rime_algebra::validate::kernel::children_before]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 632:4-634:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 657:4-659:5 -/
 @[rust_loop_body]
 def validate.kernel.children_before_loop.body
   (indices : Slice Std.Usize) («end» : Std.Usize) (node : Std.Usize)
@@ -904,7 +904,7 @@ def validate.kernel.children_before_loop.body
   else ok (done k)
 
 /-- [rime_algebra::validate::kernel::children_before]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 632:4-634:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 657:4-659:5 -/
 @[rust_loop]
 def validate.kernel.children_before_loop
   (indices : Slice Std.Usize) («end» : Std.Usize) (node : Std.Usize)
@@ -917,7 +917,7 @@ def validate.kernel.children_before_loop
     k
 
 /-- [rime_algebra::validate::kernel::children_before]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 630:0-636:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 655:0-661:1 -/
 def validate.kernel.children_before
   (indices : Slice Std.Usize) (start : Std.Usize) («end» : Std.Usize)
   (node : Std.Usize) :
@@ -927,7 +927,7 @@ def validate.kernel.children_before
   ok (k >= «end»)
 
 /-- [rime_algebra::validate::kernel::check_layout]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 661:4-670:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 686:4-695:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.check_layout_loop.body
@@ -951,7 +951,7 @@ def validate.kernel.check_layout_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::check_layout]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 661:4-670:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 686:4-695:5
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.check_layout_loop
@@ -964,7 +964,7 @@ def validate.kernel.check_layout_loop
     i
 
 /-- [rime_algebra::validate::kernel::check_layout]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 640:0-678:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 665:0-703:1
     Visibility: public -/
 def validate.kernel.check_layout
   (dag : validate.kernel.CheckedDag) :
@@ -1009,7 +1009,7 @@ def validate.kernel.check_layout
         { node := 0#usize, fault := validate.kernel.Fault.Layout })
 
 /-- [rime_algebra::validate::kernel::arity]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 680:0-686:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 705:0-711:1 -/
 def validate.kernel.arity
   (ch : Slice Std.Usize) (count : Std.Usize) :
   Result (core.result.Result Unit validate.kernel.Fault)
@@ -1020,7 +1020,7 @@ def validate.kernel.arity
   else ok (core.result.Result.Err validate.kernel.Fault.Arity)
 
 /-- [rime_algebra::validate::kernel::int_at]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 688:0-693:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 713:0-718:1 -/
 def validate.kernel.int_at
   (types : Slice validate.kernel.NodeType) (c : Std.Usize) :
   Result (core.result.Result Std.I64 validate.kernel.Fault)
@@ -1050,7 +1050,7 @@ def validate.kernel.int_at
     ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::term_at]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 695:0-700:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 720:0-725:1 -/
 def validate.kernel.term_at
   (types : Slice validate.kernel.NodeType) (c : Std.Usize) :
   Result (core.result.Result validate.kernel.Aval validate.kernel.Fault)
@@ -1080,7 +1080,7 @@ def validate.kernel.term_at
     ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::index_of]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 703:0-709:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 728:0-734:1 -/
 def validate.kernel.index_of
   (v : Std.I64) (len : Std.Usize) : Result (Option Std.Usize) := do
   if v >= 0#i64
@@ -1096,7 +1096,7 @@ def validate.kernel.index_of
   else ok none
 
 /-- [rime_algebra::validate::kernel::side_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 712:0-718:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 737:0-743:1 -/
 def validate.kernel.side_ok
   (side : Std.I64) :
   Result (core.result.Result Unit validate.kernel.Fault)
@@ -1109,7 +1109,7 @@ def validate.kernel.side_ok
     else ok (core.result.Result.Err validate.kernel.Fault.Index)
 
 /-- [rime_algebra::validate::kernel::info_of]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 720:0-726:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 745:0-751:1 -/
 def validate.kernel.info_of
   (c : validate.kernel.TermContract) (dtype : Std.U32) :
   Result (core.result.Result validate.kernel.DtypeInfo validate.kernel.Fault)
@@ -1126,7 +1126,7 @@ def validate.kernel.info_of
   else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
 
 /-- [rime_algebra::validate::kernel::kind_of]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 728:0-733:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 753:0-758:1 -/
 def validate.kernel.kind_of
   (c : validate.kernel.TermContract) (dtype : Std.U32) :
   Result (core.result.Result validate.kernel.DtypeKind validate.kernel.Fault)
@@ -1137,7 +1137,7 @@ def validate.kernel.kind_of
   | core.result.Result.Err f => ok (core.result.Result.Err f)
 
 /-- [rime_algebra::validate::kernel::bool_dtype]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 736:0-741:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 761:0-766:1 -/
 def validate.kernel.bool_dtype
   (c : validate.kernel.TermContract) :
   Result (core.result.Result Std.U32 validate.kernel.Fault)
@@ -1155,13 +1155,15 @@ def validate.kernel.bool_dtype
       ok (core.result.Result.Err validate.kernel.Fault.Dtype)
     | validate.kernel.DtypeKind.Complex =>
       ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+    | validate.kernel.DtypeKind.Extended =>
+      ok (core.result.Result.Err validate.kernel.Fault.Dtype)
     | validate.kernel.DtypeKind.Opaque =>
       ok (core.result.Result.Err validate.kernel.Fault.Dtype)
   | core.result.Result.Err _ =>
     ok (core.result.Result.Err validate.kernel.Fault.Dtype)
 
 /-- [rime_algebra::validate::kernel::is_int]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 744:0-746:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 769:0-771:1 -/
 def validate.kernel.is_int (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
   | validate.kernel.DtypeKind.Bool => ok false
@@ -1169,10 +1171,11 @@ def validate.kernel.is_int (k : validate.kernel.DtypeKind) : Result Bool := do
   | validate.kernel.DtypeKind.Uint => ok true
   | validate.kernel.DtypeKind.Float => ok false
   | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::is_inexact]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 749:0-751:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 774:0-776:1 -/
 def validate.kernel.is_inexact
   (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
@@ -1181,10 +1184,11 @@ def validate.kernel.is_inexact
   | validate.kernel.DtypeKind.Uint => ok false
   | validate.kernel.DtypeKind.Float => ok true
   | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::is_num]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 754:0-759:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 779:0-784:1 -/
 def validate.kernel.is_num (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
   | validate.kernel.DtypeKind.Bool => ok false
@@ -1192,10 +1196,11 @@ def validate.kernel.is_num (k : validate.kernel.DtypeKind) : Result Bool := do
   | validate.kernel.DtypeKind.Uint => ok true
   | validate.kernel.DtypeKind.Float => ok true
   | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::is_any]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 762:0-764:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 787:0-789:1 -/
 def validate.kernel.is_any (k : validate.kernel.DtypeKind) : Result Bool := do
   let b ←
     match k with
@@ -1204,11 +1209,12 @@ def validate.kernel.is_any (k : validate.kernel.DtypeKind) : Result Bool := do
     | validate.kernel.DtypeKind.Uint => ok false
     | validate.kernel.DtypeKind.Float => ok false
     | validate.kernel.DtypeKind.Complex => ok false
+    | validate.kernel.DtypeKind.Extended => ok true
     | validate.kernel.DtypeKind.Opaque => ok true
   ok (¬ b)
 
 /-- [rime_algebra::validate::kernel::is_ordered]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 767:0-772:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 792:0-797:1 -/
 def validate.kernel.is_ordered
   (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
@@ -1217,10 +1223,11 @@ def validate.kernel.is_ordered
   | validate.kernel.DtypeKind.Uint => ok true
   | validate.kernel.DtypeKind.Float => ok true
   | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::is_bool_or_int]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 775:0-777:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 800:0-802:1 -/
 def validate.kernel.is_bool_or_int
   (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
@@ -1229,10 +1236,11 @@ def validate.kernel.is_bool_or_int
   | validate.kernel.DtypeKind.Uint => ok true
   | validate.kernel.DtypeKind.Float => ok false
   | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::is_float]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 779:0-781:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 804:0-806:1 -/
 def validate.kernel.is_float
   (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
@@ -1241,10 +1249,11 @@ def validate.kernel.is_float
   | validate.kernel.DtypeKind.Uint => ok false
   | validate.kernel.DtypeKind.Float => ok true
   | validate.kernel.DtypeKind.Complex => ok false
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::binary_code]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 783:0-803:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 808:0-828:1 -/
 def validate.kernel.binary_code
   (p : validate.kernel.BinaryPrim) : Result Std.U8 := do
   match p with
@@ -1267,7 +1276,7 @@ def validate.kernel.binary_code
   | validate.kernel.BinaryPrim.Rescale => ok 16#u8
 
 /-- [rime_algebra::validate::kernel::compare_code]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 805:0-814:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 830:0-839:1 -/
 def validate.kernel.compare_code
   (p : validate.kernel.ComparePrim) : Result Std.U8 := do
   match p with
@@ -1279,7 +1288,7 @@ def validate.kernel.compare_code
   | validate.kernel.ComparePrim.Gt => ok 5#u8
 
 /-- [rime_algebra::validate::kernel::unary_code]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 816:0-845:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 841:0-870:1 -/
 def validate.kernel.unary_code
   (p : validate.kernel.UnaryPrim) : Result Std.U8 := do
   match p with
@@ -1311,7 +1320,7 @@ def validate.kernel.unary_code
   | validate.kernel.UnaryPrim.Not => ok 25#u8
 
 /-- [rime_algebra::validate::kernel::shaped_code]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 847:0-854:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 872:0-879:1 -/
 def validate.kernel.shaped_code
   (p : validate.kernel.ShapedPrim) : Result Std.U8 := do
   match p with
@@ -1321,7 +1330,7 @@ def validate.kernel.shaped_code
   | validate.kernel.ShapedPrim.Squeeze => ok 3#u8
 
 /-- [rime_algebra::validate::kernel::reduce_code]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 856:0-862:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 881:0-887:1 -/
 def validate.kernel.reduce_code
   (p : validate.kernel.ReducePrim) : Result Std.U8 := do
   match p with
@@ -1329,10 +1338,56 @@ def validate.kernel.reduce_code
   | validate.kernel.ReducePrim.Max => ok 1#u8
   | validate.kernel.ReducePrim.Min => ok 2#u8
 
+/-- [rime_algebra::validate::kernel::rescales]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 892:4-894:5 -/
+@[rust_loop_body]
+def validate.kernel.rescales_loop.body
+  (c : validate.kernel.TermContract) (u : validate.kernel.UnaryPrim)
+  (i : Std.Usize) :
+  Result (ControlFlow Std.Usize ((alloc.vec.Vec validate.kernel.UnaryPrim) ×
+    Std.Usize))
+  := do
+  let i1 := alloc.vec.Vec.len c.rescaled
+  if i < i1
+  then
+    let up ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.UnaryPrim) c.rescaled i
+    let i2 ← validate.kernel.unary_code up
+    let i3 ← validate.kernel.unary_code u
+    if i2 != i3
+    then let i4 ← i + 1#usize
+         ok (cont i4)
+    else ok (done (c.rescaled, i))
+  else ok (done (c.rescaled, i))
+
+/-- [rime_algebra::validate::kernel::rescales]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 892:4-894:5 -/
+@[rust_loop]
+def validate.kernel.rescales_loop
+  (c : validate.kernel.TermContract) (u : validate.kernel.UnaryPrim)
+  (i : Std.Usize) :
+  Result ((alloc.vec.Vec validate.kernel.UnaryPrim) × Std.Usize)
+  := do
+  loop
+    (fun i1 => validate.kernel.rescales_loop.body c u i1)
+    i
+
+/-- [rime_algebra::validate::kernel::rescales]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 890:0-896:1 -/
+def validate.kernel.rescales
+  (c : validate.kernel.TermContract) (u : validate.kernel.UnaryPrim) :
+  Result Bool
+  := do
+  let (v, i) ← validate.kernel.rescales_loop c u 0#usize
+  let i1 := alloc.vec.Vec.len v
+  ok (i < i1)
+
 /-- [rime_algebra::validate::kernel::binary_binds]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 866:0-879:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 901:0-916:1 -/
 def validate.kernel.binary_binds
-  (prim : validate.kernel.BinaryPrim) (bound : validate.kernel.ParamPrim) :
+  (c : validate.kernel.TermContract) (prim : validate.kernel.BinaryPrim)
+  (bound : validate.kernel.ParamPrim) :
   Result Bool
   := do
   match prim with
@@ -1348,6 +1403,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok true
   | validate.kernel.BinaryPrim.Sub =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1360,6 +1416,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Mul =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1372,6 +1429,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Div =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1384,6 +1442,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Max =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1396,6 +1455,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Min =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1408,6 +1468,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Atan2 =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1420,6 +1481,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Rem =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1432,6 +1494,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Nextafter =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1444,6 +1507,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Pow =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1456,6 +1520,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.And =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1468,6 +1533,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Or =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1480,6 +1546,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Xor =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1492,6 +1559,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Fadd =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1504,6 +1572,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok true
   | validate.kernel.BinaryPrim.Fsub =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1516,6 +1585,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Fmul =>
     match bound with
     | validate.kernel.ParamPrim.Binary q =>
@@ -1528,6 +1598,7 @@ def validate.kernel.binary_binds
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
   | validate.kernel.BinaryPrim.Rescale =>
     match bound with
     | validate.kernel.ParamPrim.Binary _ => ok false
@@ -1536,17 +1607,20 @@ def validate.kernel.binary_binds
       let i ← validate.kernel.unary_code u
       let i1 ← validate.kernel.unary_code validate.kernel.UnaryPrim.Exp
       if i = i1
-      then ok true
+      then validate.kernel.rescales c u
       else
         let i2 ← validate.kernel.unary_code validate.kernel.UnaryPrim.Exp2
-        ok (i = i2)
+        if i = i2
+        then validate.kernel.rescales c u
+        else ok false
     | validate.kernel.ParamPrim.Shaped _ => ok false
     | validate.kernel.ParamPrim.Reduce _ => ok false
     | validate.kernel.ParamPrim.Convert => ok false
     | validate.kernel.ParamPrim.Dot => ok false
+    | validate.kernel.ParamPrim.AddAny => ok false
 
 /-- [rime_algebra::validate::kernel::binary_accepts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 882:0-897:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 919:0-934:1 -/
 def validate.kernel.binary_accepts
   (prim : validate.kernel.BinaryPrim) (k : validate.kernel.DtypeKind) :
   Result Bool
@@ -1566,6 +1640,7 @@ def validate.kernel.binary_accepts
     | validate.kernel.DtypeKind.Uint => ok true
     | validate.kernel.DtypeKind.Float => ok true
     | validate.kernel.DtypeKind.Complex => ok false
+    | validate.kernel.DtypeKind.Extended => ok false
     | validate.kernel.DtypeKind.Opaque => ok false
   | validate.kernel.BinaryPrim.Nextafter => validate.kernel.is_float k
   | validate.kernel.BinaryPrim.Pow => validate.kernel.is_inexact k
@@ -1578,7 +1653,7 @@ def validate.kernel.binary_accepts
   | validate.kernel.BinaryPrim.Rescale => validate.kernel.is_inexact k
 
 /-- [rime_algebra::validate::kernel::binary_kinds_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 901:0-906:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 939:0-944:1 -/
 def validate.kernel.binary_kinds_ok
   (prim : validate.kernel.BinaryPrim) (lk : validate.kernel.DtypeKind)
   (rk : validate.kernel.DtypeKind) (same : Bool) :
@@ -1761,11 +1836,43 @@ def validate.kernel.binary_kinds_ok
       else ok false
     else ok false
 
+/-- [rime_algebra::validate::kernel::mul_out]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 947:0-952:1 -/
+def validate.kernel.mul_out
+  (p : validate.kernel.ParamContract) : Result (Option Std.U32) := do
+  match p.prim with
+  | validate.kernel.ParamPrim.Binary bp =>
+    match bp with
+    | validate.kernel.BinaryPrim.Add => ok none
+    | validate.kernel.BinaryPrim.Sub => ok none
+    | validate.kernel.BinaryPrim.Mul => ok p.out_dtype
+    | validate.kernel.BinaryPrim.Div => ok none
+    | validate.kernel.BinaryPrim.Max => ok none
+    | validate.kernel.BinaryPrim.Min => ok none
+    | validate.kernel.BinaryPrim.Atan2 => ok none
+    | validate.kernel.BinaryPrim.Rem => ok none
+    | validate.kernel.BinaryPrim.Nextafter => ok none
+    | validate.kernel.BinaryPrim.Pow => ok none
+    | validate.kernel.BinaryPrim.And => ok none
+    | validate.kernel.BinaryPrim.Or => ok none
+    | validate.kernel.BinaryPrim.Xor => ok none
+    | validate.kernel.BinaryPrim.Fadd => ok none
+    | validate.kernel.BinaryPrim.Fsub => ok none
+    | validate.kernel.BinaryPrim.Fmul => ok none
+    | validate.kernel.BinaryPrim.Rescale => ok none
+  | validate.kernel.ParamPrim.Compare _ => ok none
+  | validate.kernel.ParamPrim.Unary _ => ok none
+  | validate.kernel.ParamPrim.Shaped _ => ok none
+  | validate.kernel.ParamPrim.Reduce _ => ok none
+  | validate.kernel.ParamPrim.Convert => ok none
+  | validate.kernel.ParamPrim.Dot => ok none
+  | validate.kernel.ParamPrim.AddAny => ok none
+
 /-- [rime_algebra::validate::kernel::binary_dtype]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 909:0-917:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 956:0-982:1 -/
 def validate.kernel.binary_dtype
   (c : validate.kernel.TermContract) (prim : validate.kernel.BinaryPrim)
-  (l : Std.U32) (r : Std.U32) :
+  (l : Std.U32) (r : Std.U32) (out : Option Std.U32) :
   Result (core.result.Result Std.U32 validate.kernel.Fault)
   := do
   let r1 ← validate.kernel.kind_of c l
@@ -1776,10 +1883,24 @@ def validate.kernel.binary_dtype
     let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r2
     match cf1 with
     | core.ops.control_flow.ControlFlow.Continue val1 =>
-      let b ← validate.kernel.binary_kinds_ok prim val val1 (l = r)
-      if b
-      then ok (core.result.Result.Ok l)
-      else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+      match out with
+      | none =>
+        let b ← validate.kernel.binary_kinds_ok prim val val1 (l = r)
+        if b
+        then ok (core.result.Result.Ok l)
+        else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+      | some d =>
+        let r3 ← validate.kernel.kind_of c d
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let b ← validate.kernel.binary_kinds_ok prim val val1 true
+          if b
+          then ok (core.result.Result.Ok d)
+          else ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.U32 (core.convert.FromSame validate.kernel.Fault) residual
     | core.ops.control_flow.ControlFlow.Break residual =>
       core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
         Std.U32 (core.convert.FromSame validate.kernel.Fault) residual
@@ -1788,7 +1909,7 @@ def validate.kernel.binary_dtype
       Std.U32 (core.convert.FromSame validate.kernel.Fault) residual
 
 /-- [rime_algebra::validate::kernel::compare_accepts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 920:0-925:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 986:0-991:1 -/
 def validate.kernel.compare_accepts
   (prim : validate.kernel.ComparePrim) (k : validate.kernel.DtypeKind) :
   Result Bool
@@ -1796,13 +1917,37 @@ def validate.kernel.compare_accepts
   match prim with
   | validate.kernel.ComparePrim.Lt => validate.kernel.is_ordered k
   | validate.kernel.ComparePrim.Le => validate.kernel.is_ordered k
-  | validate.kernel.ComparePrim.Eq => ok true
-  | validate.kernel.ComparePrim.Ne => ok true
+  | validate.kernel.ComparePrim.Eq =>
+    let b ← validate.kernel.is_any k
+    if b
+    then ok true
+    else
+      match k with
+      | validate.kernel.DtypeKind.Bool => ok false
+      | validate.kernel.DtypeKind.Int => ok false
+      | validate.kernel.DtypeKind.Uint => ok false
+      | validate.kernel.DtypeKind.Float => ok false
+      | validate.kernel.DtypeKind.Complex => ok false
+      | validate.kernel.DtypeKind.Extended => ok true
+      | validate.kernel.DtypeKind.Opaque => ok false
+  | validate.kernel.ComparePrim.Ne =>
+    let b ← validate.kernel.is_any k
+    if b
+    then ok true
+    else
+      match k with
+      | validate.kernel.DtypeKind.Bool => ok false
+      | validate.kernel.DtypeKind.Int => ok false
+      | validate.kernel.DtypeKind.Uint => ok false
+      | validate.kernel.DtypeKind.Float => ok false
+      | validate.kernel.DtypeKind.Complex => ok false
+      | validate.kernel.DtypeKind.Extended => ok true
+      | validate.kernel.DtypeKind.Opaque => ok false
   | validate.kernel.ComparePrim.Ge => validate.kernel.is_ordered k
   | validate.kernel.ComparePrim.Gt => validate.kernel.is_ordered k
 
 /-- [rime_algebra::validate::kernel::compare_binds]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 928:0-933:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 994:0-999:1 -/
 def validate.kernel.compare_binds
   (prim : validate.kernel.ComparePrim) (bound : validate.kernel.ParamPrim) :
   Result Bool
@@ -1818,9 +1963,10 @@ def validate.kernel.compare_binds
   | validate.kernel.ParamPrim.Reduce _ => ok false
   | validate.kernel.ParamPrim.Convert => ok false
   | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.ParamPrim.AddAny => ok false
 
 /-- [rime_algebra::validate::kernel::unary_binds]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 935:0-940:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1001:0-1006:1 -/
 def validate.kernel.unary_binds
   (prim : validate.kernel.UnaryPrim) (bound : validate.kernel.ParamPrim) :
   Result Bool
@@ -1836,9 +1982,10 @@ def validate.kernel.unary_binds
   | validate.kernel.ParamPrim.Reduce _ => ok false
   | validate.kernel.ParamPrim.Convert => ok false
   | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.ParamPrim.AddAny => ok false
 
 /-- [rime_algebra::validate::kernel::shaped_binds]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 942:0-947:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1008:0-1013:1 -/
 def validate.kernel.shaped_binds
   (prim : validate.kernel.ShapedPrim) (bound : validate.kernel.ParamPrim) :
   Result Bool
@@ -1854,9 +2001,10 @@ def validate.kernel.shaped_binds
   | validate.kernel.ParamPrim.Reduce _ => ok false
   | validate.kernel.ParamPrim.Convert => ok false
   | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.ParamPrim.AddAny => ok false
 
 /-- [rime_algebra::validate::kernel::reduce_binds]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 949:0-954:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1015:0-1020:1 -/
 def validate.kernel.reduce_binds
   (prim : validate.kernel.ReducePrim) (bound : validate.kernel.ParamPrim) :
   Result Bool
@@ -1872,9 +2020,10 @@ def validate.kernel.reduce_binds
     ok (i = i1)
   | validate.kernel.ParamPrim.Convert => ok false
   | validate.kernel.ParamPrim.Dot => ok false
+  | validate.kernel.ParamPrim.AddAny => ok false
 
 /-- [rime_algebra::validate::kernel::convert_target]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 957:0-962:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1023:0-1028:1 -/
 def validate.kernel.convert_target
   (p : validate.kernel.ParamContract) : Result (Option Std.U32) := do
   match p.prim with
@@ -1884,13 +2033,14 @@ def validate.kernel.convert_target
   | validate.kernel.ParamPrim.Shaped _ => ok none
   | validate.kernel.ParamPrim.Reduce _ => ok none
   | validate.kernel.ParamPrim.Convert =>
-    match p.new_dtype with
+    match p.out_dtype with
     | none => ok none
-    | some _ => ok p.new_dtype
+    | some _ => ok p.out_dtype
   | validate.kernel.ParamPrim.Dot => ok none
+  | validate.kernel.ParamPrim.AddAny => ok none
 
 /-- [rime_algebra::validate::kernel::dot_of]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 965:0-970:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1031:0-1036:1 -/
 def validate.kernel.dot_of
   (p : validate.kernel.ParamContract) :
   Result (Option validate.kernel.DotContract)
@@ -1906,9 +2056,10 @@ def validate.kernel.dot_of
     match p.dot with
     | none => ok none
     | some _ => ok p.dot
+  | validate.kernel.ParamPrim.AddAny => ok none
 
 /-- [rime_algebra::validate::kernel::reduce_accepts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 974:0-979:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1040:0-1045:1 -/
 def validate.kernel.reduce_accepts
   (prim : validate.kernel.ReducePrim) (k : validate.kernel.DtypeKind) :
   Result Bool
@@ -1919,7 +2070,7 @@ def validate.kernel.reduce_accepts
   | validate.kernel.ReducePrim.Min => validate.kernel.is_any k
 
 /-- [rime_algebra::validate::kernel::is_fixed]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 982:0-984:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1048:0-1050:1 -/
 def validate.kernel.is_fixed
   (k : validate.kernel.DtypeKind) : Result Bool := do
   match k with
@@ -1928,10 +2079,11 @@ def validate.kernel.is_fixed
   | validate.kernel.DtypeKind.Uint => ok false
   | validate.kernel.DtypeKind.Float => ok false
   | validate.kernel.DtypeKind.Complex => ok true
+  | validate.kernel.DtypeKind.Extended => ok false
   | validate.kernel.DtypeKind.Opaque => ok false
 
 /-- [rime_algebra::validate::kernel::bitcast_kinds_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 988:0-990:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1054:0-1056:1 -/
 def validate.kernel.bitcast_kinds_ok
   (old : validate.kernel.DtypeKind) (new : validate.kernel.DtypeKind)
   (same : Bool) :
@@ -1955,7 +2107,7 @@ def validate.kernel.bitcast_kinds_ok
   else ok false
 
 /-- [rime_algebra::validate::kernel::unary_accepts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 994:0-1020:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1060:0-1086:1 -/
 def validate.kernel.unary_accepts
   (prim : validate.kernel.UnaryPrim) (k : validate.kernel.DtypeKind)
   (exponent : Std.I64) :
@@ -1986,6 +2138,7 @@ def validate.kernel.unary_accepts
     | validate.kernel.DtypeKind.Uint => ok false
     | validate.kernel.DtypeKind.Float => ok true
     | validate.kernel.DtypeKind.Complex => ok true
+    | validate.kernel.DtypeKind.Extended => ok false
     | validate.kernel.DtypeKind.Opaque => ok false
   | validate.kernel.UnaryPrim.Exp => validate.kernel.is_inexact k
   | validate.kernel.UnaryPrim.Exp2 => validate.kernel.is_inexact k
@@ -2006,7 +2159,7 @@ def validate.kernel.unary_accepts
   | validate.kernel.UnaryPrim.Not => validate.kernel.is_bool_or_int k
 
 /-- [rime_algebra::validate::kernel::param_at]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1022:0-1031:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1088:0-1097:1 -/
 def validate.kernel.param_at
   (c : validate.kernel.TermContract) (types : Slice validate.kernel.NodeType)
   (ch : Std.Usize) :
@@ -2032,7 +2185,7 @@ def validate.kernel.param_at
       validate.kernel.Fault) residual
 
 /-- [rime_algebra::validate::kernel::copy_aval]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1033:0-1038:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1099:0-1104:1 -/
 def validate.kernel.copy_aval
   (a : validate.kernel.Aval) : Result validate.kernel.Aval := do
   let s := alloc.vec.Vec.deref a.dims
@@ -2040,7 +2193,7 @@ def validate.kernel.copy_aval
   ok { a with dims := v }
 
 /-- [rime_algebra::validate::kernel::copy_avals]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1043:4-1046:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1109:4-1112:5 -/
 @[rust_loop_body]
 def validate.kernel.copy_avals_loop.body
   (avs : Slice validate.kernel.Aval) (out : alloc.vec.Vec validate.kernel.Aval)
@@ -2059,7 +2212,7 @@ def validate.kernel.copy_avals_loop.body
   else ok (done out)
 
 /-- [rime_algebra::validate::kernel::copy_avals]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1043:4-1046:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1109:4-1112:5 -/
 @[rust_loop]
 def validate.kernel.copy_avals_loop
   (avs : Slice validate.kernel.Aval) (out : alloc.vec.Vec validate.kernel.Aval)
@@ -2071,7 +2224,7 @@ def validate.kernel.copy_avals_loop
     (out, i)
 
 /-- [rime_algebra::validate::kernel::copy_avals]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1040:0-1048:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1106:0-1114:1 -/
 @[reducible]
 def validate.kernel.copy_avals
   (avs : Slice validate.kernel.Aval) :
@@ -2081,7 +2234,7 @@ def validate.kernel.copy_avals
     0#usize
 
 /-- [rime_algebra::validate::kernel::same_aval]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1050:0-1052:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1116:0-1118:1 -/
 def validate.kernel.same_aval
   (a : validate.kernel.Aval) (b : validate.kernel.Aval) : Result Bool := do
   if a.dtype = b.dtype
@@ -2091,8 +2244,36 @@ def validate.kernel.same_aval
     validate.kernel.same_dims s s1
   else ok false
 
+/-- [rime_algebra::validate::kernel::typematch]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1121:0-1129:1 -/
+def validate.kernel.typematch
+  (l : validate.kernel.Aval) (r : validate.kernel.Aval) :
+  Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
+  := do
+  if l.dtype != r.dtype
+  then ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+  else
+    let s := alloc.vec.Vec.deref l.dims
+    let s1 := alloc.vec.Vec.deref r.dims
+    let b ← validate.kernel.same_dims s s1
+    if b
+    then
+      let a ← validate.kernel.copy_aval l
+      ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+    else ok (core.result.Result.Err validate.kernel.Fault.Shape)
+
+/-- [rime_algebra::validate::kernel::marked]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1132:0-1138:1 -/
+def validate.kernel.marked
+  (c : validate.kernel.TermContract) :
+  Result (core.result.Result Unit validate.kernel.Fault)
+  := do
+  if c.markers
+  then ok (core.result.Result.Ok ())
+  else ok (core.result.Result.Err validate.kernel.Fault.Phase)
+
 /-- [rime_algebra::validate::kernel::term]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1054:0-1059:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1140:0-1145:1 -/
 def validate.kernel.term
   (dims : Option (alloc.vec.Vec Std.Usize)) (dtype : Std.U32) :
   Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
@@ -2104,7 +2285,7 @@ def validate.kernel.term
       { dims := dims1, dtype }))
 
 /-- [rime_algebra::validate::kernel::bitcast]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1099:4-1102:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1185:4-1188:5 -/
 @[rust_loop_body]
 def validate.kernel.bitcast_loop.body
   (v : alloc.vec.Vec Std.Usize) (rank : Std.Usize)
@@ -2122,7 +2303,7 @@ def validate.kernel.bitcast_loop.body
   else ok (done dims)
 
 /-- [rime_algebra::validate::kernel::bitcast]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1099:4-1102:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1185:4-1188:5 -/
 @[rust_loop]
 def validate.kernel.bitcast_loop
   (v : alloc.vec.Vec Std.Usize) (rank : Std.Usize)
@@ -2134,7 +2315,7 @@ def validate.kernel.bitcast_loop
     (dims, i)
 
 /-- [rime_algebra::validate::kernel::bitcast]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1065:0-1104:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1151:0-1190:1 -/
 def validate.kernel.bitcast
   (c : validate.kernel.TermContract) (x : validate.kernel.Aval)
   (new_dtype : Option Std.U32) :
@@ -2209,7 +2390,7 @@ def validate.kernel.bitcast
         residual
 
 /-- [rime_algebra::validate::kernel::unary]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1108:0-1134:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1194:0-1220:1 -/
 def validate.kernel.unary
   (c : validate.kernel.TermContract) (prim : validate.kernel.UnaryPrim)
   (x : validate.kernel.Aval) (p : validate.kernel.ParamContract) :
@@ -2256,7 +2437,7 @@ def validate.kernel.unary
         let v ← validate.kernel.copy_dims s
         validate.kernel.term (some v) x.dtype
       | validate.kernel.UnaryPrim.BitcastConvertType =>
-        validate.kernel.bitcast c x p.new_dtype
+        validate.kernel.bitcast c x p.out_dtype
       | validate.kernel.UnaryPrim.Neg =>
         let s := alloc.vec.Vec.deref x.dims
         let v ← validate.kernel.copy_dims s
@@ -2301,6 +2482,8 @@ def validate.kernel.unary
                 validate.kernel.term (some v) val1.real
               | validate.kernel.DtypeKind.Complex =>
                 ok (core.result.Result.Err validate.kernel.Fault.Dtype)
+              | validate.kernel.DtypeKind.Extended =>
+                ok (core.result.Result.Err validate.kernel.Fault.Dtype)
               | validate.kernel.DtypeKind.Opaque =>
                 ok (core.result.Result.Err validate.kernel.Fault.Dtype)
             | core.ops.control_flow.ControlFlow.Break residual =>
@@ -2311,6 +2494,10 @@ def validate.kernel.unary
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               validate.kernel.NodeType (core.convert.FromSame
               validate.kernel.Fault) residual
+        | validate.kernel.DtypeKind.Extended =>
+          let s := alloc.vec.Vec.deref x.dims
+          let v ← validate.kernel.copy_dims s
+          validate.kernel.term (some v) x.dtype
         | validate.kernel.DtypeKind.Opaque =>
           let s := alloc.vec.Vec.deref x.dims
           let v ← validate.kernel.copy_dims s
@@ -2390,7 +2577,7 @@ def validate.kernel.unary
       residual
 
 /-- [rime_algebra::validate::kernel::shaped]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1137:0-1144:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1223:0-1230:1 -/
 def validate.kernel.shaped
   (prim : validate.kernel.ShapedPrim) (x : Slice Std.Usize)
   (p : validate.kernel.ParamContract) :
@@ -2413,7 +2600,7 @@ def validate.kernel.shaped
     validate.kernel.squeeze_shape x s
 
 /-- [rime_algebra::validate::kernel::axes_match]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1155:12-1157:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1241:12-1243:13 -/
 @[rust_loop_body]
 def validate.kernel.axes_match_loop.body
   (vs : alloc.vec.Vec Std.I64) (expected : Slice Std.Usize) (i : Std.Usize) :
@@ -2437,7 +2624,7 @@ def validate.kernel.axes_match_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::axes_match]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1155:12-1157:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1241:12-1243:13 -/
 @[rust_loop]
 def validate.kernel.axes_match_loop
   (vs : alloc.vec.Vec Std.I64) (expected : Slice Std.Usize) (i : Std.Usize) :
@@ -2448,7 +2635,7 @@ def validate.kernel.axes_match_loop
     i
 
 /-- [rime_algebra::validate::kernel::axes_match]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1147:0-1162:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1233:0-1248:1 -/
 def validate.kernel.axes_match
   (axes : validate.kernel.NodeType) (expected : Slice Std.Usize) :
   Result Bool
@@ -2475,7 +2662,7 @@ def validate.kernel.axes_match
   | validate.kernel.NodeType.Chunk => ok false
 
 /-- [rime_algebra::validate::kernel::vec_of]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1174:12-1180:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1260:12-1266:13 -/
 @[rust_loop_body]
 def validate.kernel.vec_of_loop0.body
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -2512,7 +2699,7 @@ def validate.kernel.vec_of_loop0.body
   else ok (done (vals, ok1))
 
 /-- [rime_algebra::validate::kernel::vec_of]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1174:12-1180:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1260:12-1266:13 -/
 @[rust_loop]
 def validate.kernel.vec_of_loop0
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -2525,7 +2712,7 @@ def validate.kernel.vec_of_loop0
     (vals, ok1, i)
 
 /-- [rime_algebra::validate::kernel::vec_of]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1191:12-1197:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1277:12-1283:13 -/
 @[rust_loop_body]
 def validate.kernel.vec_of_loop1.body
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -2563,7 +2750,7 @@ def validate.kernel.vec_of_loop1.body
   else ok (done (avs, ok1))
 
 /-- [rime_algebra::validate::kernel::vec_of]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1191:12-1197:13 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1277:12-1283:13 -/
 @[rust_loop]
 def validate.kernel.vec_of_loop1
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -2576,7 +2763,7 @@ def validate.kernel.vec_of_loop1
     (avs, ok1, i)
 
 /-- [rime_algebra::validate::kernel::vec_of]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1165:0-1206:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1251:0-1292:1 -/
 def validate.kernel.vec_of
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize) :
   Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
@@ -2622,7 +2809,7 @@ def validate.kernel.vec_of
       ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::str_atom]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1209:0-1215:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1295:0-1301:1 -/
 def validate.kernel.str_atom
   (dag : validate.kernel.CheckedDag) (s : Std.U32) :
   Result (core.result.Result validate.kernel.NodeType validate.kernel.Fault)
@@ -2635,7 +2822,7 @@ def validate.kernel.str_atom
   else ok (core.result.Result.Err validate.kernel.Fault.Str)
 
 /-- [rime_algebra::validate::kernel::term_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1218:0-1400:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1304:0-1493:1 -/
 def validate.kernel.term_node
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -2760,22 +2947,117 @@ def validate.kernel.term_node
           let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
           match cf3 with
           | core.ops.control_flow.ControlFlow.Continue val2 =>
-            let b ← validate.kernel.binary_binds prim val2.prim
+            let b ← validate.kernel.binary_binds c prim val2.prim
             if b
             then
-              let r4 ←
-                validate.kernel.binary_dtype c prim val.dtype val1.dtype
-              let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-              match cf4 with
-              | core.ops.control_flow.ControlFlow.Continue val3 =>
-                let s := alloc.vec.Vec.deref val.dims
-                let s1 := alloc.vec.Vec.deref val1.dims
-                let o ← validate.kernel.broadcast2 s s1
-                validate.kernel.term o val3
-              | core.ops.control_flow.ControlFlow.Break residual =>
-                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                  validate.kernel.NodeType (core.convert.FromSame
-                  validate.kernel.Fault) residual
+              match val2.prim with
+              | validate.kernel.ParamPrim.Binary _ =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Compare _ =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Unary _ =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Shaped _ =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Reduce _ =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Convert =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.Dot =>
+                let o ← validate.kernel.mul_out val2
+                let r4 ←
+                  validate.kernel.binary_dtype c prim val.dtype val1.dtype o
+                let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+                match cf4 with
+                | core.ops.control_flow.ControlFlow.Continue val3 =>
+                  let s := alloc.vec.Vec.deref val.dims
+                  let s1 := alloc.vec.Vec.deref val1.dims
+                  let o1 ← validate.kernel.broadcast2 s s1
+                  validate.kernel.term o1 val3
+                | core.ops.control_flow.ControlFlow.Break residual =>
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    validate.kernel.NodeType (core.convert.FromSame
+                    validate.kernel.Fault) residual
+              | validate.kernel.ParamPrim.AddAny =>
+                validate.kernel.typematch val val1
             else ok (core.result.Result.Err validate.kernel.Fault.Param)
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
@@ -3277,22 +3559,30 @@ def validate.kernel.term_node
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← Slice.index_usize ch 0#usize
-      let r1 ← validate.kernel.term_at types i
+      let r1 ← validate.kernel.marked c
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let i1 ← Slice.index_usize ch 1#usize
-        let r2 ← validate.kernel.int_at types i1
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← Slice.index_usize ch 0#usize
+        let r2 ← validate.kernel.term_at types i
         let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
         match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val1 =>
-          let r3 ← validate.kernel.side_ok val1
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let i1 ← Slice.index_usize ch 1#usize
+          let r3 ← validate.kernel.int_at types i1
           let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
           match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue _ =>
-            let a ← validate.kernel.copy_aval val
-            ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let r4 ← validate.kernel.side_ok val1
+            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+            match cf4 with
+            | core.ops.control_flow.ControlFlow.Continue _ =>
+              let a ← validate.kernel.copy_aval val
+              ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                validate.kernel.NodeType (core.convert.FromSame
+                validate.kernel.Fault) residual
           | core.ops.control_flow.ControlFlow.Break residual =>
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               validate.kernel.NodeType (core.convert.FromSame
@@ -3314,13 +3604,21 @@ def validate.kernel.term_node
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← Slice.index_usize ch 0#usize
-      let r1 ← validate.kernel.term_at types i
+      let r1 ← validate.kernel.marked c
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let a ← validate.kernel.copy_aval val
-        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← Slice.index_usize ch 0#usize
+        let r2 ← validate.kernel.term_at types i
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let a ← validate.kernel.copy_aval val
+          ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           validate.kernel.NodeType (core.convert.FromSame
@@ -3334,13 +3632,21 @@ def validate.kernel.term_node
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← Slice.index_usize ch 0#usize
-      let r1 ← validate.kernel.term_at types i
+      let r1 ← validate.kernel.marked c
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let a ← validate.kernel.copy_aval val
-        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← Slice.index_usize ch 0#usize
+        let r2 ← validate.kernel.term_at types i
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let a ← validate.kernel.copy_aval val
+          ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           validate.kernel.NodeType (core.convert.FromSame
@@ -3354,13 +3660,21 @@ def validate.kernel.term_node
     let cf ← core.result.Result.Insts.CoreOpsTry.branch r
     match cf with
     | core.ops.control_flow.ControlFlow.Continue _ =>
-      let i ← Slice.index_usize ch 0#usize
-      let r1 ← validate.kernel.term_at types i
+      let r1 ← validate.kernel.marked c
       let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
       match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val =>
-        let a ← validate.kernel.copy_aval val
-        ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let i ← Slice.index_usize ch 0#usize
+        let r2 ← validate.kernel.term_at types i
+        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+        match cf2 with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let a ← validate.kernel.copy_aval val
+          ok (core.result.Result.Ok (validate.kernel.NodeType.Term a))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            validate.kernel.NodeType (core.convert.FromSame
+            validate.kernel.Fault) residual
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           validate.kernel.NodeType (core.convert.FromSame
@@ -3506,7 +3820,7 @@ def validate.kernel.term_node
     ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:4-1505:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop0.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3527,7 +3841,7 @@ def validate.kernel.roots_match_loop0.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:4-1505:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop0
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3539,7 +3853,7 @@ def validate.kernel.roots_match_loop0
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop body 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:4-1505:5 -/
 @[rust_loop_body]
 def validate.kernel.roots_match_loop1.body
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3560,7 +3874,7 @@ def validate.kernel.roots_match_loop1.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::roots_match]: loop 1:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1410:4-1412:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:4-1505:5 -/
 @[rust_loop]
 def validate.kernel.roots_match_loop1
   (v : alloc.vec.Vec validate.kernel.Aval) (got : Slice validate.kernel.Aval)
@@ -3572,7 +3886,7 @@ def validate.kernel.roots_match_loop1
     i
 
 /-- [rime_algebra::validate::kernel::roots_match]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1404:0-1414:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1497:0-1507:1 -/
 def validate.kernel.roots_match
   (c : validate.kernel.TermContract) (got : Slice validate.kernel.Aval) :
   Result Bool
@@ -3595,7 +3909,7 @@ def validate.kernel.roots_match
         ok (i2 = n)
 
 /-- [rime_algebra::validate::kernel::root_ok]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1418:0-1427:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1511:0-1520:1 -/
 def validate.kernel.root_ok
   (c : validate.kernel.TermContract) (root : validate.kernel.NodeType) :
   Result Bool
@@ -3638,11 +3952,10 @@ def validate.kernel.root_ok
   | validate.kernel.NodeType.Affine => ok false
   | validate.kernel.NodeType.Chunk => ok false
 
-/-- [rime_algebra::validate::kernel::type_term_dag]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1437:4-1446:5
-    Visibility: public -/
+/-- [rime_algebra::validate::kernel::type_nodes]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1529:4-1538:5 -/
 @[rust_loop_body]
-def validate.kernel.type_term_dag_loop.body
+def validate.kernel.type_nodes_loop.body
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
   (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
@@ -3690,11 +4003,10 @@ def validate.kernel.type_term_dag_loop.body
     else ok (done (types, fault, i1))
   else ok (done (types, fault, i1))
 
-/-- [rime_algebra::validate::kernel::type_term_dag]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1437:4-1446:5
-    Visibility: public -/
+/-- [rime_algebra::validate::kernel::type_nodes]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1529:4-1538:5 -/
 @[rust_loop]
-def validate.kernel.type_term_dag_loop
+def validate.kernel.type_nodes_loop
   (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
   (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
   (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize)
@@ -3705,14 +4017,13 @@ def validate.kernel.type_term_dag_loop
     validate.kernel.Fault) × Std.Usize)
   := do
   loop
-    (fun (types1, fault1, i2) => validate.kernel.type_term_dag_loop.body v v1
-      v2 v3 v4 i c n types1 fault1 i2)
+    (fun (types1, fault1, i2) => validate.kernel.type_nodes_loop.body v v1 v2
+      v3 v4 i c n types1 fault1 i2)
     (types, fault, i1)
 
-/-- [rime_algebra::validate::kernel::type_term_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1431:0-1460:1
-    Visibility: public -/
-def validate.kernel.type_term_dag
+/-- [rime_algebra::validate::kernel::type_nodes]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1523:0-1552:1 -/
+def validate.kernel.type_nodes
   (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
   Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
     validate.kernel.Rejected)
@@ -3723,7 +4034,7 @@ def validate.kernel.type_term_dag
   | core.ops.control_flow.ControlFlow.Continue _ =>
     let n := alloc.vec.Vec.len dag.ops
     let (types, fault, i) ←
-      validate.kernel.type_term_dag_loop dag.ops dag.child_indptr
+      validate.kernel.type_nodes_loop dag.ops dag.child_indptr
         dag.child_indices dag.str_bytes dag.str_indptr dag.root c n
         (alloc.vec.Vec.new validate.kernel.NodeType) none 0#usize
     match fault with
@@ -3743,8 +4054,1200 @@ def validate.kernel.type_term_dag
       (alloc.vec.Vec validate.kernel.NodeType) (core.convert.FromSame
       validate.kernel.Rejected) residual
 
+/-- [rime_algebra::validate::kernel::own_sides]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1555:0-1567:1 -/
+def validate.kernel.own_sides
+  (dag : validate.kernel.CheckedDag) (op : validate.kernel.CheckedOp)
+  (ch : Slice Std.Usize) :
+  Result validate.kernel.Sides
+  := do
+  let side ←
+    match op with
+    | validate.kernel.CheckedOp.IntLit _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.FloatLit _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.StrLit _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.VecEmpty => ok (-1)#i64
+    | validate.kernel.CheckedOp.VecOf => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermLeaf => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermLiteral => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermBinary _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermCompare _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermUnary _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermSelect => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermClamp => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermConvert => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermShaped _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermReduce _ => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermDot => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermState =>
+      let i := Slice.len ch
+      if i = 2#usize
+      then
+        do
+        let i1 ← Slice.index_usize ch 1#usize
+        let co ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            validate.kernel.CheckedOp) dag.ops i1
+        match co with
+        | validate.kernel.CheckedOp.IntLit v => ok v
+        | validate.kernel.CheckedOp.FloatLit _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.StrLit _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.VecEmpty => ok (-1)#i64
+        | validate.kernel.CheckedOp.VecOf => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermLeaf => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermLiteral => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermBinary _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermCompare _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermUnary _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermSelect => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermClamp => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermConvert => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermShaped _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermReduce _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermDot => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermState => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermHeld => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermStepped => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermMerged => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermFinished => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermBundle => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenState => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenSecond => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenPair => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenValue => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenLiteral => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenZero => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenScalar => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenColumn => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenRow => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenTimes => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenPlus => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenRead => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenExp => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenExp2 => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineDecayed => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineDecayedAcross => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCorrected => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineErasedBefore => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCorrectedBefore => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCoupled => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineReadout => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkToken => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkEntering => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPrefix => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDecay => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkAcross => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkLoop => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPlain => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPair => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkOutputs => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkState => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkGram => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkRows => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkTimes => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkMatmul => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPlus => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkMinus => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSpread => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkWeighed => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkColumns => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDecayed => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkWritten => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSolve => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDoubled => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSubstituted => ok (-1)#i64
+      else ok (-1)#i64
+    | validate.kernel.CheckedOp.TermHeld =>
+      let i := Slice.len ch
+      if i = 2#usize
+      then
+        do
+        let i1 ← Slice.index_usize ch 1#usize
+        let co ←
+          alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+            validate.kernel.CheckedOp) dag.ops i1
+        match co with
+        | validate.kernel.CheckedOp.IntLit v => ok v
+        | validate.kernel.CheckedOp.FloatLit _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.StrLit _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.VecEmpty => ok (-1)#i64
+        | validate.kernel.CheckedOp.VecOf => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermLeaf => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermLiteral => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermBinary _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermCompare _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermUnary _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermSelect => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermClamp => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermConvert => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermShaped _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermReduce _ => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermDot => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermState => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermHeld => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermStepped => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermMerged => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermFinished => ok (-1)#i64
+        | validate.kernel.CheckedOp.TermBundle => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenState => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenSecond => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenPair => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenValue => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenLiteral => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenZero => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenScalar => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenColumn => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenRow => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenTimes => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenPlus => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenRead => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenExp => ok (-1)#i64
+        | validate.kernel.CheckedOp.TokenExp2 => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineDecayed => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineDecayedAcross => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCorrected => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineErasedBefore => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCorrectedBefore => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineCoupled => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineReadout => ok (-1)#i64
+        | validate.kernel.CheckedOp.AffineApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkToken => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkEntering => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPrefix => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDecay => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkAcross => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkLoop => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPlain => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPair => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkOutputs => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkState => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkGram => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkRows => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkTimes => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkMatmul => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkPlus => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkMinus => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSpread => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkWeighed => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkColumns => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkApplied => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDecayed => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkWritten => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSolve => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkDoubled => ok (-1)#i64
+        | validate.kernel.CheckedOp.ChunkSubstituted => ok (-1)#i64
+      else ok (-1)#i64
+    | validate.kernel.CheckedOp.TermStepped => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermMerged => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermFinished => ok (-1)#i64
+    | validate.kernel.CheckedOp.TermBundle => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenState => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenSecond => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenPair => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenValue => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenLiteral => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenZero => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenScalar => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenColumn => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenRow => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenTimes => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenPlus => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenRead => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenApplied => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenExp => ok (-1)#i64
+    | validate.kernel.CheckedOp.TokenExp2 => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineDecayed => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineDecayedAcross => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineCorrected => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineErasedBefore => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineCorrectedBefore => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineCoupled => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineReadout => ok (-1)#i64
+    | validate.kernel.CheckedOp.AffineApplied => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkToken => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkEntering => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkPrefix => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkDecay => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkAcrossPrefix => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkAcross => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkLoop => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkPlain => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkPair => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkOutputs => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkState => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkGram => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkRows => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkTimes => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkMatmul => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkPlus => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkMinus => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkSpread => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkWeighed => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkColumns => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkApplied => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkDecayed => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkWritten => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkSolve => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkDoubled => ok (-1)#i64
+    | validate.kernel.CheckedOp.ChunkSubstituted => ok (-1)#i64
+  ok { first := (side = 0#i64), second := (side = 1#i64) }
+
+/-- [rime_algebra::validate::kernel::joined]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1570:0-1575:1 -/
+def validate.kernel.joined
+  (a : validate.kernel.Sides) (b : validate.kernel.Sides) :
+  Result validate.kernel.Sides
+  := do
+  let (b1, b2) ← if a.first
+                   then ok (b, true)
+                   else ok (b, b.first)
+  if a.second
+  then ok { first := b2, second := true }
+  else ok { b1 with first := b2 }
+
+/-- [rime_algebra::validate::kernel::node_sides]: loop body 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1586:8-1589:9 -/
+@[rust_loop_body]
+def validate.kernel.node_sides_loop0_loop0.body
+  (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
+  (r : validate.kernel.Sides) (k : Std.Usize) :
+  Result (ControlFlow (validate.kernel.Sides × Std.Usize)
+    validate.kernel.Sides)
+  := do
+  let i := Slice.len ch
+  if k < i
+  then
+    let i1 ← Slice.index_usize ch k
+    let s ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.Sides) reads i1
+    let r1 ← validate.kernel.joined r s
+    let k1 ← k + 1#usize
+    ok (cont (r1, k1))
+  else ok (done r)
+
+/-- [rime_algebra::validate::kernel::node_sides]: loop 1:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1586:8-1589:9 -/
+@[rust_loop]
+def validate.kernel.node_sides_loop0_loop0
+  (reads : alloc.vec.Vec validate.kernel.Sides) (ch : Slice Std.Usize)
+  (r : validate.kernel.Sides) (k : Std.Usize) :
+  Result validate.kernel.Sides
+  := do
+  loop
+    (fun (r1, k1) => validate.kernel.node_sides_loop0_loop0.body reads ch r1
+      k1)
+    (r, k)
+
+/-- [rime_algebra::validate::kernel::node_sides]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:4-1592:5 -/
+@[rust_loop_body]
+def validate.kernel.node_sides_loop0.body
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize) (n : Std.Usize)
+  (reads : alloc.vec.Vec validate.kernel.Sides) (i1 : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec validate.kernel.Sides) × Std.Usize)
+    (alloc.vec.Vec validate.kernel.Sides))
+  := do
+  if i1 < n
+  then
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v1
+        i1
+    let i3 ← i1 + 1#usize
+    let i4 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize) v1
+        i3
+    let ch ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.Usize) v2 { start := i2, «end» := i4 }
+    let co ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+        validate.kernel.CheckedOp) v i1
+    let r ←
+      validate.kernel.own_sides
+        {
+          ops := v,
+          child_indptr := v1,
+          child_indices := v2,
+          str_bytes := v3,
+          str_indptr := v4,
+          root := i
+        } co ch
+    let r1 ← validate.kernel.node_sides_loop0_loop0 reads ch r 0#usize
+    let reads1 ← alloc.vec.Vec.push reads r1
+    let i5 ← i1 + 1#usize
+    ok (cont (reads1, i5))
+  else ok (done reads)
+
+/-- [rime_algebra::validate::kernel::node_sides]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1582:4-1592:5 -/
+@[rust_loop]
+def validate.kernel.node_sides_loop0
+  (v : alloc.vec.Vec validate.kernel.CheckedOp) (v1 : alloc.vec.Vec Std.Usize)
+  (v2 : alloc.vec.Vec Std.Usize) (v3 : alloc.vec.Vec Std.U8)
+  (v4 : alloc.vec.Vec Std.Usize) (i : Std.Usize) (n : Std.Usize)
+  (reads : alloc.vec.Vec validate.kernel.Sides) (i1 : Std.Usize) :
+  Result (alloc.vec.Vec validate.kernel.Sides)
+  := do
+  loop
+    (fun (reads1, i2) => validate.kernel.node_sides_loop0.body v v1 v2 v3 v4 i
+      n reads1 i2)
+    (reads, i1)
+
+/-- [rime_algebra::validate::kernel::node_sides]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1578:0-1594:1 -/
+def validate.kernel.node_sides
+  (dag : validate.kernel.CheckedDag) :
+  Result (alloc.vec.Vec validate.kernel.Sides)
+  := do
+  let n := alloc.vec.Vec.len dag.ops
+  validate.kernel.node_sides_loop0 dag.ops dag.child_indptr dag.child_indices
+    dag.str_bytes dag.str_indptr dag.root n (alloc.vec.Vec.new
+    validate.kernel.Sides) 0#usize
+
+/-- [rime_algebra::validate::kernel::within]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1597:0-1599:1 -/
+def validate.kernel.within
+  (got : validate.kernel.Sides) (allowed : validate.kernel.Sides) :
+  Result Bool
+  := do
+  if got.first
+  then
+    if allowed.first
+    then if got.second
+         then ok allowed.second
+         else ok true
+    else ok false
+  else if got.second
+       then ok allowed.second
+       else ok true
+
+/-- [rime_algebra::validate::kernel::within_each]: loop body 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1607:4-1609:5 -/
+@[rust_loop_body]
+def validate.kernel.within_each_loop.body
+  (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
+  (allowed : Slice validate.kernel.Sides) (j : Std.Usize) :
+  Result (ControlFlow Std.Usize Std.Usize)
+  := do
+  let i := Slice.len roots
+  if j < i
+  then
+    let i1 ← Slice.index_usize roots j
+    let s ← Slice.index_usize reads i1
+    let s1 ← Slice.index_usize allowed j
+    let b ← validate.kernel.within s s1
+    if b
+    then let j1 ← j + 1#usize
+         ok (cont j1)
+    else ok (done j)
+  else ok (done j)
+
+/-- [rime_algebra::validate::kernel::within_each]: loop 0:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1607:4-1609:5 -/
+@[rust_loop]
+def validate.kernel.within_each_loop
+  (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
+  (allowed : Slice validate.kernel.Sides) (j : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun j1 => validate.kernel.within_each_loop.body reads roots allowed j1)
+    j
+
+/-- [rime_algebra::validate::kernel::within_each]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1602:0-1611:1 -/
+def validate.kernel.within_each
+  (reads : Slice validate.kernel.Sides) (roots : Slice Std.Usize)
+  (allowed : Slice validate.kernel.Sides) :
+  Result Bool
+  := do
+  let i := Slice.len roots
+  let i1 := Slice.len allowed
+  if i != i1
+  then ok false
+  else
+    let j ← validate.kernel.within_each_loop reads roots allowed 0#usize
+    let i2 := Slice.len roots
+    ok (j = i2)
+
+/-- [rime_algebra::validate::kernel::phases_ok]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1615:0-1631:1 -/
+def validate.kernel.phases_ok
+  (dag : validate.kernel.CheckedDag) (allowed : Slice validate.kernel.Sides) :
+  Result Bool
+  := do
+  let reads ← validate.kernel.node_sides dag
+  let co ←
+    alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+      validate.kernel.CheckedOp) dag.ops dag.root
+  match co with
+  | validate.kernel.CheckedOp.IntLit _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.FloatLit _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.StrLit _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.VecEmpty =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.VecOf =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermLeaf =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermLiteral =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermBinary _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermCompare _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermUnary _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermSelect =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermClamp =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermConvert =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermShaped _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermReduce _ =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermDot =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermState =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermHeld =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermStepped =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermMerged =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermFinished =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TermBundle =>
+    let i ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        dag.child_indptr dag.root
+    let i1 ← dag.root + 1#usize
+    let i2 ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+        dag.child_indptr i1
+    let kids ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.Usize) dag.child_indices { start := i, «end» := i2 }
+    let b ← core.slice.Slice.is_empty kids
+    if b
+    then core.slice.Slice.is_empty allowed
+    else
+      let v ← Slice.index_usize kids 0#usize
+      let i3 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          dag.child_indptr v
+      let i4 ← v + 1#usize
+      let i5 ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice Std.Usize)
+          dag.child_indptr i4
+      let elems ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexRangeUsizeSlice
+          Std.Usize) dag.child_indices { start := i3, «end» := i5 }
+      let s := alloc.vec.Vec.deref reads
+      validate.kernel.within_each s elems allowed
+  | validate.kernel.CheckedOp.TokenState =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenSecond =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenPair =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenValue =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenLiteral =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenZero =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenScalar =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenColumn =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenRow =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenTimes =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenPlus =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenRead =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenApplied =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenExp =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.TokenExp2 =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineDecayed =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineDecayedAcross =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineCorrected =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineErasedBefore =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineCorrectedBefore =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineCoupled =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineReadout =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.AffineApplied =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkToken =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkEntering =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPrefix =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDecay =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkAcrossPrefix =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkAcross =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkLoop =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPlain =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPair =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkOutputs =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkState =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkGram =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkRows =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkTimes =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkMatmul =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkPlus =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkMinus =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSpread =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkWeighed =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkColumns =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkApplied =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDecayed =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkWritten =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSolve =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkDoubled =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+  | validate.kernel.CheckedOp.ChunkSubstituted =>
+    let i := Slice.len allowed
+    if i = 1#usize
+    then
+      let s ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
+          validate.kernel.Sides) reads dag.root
+      let s1 ← Slice.index_usize allowed 0#usize
+      validate.kernel.within s s1
+    else ok false
+
+/-- [rime_algebra::validate::kernel::type_term_dag]:
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1636:0-1651:1
+    Visibility: public -/
+def validate.kernel.type_term_dag
+  (dag : validate.kernel.CheckedDag) (c : validate.kernel.TermContract) :
+  Result (core.result.Result (alloc.vec.Vec validate.kernel.NodeType)
+    validate.kernel.Rejected)
+  := do
+  let r ← validate.kernel.type_nodes dag c
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    match c.root_sides with
+    | none => ok (core.result.Result.Ok val)
+    | some allowed =>
+      let s := alloc.vec.Vec.deref allowed
+      let b ← validate.kernel.phases_ok dag s
+      if b
+      then ok (core.result.Result.Ok val)
+      else
+        ok (core.result.Result.Err
+          { node := dag.root, fault := validate.kernel.Fault.Phase })
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (alloc.vec.Vec validate.kernel.NodeType) (core.convert.FromSame
+      validate.kernel.Rejected) residual
+
 /-- [rime_algebra::validate::kernel::wanted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1473:0-1482:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1663:0-1672:1 -/
 def validate.kernel.wanted
   (want : validate.kernel.Want) (t : validate.kernel.NodeType) :
   Result Bool
@@ -3763,9 +5266,9 @@ def validate.kernel.wanted
     | validate.kernel.NodeType.Token => ok false
     | validate.kernel.NodeType.Affine => ok false
     | validate.kernel.NodeType.Chunk => ok false
-  | validate.kernel.Want.Number =>
+  | validate.kernel.Want.Float =>
     match t with
-    | validate.kernel.NodeType.Int _ => ok true
+    | validate.kernel.NodeType.Int _ => ok false
     | validate.kernel.NodeType.Float => ok true
     | validate.kernel.NodeType.Str => ok false
     | validate.kernel.NodeType.Empty => ok false
@@ -3817,7 +5320,7 @@ def validate.kernel.wanted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sorts]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1490:4-1492:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1680:4-1682:5 -/
 @[rust_loop_body]
 def validate.kernel.sorts_loop.body
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -3838,7 +5341,7 @@ def validate.kernel.sorts_loop.body
   else ok (done i)
 
 /-- [rime_algebra::validate::kernel::sorts]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1490:4-1492:5 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1680:4-1682:5 -/
 @[rust_loop]
 def validate.kernel.sorts_loop
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
@@ -3850,7 +5353,7 @@ def validate.kernel.sorts_loop
     i
 
 /-- [rime_algebra::validate::kernel::sorts]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1485:0-1498:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1675:0-1688:1 -/
 def validate.kernel.sorts
   (types : Slice validate.kernel.NodeType) (ch : Slice Std.Usize)
   (wants : Slice validate.kernel.Want) :
@@ -3868,43 +5371,43 @@ def validate.kernel.sorts
     else ok (core.result.Result.Err validate.kernel.Fault.Sort)
 
 /-- [rime_algebra::validate::kernel::NONE]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1500:0-1500:27 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1690:0-1690:27 -/
 @[global_simps, irreducible]
 def validate.kernel.NONE : Array validate.kernel.Want 0#usize :=
   Std.Array.empty validate.kernel.Want
 
 /-- [rime_algebra::validate::kernel::INT]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1501:0-1501:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1691:0-1691:35 -/
 @[global_simps, irreducible]
 def validate.kernel.INT : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Int ]
 
-/-- [rime_algebra::validate::kernel::NUMBER]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1502:0-1502:41 -/
+/-- [rime_algebra::validate::kernel::FLOAT]
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1692:39 -/
 @[global_simps, irreducible]
-def validate.kernel.NUMBER : Array validate.kernel.Want 1#usize :=
-  Array.make 1#usize [ validate.kernel.Want.Number ]
+def validate.kernel.FLOAT : Array validate.kernel.Want 1#usize :=
+  Array.make 1#usize [ validate.kernel.Want.Float ]
 
 /-- [rime_algebra::validate::kernel::STR]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1503:0-1503:35 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1693:0-1693:35 -/
 @[global_simps, irreducible]
 def validate.kernel.STR : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Str ]
 
 /-- [rime_algebra::validate::kernel::TOKEN]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1504:0-1504:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1694:0-1694:39 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::TOKEN2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1505:0-1505:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1695:0-1695:53 -/
 @[global_simps, irreducible]
 def validate.kernel.TOKEN2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Token, validate.kernel.Want.Token ]
 
 /-- [rime_algebra::validate::kernel::DECAYED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1506:0-1506:89 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1696:0-1696:89 -/
 @[global_simps, irreducible]
 def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
   Array.make 5#usize [
@@ -3914,7 +5417,7 @@ def validate.kernel.DECAYED : Array validate.kernel.Want 5#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CORRECTED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1507:0-1514:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1697:0-1704:2 -/
 @[global_simps, irreducible]
 def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
   Array.make 6#usize [
@@ -3924,7 +5427,7 @@ def validate.kernel.CORRECTED : Array validate.kernel.Want 6#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::ERASED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1515:0-1523:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1705:0-1713:2 -/
 @[global_simps, irreducible]
 def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -3935,7 +5438,7 @@ def validate.kernel.ERASED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::COUPLED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1524:0-1532:2 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1714:0-1722:2 -/
 @[global_simps, irreducible]
 def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
   Array.make 7#usize [
@@ -3946,19 +5449,19 @@ def validate.kernel.COUPLED : Array validate.kernel.Want 7#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1533:0-1533:39 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1723:0-1723:39 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK : Array validate.kernel.Want 1#usize :=
   Array.make 1#usize [ validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK2]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1534:0-1534:53 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1724:0-1724:53 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK2 : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Chunk, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::CHUNK3]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1535:0-1535:66 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1725:0-1725:66 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
   Array.make 3#usize [
@@ -3967,7 +5470,7 @@ def validate.kernel.CHUNK3 : Array validate.kernel.Want 3#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::CHUNK4]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1536:0-1536:79 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1726:0-1726:79 -/
 @[global_simps, irreducible]
 def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -3976,13 +5479,13 @@ def validate.kernel.CHUNK4 : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::NAMED]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1537:0-1537:50 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1727:0-1727:50 -/
 @[global_simps, irreducible]
 def validate.kernel.NAMED : Array validate.kernel.Want 2#usize :=
   Array.make 2#usize [ validate.kernel.Want.Str, validate.kernel.Want.Chunk ]
 
 /-- [rime_algebra::validate::kernel::GRAM]
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1538:0-1538:75 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1728:0-1728:75 -/
 @[global_simps, irreducible]
 def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
   Array.make 4#usize [
@@ -3991,7 +5494,7 @@ def validate.kernel.GRAM : Array validate.kernel.Want 4#usize :=
     ]
 
 /-- [rime_algebra::validate::kernel::sort_node]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1550:0-1689:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1740:0-1879:1 -/
 def validate.kernel.sort_node
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language)
   (types : Slice validate.kernel.NodeType) (op : validate.kernel.CheckedOp)
@@ -4214,7 +5717,7 @@ def validate.kernel.sort_node
   | validate.kernel.CheckedOp.TokenLiteral =>
     match lang with
     | validate.kernel.Language.Token =>
-      let s ← lift (Array.to_slice validate.kernel.NUMBER)
+      let s ← lift (Array.to_slice validate.kernel.FLOAT)
       let r ← validate.kernel.sorts types ch s
       let cf ← core.result.Result.Insts.CoreOpsTry.branch r
       match cf with
@@ -4888,7 +6391,7 @@ def validate.kernel.sort_node
           validate.kernel.Fault) residual
 
 /-- [rime_algebra::validate::kernel::root_sorted]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1692:0-1697:1 -/
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1882:0-1887:1 -/
 def validate.kernel.root_sorted
   (lang : validate.kernel.Language) (root : validate.kernel.NodeType) :
   Result Bool
@@ -4922,7 +6425,7 @@ def validate.kernel.root_sorted
     | validate.kernel.NodeType.Chunk => ok true
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop body 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1707:4-1716:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1897:4-1906:5
     Visibility: public -/
 @[rust_loop_body]
 def validate.kernel.sort_dag_loop.body
@@ -4974,7 +6477,7 @@ def validate.kernel.sort_dag_loop.body
   else ok (done (types, fault, i1))
 
 /-- [rime_algebra::validate::kernel::sort_dag]: loop 0:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1707:4-1716:5
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1897:4-1906:5
     Visibility: public -/
 @[rust_loop]
 def validate.kernel.sort_dag_loop
@@ -4993,7 +6496,7 @@ def validate.kernel.sort_dag_loop
     (types, fault, i1)
 
 /-- [rime_algebra::validate::kernel::sort_dag]:
-    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1701:0-1730:1
+    Source: 'crates/rime-algebra/src/validate/kernel.rs', lines 1891:0-1920:1
     Visibility: public -/
 def validate.kernel.sort_dag
   (dag : validate.kernel.CheckedDag) (lang : validate.kernel.Language) :
