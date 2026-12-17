@@ -68,14 +68,19 @@ class MosaicTgmm(_Mosaic):
             gathered=tuple(table is not None for table in ba.arguments.get('gather') or (None, None)),
             whole=allocations.stores_whole(self._generated_extents(ba)[0], config.block_m),
             parts=self._parts(ba, config, family), formed=self._formed(ba),
-            ranges=ba.arguments['hooks'].ranges)
+            ranges=ba.arguments['hooks'].ranges, epilogue_axes=ba.arguments['hooks'].epilogue_axes,
+            epilogue_dtypes=tuple(side.dtype for side in ba.arguments.get('epilogue_operands', ())))
+
+    def _merging_dense(self, ba) -> bool:
+        # A tile its epilogue reads side tiles of is stored by one program (`mosaic_tgmm.tgmm`): no tail.
+        return super()._merging_dense(ba) and not ba.arguments.get('epilogue_operands')
 
     def _plain(self, ba) -> bool:
         # Its stages read as loaded (`unstaged`), summed by its tensor cores, unscaled, no cotangents beside,
         # ungathered (`unstaged`'s): its cotangent in parts (`_parts`).
         call = ba.arguments
         return (self.unstaged(ba) and not call.get('exact_sums') and not call.get('beside')
-                and not self._scaled)
+                and not call.get('epilogue_operands') and not self._scaled)
 
     def _parted(self, ba):
         # Its cotangent, the block whose columns its tile stages (`allocations.parts_staged`).
@@ -198,6 +203,10 @@ class MosaicTgmm(_Mosaic):
                              ('prologue_operands', ba.arguments['prologue_operands'],
                               _side_dims(ba.arguments['prologue_operands'], hooks.prologue_axes,
                                          {'depth': 'depth'})),
+                             # The epilogue's sides lie on the gradient's depth rows and width columns.
+                             ('epilogue_operands', ba.arguments.get('epilogue_operands', ()),
+                              _side_dims(ba.arguments.get('epilogue_operands', ()), hooks.epilogue_axes,
+                                         {'rows': 'depth', 'columns': 'width'})),
                              *([('beside', beside, widths)] if beside else [])], hooks.ranges)
 
     def _tile(self, ba, target) -> tiling.Tiles | None:
@@ -476,7 +485,8 @@ class MosaicTgmm(_Mosaic):
     BLOCKS: ClassVar[dict[str, str]] = {'rows': 'block_k', 'depth': 'block_m'}
 
     def _fwd(self, tokens: jax.Array, cotangent: jax.Array, sizes: jax.Array,
-             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (), *,
+             prologue_operands: tuple = (), gather: tuple | None = None, beside: tuple = (),
+             epilogue_operands: tuple = (), *,
              out_dtype: str, interpret: bool, hooks: Hooks = NO_HOOKS,
              exact_sums: bool = False, dense: bool = False, config: tiling.Tiles,
              return_residuals: bool = False,
@@ -497,9 +507,9 @@ class MosaicTgmm(_Mosaic):
         depth, width = tokens.shape[1] // hooks.ranges, cotangent.shape[1]
         # Its launch's statement read from the call as bound (`_stated` aligns it as the planner does): a
         # receipt's timed tail matches the call's own extents, not its padded ones.
-        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, out_dtype=out_dtype,
-                          interpret=interpret, hooks=hooks, exact_sums=exact_sums, dense=dense,
-                          whole_steps=whole_steps)
+        bound = self.bind(tokens, cotangent, sizes, prologue_operands, gather, beside, epilogue_operands,
+                          out_dtype=out_dtype, interpret=interpret, hooks=hooks, exact_sums=exact_sums,
+                          dense=dense, whole_steps=whole_steps)
         call = self._aligned_operands(bound, target, config=config).arguments
         # The gradient, or with cotangents side by side one each (a tuple, `mosaic_tgmm.tgmm`'s `beside`).
         out = mosaic_tgmm.tgmm(
@@ -508,7 +518,9 @@ class MosaicTgmm(_Mosaic):
             prologue=hooks.before(), prologue_operands=call['prologue_operands'],
             prologue_axes=hooks.prologue_axes, exact_sums=exact_sums, dense=dense, gather=gather,
             whole_steps=whole_steps, beside=tuple(call.get('beside') or ()), ranges=hooks.ranges,
-            epilogue=None if hooks.epilogue is None else hooks.after(), **self._stated(bound, config, target))
+            epilogue=None if hooks.epilogue is None else hooks.after(),
+            epilogue_operands=tuple(call.get('epilogue_operands') or ()), epilogue_axes=hooks.epilogue_axes,
+            **self._stated(bound, config, target))
         if isinstance(out, tuple):
             # Each cotangent's gradient its own columns, padded to whole tiles as the launch ran it.
             widths = (width, *(each.shape[1] for each in beside))

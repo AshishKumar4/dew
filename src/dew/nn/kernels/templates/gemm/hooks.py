@@ -460,6 +460,26 @@ class RowsCotangent:
         return made if isinstance(made, tuple) else (made,)
 
 
+@dataclasses.dataclass(frozen=True)
+class MatrixCotangent:
+    """A pullback's hook on its matrix's cotangent as its kernel gradient's epilogue (`gemm`'s
+    `Realization.hooked` at its matrix: an optimizer's state of the matrix updated from its gradient as it is
+    stored): `fn(dw, *sides)` given the sums rounded to `dtype` (the kernel gradient the pullback stores
+    without it, the matrix's), each side's tile laid by the matrix's dimensions it spans
+    (`sides.matrix_sides`) in its own dtype (`side_dtypes`: a scalar's a launch stages wider, a predicate's
+    as an int32), its one result stored in its own dtype."""
+
+    fn: Callable
+    dtype: str
+    side_dtypes: tuple[str, ...] = ()
+
+    def __call__(self, acc, *sides):
+        sides = tuple(side.astype(dtype) for side, dtype in zip(sides, self.side_dtypes, strict=True))
+        made = self.fn(acc.astype(self.dtype), *sides)
+        (made,) = made if isinstance(made, tuple) else (made,)
+        return made
+
+
 PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
 """A rows' cotangent's side's epilogue axes by the cotangent's dimensions it spans (`[rows, depth]`'s):
 a tile, a value a row, a value a column."""

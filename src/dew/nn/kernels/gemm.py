@@ -59,7 +59,15 @@ from dew.nn.derivative_kinds import KernelGlue, Protected
 from dew.nn.derivatives import Realization, Statement, Tiling, bind, marked, with_gradients_formed
 from dew.nn.kernels import combined, formats, generation, selection, targets, xla_products
 from dew.nn.kernels.formats import PACKED_FORMATS, Bf16Window, Laid, MxFp8, NvFp4, NvFp4Block, TernaryWeights
-from dew.nn.kernels.gemm_xla import XlaConfig, as_tuple, direct_dtype, xla_mainloop
+from dew.nn.kernels.gemm_xla import (
+    Transposed,
+    XlaConfig,
+    as_tuple,
+    gathered as _gathered,
+    stored_through as _stored_through,
+    transposed_mainloop,
+    xla_mainloop,
+)
 from dew.nn.kernels.grouped_cells import NVFP4_CELLS, NVFP4_DECODE_ROWS, PackedRows
 from dew.nn.kernels.routed import tokens_summed
 from dew.nn.kernels.templates.axes import GROUPS
@@ -86,6 +94,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
     Hooks,
     Parted,
     Residualized,
+    MatrixCotangent,
     RowsCotangent,
     StatedPrologue,
     column_local,
@@ -98,7 +107,7 @@ from dew.nn.kernels.templates.gemm.hooks import (
 )
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook
 from dew.nn.kernels.templates.product import SCALE_DEPTH, bf16_part_count, declared, formed, terms
-from dew.nn.precision import accumulated, at_least_fp32, stated_algorithm, twice_scaled
+from dew.nn.precision import at_least_fp32, stated_algorithm, twice_scaled
 from dew.nn.programs import read_by
 from dew.nn.sharding import varying_like
 
@@ -370,7 +379,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     saved = saved if not isinstance(scatter, jax.Array) else tuple(rows_permuted(v, scatter) for v in saved)
     # The operands a reverse pass differentiates, by their place among the operands' leaves: a frozen
     # matrix's kernel gradient, or an operand no reverse pass reaches, is never formed.
-    wanted = set(live)
+    wanted = set(live) - ({1} if hook is not None and operand == 1 else set())  # a hooked matrix's: fused
     options = {**plain, 'first': first}
     # The further matrices, a pair's or those side by side (`beside`, whose call has no hooks or tables, so
     # their leaves follow the rows' sizes as a pair's follows the sides), each a kernel gradient's.
@@ -392,7 +401,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
     d_products, works = _worked(d_accs, narrow, compute)
     tabled = after + len(matrices) - 1 + (first is not None) + (gather is not None)  # the scatter's leaves
     d_lhs, d_prologue, emitted, d_weights, weighed = None, (), None, None, None
-    consumers = None if hook is None else _rows_consumers(hook, stored_as, tokens, (
+    consumers = None if hook is None or operand == 1 else _rows_consumers(hook, stored_as, tokens, (
         operand or len(matrices) > 1 or d_products[0] is None or None, prologue, gather, scatter, applied))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
@@ -458,8 +467,33 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
               *(() if applied is None else (None,)),
               *(() if gathered is None else (zero_from_primal(gathered),))]
     if hook is not None:
-        return d_lhs, tuple(leaves[index] for index in live if index)
+        fused = d_lhs if operand == 0 else _matrix_hooked(
+            hook, stored_as, multiplied, (d_products, matrices, own_rhs), group_sizes, compute, works[0],
+            {**options, 'tables': (gather, read)})
+        return fused, tuple(leaves[index] for index in live if index != operand)
     return tuple(leaves[index] for index in live)
+
+
+def _matrix_hooked(hook: Hook, stored_as: tuple, multiplied: tuple, products: tuple, group_sizes, compute,
+                   work, plain: dict) -> tuple:
+    """`_pulled`'s hook on its matrix's cotangent (its `operand` 1) as its kernel gradient's epilogue
+    (`MatrixCotangent`): its results, one in `stored_as`' dtype, the matrix's own shape (`as_given`), its
+    sides laid by the matrix's dimensions as given (`sides.matrix_sides`), the kernel gradient's rows
+    `multiplied`'s; refused (`KernelRefused`) but for one matrix read as it lies (no pair or matrices beside,
+    no stacked layer, not transposed), its cotangent in `compute` (no wider `work`), one result, or where a
+    side lies on none of its dimensions."""
+    (d_product, *rest), (matrix, *others), own = products
+    laid = hook_sides.matrix_sides(hook.sides, own.shape)
+    if (laid is None or hook.fn is None or rest or others or d_product is None or work is not None
+            or len(stored_as) != 1 or plain['transpose_rhs'] or plain['first'] is not None):
+        raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+            "matrix_side", "a matrix's cotangent's consumers fuse into one plain matrix's kernel gradient, "
+            "one result, its sides spanning the matrix's dimensions"), iter(()))
+    gradient = _kernel_gradient(multiplied[0], d_product, matrix, group_sizes, *multiplied[1:], compute, None,
+                                plain, epilogue=MatrixCotangent(hook.fn, jnp.dtype(matrix.dtype).name, tuple(
+                                    jnp.dtype(side.value.dtype).name for side in hook.sides)),
+                                epilogue_sides=laid, out_dtype=stored_as[0])
+    return (as_given(gradient, own),)
 
 
 def _rows_consumers(hook: Hook, stored_as: tuple, tokens, parts: tuple) -> tuple:
@@ -723,7 +757,7 @@ def fp8_codes_product(lhs: jax.Array, rhs: jax.Array, **kw) -> jax.Array:
 
 def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, prologue: Hook = NO_HOOK,
            out_dtype, precision: PrecisionLike = None, interpret_on_cpu: bool = False,
-           gather: tuple | None = None, epilogue: Callable | None = None) -> jax.Array:
+           gather: tuple | None = None, epilogue: Callable | Hook | None = None) -> jax.Array:
     """Each group's rows of `prologue(lhs)` transposed times its rows of `rhs`: `[groups, depth, width]`
     in `out_dtype`, an empty group's zero, summed as `gemm`'s `precision` asks; without `group_sizes`,
     every row one group, a dense product's (`[1, depth, width]`). A value, as `gemm`'s reverse mode
@@ -731,28 +765,29 @@ def gemm_t(lhs: jax.Array, rhs: jax.Array, group_sizes: jax.Array | None, *, pro
     `[rows]`, a `Gather`, or None), makes the rows that operand's rows at its entries, read where they lie
     (`gemm`'s `gather`: the reverse pass of gathered tokens and of a scattered product's cotangent, row
     1376).
-    `epilogue`, an entrywise function of the fp32 sums, no side operands, the output stored through it: a
-    rounding to a narrower dtype stored in a wider `out_dtype` (a narrowed read's kernel gradient widened to
-    its master's, `lambda sums: sums.astype(jnp.bfloat16)` into fp32) is the cast pair's values in one
-    launch, its output never stored narrow and read back."""
+    `epilogue`, an entrywise function of the fp32 sums, the output stored through it: a rounding to a
+    narrower dtype stored in a wider `out_dtype` (a narrowed read's kernel gradient widened to its master's,
+    `lambda sums: sums.astype(jnp.bfloat16)` into fp32) is the cast pair's values in one launch, its output
+    never stored narrow and read back; a `Hook` its function of the sums and its sides' tiles, each side on
+    the gradient's `groups`, depth `rows` and width `columns` (`sides.gradient_sides`: an optimizer's state
+    of the matrix updated from its gradient as it is stored)."""
     if gather is not None and group_sizes is None:
         raise ValueError("gathered rows are a grouped call's")
     prologue_arrays, prologue_axes = hook_sides.split(prologue.sides, 'prologue', group_sizes)
+    fn, sides = (epilogue.fn, epilogue.sides) if isinstance(epilogue, Hook) else (epilogue, ())
     return _gemm_t(lhs, rhs, group_sizes, prologue.fn, prologue_arrays, prologue_axes, out_dtype=out_dtype,
-                   precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=epilogue)
+                   precision=precision, interpret_on_cpu=interpret_on_cpu, gather=gather, epilogue=fn,
+                   epilogue_sides=hook_sides.gradient_sides(sides))
 
 
-def _summed_dtype(epilogue: Callable | None, dtype):
+def _summed_dtype(epilogue: Callable | None, dtype, sides: tuple = ()):
     """The dtype a kernel gradient's sums are stored as: its epilogue's result's (a rounding's, which its sums
-    follow as a narrow output's do: `grouped_matmul._summed`), else its output's `dtype`."""
+    follow as a narrow output's do: `grouped_matmul._summed`), given its `sides`' tiles, else its output's
+    `dtype`."""
     if epilogue is None:
         return dtype
-    return jax.eval_shape(epilogue, jax.ShapeDtypeStruct((8, 8), jnp.float32)).dtype
-
-
-def _stored_through(epilogue: Callable | None, sums: jax.Array, dtype) -> jax.Array:
-    """A kernel gradient's `sums` through its `epilogue` where given, in `dtype` (`gemm_t`'s)."""
-    return (sums if epilogue is None else epilogue(sums)).astype(dtype)
+    return jax.eval_shape(epilogue, *(jax.ShapeDtypeStruct((8, 8), each) for each in (
+        jnp.float32, *(side.dtype for side in sides)))).dtype
 
 
 def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tuple, group_sizes,
@@ -768,27 +803,24 @@ def _formed_rows(prologue, lhs, table, prologue_arrays: tuple, prologue_axes: tu
     return prologue(rows, *sides).astype(lhs.dtype if dtype is None else dtype)
 
 
-def _gathered(operands: tuple, tables: tuple) -> tuple:
-    """Each of `operands`' rows at its table's entries (`_gemm_t`'s `gather`; None, the operand as it is), by
-    XLA."""
-    return tuple(operand if table is None else operand[gather_rows(table)]
-                 for operand, table in zip(operands, tables, strict=True))
-
-
 def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, out_dtype,
             precision: PrecisionLike, interpret_on_cpu: bool, gather: tuple | None = None,
-            epilogue: Callable | None = None) -> jax.Array:
+            epilogue: Callable | None = None, epilogue_sides: tuple = ((), ())) -> jax.Array:
     """`gemm_t` of side operands checked (`sides.split`), its groups the call's, each operand multiplied
     whole: in the wider of their dtypes (a wider cotangent never rounded to the rows'), stored through
-    `epilogue` where given."""
+    `epilogue` where given, beside its side operands and their axes (`epilogue_sides`,
+    `sides.gradient_sides`')."""
     from dew.nn.kernels import grouped_matmul, tuning
     from dew.nn.kernels.gemm_route import _parts_launched, part_counts, product_dtype
 
     dense, compute = group_sizes is None, product_dtype(lhs.dtype, rhs.dtype)
     group_sizes = jnp.full((1,), lhs.shape[0], jnp.int32) if dense else group_sizes.astype(np.int32)
     tables, held = (None, None) if gather is None else tuple(gather), _held(group_sizes)
+    epilogue_arrays, epilogue_axes = epilogue_sides
+    portable = functools.partial(transposed_mainloop, Transposed(
+        prologue, prologue_axes, epilogue, epilogue_axes, compute, dense, precision, out_dtype))
 
-    def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, *, interpret):
+    def kernel(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays, *, interpret):
         group_sizes = held(group_sizes)
         tabled = any(table is not None for table in tables)
         whole = launched_whole(lhs, rhs, group_sizes, prologue_arrays, tables)
@@ -798,10 +830,12 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
         # (as the portable program's: `prologue(lhs).astype(lhs.dtype)`, then the product).
         rewrite = (fn if fn is None or compute == jnp.dtype(lhs.dtype)
                    else functools.partial(_in_dtype, fn, jnp.dtype(lhs.dtype)))
-        hooks = Hooks(rewrite, axes, prologue_broadcast=broadcast, epilogue=epilogue, ranges=parts)
-        summed = _summed_dtype(epilogue, out_dtype)  # promoted and summed as a rounding epilogue stores
+        hooks = Hooks(rewrite, axes, epilogue, epilogue_axes, prologue_broadcast=broadcast, ranges=parts)
+        # Promoted and summed as a rounding epilogue stores.
+        summed = _summed_dtype(epilogue, out_dtype, epilogue_arrays)
         called = functools.partial(grouped_matmul.tgmm_call, sizes=group_sizes, prologue_operands=sides,
-                                   gather=tables if tabled else None, interpret=interpret, dense=dense)
+                                   gather=tables if tabled else None, interpret=interpret, dense=dense,
+                                   epilogue_operands=epilogue_arrays)
         # An fp32 product above the default precision: its bf16 parts formed by its launch (row 16795), else
         # each pair's launch (`_in_parts`; rows a prologue rewrites, one part), else XLA's program, refused.
         counts = part_counts(lhs.dtype, rhs.dtype, precision)
@@ -824,13 +858,14 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                                   interpret_on_cpu=interpret_on_cpu, gather=tables if tabled else None)
                     return out + prior[0] if prior else out
                 summed = _in_parts(part, lhs, rhs, counts, None, (), (), (jnp.dtype(jnp.float32),))
-                return _stored_through(epilogue, summed, out_dtype)
+                return _stored_through(epilogue, summed, out_dtype, (epilogue_arrays, epilogue_axes))
         launch = grouped_matmul.launched(*own, product=product, whole=whole)  # one product, never apart
         direct = not interpret and not targets.tpu(generation.gpu_target())
         if callable(launch) and not _UNBUILT.get():
             return launch()
         if launch is not None:  # a launch weighed unbuilt, or the whole call's (`XLA`), its tables kept
-            return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
+            return portable(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays,
+                        direct_bf16=direct)
         if tabled:
             # No launch reads the rows where they lie (an fp32 call's, mma.sync's): gathered first (ranges
             # formed, `_formed_rows`), the grouped launches taking the product, never XLA's ragged dot (5213).
@@ -838,49 +873,13 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
                 formed = _formed_rows(prologue, lhs, tables[0], prologue_arrays, prologue_axes, group_sizes)
                 return _gemm_t(formed, rhs, group_sizes, None, (), (), out_dtype=out_dtype,
                                precision=precision, interpret_on_cpu=interpret_on_cpu,
-                               gather=(None, tables[1]), epilogue=epilogue)
+                               gather=(None, tables[1]), epilogue=epilogue,
+                               epilogue_sides=(epilogue_arrays, epilogue_axes))
             rows, columns = _gathered((lhs, rhs), tables)
-            return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), interpret=interpret)
-        return portable(lhs, rhs, group_sizes, prologue_arrays, tables, direct_bf16=direct)
-
-    def portable(lhs, rhs, group_sizes, prologue_arrays, tables, *, direct_bf16: bool = False):
-        lhs, rhs = _gathered((lhs, rhs), tables)
-        if prologue is not None:
-            sides = hook_sides.rows(prologue_arrays, prologue_axes, group_sizes, lhs.shape[0])
-            lhs = prologue(lhs, *sides).astype(lhs.dtype)
-        if not dense:
-            # A row past the routed ones multiplies nothing. A dense call routes every row, and its mask
-            # was a select XLA kept, the rows read and written again before the product.
-            lhs = jnp.where(routed_rows(group_sizes, lhs.shape[0])[:, None], lhs, 0)
-        wide = at_least_fp32(compute)  # an fp64 product's sum in fp64
-        # Each group's rows contracted, XLA's ragged dot's own weight gradient (its transpose's form) on the
-        # operands as they are: a pullback from a matrix made here would hand a vmapped call (a pipeline
-        # stage's) an unbatched operand, which ragged_dot's batching rule refuses. Summed in `wide` in their
-        # own dtype: operands widened first made an sm120's 4096-token gate_up weight gradient an fp32
-        # product, slower than the bf16 one exact in fp32. A sum over rows an Explicit axis splits lands whole
-        # (`ragged_placement`), the depth and width placed as the rows' and cotangent's columns are. A dense
-        # call's is XLA's own dot, as the forward's (`xla_products.xla_dot`: one group's ragged dot ran an
-        # A100's gate_up weight gradient far behind the template's), each summed as `precision.accumulated`
-        # sums a contraction (XLA's own on a CPU, row 5448).
-        if dense:
-            left, right = lhs.astype(compute), rhs.astype(compute)
-            product = functools.partial(jax.lax.dot_general, dimension_numbers=(((0,), (0,)), ((), ())),
-                                        precision=precision,
-                                        out_sharding=xla_products.ragged_placement(((lhs, 1), (rhs, 1))))
-            target = (direct_dtype(left, 0, right, 0, out_dtype, precision, wide)
-                      if direct_bf16 and epilogue is None else wide)
-            out = accumulated(product, left, right, preferred_element_type=target)[None]
-            return _stored_through(epilogue, out, out_dtype)
-        # Its operands and precision are XLA's ragged dot's as every one of its products takes them
-        # (`xla_products.as_multiplied`): XLA's TPU kernel refuses 16-bit operands at HIGHEST, which a v5e's
-        # grouped weight gradient met under a highest default (row 7064, "Bad lhs type").
-        rows, columns, multiplied = xla_products.as_multiplied(lhs.astype(compute), rhs.astype(compute),
-                                                               precision)
-        product = functools.partial(
-            jax.lax.ragged_dot_general, ragged_dot_dimension_numbers=_CONTRACTED_ROWS, precision=multiplied,
-            out_sharding=xla_products.ragged_placement((None, (rows, 1), (columns, 1))))
-        return _stored_through(epilogue, accumulated(product, rows, columns, group_sizes,
-                                                     preferred_element_type=wide), out_dtype)
+            return kernel(rows, columns, group_sizes, prologue_arrays, (None, None), epilogue_arrays,
+                          interpret=interpret)
+        return portable(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays,
+                        direct_bf16=direct)
 
     from .templates.gemm import batched
 
@@ -894,7 +893,7 @@ def _gemm_t(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, *, 
     # without linearizing `custom_vmap_p` (row 6104).
     differentiable = bind(Statement("test_a_grouped_gemm_holds_every_order", meaning=portable),
                           Realization(call, launch=True, pulled=_pulled_by(portable)))
-    return differentiable(lhs, rhs, group_sizes, prologue_arrays, tables)
+    return differentiable(lhs, rhs, group_sizes, prologue_arrays, tables, epilogue_arrays)
 
 
 def _pulled_by(meaning: Callable) -> Callable:
@@ -1807,12 +1806,6 @@ def nvfp4_block_finished(lhs: NvFp4Block, matrices: NvFp4Block, group_blocks: ja
                          dense=dense, apart=apart)
 
 
-_CONTRACTED_ROWS = jax.lax.RaggedDotDimensionNumbers(
-    dot_dimension_numbers=(([0], [0]), ([], [])), lhs_ragged_dimensions=[0], rhs_group_dimensions=[])
-"""A ragged dot over its rows, each group's rows of both operands contracted into the group's matrix: a
-grouped GEMM's weight gradient, `[rows, depth]` and `[rows, width]` to `[groups, depth, width]`."""
-
-
 @combined.through
 def _gemm(lhs, rhs, group_sizes, prologue, prologue_arrays, prologue_axes, epilogue, epilogue_arrays,
           epilogue_axes, dtypes, *, several: bool, transpose_rhs: bool, interpret_on_cpu: bool,
@@ -2177,25 +2170,30 @@ def _kernel_gradient(*args, **kwargs):
 
 
 def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologue_arrays, prologue_axes,
-                          compute, work, plain: dict):
+                          compute, work, plain: dict, *, epilogue=None, epilogue_sides: tuple = ((), ()),
+                          out_dtype=None):
     """A matrix's kernel gradient from its accumulator's cotangent `d_product`: the rows multiplied as the
     forward multiplied them (through the prologue, fused, where the cotangent is in `compute`'s dtype and the
     launch the plain kernel gradient runs on takes the prologue, `_prologue_keeps_launch`; the forward's
     rounded operand, formed by XLA, otherwise, in the cotangent's wider dtype `work` where it is wider). A
     stack's whose groups read its matrices from `plain['first']` (`_grouped`) is theirs there and zero at
     every other. Each operand's rows are read at its table of `plain['tables']` where given (`gemm_t`'s
-    `gather`: a gathered product's tokens, `lhs` then the tokens, and a scattered product's cotangent)."""
+    `gather`: a gathered product's tokens, `lhs` then the tokens, and a scattered product's cotangent).
+    Stored through `epilogue` beside `epilogue_sides` in `out_dtype` where given (`_matrix_hooked`'s), else
+    in the matrix's dtype."""
     from dew.nn.kernels.gemm_route import _prologue_keeps_launch
 
     tables = plain['tables']
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
-               'gather': None if all(table is None for table in tables) else tables}
+               'gather': None if all(table is None for table in tables) else tables, 'epilogue': epilogue,
+               'epilogue_sides': epilogue_sides,
+               'out_dtype': matrix.dtype if out_dtype is None else out_dtype}
     sizes = None if plain['dense'] else group_sizes
     if work is None and (prologue is None or _prologue_keeps_launch(
             lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes, matrix.dtype,
             options)):
         gradient = _gemm_t(lhs.astype(compute), d_product, sizes, prologue, prologue_arrays, prologue_axes,
-                           out_dtype=matrix.dtype, **options)
+                           **options)
     else:
         # A prologue's rows gathered as they are formed, their table spent; a plain product's its launch's.
         table = None if prologue is None else tables[0]
@@ -2205,7 +2203,7 @@ def _made_kernel_gradient(lhs, d_product, matrix, group_sizes, prologue, prologu
         weighed, formed = combined.weighed_at(prologue, work)
         operand = _formed_rows(weighed, lhs.astype(compute), table, prologue_arrays, prologue_axes,
                                group_sizes, formed)
-        gradient = _gemm_t(operand, d_product, sizes, None, (), (), out_dtype=matrix.dtype, **options)
+        gradient = _gemm_t(operand, d_product, sizes, None, (), (), **options)
     gradient = jnp.swapaxes(gradient, 1, 2) if plain['transpose_rhs'] else gradient
     if plain['first'] is None:
         return gradient
