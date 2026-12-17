@@ -146,21 +146,21 @@ def fused_program(jaxpr: jcore.Jaxpr, *, _base: tuple[Hashable, Hashable] | None
     index = Index(jaxpr)
     eligible_products, front = eligible(index, _base=base)
     held = {place for region in front for place in region.places}
+    # A row's sum of squares (`statistics.written`) first: its launch takes the row's product with a map too.
+    out = launches.interpreting() is None
+    summed = statistics.written(index, held, base) if out else []
     products = []
     for found in eligible_products:
-        if (selection := _taken(index, found, base, report=True)) is not None:
+        if (held.isdisjoint(found.places) and (selection := _taken(index, found, base, report=True))
+                and held.isdisjoint(selection[0].replayed)):
             region, decision = selection
             held.update(region.replayed)
             products.append(_written_product(index, region, decision))
     # A norm taken by a product cannot also be written as a separate launch.
     norms = recognize.recognized(jaxpr, index, recognize.NORMS, frozenset(held), _base=base)
     held.update(place for region in norms for place in region.places)
-    # A launch's pullback and its first result's consumers in its hook (`hooked.written`) and a row's sum of
-    # squares beside its value (`statistics.written`), first each forming a value from a mix XLA would write
-    # (`xla_dots.written`), then, after XLA's products, every other hook.
-    out = launches.interpreting() is None
-    hooks = (hooked.written(index, held, base, products=True) + statistics.written(index, held, base)
-             if out else [])
+    # A pullback's consumers in its hook (`hooked.written`): those forming from a mix XLA writes first.
+    hooks = hooked.written(index, held, base, products=True) + summed if out else []
     dots = xla_dots.written(index, held) if out else []
     hooks += hooked.written(index, held, base) if out else []
     # The entrywise maps alike over leaves of their own shapes, one launch over them all (`leaves.leaf_maps`).

@@ -1633,7 +1633,9 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     written, their squares summed and their product with the map's table summed by one launch
     (`statistics.written`, `norm_swiglu.formed_statistics` with its `table`: the map product's read of the
     streams gone), and the step computing as written (`jax.jit`), bit for bit; on two devices splitting the
-    tokens (`sharding.on_shards`), each device's own rows."""
+    tokens (`sharding.on_shards`), each device's own rows. Its float32 products summed in float32
+    (`precision.FP32_SUMS`), as an accelerator sums them: the map's product one contraction, as a GPU's
+    step traces it, not a CPU's float64 sum of it (`precision.accumulated`)."""
     from flax import linen as nn
     from jax.sharding import NamedSharding
 
@@ -1641,6 +1643,7 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     from dew.mesh import DEFAULT_RULES
     from dew.nn import hyper_connections
     from dew.nn.kernels import norm_swiglu, tuning
+    from dew.nn.precision import FP32_SUMS
     from dew.training import MeshSpec
 
     bf16, f32 = jnp.bfloat16, jnp.float32
@@ -1663,6 +1666,7 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     if mesh is not None:
         operands = jax.device_put(operands, NamedSharding(mesh, P()))
     with (generation.assumed("sm90", interpreted=True), nn.logical_axis_rules(DEFAULT_RULES),
+          jax.default_matmul_precision(FP32_SUMS),
           contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
         with tuning.seen() as launches:
             written = dew.jit(step)(*operands)

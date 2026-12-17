@@ -24,7 +24,6 @@ from jax.extend import core as jcore
 
 from dew.algebra import forms, parted
 from dew.algebra.fusion import LOWERED_AS_REWRITTEN, Index, Written
-from dew.nn import programs
 from dew.nn.programs import shape_of
 
 
@@ -119,10 +118,9 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
         return None
     (at,) = readers
     equation = jaxpr.eqns[at]
-    product = _contraction(equation)
-    if at in held or product is None or equation.invars[0] is not row:
+    if at in held or equation.primitive is not jax.lax.dot_general_p or equation.invars[0] is not row:
         return None
-    (contracted, taken), batches = product.params["dimension_numbers"]
+    (contracted, taken), batches = equation.params["dimension_numbers"]
     table = equation.invars[1]
     rank = len(shape_of(row))
     if (any(batches) or tuple(contracted) != (rank - 1,) or tuple(taken) != (0,) or len(shape_of(table)) != 2
@@ -130,28 +128,6 @@ def _tabled(index: Index, widened: int, square: int, held: set[int]) -> tuple[in
             or forms.aval(table).dtype != jnp.float32):
         return None
     return at, table
-
-
-def _contraction(equation: jcore.JaxprEqn) -> jcore.JaxprEqn | None:
-    """The contraction `equation` computes of its own operands, in their order: itself where it is one, else
-    the one a call holds alone of the call's operands, through any depth of calls: a jit of it
-    (`jnp.matmul`'s), or a choice by the platform the program lowers for that takes it as its default
-    (`precision.accumulated` under Dew's wide CPU arithmetic: a CPU's float64 sum, else the product as
-    written). None for any other equation."""
-    while equation.primitive is not jax.lax.dot_general_p:
-        body = programs.purely_called(equation)
-        if body is None or not body.eqns:
-            return None
-        last = body.eqns[-1]
-        default = forms.platform_default(last, {out: each for each in body.eqns for out in each.outvars})
-        if default is not None:
-            if len(body.eqns) != 2 or last.invars[1:] != body.invars or last.outvars != body.outvars:
-                return None
-            body = default.jaxpr
-        if len(body.eqns) != 1 or body.eqns[0].invars != body.invars or body.eqns[0].outvars != body.outvars:
-            return None
-        (equation,) = body.eqns
-    return equation
 
 
 def _producer(index: Index, atom) -> int | None:
