@@ -1396,10 +1396,58 @@ fn native_algebra_derive_scan_chunk<'py>(
     Ok(d)
 }
 
+fn milp_option_value_to_py(py: Python<'_>, val: &MilpOptionValue) -> PyResult<PyObject> {
+    Ok(match val {
+        MilpOptionValue::Bool(b) => b.into_pyobject(py)?.to_owned().into_any().unbind(),
+        MilpOptionValue::Int(i) => i.into_pyobject(py)?.into_any().unbind(),
+        MilpOptionValue::Float(f) => f.into_pyobject(py)?.into_any().unbind(),
+        MilpOptionValue::Str(s) => s.into_pyobject(py)?.into_any().unbind(),
+    })
+}
+
+/// Returns the deterministic identity tuple of the active in-process MILP oracle
+/// `(solver_name, (major, minor, patch), options, defaults, feasible_slack, checker_version)`,
+/// or `None` when no in-process MILP oracle is linked.
+#[pyfunction]
+#[pyo3(signature = (oracle_options=None))]
+fn native_algebra_oracle_identity<'py>(
+    py: Python<'py>,
+    oracle_options: Option<&Bound<'_, PyList>>,
+) -> PyResult<PyObject> {
+    let Some(oracle) = active_milp_oracle() else {
+        return Ok(py.None());
+    };
+    let parsed_opts = parse_milp_options(oracle_options)?;
+    let ident = oracle
+        .identity(&parsed_opts)
+        .map_err(|err| val_err(err.to_string()))?;
+    let version = (ident.major, ident.minor, ident.patch);
+    let mut py_opts: Vec<(String, PyObject)> = Vec::with_capacity(ident.options.len());
+    for (k, v) in &ident.options {
+        py_opts.push((k.clone(), milp_option_value_to_py(py, v)?));
+    }
+    let mut py_defs: Vec<(String, PyObject)> = Vec::with_capacity(ident.defaults.len());
+    for (k, v) in &ident.defaults {
+        py_defs.push((k.clone(), milp_option_value_to_py(py, v)?));
+    }
+    let opts_tup = PyTuple::new(py, py_opts)?;
+    let defs_tup = PyTuple::new(py, py_defs)?;
+    let out = (
+        ident.solver_name,
+        version,
+        opts_tup,
+        defs_tup,
+        ident.feasible_slack,
+        ident.checker_version,
+    );
+    Ok(out.into_pyobject(py)?.into_any().unbind())
+}
+
 pub fn register_native_algebra(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCompiledRuleset>()?;
     m.add_class::<PyRimeNativeSession>()?;
     m.add_function(wrap_pyfunction!(algebra_schema_ids, m)?)?;
+    m.add_function(wrap_pyfunction!(native_algebra_oracle_identity, m)?)?;
     m.add_function(wrap_pyfunction!(native_algebra_saturate_and_extract, m)?)?;
     m.add_function(wrap_pyfunction!(
         native_algebra_saturate_and_extract_batch,

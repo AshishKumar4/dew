@@ -22,7 +22,9 @@ use crate::egraph::compile::{
     cached_chunk_rulesets,
 };
 use crate::egraph::ematch::{MatchBuffer, saturate_ruleset};
-use crate::egraph::session::{NativeSession, TypedArg, TypedRegionJob};
+use crate::egraph::session::{
+    NativeSession, TypedArg, TypedRegionJob, resolve_builtin_term_ruleset_key,
+};
 use crate::engine::{AlgebraError, MilpSession, Saturation, SaturationReport};
 use crate::extract::{
     ExactExtraction, MultiLevelCost, extract_exact_dag_monotone_slice, extract_greedy_dag,
@@ -489,25 +491,6 @@ pub fn native_saturate_and_extract_regions_parallel(
             )
         })
         .collect()
-}
-
-fn resolve_builtin_term_ruleset_key(name: &str) -> Result<&'static str, AlgebraError> {
-    match name {
-        "facts" | "rs_facts" => Ok("rs_facts"),
-        "identities" | "rs_identities" => Ok("rs_identities"),
-        "contracted" | "rs_contracted" => Ok("rs_contracted"),
-        "stable" | "rs_stable" => Ok("rs_stable"),
-        "linear" | "rs_linear" => Ok("rs_linear"),
-        "reuse" | "rs_reuse" => Ok("rs_reuse"),
-        "joined" | "rs_joined" => Ok("rs_joined"),
-        "undifferentiated extrema" | "rs_undifferentiated_extrema" => {
-            Ok("rs_undifferentiated_extrema")
-        }
-        "carrying" | "rs_carrying" => Ok("rs_carrying"),
-        "carried" | "rs_carried" => Ok("rs_carried"),
-        "summed" | "rs_summed" => Ok("rs_summed"),
-        other => Err(AlgebraError::UnknownRuleset(other.to_owned())),
-    }
 }
 
 /// Native multi-root saturation + extraction (replaces `saturate_and_extract_multi_roots` for `carry.py`).

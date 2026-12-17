@@ -304,6 +304,17 @@ impl RelationTable {
         idx.buckets.get(key).map(|v| v.as_slice())
     }
 
+    pub fn insert_row_into_prefix_indices(&mut self, row_idx: usize, include_out: bool) {
+        if self.prefix_indices.is_empty() || self.indices_dirty {
+            return;
+        }
+        let row = &self.rows[row_idx];
+        let out = if include_out { Some(row.out) } else { None };
+        for idx in &mut self.prefix_indices {
+            idx.insert(row.cols.as_slice(), out, row_idx);
+        }
+    }
+
     pub fn ensure_prefix_index(&mut self, mask: ColMask, include_out: bool) -> usize {
         if let Some(pos) = self.prefix_indices.iter().position(|p| p.mask == mask) {
             return pos;
@@ -377,6 +388,8 @@ pub struct NativeEGraph {
     pub premise_pool: Vec<u32>,
     /// Monotone epoch incremented after every search/apply + rebuild cycle.
     pub epoch: u32,
+    /// Per-EQ-sort dirty flags set whenever `uf[si]` merges two classes since last `rebuild()`.
+    pub dirty_sorts: [bool; 4],
 }
 
 impl Default for NativeEGraph {
@@ -423,6 +436,7 @@ impl NativeEGraph {
             subst_pool: Vec::new(),
             premise_pool: Vec::new(),
             epoch: 1,
+            dirty_sorts: [false; 4],
         }
     }
 
@@ -446,50 +460,79 @@ impl NativeEGraph {
         }
     }
 
+    #[inline]
+    fn sort_is_dirty(sort: Sort, dirty: &[bool; 4]) -> bool {
+        if let Some(si) = sort.eq_sort_index() {
+            dirty[si]
+        } else {
+            sort == Sort::TermVec && dirty[0]
+        }
+    }
+
     /// Restores full congruence closure across `TermVec`, constructors, `:merge old` functions
     /// (keys AND results, resolving collisions deterministically WITHOUT equating discarded values),
     /// and relations, bumping `epoch` on every surviving row whose canonical columns or result
     /// changed so merge-only joins fire on the next iteration .
     pub fn rebuild(&mut self) -> bool {
+        if !self.dirty_sorts.iter().any(|&d| d) {
+            return false;
+        }
         let mut any_merged = false;
         loop {
+            let dirty = self.dirty_sorts;
+            self.dirty_sorts = [false; 4];
+            if !dirty.iter().any(|&d| d) {
+                break;
+            }
             let mut round_merged = false;
 
             // 1. Recanonicalize `TermVec` entries (preserving ordered repeated elements).
-            //    Track which surviving `TermVec` IDs had any element canonicalized so tables
-            //    holding `Sort::TermVec` columns bump their row epoch even without a TV collision.
-            self.term_vec_index.clear();
-            let mut tv_changed = vec![false; self.term_vecs.len()];
-            for tv_id in 0..self.term_vecs.len() {
-                if !self.term_vecs[tv_id].alive {
-                    continue;
-                }
-                let mut changed = false;
-                for cls in &mut self.term_vecs[tv_id].canon_classes {
-                    let canon = self.uf[0].find(*cls);
-                    if canon != *cls {
-                        *cls = canon;
-                        changed = true;
+            //    Only needed when `Sort::Term` (`dirty[0]`) merged and non-empty `TermVec`s exist.
+            let tv_changed = if dirty[0] && self.term_vecs.len() > 1 {
+                self.term_vec_index.clear();
+                let mut changed_flags = vec![false; self.term_vecs.len()];
+                for tv_id in 0..self.term_vecs.len() {
+                    if !self.term_vecs[tv_id].alive {
+                        continue;
+                    }
+                    let mut changed = false;
+                    for cls in &mut self.term_vecs[tv_id].canon_classes {
+                        let canon = self.uf[0].find(*cls);
+                        if canon != *cls {
+                            *cls = canon;
+                            changed = true;
+                        }
+                    }
+                    let key = self.term_vecs[tv_id].canon_classes.clone();
+                    if let Some(&existing) = self.term_vec_index.get(&key) {
+                        if self.term_vec_uf.union(existing, tv_id as u32).is_some() {
+                            round_merged = true;
+                        }
+                        self.term_vecs[tv_id].alive = false;
+                    } else {
+                        self.term_vec_index.insert(key, tv_id as u32);
+                        if changed {
+                            changed_flags[tv_id] = true;
+                        }
                     }
                 }
-                let key = self.term_vecs[tv_id].canon_classes.clone();
-                if let Some(&existing) = self.term_vec_index.get(&key) {
-                    if self.term_vec_uf.union(existing, tv_id as u32).is_some() {
-                        round_merged = true;
-                    }
-                    self.term_vecs[tv_id].alive = false;
-                } else {
-                    self.term_vec_index.insert(key, tv_id as u32);
-                    if changed {
-                        tv_changed[tv_id] = true;
-                    }
-                }
-            }
+                changed_flags
+            } else {
+                Vec::new()
+            };
 
-            // 2. Recanonicalize all 67 constructor tables; queue congruence unions.
+            // 2. Recanonicalize live constructor tables touching any dirty sort; queue congruence unions.
             let mut pending_cong: Vec<(Sort, u32, u32, u32, u32)> = Vec::new();
             for ctor_idx in 0..CTOR_COUNT {
+                if self.ctors[ctor_idx].alive_count == 0 {
+                    continue;
+                }
                 let sig = crate::schema::ALL_CTORS[ctor_idx].sig();
+                if !Self::sort_is_dirty(sig.ret, &dirty)
+                    && !sig.args.iter().any(|&s| Self::sort_is_dirty(s, &dirty))
+                {
+                    continue;
+                }
                 let ret_si = sig.ret.eq_sort_index().expect("constructor returns EQ-sort");
                 let mut table_dirty = false;
                 let row_count = self.ctors[ctor_idx].rows.len();
@@ -505,7 +548,10 @@ impl NativeEGraph {
                     for (col_i, &arg_sort) in sig.args.iter().enumerate() {
                         let new_v = self.canonicalize_val(arg_sort, old_cols.vals[col_i]);
                         new_cols.vals[col_i] = new_v;
-                        if arg_sort == Sort::TermVec && tv_changed[new_v as usize] {
+                        if arg_sort == Sort::TermVec
+                            && !tv_changed.is_empty()
+                            && tv_changed[new_v as usize]
+                        {
                             tv_mutated = true;
                         }
                     }
@@ -552,10 +598,17 @@ impl NativeEGraph {
                 }
             }
 
-            // 3. Recanonicalize all 51 `:merge old` function tables (keys AND results, NEVER
-            //    equating old and discarded outputs; bump epoch on changed surviving rows).
+            // 3. Recanonicalize live `:merge old` function tables touching any dirty sort.
             for func_idx in 0..FUNC_COUNT {
+                if self.funcs[func_idx].alive_count == 0 {
+                    continue;
+                }
                 let sig = crate::schema::ALL_FUNCS[func_idx].sig();
+                if !Self::sort_is_dirty(sig.ret, &dirty)
+                    && !sig.args.iter().any(|&s| Self::sort_is_dirty(s, &dirty))
+                {
+                    continue;
+                }
                 let mut table_dirty = false;
                 let row_count = self.funcs[func_idx].rows.len();
                 self.funcs[func_idx].key_to_row.clear();
@@ -570,12 +623,18 @@ impl NativeEGraph {
                     for (col_i, &arg_sort) in sig.args.iter().enumerate() {
                         let new_v = self.canonicalize_val(arg_sort, old_cols.vals[col_i]);
                         new_cols.vals[col_i] = new_v;
-                        if arg_sort == Sort::TermVec && tv_changed[new_v as usize] {
+                        if arg_sort == Sort::TermVec
+                            && !tv_changed.is_empty()
+                            && tv_changed[new_v as usize]
+                        {
                             tv_mutated = true;
                         }
                     }
                     let new_out = self.canonicalize_val(sig.ret, old_out);
-                    if sig.ret == Sort::TermVec && tv_changed[new_out as usize] {
+                    if sig.ret == Sort::TermVec
+                        && !tv_changed.is_empty()
+                        && tv_changed[new_out as usize]
+                    {
                         tv_mutated = true;
                     }
                     let changed = new_cols != old_cols || new_out != old_out || tv_mutated;
@@ -604,9 +663,15 @@ impl NativeEGraph {
                 }
             }
 
-            // 4. Recanonicalize all 63 finite relation tables; bump epoch on changed surviving rows.
+            // 4. Recanonicalize live finite relation tables touching any dirty sort.
             for rel_idx in 0..REL_COUNT {
+                if self.rels[rel_idx].alive_count == 0 {
+                    continue;
+                }
                 let sig = crate::schema::ALL_RELS[rel_idx].sig();
+                if !sig.args.iter().any(|&s| Self::sort_is_dirty(s, &dirty)) {
+                    continue;
+                }
                 let mut table_dirty = false;
                 let row_count = self.rels[rel_idx].rows.len();
                 self.rels[rel_idx].key_to_row.clear();
@@ -620,7 +685,10 @@ impl NativeEGraph {
                     for (col_i, &arg_sort) in sig.args.iter().enumerate() {
                         let new_v = self.canonicalize_val(arg_sort, old_cols.vals[col_i]);
                         new_cols.vals[col_i] = new_v;
-                        if arg_sort == Sort::TermVec && tv_changed[new_v as usize] {
+                        if arg_sort == Sort::TermVec
+                            && !tv_changed.is_empty()
+                            && tv_changed[new_v as usize]
+                        {
                             tv_mutated = true;
                         }
                     }
@@ -680,6 +748,7 @@ impl NativeEGraph {
         if self.uf[si].union(c_a, c_b).is_none() {
             return false;
         }
+        self.dirty_sorts[si] = true;
         let edge_id = self.proof_edges.len() as u32;
         self.proof_edges.push(ProofEdge {
             u_enode,
@@ -848,7 +917,7 @@ impl NativeEGraph {
         tbl.key_to_row.insert(key, row_idx);
         tbl.alive_count += 1;
         tbl.record_epoch(row_idx, ep);
-        tbl.indices_dirty = true;
+        tbl.insert_row_into_prefix_indices(row_idx, true);
         (cls, enode_id, true)
     }
 
@@ -896,7 +965,7 @@ impl NativeEGraph {
         tbl.key_to_row.insert(key, row_idx);
         tbl.alive_count += 1;
         tbl.record_epoch(row_idx, ep);
-        tbl.indices_dirty = true;
+        tbl.insert_row_into_prefix_indices(row_idx, true);
         true
     }
 
@@ -940,7 +1009,7 @@ impl NativeEGraph {
         tbl.key_to_row.insert(key, row_idx);
         tbl.alive_count += 1;
         tbl.record_epoch(row_idx, ep);
-        tbl.indices_dirty = true;
+        tbl.insert_row_into_prefix_indices(row_idx, false);
         true
     }
 

@@ -42,6 +42,9 @@ pub struct MatchBuffer {
     pub temp_i64_vecs: Vec<Vec<i64>>,
     /// Temporary `TermVec` values created during read-only Search (`TEMP_VEC_TAG | idx`).
     pub temp_term_vecs: Vec<Vec<u32>>,
+    /// Reusable per-rule search scratch avoiding per-rule heap allocations.
+    scratch_env: Vec<Val>,
+    scratch_witnesses: Vec<u32>,
 }
 
 impl MatchBuffer {
@@ -183,19 +186,28 @@ fn search_rule(
     cursor_epoch: u32,
     buf: &mut MatchBuffer,
 ) {
-    let mut env = vec![0u64; rule.var_sorts.len()];
-    let mut witnesses = vec![0u32; rule.atom_count as usize];
+    let mut env = std::mem::take(&mut buf.scratch_env);
+    let mut witnesses = std::mem::take(&mut buf.scratch_witnesses);
+    env.clear();
+    env.resize(rule.var_sorts.len(), 0u64);
+    witnesses.clear();
+    witnesses.resize(rule.atom_count as usize, 0u32);
 
     if rule.subplans.is_empty() {
-        if cursor_epoch != 0 {
-            return;
-        }
-        for prim in &rule.zero_atom_prims {
-            if !eval_prim_readonly(egraph, prim, &mut env, true, buf) {
-                return;
+        if cursor_epoch == 0 {
+            let mut ok = true;
+            for prim in &rule.zero_atom_prims {
+                if !eval_prim_readonly(egraph, prim, &mut env, true, buf) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                push_match(buf, rule_idx, &env, &witnesses);
             }
         }
-        push_match(buf, rule_idx, &env, &witnesses);
+        buf.scratch_env = env;
+        buf.scratch_witnesses = witnesses;
         return;
     }
 
@@ -215,6 +227,8 @@ fn search_rule(
             buf,
         );
     }
+    buf.scratch_env = env;
+    buf.scratch_witnesses = witnesses;
 }
 
 #[inline]

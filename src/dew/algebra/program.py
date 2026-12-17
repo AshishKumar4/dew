@@ -32,7 +32,7 @@ import _rime
 from dew import _cache, _code
 from dew._cache import ALGEBRA
 from dew._facts import Held
-from dew._rime.algebra import ProgramBuilder
+from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import (
     carry,
     cost,
@@ -881,40 +881,39 @@ def _region(closed: jcore.Jaxpr, *, accurate: bool, saturation: engine.Saturatio
     region = terms.materialized(proof)
     target = setting.target()
     schedule = cost.fused(target)
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
-    region_program = builder.build()
+    nodes, seeds, root_bindings = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, expected_roots = cost.region_contract(region, roots=roots)
-    builtin, extra = engine.split_rulesets(firing)
-    outcome = _rime.algebra_saturate_and_extract(
-        region_program,
-        region.equations,
-        region.depth,
-        builtin,
+    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
+    outcome = engine.saturate_and_extract_native(
+        nodes,
+        seeds,
+        root_bindings,
+        region,
+        firing,
         target,
         "fused",
         leaves_payload,
         params_payload,
-        growth=saturation.growth,
-        iter_depth=saturation.depth,
+        saturation=saturation,
         exact_if_fired="reuse",
-        extra_rulesets=extra,
         root_name="main",
         compute_before=False,
         literals=literals_contract,
         expected_roots=expected_roots,
+        oracle_options=list(ALGEBRA.value.oracle),
+        verdict_writable_dir=writable_dir,
+        verdict_fallback_dirs=fallback_dirs,
     )
-    used_exact = int(outcome["report"]["fired"].get("reuse", 0)) > 0
-    chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
-        outcome, exact=used_exact, checked=False
-    )
+    chosen_bundle, _, total_work, _, total_extra = extract.resolve_native_outcome(outcome)
     forms_out = engine.extract_bundle_forms(chosen_bundle)
     after = cost.Seconds(total_work, schedule, total_extra)
     changed = any(terms.key(form) != terms.key(root) for root, form in zip(roots, forms_out, strict=True))
     if changed:
-        before = engine.price_traced_fused(
-            region_program, target, leaves_payload, params_payload,
+        before = engine.price_traced_fused_native(
+            nodes, seeds, root_bindings, target, leaves_payload, params_payload,
             literals=literals_contract, expected_roots=expected_roots,
         )
     else:

@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 import _rime
 from dew._cache import ALGEBRA
-from dew._rime.algebra import ProgramBuilder
+from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import cost, engine, extract, forms, records, rules, setting, terms, walks
 from dew.algebra.extract import Level
 from dew.algebra.forms import Refused
@@ -86,7 +86,7 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     checked = ALGEBRA.value.checked
 
     began = time.perf_counter()
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     engine.emit_region(builder, region, include_summed=False)
     _emit_carry_products(builder, region)
     carry_roots = tuple(roots[index] for index in carried)
@@ -94,21 +94,23 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
     sequential = Term.bundle(carry_roots)
     others = Term.bundle(emit_roots)
     builder.emit_set("reads", (Term.leaf(first),), 1)
-    builder.emit_root("rime_root", "carry", sequential)
-    builder.emit_root("rime_root", "emit", others)
+    builder.emit_root("carry", sequential)
+    builder.emit_root("emit", others)
+    nodes, seeds, root_bindings = builder.build()
 
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, carry_expected = cost.region_contract(region, roots=carry_roots)
     _, emit_expected = cost.region_contract(region, roots=emit_roots)
-    header = _rime.algebra_term_header(["carrying", "carried"])
-    active = [("carried", "rs_carried")] if rules.admits(CARRIED) else []
-    extracted_multi = _rime.algebra_saturate_and_extract_multi(
-        header,
-        "(run-schedule (seq (saturate rs_facts) (saturate rs_carrying)))",
-        active,
-        builder.build(),
+    step_rulesets = ["carried"] if rules.admits(CARRIED) else []
+    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
+    extracted_multi = _rime.native_algebra_saturate_and_extract_multi(
+        nodes,
+        seeds,
+        root_bindings,
         region.equations,
         region.depth,
+        ["facts", "carrying"],
+        step_rulesets,
         [
             {
                 "root_name": "carry",
@@ -135,12 +137,13 @@ def split(function: Callable, state, operands: Sequence, carried: Sequence[int],
         ],
         growth=saturation.growth,
         iter_depth=saturation.depth,
+        oracle_options=list(ALGEBRA.value.oracle),
+        verdict_writable_dir=writable_dir,
+        verdict_fallback_dirs=fallback_dirs,
     )
-    carry_out, emit_out = extracted_multi["outcomes"]
-    carry_bundle, _, par_work, seq_work, _ = extract.resolve_outcome(
-        carry_out, exact=False, checked=checked, carry_mode=True
-    )
-    emit_bundle, _, _, _, _ = extract.resolve_outcome(emit_out, exact=False, checked=checked)
+    carry_out, emit_out = extracted_multi["extractions"]
+    carry_bundle, _, par_work, seq_work, _ = extract.resolve_native_outcome(carry_out)
+    emit_bundle, _, _, _, _ = extract.resolve_native_outcome(emit_out)
     carry_forms = engine.extract_bundle_forms(carry_bundle)
     emit_forms = engine.extract_bundle_forms(emit_bundle)
     carried_price = Priced(cost.Seconds(seq_work, schedule), cost.Seconds(par_work, schedule))
@@ -207,7 +210,7 @@ EMIT_ROLES = ("readout_memory", "readout_local")
 other (the chunk's scores against its corrected values)."""
 
 
-def _emit_carry_products(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_carry_products(builder: TypedJobBuilder, region: terms.Region) -> None:
     """For each plain `x^T @ y` of `region`, emits `plain_of` and `swap_of` plus the plain product's facts."""
     plain = (((1,), (0,)), ((), ()))
     transposed = (((0,), (0,)), ((), ()))

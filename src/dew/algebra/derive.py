@@ -47,7 +47,7 @@ import _rime
 from dew import _cache
 from dew._cache import ALGEBRA, unintercepted
 from dew._facts import Facts, recording, replay
-from dew._rime.algebra import ProgramBuilder, iter_subterms, shape_sexpr
+from dew._rime.algebra import TypedJobBuilder, func_id, iter_subterms, rel_id
 from dew._rime.algebra_proofs import dtype_name_and_bytes
 from dew.algebra import cost, derive_moments, engine, extract, records, rules, stored, terms
 from dew.algebra.forms import Refused, inlined
@@ -125,23 +125,18 @@ walk's weights scale by, whose parameters a declaration's own rescale reads."""
 class _DerivationPlan(NamedTuple):
     """Rust ruleset selection for one walk derivation (`rime_algebra::derive_rules`)."""
 
-    walking_id: str
-    decoupled_id: str
-    decoupled_name: str
     rescaled: bool
     moments: bool
 
 
 def _schedule_for(region: terms.Region, *, rescaled: bool) -> _DerivationPlan:
     """Select base or moment-extended Rust derivation rulesets once from `derive_moments.may_have_moments`."""
-    moments = derive_moments.may_have_moments(region)
-    return _DerivationPlan(
-        walking_id="rs_walking_scaled" if rescaled else "rs_walking",
-        decoupled_id="rs_decoupled_rescaled" if rescaled else "rs_decoupled",
-        decoupled_name="decoupled rescaled" if rescaled else "decoupled",
-        rescaled=rescaled,
-        moments=moments,
-    )
+    return _DerivationPlan(rescaled=rescaled, moments=derive_moments.may_have_moments(region))
+
+
+def _flush(session: _rime.RimeNativeSession, builder: TypedJobBuilder) -> None:
+    if builder.has_pending():
+        session.ingest_delta(*builder.take_delta())
 
 
 _REDUCE = terms.ref(Term.reduce)
@@ -150,8 +145,12 @@ _READINGS = frozenset(map(terms.ref, (Term.stepped, Term.merged, Term.finished, 
 """The derivation's readings by constructor (`terms.made_by`): a form that keeps one is no form."""
 
 
-def _walked_reductions(session, builder: ProgramBuilder, region: terms.Region) -> tuple[Term, ...]:
+def _walked_reductions(
+    session: _rime.RimeNativeSession, builder: TypedJobBuilder, region: terms.Region
+) -> tuple[Term, ...]:
     """Walked `sum`/`max` reductions and walked-contracting products in `region`, in program order."""
+    summed_rel = rel_id("summed")
+    peaked_rel = rel_id("peaked")
     found = []
     seen: set[Hashable] = set()
     for term, _ in region.shapes:
@@ -159,7 +158,7 @@ def _walked_reductions(session, builder: ProgramBuilder, region: terms.Region) -
         if made == _DOT:
             named = terms.key(term)
             handle = builder.handle_of(term)
-            if named not in seen and handle is not None and session.check(f"(summed {handle})"):
+            if named not in seen and handle is not None and session.check_rel(summed_rel, [handle]):
                 seen.add(named)
                 found.append(term)
         elif made == _REDUCE:
@@ -169,8 +168,8 @@ def _walked_reductions(session, builder: ProgramBuilder, region: terms.Region) -
             args = terms.args_of(term, Term.reduce)
             monoid = None if args is None else terms.text(args[1])
             h = builder.handle_of(term)
-            if h is not None and ((monoid == "sum" and session.check(f"(summed {h})"))
-                                  or (monoid == "max" and session.check(f"(peaked {h})"))):
+            if h is not None and ((monoid == "sum" and session.check_rel(summed_rel, [h]))
+                                  or (monoid == "max" and session.check_rel(peaked_rel, [h]))):
                 seen.add(named)
                 found.append(term)
     return tuple(found)
@@ -366,27 +365,23 @@ def _held(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> tuple[_Forms, dict 
 
 
 def _derived_afresh(tile: _Tile, admitted: tuple[rules.Rules, ...]) -> _Forms:
-    """Open a pooled Rust `RimeEGraph` session with the derivation's rulesets and saturate the tile."""
+    """Open a fresh native Rust `RimeNativeSession` and saturate the tile."""
     plan = _schedule_for(tile.region, rescaled=tile.declaration.rescale is not None)
-    builtin, extra = engine.split_rulesets(admitted)
-    header = _rime.algebra_derive_header(
-        scaled=plan.rescaled,
-        rescaling=plan.rescaled,
-        include_moments=plan.moments,
-        admitted=builtin,
-        extra_rulesets=extra,
-    )
-    with _rime.RimeEGraph(header) as session:
+    with _rime.RimeNativeSession() as session:
         return _derived_on(session, tile, admitted, plan)
 
 
-def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
-                plan: _DerivationPlan) -> _Forms:
+def _derived_on(
+    session: _rime.RimeNativeSession,
+    tile: _Tile,
+    admitted: tuple[rules.Rules, ...],
+    plan: _DerivationPlan,
+) -> _Forms:
     region, closed, names, walked_axes = tile.region, tile.closed, tile.names, tile.walked_axes
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     _register(session, builder, region, closed, names, walked_axes, moments=plan.moments)
 
-    session.run_walking_closure(plan.walking_id, plan.moments)
+    session.run_walking_closure(plan.rescaled, plan.moments)
     _register_local_opaques(session, builder, region, plan)
     session.run_plain_walked()
     reductions = _walked_reductions(session, builder, region)
@@ -401,12 +396,12 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     )
     outputs = list(region.outputs)
     along = [term is not None and _walked(session, builder, term) for term in outputs]
+    local_rel = rel_id("local")
     for term, is_along in zip(outputs, along, strict=True):
         if is_along and term is not None:
             handle = builder.bind(term)
-            if prog := builder.take_program():
-                session.run(prog)
-            if not session.check(f"(local {handle})"):
+            _flush(session, builder)
+            if not session.check_rel(local_rel, [handle]):
                 raise Refused("an output along the walked axis reads a walked reduction: no tile holds it")
 
     step_terms = [state.stepped() for state in reductions]
@@ -420,8 +415,7 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     root_handles = [builder.bind(root) for root in roots]
     step_handles = [builder.bind(term) for term in step_terms]
     merge_handles = [builder.bind(term) for term in merge_terms]
-    if prog := builder.take_program():
-        session.run(prog)
+    _flush(session, builder)
 
     schedule = cost.walk(tile.target)
     floors = _floors(session, builder, region, reductions)
@@ -429,17 +423,23 @@ def _derived_on(session, tile: _Tile, admitted: tuple[rules.Rules, ...],
     literals_contract, _ = cost.region_contract(region)
     states_contract = cost.region_states(region, reductions)
     checked = ALGEBRA.value.checked
+    builtin, extra = engine.split_native_rulesets(admitted)
+    writable_dir, fallback_dirs = extract.verdict_cache_dirs()
     planned = session.run_derivation_plan(
-        plan.walking_id, plan.decoupled_name, plan.decoupled_id, plan.moments,
-        [(sets.name, sets.ruleset) for sets in admitted],
+        plan.rescaled, plan.rescaled, plan.moments,
+        builtin,
         region.equations, region.depth, root_handles, step_handles, merge_handles,
         tile.target, leaves_payload, params_payload,
+        extra_rulesets=extra,
         growth=tile.saturation.growth, iter_depth=tile.saturation.depth,
         exact=tile.declaration.exact, checked=checked, literals=literals_contract,
         states=states_contract, rescaled_ops=sorted(tile.rescaled),
+        oracle_options=list(ALGEBRA.value.oracle),
+        verdict_writable_dir=writable_dir,
+        verdict_fallback_dirs=fallback_dirs,
     )
-    chosen_bundle, _, total_work, _, total_extra = extract.resolve_outcome(
-        planned["outcome"], exact=tile.declaration.exact, checked=checked
+    chosen_bundle, _, total_work, _, total_extra = extract.resolve_native_outcome(
+        planned["extraction"]
     )
     chosen = engine.extract_bundle_forms(chosen_bundle)
     after = cost.Seconds(total_work, schedule, total_extra)
@@ -838,9 +838,15 @@ def _checked(record: Mapping, back: Mapping[int, int], tile: _Tile,
         raise Diverged(f"a class's tables at {tile.shapes} are not a derivation's there")
 
 
-def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Region,
-                              reductions: tuple[Term, ...], *, moments: bool = True,
-                              lag: float | None = None) -> None:
+def _register_reduction_slots(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    reductions: tuple[Term, ...],
+    *,
+    moments: bool = True,
+    lag: float | None = None,
+) -> None:
     """Assign each walked reduction its state slot, retype, state shapes and broadcast layouts, and the moment
     rules' resources where a walked sum reads the walk beyond its tile (a central moment)."""
     for index, term in enumerate(reductions):
@@ -848,21 +854,22 @@ def _register_reduction_slots(session, builder: ProgramBuilder, region: terms.Re
         region.params.append((jax.lax.convert_element_type_p, {
             "new_dtype": region.dtypes[terms.key(term)], "weak_type": False, "sharding": None}))
         builder.emit_set("retype", (index,), len(region.params) - 1)
-        extent = shape_sexpr(region.shape(term))
+        extent = tuple(region.shape(term))
         for side in (0, 1):
             builder.emit_set("shape", (Term.state(index, side),), extent)
         if _role(term) == "max":
             _emit_lag_facts(builder, region, term, lag)
-    if prog := builder.take_program():
-        session.run(prog)
+    _flush(session, builder)
     _emit_lift_facts(session, builder, region, reductions)
-    if prog := builder.take_program():
-        session.run(prog)
+    _flush(session, builder)
+    summed_rel = rel_id("summed")
+    local_of_rel = rel_id("local_of")
+    anchored_func = func_id("anchored")
     if moments and any(
         (h := builder.handle_of(reduction)) is not None
-        and session.check(f"(summed {h})")
-        and not session.check(f"(local_of {h})")
-        and not session.has_value(f"(anchored {h})")
+        and session.check_rel(summed_rel, [h])
+        and not session.check_rel(local_of_rel, [h])
+        and not session.has_func(anchored_func, [h])
         for reduction in reductions
     ):
         derive_moments.register_moment_resources(session, builder, region, reductions)
@@ -911,7 +918,7 @@ def _axis_moves(primitive, params: Mapping, layout: tuple | None) -> tuple[list[
     return None if moves is None else tuple(moves)
 
 
-def _emit_param_move_facts(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_param_move_facts(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits facts for how each parameter in `region.params` moves, reduces, or contracts axes."""
     layouts = region.layouts
     for index, (primitive, params) in enumerate(region.params):
@@ -938,9 +945,17 @@ def _emit_param_move_facts(builder: ProgramBuilder, region: terms.Region) -> Non
                     builder.emit_relation(moving, index, axis, to)
 
 
-def _register(session, builder: ProgramBuilder, region: terms.Region, closed, names, walked_axes, *,
-              moments: bool = True) -> None:
-    """Emits all region and derivation walking facts into `builder` and runs them in `session`."""
+def _register(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    closed,
+    names,
+    walked_axes,
+    *,
+    moments: bool = True,
+) -> None:
+    """Emits all region and derivation walking facts into `builder` and ingests them into `session`."""
     engine.emit_region(builder, region, include_summed=False)
     _emit_least_facts(builder, region)
     _emit_param_move_facts(builder, region)
@@ -969,13 +984,11 @@ def _register(session, builder: ProgramBuilder, region: terms.Region, closed, na
                 builder.emit_relation("zero", literal)
     if moments:
         derive_moments.emit_moment_facts(builder, region)
-    if prog := builder.take_program():
-        session.run(prog)
+    _flush(session, builder)
 
 
-def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
+def _emit_least_facts(builder: TypedJobBuilder, region: terms.Region) -> None:
     """Emits each floating value's dtype's least finite value (`least_anchor`)."""
-    empty = shape_sexpr(())
     floors: dict[np.dtype, int] = {}
     seen: set[Hashable] = set()
     for term, _ in list(region.shapes):
@@ -991,7 +1004,7 @@ def _emit_least_facts(builder: ProgramBuilder, region: terms.Region) -> None:
             floors[dtype] = len(region.literals) - 1
             literal = Term.literal(floors[dtype])
             region.shaped(literal, ())
-            builder.emit_set("shape", (literal,), empty)
+            builder.emit_set("shape", (literal,), ())
         builder.emit_set("least_anchor", (term,), floors[dtype])
 
 
@@ -1060,7 +1073,7 @@ def _lag_cancels(region: terms.Region, reductions: tuple[Term, ...], lag: float)
     return bool(_rime.algebra_lag_cancels(nodes, literals, param_moves, outputs, maxima, sums, float(lag)))
 
 
-def _emit_lag_facts(builder: ProgramBuilder, region: terms.Region, term: Term, lag: float | None) -> None:
+def _emit_lag_facts(builder: TypedJobBuilder, region: terms.Region, term: Term, lag: float | None) -> None:
     """Emits a walked maximum's `prompt` or `lagging` facts."""
     if lag is None:
         builder.emit_relation("prompt", term)
@@ -1071,13 +1084,19 @@ def _emit_lag_facts(builder: ProgramBuilder, region: terms.Region, term: Term, l
     literal = Term.literal(index)
     region.shaped(literal, ())
     builder.emit_set("lagging", (term,), index)
-    builder.emit_set("shape", (literal,), shape_sexpr(()))
+    builder.emit_set("shape", (literal,), ())
     builder.emit_set("dtype", (literal,), dtype.name)
 
 
-def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Region,
-                            plan: _DerivationPlan) -> None:
+def _register_local_opaques(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    plan: _DerivationPlan,
+) -> None:
     """Registers local, unwalked outputs of equations outside the language in program order."""
+    local_rel = rel_id("local")
+    unwalked_rel = rel_id("unwalked")
     for opaque in region.opaque:
         inputs = [term for term in opaque.inputs if term is not None]
         name = opaque.equation.primitive.name
@@ -1085,9 +1104,8 @@ def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Regi
             raise Refused(f"{name}: an equation outside the language over a walked value")
         for term in inputs:
             h = builder.bind(term)
-            if prog := builder.take_program():
-                session.run(prog)
-            if not (session.check(f"(local {h})") and session.check(f"(unwalked {h})")):
+            _flush(session, builder)
+            if not (session.check_rel(local_rel, [h]) and session.check_rel(unwalked_rel, [h])):
                 raise Refused(
                     f"{name}: an equation outside the language over a value a walked reduction gave"
                 )
@@ -1095,21 +1113,26 @@ def _register_local_opaques(session, builder: ProgramBuilder, region: terms.Regi
             leaf = Term.leaf(index)
             builder.emit_relation("local", leaf)
             builder.emit_relation("unwalked", leaf)
-        if prog := builder.take_program():
-            session.run(prog)
-            session.run_walking_closure(plan.walking_id, plan.moments)
+        if builder.has_pending():
+            _flush(session, builder)
+            session.run_walking_closure(plan.rescaled, plan.moments)
 
 
-def _emit_lift_facts(session, builder: ProgramBuilder, region: terms.Region,
-                     reductions: Sequence[Term]) -> None:
+def _emit_lift_facts(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    reductions: Sequence[Term],
+) -> None:
     """Emits each broadcast (`lifts`) a rescaled sum may need."""
     if not any(_role(reduction) == "max" for reduction in reductions):
         return
+    anchor_rel = rel_id("anchor")
     anchors: dict[tuple[int, ...], None] = {}
     for term, extent in region.shapes:
         if len(extent) <= 1 and extent not in anchors:
             h = builder.handle_of(term)
-            if h is not None and session.check(f"(anchor {h})"):
+            if h is not None and session.check_rel(anchor_rel, [h]):
                 anchors[extent] = None
     if not anchors:
         return
@@ -1127,19 +1150,22 @@ def _emit_lift_facts(session, builder: ProgramBuilder, region: terms.Region,
                 dimensions = () if at < 0 else (at,)
                 params = {"shape": tuple(to), "broadcast_dimensions": dimensions, "sharding": None}
                 region.params.append((jax.lax.broadcast_in_dim_p, params))
-                builder.emit_set("lifts", (shape_sexpr(given), shape_sexpr(to), at), len(region.params) - 1)
+                builder.emit_set("lifts", (given, tuple(to), at), len(region.params) - 1)
 
 
-def _walked(session, builder: ProgramBuilder, term: Term) -> bool:
+def _walked(session: _rime.RimeNativeSession, builder: TypedJobBuilder, term: Term) -> bool:
     """Whether a value has a walked axis (`walked`)."""
     h = builder.bind(term)
-    if prog := builder.take_program():
-        session.run(prog)
-    return session.has_value(f"(walked {h})")
+    _flush(session, builder)
+    return session.has_func(func_id("walked"), [h])
 
 
-def _floors(session, builder: ProgramBuilder, region: terms.Region,
-            reductions: Sequence[Term]) -> tuple[float | None, ...]:
+def _floors(
+    session: _rime.RimeNativeSession,
+    builder: TypedJobBuilder,
+    region: terms.Region,
+    reductions: Sequence[Term],
+) -> tuple[float | None, ...]:
     """Each walked maximum's floor where the declaration reads it only floored, `max(m, c)` at one finite
     literal value `c`."""
     places = {terms.key(reduction): index for index, reduction in enumerate(reductions)
@@ -1187,8 +1213,7 @@ def _floors(session, builder: ProgramBuilder, region: terms.Region,
     for index, floor in held.items():
         for side in (0, 1):
             builder.emit_set("at_least", (Term.state(index, side),), classes[floor])
-    if prog := builder.take_program():
-        session.run(prog)
+    _flush(session, builder)
     return tuple(held.get(index) for index in range(len(reductions)))
 
 

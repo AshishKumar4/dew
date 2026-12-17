@@ -509,6 +509,11 @@ impl NativeSession {
         new_seeds: &[TypedSeed],
         new_roots: &[(String, usize)],
     ) -> Result<BTreeMap<String, (u32, u32)>, String> {
+        if (!new_nodes.is_empty() || !new_seeds.is_empty())
+            && (self.egraph.epoch > 1 || self.egraph.total_rows() > 0)
+        {
+            self.egraph.epoch += 1;
+        }
         self.node_table.reserve(new_nodes.len());
         for def in new_nodes {
             let idx = self.node_table.len();
@@ -721,7 +726,8 @@ impl NativeSession {
                 _ => unreachable!(),
             };
             self.set_fact(root_func, &[TypedArg::Str(name.clone())], &val_arg)?;
-            root_map.insert(name.clone(), (rv as u32, ov as u32));
+            let canon_rv = self.egraph.canonical_val_const(s, rv) as u32;
+            root_map.insert(name.clone(), (canon_rv, ov as u32));
         }
         Ok(root_map)
     }
@@ -841,26 +847,31 @@ impl NativeSession {
         let mut steps: Vec<(&str, &CompiledRuleset)> =
             Vec::with_capacity(admitted_names.len() + extra_rulesets.len());
         for name in admitted_names {
-            let key = match name.as_str() {
-                "identities" | "rs_identities" => "rs_identities",
-                "contracted" | "rs_contracted" => "rs_contracted",
-                "stable" | "rs_stable" => "rs_stable",
-                "linear" | "rs_linear" => "rs_linear",
-                "reuse" | "rs_reuse" => "rs_reuse",
-                "joined" | "rs_joined" => "rs_joined",
-                "undifferentiated extrema" | "rs_undifferentiated_extrema" => {
-                    "rs_undifferentiated_extrema"
-                }
-                "carrying" | "rs_carrying" => "rs_carrying",
-                "carried" | "rs_carried" => "rs_carried",
-                "summed" | "rs_summed" => "rs_summed",
-                other => return Err(AlgebraError::UnknownRuleset(other.to_owned())),
-            };
+            let key = resolve_builtin_term_ruleset_key(name)?;
             steps.push((name.as_str(), &builtins[key]));
         }
         for &(name, rs) in extra_rulesets {
             steps.push((name, rs));
         }
         self.saturate_rulesets(&[rs_facts], &steps, equations, depth, saturation)
+    }
+}
+
+pub(crate) fn resolve_builtin_term_ruleset_key(name: &str) -> Result<&'static str, AlgebraError> {
+    match name {
+        "facts" | "rs_facts" => Ok("rs_facts"),
+        "identities" | "rs_identities" => Ok("rs_identities"),
+        "contracted" | "rs_contracted" => Ok("rs_contracted"),
+        "stable" | "rs_stable" => Ok("rs_stable"),
+        "linear" | "rs_linear" => Ok("rs_linear"),
+        "reuse" | "rs_reuse" => Ok("rs_reuse"),
+        "joined" | "rs_joined" => Ok("rs_joined"),
+        "undifferentiated extrema" | "rs_undifferentiated_extrema" => {
+            Ok("rs_undifferentiated_extrema")
+        }
+        "carrying" | "rs_carrying" => Ok("rs_carrying"),
+        "carried" | "rs_carried" => Ok("rs_carried"),
+        "summed" | "rs_summed" => Ok("rs_summed"),
+        other => Err(AlgebraError::UnknownRuleset(other.to_owned())),
     }
 }

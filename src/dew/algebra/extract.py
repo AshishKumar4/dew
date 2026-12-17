@@ -10,7 +10,8 @@ import functools
 import hashlib
 import importlib
 import math
-from collections.abc import Callable, Sequence
+import os
+from collections.abc import Callable, Mapping, Sequence
 from typing import Protocol, Self
 
 import numpy as np
@@ -140,6 +141,49 @@ def _drive_milp_session(
         resolved["total_seq_work"],
         float(resolved["total_extra"]),
     )
+
+
+def verdict_cache_dirs() -> tuple[str | None, list[str]]:
+    """Returns `(writable_dir, fallback_dirs)` for Rust's BLAKE3 `RIMEMLP1` verdict cache."""
+    writable = os.path.join(stored.directory(), stored.VERDICTS)
+    shipped_dir = os.path.join(stored.shipped(), stored.VERDICTS)
+    fallbacks = [shipped_dir] if shipped_dir != writable else []
+    return writable, fallbacks
+
+
+def record_verdict_telemetry(telemetry: _rime.VerdictTelemetryDict | Mapping[str, int] | None) -> None:
+    """Replays Rust's per-outcome MILP verdict counters into `records.record_verdict`."""
+    if not telemetry:
+        return
+    outcomes: tuple[records.VerdictOutcome, ...] = ("held", "solved", "refused", "unkeyable")
+    for kind in outcomes:
+        for _ in range(int(telemetry.get(kind, 0))):
+            records.record_verdict(kind)
+
+
+def resolve_native_outcome(
+    outcome: _rime.NativeExtractedRegionDict,
+) -> tuple[ArenaValue, list[CostLevelPayload], Work, Work, float]:
+    """Resolves a native Rust `NativeExtractedRegionDict` into `(node, levels, main_work, seq_work, extra)`."""
+    record_verdict_telemetry(outcome["verdict_telemetry"])
+    return (
+        _rime_algebra.decode_checked_dag(outcome["dag"]),
+        list(outcome["total_cost"]),
+        outcome["total_work"],
+        outcome["total_seq_work"],
+        float(outcome["total_extra"]),
+    )
+
+
+def resolve_native_chunk_outcome(
+    outcome: _rime.NativeScanChunkDict,
+) -> tuple[Chunk, Work]:
+    """Resolves a native Rust `NativeScanChunkDict` into `(chunk_node, critical_work)`."""
+    record_verdict_telemetry(outcome["verdict_telemetry"])
+    node = _rime_algebra.decode_checked_dag(outcome["dag"])
+    if not isinstance(node, Chunk):
+        raise TypeError(f"expected Chunk root from chunk extraction, got {type(node).__name__}")
+    return node, outcome["critical_work"]
 
 
 def resolve_outcome(

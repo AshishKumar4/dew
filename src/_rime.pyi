@@ -1515,6 +1515,19 @@ def algebra_lag_cancels(
     lag_val: float,
 ) -> bool: ...
 def algebra_schema_ids() -> SchemaIdsDict: ...
+def native_algebra_oracle_identity(
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+) -> (
+    tuple[
+        str,
+        tuple[int, int, int],
+        tuple[tuple[str, bool | int | float | str], ...],
+        tuple[tuple[str, bool | int | float | str], ...],
+        float,
+        int,
+    ]
+    | None
+): ...
 def native_algebra_saturate_and_extract(
     nodes: Sequence[tuple[object, ...]],
     seeds: Sequence[tuple[object, ...]],

@@ -97,6 +97,20 @@ def split_rulesets(
     return builtin, extra
 
 
+def split_native_rulesets(
+    admitted: Sequence[rules.Rules],
+) -> tuple[list[str], list[tuple[str, _rime.RimeCompiledRuleset]]]:
+    """Splits built-in Rust ruleset names from runtime-compiled `Rules.declared(...)` rulesets."""
+    builtin: list[str] = []
+    extra: list[tuple[str, _rime.RimeCompiledRuleset]] = []
+    for group in admitted:
+        if group.compiled is not None:
+            extra.append((group.name, group.compiled))
+        else:
+            builtin.append(group.name)
+    return builtin, extra
+
+
 def report_from_rust(
     raw: _rime.SaturationReportDict,
     began: float,
@@ -275,18 +289,102 @@ def price_traced_fused(
     return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
 
 
+def saturate_and_extract_native(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    region: terms.Region,
+    admitted: Sequence[rules.Rules],
+    target: targets.GpuTarget,
+    schedule: str,
+    leaves_payload: Mapping[int, Mapping[str, object]],
+    params_payload: Sequence[Mapping[str, object]],
+    *,
+    saturation: Saturation,
+    root_name: str = "main",
+    compute_before: bool = False,
+    also_extract_stable: bool = False,
+    exact: bool = False,
+    exact_if_fired: str | None = None,
+    checked: bool = False,
+    per_root_variants: int = 0,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+    oracle_options: Sequence[tuple[str, bool | int | float | str]] | None = None,
+    verdict_writable_dir: str | None = None,
+    verdict_fallback_dirs: Sequence[str] = (),
+) -> _rime.NativeExtractedRegionDict:
+    """Runs native Rust saturation and extraction for one typed region."""
+    builtin, extra = split_native_rulesets(admitted)
+    return _rime.native_algebra_saturate_and_extract(
+        list(nodes),
+        list(seeds),
+        list(roots),
+        region.equations,
+        region.depth,
+        builtin,
+        target,
+        schedule,
+        leaves_payload,
+        params_payload,
+        growth=saturation.growth,
+        iter_depth=saturation.depth,
+        exact=exact,
+        exact_if_fired=exact_if_fired,
+        checked=checked,
+        extra_rulesets=extra,
+        root_name=root_name,
+        compute_before=compute_before,
+        also_extract_stable=also_extract_stable,
+        per_root_variants=per_root_variants,
+        literals=literals,
+        expected_roots=expected_roots,
+        oracle_options=oracle_options,
+        verdict_writable_dir=verdict_writable_dir,
+        verdict_fallback_dirs=list(verdict_fallback_dirs),
+    )
+
+
+def price_traced_fused_native(
+    nodes: Sequence[tuple[object, ...]],
+    seeds: Sequence[tuple[object, ...]],
+    roots: Sequence[tuple[str, int]],
+    target: targets.GpuTarget,
+    leaves_payload: Mapping[int, Mapping[str, object]],
+    params_payload: Sequence[Mapping[str, object]],
+    *,
+    literals: Sequence[tuple[Sequence[int], str]] | None = None,
+    expected_roots: Sequence[tuple[Sequence[int] | None, str | None]] | None = None,
+) -> cost.Seconds:
+    """Prices an already-emitted unsaturated typed region under the fused schedule."""
+    traced = _rime.native_algebra_price_traced_region(
+        list(nodes),
+        list(seeds),
+        list(roots),
+        target,
+        "fused",
+        leaves_payload,
+        params_payload,
+        root_name="main",
+        literals=literals,
+        expected_roots=expected_roots,
+    )
+    return cost.Seconds(traced["work"], cost.fused(target), float(traced["cost"][0]["added"]))
+
+
 def price_fused_unsaturated(
     region: terms.Region,
     target: targets.GpuTarget,
     roots: Sequence[terms.Term] | None = None,
 ) -> cost.Seconds:
     """Prices `region` (or `roots`) on `target` under the fused schedule without running rewrite rules."""
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     _, resolved = emit_bundle(builder, region, roots=roots, root_name="main", include_summed=True)
+    nodes, seeds, root_bindings = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, target)
     literals_contract, expected_roots = cost.region_contract(region, roots=resolved)
-    return price_traced_fused(
-        builder.build(), target, leaves_payload, params_payload,
+    return price_traced_fused_native(
+        nodes, seeds, root_bindings, target, leaves_payload, params_payload,
         literals=literals_contract, expected_roots=expected_roots,
     )
 

@@ -19,7 +19,7 @@ from test_algebra import cheaper_spliced, rows, two_sums
 import _rime
 from dew import algebra
 from dew._rime import facts as kernel_cost
-from dew._rime.algebra import ProgramBuilder, shape_sexpr
+from dew._rime.algebra import TypedJobBuilder, func_id
 from dew.algebra import cost, engine, extract, program, records, setting, stored, terms
 from dew.nn import programs
 from dew.nn.kernels import generation, options, targets
@@ -32,16 +32,17 @@ def test_each_contraction_states_its_own_length():
     closed = jax.make_jaxpr(lambda b, c, a, x: (jnp.dot(b, c), jnp.dot(a, x)))(
         *rows(1, (8, 2), (2, 16), (8, 4096), (4096, 16)))
     region = terms.region(closed)
-    session = _rime.RimeEGraph(_rime.algebra_term_header([]))
-    try:
-        builder = ProgramBuilder()
+    with _rime.RimeNativeSession() as session:
+        builder = TypedJobBuilder()
         engine.emit_region(builder, region)
-        session.run(builder.build())
+        session.ingest_delta(*builder.take_delta())
         short, long = (term for term, _ in region.shapes if terms.args_of(term, terms.Term.dot) is not None)
-        assert session.check(f"(= (contracted_length {builder.handle_of(short)}) 1)")
-        assert session.check(f"(= (contracted_length {builder.handle_of(long)}) 12)")
-    finally:
-        session.close()
+        contracted_fn = func_id("contracted_length")
+        h_short = builder.handle_of(short)
+        h_long = builder.handle_of(long)
+        assert h_short is not None and h_long is not None
+        assert session.lookup_i64(contracted_fn, [h_short]) == 1
+        assert session.lookup_i64(contracted_fn, [h_long]) == 12
 
 
 def test_a_terms_constructor_read_once_answers_as_egglog_deconstructing_it():
@@ -82,27 +83,26 @@ def test_a_scale_lifted_past_a_product_is_priced_at_its_shape():
     closed = jax.make_jaxpr(lambda x, y, s: (x * s[:, None]) @ y)(*rows(1, (64, 32), (32, 16), (64,)))
     # Operands of declared magnitudes, so the lift's products stay under the program's reach (`dominated`).
     region = terms.region(closed, {0: 1.0, 1: 1.0, 2: 1.0})
-    session = _rime.RimeEGraph(_rime.algebra_term_header(["linear"]))
-    try:
-        builder = ProgramBuilder()
+    with _rime.RimeNativeSession() as session:
+        builder = TypedJobBuilder()
         engine.emit_region(builder, region)
-        session.run(builder.build())
-        report_dict = session.saturate(
-            "(run-schedule (saturate rs_facts))", [("linear", "rs_linear")], region.equations, region.depth,
+        session.ingest_delta(*builder.take_delta())
+        report_dict = session.saturate_term(
+            ["linear"], region.equations, region.depth,
             growth=algebra.SATURATION.growth, iter_depth=algebra.SATURATION.depth,
         )
         assert report_dict["fired"]["linear"] > 0
-        lift_id = session.lookup_i64(f"(lifted {shape_sexpr((64, 16)).text} 0)")
+        sh_id = builder.bind_value((64, 16))
+        ax_id = builder.bind_value(0)
+        session.ingest_delta(*builder.take_delta())
+        lift_id = session.lookup_i64(func_id("lifted"), [sh_id, ax_id])
         assert lift_id is not None
         scale = terms.Term.leaf(2)
         broadcast = scale.shaped("broadcast_in_dim", lift_id)
-        b2 = ProgramBuilder(prefix="q")
-        h_bc = b2.bind(broadcast)
-        session.run(b2.build())
-        session.run("(run-schedule (saturate rs_facts))")
-        assert session.check(f"(= (shape {h_bc}) {shape_sexpr((64, 16)).text})")
-    finally:
-        session.close()
+        h_bc = builder.bind(broadcast)
+        session.ingest_delta(*builder.take_delta())
+        session.saturate_term([], 1, 1)
+        assert session.lookup_i64_vec(func_id("shape"), [h_bc]) == [64, 16]
 
 
 def test_a_marked_span_reading_a_parameters_axes_holds_across_tables_that_box_it_alike():
@@ -783,14 +783,15 @@ print(json.dumps({"before": before, "after": computed()}))
 
 def written_price(region: terms.Region, schedule) -> cost.Seconds:
     """`region`'s price as written under `schedule`: native Rust greedy extraction, no rule run."""
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     engine.emit_bundle(builder, region)
+    nodes, seeds, root_bindings = builder.build()
     leaves, params = cost.region_payload(region, schedule.facts)
-    raw = _rime.algebra_saturate_and_extract(
-        builder.build(), region.equations, region.depth, [], schedule.facts, cost.schedule_name(schedule),
-        leaves, params,
+    raw = _rime.native_algebra_saturate_and_extract(
+        nodes, seeds, root_bindings, region.equations, region.depth, [],
+        schedule.facts, cost.schedule_name(schedule), leaves, params,
     )
-    _, _, total_work, _, total_extra = extract.resolve_outcome(raw)
+    _, _, total_work, _, total_extra = extract.resolve_native_outcome(raw)
     return cost.Seconds(total_work, schedule, total_extra)
 
 

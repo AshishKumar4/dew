@@ -38,7 +38,7 @@ from jax.extend import core as jcore
 import _rime
 from dew import _cache
 from dew._facts import Held
-from dew._rime.algebra import ProgramBuilder
+from dew._rime.algebra import TypedJobBuilder
 from dew.algebra import SATURATION, engine, forms, fusion, normal_form, rules, setting, terms
 from dew.algebra.forms import aval, meshed, typed
 from dew.nn.kernels import generation
@@ -464,7 +464,7 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
     region = terms.region(closed)
     admitted = rules.admitted(accurate)
     roots = region.outputs
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     engine.emit_region(builder, region, include_summed=True)
     pairs: list[tuple[str, str]] = []
     pair_map: list[tuple[int, int, int]] = []
@@ -479,15 +479,18 @@ def _equalities(index: fusion.Index, places: tuple[int, ...], members: Sequence[
                 continue
             a_name = f"a_{number}_{offset}"
             b_name = f"b_{number}_{offset}"
-            builder.emit_root("rime_root", a_name, a)
-            builder.emit_root("rime_root", b_name, b)
+            builder.emit_root(a_name, a)
+            builder.emit_root(b_name, b)
             pairs.append((a_name, b_name))
         pair_map.append((number, start, len(pairs)))
     if not pairs:
         return
-    builtin, extra = engine.split_rulesets(admitted)
-    equal = _rime.algebra_check_equivalences(
-        builder.build(),
+    nodes, seeds, root_bindings = builder.build()
+    builtin, extra = engine.split_native_rulesets(admitted)
+    equal = _rime.native_algebra_check_equivalences(
+        nodes,
+        seeds,
+        root_bindings,
         region.equations,
         region.depth,
         builtin,

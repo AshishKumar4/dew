@@ -16,9 +16,8 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 import jax
 import jax.numpy as jnp
 
-import _rime
 from dew._rime import op_work as product_modes
-from dew._rime.algebra import ProgramBuilder, decode_arena
+from dew._rime.algebra import TypedJobBuilder, decode_checked_dag
 from dew.algebra import cost, engine, extract, factored, printed, rules, setting, terms, walks
 from dew.nn import programs
 from dew.nn.kernels import targets
@@ -106,26 +105,25 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     facts = setting.target()
     admitted = rules.admitted(accurate=False, dev=True)
     tree = jax.tree.structure(shaped)
-    builder = ProgramBuilder()
+    builder = TypedJobBuilder()
     _, roots = engine.emit_bundle(builder, region, root_name="main", include_summed=True)
     for output, operand in equal:
         if (made := region.outputs[output]) is not None:
             builder.emit_union(made, terms.Term.leaf(len(closed.consts) + operand))
+    nodes, seeds, root_bindings = builder.build()
     leaves_payload, params_payload = cost.region_payload(region, facts)
     literals_contract, expected_roots = cost.region_contract(region, roots=roots)
-    builtin, extra = engine.split_rulesets(admitted)
-    outcome = _rime.algebra_saturate_and_extract(
-        builder.build(),
-        region.equations,
-        region.depth,
-        builtin,
+    outcome = engine.saturate_and_extract_native(
+        nodes,
+        seeds,
+        root_bindings,
+        region,
+        admitted,
         facts,
         "fused",
         leaves_payload,
         params_payload,
-        growth=saturation.growth,
-        iter_depth=saturation.depth,
-        extra_rulesets=extra,
+        saturation=saturation,
         root_name="main",
         compute_before=True,
         also_extract_stable=True,
@@ -137,19 +135,18 @@ def proposed(function: Callable, operands: Sequence[jax.ShapeDtypeStruct], *, sa
     if before_cost is None:
         raise RuntimeError("compute_before=True returned no before_cost")
     written_seconds = float(before_cost[0]["valued"])
-    cheapest_bundle, _, _, _, _ = extract.resolve_outcome(outcome)
+    cheapest_bundle, _, _, _, _ = extract.resolve_native_outcome(outcome)
     cheapest = engine.extract_bundle_forms(cheapest_bundle)
     proposed_forms: dict[str, list[terms.Term]] = {"cheapest": cheapest}
-    if outcome["status"] == "complete":
-        if (stable_pair := outcome["stable"]) is not None:
-            proposed_forms["stable"] = engine.extract_bundle_forms(decode_arena(stable_pair[0]))
-        for index, root_forms in enumerate(outcome["per_root_variants"]):
-            for number, (form_arena, _form_cost) in enumerate(root_forms):
-                form = decode_arena(form_arena)
-                if isinstance(form, terms.Term):
-                    proposed_forms[f"root {index}'s form {number}"] = [
-                        *cheapest[:index], form, *cheapest[index + 1:]
-                    ]
+    if (stable_pair := outcome["stable"]) is not None:
+        proposed_forms["stable"] = engine.extract_bundle_forms(decode_checked_dag(stable_pair[0]))
+    for index, root_forms in enumerate(outcome["per_root_variants"]):
+        for number, (form_dag, _form_cost) in enumerate(root_forms):
+            form = decode_checked_dag(form_dag)
+            if isinstance(form, terms.Term):
+                proposed_forms[f"root {index}'s form {number}"] = [
+                    *cheapest[:index], form, *cheapest[index + 1:]
+                ]
     # Each root's quotient with its numerator cancelled over the reals (`factored.normalized`): a quotient
     # rule's `N' D - N D'` exactly, which no rounded rewrite reaches; an operand equal to an output read as
     # that output's computation (a derived tangent's saved forward value, `equal`), each linear operand
