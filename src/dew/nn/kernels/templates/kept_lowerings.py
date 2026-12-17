@@ -659,16 +659,18 @@ def _given(request) -> tuple[dict, dict]:
     each by name (`_typed`). A Mosaic GPU lowering's: each field of its request (its operands' and results'
     types, its compiler parameters and meshes, the serialization mode JAX 0.12.2.post18 states) and of its
     inputs (the GPU it targets, its shared memory, topology and NVSHMEM). A Pallas Triton lowering's: the
-    platform and compute capability it lowers for, its grid, and each block's shape, the array it walks and
-    the index map it is read at (`_index_map`), which its kernel embeds as offsets; it reads nothing of the
-    process. Either beside the devices its operands' types are placed on (`_devices`)."""
+    platform and compute capability it lowers for, its grid and what the grid's index maps take (`_mapped`),
+    and each block's shape, the array it walks and the index map it is read at (`_index_map`), which its
+    kernel embeds as offsets; it reads nothing of the process. Either beside the devices its operands' types
+    are placed on (`_devices`)."""
     if _kind(request) == "triton lowering":
         mapping = request.grid_mapping
-        blocks = [(str(block.block_shape), _typed(block.array_aval), _index_map(block.index_map_jaxpr))
+        blocks = [(str(block.block_shape), str(block.block_aval), _typed(block.array_aval),
+                   _index_map(block.index_map_jaxpr), str(block.pipeline_mode))
                   for block in mapping.block_mappings]
         return ({"name": request.name, "platform": request.platform,
                  "compute_capability": request.compute_capability, "grid": _typed(mapping.grid),
-                 "blocks": _typed(blocks),
+                 "mapped": _mapped(mapping), "blocks": _typed(blocks),
                  "operand devices": _devices([block.array_aval for block in mapping.block_mappings])}, {})
     fields = [{field.name: getattr(stated, field.name) for field in dataclasses.fields(stated)
                if field.name not in ("jaxpr", "inputs")} for stated in (request, request.inputs)]
@@ -676,14 +678,26 @@ def _given(request) -> tuple[dict, dict]:
     return {**given, "operand devices": _devices(fields[0].values())}, read
 
 
+def _mapped(mapping) -> str:
+    """What a Triton grid's index maps take beside the grid (its `GridMapping`'s): its axes' names, its
+    index operands, inputs and outputs counted, its vmapped dimensions, its scratch and the index maps' own
+    operand types; a grid computing its indices or its environment (a callable no process states) refuses
+    (`TypeError`), its lowering kept by none."""
+    if mapping.get_grid_indices is not None or mapping.local_grid_env is not None:
+        raise TypeError("a grid that computes its indices or its environment states no key")
+    return json.dumps([str(mapping.grid_names), mapping.num_index_operands, mapping.num_inputs,
+                       mapping.num_outputs, str(mapping.vmapped_dims), _typed(list(mapping.index_map_avals)),
+                       _typed(list(mapping.scratch_avals)), str(mapping.index_map_tree)])
+
+
 def _index_map(closed) -> str:
-    """A block's index map (its closed jaxpr) as a key states it: its program (`hooked_program`) and its
-    constants' types; one no process states alike (a value of no portable key) refuses (`TypeError`), its
-    lowering kept by none."""
+    """A block's index map (its closed jaxpr) as a key states it: its program (`hooked_program`, its literals
+    by value). One closing over constants, or holding a value no process states alike, refuses
+    (`TypeError`), its lowering kept by none."""
     program, portable = hooked_program(closed.jaxpr)
-    if not portable:
+    if closed.consts or not portable:
         raise TypeError("a block's index map holds a value no process states")
-    return json.dumps([program, _typed([*map(jax.typeof, closed.consts)])])
+    return program
 
 
 def _devices(values) -> tuple:
