@@ -681,9 +681,10 @@ KERNEL_ROUTES = _context(())
 into: JAX keys its trace caches on their identities, as on `KERNEL_SEEN`'s, so a trace cached before
 traces, and reports its routes, again."""
 
-COLLECTING: dict[object, Callable[[object], list]] = {}
+COLLECTING: dict[Hashable, str | None] = {}
 """The contexts a trace collects into for the block around it (a weighing's selected calls, a pricing's
-regions, a discovery's fusible products), each beside the list its collection holds (`collecting`). A trace
+regions, a discovery's fusible products), each beside the attribute of its collection holding the list it
+collects (`collecting`; None, the collection itself, `_listed`). A trace
 held apart from its block (a marked span's, `dew.nn.derivatives._span_key`) keys on whether each collects,
 never on its collection (`collecting_as_stated`), and collects apart (`collected_apart`), what it collected
 collected again wherever its held trace is taken (`collect_again`, `dew.algebra.fusion.Recorded.replay`)."""
@@ -692,12 +693,18 @@ COLLECTS = "collecting"
 """What a context collecting holds in a held trace's key (`collecting_as_stated`)."""
 
 
-def collecting[Context](context: Context, items: Callable[[object], list] = lambda held: held) -> Context:
+def collecting[Context: Hashable](context: Context, attribute: str | None = None) -> Context:
     """`context`, a JAX user context of Dew's or a context variable a trace collects into while it holds a
-    collection (`items(collection)` its list, a fresh one of its type collecting apart; None, nothing),
-    registered (`COLLECTING`)."""
-    COLLECTING[context] = items
+    collection (its list the collection's `attribute`, or the collection itself; a fresh one of its type
+    collecting apart; None, nothing), registered (`COLLECTING`)."""
+    COLLECTING[context] = attribute
     return context
+
+
+def _listed(context: Hashable, collection) -> list:
+    """The list `collection`, `context`'s, collects into (`collecting`'s attribute of it, or itself)."""
+    attribute = COLLECTING[context]
+    return collection if attribute is None else getattr(collection, attribute)
 
 
 def _held_by(context):
@@ -729,27 +736,27 @@ def collecting_as_stated() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def collected_apart() -> Iterator[list[tuple[object, tuple]]]:
+def collected_apart() -> Iterator[list[tuple[Hashable, tuple]]]:
     """A block whose traces collect apart from the block around it: each collecting context holding a
     collection holds a fresh one of its type in it, what each collected the yielded list's after it, collected
     into the block around it only where its trace is taken (`collect_again`), its first time too."""
-    found: list[tuple[object, tuple]] = []
+    found: list[tuple[Hashable, tuple]] = []
     fresh = [(context, type(held)()) for context in COLLECTING if (held := _held_by(context)) is not None]
     with contextlib.ExitStack() as stack:
         for context, made in fresh:
             stack.enter_context(_holding(context, made))
         yield found
-    found.extend((context, tuple(COLLECTING[context](made))) for context, made in fresh)
+    found.extend((context, tuple(_listed(context, made))) for context, made in fresh)
 
 
-def collect_again(collected: tuple[tuple[object, tuple], ...]) -> None:
+def collect_again(collected: tuple[tuple[Hashable, tuple], ...]) -> None:
     """What a held trace collected apart (`collected_apart`) collected into each context collecting here."""
-    for context, items in collected:
+    for context, made in collected:
         if (held := _held_by(context)) is not None:
-            COLLECTING[context](held).extend(items)
+            _listed(context, held).extend(made)
 
 
-KERNEL_WEIGHED = collecting(_context(None), lambda weighed: weighed.found)
+KERNEL_WEIGHED = collecting(_context(None), "found")
 """The collection a `dew.nn.kernels.grouped_matmul.weighed` block records the calls a dispatch selects for
 into: JAX keys its trace caches on its identity, as on `KERNEL_SEEN`'s, so a product traced before (a
 fusion pass's bare product, weighed for its residency) traces, and records, again, and a trace in another

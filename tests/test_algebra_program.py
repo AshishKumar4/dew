@@ -240,15 +240,15 @@ def test_a_marked_span_traced_in_one_weighing_is_held_in_the_next_and_collects_i
 
     span = derivatives.marked(Algebra(), scaled)
 
-    def run(weighing: bool) -> tuple[float, list]:
+    def run(*, weighing: bool) -> tuple[float, list]:
         """The span's value and what the weighing around it collected, its caller traced afresh."""
         with grouped_matmul.weighed() if weighing else contextlib.nullcontext([]) as found:
             return float(jax.jit(lambda value: span(value))(jnp.ones(3, jnp.float32))[0]), list(found)
 
     before = set(derivatives._SPANS.held)
-    assert (run(True), run(True)) == ((2.0, [("a call", "its kernel")]),) * 2
+    assert (run(weighing=True), run(weighing=True)) == ((2.0, [("a call", "its kernel")]),) * 2
     assert len(set(derivatives._SPANS.held) - before) == 1
-    assert run(False) == (2.0, [])
+    assert run(weighing=False) == (2.0, [])
     assert len(set(derivatives._SPANS.held) - before) == 2
 
 
