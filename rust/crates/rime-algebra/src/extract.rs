@@ -1306,12 +1306,12 @@ impl FlatGraphCosts {
         a.cmp(&b)
     }
 
-    /// Evaluates exact order-independent deduplicated level values directly into `out_vals`
-    /// with zero heap allocations and zero nested `Vec<Level { Vec<f64> }>` dereferences.
+    /// Prices every chosen node's levels into `out_vals`, exactly, order-independently and with
+    /// no heap allocation: each level the largest of zero, the nodes' peaks and its summed pieces
+    /// (a NaN among them winning), plus its summed added amount (`Level::valued`).
     fn price_vals_into(
         &self,
         chosen_nodes: &[usize],
-        max_nodes: usize,
         scratch: &mut FlatPriceScratch,
         out_vals: &mut [f64],
     ) {
@@ -1333,7 +1333,7 @@ impl FlatGraphCosts {
             }
         }
         let mut ci = 0usize;
-        while ci < max_nodes && ci < chosen_nodes.len() {
+        while ci < chosen_nodes.len() {
             let nid = chosen_nodes[ci];
             let s_base = nid * self.total_summed;
             let mut si = 0usize;
@@ -1972,7 +1972,6 @@ pub fn extract_exact_dag(
     for (i, slot) in seed_vals.iter_mut().enumerate() {
         *slot = greedy.total_cost.levels.get(i).map_or(0.0, Level::valued);
     }
-    let max_nodes = graph.num_classes;
     let Some((best_choices, _, improved)) = extract_exact_dag_dense_core(
         graph,
         flat.can_prune,
@@ -1981,7 +1980,7 @@ pub fn extract_exact_dag(
         seed_choices,
         seed_vals,
         |a, b| flat.cmp_nodes(a, b),
-        |_chosen, nodes, len, out| flat.price_vals_into(&nodes[..len], max_nodes, &mut scratch, out),
+        |_chosen, nodes, len, out| flat.price_vals_into(&nodes[..len], &mut scratch, out),
     ) else {
         let milp = build_milp_base(graph, root);
         return Some(ExactExtraction::NeedsExternalMilp {
@@ -2343,7 +2342,7 @@ mod tests {
         let mut vals = [0.0f64; 2];
         for subset in [&[n0][..], &[n0, n1][..], &[n0, n1, n2][..], &[n2, n0, n1][..]] {
             let expected = g.price_chosen(subset);
-            flat.price_vals_into(subset, g.nodes.len(), &mut scratch, &mut vals);
+            flat.price_vals_into(subset, &mut scratch, &mut vals);
             assert_eq!(vals[0], expected.levels[0].valued());
             assert_eq!(vals[1], expected.levels[1].valued());
         }
@@ -2374,7 +2373,7 @@ mod tests {
                 for b in 0..6usize {
                     for c in 0..6usize {
                         let seq = [a, b, c, (a + b + c) % 6];
-                        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+                        flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
                         let mut ref0 = 0.0f64;
                         let mut ref1 = 0.0f64;
                         for &nid in &seq[..k] {
@@ -2412,7 +2411,7 @@ mod tests {
                 let expected = 1.0 + ulps as f64 * eps52;
                 for seq in perms {
                     let mut out = [0.0f64; 1];
-                    flat.price_vals_into(&seq, 3, &mut scratch, &mut out);
+                    flat.price_vals_into(&seq, &mut scratch, &mut out);
                     assert_eq!(out[0].to_bits(), expected.to_bits(), "a={a} b={b} seq={seq:?}");
                 }
             }
@@ -2576,12 +2575,13 @@ mod kani_proofs {
     /// `FlatGraphCosts::price_vals_into` over the 4-class diamond graph, from dirty scratch, feeds
     /// its accumulator exactly the raw values `ExtractGraph::add_node` was given, any `f64`s, for
     /// every chosen sequence of length `1..=4`, in sequence order, from a reset accumulator (the dirt
-    /// is gone), finishes that accumulator once and returns its finish as the level's value.
-    /// `ExactSum::add` is stubbed by a recorder of the summands and `finish` by any nonnegative
-    /// finite value it notes, so the model checker never reasons about the Kulisch arithmetic: `add`
-    /// is a function of the state and the summand, so these summands from the reset state give the
-    /// real accumulator their sum, whose exactness, single rounding and order independence are
-    /// Lean's `exact_sum_spec` and `exact_sum_perm`, and the level's value is that sum's finish.
+    /// is gone), finishes that accumulator once and makes the level's value of its finish.
+    /// `ExactSum::add` is stubbed by a recorder of the summands and `finish` by any value of any
+    /// class it notes, so the model checker never reasons about the Kulisch arithmetic: `add` is a
+    /// function of the state and the summand, so these summands from the reset state give the real
+    /// accumulator their sum, whose exactness, single rounding and order independence are Lean's
+    /// `exact_sum_spec` and `exact_sum_perm`, and the level's value is that sum's finish composed
+    /// as `Level::valued` composes it.
     #[kani::proof]
     #[kani::stub(ExactSum::add, ExactSum::kani_record)]
     #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
@@ -2612,7 +2612,7 @@ mod kani_proofs {
         kani::assume(n0 < 6 && n1 < 6 && n2 < 6 && n3 < 6);
         let seq = [n0, n1, n2, n3];
         let mut out = [0.0f64; 1];
-        flat.price_vals_into(&seq[..k], 4, &mut scratch, &mut out);
+        flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
 
         let acc = &scratch.summed_acc[0];
         assert!(acc.kani_recorded(0) == k as u64);
@@ -2621,9 +2621,84 @@ mod kani_proofs {
             assert!(acc.kani_recorded(1 + i) == raw[seq[i]].to_bits());
             i += 1;
         }
-        let (finishes, finished, value) = ExactSum::kani_finished();
-        assert!(finishes == 1 && finished == acc as *const ExactSum as usize);
-        assert!(out[0] == value);
+        assert!(ExactSum::kani_finishes() == 1);
+        let (finished, value) = ExactSum::kani_finished(0);
+        assert!(finished == acc as *const ExactSum as usize);
+        assert!(agrees(out[0], valued_oracle(&[value], 0.0)));
+    }
+
+    /// `FlatGraphCosts::price_vals_into` composes a level as `Level::valued` does — the largest of
+    /// zero, the chosen nodes' peaks and its finished summed piece (a NaN among them winning), plus
+    /// its finished added sum — for any peaks and any finishes of any class, every chosen sequence
+    /// of length `1..=3` over three nodes, against an oracle written apart from its loop.
+    #[kani::proof]
+    #[kani::stub(ExactSum::add, ExactSum::kani_record)]
+    #[kani::stub(ExactSum::finish, ExactSum::kani_finish_any)]
+    #[kani::unwind(35)]
+    fn kani_flat_graph_costs_price_vals_composes_levels() {
+        let peak: [f64; 3] = kani::any();
+        let added: [f64; 3] = kani::any();
+        kani::assume(peak[0] != 0.0 && added[0] != 0.0);
+        let mut g = ExtractGraph::with_capacity(3, 3, 1);
+        let mut c = 0usize;
+        while c < 3 {
+            let levels = vec![Level::new(vec![1.0], peak[c], added[c])];
+            g.add_node(c, "", vec![], MultiLevelCost { levels });
+            c += 1;
+        }
+        let flat = FlatGraphCosts::from_graph(&g);
+        let mut scratch = flat.new_scratch();
+
+        let k: usize = kani::any();
+        let seq: [usize; 3] = kani::any();
+        kani::assume(k >= 1 && k <= 3);
+        kani::assume(seq[0] < 3 && seq[1] < 3 && seq[2] < 3);
+        let mut out = [0.0f64; 1];
+        flat.price_vals_into(&seq[..k], &mut scratch, &mut out);
+
+        assert!(ExactSum::kani_finishes() == 2);
+        let summed_at = &scratch.summed_acc[0] as *const ExactSum as usize;
+        let added_at = &scratch.added_acc[0] as *const ExactSum as usize;
+        let (first, v0) = ExactSum::kani_finished(0);
+        let (second, v1) = ExactSum::kani_finished(1);
+        let (piece, sum) = if first == summed_at {
+            assert!(second == added_at);
+            (v0, v1)
+        } else {
+            assert!(first == added_at && second == summed_at);
+            (v1, v0)
+        };
+        let mut cands = [piece; 4];
+        let mut i = 0usize;
+        while i < k {
+            cands[1 + i] = peak[seq[i]];
+            i += 1;
+        }
+        assert!(agrees(out[0], valued_oracle(&cands[..1 + k], sum)));
+    }
+
+    /// A level's value by `Level::valued`'s rule, written apart from `price_vals_into`'s loop: a
+    /// NaN where a candidate is one, else the largest of `+0.0` and the candidates, plus `added`.
+    fn valued_oracle(cands: &[f64], added: f64) -> f64 {
+        let mut largest = 0.0f64;
+        let mut nan = false;
+        for &v in cands {
+            nan = nan || v.is_nan();
+            largest = largest.max(v);
+        }
+        let best = if nan {
+            f64::NAN
+        } else if largest == 0.0 {
+            0.0
+        } else {
+            largest
+        };
+        best + added
+    }
+
+    /// Whether two values agree: both NaN, or the same bits.
+    fn agrees(a: f64, b: f64) -> bool {
+        (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
     }
 
     /// Proves the exact `CostVal` order-isomorphism between non-NaN non-negative normalized IEEE-754

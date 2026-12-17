@@ -137,8 +137,14 @@ def catalog.SETMAXNREG : catalog.RegisterRaises :=
 @[global_simps, irreducible]
 def exact.INFINITY_BITS : Std.U64 := 9218868437227405312#u64
 
+/-- [rime_facts::exact::QUIET_NAN_BITS]
+    Source: 'crates/rime-facts/src/exact.rs', lines 18:0-18:54
+    Visibility: public -/
+@[global_simps, irreducible]
+def exact.QUIET_NAN_BITS : Std.U64 := 9221120237041090560#u64
+
 /-- [rime_facts::exact::{impl core::default::Default for rime_facts::exact::ExactSum}::default]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 30:4-35:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 35:4-40:5
     Visibility: public -/
 def exact.ExactSum.Insts.CoreDefaultDefault.default
   : Result exact.ExactSum := do
@@ -146,20 +152,20 @@ def exact.ExactSum.Insts.CoreDefaultDefault.default
   ok { limbs := a, non_finite := (F64.ofBits 0#64) }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::new]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 39:4-41:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 44:4-46:5
     Visibility: public -/
 def exact.ExactSum.new : Result exact.ExactSum := do
   exact.ExactSum.Insts.CoreDefaultDefault.default
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::reset]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 44:4-47:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 49:4-52:5
     Visibility: public -/
 def exact.ExactSum.reset (self : exact.ExactSum) : Result exact.ExactSum := do
   let a := Array.repeat 34#usize 0#u64
   ok { limbs := a, non_finite := (F64.ofBits 0#64) }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 117:8-122:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 122:8-127:9 -/
 @[rust_loop_body]
 def exact.ExactSum.subtract_at_loop.body
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -180,7 +186,7 @@ def exact.ExactSum.subtract_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 117:8-122:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 122:8-127:9 -/
 @[rust_loop]
 def exact.ExactSum.subtract_at_loop
   (a : Array Std.U64 34#usize) (borrow : Std.U64) (i : Std.Usize) :
@@ -192,7 +198,7 @@ def exact.ExactSum.subtract_at_loop
     (a, borrow, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::subtract_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 107:4-123:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 112:4-128:5 -/
 def exact.ExactSum.subtract_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -214,7 +220,7 @@ def exact.ExactSum.subtract_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 97:8-102:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 102:8-107:9 -/
 @[rust_loop_body]
 def exact.ExactSum.add_at_loop.body
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -235,7 +241,7 @@ def exact.ExactSum.add_at_loop.body
   else ok (done a)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 97:8-102:9 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 102:8-107:9 -/
 @[rust_loop]
 def exact.ExactSum.add_at_loop
   (a : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -246,7 +252,7 @@ def exact.ExactSum.add_at_loop
     (a, carry, i)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 86:4-103:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 91:4-108:5 -/
 def exact.ExactSum.add_at
   (self : exact.ExactSum) (limb : Std.Usize) (low : Std.U64) (high : Std.U64) :
   Result exact.ExactSum
@@ -268,7 +274,7 @@ def exact.ExactSum.add_at
   ok { self with limbs := a3 }
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::add]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 51:4-82:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 56:4-87:5
     Visibility: public -/
 def exact.ExactSum.add
   (self : exact.ExactSum) (x : F64) : Result exact.ExactSum := do
@@ -310,7 +316,7 @@ def exact.ExactSum.add
   else ok { self with non_finite := (IEEEFloat.add self.non_finite x) }
 
 /-- [rime_facts::exact::any_below]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 204:4-206:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 212:4-214:5 -/
 @[rust_loop_body]
 def exact.any_below_loop.body
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -326,7 +332,7 @@ def exact.any_below_loop.body
   else ok (done i)
 
 /-- [rime_facts::exact::any_below]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 204:4-206:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 212:4-214:5 -/
 @[rust_loop]
 def exact.any_below_loop
   (limbs : Array Std.U64 34#usize) (limb : Std.Usize) (i : Std.Usize) :
@@ -337,7 +343,7 @@ def exact.any_below_loop
     i
 
 /-- [rime_facts::exact::any_below]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 201:0-208:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 209:0-216:1 -/
 def exact.any_below
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let limb ← «at» / 64#usize
@@ -352,7 +358,7 @@ def exact.any_below
     ok (¬ b)
 
 /-- [rime_facts::exact::bit_at]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 196:0-198:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 204:0-206:1 -/
 def exact.bit_at
   (limbs : Array Std.U64 34#usize) («at» : Std.Usize) : Result Bool := do
   let i ← «at» / 64#usize
@@ -363,7 +369,7 @@ def exact.bit_at
   ok (i4 = 1#u64)
 
 /-- [rime_facts::exact::bits_from]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 184:0-193:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 192:0-201:1 -/
 def exact.bits_from
   (limbs : Array Std.U64 34#usize) («from» : Std.Usize) :
   Result Std.U64
@@ -385,7 +391,7 @@ def exact.bits_from
       low + i4
 
 /-- [rime_facts::exact::negate]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 172:4-179:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 180:4-187:5 -/
 @[rust_loop_body]
 def exact.negate_loop.body
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -407,7 +413,7 @@ def exact.negate_loop.body
   else ok (done limbs)
 
 /-- [rime_facts::exact::negate]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 172:4-179:5 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 180:4-187:5 -/
 @[rust_loop]
 def exact.negate_loop
   (limbs : Array Std.U64 34#usize) (carry : Std.U64) (i : Std.Usize) :
@@ -418,14 +424,14 @@ def exact.negate_loop
     (limbs, carry, i)
 
 /-- [rime_facts::exact::negate]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 169:0-180:1 -/
+    Source: 'crates/rime-facts/src/exact.rs', lines 177:0-188:1 -/
 @[reducible]
 def exact.negate
   (limbs : Array Std.U64 34#usize) : Result (Array Std.U64 34#usize) := do
   exact.negate_loop limbs 1#u64 0#usize
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop body 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 138:8-140:9
+    Source: 'crates/rime-facts/src/exact.rs', lines 146:8-148:9
     Visibility: public -/
 @[rust_loop_body]
 def exact.ExactSum.finish_loop.body
@@ -442,7 +448,7 @@ def exact.ExactSum.finish_loop.body
   else ok (done top)
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]: loop 0:
-    Source: 'crates/rime-facts/src/exact.rs', lines 138:8-140:9
+    Source: 'crates/rime-facts/src/exact.rs', lines 146:8-148:9
     Visibility: public -/
 @[rust_loop]
 def exact.ExactSum.finish_loop
@@ -454,7 +460,7 @@ def exact.ExactSum.finish_loop
     top
 
 /-- [rime_facts::exact::{rime_facts::exact::ExactSum}::finish]:
-    Source: 'crates/rime-facts/src/exact.rs', lines 128:4-165:5
+    Source: 'crates/rime-facts/src/exact.rs', lines 133:4-173:5
     Visibility: public -/
 def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
   let b ← lift (core.f64.is_finite self.non_finite)
@@ -511,7 +517,11 @@ def exact.ExactSum.finish (self : exact.ExactSum) : Result F64 := do
           let i11 ← sign + i10
           let i12 ← i11 + significand1
           ok (core.f64.from_bits i12)
-  else ok self.non_finite
+  else
+    let b1 ← lift (core.f64.is_nan self.non_finite)
+    if b1
+    then ok (core.f64.from_bits exact.QUIET_NAN_BITS)
+    else ok self.non_finite
 
 /-- [rime_facts::{rime_facts::TargetSm}::from_u16]:
     Source: 'crates/rime-facts/src/lib.rs', lines 115:4-143:5
