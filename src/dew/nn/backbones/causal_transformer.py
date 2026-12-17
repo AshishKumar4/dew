@@ -203,6 +203,9 @@ class CausalTransformer(LinearProducts):
     `GatedMLP.gate_multiplier` and `down_multiplier`); None for neither. The shared and routed experts
     take none."""
     max_seq_len: int = dataclasses.field(default=2048, metadata={RUNS: True})
+    resident_seq_len: int | None = None
+    """The capacity of the cache a narrower clone's cache merges into (`with_cache_capacity`), None for the
+    model's own (`MixerContext.resident_seq_len`)."""
     context_length: int | None = None
     """The context a checkpoint states (max_position_embeddings), which an export writes back;
     None for `max_seq_len`. The model computes nothing from it: `max_seq_len` is the decode cache it
@@ -1893,9 +1896,13 @@ class CausalTransformer(LinearProducts):
     def with_cache_capacity(self, capacity: int) -> Self:
         """`max_seq_len` is the cache size its layers read (`open_kv_cache`);
         a learned position table it sized keeps its rows."""
+        # A narrower clone keeps the widest cache its state merges into (`resident_seq_len`).
+        widest = max(capacity, self.resident_seq_len or self.max_seq_len)
+        resident = None if widest == capacity else widest
         if self.position_embedding == 'learned' and self.position_embedding_size is None:
-            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len)
-        return self.clone(max_seq_len=capacity)
+            return self.clone(max_seq_len=capacity, position_embedding_size=self.max_seq_len,
+                              resident_seq_len=resident)
+        return self.clone(max_seq_len=capacity, resident_seq_len=resident)
 
     @nn.nowrap
     def with_passes(self, steps: int | None = None, layers: tuple[int, int] | None = None, *,
