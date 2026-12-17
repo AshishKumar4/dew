@@ -70,6 +70,7 @@ from dew.nn.kernels import generation, recurrence_algebra as algebra, tables, ta
 from dew.nn.kernels.templates import axes, bundles, mosaic, product, resources, ring_family, rings, swizzling
 from dew.nn.kernels.templates.operands import Issuer, Parts
 from dew.nn.kernels.templates.persistent import CLAIMING_REGISTERS, Scheduled
+from dew.nn.kernels.templates.recurrence.state_checkpoint import Staged
 from dew.nn.kernels.templates.recurrence.table import Table
 from dew.nn.kernels.templates.recurrence.token_outputs import TokenLaid, stated_outputs
 from dew.nn.kernels.templates.resources import largest_live_set
@@ -368,8 +369,7 @@ class Operand:
               smem, wait: bool = True, pending: int | None = None) -> None:
         """`value` `[rows, columns]` as its parts at `row` and `column`, through `smem` (a `[rows, columns]`
         tile of its stored dtype the launch lands its stores in, `_landed`), its last copy left in flight
-        unless `wait`, after its own wait for at most `pending` stores in flight (`Family.stored`,
-        `walk_stores`)."""
+        unless `wait`, after its own wait for at most `pending` stores in flight (`Family.stored`)."""
         family.stored(self.pieces(value), self.views(ref, row, rows, column, columns), smem=smem, wait=wait,
                       pending=pending)
 
@@ -382,6 +382,21 @@ class Operand:
     def landing(self, rows: int, columns: int) -> tuple:
         """A store's `landing` entry (`launch_kernel`): a `[rows, columns]` tile in its stored dtype."""
         return (rows, columns), self.stored
+
+    def tiles(self, name: str) -> tuple[str, ...]:
+        """The names of its landing tiles under `name`, a part each (`landings`): `{name}_0`, ..."""
+        return tuple(f"{name}_{p}" for p in range(self.parts))
+
+    def landings(self, name: str, rows: int, columns: int) -> dict:
+        """A store's `landing` entries (`launch_kernel`) under `name`, a `[rows, columns]` tile of its stored
+        dtype a part (`tiles`), so its parts are written and copied out at once (`staged`)."""
+        return dict.fromkeys(self.tiles(name), self.landing(rows, columns))
+
+    def staged(self, ref, value, row, rows: int, column, columns: int, lands: dict, name: str) -> Staged:
+        """`value` `[rows, columns]` as its parts at `row` and `column` of `ref`, each through its own landing
+        tile (`landings`' under `name`): a part of a walk step's one store group (`step_stored`)."""
+        return Staged(self.pieces(value), list(self.views(ref, row, rows, column, columns)),
+                      [lands[tile] for tile in self.tiles(name)])
 
     def shape(self, columns: int) -> TokenLaid:
         """An output of its layout `[parts * rows, columns]`, its rows the call's tokens' (`TokenLaid`)."""
@@ -1338,18 +1353,6 @@ def stored_unless(call: Call, quiet: Callable[[], jax.Array], *, only: jax.Array
     return run
 
 
-def walk_stores(stores: int) -> int:
-    """A walk step's `stores` stores, each through its own landing tile and left in flight (`wait=False`):
-    each waits first until at most `stores - 1` of the thread's stores still read their tiles (its
-    `Family.stored`'s `pending`, the wait's barrier ordering its writes), the oldest of them the same tile's
-    in the step before, so a step's stores overlap the next step's work (waited out each, the states walk
-    stalled on them). `stores` are those every step of the program makes: counted a store it never makes,
-    its own tile's last copy stays in flight past the wait, its next write racing it. `sequence_walk` waits
-    them out after its last step."""
-    return stores - 1
-
-
-
 def _landing_keys(landing: dict, family: mosaic.Family) -> dict:
     """Each store's landing tile by name (`_landed`'s keys): its own, or on a family whose stores finish when
     they return (`Family.walks_scoped`) one a shape and dtype, its stores' in turn, so tiles of one form leave
@@ -1364,7 +1367,8 @@ def _landed(landing: dict, family: mosaic.Family) -> dict:
     (`_landing_keys`): every family's stores go through shared memory (`Family.stored`, `Family.added`; a TMA
     copy, or rows through registers where a GPU has none), since a product layout's register store of a tile
     to global memory leaves partial 32-byte sectors (JAX's `plan_gmem_transfer` refuses it). Each a landing
-    tile (`Family.landing_memory`), whose copy a store leaves in flight (`walk_stores`) its family awaits."""
+    tile (`Family.landing_memory`), whose copy a store leaves in flight (a walk step's, `step_stored`) its
+    family awaits."""
     keys = _landing_keys(landing, family)
     return {keys[name]: family.landing_memory(shape, dtype) for name, (shape, dtype) in landing.items()}
 
@@ -2336,7 +2340,8 @@ def sequence_walk(call: Call, memory: Operand, name: str, walked: tuple, step, w
                 state = carry[0]
             else:
                 state = carry
-            # The steps' stores left in flight (`walk_stores`) done reading their tiles before the memory.
+            # The steps' store groups left in flight (`step_stored`) done reading their tiles before the
+            # memory.
             family.store_wait(0)
 
             @pl.when(written > 0)

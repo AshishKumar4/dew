@@ -38,10 +38,9 @@ from dew.nn.kernels.templates.recurrence.mainloop import (
     stream_views,
     table_held,
     walk_lanes,
-    walk_stores,
     walked_live,
 )
-from dew.nn.kernels.templates.recurrence.state_checkpoint import memory_landing, memory_stored, memory_stores
+from dew.nn.kernels.templates.recurrence.state_checkpoint import memory_landing, memory_parts, step_stored
 from dew.nn.kernels.templates.recurrence.table import (
     Table,
     program_refs,
@@ -356,10 +355,24 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
         prefetch = (functools.partial(_prefetched_ends, call, prefix_refs, h) if call.per_key
                     else functools.partial(_prefetched, walk_call, prefix_refs,
                                            None if delta or plain else beta_ref, h))
-        # The memory's parts, and the corrected values where every program stores them (a split key head's
-        # first key block alone does: its stores the others'), a store each in flight (`walk_stores`).
-        unsplit = stores_corrected and key_width == width
-        pending = walk_stores(memory_stores(walk_call) + unsplit)
+
+        def stored(lands, column, n, quiet, state, corrected=None):
+            # The memory chunk `n` enters (`state`), stored as the call's memories lie (a limbed call's
+            # second limb a head's rows on), every slice at once; with the values it corrects where its
+            # program stores them (a split key head's first key block alone does, the others its memory
+            # alone), one store group a step (`step_stored`), its parts formed where it stores them.
+            def group(values=None):
+                def run():
+                    entering = memory_parts(call, h_ref, state, memory(n, 0), column, bv, lands)
+                    also = () if values is None else (held.staged(
+                        corrected_ref, values, n * chunk, chunk, h * value_width + column, bv, lands,
+                        "corrected"),)
+                    step_stored(family, entering, *also)
+                return run
+
+            stored_unless(call, quiet, only=True if corrected is None else key_start == 0)(group(corrected))
+            if corrected is not None and key_width != width:
+                stored_unless(call, quiet, only=key_start != 0)(group())
 
         def step(role, sequence):
             (staged, scratch), lands = roled(role)
@@ -374,12 +387,9 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             turned_loads = table_refs[1] if table is not None and table.turning is not None else None
             load_scale = turn_load_scale(family, turned_loads, n)
             state = _kept_memory(family, accumulators) if kept else state
-
-            # Stored as the call's memories lie (a limbed call's second limb a head's rows on), every slice at
-            # once.
-            @stored_unless(call, lambda: sequence.quiet_at(n))
-            def _():
-                memory_stored(call, h_ref, state, memory(n, 0), column, bv, lands, pending)
+            stepped = functools.partial(stored, lands, column, n, lambda: sequence.quiet_at(n), state)
+            if not stores_corrected:
+                stepped()
             decay, factors = _write_terms(walk_call, loaded, load_scale=load_scale)
             value_columns = pl.ds(role * bv, bv)
 
@@ -403,11 +413,9 @@ def _states(k, w, u, prefix: tuple, beta, h0, sequences, taken, call: Call, tile
             corrected = _corrected(call, state, slots, values, value_columns, held=held, issue=issue,
                                    load_scale=load_scale, delta=delta, plain=plain, betas=betas)
             if stores_corrected:
-                # A split key head's first key block's program stores the values all its blocks share.
-                @stored_unless(call, lambda: sequence.quiet_at(n), only=key_start == 0)
-                def _():
-                    held.store(corrected_ref, corrected, n * chunk, chunk, h * value_width + column, bv,
-                               family=family, smem=lands["corrected"], wait=False, pending=pending)
+                # Stored with the memory it entered, which the delta rule's correction read just before and
+                # the write reads after.
+                stepped(corrected)
             gated = corrected if call.per_key else corrected * factors[0][:, None]
             if kept:
                 return (), _kept_written(family, accumulators, decay,
@@ -474,7 +482,7 @@ def _states_launched(program, call: Call, tiles: Tiles, delta: bool, keys: Opera
     staging = (_write_staging(walk_call, bv), column_sums_scratch(walk_call))
     final_landing, after = final_memory_landing(call, bv)
     landing = {**memory_landing(walk_call, bv),
-               **({"corrected": held.landing(chunk, bv)} if stores_corrected else {}), **final_landing,
+               **(held.landings("corrected", chunk, bv) if stores_corrected else {}), **final_landing,
                **table_landing(call, table is not None and table.held > 0, bv)}
     # A sequence and head's programs adjacent in the launch's order (its last axes the hardware's fastest), so
     # its value blocks read its keys and its key blocks its values while L2 holds them, as fla's chunk_fwd_h
