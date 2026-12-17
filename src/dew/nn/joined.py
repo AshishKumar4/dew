@@ -48,7 +48,7 @@ from dew.nn.dense import (
 from dew.nn.precision import biased, float32_dot_general
 from dew.nn.protocols import ProjectionGroup
 
-from .kernels import gemm, gemm_route, generation
+from .kernels import gemm, generation
 from .kernels.generation import INHERENT, Choice
 from .kernels.projections import (
     held_whole,
@@ -578,6 +578,9 @@ class BesideCase:
 
     @functools.cached_property
     def route(self) -> generation.Route | None:
+        # The grouped launches' routes read here alone, an ordinary projection's import loading none of them.
+        from .kernels import gemm_route
+
         inputs, kernels = self.plan.operands.inputs[0], self.plan.operands.kernels
         placement = self.plan.placement
         rows = (placement[2] if placement is not None

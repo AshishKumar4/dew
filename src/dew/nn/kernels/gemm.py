@@ -2060,19 +2060,14 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     (`_prologue_cotangents`), so its product stores it so. With `wide_rows`, `lhs`'s cotangent is left wide
     (fp32 or wider), through a prologue's VJP taken wide too: a gathered call's, whose routes `_pulled` sums
     before it rounds once (row 12396). With `consumers` (`(epilogue, sides, axes, dtypes)`, a plain call's:
-    `_pulled`'s hook), `lhs`'s cotangent is never stored: the product's epilogue gives the consumers'
-    results in `dtypes`, returned first."""
-    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch
+    `_pulled`'s hook), their results in `dtypes` are returned first: the product's epilogue's, `lhs`'s
+    cotangent never stored, where its launch keeps the plain product's (`gemm_route.consumed`), else theirs of
+    the plain product as written."""
+    from dew.nn.kernels.gemm_route import _keeps_launch, _one_launch, consumed
 
     options = {'interpret_on_cpu': plain['interpret_on_cpu'], 'precision': plain['precision'],
                'transpose_rhs': not plain['transpose_rhs'], 'dense': plain['dense'], 'first': plain['first'],
                'gather': plain['gather']}
-    if consumers is not None:
-        epilogue, sides, axes, dtypes = consumers
-        return tuple(_gemm(d_products[0], matrices[0].astype(compute), group_sizes, None, (), (), epilogue,
-                           sides, axes, dtypes, several=True, summed_as=(jnp.dtype(lhs.dtype),),
-                           **options)), (), None
-
     reached = [(d, matrix.astype(compute)) for d, matrix in zip(d_products, matrices, strict=True)
                if d is not None]
     entrywise = _entrywise(lhs, prologue, prologue_arrays, prologue_axes, plain)
@@ -2082,6 +2077,9 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     wide = at_least_fp32(lhs.dtype, operand_dtype, *(d.dtype for d, _ in reached if wide_rows))
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
+    if consumers is not None and (made := consumed(consumers, *reached[0], group_sizes, stored, operand_dtype,
+                                                   options)) is not None:
+        return made, (), None
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
              else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
@@ -2122,7 +2120,8 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
         return jnp.zeros(lhs.shape, lhs.dtype), tuple(_as_cotangent(jnp.zeros(a.shape, wide), a)
                                                       for a in prologue_arrays), None
     if prologue is None:
-        return d_operand.astype(rounded if wide_rows else lhs.dtype), (), None
+        d_lhs = d_operand.astype(rounded if wide_rows else lhs.dtype)
+        return d_lhs if consumers is None else _written(consumers, d_lhs), (), None
     # A gathered call's rows taken wide (exactly) into the prologue, run at its own dtype as the forward ran
     # it: each route's cotangent the prologue's VJP gives, widened, not rounded to the rows' dtype. A narrow
     # prologue's VJP takes its operand's cotangent in its own dtype first (reverse mode's: a value's
@@ -2132,6 +2131,12 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                              d_operand, compute, plain)
     sides = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
+
+
+def _written(consumers: tuple, d_lhs) -> tuple:
+    """A rows' cotangent's consumers (`_input_cotangents`') of its stored cotangent, as written."""
+    hook, sides, _, dtypes = consumers
+    return tuple(made.astype(dtype) for made, dtype in zip(hook(d_lhs, *sides), dtypes, strict=True))
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:
