@@ -15,12 +15,12 @@ A read's `kind`:
 read does not read (`valid` zero) is no term of it, its score minus infinity. Every value in float32; the
 sources' cotangents in their dtype. On a mesh, each shard reads its own whole rows (`norm_swiglu.whole_rows`),
 the tables whole on each and their gradients summed over the shards. A walk whose tiles (its sources', its
-tables' and its gradients') a thread's registers do not hold at once takes its sources a group at a time
-(`_groups`)."""
+tables' and its gradients') a thread's registers do not hold at once takes its sources and its table rows a
+share at a time (`_tiles`)."""
 
 import dataclasses
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -226,107 +226,159 @@ def _weighed(weights_row, tiles) -> jax.Array:
     return total
 
 
-def _groups(read: _Read, walk_of: Callable[[range], rows.ColumnWalk]) -> list[range]:
-    """The read's sources a group at a time, in order: the most of them whose walk (`walk_of(group)`) holds
-    its tiles in a thread's registers at its narrowest tile (`rows.column_tiles`), each source read once
-    whatever their count; refused where not even one source's does (its table rows alone past them)."""
+@dataclasses.dataclass(frozen=True)
+class _Tile:
+    """A walk's share of a read (`_tiles`): its `sources` and its table rows (`rows`), the read's terms
+    linear in its tables (its query's and its bias's, and their gradients) a share of the rows each, its
+    others the first share's (`first`) alone."""
+
+    sources: range
+    rows: range
+
+    @property
+    def first(self) -> bool:
+        return self.rows.start == 0
+
+    @property
+    def span(self) -> slice:
+        return slice(self.sources.start, self.sources.stop)
+
+    @property
+    def table(self) -> slice:
+        return slice(self.rows.start, self.rows.stop)
+
+
+def _tiles(read: _Read, walk_of: Callable[[_Tile], rows.ColumnWalk]) -> list[_Tile]:
+    """The read's sources and table rows a share at a time, in order: the most table rows a walk of one
+    source and its tables holds in a thread's registers at its narrowest tile (`rows.column_tiles`), each
+    share of them past one reading its sources again, then the most sources such a walk holds beside them,
+    each read once a share of the rows; sized by the walk's counts alone (`walk_of`, its tiles')."""
     budget = rows.column_tiles()
-    size = next((count for count in range(read.n, 0, -1) if walk_of(range(count)).live <= budget), None)
-    if size is None:
-        raise ValueError(f"a mixed read of {read.r} table rows holds more tiles than a thread's {budget} "
-                         "registers even a source at a time")
-    return [range(first, min(first + size, read.n)) for first in range(0, read.n, size)]
+
+    def fits(sources: int, table: int) -> bool:
+        return walk_of(_Tile(range(sources), range(table))).live <= budget
+
+    table = next((count for count in range(read.r, 0, -1) if fits(1, count)), 1)
+    size = next((count for count in range(read.n, 0, -1) if fits(count, table)), 1)
+    return [_Tile(range(first, min(first + size, read.n)), range(row, min(row + table, read.r)))
+            for row in range(0, read.r, table) for first in range(0, read.n, size)]
 
 
-def _bias_rows(read: _Read, bias, group: range) -> tuple:
-    """The anchored read's bias rows of a group's sources as a walk's table, row `i * len(group) + j` table
-    row `i`'s of the group's `j`th source (none for a mixture)."""
-    if not read.anchored:
-        return ()
-    return (bias[:, group.start:group.stop].reshape(read.r * len(group), read.width),)
-
-
-def _beta(read: _Read, weights_row, bias_tiles, j: int, count: int) -> jax.Array:
-    """A row's bias tile of its group's `j`th source of `count`: its weights' sum of its table rows' tiles."""
-    return _weighed(weights_row, [bias_tiles[i * count + j] for i in range(read.r)])
-
-
-def _sums(read: _Read, sources, rest: tuple, weights, queries, tables: Callable[[range], tuple], count: int,
-          terms, name: str, *, held: int = 1) -> list[jax.Array]:
-    """Each row's sums over its sources (`rows.column_walk`'s, summed along its column tiles), `count` a
-    source, each group's `[R, count * len(group)]` (`_groups`): `terms(group, values, rest, weights_row,
-    query, tables)`'s summands of a row's tiles, made one at a time as the walk sums each (an iterator), its
-    group's sources' `values` and each of `rest` (`[R, D]` operands)'s tile; `tables(group)` the group's
-    tables beside the queries; its launch `mixed_<kind>_<name>`."""
-    def walk_of(group: range) -> rows.ColumnWalk:
-        return rows.ColumnWalk(rowed=(1,) * (len(group) + len(rest)), scalars=(read.r,),
-                               tables=(read.r, *(t.shape[0] for t in tables(group))), outputs=(),
-                               sums=count * len(group), accumulated=(), held=held)
-
-    found = []
-    for group in _groups(read, walk_of):
-        def body(parts_read, scalars, table_tiles, group=group):
-            tiles = [operand[0] for operand in parts_read]
-            weights_row = scalars[0]
-            query = _weighed(weights_row, table_tiles[0])
-            return (), terms(group, tiles[:len(group)], tiles[len(group):], weights_row, query,
-                             table_tiles[1:]), ()
-
-        _, sums, _ = rows.column_walk((*sources[group.start:group.stop], *rest), (weights,),
-                                      (queries, *tables(group)), body, walk_of(group), width=read.width,
-                                      name=f"mixed_{read.kind}_{name}", interpret=read.interpret)
-        assert sums is not None  # a walk of its sums
-        found.append(jnp.sum(sums, axis=1))
+def _tables(read: _Read, queries, bias, tile: _Tile, *, query: bool = True) -> tuple:
+    """A tile's tables (`_Tile`): its rows of the queries and, where it reads them (`bias`), its sources'
+    bias rows, row `i * len(tile.sources) + j` its `i`th table row's of its `j`th source."""
+    found = (queries[tile.table],) if query else ()
+    if bias is not None:
+        found += (bias[tile.table, tile.span].reshape(len(tile.rows) * len(tile.sources), read.width),)
     return found
 
 
-def _by_source(found: list[jax.Array], count: int, at: int) -> jax.Array:
-    """The `at`th of `count` sums a source of each group's `found`, `[R, n]` in the sources' order."""
-    return jnp.concatenate([sums.reshape(sums.shape[0], count, -1)[:, at] for sums in found], axis=1)
+def _beta(weights_row, bias_tiles, j: int, count: int) -> jax.Array:
+    """A row's bias tile of its tile's `j`th source of `count`: its weights' sum of its table rows' tiles."""
+    return _weighed(weights_row, [bias_tiles[i * count + j] for i in range(len(weights_row))])
 
 
-def _squares_and_dots(values, query) -> Iterator[jax.Array]:
-    yield from (v * v for v in values)
-    yield from (v * query for v in values)
+def _summed(tiles: list[_Tile], found: list[jax.Array], counts: Callable[[_Tile], tuple], name: str
+            ) -> jax.Array:
+    """`[R, n]` of the sums `name` each tile gives (`found`, a tile's `[R, k * len(sources)]` in the order
+    `counts(tile)` names them), its sources' each, summed over the tiles of their table rows."""
+    by_source: dict[int, list[jax.Array]] = {}
+    for tile, sums in zip(tiles, found, strict=True):
+        named = counts(tile)
+        if name not in named:
+            continue
+        by_source.setdefault(tile.sources.start, []).append(
+            sums.reshape(sums.shape[0], len(named), -1)[:, named.index(name)])
+    return jnp.concatenate([functools.reduce(jnp.add, each) for _, each in sorted(by_source.items())], axis=1)
+
+
+def _sums(read: _Read, sources, rests: Callable[[_Tile], tuple], weights, queries, bias,
+          counts: Callable[[_Tile], tuple], terms, name: str) -> tuple[list[_Tile], list[jax.Array]]:
+    """Each tile's row sums over its sources (`rows.column_walk`'s, summed along its column tiles),
+    `[R, len(counts(tile)) * len(sources)]`: `terms(tile, values, rests, weights_row, query, bias_tiles)`'s
+    summands of a row's tiles, made one at a time as the walk sums each (an iterator), its sources'
+    `values`, its `rests(tile)` (`[R, D]` operands)' tiles, its query of its table rows and, where it reads
+    them (`bias`), its bias rows' tiles; its launches `mixed_<kind>_<name>`."""
+    biased = bias is not None
+
+    def walk_of(tile: _Tile) -> rows.ColumnWalk:
+        size, table = len(tile.sources), len(tile.rows)
+        return rows.ColumnWalk(rowed=(1,) * (size + len(rests(tile))), scalars=(table,),
+                               tables=(table, *((table * size,) if biased else ())), outputs=(),
+                               sums=len(counts(tile)) * size, accumulated=(), held=1 + biased)
+
+    tiles, found = _tiles(read, walk_of), []
+    for tile in tiles:
+        def body(parts_read, scalars, table_tiles, tile=tile):
+            tiles_read = [operand[0] for operand in parts_read]
+            count = len(tile.sources)
+            query = _weighed(scalars[0], table_tiles[0])
+            return (), terms(tile, tiles_read[:count], tiles_read[count:], scalars[0], query,
+                             table_tiles[1] if biased else ()), ()
+
+        _, sums, _ = rows.column_walk((*sources[tile.span], *rests(tile)), (weights[:, tile.table],),
+                                      _tables(read, queries, bias, tile), body, walk_of(tile),
+                                      width=read.width, name=f"mixed_{read.kind}_{name}",
+                                      interpret=read.interpret)
+        assert sums is not None  # a walk of its sums
+        found.append(jnp.sum(sums, axis=1))
+    return tiles, found
 
 
 def _walked_forward(read: _Read, sources, weights, queries, starts, bias, known, valid):
-    found = _sums(read, sources, (), weights, queries, lambda group: (), 2, lambda group, values, rest,
-                  weights_row, query, tables: _squares_and_dots(values, query), "sums")
-    squares, dots = _by_source(found, 2, 0), _by_source(found, 2, 1)
+    def counts(tile: _Tile) -> tuple:
+        return ("squares", "dots") if tile.first else ("dots",)
+
+    def terms(tile, values, rests, weights_row, query, bias_tiles):
+        if tile.first:
+            yield from (v * v for v in values)
+        yield from (v * query for v in values)
+
+    tiles, found = _sums(read, sources, lambda tile: (), weights, queries, None, counts, terms, "sums")
+    squares, dots = (_summed(tiles, found, counts, name) for name in ("squares", "dots"))
     scores, _ = _scores(read, dots, squares, weights, known, valid)
     shares = _shares(read, scores, valid)
-    outputs = ((1, jnp.float32),) * (2 if read.stream else 1)
 
-    def walk_of(group: range) -> rows.ColumnWalk:
-        size = len(group)
-        return rows.ColumnWalk(rowed=(1,) * size, scalars=(read.r, size, size),
-                               tables=(read.r * size,) if read.anchored else (), outputs=outputs, sums=0,
+    def outputs(tile: _Tile) -> tuple:
+        return ((1, jnp.float32),) * (2 if read.stream and tile.first else 1)
+
+    def walk_of(tile: _Tile) -> rows.ColumnWalk:
+        size, table = len(tile.sources), len(tile.rows)
+        return rows.ColumnWalk(rowed=(1,) * size, scalars=(table, size, size),
+                               tables=(table * size,) if read.anchored else (), outputs=outputs(tile), sums=0,
                                accumulated=(), held=1 if read.anchored else 0)
 
-    parts = []
-    for group in _groups(read, walk_of):
-        def body(parts_read, scalars, table_tiles, group=group):
-            count = len(group)
+    # A mixture's walk reads no table: its one share of the rows, the first.
+    tiles = [tile for tile in _tiles(read, walk_of) if tile.first or read.anchored]
+    mixed, streamed = [], []
+    for tile in tiles:
+        def body(parts_read, scalars, table_tiles, tile=tile):
+            count = len(tile.sources)
             values = [operand[0] for operand in parts_read]
             weights_row, shares_row, omega = scalars
             out = 0.0
             for j, v in enumerate(values):
-                share = shares_row[j]
-                if read.anchored:
-                    share = share * (omega[j] + _beta(read, weights_row, table_tiles[0], j, count))
-                out = out + (share - omega[j]) * v
-            if read.stream:
+                # A tile's share of `(alpha (omega + beta) - omega) v`: its table rows' bias, and the rest
+                # its first's.
+                share = (shares_row[j] * _beta(weights_row, table_tiles[0], j, count) if read.anchored
+                         else 0.0)
+                if tile.first:
+                    share = share + (shares_row[j] - 1.0) * omega[j] if read.anchored else (
+                        shares_row[j] - omega[j])
+                out = out + share * v
+            if read.stream and tile.first:
                 return ((out,), (_weighed(omega, values),)), (), ()
             return ((out,),), (), ()
 
-        held = (weights, shares[:, group.start:group.stop], starts[:, group.start:group.stop])
-        mixed, _, _ = rows.column_walk(sources[group.start:group.stop], held, _bias_rows(read, bias, group),
-                                       body, walk_of(group), width=read.width,
-                                       name=f"mixed_{read.kind}", interpret=read.interpret)
-        parts.append(mixed)
-    # A group's output its sources' share: the read's their sum.
-    return tuple(functools.reduce(jnp.add, each) for each in zip(*parts, strict=True))
+        held = (weights[:, tile.table], shares[:, tile.span], starts[:, tile.span])
+        outs, _, _ = rows.column_walk(sources[tile.span], held,
+                                      _tables(read, queries, bias, tile, query=False), body, walk_of(tile),
+                                      width=read.width, name=f"mixed_{read.kind}", interpret=read.interpret)
+        mixed.append(outs[0])
+        streamed.extend(outs[1:])
+    # Each tile's output its share: the read's their sum.
+    out = functools.reduce(jnp.add, mixed)
+    return (out, functools.reduce(jnp.add, streamed)) if read.stream else (out,)
 
 
 def _bound(read: _Read):
@@ -380,33 +432,44 @@ def _reverse(read: _Read, operands, cotangents) -> tuple:
     n, shape = read.n, (sources[0].shape[0], read.width)
     mixed_bar = _zeroed(cotangents[0], shape)
     stream_bar = _zeroed(cotangents[1], shape) if read.stream else None
-    rests = (mixed_bar, *(() if stream_bar is None else (stream_bar,)))
-    count = 3 + read.anchored + (stream_bar is not None)
 
-    def terms(group, values, rest, weights_row, query, tables):
-        yield from _squares_and_dots(values, query)
-        yield from (v * rest[0] for v in values)
+    def counts(tile: _Tile) -> tuple:
+        if not tile.first:
+            return ("dots", *(("biased",) if read.anchored else ()))
+        return ("squares", "dots", "against", *(("biased",) if read.anchored else ()),
+                *(("streamed",) if stream_bar is not None else ()))
+
+    def rests(tile: _Tile) -> tuple:
+        # The cotangents a tile's sums read: the stream's its first's alone, the mixed one where it sums
+        # against it.
+        if not tile.first:
+            return (mixed_bar,) if read.anchored else ()
+        return (mixed_bar, *(() if stream_bar is None else (stream_bar,)))
+
+    def terms(tile, values, rest, weights_row, query, bias_tiles):
+        if tile.first:
+            yield from (v * v for v in values)
+        yield from (v * query for v in values)
+        if tile.first:
+            yield from (v * rest[0] for v in values)
         if read.anchored:
-            yield from (_beta(read, weights_row, tables[0], j, len(group)) * v * rest[0]
+            yield from (_beta(weights_row, bias_tiles, j, len(values)) * v * rest[0]
                         for j, v in enumerate(values))
-        if stream_bar is not None:
+        if tile.first and stream_bar is not None:
             yield from (v * rest[1] for v in values)
 
-    found = _sums(read, sources, rests, weights, queries, functools.partial(_bias_rows, read, bias), count,
-                  terms, "reverse_sums", held=1 + read.anchored)
-    squares, dots, against = (_by_source(found, count, at) for at in range(3))
-    biased = _by_source(found, count, 3) if read.anchored else None
-    streamed = _by_source(found, count, 3 + read.anchored) if stream_bar is not None else 0.0
+    tiles, found = _sums(read, sources, rests, weights, queries, bias, counts, terms, "reverse_sums")
+    squares, dots, against = (_summed(tiles, found, counts, name) for name in ("squares", "dots", "against"))
+    biased = _summed(tiles, found, counts, "biased") if read.anchored else None
+    streamed = _summed(tiles, found, counts, "streamed") if stream_bar is not None else 0.0
     scores, inverse = _scores(read, dots, squares, weights, known, valid)
     shares = _shares(read, scores, valid)
     if read.anchored:
         gained = starts * against + biased
         omega_bar = (shares - 1.0) * against + streamed
-        coefficient = shares
     else:
         gained = against
         omega_bar = -against + streamed
-        coefficient = shares - starts
     mean = jnp.sum(shares * gained, axis=-1, keepdims=True) / jnp.sum(shares, axis=-1, keepdims=True)
     score_bar = shares * (gained - mean)
     if valid is not None:
@@ -416,71 +479,90 @@ def _reverse(read: _Read, operands, cotangents) -> tuple:
     rooted = -scaled_bar * dots * inverse ** 3 / read.width
     known_bar = None if known is None else weights.T @ score_bar.reshape(-1, read.per, n).sum(axis=1)
     starts_bar = jnp.sum(omega_bar, axis=0).reshape(1, n)
-    source_bars, queries_bar, bias_bar = _reverse_walk(read, sources, weights, queries, starts, bias, rests,
-                                                       coefficient, dot_bar, rooted)
+    source_bars, queries_bar, bias_bar = _reverse_walk(read, sources, weights, queries, starts, bias,
+                                                       (mixed_bar, stream_bar), shares, dot_bar, rooted)
     return (source_bars, jnp.zeros_like(weights), queries_bar, starts_bar, bias_bar, known_bar,
             None if valid is None else jnp.zeros_like(valid))
 
 
-def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, rests, coefficient, dot_bar, rooted):
-    """Each source's cotangent, in its dtype, and the queries' and bias's, from a row's coefficients: its
-    mixed cotangent's coefficient a source (`coefficient`), its dot's cotangent (`dot_bar`) and its square
-    sum's over the root (`rooted`); its sources a group at a time (`_groups`), each group's walk summing its
-    sources' share of the queries' cotangent and its own sources' bias rows'."""
-    stream = len(rests) > 1
+def _reverse_walk(read: _Read, sources, weights, queries, starts, bias, bars, shares, dot_bar, rooted):
+    """Each source's cotangent, in its dtype, and the queries' and bias's, from the mixed and stream
+    cotangents (`bars`) and a row's terms of each source: its share (`shares`), its dot's cotangent
+    (`dot_bar`) and its square sum's over the root (`rooted`); a tile at a time (`_tiles`), each its sources'
+    share of their cotangents (their table rows' and, the first's, the rest) and its table rows' share of
+    the queries' and its sources' bias's gradients, summed over the tiles."""
+    mixed_bar, stream_bar = bars
 
-    def walk_of(group: range) -> rows.ColumnWalk:
-        size = len(group)
-        biased = (read.r * size,) if read.anchored else ()
-        return rows.ColumnWalk(rowed=(1,) * (size + len(rests)), scalars=(read.r, 3 * size, size),
-                               tables=(read.r, *biased),
-                               outputs=tuple((1, source.dtype) for source in sources[group.start:group.stop]),
-                               sums=0, accumulated=(read.r, *biased),
+    def rests(tile: _Tile) -> tuple:
+        return (mixed_bar, *((stream_bar,) if tile.first and stream_bar is not None else ()))
+
+    def walk_of(tile: _Tile, dtypes: tuple = ()) -> rows.ColumnWalk:
+        size, table = len(tile.sources), len(tile.rows)
+        biased = (table * size,) if read.anchored else ()
+        return rows.ColumnWalk(rowed=(1,) * (size + len(rests(tile))), scalars=(table, 3 * size, size),
+                               tables=(table, *biased),
+                               outputs=tuple((1, dtype) for dtype in dtypes or (jnp.float32,) * size), sums=0,
+                               accumulated=(table, *biased),
                                # Its query, its queries' cotangent and, anchored, its bias tiles a source.
                                held=2 + (size + 1) * read.anchored)
 
-    source_bars, queries_bar, bias_bars = [], [], []
-    for group in _groups(read, walk_of):
-        def body(parts_read, scalars, table_tiles, group=group):
-            count = len(group)
+    tiles = _tiles(read, walk_of)
+    # A source of one tile has its cotangent whole from it, in its dtype; of several, their fp32 shares.
+    shared = any(not tile.first for tile in tiles)
+    found: dict[int, list] = {}
+    queries_bar, bias_bars = [], {}
+    for tile in tiles:
+        def body(parts_read, scalars, table_tiles, tile=tile):
+            count = len(tile.sources)
             values = [operand[0] for operand in parts_read[:count]]
             out_bar = parts_read[count][0]
-            stream_bar = parts_read[count + 1][0] if stream else None
             weights_row, per_row, omega = scalars
             query = _weighed(weights_row, table_tiles[0])
+            stream_tile = parts_read[count + 1][0] if tile.first and stream_bar is not None else None
             bars, query_bar, bias_contributions = [], 0.0, []
             for j, v in enumerate(values):
-                coefficient_j, dot_j, rooted_j = per_row[j], per_row[count + j], per_row[2 * count + j]
+                share_j, dot_j, rooted_j = per_row[j], per_row[count + j], per_row[2 * count + j]
+                # The tile's share of the source's cotangent: its table rows' query's and bias's terms, and
+                # the first's the rest.
+                term = dot_j * query
                 if read.anchored:
-                    beta = _beta(read, weights_row, table_tiles[1], j, count)
-                    term = (coefficient_j * (omega[j] + beta) - omega[j]) * out_bar
-                    bias_contributions.append(coefficient_j * v * out_bar)
-                else:
-                    term = coefficient_j * out_bar
-                if stream_bar is not None:
-                    term = term + omega[j] * stream_bar
-                bars.append(term + dot_j * query + rooted_j * v)
+                    term = term + share_j * _beta(weights_row, table_tiles[1], j, count) * out_bar
+                    bias_contributions.append(share_j * v * out_bar)
+                if tile.first:
+                    rest = ((share_j - 1.0) * omega[j] if read.anchored else share_j - omega[j]) * out_bar
+                    if stream_tile is not None:
+                        rest = rest + omega[j] * stream_tile
+                    term = term + rest + rooted_j * v
+                bars.append(term)
                 query_bar = query_bar + dot_j * v
 
             def contributions():
                 # Each made as the walk adds it to its accumulator: none held beside the others.
-                yield from (weights_row[i] * query_bar for i in range(read.r))
+                yield from (weights_row[i] * query_bar for i in range(len(weights_row)))
                 if read.anchored:
-                    yield from (weights_row[i] * bias_contributions[j] for i in range(read.r)
+                    yield from (weights_row[i] * bias_contributions[j] for i in range(len(weights_row))
                                 for j in range(count))
 
             return tuple((bar,) for bar in bars), (), contributions()
 
-        span = slice(group.start, group.stop)
-        row = jnp.concatenate([coefficient[:, span], dot_bar[:, span], rooted[:, span]], axis=-1)
-        held = (weights, row, starts[:, span])
-        tables = (queries, *_bias_rows(read, bias, group))
-        bars, _, partials = rows.column_walk((*sources[span], *rests), held, tables, body,
-                                             walk_of(group), width=read.width,
-                                             name=f"mixed_{read.kind}_reverse", interpret=read.interpret)
-        source_bars.extend(bars)
-        queries_bar.append(jnp.sum(partials[0], axis=0))
+        row = jnp.concatenate([shares[:, tile.span], dot_bar[:, tile.span], rooted[:, tile.span]], axis=-1)
+        held = (weights[:, tile.table], row, starts[:, tile.span])
+        dtypes = tuple(jnp.float32 if shared else source.dtype for source in sources[tile.span])
+        made, _, partials = rows.column_walk((*sources[tile.span], *rests(tile)), held,
+                                             _tables(read, queries, bias, tile), body, walk_of(tile, dtypes),
+                                             width=read.width, name=f"mixed_{read.kind}_reverse",
+                                             interpret=read.interpret)
+        for j, cotangent in enumerate(made):
+            found.setdefault(tile.sources.start + j, []).append(cotangent)
+        if tile.sources.start == 0:
+            queries_bar.append((tile.rows, []))
+        queries_bar[-1][1].append(jnp.sum(partials[0], axis=0))
         if read.anchored:
-            bias_bars.append(jnp.sum(partials[1], axis=0).reshape(read.r, len(group), read.width))
-    bias_bar = jnp.concatenate(bias_bars, axis=1) if read.anchored else None
-    return tuple(source_bars), functools.reduce(jnp.add, queries_bar), bias_bar
+            summed = jnp.sum(partials[1], axis=0).reshape(len(tile.rows), len(tile.sources), read.width)
+            bias_bars.setdefault(tile.rows.start, []).append(summed)
+    # Each source's cotangent its tiles' sum, rounded once to its dtype; each table row's gradient its own.
+    source_bars = tuple(functools.reduce(jnp.add, found[s]).astype(sources[s].dtype) for s in range(read.n))
+    queries_grad = jnp.concatenate([functools.reduce(jnp.add, each) for _, each in queries_bar], axis=0)
+    bias_bar = (jnp.concatenate([jnp.concatenate(each, axis=1) for _, each in sorted(bias_bars.items())],
+                                axis=0) if read.anchored else None)
+    return source_bars, queries_grad, bias_bar
