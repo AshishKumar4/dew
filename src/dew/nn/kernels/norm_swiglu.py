@@ -846,7 +846,7 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
         raise ValueError("a norm's reverse reads its rows collapsed from streams or injected with a branch, "
                          "not both")
     collapsed = collapse is not None
-    side_dtypes, dx_dtype = _hook_dtypes(cotangent, sides, stored_as, side_parts, collapsed=collapsed)
+    side_dtypes, dx_dtype, parted = _hook_dtypes(cotangent, sides, stored_as, side_parts, collapsed=collapsed)
     parts, x_dtype = 1 if collapse is None else collapse.shape[1], x.dtype
     width, narrow = x.shape[1] // parts, dy.dtype
     reverse = functools.partial(_reverse_terms, narrow=narrow, after_cast=after_cast or rounded,
@@ -902,13 +902,10 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
             dstreams = tuple(weight * dx for weight in weights)
             if cotangent is None:
                 return (dstreams, dgate), dy * normalized, tuple(stream * dx for stream in streams)
-            # Each stream's cotangent's consumers on its own tile, a side its stream's part where it holds
-            # the streams' parts; each output a tile a stream, the streams' own cotangent not stored.
-            each_stream = [cotangent(dstream.astype(dx_dtype), *(
-                jnp.broadcast_to(side[part] if isinstance(side, tuple) else side, dstream.shape)
-                for side in held)) for part, dstream in enumerate(dstreams)]
-            return ((None, *(tuple(made) for made in zip(*each_stream, strict=True)), dgate),
-                    dy * normalized, tuple(stream * dx for stream in streams))
+            # The streams' cotangents' consumers, each output a tile a stream, the streams' own cotangent
+            # not stored.
+            made = _streams_consumed(cotangent, parted, dstreams, held, dx_dtype)
+            return (None, *made, dgate), dy * normalized, tuple(stream * dx for stream in streams)
         # The cotangent's fused consumers' outputs, each side spread over its tile (`_Cotangent`).
         fused = () if cotangent is None else tuple(cotangent(dx.astype(dx_dtype), *(
             jnp.broadcast_to(side, dx.shape) for side in held)))
@@ -935,22 +932,38 @@ def _reverse_rows(x, scale, gate, mean_square, dy, ds, branch=None, collapse=Non
     return (dx, dgate, injected, partial, *((fused,) if cotangent is not None else ()))
 
 
+def _streams_consumed(cotangent, parted: bool, dstreams: tuple, held: tuple, dtype) -> tuple:
+    """A collapsed reverse's hook's outputs at a tile (`_reverse_rows`' `finish`), each a tuple of tiles a
+    stream, `dstreams` read in `dtype`: every stream's tile at once where it reads its sides across the parts
+    (`parted`, `_Cotangent.kinds`: a mix's weights and the cotangents it mixes), else each stream's on its
+    own tile, a side its stream's part where it holds the streams' parts."""
+    if parted:
+        return tuple(map(tuple, cotangent(tuple(dstream.astype(dtype) for dstream in dstreams), *held)))
+    each_stream = [cotangent(dstream.astype(dtype), *(
+        jnp.broadcast_to(side[part] if isinstance(side, tuple) else side, dstream.shape) for side in held))
+        for part, dstream in enumerate(dstreams)]
+    return tuple(tuple(made) for made in zip(*each_stream, strict=True))
+
+
 def _hook_dtypes(cotangent, sides: tuple, stored_as: tuple[str, ...], side_parts: tuple[str | None, ...], *,
-                 collapsed: bool) -> tuple[tuple[str, ...], str | None]:
-    """A norm reverse's cotangent hook's side dtypes and the dtype its consumers read the cotangent in
-    (`_Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`), `((), None)` for none. Refused
-    (ValueError) where its `sides`, their roles on collapsed rows (`side_parts`) or its outputs
-    (`stored_as`) are not its own."""
+                 collapsed: bool) -> tuple[tuple[str, ...], str | None, bool]:
+    """A norm reverse's cotangent hook's side dtypes, the dtype its consumers read the cotangent in
+    (`_Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`) and whether it takes every
+    stream's tile at once (`_Cotangent.kinds`), `((), None, False)` for none. Refused (ValueError) where its
+    `sides`, their roles on collapsed rows (`side_parts`) or its outputs (`stored_as`) are not its own, or it
+    takes every stream's tile on rows not collapsed."""
     stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
     if stated is not None and not isinstance(stated, _Cotangent):
         raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {stated!r}")
     side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    parted = stated is not None and bool(stated.kinds)
     if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
-            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0):
+            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0) or (
+            parted and not collapsed):
         raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
                          f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
                          f"hook {cotangent}")
-    return side_dtypes, dx_dtype
+    return side_dtypes, dx_dtype, parted
 
 
 def _typed(backward, parameters: int = 0):
@@ -1192,28 +1205,51 @@ class RmsBackward(_Relieved):
 class _Cotangent:
     """A norm reverse's fused consumers of its input's cotangent (`RmsBackward`'s `cotangent`): `fn(dx,
     *sides) -> outputs`, `dx` a tile of the cotangent as its consumers read it, rounded to its stored
-    `dtype`, each side tile in its own (`sides`, one a side) at the tile's shape; the algebra pass's fill of a
-    norm's hooked reverse (`Realization.hooked`)."""
+    `dtype`, each side tile in its own (`sides`, one a laid operand) at the tile's shape; the algebra pass's
+    fill of a norm's hooked reverse (`Realization.hooked`). With `kinds` (a collapsed read's sides following
+    named axes, `_PARTED_KINDS`), its streams' consumers at once: `fn(dx, *sides)` with `dx` every stream's
+    tile (a tuple a part) and each side read as its kind across the `parts` (`_parted_sides`), giving each
+    output's tiles a part: a mix's sides formed in the launch (row 15739)."""
 
     fn: Callable
     dtype: str
     sides: tuple[str, ...]
+    kinds: tuple[str, ...] = ()
+    parts: int = 1
 
     def __call__(self, dx, *sides):
-        return self.fn(dx, *sides)
+        if not self.kinds:
+            return self.fn(dx, *sides)
+        # Each side's reads as `fn` takes them: a pair's `parts` laid operands one side, `tiles[j][k]`.
+        given = iter(sides)
+        return self.fn(dx, *(tuple(next(given) for _ in range(self.parts)) if kind == "pairs" else next(given)
+                             for kind in self.kinds))
+
+    def reads(self, tile: tuple[int, int]) -> tuple:
+        """The cotangent's and its sides' reads at a `tile` of rows and columns as the launch reads them
+        (`jax.ShapeDtypeStruct`s; with `kinds`, a parted role's a tuple a part, `rows.PARTED`, and a value a
+        row `[rows, 1]`): what its picks key it at (`_traced_cotangent`)."""
+        def read(shape, dtype, role):
+            each = jax.ShapeDtypeStruct(shape, dtype)
+            return (each,) * self.parts if role is not None else each
+
+        if not self.kinds:
+            return (read(tile, self.dtype, None), *(read(tile, dtype, None) for dtype in self.sides))
+        laid = tuple(kind for kind in self.kinds for _ in range(self.parts if kind == "pairs" else 1))
+        return (read(tile, self.dtype, "rows"), *(
+            read((tile[0], 1) if kind in ("values", "pairs", "value") else tile, dtype, _PARTED_ROLES[kind])
+            for kind, dtype in zip(laid, self.sides, strict=True)))
 
 
 def _traced_cotangent(value) -> str | None:
     """A norm reverse's fused consumers as its picks key them: what they compute (`tuning.program`) at a
-    `[2, 3]` tile of the cotangent's dtype and of each side's; a key already as it is."""
+    `[2, 3]` tile of the cotangent's dtype and of each side's (`_Cotangent.reads`); a key already as it is."""
     if value is None or isinstance(value, str):
         return value
     hook = value.source if isinstance(value, tuning.Prepared) else value
     if not isinstance(hook, _Cotangent):
         raise TypeError(f"a norm reverse's cotangent hook is a _Cotangent, not {hook!r}")
-    tile = (2, 3)
-    return "cotangent:" + tuning.program(hook, jax.ShapeDtypeStruct(tile, hook.dtype),
-                                         *(jax.ShapeDtypeStruct(tile, dtype) for dtype in hook.sides))
+    return "cotangent:" + tuning.program(hook, *hook.reads((2, 3)))
 
 
 def _laid_sides(hook: Hook, shape: tuple[int, ...], *, parts: bool = False) -> tuple[tuple, tuple]:
@@ -1244,6 +1280,44 @@ def _laid_sides(hook: Hook, shape: tuple[int, ...], *, parts: bool = False) -> t
                                        else (held,)))
         roles.append("rows" if parts and within == row else "values" if parts and within == row[:1] else None)
     return tuple(laid), tuple(roles)
+
+
+_PARTED_KINDS = {("rows", "parts", "columns"): "rows", ("rows", "parts"): "values",
+                 ("rows", "parts", "parts"): "pairs", ("rows", "columns"): "tile", ("rows",): "value"}
+"""A collapsed reverse's hook side's kind by the named axes it follows (`Side.axes`; 'rows' every leading
+dimension of the streams `[..., parts, columns]`): a stream's parts side by side, a value a row a part, a
+value a row a pair of parts (a mix's weights, `[..., parts, parts]`), a row's own columns, a value a row."""
+
+_PARTED_ROLES = {"rows": "rows", "values": "values", "pairs": "values", "tile": None, "value": None}
+"""Each kind's laid operands' role among a row's parts (`rows.PARTED`): a pair's `parts` operands, its `j`th
+part's values a part `k` each."""
+
+
+def _parted_roles(kinds: tuple[str, ...], parts: int) -> tuple[str | None, ...]:
+    """Each laid operand's role (`_PARTED_ROLES`) of sides of `kinds`, a pair's `parts` operands."""
+    return tuple(_PARTED_ROLES[kind] for kind in kinds for _ in range(parts if kind == "pairs" else 1))
+
+
+def _parted_sides(hook: Hook, lead: tuple[int, ...], parts: int, width: int) -> tuple[tuple[str, ...], tuple]:
+    """`hook`'s sides (`Side(array, axes)`, every one's axes named: `_PARTED_KINDS`) laid on a collapsed
+    reverse's rows `lead` of streams `parts` x `width` (`_collapsed_backward_call`): their kinds, and their
+    laid operands in order, a stream's parts side by side `[rows, parts * width]`, a value a row a part
+    `[rows, parts]` (a pair's `parts` such, its `j`th part's values one), a row's columns `[rows, width]`, a
+    value a row `[rows]`. Refused (`KernelRefused`) where a side follows no kind's axes or lies on none of the
+    rows at its kind's extents."""
+    extents = {"rows": (parts, width), "values": (parts,), "pairs": (parts, parts), "tile": (width,),
+               "value": ()}
+    rows, kinds, laid = math.prod(lead), [], []
+    for side in hook.sides:
+        kind = _PARTED_KINDS.get(tuple(side.axes))
+        if kind is None or tuple(side.value.shape) != (*lead, *extents[kind]):
+            raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+                "cotangent_side", f"a side of axes {side.axes} and shape {side.value.shape} follows none of "
+                f"{tuple(_PARTED_KINDS)} on the rows {lead} of {parts} streams {width} wide"), iter(()))
+        kinds.append(kind)
+        laid.extend(tuple(side.value[..., j, :].reshape(rows, parts) for j in range(parts)) if kind == "pairs"
+                    else (side.value.reshape(rows, -1) if kind != "value" else side.value.reshape(rows),))
+    return tuple(kinds), tuple(laid)
 
 
 def _traced_epilogue(value) -> str | None:
@@ -1331,7 +1405,10 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
     with `hook` (a `Hook` on the streams' cotangent, its sides at the cotangent's logical dimensions:
     `_laid_sides`' with parts), its outputs in `stored_as`'s dtypes, each the streams' shape, formed in the
     launch a stream's tile each, the streams' own cotangent then None (its consumers' outputs replace it);
-    none without."""
+    none without. A hook whose sides all follow named axes (`_parted_sides`) takes every stream's tile at
+    once, each side read across the parts (`_Cotangent`'s `kinds`): a mix of the streams' cotangents formed
+    in the launch from its weights and the cotangents it mixes, never written (row 15739). Refused
+    (`KernelRefused`) where some of its sides follow named axes and some dimensions."""
     *lead, parts, width = streams.shape
     rows = math.prod(lead)
     if hook is not None and (dy is None or hook.fn is None):
@@ -1343,10 +1420,21 @@ def _collapsed_backward_call(streams, pre, scale, mean_square, dy, dread, norm: 
         dstreams = (pre.astype(jnp.float32)[..., None] * read[..., None, :]).astype(streams.dtype)
         dpre = jnp.sum(streams.astype(jnp.float32) * read[..., None, :], axis=-1)
         return dstreams, dpre, None if scale is None else jnp.zeros_like(scale), ()
-    sides, roles = ((), ()) if hook is None else _laid_sides(hook, streams.shape, parts=True)
+    named = {isinstance(axis, str) for side in (() if hook is None else hook.sides) for axis in side.axes}
+    if named == {True, False}:
+        raise selection.KernelRefused(Choice.RMS_NORM.value, FUSED_NORM.name, selection.Refusal(
+            "cotangent_side", "a hook's sides follow named axes or the cotangent's dimensions, not both"),
+            iter(()))
+    if hook is None:
+        kinds, sides, roles = (), (), ()
+    elif True in named:
+        kinds, sides = _parted_sides(hook, tuple(lead), parts, width)
+        roles = _parted_roles(kinds, parts)
+    else:
+        kinds, (sides, roles) = (), _laid_sides(hook, streams.shape, parts=True)
     cotangent = None if hook is None or hook.fn is None else _Cotangent(
-        hook.fn, jnp.dtype(streams.dtype).name,
-        tuple(jnp.dtype(side.value.dtype).name for side in hook.sides))
+        hook.fn, jnp.dtype(streams.dtype).name, tuple(jnp.dtype(side.dtype).name for side in sides), kinds,
+        parts if kinds else 1)
     dstreams, _, dpre, partial, *fused = _RMS_BACKWARD(
         streams.reshape(rows, parts * width), scale, None, mean_square, dy.reshape(rows, width),
         None if dread is None else dread.reshape(rows, width), None, pre.reshape(rows, parts), sides,
