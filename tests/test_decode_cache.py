@@ -255,8 +255,9 @@ def test_a_looped_decoder_on_a_mesh_draws_each_prompt_at_its_count_over_its_padd
     mesh = jax.make_mesh((2,), ("data",), axis_types=(AxisType.Auto,), devices=jax.devices()[:2])
 
     def drawn(params) -> np.ndarray:
-        return np.asarray(generate(model, params, prompts, 4, key=jax.random.key(0),
-                                   sampling=Sampling(temperature=0), loop_passes=[1, 2, 3]).tokens)
+        # This process's real rows (`Generation.host`), the mesh's padding dropped.
+        return generate(model, params, prompts, 4, key=jax.random.key(0), sampling=Sampling(temperature=0),
+                        loop_passes=[1, 2, 3]).host().tokens
 
     np.testing.assert_array_equal(drawn(jax.device_put(params, NamedSharding(mesh, PartitionSpec()))),
                                   drawn(params))
