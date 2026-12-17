@@ -184,6 +184,11 @@ def guarantees : List Guarantee := [
       returned with the memo unchanged; otherwise the digest of its node-body schema over its \
       children's tags, memoized"
     trusts := blake3Model },
+  { entry := `rime_canon.cert.words4_cmp, proof := `Rime.Canon.words4_cmp_spec
+    domain := "every two four-word lists: their three-way lexicographic order" },
+  { entry := `rime_canon.cert.edge_key_less, proof := `Rime.Canon.edge_key_less_spec
+    domain := "every two sort keys and count below usize::MAX: lexicographic on rank, primary, \
+      secondary, extra degree, own digest, then original position; one comparison counted" },
   { entry := `rime_canon.cert.hash_acyclic, proof := `Rime.Canon.hash_acyclic_spec
     domain := "every valid graph, reached node and memo with room: the digest of its node-body \
       schema over its children's hashes (an unordered container's in its sort's order)"
