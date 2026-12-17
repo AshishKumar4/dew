@@ -558,9 +558,7 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
     seen: set = set()
     compiled: set = set()
     first = None
-    # The pass's own failure, handed to its source's cleanup (`_close_source`).
-    failed: BaseException | None = None
-    try:
+    with _closing(lambda: iterator if iterator is not None else source):
         def open_source() -> None:
             # Each name is bound as it is built, so a failure part way
             # through still leaves the cleanup below what to close.
@@ -649,11 +647,6 @@ def _score_split(objective: Objective[Loss, Effects], variables: Variables, batc
                 pass_loss = sums.value(objective, mesh)
                 if pass_loss is not None:
                     scores[f"{named}/loss"] = pass_loss
-    except BaseException as raised:
-        failed = raised
-        raise
-    finally:
-        _close_source(iterator if iterator is not None else source, failed)
     share = None if tokens is None or not tokens[1] else tokens[0] / tokens[1]
     return scores, previews, scored, records, share
 
@@ -721,8 +714,7 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
     if episodic(batches) or not (warming or objective.inputs is not None or _named_fields(metrics)):
         return shapes
     source = iterator = None
-    failed: BaseException | None = None
-    try:
+    with _closing(lambda: iterator if iterator is not None else source):
         def opened() -> None:
             nonlocal source, iterator
             source = batches(DataPartition.of(mesh))
@@ -742,11 +734,6 @@ def admit_split(objective: Objective[Loss, Effects], batches: Reader | Episodes,
                 _metrics_read(metrics, batch, split)
             if warming:
                 shapes.append(split_fields(batch)[0])
-    except BaseException as raised:
-        failed = raised
-        raise
-    finally:
-        _close_source(iterator if iterator is not None else source, failed)
     return shapes
 
 
@@ -780,15 +767,9 @@ def warmed_ahead(objective: Objective[Loss, Effects], variables: Variables, batc
         return
     partition = DataPartition.of(mesh)
     iterator = _Microbatches(iter(batches(partition)), _local_rows(microbatch, partition))
-    failed: BaseException | None = None
-    try:
+    with _closing(lambda: iterator):
         prefix = itertools.islice(iterator, WARM_BATCHES)
         prepare(placed_abstract(mesh, _validated(batch)) for batch in prefix)
-    except BaseException as raised:
-        failed = raised
-        raise
-    finally:
-        _close_source(iterator, failed)
 
 
 class _Microbatches:
@@ -1107,6 +1088,20 @@ def _finalized(metrics: Sequence[Metric], summaries: _Accumulators, *,
 
         agreed(f"finalizing metric {metric.name}", finalize)
     return scores
+
+
+@contextlib.contextmanager
+def _closing[Held](held: Callable[[], Held]) -> Iterator[None]:
+    """The block's validation source (`held()`, as the block leaves it) closed as the block ends, the
+    block's own failure handed to its cleanup (`_close_source`), never one an enclosing handler holds."""
+    failed: BaseException | None = None
+    try:
+        yield
+    except BaseException as raised:
+        failed = raised
+        raise
+    finally:
+        _close_source(held(), failed)
 
 
 def _close_source(held, primary: BaseException | None) -> None:
