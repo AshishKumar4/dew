@@ -195,8 +195,19 @@ def _derived_on(layouts: tuple, *, rows: int, depth: int | None, width: int, dty
                                 itemsize=jnp.dtype(dtype).itemsize, candidate=candidate, launch_of=launch_of,
                                 layouts=layouts, target=target, programs=programs, price_of=price_of,
                                 outputs=outputs, hooked=hooked)
-        held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, placed=placed.setdefault(
-            (facts, layouts, consumers, programs, sharing), {}))
+        def bound(block_m: int, block_n: int) -> tuple[float, float] | None:
+            # The least price of a row's tiles at every step on every layout, its placement's none: a tile's
+            # price reads its shape (`_tile_cost`), never its ring or its staging. None where the launch's
+            # walk ranks the tiles (its waves read the ring), or the target states no rate.
+            if ranked is not None:
+                return None
+            prices = [price_of(shaped(layout, block_m, block_n, step))
+                      for layout in layouts for step in steps]
+            return None if None in prices else min(prices)
+
+        held_tile = functools.partial(_held_tile, role=role, row=row, fits=fits, bound=bound,
+                                      placed=placed.setdefault((facts, layouts, consumers, programs, sharing),
+                                                               {}))
         # Qwen3-8B's gate/up so takes 128 x 128, its 192-wide tile's rows shortened to 64 by its stages
         # (64 x 192 ran slower than 128 x 128). Where no width
         # stages busy at its balance, the widest staging busy at all, then the widest that holds.
@@ -404,15 +415,24 @@ def _tile_cost(tile: Tiles, *, family: mosaic.Family, rows: int, width: int, pad
 
 
 def _held_tile(block_n: int, held_rows: int, *, role: int, row: Callable, placed: dict,
-               fits: Callable[[int, int], bool] | None = None) -> tuple["Tiles | None", bool]:
+               fits: Callable[[int, int], bool] | None = None, bound: Callable | None = None,
+               ceiling: tuple[float, float] | None = None) -> tuple["Tiles | None", bool]:
     """`derived`'s tile at a width: of the rows its registers or VMEM hold there (`held_rows`) and each
     shorter by a role, those of a shape `fits` takes where given, the least-priced busy tile their rows place
     (`row`, `_held_row`, each placed once into `placed`) under the shared cost model (`_tile_cost`), and
-    whether it stages deep enough to stay busy; else the first tile a row places short of busy."""
+    whether it stages deep enough to stay busy; else the first tile a row places short of busy. A row whose
+    every tile prices at least the least found (`bound(block_m, block_n)`, its price before any placement:
+    a tile's price reads its shape, never its ring), here or across the widths before (`ceiling`), is
+    placed never: no tile of it is taken, so the planner's placements a derivation spends on its rows
+    (`resources.placed`: 18 of a decode's 22 compile-ahead seconds) go to rows that can win alone."""
     fallback = None
     best: tuple[tuple[float, float], Tiles] | None = None
     for block_m in range(held_rows, 0, -role):
         if fits is not None and not fits(block_m, block_n):
+            continue
+        least = best[0] if best is not None else ceiling
+        if least is not None and bound is not None and (low := bound(block_m, block_n)) is not None \
+                and low >= least:
             continue
         if (block_m, block_n) not in placed:
             placed[block_m, block_n] = row(block_m, block_n)
@@ -548,7 +568,8 @@ def _best_width(widths: list[tuple[int, int]], held_tile: Callable, side: int, *
     best: tuple[tuple[float, float], Tiles] | None = None
     balanced_price, widest = None, None
     for block_n, held_rows in widths:
-        tile, staged = held_tile(block_n, held_rows)
+        # A width's rows that price no less than the least already found are never placed (`_held_tile`).
+        tile, staged = held_tile(block_n, held_rows, ceiling=None if best is None else best[0])
         widest = block_n if widest is None and tile is not None else widest
         if tile is not None and staged:
             price = price_of(tile)
