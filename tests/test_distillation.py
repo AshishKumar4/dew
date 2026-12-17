@@ -478,14 +478,16 @@ def student_gradient(objective, params, batch):
         {**params, "params": trainable}, batch, step_at())[0])(params["params"])
 
 
-def test_a_tiled_distillation_trains_on_a_mesh_whose_data_axis_is_explicit():
-    """A trainer of a tiled distillation at its scalar temperature on devices whose data axis is Explicit
-    (`MeshSpec(explicit=("data",))`), its rows split there: it takes its step, its loss finite (row 17396: the
-    temperature spread over the tokens entered the head's map replicated where its spec split it, which an
-    Explicit axis refused)."""
+def test_a_tiled_distillation_trains_on_a_mesh_whose_every_axis_is_explicit():
+    """A trainer of a tiled distillation at its scalar temperature on devices whose every axis is Explicit
+    (`MeshSpec(explicit=MESH_AXES)`), its rows split over the data axis: it takes its step (row 17396: the
+    temperature spread over the tokens entered the head's map replicated where its spec split it, which a
+    map whose every axis is Explicit refuses)."""
+    from dew.mesh import MESH_AXES
+
     objective, _, _ = mesh_distillation(tied=False)
     tokens = jax.random.randint(jax.random.key(1), (2 * jax.device_count(), 9), 1, 64, jnp.int32)
-    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(explicit=("data",)))
+    trainer = Trainer(objective, optax.sgd(0.1), key=jax.random.key(0), mesh=MeshSpec(explicit=MESH_AXES))
     state = trainer.fit(fixed({TEXT_KEY: tokens}), steps=1, log_every=100)
     assert int(state.step) == 1
 
