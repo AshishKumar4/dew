@@ -62,13 +62,7 @@ def migration(template, stored) -> Migration:
     from dew.nn.cross_pass import legacy_clock_rows
     from dew.nn.pass_rules import legacy_tables
 
-    def leaves(tree) -> dict[Path, dict[str, tuple[int, ...]]]:
-        held: dict[Path, dict[str, tuple[int, ...]]] = collections.defaultdict(dict)
-        for names, leaf in ocp.tree.to_flat_dict(tree).items():
-            held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
-        return held
-
-    held, own = leaves(stored), leaves(template)
+    held, own = _leaves(stored), _leaves(template)
     sources = _mirrored(own)
     renames, rows, dropped = {}, {}, {}
     for path, names in own.items():
@@ -76,16 +70,20 @@ def migration(template, stored) -> Migration:
         # A memory's tables an earlier Dew named otherwise, and its clock's of a knot no count reaches: one
         # step may hold both (a message loop's memory before row 17119 of every knot of its clock).
         source = sources.get(path, path)
-        clocked, kept, unread = legacy_clock_rows(own[source], held.get(source, {}))
-        # Each kept table's rows on the axis past those this tree stacks the parameters' leaf over.
-        axes = {name: len(names.get(name, ())) - len(own[source][name]) for name in kept}
+        # The clock's rows of the module's own leaves, past the axis a scanned run's bank stacks its layers'
+        # over (`_unbanked`: a frozen base a CPU holds banked, row 17388).
+        banked, plain = _unbanked(source, own[source])
+        clocked, kept, unread = legacy_clock_rows(plain, _unbanked(source, held.get(source, {}))[1])
+        # Each kept table's rows past those axes and those this tree stacks the parameters' leaf over.
+        axes = {name: banked + len(names.get(name, ())) - len(own[source][name]) for name in kept}
         if source != path:
             # The parameters' rows, renames and leaves left out, of the leaves this mirror holds alike: its
             # stacking axes as the step's, its rows the parameters' there.
             clocked = {name: held_as for name, held_as in clocked.items() if name in names}
             kept = {name: taken for name, taken in kept.items() if axes[name] >= 0
                     and names[name][:axes[name] + 1] == (*written.get(name, ())[:axes[name]], len(taken))
-                    and written.get(name, ())[axes[name]:axes[name] + 1] == held[source][name][:1]}
+                    and written.get(name, ())[axes[name]:axes[name] + 1]
+                    == held[source][name][banked:banked + 1]}
             unread = frozenset(name for name in unread if name in written)
         renamed = {**legacy_tables(names, written), **clocked}
         if renamed:
@@ -229,12 +227,29 @@ def holds_legacy(tree) -> bool:
     from dew.nn.cross_pass import holds_every_knot
     from dew.nn.pass_rules import legacy_named
 
+    held = _leaves(tree)
+    if any(legacy_named(name) for names in held.values() for name in names):
+        return True
+    return any(holds_every_knot(_unbanked(path, names)[1]) for path, names in held.items())
+
+
+def _leaves(tree) -> dict[Path, dict[str, tuple[int, ...]]]:
+    """`tree`'s leaves' shapes (a step's tree, Orbax's metadata of it, or a template), by their mapping's path
+    and their name in it."""
     held: dict[Path, dict[str, tuple[int, ...]]] = collections.defaultdict(dict)
     for names, leaf in ocp.tree.to_flat_dict(tree).items():
-        if legacy_named(str(names[-1])):
-            return True
         held[tuple(map(str, names[:-1]))][str(names[-1])] = tuple(getattr(leaf, "shape", ()))
-    return any(holds_every_knot(names) for names in held.values())
+    return held
+
+
+def _unbanked(path: Path, names: Mapping[str, tuple[int, ...]]) -> tuple[int, dict[str, tuple[int, ...]]]:
+    """The leading axes the banks of scanned runs stack the leaves at `path` over (one a run's name among its
+    parts, `layers_3_7`: `dew.nn.backbones.layer_names.group_layers`), and `names`' shapes past them: the
+    module's own, a layer's, whose clock counts its rows."""
+    from dew.nn.backbones.layer_names import group_layers, layer_index
+
+    banked = sum(1 for part in path if group_layers(part) is not None and layer_index(part) is None)
+    return banked, {name: shape[banked:] for name, shape in names.items()}
 
 
 def _below(held: Migration, name: str) -> Migration:
