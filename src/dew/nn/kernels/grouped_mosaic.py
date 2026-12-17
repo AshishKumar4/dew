@@ -1977,7 +1977,7 @@ class MosaicGmm(_Mosaic):
         """The seconds the copies padding the call's operands to `tile`'s whole steps take beside its launch
         (`_aligned_operands`, each a read of the operand and a write of it padded at the device's memory
         rate, and a launch): none where `tile` divides the depth or runs its last step partial
-        (`_partial_axes`), or the device states no rate."""
+        (`_partial_axes`), or the device states no rate; a device stating no launch time prices none."""
         from .templates.gemm import pricing
 
         _, depth, width = self._generated_extents(ba)
@@ -1989,7 +1989,7 @@ class MosaicGmm(_Mosaic):
         tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
         rows, matrices = math.prod(tokens.shape[:-1]), kernel.size // (depth * width)
         moved = ((rows * tokens.dtype.itemsize + matrices * width * kernel.dtype.itemsize) * (depth + padded))
-        return moved / target.memory_rate + 2 * target.launch_seconds
+        return moved / target.memory_rate + 2 * (target.launch_seconds or 0.0)
 
     def _priced(self, ba, tile: tiling.Tiles, target) -> pricing.SplitWalk | None:
         """A decode-sized or dense call's walk at `tile` as its launch walks it (`pricing.gmm_walk`), priced
