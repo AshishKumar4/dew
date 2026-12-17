@@ -94,9 +94,7 @@ def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     [4, 6) and [5, 7), at most two a source row, repack into two rows, each pair of disjoint documents one
     row whatever the source rows held, the least rows their overlap at one slot allows (row 17536's review:
     the source rows' bound on documents forced a third and fourth); rows each their one unit (no documents)
-    keep their rows whole, those still looping first in their order. A group of more documents than its
-    compacted rows' cap fits (`loop_stopping.PACKED_DOCUMENTS` a row, its two rows' 64 documents of one
-    slot each) runs every row."""
+    keep their rows whole, those still looping first in their order."""
     from dew.nn.backbones.loop_stopping import repacked
 
     length = 8
@@ -115,9 +113,36 @@ def test_a_stops_documents_repack_into_the_fewest_rows_their_slots_allow():
     rows = repacked(jnp.asarray(np.array([[False] * length, [True] * length] * 2)), None, 1, 1)
     assert int(rows.used) == 2
     np.testing.assert_array_equal(np.asarray(rows.source)[0, :2, 0], [1, 3])
-    single = jnp.broadcast_to(jnp.arange(64, dtype=jnp.int32), (2, 64))
-    crowded = repacked(jnp.ones((2, 64), bool), single, 64, 1)
-    assert int(crowded.used) == 2 and int(crowded.bucket) == 0
+
+
+@pytest.mark.parametrize("padded", [False, True], ids=["unpadded", "right-padded"])
+def test_a_compacted_rows_layout_bounds_the_runs_its_documents_lay_out(padded):
+    """A compacted pass's layout (`loop_stopping.repacked`, `Repack.fitted`): two rows of 32 documents of four
+    slots, the first 16 of one and the last 16 of the other still looping, repack end to end into one row of
+    32 runs (33 where the call pads its rows on the right, the last document's padding a run of its own),
+    laid out within a fused packed attention's 64 (`attention_kernels.FLASH_PACKED_SEGMENTS`); two rows of
+    40 documents of two slots, 80 runs, repack into one row laid out to its slots, or, FlashAttention named
+    (`generation.chosen`), which lays out no more than 64, run as they are (row 17536's review: a planner's
+    cap of 31 documents a row, a fused packed attention's bound, forced the 32 into two rows)."""
+    from dew.nn.attention_kernels import FLASH_PACKED_SEGMENTS
+    from dew.nn.backbones.loop_stopping import repacked
+    from dew.nn.kernels import generation
+
+    def plan(width: int, length: int, **named):
+        slots = jnp.arange(length)
+        heads = jnp.broadcast_to(slots // width * width, (2, length)).astype(jnp.int32)
+        looping = jnp.stack([slots < length // 2, slots >= length // 2])
+        trimmed = jnp.stack([slots >= 0, slots < length - 1]) if padded else None
+        with generation.chosen(**named):
+            return repacked(looping, heads, length // width, 1, trimmed)
+
+    fused = plan(4, 128)
+    assert int(fused.used) == 1 and int(fused.runs(None if not padded else jnp.stack(
+        [jnp.arange(128) >= 0, jnp.arange(128) < 127]))) == 32 + padded
+    assert fused.capacities[int(fused.fitted)] == FLASH_PACKED_SEGMENTS
+    wide = plan(2, 160)
+    assert int(wide.used) == 1 and wide.capacities[int(wide.fitted)] == 160
+    assert int(plan(2, 160, attention="flash").used) == 2
 
 
 def test_a_call_given_its_attentions_visibility_keeps_each_row_one_unit():
@@ -131,10 +156,10 @@ def test_a_call_given_its_attentions_visibility_keeps_each_row_one_unit():
 
     packed = coordinates(segments=jnp.asarray([[1] * DOCUMENT + [2] * DOCUMENT] * ROWS), max_segments=2)
     alone = AttentionMetadata(coordinates=packed)
-    assert call_units({"attention_metadata": alone})[1:] != (None, 1)
+    assert call_units({"attention_metadata": alone})[1:3] != (None, 1)
     shape = (ROWS, 2 * DOCUMENT, 2 * DOCUMENT)
     given = dataclasses.replace(alone, pairwise_mask=jnp.ones(shape, bool))
-    assert call_units({"attention_metadata": given})[1:] == (None, 1)
+    assert call_units({"attention_metadata": given})[1:3] == (None, 1)
 
 
 WIDE_ROWS, WIDE_DOCUMENT, PADDING = 32, 64, 8
@@ -148,15 +173,16 @@ def test_a_bf16_packed_stops_compacted_pass_attends_by_flashs_launch_as_its_whol
     32 rows of two documents of 64 tokens, unpadded or right-padded (`Coordinates.right_padded`, its valid
     tokens marked): every attention of the call running every pass over every row and of its compacted
     passes is Flash's launch, its packed sequences taking the call unrefused (`Route.refusal`) and launched
-    in its program (an `ffi_call` of Flash's), where a compacted pass marked its right-padded call's valid
-    tokens, which Flash's packed sequences cannot express, or bounded each compacted row by its group's
-    every document, 129, past the 64 its packed sequences hold (row 17536's review)."""
+    in its program (an `ffi_call` of Flash's), each compacted layout within the 64 its packed sequences hold
+    (`Repack.capacities`), where a compacted pass marked its right-padded call's valid tokens, which Flash's
+    packed sequences cannot express, or bounded each compacted row by its group's every document, 129
+    (row 17536's review)."""
     from jax.sharding import Mesh
 
     from dew.nn import programs
     from dew.nn.kernels import generation
 
-    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="row", exit_threshold=0.5)
+    loop = Loop(3, layers=(1, 3), step_norm=False, exit_gate=True, exit_by="token", exit_threshold=0.5)
     length = 2 * WIDE_DOCUMENT + (PADDING if padded else 0)
     looped = tiny(num_layers=4, dtype="bfloat16", loop=loop, max_seq_len=length)
     ids = jnp.zeros((WIDE_ROWS, length), jnp.int32)

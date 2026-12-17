@@ -826,7 +826,7 @@ def run_loop(model, x, *, train: bool, decode: bool, passes=None, driven: Driven
         raise ValueError("a gate on the block's output runs the coda once over its tokens' exiting states, "
                          "each exiting pass's publications its own: a coda reading the block's exits at the "
                          "coda (Loop.exit_at='coda')")
-    valid, heads, _ = units = call_units(inputs)
+    valid, heads, *_ = units = call_units(inputs)
     layers, gathered = model.num_layers, _block_reader(model, decode=decode)
     # The publications (`kv_store`) every part enters with: the layers before a block write theirs into it,
     # and a block's last pass leaves the store every part after it reads (`_passed`): a provider's lifetime
