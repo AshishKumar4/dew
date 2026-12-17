@@ -1469,20 +1469,21 @@ class CausalSelfAttention(nn.Module):
             cos, sin = self._rotary_angles(jnp.take_along_axis(key_places, at, axis=1), blocks, reach=reached)
             return rotate(blocks, cos, sin)
 
-        cached = INDEX_WINDOWS in held
-        if cached:
+        closed = None
+        if INDEX_WINDOWS in held:
             # The cache keeps the windows its keys' documents close, whatever this call sees or observes,
             # and however few its capacity holds: a server's prompt prefilled at its own width carries them
             # into the resident cache its rows decode in (`_indexed`).
             starts = self._starts_written(held, append)
-            windows, firsts = self._windows_closed(held, keys, append.positions, starts, turn)
+            closed = (starts, *self._windows_closed(held, keys, append.positions, starts, turn))
         if all_visible and not traced:
             if self.is_initializing():
                 self.indexer.pooled(keys[:, :1])
             return masking
 
         query = rotate(query, cos, sin)
-        if cached and gathers and S == 1 and masking.mask is masking.cursor:
+        if closed is not None and gathers and S == 1 and masking.mask is masking.cursor:
+            starts, windows, firsts = closed
             # A call observing or replacing the indexer's norm scores its own windows, from their raw keys
             # (`traced_windows`); every other step the cache's (`cached_windows`).
             if traced:

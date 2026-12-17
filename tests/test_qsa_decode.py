@@ -155,18 +155,19 @@ def test_a_qsa_pass_past_its_longrope_switch_turns_its_windows_at_its_rows_reach
 def test_a_server_of_qsa_layers_admits_narrow_prefills_into_its_rows_and_draws_as_a_full_forward(label):
     """A server of four rows over a QSA decoder, its prompts prefilled in a forward of their own (QSA takes no
     mixed step) narrower than its rows, its rows' windows kept in its cache as their prompts and draws close
-    them; or its prompts within a budget of 16 keys, prefilled over a cache at their own width whose queries
-    see all its windows, which carries the windows they close into the resident cache of 64 slots their rows
-    draw past the budget in (`_indexed`, where the narrow cache kept no windows and its rows' merge
-    refused): every request draws what it draws alone, its likelihoods on par with a full forward (check 1,
-    `assert_served_as_exact`)."""
+    them; or its prompts within a budget of 64 keys (16 windows of four), prefilled over a cache at their
+    bucket's width of 64 whose queries see all its windows, which carries the windows they close into the
+    resident cache of 128 slots their rows draw past the budget in (`_indexed`, where the narrow cache kept
+    no windows and its rows' merge refused): every request draws what it draws alone, its likelihoods on par
+    with a full forward (check 1, `assert_served_as_exact`)."""
     within = "within" in label
-    fields = {**QSA_FIELDS, "indexer_budget": 16} if within else QSA_FIELDS
-    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=64)
+    fields = ({**QSA_FIELDS, "indexer_budget": 64, "indexer_compress_ratio": 4} if within else QSA_FIELDS)
+    capacity = 128 if within else 64
+    model = decoder(mixer=mixers.build("qsa_attention", **fields), max_seq_len=capacity)
     task = TextGeneration(model, initialized(model))
-    requests = (Served(12), Served(9)) if within else (Served(7), Served(5), Served(9))
-    assert_served_as_exact(task, requests, label, serving={"slots": 4, "capacity": 64},
-                           seeds=(SEEDS[label],) * 2, budget=12 if within else 8)
+    requests = (Served(40), Served(33)) if within else (Served(7), Served(5), Served(9))
+    assert_served_as_exact(task, requests, label, serving={"slots": 4, "capacity": capacity},
+                           seeds=(SEEDS[label],) * 2, budget=30 if within else 8)
 
 
 def test_a_qsa_decode_step_reads_no_product_and_runs_no_scan_over_its_caches_capacity():
