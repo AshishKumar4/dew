@@ -10,7 +10,7 @@ import functools
 import itertools
 import math
 from collections.abc import Callable
-from typing import Any, Literal, overload
+from typing import Any, Literal, NamedTuple, overload
 
 import jax
 import jax.numpy as jnp
@@ -453,32 +453,39 @@ def pointwise(operands: tuple, transform: Callable, *, name: str, parts: tuple[P
     return _masked(entry, inputs, out_type, grid=grid, name=name, warps=threads, interpret=interpret)
 
 
-@dataclasses.dataclass(frozen=True)
-class _Span:
-    """A program's `columns` columns of a row from `start`, as either launch reads them: a warpgroup's whole
-    tile (`direct`, in `scan.blocked`'s layout), or a masked launch's, its columns past the row's `width`
-    read as zeros and written none (`_masked`)."""
+class _Span(NamedTuple):
+    """A program's `columns` columns of a row, as either launch reads and writes them: a warpgroup's whole
+    tile (`direct`, in `scan.blocked`'s layout), or a masked launch's, its columns past the row's width read
+    as zeros and written none (`_masked`); its place and its predicate made once (`of`)."""
 
     direct: bool
-    start: Any
+    place: Any
+    """The columns: a slice where `direct`, else their indices."""
+    mask: Any
+    """Which of `place` lie within the row's width; None where `direct`."""
     columns: int
-    width: int
 
-    def load(self, ref, row) -> jax.Array:
-        """The span of `ref`'s row `row`."""
+    @classmethod
+    def of(cls, direct: bool, start, columns: int, width: int) -> "_Span":
+        """The `columns` columns of a `width`-wide row from `start`."""
+        if direct:
+            return cls(True, pl.ds(start, columns), None, columns)
+        at = start + jnp.arange(columns)
+        return cls(False, at, at < width, columns)
+
+    def load(self, ref, row=None) -> jax.Array:
+        """The span of `ref`'s row `row`, or of `ref` itself where None (a vector a row reads whole)."""
+        source = ref.at[self.place] if row is None else ref.at[row, self.place]
         if self.direct:
-            return gpu.load(ref.at[row, pl.ds(self.start, self.columns)], layout=scan.blocked(self.columns),
-                            optimized=False)
-        at = self.start + jnp.arange(self.columns)
-        return triton.load(ref.at[row, at], mask=at < self.width, other=0)
+            return gpu.load(source, layout=scan.blocked(self.columns), optimized=False)
+        return triton.load(source, mask=self.mask, other=0)
 
     def store(self, ref, row, value: jax.Array) -> None:
-        """`value` written as the span of `ref`'s row `row`."""
+        """`value` written as the span of `ref`'s row `row`, in `ref`'s dtype."""
         if self.direct:
-            gpu.store(ref.at[row, pl.ds(self.start, self.columns)], value, optimized=False)
+            gpu.store(ref.at[row, self.place], value.astype(ref.dtype), optimized=False)
         else:
-            at = self.start + jnp.arange(self.columns)
-            triton.store(ref.at[row, at], value, mask=at < self.width)
+            triton.store(ref.at[row, self.place], value.astype(ref.dtype), mask=self.mask)
 
 
 def _program(direct: bool, axis: int):
@@ -530,7 +537,7 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
         *inputs, out = refs
         scale, first = (inputs[0] if scaled else None), (inputs[-1] if started else None)
         t = _program(direct, 0)
-        span = _Span(direct, _program(direct, 1) * tile, tile, width)
+        span = _Span.of(direct, _program(direct, 1) * tile, tile, width)
 
         def term(k: int) -> jax.Array:
             value = span.load(source, table_ref[t, k]).astype(wide)
@@ -541,7 +548,7 @@ def gather_sum(rows: jax.Array, table: jax.Array, weights: jax.Array | None = No
         total = term(0) if first is None else span.load(first, t).astype(wide) + term(0)
         for k in range(1, routes):
             total = total + term(k)
-        span.store(out, t, total.astype(out.dtype))
+        span.store(out, t, total)
 
     grid = (tokens, pl.cdiv(width, tile))
     if direct:
@@ -584,13 +591,13 @@ def gather_dot(rows: jax.Array, table: jax.Array, against: jax.Array, *, dtype, 
         indices = [table_ref[t, k] for k in range(routes)]
 
         def walked(c, sums):
-            span = _Span(direct, c * tile, tile, width)
+            span = _Span.of(direct, c * tile, tile, width)
             row = span.load(against_ref, t).astype(wide)
             return tuple(total + jnp.sum(span.load(source, index).astype(wide) * row)
                          for total, index in zip(sums, indices, strict=True))
 
         started = tuple(jnp.zeros((), wide) for _ in range(routes))
-        sums = walked(0, started) if tiles == 1 else lax.fori_loop(0, tiles, walked, started)
+        sums = walked(0, started) if direct and tiles == 1 else lax.fori_loop(0, tiles, walked, started)
         for k, total in enumerate(sums):
             out[t, k] = total.astype(out.dtype)
 
@@ -907,21 +914,9 @@ class _Reduction:
     along: int = 0
     parts: int = 1
 
-    def load(self, ref, row, start):
-        if self.direct:
-            span = pl.ds(start, self.columns)
-            source = ref.at[span] if row is None else ref.at[row, span]
-            return gpu.load(source, layout=scan.blocked(self.columns), optimized=False)
-        cols = start + jnp.arange(self.columns)
-        source = ref.at[cols] if row is None else ref.at[row, cols]
-        return triton.load(source, mask=cols < self.width, other=0)
-
-    def write(self, ref, row, start, value):
-        if self.direct:
-            gpu.store(ref.at[row, pl.ds(start, self.columns)], value.astype(ref.dtype), optimized=False)
-        else:
-            cols = start + jnp.arange(self.columns)
-            triton.store(ref.at[row, cols], value.astype(ref.dtype), mask=cols < self.width)
+    def span(self, start) -> _Span:
+        """The tile of a row's columns from `start` (`_Span`)."""
+        return _Span.of(self.direct, start, self.columns, self.width)
 
     def summed(self, values, mask):
         """A tile's summands summed along each of its rows in fp32, its masked columns none."""
@@ -932,15 +927,15 @@ class _Reduction:
     def tile(self, sources, scale, saved, row, residue, c, stages=None, staging: bool = False,
              held_from: jax.Array | int = 0):
         start = c * self.columns
+        span = self.span(start)
         if self.direct:
             # Keep the hook's [1, columns] tile at both boundaries. Reshaping each blocked
             # input to add a row exhausted Mosaic's layout search on a norm's reverse.
-            at, mask = (pl.ds(row, 1), pl.ds(start, self.columns)), None
+            at, mask = (pl.ds(row, 1), span.place), None
             statistic = None if saved is None else saved[row][None]
         else:
-            cols = start + jnp.arange(self.columns)
-            at = row[:, None], cols[None, :]
-            mask = (at[0] < self.size) & (at[1] < self.width)
+            at = row[:, None], span.place[None, :]
+            mask = (at[0] < self.size) & span.mask[None, :]
             statistic = None if saved is None else triton.load(saved.at[row], mask=row < self.size, other=1)
 
         def loaded(ref, place, stage, column: int | jax.Array):
@@ -995,7 +990,7 @@ class _Reduction:
         weights = None
         if scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
-            weights = self.load(scale, weight_row, start).astype(jnp.float32)
+            weights = span.load(scale, weight_row).astype(jnp.float32)
         values, carry = self.terms(*map(read, sources, held_stages, self.spread), weight=weights,
                                    statistic=statistic, mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
@@ -1062,9 +1057,9 @@ class _Reduction:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
                         return held + (contribution[0] if self.direct else contribution), sums
-                    earlier = self.load(extra, index, start)
+                    span = self.span(start)
                     update = contribution[0] if self.direct else contribution.sum(axis=0)
-                    self.write(extra, index, start, earlier + update)
+                    span.store(extra, index, span.load(extra, index) + update)
                 return held, sums
 
             started = (accumulated, tuple(jnp.zeros((self.height,), jnp.float32) for _ in alongs))
@@ -1078,7 +1073,7 @@ class _Reduction:
 
         if partial and steps > 1:
             def clear(c, _):
-                self.write(extra, index, c * self.columns, jnp.zeros((self.columns,), jnp.float32))
+                self.span(c * self.columns).store(extra, index, jnp.zeros((self.columns,), jnp.float32))
             lax.fori_loop(0, steps, clear, None)
         initial = None
         if partial and steps == 1:
@@ -1088,4 +1083,4 @@ class _Reduction:
                        if self.direct else jnp.zeros((self.height, self.columns), jnp.float32))
         values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
         if initial is not None:
-            self.write(extra, index, 0, values if self.direct else values.sum(axis=0))
+            self.span(0).store(extra, index, values if self.direct else values.sum(axis=0))
