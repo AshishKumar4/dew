@@ -5,6 +5,7 @@ loads of them (`ScaleLoads`, `loads_of`) and its scaling of each window (`persis
 
 import dataclasses
 import functools
+import math
 from collections.abc import Callable
 
 import jax
@@ -67,18 +68,20 @@ class ScaleLoads:
 
 def loads_of(tiles: Tiles, family: mosaic.Family, steps: int, target) -> ScaleLoads:
     """A windowed launch's scale loads (`ScaleLoads`) at `tiles` over `steps` windows on `target`: the fewest
-    windows a load whose copy (a consumer's rows' and its tile's columns' fp32 scales a window, at the
-    target's measured fixed seconds and seconds a byte, `copy_latency`) lands within the products of as many
-    windows (`pricing.step_seconds`, FP8's), which the load before it holds, so the epilogue never waits on a
-    load issued at its previous load's first window; every window in one load where a window's products take
-    no longer than its own scales' copy, none of a load's latency covered by more of them; a window a load
-    where the target measures no copy. No more windows than `steps`; its buffers are counted as the launch's
-    shared memory beside its rings (`allocations.gmm_allocations`), the ring the plan leaves its depth."""
+    windows a load (the least shared memory) whose copy lands within the products of as many windows
+    (`pricing.step_seconds`, FP8's), which the load before it holds, so the epilogue never waits on a load it
+    issued at its previous load's first window: issued once its threads meet (`mosaic.synced`, the target's
+    `barrier_seconds`), at the target's measured fixed seconds and seconds a byte (`copy_latency`), a
+    consumer's rows' and its tile's columns' fp32 scales a window. Every window in one load where a window's
+    products take no longer than its own scales' copy, none of a load's latency covered by more of them.
+    Its buffers are counted as the launch's shared memory beside its rings (`allocations.gmm_allocations`),
+    the ring the plan leaves its depth."""
     fixed, per_byte = target.copy_latency or (0.0, 0.0)
-    window = step_seconds(tiles, target, (1, 1), issued=jnp.float8_e4m3fn)
-    slack = (window or 0.0) - 4 * (tiles.share + tile_columns(tiles, family)) * per_byte
-    covering = 1 if not fixed else steps if slack <= 0 else -(-fixed // slack)
-    return ScaleLoads(steps, max(1, min(steps, int(covering))))
+    issued = fixed + (target.barrier_seconds or 0.0)
+    window = step_seconds(tiles, target, (1, 1), issued=jnp.float8_e4m3fn) or 0.0
+    slack = window - 4 * (tiles.share + tile_columns(tiles, family)) * per_byte
+    covering = 1 if not issued else steps if slack <= 0 else math.ceil(issued / slack)
+    return ScaleLoads(steps, max(1, min(steps, covering)))
 
 
 def window_buffers(family: mosaic.Family, tiles: Tiles, columns: int, loads: ScaleLoads) -> list:
