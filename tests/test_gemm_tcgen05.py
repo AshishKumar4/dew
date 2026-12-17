@@ -317,14 +317,16 @@ def test_an_mxfp8_kernel_gradient_derives_its_scale_rings_a_span_of_its_walks_st
 
 
 @pytest.mark.parametrize("generation_name", ["sm100", "sm103"])
-def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name):
+@pytest.mark.parametrize("rows", [12288, 256])
+def test_a_dense_blockwise_projections_kernel_gradient_spans_its_stated_steps(generation_name, rows):
     """Row 17306: the 4B's up projection in the blockwise FP8 recipe (`projections.blockwise_fp8_projection`,
     one group of every row: its rows 128 times its blocks), differentiated on a Blackwell: its kernel
     gradient (`gemm.block_scaled_gradient`, Blackwell's MX form) is a dense call to the planner and the
-    launch alike (`dense`), its scale rings a whole divisor of its 96 stated steps a slot."""
+    launch alike (`dense`), its scale rings a whole divisor of its 96 stated steps a slot; at 256 rows, its
+    two stated steps one box (row 16429 review: its one walk stated, no ragged tail priced past it)."""
     from dew.nn.kernels import grouped_quantized, projections
 
-    rows, depth, width = 12288, 2560, 9216
+    depth, width = 2560, 9216
 
     def loss(x, w):
         out = projections.blockwise_fp8_projection(x, w, jnp.asarray([rows // 128], jnp.int32),

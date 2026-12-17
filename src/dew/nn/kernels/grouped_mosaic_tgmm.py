@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, ClassVar
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from . import generation
 from .grouped_launch import INTERPRETED, _gradient_sides, walked_rows
 from .grouped_mosaic import (
     Extents,
+    SpanWalks,
     _beside_widths,
     _Mosaic,
     _multiprocessors,
@@ -105,10 +107,21 @@ class MosaicTgmm(_Mosaic):
 
         return mosaic_tgmm.walked_family(tile, self._operand_dtype(ba), target)
 
-    def _span_walks(self, ba) -> int:
-        # A tile's walks: each group's rows its own, at any span (a step a slot's copies its steps' too); a
-        # dense call's one.
-        return 1 if ba.arguments.get('dense') else ba.arguments['sizes'].shape[0]
+    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
+        # A tile's walks: a dense call's one of its stated steps; a grouped call's each group's rows its own
+        # whole steps from its first, stated where its sizes are constants of the call, else their total the
+        # rows' steps (`walked_rows`), each walk's length set as it runs.
+        from .templates.gemm import row_tiles
+
+        if ba.arguments.get('dense'):
+            return SpanWalks((steps,), steps, 1)
+        ran, tile = self._ran(ba, tile, target)
+        sizes = ran.arguments['sizes']
+        if row_tiles.static(sizes):
+            stated = tuple(-(-int(size) // tile.block_k) for size in np.asarray(sizes))
+            return SpanWalks(stated, sum(stated), len(stated))
+        rows = walked_rows(ran.arguments['tokens'], ran.arguments.get('gather'), gradient=True)
+        return SpanWalks(None, -(-rows // tile.block_k), sizes.shape[0])
 
     def _spanned_steps(self, ba, tile: tiling.Tiles, target) -> int | None:
         # A dense call's walk's steps, which its kernel states (`_steps`, a spanned tile balancing no tail:

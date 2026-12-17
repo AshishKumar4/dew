@@ -9,7 +9,7 @@ import dataclasses
 import functools
 import math
 from collections.abc import Callable
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -173,6 +173,16 @@ Extents = dict[str | tuple[str, int], int]
 beside others' (`('width', part)`), or each chained product's own depth (`('depth', part)`)."""
 
 _PaddedArgument = tuple[str, "jax.Array | jax.ShapeDtypeStruct | tuple", "dict | tuple"]
+
+
+class SpanWalks(NamedTuple):
+    """A tile's walks as its block-scale copies' price reads them (`_Mosaic._span_seconds`): each walk's
+    steps where the call states them (a product's one walk, a dense or statically sized kernel gradient's),
+    else None, their `total` steps over `count` walks whose lengths its rows set as it runs."""
+
+    stated: tuple[int, ...] | None
+    total: int
+    count: int
 """An argument `_Mosaic._aligned` pads: its name, its value (or tuple of them) and its dims (`_grown`'s)."""
 
 class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
@@ -669,7 +679,8 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
         steps = self._spanned_steps(ba, tile, target)
         if steps is None or target.copy_latency is None or self._balancing(ba, tile, target) is not None:
             return tile
-        best, least = tile, self._span_seconds(ba, tile, steps, target)
+        walks = self._span_walks(ba, tile, steps, target)
+        best, least = tile, self._span_seconds(ba, tile, walks, target)
         for span in (span for span in self._scale_spans(ba, steps) if span > 1):
             spanned = dataclasses.replace(tile, scale_span=span)
             if not self._admits(ba, spanned, target):  # its span the launch's (`_span_refuses`) among them
@@ -678,7 +689,7 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             planned = resources.plan([self.launch_of(ba, spanned, target)], family, target,
                                      programs=spanned.programs)
             if (planned is not None and planned[0].stages >= tile.stages
-                    and (seconds := self._span_seconds(ba, spanned, steps, target)) < least):
+                    and (seconds := self._span_seconds(ba, spanned, walks, target)) < least):
                 best, least = spanned, seconds
         return best
 
@@ -1308,11 +1319,12 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
 
         return pricing.family_of(tile, self._operand_dtype(ba), target)
 
-    def _span_walks(self, ba) -> int:
-        """The walks a tile of its launch takes, each its own slots at a span: one (a kernel gradient's its
-        groups', `MosaicTgmm`), the same at every span its price compares."""
-        del ba
-        return 1
+    def _span_walks(self, ba, tile: tiling.Tiles, steps: int, target) -> SpanWalks:
+        """The walks a tile of its launch takes (`SpanWalks`), the same at every span its price compares: a
+        product's one of its `steps` (`_spanned_steps`), stated (a kernel gradient's its groups',
+        `MosaicTgmm`)."""
+        del ba, tile, target
+        return SpanWalks((steps,), steps, 1)
 
     def _span_refuses(self, ba, config: tiling.Tiles, target) -> bool:
         """Whether its launch refuses `config`'s scale span (`mosaic_gpu.span_refusal`, its launch's rule): a
@@ -1324,29 +1336,33 @@ class _Mosaic(tiling.TilesTemplate, _GroupedLaunch[tiling.Tiles]):
             config, self._spanned_steps(ba, config, target), scaled=self.BLOCK_SCALED,
             ragged=ragged) is not None
 
-    def _span_seconds(self, ba, tile: tiling.Tiles, steps: int, target) -> float:
-        """The seconds `tile`'s block-scale copies take over a tile's walks of `steps` steps each at its scale
-        span, each copy at the target's measured fixed seconds and seconds a byte (`copy_latency`): each
-        stream a copy a slot of its span (`mosaic.Family.scale_spans`; a stream of several tiles of rows a
-        step a slot, `Tcgen05Rings.spanned`), its box that many steps of its scale tiles; a ragged launch's
-        walks (`_span_walks`) each its own slots, the last a whole box past its walk's steps, priced at its
-        most: a copy and `span - 1` steps' scales more a walk (row 16429 review: eight walks of 57 and seven
-        of one step at a span of eight copy 15 boxes for 64 steps, and read 120 steps' scales)."""
+    def _span_seconds(self, ba, tile: tiling.Tiles, walks: SpanWalks, target) -> float:
+        """The seconds `tile`'s block-scale copies take over a tile's `walks` at its scale span, each copy at
+        the target's measured fixed seconds and seconds a byte (`copy_latency`): each stream a copy a slot of
+        its span (`mosaic.Family.scale_spans`; a stream of several tiles of rows a step a slot,
+        `Tcgen05Rings.spanned`), its box that many steps of its scale tiles, each walk its own slots, its
+        last box read whole. A stated walk of `s` steps copies `ceil(s / span)` boxes (a dense gradient's
+        two steps one box at a span of two, row 16429 review); walks of unstated lengths are priced at
+        their most over their total steps: a copy and `span - 1` steps' scales more a walk (eight walks of 57
+        and seven of one step at a span of eight copy 15 boxes for 64 steps, and read 120 steps' scales)."""
         from .templates import mosaic_sm100
         from .templates.gemm import pricing
         from .templates.product import block_format
 
         family = self._span_family(ba, tile, target)
-        walks, (fixed, per_byte) = self._span_walks(ba), target.copy_latency
+        (stated, total, count), (fixed, per_byte) = walks, target.copy_latency
         _, per = block_format(self._operand_dtype(ba))
         # A step's scale bytes a tile of rows: its scale tiles, a byte a scale (E8M0's, E4M3's).
         step = tile.block_k // per // mosaic_sm100.SCALES_A_ROW * math.prod(mosaic_sm100.SCALE_TILE)
-        total, ragged = steps * walks, family.scale_spans.ragged
         seconds = 0.0
         for span, extent in zip((family.scale_spans.a_scales, family.scale_spans.b_scales),
                                 (tile.block_m, pricing.tile_columns(tile, family)), strict=True):
-            copies, read = ((-(-total // span) + walks, total + walks * (span - 1)) if ragged and span > 1
-                            else (-(-total // span), total))
+            if stated is not None:
+                copies = sum(-(-each // span) for each in stated)
+                read = copies * span
+            else:
+                copies, read = ((-(-total // span) + count, total + count * (span - 1)) if span > 1
+                                else (total, total))
             seconds += copies * fixed + read * extent // mosaic_sm100.SCALE_ROWS * step * per_byte
         return seconds
 
