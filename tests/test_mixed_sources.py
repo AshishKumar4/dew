@@ -1,6 +1,6 @@
-"""A depth read's sources scored and mixed in one pass over them (dew.nn.kernels.mixed_sources): interpreted
-on Mosaic GPU's warpgroups against the read's float64 truth, forward and reverse, and compiled for the
-Blackwell GPUs a looped model's reads run on."""
+"""A depth read's sources scored and weighed in one pass over them (dew.nn.kernels.mixed_sources): interpreted
+on Mosaic GPU's warpgroups against the read's float64 truth, forward and reverse, on one device and on a mesh,
+and compiled for the Blackwell GPUs a looped model's reads run on."""
 
 import contextlib
 import functools
@@ -19,48 +19,42 @@ from dew.nn.kernels.templates import assembled, compiling, refusals
 
 pytestmark = [pytest.mark.kernel, COMPILES_ON_CPU]
 
-SOURCES, ROWS_R, WIDTH = 3, 2, 256
-"""A read's sources, its table rows and its width: two column tiles of a warpgroup's 128 threads."""
+WIDTH = 256
+"""A read's width: two column tiles of a warpgroup's 128 threads."""
 
 
-def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, stacked: bool = False, known: bool = True,
-              valid: bool = False, shared: bool = False, dtype=np.float32):
-    """A read's operands of `kind`, drawn so every share is far from its neighbours' rounding: sources over
-    `lead` rows, row weights a batch row's (`[B, 1, 1, r]`, or every row's `[r]` where `shared`), its
-    queries, starts, bias, identity table and valid sources."""
-    rng = np.random.default_rng(len(kind))
-    values = rng.normal(size=(*lead, SOURCES, width)).astype(dtype)
-    sources = values if stacked else tuple(values[..., s, :] for s in range(SOURCES))
-    at = rng.uniform(size=(ROWS_R,) if shared else (lead[0], 1, 1, ROWS_R)).astype(dtype)
-    operands = {"queries": rng.normal(size=(ROWS_R, width)).astype(dtype) * 0.1,
-                "known": rng.normal(size=(ROWS_R, SOURCES)).astype(dtype) if known else None,
-                "valid": np.array([1.0, 0.0, 1.0], dtype) if valid else None}
-    if kind in ("anchored", "mixture"):
-        operands["starts"] = np.array([0.25, 0.5, 0.25], dtype)
-    if kind == "anchored":
-        operands["bias"] = rng.normal(size=(ROWS_R, SOURCES, width)).astype(dtype) * 0.1
-    if kind == "rectified":
-        operands["bias"] = rng.normal(size=(SOURCES, width)).astype(dtype) * 0.1
-    return sources, at, operands
+def _operands(kind: str, lead=(2, 4, 2), width: int = WIDTH, *, sources: int = 3, rows: int = 2,
+              known: bool = True, valid: bool = False, shared: bool = False, dtype=np.float32):
+    """A read's operands of `kind`, drawn so every share is far from its neighbours' rounding: `sources`
+    sources over `lead` rows, row weights a batch row's (`[B, 1, ..., rows]`, or every row's `[rows]` where
+    `shared`), its queries, starts, bias, identity table and valid sources (the second unread)."""
+    rng = np.random.default_rng(len(kind) + sources)
+    values = tuple(rng.normal(size=(*lead, width)).astype(dtype) for _ in range(sources))
+    at = rng.uniform(size=(rows,) if shared else (lead[0], *(1,) * (len(lead) - 1), rows)).astype(dtype)
+    operands = {"queries": rng.normal(size=(rows, width)).astype(dtype) * 0.1,
+                "starts": rng.uniform(size=(sources,)).astype(dtype),
+                "known": rng.normal(size=(rows, sources)).astype(dtype) if known else None,
+                "valid": (np.arange(sources) != 1).astype(dtype) if valid else None,
+                "bias": (rng.normal(size=(rows, sources, width)).astype(dtype) * 0.1 if kind == "anchored"
+                         else None)}
+    return values, at, operands
 
 
-def _read(kind, sources, at, operands, *, stream: bool, normalize: bool, interpret):
+def _read(kind, at, operands, *, stream: bool, interpret, axes=None):
     def read(sources, queries, starts, bias, known):
         given = dict(operands, queries=queries, starts=starts, bias=bias, known=known)
-        return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True,
-                                           normalize_values=normalize, stream=stream, interpret=interpret,
-                                           **given)
+        return mixed_sources.mixed_sources(sources, at, kind=kind, norm_eps=1e-6, scaled=True, stream=stream,
+                                           interpret=interpret, axes=axes, **given)
     return read
 
 
-def _pulled(kind, sources, at, operands, *, stream, normalize, interpret, weighed: bool = False):
+def _pulled(kind, sources, at, operands, *, stream, interpret, weighed: bool = False):
     """The read's outputs and every differentiable operand's cotangent at fixed output cotangents (its row
     weights' too where `weighed`)."""
     def read(at, *args):
-        return _read(kind, args[0], at, operands, stream=stream, normalize=normalize,
-                     interpret=interpret)(*args)
+        return _read(kind, at, operands, stream=stream, interpret=interpret)(*args)
 
-    args = (sources, operands["queries"], operands.get("starts"), operands.get("bias"), operands["known"])
+    args = (sources, operands["queries"], operands["starts"], operands["bias"], operands["known"])
     if weighed:
         out, pullback = jax.vjp(read, at, *args)
     else:
@@ -72,32 +66,35 @@ def _pulled(kind, sources, at, operands, *, stream, normalize, interpret, weighe
     return out, pullback(bars)
 
 
-def _held_to_truth(kind, *, stream=False, normalize=False, valid=False, stacked=False, weighed=False,
-                   lead=(2, 4, 2), width=WIDTH, shared=False, mesh=None):
-    """The read interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its sources' and row weights'
-    batch rows split over its data axis, every table whole), its outputs and cotangents held to its float64
-    truth (XLA's arithmetic on float64 operands) within a float32 sum's rounding, a row at a time."""
+def _held_to_truth(kind, *, stream=False, valid=False, weighed=False, lead=(2, 4, 2), width=WIDTH, sources=3,
+                   rows=2, shared=False, mesh=None, split=None):
+    """The read interpreted on Mosaic GPU's warpgroups (on `mesh` where given, its sources split along their
+    dimension `split` and its row weights along their batch rows, every table whole), its outputs and
+    cotangents held to its float64 truth (XLA's arithmetic on float64 operands) within a float32 sum's
+    rounding, a row at a time."""
     from jax.sharding import NamedSharding, PartitionSpec
 
-    sources, at, operands = _operands(kind, lead, width, stacked=stacked, valid=valid, shared=shared)
-    settings = {"stream": stream, "normalize": normalize, "weighed": weighed}
+    values, at, operands = _operands(kind, lead, width, sources=sources, rows=rows, valid=valid,
+                                     shared=shared)
+    settings = {"stream": stream, "weighed": weighed}
 
-    def placed(x, *, split: bool):
+    def placed(x, dimension: int | None):
         if mesh is None:
             return jnp.asarray(x)
-        return jax.device_put(x, NamedSharding(mesh, PartitionSpec("data" if split else None)))
+        return jax.device_put(x, NamedSharding(mesh, PartitionSpec(*(
+            "data" if axis == dimension else None for axis in range(np.ndim(x))))))
 
     with generation.assumed("sm90", interpreted=True), (
             contextlib.nullcontext() if mesh is None else jax.set_mesh(mesh)):
-        got = _pulled(kind, jax.tree.map(lambda x: placed(x, split=True), sources),
-                      placed(at, split=not shared),
-                      jax.tree.map(lambda x: None if x is None else placed(x, split=False), operands),
+        got = _pulled(kind, tuple(placed(value, split) for value in values),
+                      placed(at, None if shared else 0),
+                      {name: None if x is None else placed(x, None) for name, x in operands.items()},
                       interpret=True, **settings)
     with jax.enable_x64(new_val=True):
         wide = functools.partial(np.asarray, dtype=np.float64)
-        truth = _pulled(kind, jax.tree.map(wide, sources), wide(at),
-                        jax.tree.map(lambda x: None if x is None else wide(x), operands), interpret=None,
-                        **settings)
+        truth = _pulled(kind, tuple(map(wide, values)), wide(at),
+                        {name: None if x is None else wide(x) for name, x in operands.items()},
+                        interpret=None, **settings)
     for g, t in zip(jax.tree.leaves(got), jax.tree.leaves(truth), strict=True):
         g, t = np.asarray(g, np.float64), np.asarray(t)
         rows_of = (lambda x: x.reshape(-1, x.shape[-1])) if t.ndim > 1 else (lambda x: x.reshape(-1, 1))
@@ -108,38 +105,40 @@ READS = {
     "anchored, its stream": {"kind": "anchored", "stream": True},
     "anchored, a source unread": {"kind": "anchored", "valid": True},
     "mixture, its stream": {"kind": "mixture", "stream": True},
-    "softmax, normalized stacked sources": {"kind": "softmax", "normalize": True, "stacked": True},
-    "softmax, stacked sources": {"kind": "softmax", "stacked": True},
-    "rectified, normalized stacked sources": {"kind": "rectified", "normalize": True, "stacked": True},
-    "rectified, a source unread": {"kind": "rectified", "valid": True},
     # A width no column tile divides takes the masked launch, its block of rows past the seven padded.
-    "softmax, seven rows of a width of no whole tile": {"kind": "softmax", "lead": (7,), "width": 96,
-                                                         "shared": True},
+    "anchored, seven rows of a width of no whole tile": {"kind": "anchored", "lead": (7,), "width": 96,
+                                                          "shared": True},
     # More rows than the warpgroups' programs, a prime count: the first programs walk one row more.
     "mixture, a prime count of rows past its programs": {"kind": "mixture", "lead": (1031,), "shared": True},
+    # A core read's seventeen sources of sixteen table rows: its walks take its sources a group at a time.
+    "anchored, seventeen sources of sixteen table rows": {"kind": "anchored", "stream": True, "sources": 17,
+                                                           "rows": 16, "lead": (2, 4)},
 }
 
 
 @pytest.mark.parametrize("case", list(READS))
 def test_a_mixed_reads_forward_and_reverse_hold_to_its_float64_truth(case):
-    """A read of three sources over a width of two column tiles (or a width of no whole one), its row
-    weights a batch row's or every row's, interpreted on Mosaic GPU's warpgroups (or the masked launch): its
-    mixture (and the stream its starts weigh), each source's cotangent and the queries', starts', bias's and
-    identity table's within a float32 sum's rounding of the read's float64 truth (XLA's arithmetic on
-    float64 operands); a source it does not read no term of any (`valid`)."""
+    """A read of its sources over a width of two column tiles (or a width of no whole one), its row weights a
+    batch row's or every row's, interpreted on Mosaic GPU's warpgroups (or the masked launch): its departure
+    (and the stream its starts weigh), each source's cotangent and the queries', starts', bias's and identity
+    table's within a float32 sum's rounding of the read's float64 truth (XLA's arithmetic on float64
+    operands); a source it does not read no term of any (`valid`); its sources a group at a time where a
+    walk's tiles exceed a thread's registers (`_groups`)."""
     _held_to_truth(**READS[case])
 
 
 @pytest.mark.mesh(devices=2)
-def test_a_mixed_read_whose_rows_a_mesh_splits_holds_to_its_float64_truth_on_each_shard():
+@pytest.mark.parametrize("split", [0, 2], ids=["its batch rows split", "its features split"])
+def test_a_mixed_read_on_a_split_mesh_holds_to_its_float64_truth_on_each_shards_whole_rows(split):
     """An anchored read with its stream and a source unread on two devices whose Explicit data axis splits
-    its batch rows, the sources' and the row weights': each shard's walks read its own rows (`manual_map`),
-    the tables whole on each, and its outputs and every cotangent, the tables' summed over the shards, within
-    a float32 sum's rounding of the read's float64 truth."""
+    its sources' batch rows, or their features (moved onto the rows, `norm_swiglu.whole_rows`), its row
+    weights' batch rows: each shard's walks read whole rows of its own (`manual_map`), the tables whole on
+    each, and its outputs (placed back as the sources were) and every cotangent, the tables' summed over the
+    shards, within a float32 sum's rounding of the read's float64 truth."""
     from jax.sharding import AxisType, Mesh
 
     mesh = Mesh(np.asarray(jax.devices()[:2]), ("data",), axis_types=(AxisType.Explicit,))
-    _held_to_truth("anchored", stream=True, valid=True, mesh=mesh)
+    _held_to_truth("anchored", stream=True, valid=True, lead=(2, 4), mesh=mesh, split=split)
 
 
 def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
@@ -147,38 +146,6 @@ def test_a_mixed_reads_row_weights_take_their_cotangent_from_its_meaning():
     cotangent from its meaning's reverse, the row weights' among them, within a float32 sum's rounding of
     the read's float64 truth: bound to it, not refused, nor zero."""
     _held_to_truth("anchored", stream=True, weighed=True)
-
-
-@pytest.mark.parametrize("chip", ["sm100", "sm103"])
-def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_once_a_pass(chip):
-    """A looped model's anchored read at its widths (six sources of 2048, eight table rows, a batch row's
-    weights, four streams a token), its forward and reverse compiled for a compile-only B200 and B300: four
-    launches, the forward's sums and mixture and the reverse's, each source an operand of each once, none
-    spilling a register."""
-    lead, n, r, width = (2, 64, 4), 6, 8, 2048
-    sources = tuple(jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16) for _ in range(n))
-    at = jax.ShapeDtypeStruct((lead[0], 1, 1, r), jnp.float32)
-    tables = (jax.ShapeDtypeStruct((r, width), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
-              jax.ShapeDtypeStruct((r, n, width), jnp.float32), jax.ShapeDtypeStruct((r, n), jnp.float32))
-
-    with generation.assumed(chip), refusals.scope():
-        def lower():
-            return lowered_for(_anchored_step, (sources, at, *tables), chip)
-
-        lowered = lower()
-        calls = sorted(call.name for call in kernel_calls(lowered, unrun=True)
-                       if call.name.startswith("mixed_"))
-        assert calls == sorted(LAUNCHES), calls
-        executable = compiling.compiled(lowered, relower=lower)
-        assert not refusals.misses()
-        binaries = assembled.binaries(executable)
-    spilled = {binary.kernel: (binary.registers, binary.frame)
-               for binary in binaries if binary.kernel.startswith("mixed_")}
-    assert len(spilled) == 4 and not any(bytes_ for _, bytes_ in spilled.values()), spilled
-
-
-LAUNCHES = ("mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse")
-"""An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
 
 
 def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
@@ -190,6 +157,45 @@ def _anchored_step(sources, at, queries, starts, bias, known, axes=None):
                                                    stream=True, axes=axes)
         return jnp.sum(out) + jnp.sum(flowing)
     return jax.value_and_grad(read, argnums=(0, 1, 2, 3, 4))(sources, queries, starts, bias, known)
+
+
+def _looped(lead: tuple, n: int, r: int, width: int = 2048) -> tuple:
+    """A looped model's anchored read's operands: `n` bf16 sources at `lead`, a batch row's weights of `r`
+    table rows, its queries, starts, bias and identity table."""
+    return (tuple(jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16) for _ in range(n)),
+            jax.ShapeDtypeStruct((lead[0], 1, 1, r), jnp.float32),
+            jax.ShapeDtypeStruct((r, width), jnp.float32),
+            jax.ShapeDtypeStruct((n,), jnp.float32), jax.ShapeDtypeStruct((r, n, width), jnp.float32),
+            jax.ShapeDtypeStruct((r, n), jnp.float32))
+
+
+LAUNCHES = {"mixed_anchored_sums", "mixed_anchored", "mixed_anchored_reverse_sums", "mixed_anchored_reverse"}
+"""An anchored read's launches, its forward's and its reverse's: each a column walk of its sources."""
+
+
+@pytest.mark.parametrize(("chip", "sources", "rows"), [("sm100", 6, 8), ("sm103", 6, 8), ("sm103", 17, 16)],
+                         ids=["a B200's six sources of eight rows", "a B300's six sources of eight rows",
+                              "a B300's core read, seventeen sources of sixteen rows"])
+def test_a_looped_models_anchored_read_compiles_unspilled_reading_each_source_once_a_pass(chip, sources,
+                                                                                          rows):
+    """A looped model's anchored read at its widths (sources of 2048, a batch row's weights, four streams a
+    token): six sources of eight table rows, and a core read's seventeen of sixteen (`ResidualReads(2,
+    TimeReads(8, shortcut=True), core_read=True)` over sixteen layers), its forward and reverse compiled for
+    a compile-only B200 and B300: its four walks, the core read's each a group of its sources at a time,
+    each source an operand of each once, none spilling a register."""
+    with generation.assumed(chip), refusals.scope():
+        def lower():
+            return lowered_for(_anchored_step, _looped((2, 64, 4), sources, rows), chip)
+
+        lowered = lower()
+        calls = [call for call in kernel_calls(lowered, unrun=True) if call.name.startswith("mixed_")]
+        executable = compiling.compiled(lowered, relower=lower)
+        assert not refusals.misses()
+        binaries = assembled.binaries(executable)
+    assert {call.name for call in calls} == LAUNCHES, [call.name for call in calls]
+    spilled = {binary.kernel: (binary.registers, binary.frame)
+               for binary in binaries if binary.kernel.startswith("mixed_")}
+    assert spilled and not any(bytes_ for _, bytes_ in spilled.values()), spilled
 
 
 def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_rows():
@@ -204,19 +210,16 @@ def test_a_looped_models_anchored_read_on_a_data_and_fsdp_mesh_runs_each_shards_
 
     from dew.nn.sharding import residual_axes
 
-    lead, n, r, width = (4, 64, 4), 6, 8, 2048
-    sources = tuple(jax.ShapeDtypeStruct((*lead, width), jnp.bfloat16) for _ in range(n))
-    at = jax.ShapeDtypeStruct((lead[0], 1, 1, r), jnp.float32)
-    tables = (jax.ShapeDtypeStruct((r, width), jnp.float32), jax.ShapeDtypeStruct((n,), jnp.float32),
-              jax.ShapeDtypeStruct((r, n, width), jnp.float32), jax.ShapeDtypeStruct((r, n), jnp.float32))
-    rows = PartitionSpec(("data", "fsdp"))
-    placed = Expected((("data", 2), ("fsdp", 2)), (rows, rows, None, None, None, None), frozenset())
-    step = functools.partial(_anchored_step, axes=residual_axes(sources[0]))
+    lead, width = (4, 64, 4), 2048
+    operands = _looped(lead, 6, 8, width)
+    split = PartitionSpec(("data", "fsdp"))
+    placed = Expected((("data", 2), ("fsdp", 2)), (split, split, None, None, None, None), frozenset())
+    step = functools.partial(_anchored_step, axes=residual_axes(operands[0][0]))
     with generation.assumed("sm103"), refusals.scope():
-        lowered = lowered_for(step, (sources, at, *tables), "sm103", placed)
+        lowered = lowered_for(step, operands, "sm103", placed)
         calls = [call for call in kernel_calls(lowered, unrun=True) if call.name.startswith("mixed_")]
         compiled = lowered.compile()
-    assert sorted(call.name for call in calls) == sorted(LAUNCHES), [call.name for call in calls]
+    assert {call.name for call in calls} == LAUNCHES, [call.name for call in calls]
     # Each launch reads a shard's rows of each source, a quarter of the batch's.
     shard = (lead[0] // 4 * lead[1] * lead[2], width)
     assert all(call.operands[0] == shard for call in calls), [call.operands for call in calls]
