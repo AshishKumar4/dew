@@ -787,7 +787,7 @@ def test_a_saved_message_loop_an_earlier_dew_wrote_reads_its_clocks_reached_rows
     for field in ("variables", "opt_state", "ema"):
         assert_leaves_equal(getattr(resumed, field), getattr(state, field), f"resumed {field}")
     saved = SavedRun.pinned(directory)
-    mesh, layout = MeshSpec(fsdp=3), Layout(min_shard=1, tolerance=1.0)
+    mesh, layout = MeshSpec(fsdp=3).build(jax.devices()[:3]), Layout(min_shard=1, tolerance=1.0)
     ids = jnp.asarray(np.arange(12, dtype=np.int32)[None] % VOCAB)
     for ema, want in ((False, state.variables), (True, state.averaged)):
         host = saved.variables(ema=ema, on_host=True)
