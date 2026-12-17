@@ -22,7 +22,7 @@ layer's visibility running in order over each document's real keys, so each bloc
 (`qsa_selection`); a training call reads its selection as its keys' bits (`qsa_bits`). The indexer's raw
 keys and their places wait in the `cache` collection beside the layer's keys, at the same slots, as
 `index_keys` and `index_places`; where a query may discard a window, each window's key waits beside them
-from the call whose key closes it (`cached_windows`), so a decode step scores the cache's windows and reads
+from the call whose key closes it (`closed_windows`), so a decode step scores the cache's windows and reads
 its kept keys alone (`decode_slots`), no pass over its capacity.
 """
 
@@ -299,19 +299,15 @@ def qsa_selection(spec: QSA, query, keys, visible, turn, indexer: QSAIndexer) ->
     return visible & (picked | ~in_complete), Windows(block_keys, first, count)
 
 
-def call_starts(documents, slots, starts) -> jax.Array:
-    """Each key a call writes at `slots` `[B, S]`, its document's first slot `[B, S]`, from the cache's
-    documents `[B, T]` (`kv_cache.DOCUMENTS`, the call's written) and its slots' first slots so far
-    `starts` `[B, T]`: a key opening a document (at slot 0, or of a document not its predecessor slot's) its
-    own slot, else its predecessor's start, carried along the call's keys, which take a row's slots in
-    order (a running maximum), from the start of the slot before its first. It reads the call's slots and
-    the one before alone, never the cache's capacity, and a rewound or readmitted row's keys start from the
-    slots they write."""
-    at, before = jnp.maximum(slots, 0), jnp.maximum(slots - 1, 0)
-    own = jnp.take_along_axis(documents, at, axis=1)
-    opens = (slots >= 0) & ((slots == 0) | (own != jnp.take_along_axis(documents, before, axis=1)))
-    first = jnp.min(jnp.where(slots >= 0, slots, documents.shape[1]), axis=1, keepdims=True)
-    carried = jnp.take_along_axis(starts, jnp.clip(first - 1, 0, documents.shape[1] - 1), axis=1)
+def call_starts(slots, own, prior, carried) -> jax.Array:
+    """Each key a call writes at `slots` `[B, S]`, its document's first slot `[B, S]`, from its document
+    `own` `[B, S]` and its predecessor slot's `prior` `[B, S]` (`kv_cache.DOCUMENTS`, the call's written),
+    and the first slot `carried` `[B, 1]` of the slot before the call's first: a key opening a document (at
+    slot 0, or of a document not its predecessor slot's) its own slot, else its predecessor's start,
+    carried along the call's keys, which take a row's slots in order (a running maximum). It reads the
+    call's slots and the one before alone, never the cache's capacity, and a rewound or readmitted row's
+    keys start from the slots they write."""
+    opens = (slots >= 0) & ((slots == 0) | (own != prior))
     return jnp.maximum(jax.lax.cummax(jnp.where(opens, slots, -1), axis=1), carried)
 
 
@@ -319,66 +315,47 @@ def closed_windows(spec: QSA, slots, starts) -> jax.Array:
     """The first slot `[B, S]` of the window each key written at `slots` `[B, S]` closes, -1 where it closes
     none (a padding token's slot -1 among them): a key whose rank in its document, counted from the
     document's first slot `starts` `[B, S]`, ends a block of `indexer_compress_ratio` (the module doc's step
-    2)."""
+    2). A row's windows lie on disjoint runs of its slots, so each takes an entry of its own, its first slot
+    over the ratio, in slot order (a top-k's ties to the lower entry fall to the earlier window), and a
+    query reads an entry only where its first slot opens a window of its own document that it sees whole
+    (`decode_slots`), each of which was written as the document's keys were: none a row's earlier draw or a
+    rewound step left is read."""
     ratio = spec.indexer_compress_ratio
     return jnp.where((slots >= 0) & ((slots - starts + 1) % ratio == 0), slots - ratio + 1, -1)
 
 
 def window_keys(spec: QSA, keys, firsts, turn, indexer: QSAIndexer) -> jax.Array:
-    """The keys `[B, S, width]` of the windows from slots `firsts` `[B, S]` (slot 0's where -1) over raw keys
-    `keys` `[B, T, width]`: their mean in fp32, as `qsa_bits` pools a document's windows, normed and turned at
-    their first slots (`_block_keys`)."""
+    """The keys `[B, S, width]` of the windows from slots `firsts` `[B, S]` (slot 0's where -1), their raw
+    keys `keys` `[B, S, ratio, width]` (the slots from each's first): their mean in fp32, as `qsa_bits`
+    pools a document's windows, normed and turned at their first slots (`_block_keys`)."""
+    mean = keys.astype(jnp.promote_types(keys.dtype, jnp.float32)).mean(axis=2).astype(keys.dtype)
+    return _block_keys(indexer, mean, jnp.maximum(firsts, 0), turn)
+
+
+def window_slots(spec: QSA, firsts) -> jax.Array:
+    """The slots `[B, S * ratio]` of the windows from `firsts` `[B, S]` (slot 0's where -1), whose raw keys
+    `window_keys` pools."""
     ratio = spec.indexer_compress_ratio
-    batch, count = firsts.shape
-    first = jnp.maximum(firsts, 0)
-    at = (first[..., None] + jnp.arange(ratio, dtype=jnp.int32)).reshape(batch, count * ratio)
-    gathered = jnp.take_along_axis(keys, at[..., None], axis=1)
-    mean = gathered.astype(jnp.promote_types(keys.dtype, jnp.float32)).reshape(batch, count, ratio, -1)
-    return _block_keys(indexer, mean.mean(axis=2).astype(keys.dtype), first, turn)
+    at = jnp.maximum(firsts, 0)[..., None] + jnp.arange(ratio, dtype=jnp.int32)
+    return at.reshape(firsts.shape[0], -1)
 
 
-def cached_windows(spec: QSA, blocks, firsts, keys, slots, starts, turn, indexer: QSAIndexer):
-    """A cache's window keys `blocks` `[B, G, width]` and their first slots `firsts` `[B, G]` (-1 none) with
-    each window the keys written at `slots` `[B, S]` close (`closed_windows`, their documents' first slots
-    `starts` `[B, S]`) written over the raw keys `keys`, at its first slot over the ratio: a row's windows
-    lie on disjoint runs of its slots, so each takes an entry of its own, in slot order, `G` the cache's
-    capacity over the ratio. A query reads an entry only where its first slot opens a window of its own
-    document that it sees whole (`decode_slots`), each of which was written as the document's keys were, so
-    none a row's earlier draw or a rewound step left is read."""
-    closing = closed_windows(spec, slots, starts)
-    return _windows_put(spec, blocks, firsts, window_keys(spec, keys, closing, turn, indexer), closing)
-
-
-def selected_windows(spec: QSA, blocks, firsts, windows: Windows):
-    """A cache's window keys `blocks` and first slots `firsts` (`cached_windows`') with the complete windows
-    a selection over the whole cache pooled (`qsa_selection`'s `Windows`) written, as a call whose indexer's
-    norm is observed keeps them: its one call the selection's, none of its own."""
+def selected_windows(spec: QSA, windows: Windows) -> tuple[jax.Array, jax.Array]:
+    """The complete windows a selection over the whole cache pooled (`qsa_selection`'s `Windows`): their keys
+    and first slots (-1 an incomplete one's), which a call whose indexer's norm is observed keeps, its one
+    call the selection's, none of its own."""
     total = windows.first.shape[1]
     complete = (windows.held == spec.indexer_compress_ratio) & (windows.first < total)
-    return _windows_put(spec, blocks, firsts, windows.keys, jnp.where(complete, windows.first, -1))
-
-
-def _windows_put(spec: QSA, blocks, firsts, written, closing):
-    """`blocks` and `firsts` with each window `written` `[B, N, width]` from slot `closing` `[B, N]` (-1 none)
-    put at its first slot over the ratio, a row's own (`rows_mapped`)."""
-    ratio, count = spec.indexer_compress_ratio, blocks.shape[1]
-
-    def put(blocks, firsts, written, closing):
-        rows = jnp.arange(blocks.shape[0])[:, None]
-        entry = jnp.where(closing >= 0, closing // ratio, count)
-        return (blocks.at[rows, entry].set(written, mode='drop'),
-                firsts.at[rows, entry].set(closing, mode='drop'))
-
-    return rows_mapped(put, blocks, firsts, written, closing)
+    return windows.keys, jnp.where(complete, windows.first, -1)
 
 
 def decode_slots(spec: QSA, query, blocks, firsts, start, place, indexer: QSAIndexer):
     """A decoding query's keys (the module doc's step 3) as the cache's slots `[B, budget + ratio - 1]` it
     reads and their count `[B]`, its query `[B, 1, heads, width]` turned already, at slot `place` `[B]` of a
     document from slot `start` `[B]`: the windows of its document it sees whole among the cache's
-    (`cached_windows`' `blocks` and `firsts`), scored and kept as `qsa_bits` keeps a query's, then its
-    unfinished prefix, in slot order, the slots past the count 0. The windows' scores and choice `[B, 1, G]`
-    sown as every indexer sows its own (`_sown`)."""
+    (`blocks` and their first slots `firsts`, `closed_windows`' entries), scored and kept as `qsa_bits`
+    keeps a query's, then its unfinished prefix, in slot order, the slots past the count 0. The windows'
+    scores and choice `[B, 1, G]` sown as every indexer sows its own (`_sown`)."""
     ratio = spec.indexer_compress_ratio
     scores, agreements = _scores(spec, query, blocks, indexer)
     opened = firsts - start[:, None]
