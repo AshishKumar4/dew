@@ -337,6 +337,11 @@ fn exec_plan_steps(
             let tbl = egraph.table_ref(*table);
             let arity = table.arity();
             let full_key_mask: u16 = if arity == 0 { 0 } else { (1u16 << arity) - 1 };
+            let full_with_out_mask: u16 = if table.has_out() {
+                full_key_mask | (1u16 << arity)
+            } else {
+                full_key_mask
+            };
 
             let mut key_vals = [0u64; MAX_ARITY];
             for (i, slot) in prefix_slots.iter().enumerate() {
@@ -365,10 +370,34 @@ fn exec_plan_steps(
                 }
             };
 
-            if *prefix_mask == full_key_mask && arity > 0 {
+            if *prefix_mask == full_key_mask && (arity > 0 || !table.has_out()) {
                 if let Some(&row_idx) = tbl.key_to_row.get(&key) {
                     let row = &tbl.rows[row_idx];
                     if row.alive
+                        && check_epoch(row.epoch)
+                        && match_and_bind_row(egraph, row, arity, &[], self_eqs, binds, env)
+                    {
+                        witnesses[*witness_slot as usize] = tagged_witness(*table, row.witness_id);
+                        exec_plan_steps(
+                            egraph,
+                            rule_idx,
+                            steps,
+                            step_idx + 1,
+                            cursor_epoch,
+                            initial_full,
+                            env,
+                            witnesses,
+                            buf,
+                        );
+                    }
+                }
+            } else if table.has_out() && *prefix_mask == full_with_out_mask {
+                let lookup_key = TupleKey::from_slice(&key_vals[..arity]);
+                let expected_out = key_vals[arity];
+                if let Some(&row_idx) = tbl.key_to_row.get(&lookup_key) {
+                    let row = &tbl.rows[row_idx];
+                    if row.alive
+                        && row.out == expected_out
                         && check_epoch(row.epoch)
                         && match_and_bind_row(egraph, row, arity, &[], self_eqs, binds, env)
                     {

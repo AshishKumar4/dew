@@ -1602,7 +1602,7 @@ fn plan_one_subplan(
     // Remaining atoms: pick the highest-selectivity unscheduled atom at each step.
     for _ in 1..atoms.len() {
         let mut best_idx = None;
-        let mut best_score = (0usize, 0usize, usize::MAX);
+        let mut best_score = (0usize, 0usize, 0usize, usize::MAX);
         for (idx, atom) in atoms.iter().enumerate() {
             if atom_done[idx] {
                 continue;
@@ -1617,9 +1617,19 @@ fn plan_one_subplan(
                 })
                 .count();
             let all_known = usize::from(known == slots.len());
-            // Prioritize: (1) pure membership probe (all cols known), (2) highest known count,
-            // (3) deterministic lowest atom index.
-            let candidate = (all_known, known * 100 / total, usize::MAX - idx);
+            let arity = atom.table.arity();
+            let key_known = atom
+                .cols
+                .iter()
+                .all(|s| match s {
+                    Slot::Const(_) => true,
+                    Slot::Var(v) => bound[*v as usize],
+                });
+            let unique_key_probe = usize::from(key_known && (arity > 0 || atom.table.has_out()));
+            // Prioritize: (1) pure filter/membership probe (all slots known), (2) O(1) unique
+            // key_to_row lookup (fanout <= 1, binds `out` for eager prim pruning), (3) highest
+            // known-column fraction, (4) deterministic lowest atom index.
+            let candidate = (all_known, unique_key_probe, known * 100 / total, usize::MAX - idx);
             if best_idx.is_none() || candidate > best_score {
                 best_idx = Some(idx);
                 best_score = candidate;
@@ -1653,12 +1663,21 @@ fn plan_one_subplan(
                 }
             }
         }
-        let full_key_mask: ColMask = if atom.table.arity() == 0 {
+        let arity = atom.table.arity();
+        let full_key_mask: ColMask = if arity == 0 {
             0
         } else {
-            (1u16 << atom.table.arity()) - 1
+            (1u16 << arity) - 1
         };
-        if prefix_mask != 0 && prefix_mask != full_key_mask {
+        let full_with_out_mask: ColMask = if atom.table.has_out() {
+            full_key_mask | (1u16 << arity)
+        } else {
+            full_key_mask
+        };
+        if prefix_mask != 0
+            && prefix_mask != full_key_mask
+            && prefix_mask != full_with_out_mask
+        {
             required_indices.push((atom.table, prefix_mask));
         }
         let epoch_filter = if next_idx < delta_idx {
