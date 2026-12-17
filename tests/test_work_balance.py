@@ -596,12 +596,6 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
             assert_strata(step, lambda index: lengths[index], 1)
 
 
-def drawn_per_batch(batch, rng):
-    """`batch` with one draw of its own on every row (`draw`): what a random step written after the batch
-    draws for it."""
-    return {**batch, "draw": np.full(len(batch["index"]), int(rng.integers(1 << 30)))}
-
-
 @pytest.mark.parametrize("keeps", [False, True], ids=["dropped", "kept"])
 def test_an_elastic_ramped_balanced_read_moves_its_batches_whole(keeps):
     """An elastic balanced read of 20 records in batches of 8, shuffled three at a time after the batch and
