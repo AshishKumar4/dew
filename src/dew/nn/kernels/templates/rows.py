@@ -961,9 +961,9 @@ class _Reduction:
     parts: int = 1
     formed: tuple[Callable, int] | None = None
     uneven: bool = False
-    """Whether a warpgroup's programs walk their residue's rows unevenly: its last trip a row of the first
-    ones alone, the others' walking their residue's first row again, its outputs written again as they are
-    and nothing of it added to their partials (`run`)."""
+    """Whether a warpgroup's programs walk their residue's rows unevenly: each its own count of them, the
+    first ones a row more, its loop's bound the program's own (every thread of it, and a pair's CTAs, alike),
+    so no program walks a row another does (`run`)."""
 
     def span(self, start) -> _Span:
         """The tile of a row's columns from `start` (`_Span`)."""
@@ -1053,15 +1053,13 @@ class _Reduction:
                                    mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
 
-    def walked(self, first, residue) -> tuple:
-        """The row a step's program walks from `first`, and its weight in the program's partial: on an
-        uneven walk's last trip, a program past its residue's rows walks its residue's first row again, its
-        outputs written again as they are (no predicate around its stores, which held a gated norm's
-        reverse's whole row live and spilled it), nothing of it added to its partial."""
+    def walks(self, group):
+        """The trips a program of `group` walks: its residue's rows' share of the programs', the first
+        `rest` a row more on an uneven walk (a bound uniform across the program and its pair)."""
         if not self.uneven:
-            return first, 1.0
-        walks = first < self.size
-        return jnp.where(walks, first, residue), jnp.where(walks, 1.0, 0.0)
+            return self.trips
+        whole, rest = divmod(self.size // self.period, self.groups)
+        return whole + (group < rest).astype(jnp.int32)
 
     def run(self, inputs, *refs):
         *sources, scale, saved = refs[:inputs + 2]
@@ -1089,7 +1087,6 @@ class _Reduction:
 
         def step(i, accumulated):
             first = (i * self.groups + group) * self.height * self.period + residue
-            first, weighed = self.walked(first, residue)
             row = first if self.direct else first + jnp.arange(self.height) * self.period
             tile = functools.partial(self.tile, sources, scale, saved, row, residue, stages=stages,
                                      held_from=held_from, weights=weights)
@@ -1137,9 +1134,9 @@ class _Reduction:
                 if saved is not None and partial:
                     contribution = other if mask is None else jnp.where(mask, other, 0)
                     if single is not None:
-                        return held + (contribution[0] * weighed if self.direct else contribution), sums
+                        return held + (contribution[0] if self.direct else contribution), sums
                     span = self.span(start)
-                    update = contribution[0] * weighed if self.direct else contribution.sum(axis=0)
+                    update = contribution[0] if self.direct else contribution.sum(axis=0)
                     span.store(extra, index, span.load(extra, index) + update)
                 return held, sums
 
@@ -1163,7 +1160,9 @@ class _Reduction:
             # every trip, rather than a rank-two value that needs a layout change.
             initial = (gpu.layout_cast(jnp.zeros(self.columns, jnp.float32), scan.blocked(self.columns))
                        if self.direct else jnp.zeros((self.height, self.columns), jnp.float32))
-        values = step(0, initial) if self.trips == 1 else lax.fori_loop(0, self.trips, step, initial)
+        trips = self.walks(group)
+        values = step(0, initial) if isinstance(trips, int) and trips == 1 else lax.fori_loop(
+            0, trips, step, initial)
         if initial is not None:
             self.span(0).store(extra, index, values if self.direct else values.sum(axis=0))
 
