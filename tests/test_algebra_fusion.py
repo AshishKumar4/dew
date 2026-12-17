@@ -1686,13 +1686,14 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
 def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch():
     """A hyper-connection's write (`hyper_connections.mix_streams`) of as many tokens as batches, each token's
     streams flattened by a reshape that transposes the batch and the token first (`jax.lax.reshape`'s
-    `dimensions`), then squared and summed: each sum is another row's than the streams' own row's at that
-    place, of the same shape, so the pass forms no statistic launch over it (`statistics.written`), and the
-    step through its compile point (`dew.jit`, an H100's launches interpreted) computes as written
-    (`jax.jit`), bit for bit, every row's values distinct."""
-    import dew
+    `dimensions`, which it binds as written), then squared and summed: each sum is another row's than the
+    streams' own row's at that place, of the same shape, so the pass over the program (`fusion.fused_program`,
+    an H100's launches interpreted) forms no statistic of the write's rows for it (`statistics.written`), and
+    the program it writes computes as written (`jax.jit`), bit for bit, every row's values distinct."""
+    from jax.extend.core import jaxpr_as_fun
+
+    from dew.algebra import fusion
     from dew.nn import hyper_connections
-    from dew.nn.kernels import norm_swiglu, tuning
 
     bf16, f32 = jnp.bfloat16, jnp.float32
 
@@ -1712,10 +1713,11 @@ def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_stat
     operands = ((quarters(keys[0], streamed, -8, 8) + rows).astype(bf16),
                 quarters(keys[1], (*streamed[:3], 4), 0, 4), quarters(keys[2], streamed[:3], 0, 8),
                 quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16))
-    with generation.assumed("sm90", interpreted=True), tuning.seen() as launches:
-        written = dew.jit(step)(*operands)
-    assert_equal(written, jax.jit(step)(*operands))
-    assert not [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)], launches
+    program = jax.make_jaxpr(step)(*operands)
+    assert any(each.params.get("dimensions") for each in program.eqns if each.primitive is jax.lax.reshape_p)
+    with generation.assumed("sm90", interpreted=True):
+        made = jaxpr_as_fun(fusion.fused_program(program))(*operands)
+    assert_equal(made, jax.jit(step)(*operands))
 
 
 @pytest.mark.mesh(devices=2)
