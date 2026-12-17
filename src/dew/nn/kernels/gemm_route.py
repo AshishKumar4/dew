@@ -133,8 +133,9 @@ def consumed(consumers: tuple, d, matrix, group_sizes, stored, summed, options: 
                       side_axes=axes)
     if found is None or found[0] != (grouped_matmul.MOSAIC.name,) * 2 or not _keeps_tile(*found[1]):
         return None
-    return tuple(_gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes,
-                       several=len(dtypes) > 1, summed_as=(summed,), **options))
+    made = _gemm(d, matrix, group_sizes, None, (), (), hook, sides, axes, dtypes, several=len(dtypes) > 1,
+                 summed_as=(summed,), **options)
+    return tuple(made) if len(dtypes) > 1 else (made,)
 
 
 def _launched(lhs, rhs, group_sizes, hook, sides: tuple, outs: tuple[tuple, tuple], summed_as: tuple,

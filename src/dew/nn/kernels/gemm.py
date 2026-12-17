@@ -398,7 +398,7 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
                 "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
                 "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
         dims = tuple(tuple(side.axes) for side in hook.sides)
-        consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims), *laid,
+        consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims, len(stored_as) > 1), *laid,
                      tuple(map(jnp.dtype, stored_as)))
     if wanted & set(range(3 + len(prologue_arrays))) - {1, 2} or combined.weighed(scatter, wanted, tabled):
         pulled_lhs = tokens if (gather is None or prologue is None) else tokens[rows_of]
@@ -2136,7 +2136,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
 def _written(consumers: tuple, d_lhs) -> tuple:
     """A rows' cotangent's consumers (`_input_cotangents`') of its stored cotangent, as written."""
     hook, sides, _, dtypes = consumers
-    return tuple(made.astype(dtype) for made, dtype in zip(hook(d_lhs, *sides), dtypes, strict=True))
+    return tuple(out.astype(dt) for out, dt in zip(as_tuple(hook(d_lhs, *sides)), dtypes, strict=True))
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:

@@ -415,17 +415,20 @@ class RowsCotangent:
     `Realization.hooked`, the algebra pass's fill of the cotangent's consumers): `fn(dx, *sides)` given the
     accumulator rounded to `dtype` (the cotangent the pullback stores without it), each side as the
     algebra's hook reads it, spread over the tile from the cotangent's dimensions it spans (`dims`, as
-    `pulled_sides` lays it: a row's value over the row), its results stored in their own dtypes."""
+    `pulled_sides` lays it: a row's value over the row), its results stored in their own dtypes: a tuple of
+    them where `several`, else its one (a launch's one output, `gemm._gemm`'s `several`)."""
 
     fn: Callable
     dtype: str
     dims: tuple[tuple[int, ...], ...] = ()
+    several: bool = True
 
     def __call__(self, acc, *sides):
         spread = tuple(jax.lax.broadcast_in_dim(side, acc.shape, dims)
                        for side, dims in zip(sides, self.dims, strict=True))
         made = self.fn(acc.astype(self.dtype), *spread)
-        return made if isinstance(made, tuple) else (made,)
+        made = made if isinstance(made, tuple) else (made,)
+        return made if self.several else made[0]
 
 
 PULLED_SIDE_AXES = {(0, 1): ("rows", "columns"), (0,): ("rows",), (1,): ("columns",)}
