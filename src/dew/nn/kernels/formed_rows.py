@@ -3,7 +3,9 @@ side's kind by the named axes it follows (`KINDS`), its laid operands (`laid`) a
 reads regrouped as a hook takes them (`grouped`) and their shapes as its picks key them (`reads`); and a
 launch's operand formed from such sides, never read whole (`reduce_rows`' `formed`, `Formed`,
 `formed_sides`). A collapsed norm's launches, its reverse's hooked consumers and a hyper-connection's
-written streams' statistics read them alike (`norm_swiglu`)."""
+written streams' statistics read them alike (`norm_swiglu`); and a norm reverse's consumers of its
+cotangent fused in its launch (`Cotangent`), their outputs stored a part each or reduced over the parts or
+along the rows (`Stored`: a hyper-connection write's transpose)."""
 
 import dataclasses
 import itertools
@@ -85,6 +87,107 @@ def reads(kinds: Sequence[str], parts: int, tile: tuple[int, int], dtypes: Seque
         return (each,) * parts if ROLES[kind] is not None else each
 
     return tuple(read(kind, dtype) for kind, dtype in zip(laid_kinds, dtypes, strict=True))
+
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    """A hooked row launch's output summed over a row's parts (a write's input cotangent, its streams'
+    cotangents times their weights): the hook's tiles a part summed in fp32, rounded once to `dtype` as the
+    launch stores it, one tile a row."""
+
+    dtype: str
+
+
+@dataclasses.dataclass(frozen=True)
+class RowSums:
+    """A hooked row launch's output summed along each part's row (a write's weights' cotangents, each
+    stream's cotangent against its branch): the hook's tiles a part, each summed in fp32 as the launch walks
+    the row (`rows.reduce_rows`' `along`), rounded once to `dtype`, a value a row a part."""
+
+    dtype: str
+
+
+type Stored = str | Row | RowSums
+"""How a hooked row launch stores one of its consumers' outputs: a dtype's tile a part, or a `Row`'s or
+a `RowSums`' reduction of the hook's tiles a part."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Cotangent:
+    """A norm reverse's fused consumers of its input's cotangent (`RmsBackward`'s `cotangent`): `fn(dx,
+    *sides) -> outputs`, `dx` a tile of the cotangent as its consumers read it, rounded to its stored
+    `dtype`, each side tile in its own (`sides`, one a laid operand) at the tile's shape; the algebra pass's
+    fill of a norm's hooked reverse (`Realization.hooked`). With `kinds` (a collapsed read's sides following
+    named axes, `KINDS`), its streams' consumers at once: `fn(dx, *sides)` with `dx` every
+    stream's tile (a tuple a part) and each side read as its kind across the `parts` (`laid`),
+    giving each output's tiles a part: a mix's sides formed in the launch (row 15739)."""
+
+    fn: Callable
+    dtype: str
+    sides: tuple[str, ...]
+    kinds: tuple[str, ...] = ()
+    parts: int = 1
+
+    def __call__(self, dx, *sides):
+        if not self.kinds:
+            return self.fn(dx, *sides)
+        # Each side's reads as `fn` takes them: a pair's `parts` laid operands one side, `tiles[j][k]`.
+        return self.fn(dx, *grouped(self.kinds, self.parts, sides))
+
+    def reads(self, tile: tuple[int, int]) -> tuple:
+        """The cotangent's and its sides' reads at a `tile` of rows and columns as the launch reads them
+        (`jax.ShapeDtypeStruct`s; with `kinds`, a parted role's a tuple a part, `rows.PARTED`, and a value a
+        row `[rows, 1]`): what its picks key it at (`traced_cotangent`)."""
+        if not self.kinds:
+            return tuple(jax.ShapeDtypeStruct(tile, dtype) for dtype in (self.dtype, *self.sides))
+        return ((jax.ShapeDtypeStruct(tile, self.dtype),) * self.parts,
+                *reads(self.kinds, self.parts, tile, self.sides))
+
+
+def traced_cotangent(value) -> str | None:
+    """A norm reverse's fused consumers as its picks key them: what they compute (`tuning.program`) at a
+    `[2, 3]` tile of the cotangent's dtype and of each side's (`Cotangent.reads`); a key already as it is."""
+    if value is None or isinstance(value, str):
+        return value
+    hook = value.source if isinstance(value, tuning.Prepared) else value
+    if not isinstance(hook, Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a Cotangent, not {hook!r}")
+    return "cotangent:" + tuning.program(hook, *hook.reads((2, 3)))
+
+
+def streams_consumed(cotangent, parted: bool, dstreams: tuple, held: tuple, dtype) -> tuple:
+    """A collapsed reverse's hook's outputs at a tile (`_reverse_rows`' `finish`), each a tuple of tiles a
+    stream, `dstreams` read in `dtype`: every stream's tile at once where it reads its sides across the parts
+    (`parted`, `Cotangent.kinds`: a mix's weights and the cotangents it mixes), else each stream's on its
+    own tile, a side its stream's part where it holds the streams' parts."""
+    if parted:
+        return tuple(map(tuple, cotangent(tuple(dstream.astype(dtype) for dstream in dstreams), *held)))
+    each_stream = [cotangent(dstream.astype(dtype), *(
+        jnp.broadcast_to(side[part] if isinstance(side, tuple) else side, dstream.shape) for side in held))
+        for part, dstream in enumerate(dstreams)]
+    return tuple(tuple(made) for made in zip(*each_stream, strict=True))
+
+
+def hook_dtypes(cotangent, sides: tuple, stored_as: tuple[Stored, ...], side_parts: tuple[str | None, ...], *,
+                collapsed: bool) -> tuple[tuple[str, ...], str | None, bool]:
+    """A norm reverse's cotangent hook's side dtypes, the dtype its consumers read the cotangent in
+    (`Cotangent`'s, its op holding it prepared: `tuning.KernelOp.prepared`) and whether it takes every
+    stream's tile at once (`Cotangent.kinds`), `((), None, False)` for none. Refused (ValueError) where its
+    `sides`, their roles on collapsed rows (`side_parts`) or its outputs (`stored_as`) are not its own, or it
+    takes every stream's tile on rows not collapsed, or reduces an output over the parts or along the rows
+    (`Row`, `RowSums`) taking a stream's tile alone."""
+    stated = cotangent.source if isinstance(cotangent, tuning.Prepared) else cotangent
+    if stated is not None and not isinstance(stated, Cotangent):
+        raise TypeError(f"a norm reverse's cotangent hook is a Cotangent, not {stated!r}")
+    side_dtypes, dx_dtype = ((), None) if stated is None else (stated.sides, stated.dtype)
+    parted = stated is not None and bool(stated.kinds)
+    if (cotangent is None) != (not stored_as) or (cotangent is None and sides) or (
+            len(sides) != len(side_dtypes)) or len(side_parts) != (len(sides) if collapsed else 0) or (
+            parted and not collapsed) or not (parted or all(isinstance(each, str) for each in stored_as)):
+        raise ValueError(f"a norm's reverse fuses its cotangent's consumers, its {len(sides)} sides (their "
+                         f"parts {side_parts} on collapsed rows) and its outputs {stored_as} those of its "
+                         f"hook {cotangent}")
+    return side_dtypes, dx_dtype, parted
 
 
 @dataclasses.dataclass(frozen=True)
