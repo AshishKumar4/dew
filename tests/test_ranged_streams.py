@@ -645,7 +645,8 @@ def test_a_qwen4_exp_prediction_layer_saves_as_the_release_holds_it_and_reads_ba
     held = set()
     for shard in (tmp_path / "saved").glob("*.safetensors"):
         with safe_open(shard, "np") as tensors:
-            held.update(name.removeprefix("mtp.") for name in tensors.keys() if name.startswith("mtp."))
+            names = list(tensors.keys())
+            held.update(name.removeprefix("mtp.") for name in names if name.startswith("mtp."))
     assert sorted(held) == sorted(RELEASED_MTP)
     back = Pretrained.load(tmp_path / "saved", dtype="float32")
     assert back.model == model
