@@ -1512,6 +1512,18 @@ def _spanned(family: Tcgen05Rings, spans: mosaic.ScaleSpans) -> Tcgen05Rings:
 
 
 @dataclasses.dataclass(frozen=True)
+def halves_swizzle(dtype, columns: int) -> int:
+    """The swizzle, in bytes, a 64-row tcgen05 product's right operand of `columns` columns of `dtype` is
+    staged at (`Issuer.right_swizzle`): its N columns split between two lane groups, each reading whole
+    tiles of it (Mosaic GPU: "the M or N MMA instruction size was chosen to be 96, which is not a multiple of
+    the tiling of the non-contracting dimension 64" at 192 columns, jsf-trace100b), so 64 bf16 columns stage
+    at 64 bytes, each half one 32-column tile."""
+    half = columns // 2
+    return next((swizzle for swizzle in (swizzling.SWIZZLE_BYTES, swizzling.SWIZZLE_BYTES // 2,
+                                         swizzling.NARROWEST_SWIZZLE_BYTES)
+                 if half % swizzling.swizzle_columns(dtype, swizzle) == 0), swizzling.NARROWEST_SWIZZLE_BYTES)
+
+
 class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     """tcgen05's bundle at 64 rows a CTA (one CTA's M=64 product): the 128-row bundle's rings, persist,
     schedule and stores, its accumulators in half-lane tensor memory (`Accumulators.half_lane`: each its own
@@ -1546,6 +1558,10 @@ class Tcgen05Rings64(mosaic_sm90.WgmmaLayout, Tcgen05Rings):
     def holds_columns(self, columns: int) -> bool:
         # Its whole tile one product (`widest_product`), however a pin or a stored pick states it.
         return columns <= PRODUCT_COLUMNS
+
+    def right_swizzle(self, dtype, columns: int) -> int:
+        # One CTA's M=64 product, as `Tcgen05Chunks`' 64-row tiles: its matrix's halves whole tiles.
+        return halves_swizzle(dtype, columns)
 
     def chunk_columns(self, columns: int) -> int:
         # A half-lane tile is read whole: no slice of its columns addresses tensor memory.
@@ -1636,14 +1652,7 @@ class Tcgen05ChunksIssuer(mosaic_sm90.WgmmaLayout, mosaic.Issuer[Accumulator | j
         return columns >= PADDED or rows == self.rows
 
     def right_swizzle(self, dtype, columns: int) -> int:
-        # A 64-row product splits its N columns between two lane groups, each reading whole tiles of its
-        # right operand's swizzle (Mosaic GPU: "the M or N MMA instruction size was chosen to be 96, which is
-        # not a multiple of the tiling of the non-contracting dimension 64" at 192 columns, jsf-trace100b).
-        half = columns // 2
-        return next((swizzle for swizzle in (swizzling.SWIZZLE_BYTES, swizzling.SWIZZLE_BYTES // 2,
-                                             swizzling.NARROWEST_SWIZZLE_BYTES)
-                     if half % swizzling.swizzle_columns(dtype, swizzle) == 0),
-                    swizzling.NARROWEST_SWIZZLE_BYTES)
+        return halves_swizzle(dtype, columns)
 
     def product_scratch(self, consumers: int, widths: tuple[int, ...], lefts: tuple = (),
                         ahead: tuple[int, ...] = (), sums: tuple[int, ...] = (),

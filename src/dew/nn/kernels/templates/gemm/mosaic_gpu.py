@@ -1709,16 +1709,21 @@ def partial_runs(tiles: Tiles, dtype, interpret, *, transpose_rhs: bool, plain: 
     # dense forward failed to lower: "a multiple of its tiling 32, but got 200"), so it is padded.
     paired = tiles.cluster > 1
     # The products' two staged operands take one swizzle (`swizzling.swizzle_for`): a matrix lying `[depth,
-    # width]` stages rows its tile's columns wide, so where they are narrower than the widest swizzle's, or no
-    # whole number of its rows (`ring_family.staged_swizzle`: 96 bf16 columns at 64 bytes), the rows' block
-    # is staged narrower too, a step two of its tiles deep, whose partial last step no copy's untiled view
-    # takes (an H100's one-warpgroup 64 x 32 tile over a 200-deep dense forward, and a B200's 64-row tile of
-    # a frontier step's 144-deep product: "a multiple of its tiling 32"), so it is padded.
+    # width]` stages rows its tile's columns wide at its rings' swizzle where its columns are no whole widest
+    # swizzles (`ring_family.staged_swizzle`: 96 bf16 columns at 64 bytes), else the one its products read it
+    # at (`Issuer.right_swizzle`: a 64-row tcgen05 product's halves', 64 bf16 columns at 64 bytes). Where
+    # that is narrower than the widest swizzle's, the rows' block is staged narrower too, a step two of its
+    # tiles deep, and the matrix's copy two tiles wide, whose partial last step or column tile no copy's
+    # untiled view takes (an H100's one-warpgroup 64 x 32 tile over a 200-deep dense forward; a B200's
+    # 64 x 64 tcgen05 tile over a frontier step's 144 columns: "a multiple of its tiling 32"), so each is
+    # padded.
     columns = tile_columns(tiles, family)
-    narrow = not transpose_rhs and (columns < one or ring_family.staged_swizzle(
-        (tiles.block_k, columns), dtype, tiles.sharing) is not None)
+    stated = ring_family.staged_swizzle((tiles.block_k, columns), dtype, tiles.sharing)
+    swizzle = family.right_swizzle(dtype, columns) if stated is None else stated
+    staged = swizzling.swizzle_columns(dtype, swizzle)
+    narrow = not transpose_rhs and min(columns, staged) < one
     return (bounded and not gathered and tiles.block_k == one and not tall and not paired and not narrow,
-            bounded and not scattered and (transpose_rhs or tile_columns(tiles, family) == one))
+            bounded and not scattered and (transpose_rhs or (columns == one and staged == one)))
 
 
 def _unrolled(prologue, packed_rows: bool, exact_sums: bool) -> bool:
