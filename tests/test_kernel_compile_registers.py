@@ -721,6 +721,30 @@ def test_a_kernel_body_holding_a_linear_map_keeps_a_program_every_process_states
     assert portable
 
 
+def test_kernel_bodies_whose_linear_maps_differ_in_a_keyword_default_alone_key_apart():
+    """Two kernels' bodies each holding a linear map (`generation.linear_map`) whose function differs from
+    the other's in a keyword default alone (`lambda residuals, x, *, scale=gain: x * scale` at two gains):
+    each a program every process states, and the two keyed apart, as they compute apart."""
+    from jax.experimental.pallas import mosaic_gpu as plgpu
+
+    from dew.nn import programs
+    from dew.nn.kernels import generation
+    from dew.nn.kernels.templates import kept_lowerings
+
+    def keyed(gain: float) -> tuple[str, bool]:
+        def body(x_ref, o_ref):
+            o_ref[...] = generation.linear_map(lambda residuals, x, *, scale=gain: x * scale,
+                                               lambda residuals, cotangent: cotangent * gain, (), x_ref[...])
+
+        kernel = plgpu.kernel(body, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        closed = jax.make_jaxpr(kernel)(jax.ShapeDtypeStruct((128, 128), jnp.float32))
+        launch = next(eqn for eqn in programs.equations(closed.jaxpr) if eqn.primitive.name == "mpmd_map")
+        return kept_lowerings.hooked_program(launch.params["jaxprs"][0])
+
+    (doubled, portable), (tripled, also) = keyed(2.0), keyed(3.0)
+    assert portable and also and doubled != tripled
+
+
 @COMPILES_ON_CPU
 def test_a_kernel_named_again_under_other_choices_and_recordings_reads_the_first_lowering():
     """A launch's kernel named first while a compile-only GPU certifies it for its binaries alone and a
