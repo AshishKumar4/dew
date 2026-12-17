@@ -1238,8 +1238,8 @@ class _Columns:
             triton.store(ref.at[program, t, self.cols], value, mask=self.cols < self.width)
 
 
-def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: ColumnWalk, *, width: int,
-                name: str, interpret, mosaic: bool = True):
+def column_walk(rowed: tuple, scalars: tuple, tables: tuple, body: Callable, walk: ColumnWalk, *,
+                width: int, name: str, interpret, mosaic: bool = True):
     """A row pass whose programs each own one column tile of a row's `width` and walk their share of the
     rows (every `G`-th row from their own), so a table's column tile (a row of `tables`) is read once a
     program and an accumulated table's tile summed in its registers across every row it walks.
