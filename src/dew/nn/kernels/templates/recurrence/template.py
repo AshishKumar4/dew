@@ -192,6 +192,15 @@ def planned(q, k, v, g, beta, h0=None, *, tiles: mainloop.Tiles, family: mosaic.
     return issued + last(tiles.stages)
 
 
+def _role_moves(launch: mainloop.Launch, family: mosaic.Family) -> bool:
+    """Whether `launch`'s program moves registers from its producer (setmaxnreg) at its own schedule and
+    residency, by the bundle it issues by (`Launch.family`, `family` where it names none): the one rule the
+    register model and the GEMM's producers read (`resources.role_moves`)."""
+    issuing = launch.family or family
+    return resources.role_moves(issuing, issuing.warpgroups(launch.consumers), launch.consumers,
+                                launch.registers, launch.resident)
+
+
 def _launches_held(launches: tuple[mainloop.Launch, ...], family: mosaic.Family) -> bool:
     """Whether each of `launches`' consumer threads hold their registers (`Launch.registers` within
     `Family.registers` at its consumer roles beside a producer at setmaxnreg's least, of the bundle it issues
@@ -1082,9 +1091,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
                     *self.launches(ba, tiles.forward or tiles, target, backward=False))
         # A launch no multiprocessor holds (`Launch.resident` zero) its tiles' legality refuses.
         walking = [launch for launch in launches if launch.walks_roles and launch.resident
-                   and tiles.producers.of(launch.name) is None
-                   and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
-                       launch.consumers), launch.consumers, launch.resident)]
+                   and tiles.producers.of(launch.name) is None and _role_moves(launch, family)]
         caps = _stated_caps(walking, family)
         if not caps:
             return tiles
@@ -1209,7 +1216,7 @@ class Mosaic(base.Template[mainloop.Tiles]):
         next rung of their ladders (`resources.Producers.stepped`): the top, the program's entry share at its
         planned residency, which bounds a producer (past it the roles' moves invert and the assembler rejects
         the kernel), then a setmaxnreg step lower; each a launch whose program moves registers from its
-        producer (`resources.moves_registers`, as its schedule does). None where none does or one is at its
+        producer (`_role_moves`, as its schedule does). None where none does or one is at its
         ladder's foot, where `_stepped` asks a program fewer or a narrower key block next, the tiles refused
         where neither answers (`_exhausted`). A rung moves registers within a program's
         pool, which its launch plans at the least (`mainloop.launch_kernel`): whether its roles hold is the
@@ -1225,15 +1232,13 @@ class Mosaic(base.Template[mainloop.Tiles]):
                 target: targets.GpuTarget) -> list[mainloop.Launch]:
         """Every instance of `joined`'s `spilled` launches (each kernel's own, `_owners`: a name the training
         call's backward and the forward alone can each plan at their own tiles) whose program moves registers
-        from its producer (`resources.moves_registers`), each judged at its own schedule and residency."""
+        from its producer (`_role_moves`)."""
         family = bundle(target, _dtype(ba))
         assert family is not None
         launches = (*self.launches(ba, joined, target, backward=True),
                     *self.launches(ba, joined.forward or joined, target, backward=False))
         owned = _owners(spilled, launches)
-        return [launch for launch in launches if launch.name in owned
-                and resources.moves_registers(launch.registers, (launch.family or family).warpgroups(
-                    launch.consumers), launch.consumers, launch.resident)]
+        return [launch for launch in launches if launch.name in owned and _role_moves(launch, family)]
 
     def _derive(self, ba: tokamax.BoundArguments, target: targets.GpuTarget, chunk: int, *,
                 training: bool, refused: Set[mainloop.Tiles] = frozenset(),
