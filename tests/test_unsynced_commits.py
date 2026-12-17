@@ -1,5 +1,5 @@
 """A tensor-core commit at a barrier its thread waited at, with no warpgroup sync between
-(`lowered.unsynced_commits`, row 5753): the race row 5671 wedged a B200 by, read from a kernel's typed
+(`lowered_reads.unsynced_commits`, row 5753): the race row 5671 wedged a B200 by, read from a kernel's typed
 module as a compile-only sm100 lowers it (tests/kernel_compile.py's gate)."""
 import jax
 import jax.numpy as jnp
@@ -10,8 +10,9 @@ from jax.experimental.mosaic.gpu import utils as mgpu_utils
 from jax.experimental.pallas import mosaic_gpu as plgpu
 from jax.extend.mlir import ir
 from kernel_compile import compile_mosaic_kernels, failures, lowered_for, mosaic_failures
+from lowered_reads import unsynced_commits
 
-from dew.nn.kernels.lowered import kernel_calls, unsynced_commits
+from dew.nn.kernels.lowered import kernel_calls
 
 pytestmark = pytest.mark.kernel
 
