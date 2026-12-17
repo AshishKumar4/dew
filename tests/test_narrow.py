@@ -427,9 +427,9 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
     """A weight some of whose reads are a model's narrowing reads (`narrow.read_through`: its cast under
     `NARROW_READ`, where a forward handed a copy reads it) is planned a copy however it reaches those reads:
     through a stack's layer-boundary tie (row 15471), a custom derivative's primal, two reads at once, a scan
-    reading it whole every iteration, a per-shard map, or beside a read of it as stored, which reads the
-    master (row 16708: each was refused, its reads' cotangents summed narrow, where a read now widens its own
-    and every sum is fp32). A weight cast anywhere but such a read is planned none."""
+    or a while loop reading it whole every iteration, a per-shard map, or beside a read of it as stored,
+    which reads the master (row 16708: each was refused, its reads' cotangents summed narrow, where a read
+    now widens its own and every sum is fp32). A weight cast anywhere but such a read is planned none."""
     from dew.nn.derivative_kinds import Protected
     from dew.nn.derivatives import declared_tangent, formed_together
     from dew.nn.protocols import NARROW_READ
@@ -458,6 +458,13 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
                                 jnp.zeros((), jnp.bfloat16), None, length=3)
         return total
 
+    def while_looped(params, x):
+        def body(carry):
+            step, total = carry
+            return step + 1, total + (narrow(x) @ narrow(params["kernel"])).sum()
+
+        return jax.lax.while_loop(lambda carry: carry[0] < 3, body, (0, jnp.zeros((), jnp.bfloat16)))[1]
+
     def mapped(params, x):
         mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("data",))
         local = jax.shard_map(lambda rows, kernel: narrow(rows) @ narrow(kernel), mesh=mesh,
@@ -477,7 +484,7 @@ def test_a_weight_a_models_narrowing_read_takes_is_copied_however_often_and_howe
         return program_reads(jax.make_jaxpr(loss)(params, x), params).casts
 
     copied = {("kernel",): jnp.dtype(jnp.bfloat16)}
-    for loss in (tied, derived, twice, looped, mapped, beside_stored):
+    for loss in (tied, derived, twice, looped, while_looped, mapped, beside_stored):
         assert casts(loss) == copied, loss.__name__
     assert casts(raw) == {}
 
@@ -567,7 +574,8 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
     read reads each of its elements once (`Reads.once`): a matrix read once, a stack each of whose layers a
     scan reads as its slice, one each branch of a conditional reads once, and one a call returns that its
     caller reads once. A table read twice (a tied lookup and head), a looped block's matrix each pass of its
-    loop reads, and one read also outside a narrowing read sum two cotangents, which stay fp32, read through
+    loop reads (a scan's, or a while loop's as often as it iterates, which no program states), and one read
+    also outside a narrowing read sum two cotangents, which stay fp32, read through
     the master; and none at all in a window of more than one microbatch, under a loss scale, in a window
     committed apart, or for an optimizer that reads its gradients as given (a config's without a clip, a
     caller's own optax transformation)."""
@@ -591,17 +599,21 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
         tied = x @ read(params["tied"]) + x @ read(params["tied"]).T
         stacked, _ = jax.lax.scan(lambda h, weight: (h @ read(weight), None), x, params["stack"])
         looped, _ = jax.lax.scan(lambda h, _: (h @ read(params["looped"]), None), x, None, length=3)
+        _, repeated = jax.lax.while_loop(
+            lambda carry: carry[0] < 3, lambda carry: (carry[0] + 1, carry[1] @ read(params["repeated"])),
+            (0, x))
         branch = jax.lax.cond(x[0, 0] > 0, lambda: x @ read(params["branch"]),
                               lambda: x @ read(params["branch"]).T)
         mixed = x @ read(params["mixed"]) + x @ params["mixed"].astype(jnp.bfloat16)
         # Returned by a call its caller reads on.
         passed = x @ read(handed(params["passed"]))
-        return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + branch + mixed + passed)
+        return jnp.sum(x @ read(params["once"]) + tied + stacked + looped + repeated + branch + mixed
+                       + passed)
 
     square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
     stack = jax.ShapeDtypeStruct((2, 8, 8), jnp.float32)
     variables = {"params": {"once": square, "tied": square, "stack": stack, "looped": square,
-                            "branch": square, "mixed": square, "passed": square}}
+                            "repeated": square, "branch": square, "mixed": square, "passed": square}}
     traced = jax.make_jaxpr(loss)(variables, jax.ShapeDtypeStruct((4, 8), jnp.bfloat16))
     reads = program_reads(traced, variables, ("params",))
     assert set(reads.casts) == {(name,) for name in variables["params"]}, reads.casts
@@ -615,6 +627,44 @@ def test_only_a_weight_one_narrowing_read_reads_once_takes_its_gradient_at_its_c
                                              (1, False, False, optax.chain(clipped))]:
         assert not at_copies(reads.once, copies, window=window, scaled=scaled, apart=apart,
                              optimizer=optimizer)
+
+
+def test_a_matrix_a_while_loop_carries_meets_the_activations_only_where_an_iteration_mixes_them():
+    """A weight a while loop reads beside the activations it carries (`program_reads`' `mixed`,
+    `programs.mixed_reads`) meets them only where an iteration of the loop, or its result after none, puts a
+    value of it beside theirs outside a product: contracted with them each iteration it meets them nowhere;
+    handed through the carry to the place an iteration adds to the activations, on its second, it does; and
+    returned by a loop whose body replaces it, then added to the activations, it does (a loop of no
+    iteration returns it as it entered)."""
+    from dew.training.narrow import program_reads
+
+    def contracted(params, x):
+        return jax.lax.while_loop(lambda carry: carry[0] < 3,
+                                  lambda carry: (carry[0] + 1, carry[1] @ params["contracted"]), (0, x))[1]
+
+    def rotated(params, x):
+        def body(carry):
+            step, first, second, h = carry
+            return step + 1, second, first, h + second
+
+        return jax.lax.while_loop(lambda carry: carry[0] < 3, body,
+                                  (0, params["rotated"], jnp.zeros_like(x), x))[3]
+
+    def replaced(params, x):
+        _, kept = jax.lax.while_loop(lambda carry: carry[0] < 3,
+                                     lambda carry: (carry[0] + 1, jnp.zeros_like(carry[1])),
+                                     (0, params["replaced"]))
+        return kept + x
+
+    square = jax.ShapeDtypeStruct((8, 8), jnp.float32)
+    params = {"contracted": square, "rotated": square, "replaced": square}
+
+    def loss(params, x):
+        return jnp.sum(contracted(params, x) + rotated(params, x) + replaced(params, x))
+
+    traced = jax.make_jaxpr(loss)(params, square)
+    reads = program_reads(traced, params, mixed=True)
+    assert reads.mixed == {("rotated",), ("replaced",)}, reads.mixed
 
 
 @pytest.mark.parametrize("optimizer", ["muon", "adamw"])
