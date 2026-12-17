@@ -816,6 +816,27 @@ def _spread(array, size: int, width: int, role: str | None = None,
     return size // held, array.ndim == 1 or role == "values", role is not None
 
 
+def _laid_rows(arrays: list, roles: tuple[str | None, ...], parts: int,
+               formed: tuple[Callable, int] | None) -> tuple[jax.Array, str | None]:
+    """The operand a row reduction's rows and each part's width are read from (`reduce_rows`), and its role:
+    its first, a row's parts side by side where it states parts; a formed operand's (`formed`) first side
+    holding a stream's parts side by side, else its first holding a row's own columns."""
+    sides = 0 if formed is None else formed[1]
+    if len(roles) != len(arrays) or (
+            formed is None and roles[0] != "rows" and (parts != 1 or any(roles))) or (
+            formed is not None and (parts < 1 or not 0 < sides <= len(arrays))):
+        raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows' "
+                         f"(or a formed operand's {sides} sides, of parts): {roles}")
+    if formed is None:
+        return arrays[0], "rows"
+    lying = [(array, role) for array, role in zip(arrays[:sides], roles, strict=False)
+             if array is not None and array.ndim == 2 and role != "values"]
+    if not lying:
+        raise ValueError(f"a formed operand's sides {roles[:sides]} hold no row's columns to form its rows "
+                         "from")
+    return next((each for each in lying if each[1] == "rows"), lying[0])
+
+
 @dataclasses.dataclass(frozen=True)
 class Parted:
     """A row reduction's output of a row's `parts` side by side (`reduce_rows`' `parts`): `[rows, parts *
@@ -827,7 +848,8 @@ class Parted:
 def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str, dtypes: tuple,
                 interpret: bool, weight=None, statistics=None, row_block: int | None = None,
                 warps: int | None = None, programs: int | None = None, mosaic: bool = True, along: int = 0,
-                parts: int = 1, parted: tuple[str | None, ...] = ()):
+                parts: int = 1, parted: tuple[str | None, ...] = (),
+                formed: tuple[Callable, int] | None = None):
     """Reduce each row and map the result back over its columns.
 
     For each tile, terms(*operands, weight=..., statistic=..., mask=...) returns the fp32
@@ -845,14 +867,18 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     it): the first's 'rows', its `parts` side by side (`[rows, parts * width]`: a token's streams), as
     another's may be, or 'values', a value a row a part (`[rows, parts]`), each read as a tuple of a tile (a
     value) a part; an output `Parted` is written alike, `finish` giving its value a tile a part.
+
+    With `formed`, `(fn, count)`, the first operand is formed in the kernel, never read: the first `count`
+    operands are its sides, each read as its role in `parted` says (a stream's parts, a value a row a part,
+    a row's own tile or value), and `fn(*their reads)` gives the formed operand's `parts` tiles (a
+    hyper-connection's mixed streams, formed from the streams it mixes), which `terms` takes as its first
+    argument in their place, at each tile a phase reads: formed again where the map reads the row back, its
+    sides staged as a source's are, so it is written to memory only where `finish` writes it.
     """
     *arrays, weight, statistics = varied_alike((*operands, weight, statistics))
     roles = parted or (None,) * len(arrays)
-    if len(roles) != len(arrays) or (roles[0] != "rows" and (parts != 1 or any(roles))):
-        raise ValueError(f"a row reduction of {parts} parts states each operand's role, its first's 'rows': "
-                         f"{roles}")
-    x = arrays[0]
-    size, width = x.shape[0], x.shape[1] // parts
+    x, role = _laid_rows(arrays, roles, parts, formed)
+    size, width = x.shape[0], x.shape[1] // parts if role == "rows" else x.shape[1]
     spread = tuple(_spread(array, size, width, role, parts)
                    for array, role in zip(arrays, roles, strict=True))
     # The operands a row's tiles read, whose rows a program stages (a parted one's parts side by side); a
@@ -866,7 +892,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     target = _target()
     # A parted operand's tiles, and a parted output's, live a part each.
     held = sum(parts if parted else 1 for array, (_, scalar, parted) in zip(arrays, spread, strict=True)
-               if array is not None and not scalar)
+               if array is not None and not scalar) + (parts if formed is not None else 0)
     live = held + sum(parts if isinstance(dt, Parted) else dt is not None for dt in (weight, *dtypes)) + int(
         partial)
     capacity = _capacity(target, live)
@@ -894,6 +920,8 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     direct = warpgroup and width % columns == 0 and columns % scan.THREADS == 0
     m, joined = outputs.axis(x, 0), outputs.axis(x, 1)
     n = joined.sized(width)
+    # A parted output a row's parts side by side, as a stream side lies, else sized so from a row's columns.
+    joined = joined if role == "rows" else joined.sized(parts * width)
     side = (outputs.output(jnp.float32, m.sized(count), n) if partial else
             None if reverse else outputs.output(jnp.float32, m))
     out_type = (*(None if dt is None else outputs.output(dt.dtype, m, joined) if isinstance(dt, Parted)
@@ -919,7 +947,7 @@ def reduce_rows(operands: tuple, terms: Callable, finish: Callable, *, name: str
     paired = bool(scratch) and not staging
     entry = _Reduction(size, width, height, columns, groups, period, trips, direct, terms, finish,
                        staged=len(rowed) if scratch else 0, scratched=len(scratch), paired=paired,
-                       spread=spread, along=along, parts=parts)
+                       spread=spread, along=along, parts=parts, formed=formed)
     args = (*arrays, weight, statistics)
     body = functools.partial(entry.run, len(arrays))
     if direct:
@@ -995,6 +1023,7 @@ class _Reduction:
     paired: bool = False
     along: int = 0
     parts: int = 1
+    formed: tuple[Callable, int] | None = None
 
     def load(self, ref, row, start):
         if self.direct:
@@ -1085,8 +1114,16 @@ class _Reduction:
         if scale is not None:
             weight_row = None if len(scale.shape) == 1 else residue
             weights = self.load(scale, weight_row, start).astype(jnp.float32)
-        values, carry = self.terms(*map(read, sources, held_stages, self.spread), weight=weights,
-                                   statistic=statistic, mask=True if mask is None else mask)
+        reads = tuple(map(read, sources, held_stages, self.spread))
+        if self.formed is not None:
+            # The formed operand's parts from its sides' reads, in fp32 as a read source is.
+            form, sides = self.formed
+            made = tuple(each.astype(jnp.float32) for each in form(*reads[:sides]))
+            if len(made) != self.parts:
+                raise ValueError(f"a formed operand gives {len(made)} tiles of its {self.parts} parts")
+            reads = (made, *reads[sides:])
+        values, carry = self.terms(*reads, weight=weights, statistic=statistic,
+                                   mask=True if mask is None else mask)
         return self.summed(values, mask), carry, start, at, mask
 
     def run(self, inputs, *refs):

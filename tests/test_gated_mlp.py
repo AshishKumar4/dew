@@ -4,6 +4,7 @@ tests/test_gemm_formed.py), and its selector's call site in `GatedMLP`."""
 
 
 import dataclasses
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -15,7 +16,7 @@ from test_gemm_formed import FEATURES, HIDDEN, _draw
 
 from dew.nn import activations
 from dew.nn.gated_mlp import fused_products, wide_products
-from dew.nn.kernels import generation
+from dew.nn.kernels import fused_gemm, generation
 
 SEEDS = 8
 
@@ -36,7 +37,7 @@ def _apart(activation, limit, *, truth: bool = False):
     return run
 
 
-def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it():
+def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_routes_it(monkeypatch):
     """Price the actual product dtype and retained outputs. The H100 layer fuses biased or not, the biased
     one priced with its biases' epilogue (its own price, row 16969), the unbiased one priced once however
     often it is weighed, and ordinary Blackwell training fuse. An explicit separate route keeps them
@@ -74,9 +75,12 @@ def test_a_gated_mlps_case_runs_at_the_dtype_its_products_run_and_its_price_rout
     with jax.default_matmul_precision("highest"):
         routes_of(step, rows, choice="gated_mlp")
     assert _paired_price.cache_info().misses == 3
-    # A plain recompute context supplies no retained product. Training a decoder without
+    # A plain recompute context supplies no retained product: its pair, the projections' own launch, is never
+    # fused, however its walk prices (each derived a hair faster than the last). Training a decoder without
     # a checkpoint keeps the down projection's input, so its producer can write it.
-    with jax.default_matmul_precision("default"), recomputing(()):
+    walks = itertools.count()
+    with (monkeypatch.context() as patched, jax.default_matmul_precision("default"), recomputing(())):
+        patched.setattr(fused_gemm, "launch_seconds", lambda *_, **__: 1.0 - 1e-9 * next(walks))
         assert routes_of(step, rows, choice="gated_mlp") == [("gated_mlp", "apart")]
     decoder = CausalTransformer(vocab_size=64, num_layers=1, emb_features=depth, mlp_features=hidden,
                                 num_heads=16, head_dim=128, max_seq_len=128, dtype=jnp.bfloat16)

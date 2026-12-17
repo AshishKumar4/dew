@@ -764,7 +764,7 @@ def test_a_programs_spilling_triton_launch_is_recorded_with_no_mosaic_kernel_bes
 def test_a_compiled_program_whose_binaries_cannot_be_read_is_uninspected():
     """A program whose binaries cannot be read (XLA refusing to serialize past protobuf's 2 GiB) raises
     `report.Uninspected`, its cause the reading's error and no miss recorded: neither spilling nothing
-    nor refused, as `training.memory.refused_for_memory` reads it."""
+    nor refused, as `compiling.out_of_device_memory` reads it."""
     def doubled(x_ref, o_ref):
         o_ref[...] = x_ref[...] * 2
 

@@ -654,21 +654,15 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
     where either derives no tile (no beside path: a pair's second matrix and outputs staged beside its first
     can leave it a narrower tile than either projection's alone, a B300's gathered 256-expert pair 64
     columns of shared memory where apart took 128 or more); and whether the fused one prices below the
-    products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. Neither walked nor fused
-    where `target` states no tensor rate, the hook untraced."""
+    products apart (`fused_gemm.priced`), each arm's launch no faster than its walk. The plain form's pair is
+    the projections' own launch side by side, so it weighs nothing against itself: never fused, its walk the
+    apart one's. Neither walked nor fused where `target` states no tensor rate, the hook untraced."""
     from dew._rime import facts as cost
     from dew.nn.kernels import fused_gemm
 
     if cost.rates(target, device=True).tensor is None:
         return _PairedPrice((None, None), fused=False)
     hook = activations.gated_hook(*gated)
-    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
-    consumers = None
-    if form != 'plain':
-        rounded = activations.rounded_gated(hook, dtype)
-        paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
-        consumers = jax.make_jaxpr(lambda product: rounded(product[:, :hidden], product[:, hidden:]))(
-            paired).jaxpr
 
     def walked(after: Hook | None, dtypes: tuple, *, paired: bool) -> float | None:
         return fused_gemm.launch_seconds(rows, depth, hidden, dtype, precision, paired=paired,
@@ -676,6 +670,13 @@ def _paired_price(gated: tuple[str, float | None], form: str, biases: tuple[Hook
                                          groups=groups, gathered=gathered, prologue=prologue)
 
     apart = _apart_walk(walked, hook, dtype, biases, dense=groups is None and gathered is None)
+    if form == 'plain':
+        # One program both ways: two walks of it, derived apart, would decide it by their last bit.
+        return _PairedPrice((apart, apart), fused=False)
+    launch, output_dtypes = _paired_launch(hook, dtype, form, biases)
+    rounded = activations.rounded_gated(hook, dtype)
+    paired = jax.ShapeDtypeStruct((rows, 2 * hidden), dtype)
+    consumers = jax.make_jaxpr(lambda pair: rounded(pair[:, :hidden], pair[:, hidden:]))(paired).jaxpr
     walks = (walked(launch, output_dtypes, paired=True), apart)
     outputs = len(output_dtypes)
     region = fused_gemm.Region(

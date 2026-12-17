@@ -21,7 +21,7 @@ from flax.typing import Dtype, PrecisionLike
 from dew.nn.dense import Dense
 from dew.nn.inputs import PLAIN_CALL, MixerCall, coordinates_of
 from dew.nn.kv_cache import Opened, cache_variables, compute_dtype, is_staged, kept
-from dew.nn.linear import DepthwiseConv1d, conv_windows, held_conv1d, staged_histories
+from dew.nn.linear import DepthwiseConv1d, conv_windows, held_conv1d
 from dew.nn.precision import at_least_fp32, float32_dot_general
 
 
@@ -85,38 +85,37 @@ class ShortConvSite(nn.Module):
         held = cache_variables(self, self.cache_spec(batch))["conv_state"] if call.decode else None
         taps, _ = conv()
         wide = at_least_fp32(x.dtype)
+        # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
+        each = held is not None and is_staged()
         if dynamic_input is None or self.dynamic_heads is None:
             convolved, history = held_conv1d(x, taps, tokens.valid, None if held is None else held.value,
                                              segments=tokens.segments, right_padded=tokens.right_padded,
-                                             dtype=wide, activation=False)
+                                             dtype=wide, activation=False, each=each)
             scale = math.sqrt(self.kernel + 1)
         else:
             dynamic = Dense(self.dynamic_heads * self.kernel, use_bias=False, dtype=self.dtype,
                             precision=self.precision, dot_general=float32_dot_general,
                             kernel_axes=('embed', 'linear'), name='dynamic')
             convolved, history = self._dynamic(x, taps, dynamic(dynamic_input), tokens,
-                                               None if held is None else held.value)
+                                               None if held is None else held.value, each)
             scale = math.sqrt(2 * self.kernel + 1)
         if held is not None:
-            if is_staged():
-                # A staged call's history after each token it feeds (`kv_cache.staged`, row 17289).
-                history = staged_histories(x, self.kernel - 1, tokens.valid, held.value.astype(x.dtype))
             kept(held, jnp.asarray(history, held.value.dtype), "conv_state")
         return ((jnp.asarray(convolved, wide) + x.astype(wide)) / scale).astype(x.dtype)
 
     @nn.nowrap
-    def _dynamic(self, x, taps, projected, tokens, history):
+    def _dynamic(self, x, taps, projected, tokens, history, each: bool = False):
         """`x` convolved by `taps` `[features, kernel]` plus each token's own (`projected`, the `dynamic`
         projection of the dynamic input, a head's shared by its channels), in at least fp32, and the history
-        the next call holds. Its windows are the static convolution's (`conv_windows`, `held_conv1d`'s
-        stream), so they read padding, gaps, packed documents and the held history by its rules, and its
-        history is the one that route keeps."""
+        the next call holds, or with `each` the one after each token. Its windows are the static
+        convolution's (`conv_windows`, `held_conv1d`'s stream), so they read padding, gaps, packed documents
+        and the held history by its rules, and its history is the one that route keeps."""
         batch, length, features = x.shape
         heads, k = self.dynamic_heads, self.kernel
         assert heads is not None, "dynamic taps are a dynamic site's"
         wide = at_least_fp32(x.dtype)
         windows, held = conv_windows(x, k, tokens.valid, history, segments=tokens.segments,
-                                     right_padded=tokens.right_padded)
+                                     right_padded=tokens.right_padded, each=each)
         windows = windows.astype(wide)
         stacked = windows.reshape(batch, length, heads, features // heads, k)
         own = projected.astype(wide).reshape(batch, length, heads, 1, k)

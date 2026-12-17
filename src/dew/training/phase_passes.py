@@ -256,8 +256,10 @@ class PhasePasses[L, E]:
         checkpoint records the numerics its programs run under beside it (`numerics_record`, row 13537),
         which a resume compares apart (`numerics_differs`). Where the run counts passes, the looped modules
         that run their own whatever its count (`ProgramModule.counted`, a frozen teacher's) by their places
-        among `objective`'s (`own_passes`): a checkpoint written before row 17327 holds none, and its run
-        ran them at its count, which a resume refuses as another computation (row 17351)."""
+        among `objective`'s (`own_passes`), which a resume compares as it compares any setting, where both
+        records state it (`differing_records`): a checkpoint naming other modules ran another computation
+        (row 17351), and one naming none was written by a run that ran them so, row 17327's, which resumes
+        (row 17392: a resume refused it)."""
         own: list[JSON] = [place for place, entry in enumerate(objective.program_key())
                            if not entry.counted and _looped(entry.module)]
         counting = self.sampled is not None or bool(self.counts)
