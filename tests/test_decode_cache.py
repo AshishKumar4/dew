@@ -63,8 +63,8 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
     from flax import linen as nn
     from model_support import decode_steps
 
+    from dew.nn.backbones.decoder_block import DecoderBlock
     from dew.nn.backbones.decoder_stack import Loop
-    from dew.nn.mixers.attention import AttentionMixer
     from dew.nn.pass_rules import ResidualReads, TimeReads
     from dew.telemetry import hlo
 
@@ -83,7 +83,7 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
         calls = traced.setdefault(name, [])
 
         def counted(next_fun, args, kwargs, context, calls=calls):
-            calls.append(isinstance(context.module, AttentionMixer) and context.method_name == "__call__")
+            calls.append(isinstance(context.module, DecoderBlock) and context.method_name == "__call__")
             return next_fun(*args, **kwargs)
 
         with nn.intercept_methods(counted):
@@ -92,7 +92,8 @@ def test_a_looped_decoders_decode_step_holds_no_buffer_of_two_passes_cache():
                    if len(each.proto.shape.dimensions) > 1 and each.proto.shape.dimensions[0] == 2
                    and tuple(each.proto.shape.dimensions[1:]) in held]
         assert held and not stacked, (name, stacked)
-    assert sum(traced["heun"]) == sum(traced["fixed"]), {name: sum(calls) for name, calls in traced.items()}
+    counts = {name: sum(calls) for name, calls in traced.items()}
+    assert counts["fixed"] and counts["heun"] == counts["fixed"], counts
 
 
 def _kernels_branched(jaxpr) -> tuple[int, int]:
