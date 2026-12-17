@@ -175,21 +175,22 @@ def _interned(closed: jcore.Jaxpr) -> jcore.Jaxpr:
     fresh rewrite's (a later phase's step compiled ahead, then not taken by the run that prepared it beside
     its first step). Keyed only where two objects share a call's name and counts, which bodies alike do; each
     body rebuilt only where one within it changed, so a body two calls share stays one."""
-    interned: dict[tuple, list[jcore.Jaxpr]] = {}
+    first: dict[tuple, jcore.Jaxpr] = {}
+    keyed: dict[tuple, dict[tuple, jcore.Jaxpr]] = {}
     done: dict[int, jcore.Jaxpr] = {}
     held: list[jcore.Jaxpr] = []  # Each walked body alive while its identity keys `done`.
 
     def one(body: jcore.Jaxpr, name: str) -> jcore.Jaxpr:
-        # Bodies alike share a name and as many operands, results and equations: keyed only among those.
-        alike = interned.setdefault((name, len(body.invars), len(body.outvars), len(body.eqns)), [])
-        if not any(each is body for each in alike) and alike and (key := terms.body_key(body)) is not None:
-            held_as = (key, terms.provenance_key(body))
-            found = next((each for each in alike
-                          if (terms.body_key(each), terms.provenance_key(each)) == held_as), None)
-            if found is not None:
-                return found
-        alike.append(body)
-        return body
+        # Bodies alike share a name and as many operands, results and equations: a bucket's first body held
+        # unkeyed, the bucket indexed by its bodies' keys from its second on.
+        bucket = (name, len(body.invars), len(body.outvars), len(body.eqns))
+        if (earlier := first.setdefault(bucket, body)) is body:
+            return body
+        if (index := keyed.get(bucket)) is None:
+            index = keyed[bucket] = {}
+            if (key := _held_as(earlier)) is not None:
+                index[key] = earlier
+        return body if (key := _held_as(body)) is None else index.setdefault(key, body)
 
     def walked(value: jcore.Jaxpr, name: str | None = None) -> jcore.Jaxpr:
         # `value` with each body within it walked, itself a jit's (`name`) interned; itself where none
@@ -210,6 +211,13 @@ def _interned(closed: jcore.Jaxpr) -> jcore.Jaxpr:
         return params if any(params[key] is not value for key, value in equation.params.items()) else None
 
     return walked(closed)
+
+
+def _held_as(body: jcore.Jaxpr) -> tuple | None:
+    """What `_interned` holds a body by: its structure and its provenance (`terms.body_key`,
+    `terms.provenance_key`); None where it holds none (a device array among its constants)."""
+    key = terms.body_key(body)
+    return None if key is None else (key, terms.provenance_key(body))
 
 
 class _Kernels(NamedTuple):
