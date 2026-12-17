@@ -12,8 +12,8 @@ from flax import linen as nn
 from generation_support import COMPILES_ON_CPU
 from jax.core import ShapedArray
 from model_support import allocated_cache, attending, initialized
-from serving_support import Served, assert_served_as_exact
 from reference_error import assert_as_exact
+from serving_support import Served, assert_served_as_exact
 from test_causal_transformer import decoded_against_full, drawn, float64, tiny as decoder
 
 from dew.inference import TextGeneration

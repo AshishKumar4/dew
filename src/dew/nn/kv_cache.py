@@ -1136,8 +1136,8 @@ class KVStore:
         ids = jnp.broadcast_to(ids[:, None], entries.shape)
         page = self.layout.page_size // dict(self.slot_leaves)[name].per
         groups = self.layout.groups if rows is None else 1
-        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, entries, page, groups,
-                                                         layer))
+        self._write(name, lambda pool, layer: self._paged(pool, values[:, :, None], ids, entries, page,
+                                                         groups, layer))
 
     def entries(self, name: str, at: jax.Array | None = None, rows: jax.Array | None = None
                 ) -> jax.Array:
