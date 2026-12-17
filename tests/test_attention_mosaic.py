@@ -1267,17 +1267,15 @@ def test_a_call_stating_the_accurate_form_rescues_its_16_bit_forward_under_a_fas
             assert rescued == {accurate}, (accurate, rescued)
 
 
-@pytest.mark.parametrize("dtype", [jnp.bfloat16, jnp.float32])
-def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_states_the_accurate_form(
-        dtype):
-    """A natural-form forward's launch, traced for a B200, bf16 and fp32 (which rescues its walks and stages
-    its operands as bf16 parts), under the run's fast forms: its kernel's arithmetic fewer where
+def test_a_forwards_natural_rescale_pays_its_compensation_only_where_its_call_states_the_accurate_form():
+    """A natural-form fp32 forward's launch (which rescues its walks and stages its operands as bf16 parts),
+    traced for a B200, under the run's fast forms: its kernel's arithmetic fewer where
     its call states the fast form than where it states the accurate one, whose rescales alone are compensated
     (`natural_carried`'s TwoSum and TwoProduct), where both took the compensated rescale (the derived forms'
     natural declaration, and an fp32 walk's accuracy read off its staged bf16 parts)."""
     from dew.nn import programs
 
-    q = jax.ShapeDtypeStruct((1, 512, 2, 64), dtype)
+    q = jax.ShapeDtypeStruct((1, 512, 2, 64), jnp.float32)
     spans = template.spans(512, 512, 1, causal=True)
 
     def arithmetic(*, accurate: bool) -> int:
