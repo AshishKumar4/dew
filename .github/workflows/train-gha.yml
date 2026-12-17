@@ -13,6 +13,12 @@ on:
       - rust-toolchain.toml
       - tools/build_rust.sh
       - tools/sync_tree.py
+      - tools/rust_toolchain.sh
+      - tools/rust_gates.py
+      - tools/miri.sh
+      - tools/kani.sh
+      - tools/aeneas_lean.sh
+      - tools/check_gates
       - .github/workflows/train-gha.yml
   workflow_dispatch:
     inputs:
@@ -147,19 +153,154 @@ jobs:
         if: hashFiles('rust/**') != '' && steps.restore-rust.outputs.cache-hit != 'true'
         with: *rust-artifacts
 
+  # Rime's Rust gates (tools/check_gates' rust-*, tools/rust_gates.py), each main has not kept green yet,
+  # on main's push: a gate green here keeps its key in GitHub's cache (rust-verdict-*), and a candidate's
+  # lint runs no gate kept there (lint-plan); the first gate of each tool family keeps the family's
+  # installs, and the Lean gate Rime's build of its proofs, which the candidates restore. A candidate's
+  # run writes no cache.
+  warm-rust-plan:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - &rust-kept
+        name: Read each Rust gate's key and which keys main kept green
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          query="key=rust-verdict-$RUNNER_OS-&ref=refs/heads/main&per_page=100"
+          gh api --paginate --jq '.actions_caches[].key' "repos/$GITHUB_REPOSITORY/actions/caches?$query" \
+            > "$RUNNER_TEMP/rust-kept.txt"
+          python3 tools/rust_gates.py keys > "$RUNNER_TEMP/rust-keys.json"
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          kept = set((temp / "rust-kept.txt").read_text().split())
+          shards, families = [], set()
+          for gate, held in json.loads((temp / "rust-keys.json").read_text()).items():
+              if f"rust-verdict-{os.environ['RUNNER_OS']}-{held['key']}" in kept:
+                  continue
+              shards.append({"name": gate, "gates": [gate], "rust": held["family"], "key": held["key"],
+                             "saves": held["family"] not in families})
+              families.add(held["family"])
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
+              fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
+          PY
+
+  warm-rust:
+    needs: warm-rust-plan
+    if: needs.warm-rust-plan.outputs.shards != '[]'
+    runs-on: ubuntu-latest
+    # A family's first run installs its tools whole: opam's OCaml and Aeneas, Kani, Lean and Mathlib.
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: ${{ fromJson(needs.warm-rust-plan.outputs.shards) }}
+    steps:
+      - &free-disk
+        name: Free runner disk space where it is short
+        shell: bash
+        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
+        # minutes a job: cleared only where under 40 GB is free.
+        run: |
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      # Each tool family's installs (tools/rust_toolchain.sh's rustup and cargo, Kani's bundle, Miri's
+      # sysroot, tools/aeneas_lean.sh's opam, Aeneas, Charon, elan and Lake's packages), Mathlib's build
+      # aside: `lake exe cache get` fetches it whole each run (6.8 GB, past what GitHub's cache holds beside
+      # the rest).
+      - id: rust-tools
+        uses: actions/cache/restore@v4
+        with:
+          path: &rust-tools-path |
+            ~/.cache/dew/rust/rustup
+            ~/.cache/dew/rust/cargo
+            ~/.cache/dew/kani
+            ~/.cache/miri
+            ~/.cache/dew/verify
+            !~/.cache/dew/verify/lake-packages/mathlib/.lake/build
+          key: &rust-tools-key >-
+            rust-tools-${{ matrix.shard.rust }}-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml',
+            'tools/rust_toolchain.sh', 'tools/miri.sh', 'tools/kani.sh', 'tools/aeneas_lean.sh',
+            'rust/lean/lean-toolchain', 'rust/lean/lake-manifest.json', 'rust/lean/aeneas-ieee754.patch') }}
+          restore-keys: &rust-tools-restore |
+            rust-tools-${{ matrix.shard.rust }}-${{ runner.os }}-
+      # Rime's own build of its proofs, main's latest, which Lake builds on where its inputs are the same.
+      - if: matrix.shard.rust == 'lean'
+        uses: actions/cache/restore@v4
+        with:
+          path: &rime-lean-path rust/lean/.lake/build
+          key: &rime-lean-key rime-lean-${{ runner.os }}-${{ github.sha }}
+          restore-keys: &rime-lean-restore |
+            rime-lean-${{ runner.os }}-
+      - name: Run the gate
+        env:
+          GATE: ${{ matrix.shard.name }}
+          PYTHON: python3
+        shell: bash
+        run: sh tools/check.sh --gate "$GATE"
+      - name: Check the gate kept the key its plan read
+        env:
+          KEY: ${{ matrix.shard.key }}
+        shell: bash
+        run: test -f ~/.cache/dew/rust-verdicts/"$KEY"
+      - uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dew/rust-verdicts/${{ matrix.shard.key }}
+          key: rust-verdict-${{ runner.os }}-${{ matrix.shard.key }}
+      - uses: actions/cache/save@v4
+        if: matrix.shard.saves && steps.rust-tools.outputs.cache-hit != 'true'
+        with:
+          path: *rust-tools-path
+          key: *rust-tools-key
+      - uses: actions/cache/save@v4
+        if: matrix.shard.rust == 'lean'
+        with:
+          path: *rime-lean-path
+          key: *rime-lean-key
+
   lint-plan:
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
       expected: ${{ steps.plan.outputs.expected }}
+      kept: ${{ steps.plan.outputs.kept }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1
           persist-credentials: false
+      - *rust-kept
       - id: plan
         env:
           INPUT_SHA: ${{ inputs.sha }}
@@ -198,52 +339,66 @@ jobs:
                      "duplicate-structure": "pyright",
                      **{gate: f"tool-types-{'ab'[2 * index // len(tool_types)]}"
                         for index, gate in enumerate(tool_types)}}
+          # Rime's Rust gates (tools/rust_gates.py): one green on main at the key this commit's gate reads
+          # is kept, run nowhere, its outcome main's (lint-finalize); any other runs on a job of its own,
+          # its tool family's installs restored and no Python environment made.
+          temp = Path(os.environ["RUNNER_TEMP"])
+          on_main = set((temp / "rust-kept.txt").read_text().split())
+          rust = json.loads((temp / "rust-keys.json").read_text())
+          kept = {gate: rust[gate]["key"] for gate in requested if gate in rust
+                  and f"rust-verdict-{os.environ['RUNNER_OS']}-{rust[gate]['key']}" in on_main}
           held = {}
           fast = []
           for gate in requested:
+              if gate in rust:
+                  if gate not in kept:
+                      held[gate] = {"name": gate, "gates": [gate], "python": "", "collects": False,
+                                    "rust": rust[gate]["family"]}
+                  continue
               if gate not in grouped:
                   fast.append(gate)
                   continue
               name = grouped[gate]
               held.setdefault(name, {"name": name, "gates": [], "python": "3.14" if name == "collect-3.14" else "",
-                                     "collects": name.startswith("collect-")})["gates"].append(gate)
+                                     "collects": name.startswith("collect-"),
+                                     "rust": ""})["gates"].append(gate)
           shards = list(held.values())
           if fast:
-              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "collects": False})
+              shards.insert(0, {"name": "fast", "gates": fast, "python": "", "collects": False, "rust": ""})
 
           with Path(os.environ["GITHUB_OUTPUT"]).open("a") as fh:
               fh.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
               fh.write(f"expected={json.dumps(requested, separators=(',', ':'))}\n")
+              fh.write(f"kept={json.dumps(kept, separators=(',', ':'))}\n")
           PY
 
   lint-shard:
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'lint'
+      && needs.lint-plan.outputs.shards != '[]'
     needs: lint-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # A Rust gate's Lean build of Rime runs 25-35 minutes on a runner's 4 cores where a change reaches its
+    # base modules, past the half hour the other gates are held to.
+    timeout-minutes: ${{ matrix.shard.rust && 60 || 30 }}
     strategy:
       fail-fast: false
       max-parallel: 14
       matrix:
         shard: ${{ fromJson(needs.lint-plan.outputs.shards) }}
     steps:
-      - name: Free runner disk space where it is short
-        shell: bash
-        # A runner commonly holds ample free space, and clearing its preinstalled SDKs costs one to three
-        # minutes a job: cleared only where under 40 GB is free.
-        run: |
-          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -ge 40 ] ||
-            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
+      - *free-disk
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-          fetch-depth: 0
+          # A Rust gate reads no history (tools/rust_gates.py's keys are the tree's).
+          fetch-depth: ${{ matrix.shard.rust && 1 || 0 }}
           persist-credentials: false
       - name: Verify exact commit
         env:
           INPUT_SHA: ${{ inputs.sha }}
           INPUT_BASE: ${{ inputs.base }}
+          SHARD_RUST: ${{ matrix.shard.rust }}
         shell: bash
         run: |
           set -euo pipefail
@@ -252,15 +407,17 @@ jobs:
             echo "Commit mismatch: expected $INPUT_SHA, got $actual" >&2
             exit 1
           fi
-          if [ -n "$INPUT_BASE" ]; then
+          if [ -n "$INPUT_BASE" ] && [ -z "$SHARD_RUST" ]; then
             git merge-base --is-ancestor "$INPUT_BASE" HEAD
             # Match fleet containers: let tools/base_history.sh pin origin/main to INPUT_BASE.
             git update-ref -d refs/remotes/origin/main || true
           fi
       - uses: astral-sh/setup-uv@v6
+        if: ${{ !matrix.shard.rust }}
         with:
           enable-cache: false
       - uses: actions/cache/restore@v4
+        if: ${{ !matrix.shard.rust }}
         with:
           path: |
             ${{ env.UV_CACHE_DIR }}
@@ -268,6 +425,18 @@ jobs:
           key: uv-cpu-v3-${{ runner.os }}-${{ hashFiles('uv.lock', 'locks/cpu.txt', '.python-version') }}
           restore-keys: |
             uv-cpu-v3-${{ runner.os }}-
+      - uses: actions/cache/restore@v4
+        if: matrix.shard.rust
+        with:
+          path: *rust-tools-path
+          key: *rust-tools-key
+          restore-keys: *rust-tools-restore
+      - uses: actions/cache/restore@v4
+        if: matrix.shard.rust == 'lean'
+        with:
+          path: *rime-lean-path
+          key: *rime-lean-key
+          restore-keys: *rime-lean-restore
       - uses: actions/cache/restore@v4
         if: matrix.shard.collects
         with:
@@ -289,6 +458,7 @@ jobs:
       # `collect-*` gates fetch their fixtures and put rust/'s extension in place themselves
       # (tools/lint_inputs.sh's `collected`).
       - name: Install locked CPU environment
+        if: ${{ !matrix.shard.rust }}
         env:
           ARMADA_INSTALL_PYTHONS: ${{ steps.pythons.outputs.list }}
           ARMADA_FIXTURES: skip
@@ -301,11 +471,12 @@ jobs:
           SHARD_NAME: ${{ matrix.shard.name }}
           SHARD_GATES_JSON: ${{ toJson(matrix.shard.gates) }}
           SHARD_PYTHON: ${{ matrix.shard.python }}
+          SHARD_RUST: ${{ matrix.shard.rust }}
         shell: bash
         run: |
           set -uo pipefail
           python3 - <<'PY'
-          import json, os, subprocess, time
+          import json, os, subprocess, sys, time
           from pathlib import Path
 
           default_py = Path(".python-version").read_text().strip()
@@ -318,7 +489,8 @@ jobs:
 
           env = {
               **os.environ,
-              "PYTHON": str(venv / "bin" / "python"),
+              # A Rust gate's tools/rust_gates.py runs on the runner's own Python: its shard makes none.
+              "PYTHON": sys.executable if os.environ["SHARD_RUST"] else str(venv / "bin" / "python"),
               "PATH": f"{venv / 'bin'}:{os.environ.get('PATH', '')}",
               "PYRIGHT_PYTHON_CACHE_DIR": str(runner_tmp / "pyright"),
               "BASE": base,
@@ -380,6 +552,7 @@ jobs:
           INPUT_BASE: ${{ inputs.base }}
           INPUT_NONCE: ${{ inputs.nonce }}
           EXPECTED_JSON: ${{ needs.lint-plan.outputs.expected }}
+          KEPT_JSON: ${{ needs.lint-plan.outputs.kept }}
         shell: bash
         run: |
           set -euo pipefail
@@ -389,7 +562,9 @@ jobs:
 
           expected = json.loads(os.environ.get("EXPECTED_JSON") or "[]")
           shards_dir = Path(os.environ["RUNNER_TEMP"]) / "shards"
-          outcomes = {}
+          # A Rust gate main kept green at this commit's key ran nowhere (lint-plan): its outcome is main's.
+          outcomes = {gate: {"gate": gate, "exit": 0, "seconds": 0.0, "tail": f"green on main at {key}"}
+                      for gate, key in json.loads(os.environ.get("KEPT_JSON") or "{}").items()}
           if shards_dir.is_dir():
               for path in sorted(shards_dir.glob("*.json")):
                   for row in json.loads(path.read_text()):
