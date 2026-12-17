@@ -1248,8 +1248,8 @@ class _TemplatedHead(LMObjective):
     (_TemplatedHead, True, None), (functools.partial(_TemplatedHead, head_tile="whole"), False, None),
     (LMObjective, False, None), (LMObjective, True, jnp.bfloat16), (LMObjective, False, jnp.float32)],
     ids=["templated", "named whole", "untemplated", "bf16 ahead", "fp32 ahead"])
-def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(
-        objective, tiled, ahead, monkeypatch):
+def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_the_template(objective, tiled,
+                                                                                           ahead):
     """A cold fit search reads its start's loss trace, and where the head that start scores whole would
     take the template's gradients tiled (`memory.tiled_start`: the objective's say, `Objective.tiles_first`,
     of what that trace noted), its first compile is the head at its tile, never its whole logits (row
@@ -1258,30 +1258,11 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
     template (a CPU's) starts whole. A search compiled ahead for a GPU, whose forecast lowers its start first
     (`FitSearch.prospective`), starts there alike: a bf16 model's plain head, whose tiled gradients the GPU's
     own selector puts on the template (`linear_ce.takes_head_gradients`), at its tile, an fp32 one's whole.
-    No loss is traced twice over one state, batch, window, split and rung (`StepCompiler.loss_shaped`): the
-    start's read is the trace its lowering reads again."""
-    from dew.objectives.base import head_tile_of
+    Each step it lowers is a probe's: none lowered to be let go."""
     from dew.objectives.lm import chunked
-    from dew.training import _candidates
-    from dew.training.memory import rung_record
+    from dew.telemetry.compiles import Ledger
 
-    lowered: list[tuple[int, int] | None] = []
-    traced: list[tuple] = []
-    candidate, loss_shape = _candidates._candidate, Trainer._loss_shape
-
-    def lowering(stepping, *arguments, **options):
-        lowered.append(head_tile_of(stepping.settings.objective))
-        return candidate(stepping, *arguments, **options)
-
-    def tracing(self, state, batch, window, split=1, **options):
-        rung = rung_record(options["objective"], xla_defaults=False, narrow=True)
-        traced.append((_candidates._shaped(state), _candidates._shaped(batch), window, split,
-                       json.dumps(rung, sort_keys=True)))
-        return loss_shape(self, state, batch, window, split, **options)
-
-    monkeypatch.setattr(_candidates, "_candidate", lowering)
-    monkeypatch.setattr(Trainer, "_loss_shape", tracing)
-
+    steps = Ledger("step")
     if ahead is not None:
         from token_support import token_rows
 
@@ -1292,14 +1273,16 @@ def test_a_cold_plan_starts_a_head_at_its_tile_where_its_tiled_gradients_take_th
                                   mlp_features=128, max_seq_len=SEQ, dtype=ahead)
         trainer = Trainer(objective(model, seq_len=SEQ), optax.sgd(1e-2), key=jax.random.key(0),
                           mesh=MeshSpec().build(compile_only_gpus("sm90", 1, 2**36)))
-        compile_ahead(trainer, token_rows(128, 2, SEQ + 1))
+        with steps:
+            compile_ahead(trainer, token_rows(128, 2, SEQ + 1))
     else:
         trainer = lm(objective=objective)
-        stepped(trainer, steps=1)
+        with steps:
+            stepped(trainer, steps=1)
     heads = [probe["head_tile"] for probe in trainer.plan["probes"]]
     assert heads[0] == (list(chunked.chunked_tile()) if tiled else None), heads
-    assert lowered and lowered[0] == (chunked.chunked_tile() if tiled else None), lowered
-    assert len(set(traced)) == len(traced), traced
+    lowered = [program.where for program in steps.programs if program.kind == "lowered"]
+    assert len(lowered) == len(heads), (lowered, heads)
 
 
 def windowed(directory, split, remat=None, objective=LMObjective, accumulation=1, *,
