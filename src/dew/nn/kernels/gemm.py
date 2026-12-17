@@ -394,7 +394,9 @@ def _pulled(call: _Call, operands, cotangent, live, saved: tuple = (), *, hook: 
         laid = pulled_sides(hook.sides, tokens.shape)
         if laid is None or hook.fn is None or operand or len(matrices) > 1 or d_products[0] is None or any(
                 part is not None for part in (prologue, gather, scatter, applied)):
-            raise _unhooked("its sides spanning the cotangent's rows or columns")
+            raise selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
+                "cotangent_side", "a product's rows' cotangent's consumers fuse into a plain call's input "
+                "gradient alone, its sides spanning the cotangent's rows or columns"), iter(()))
         dims = tuple(tuple(side.axes) for side in hook.sides)
         consumers = (RowsCotangent(hook.fn, jnp.dtype(tokens.dtype).name, dims, len(stored_as) > 1), *laid,
                      tuple(map(jnp.dtype, stored_as)))
@@ -2077,10 +2079,7 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
     rounded, d_operand = wide if wide_rows else jnp.dtype(lhs.dtype), None
     stored = rounded if prologue is None else operand_dtype  # the last product's, as its reader rounds it
     if consumers is not None:
-        made = consumed(consumers, *reached[0], group_sizes, stored, operand_dtype, options)
-        if made is None:
-            raise _unhooked("on a template's launch its plain product's runs on, its tile kept")
-        return made, (), None
+        return consumed(consumers, *reached[0], group_sizes, stored, operand_dtype, options), (), None
     whole = launched_whole(lhs, reached, group_sizes, prologue_arrays, options['first'], options['gather'])
     taken = (None if entrywise
              else _one_launch(reached, group_sizes, operand_dtype, options, whole=whole))
@@ -2132,12 +2131,6 @@ def _input_cotangents(lhs, d_products: tuple, matrices: tuple, group_sizes, prol
                                              d_operand, compute, plain)
     sides = tuple(_as_cotangent(d, a) for d, a in zip(d_prologue, prologue_arrays, strict=True))
     return d_lhs.astype(wide if wide_rows else lhs.dtype), sides, None
-
-
-def _unhooked(where: str) -> selection.KernelRefused:
-    """A rows' cotangent's consumers refused but `where` they fuse (`_pulled`'s hook): the program as written."""
-    return selection.KernelRefused(generation.Choice.GROUPED_MATMUL.value, "mosaic", selection.Refusal(
-        "cotangent_side", f"a rows' cotangent's consumers fuse in a plain call's input gradient, {where}"), iter(()))
 
 
 def _entrywise(lhs, prologue, arrays: tuple, axes_of: tuple, plain: dict) -> bool:
