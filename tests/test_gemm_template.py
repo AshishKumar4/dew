@@ -401,6 +401,28 @@ def test_a_grouped_products_row_sums_of_whole_tile_groups_are_its_blocks():
                     truth_fn=functools.partial(whole, wide=jnp.float64, out=jnp.float64))
 
 
+@pytest.mark.parametrize("name", ["sm90", "sm100"])
+def test_a_96_deep_product_runs_its_last_step_partial_rather_than_copy_its_operands_padded(name):
+    """Row 17199: an indexer's keys times its queries, 96 deep in bf16 (8192 keys, 32768 query columns), on
+    an H100 and a B200: its tile's step one swizzled tile (64, `mosaic_gpu.partial_step`), its last step run
+    partial over the depth (TMA's bounded loads, `_partial_axes`), priced below a 128-deep step's tile beside
+    the copies padding both operands to 128 (`_padded_seconds`), so its launch pads neither operand."""
+    rows, depth, width = 8192, 96, 32768
+
+    def product(keys, queries):
+        return gemm.gemm(keys, queries, None, out_dtype=jnp.float32)
+
+    shapes = (jax.ShapeDtypeStruct((rows, depth), jnp.bfloat16),
+              jax.ShapeDtypeStruct((depth, width), jnp.bfloat16))
+    with generation.assumed(name), generation.chosen(grouped_matmul="mosaic"), tuning.seen() as launched:
+        traced = jax.make_jaxpr(product)(*shapes)
+    [launch] = [each for each in launched if isinstance(each.op, grouped_matmul.MosaicGmm)]
+    assert launch.config.block_k == 64, launch.config
+    padded = [eq.outvars[0].aval.shape for eq in programs.equations(traced.jaxpr)
+              if eq.primitive.name == "pad"]
+    assert not padded, padded
+
+
 DECODE_CELLS = [("sm80", False, 256, 384), ("sm80", True, 2048, 1024), ("sm90", False, 2048, 1024),
                 ("sm90", True, 256, 384)]
 """Each GPU in each orientation, at each extent by turns: every pair of a GPU, an orientation and an extent

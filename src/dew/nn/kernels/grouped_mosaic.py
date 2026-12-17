@@ -1816,9 +1816,47 @@ class MosaicGmm(_Mosaic):
                       else pricing.best_splits(self._priced(ba, tile, target), tile.stages))
             split = dataclasses.replace(tile, splits=splits)
             candidates.append(split if splits > 1 and self.takes(ba, split, target) else tile)
+        if plain is not None and (partial := self._partial_depth(ba, plain, target)) is not None:
+            candidates.append(partial)
         if len(candidates) <= 1:
             return candidates[0] if candidates else None
-        return min(candidates, key=lambda each: self._walk_seconds(ba, each, target))
+        return min(candidates, key=lambda each: self._walk_seconds(ba, each, target)
+                   + self._padded_seconds(ba, each, target))
+
+    def _partial_depth(self, ba, tile: tiling.Tiles, target) -> tiling.Tiles | None:
+        """A tile whose last step runs partial over a depth `tile`'s step does not divide (`_partial_axes`:
+        its step one swizzled tile, `mosaic_gpu.partial_step`), where `tile` pads the call's operands to whole
+        steps (row 17199: an indexer's 96-deep keys and queries, padded to 128 for a 128-deep step and copied
+        whole beside the launch); None where `tile` divides the depth or runs it partial, or none holds."""
+        from .templates.gemm import mosaic_gpu, pricing
+
+        dtype = self._operand_dtype(ba)
+        step, (_, depth, _) = mosaic_gpu.partial_step(dtype), self._generated_extents(ba)
+        if depth is None or depth % tile.block_k == 0 or tile.block_k == step:
+            return None
+        partial = self._derived(ba, target, admits=lambda each: each.block_k == step)
+        if partial is None:
+            return None
+        family = pricing.family_of(partial, dtype, target)
+        return partial if self._partial_axes(ba, family, target, partial)[0] else None
+
+    def _padded_seconds(self, ba, tile: tiling.Tiles, target) -> float:
+        """The seconds the copies padding the call's operands to `tile`'s whole steps take beside its launch
+        (`_aligned_operands`, each a read of the operand and a write of it padded at the device's memory
+        rate, and a launch): none where `tile` divides the depth or runs its last step partial
+        (`_partial_axes`), or the device states no rate."""
+        from .templates.gemm import pricing
+
+        _, depth, width = self._generated_extents(ba)
+        family = pricing.family_of(tile, self._operand_dtype(ba), target)
+        if (depth is None or depth % tile.block_k == 0 or not target.memory_rate
+                or self._partial_axes(ba, family, target, tile)[0]):
+            return 0.0
+        padded = axes.whole(depth, tile.block_k)
+        tokens, kernel = ba.arguments['tokens'], ba.arguments['kernel']
+        rows, matrices = math.prod(tokens.shape[:-1]), kernel.size // (depth * width)
+        moved = ((rows * tokens.dtype.itemsize + matrices * width * kernel.dtype.itemsize) * (depth + padded))
+        return moved / target.memory_rate + 2 * target.launch_seconds
 
     def _priced(self, ba, tile: tiling.Tiles, target) -> pricing.SplitWalk | None:
         """A decode-sized or dense call's walk at `tile` as its launch walks it (`pricing.gmm_walk`), priced
