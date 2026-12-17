@@ -17,7 +17,7 @@ from test_tuning import launched, operands, step
 
 from dew import _cache
 from dew._files import write_atomically
-from dew.nn.kernels import generation, tuning
+from dew.nn.kernels import generation, tuning_run
 
 
 def mode_settle(args) -> list:
@@ -37,7 +37,7 @@ def mode_settle(args) -> list:
     # configs each launch took once the pool settled them.
     traces: list = []
     with generation.assumed("sm80"):
-        tuning.tune(lambda: lowered_for(program, (), "sm80", kept=traces))
+        tuning_run.tune(lambda: lowered_for(program, (), "sm80", kept=traces))
     return launched(traces[-1].jaxpr)
 
 

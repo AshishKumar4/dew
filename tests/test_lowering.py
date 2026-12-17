@@ -452,8 +452,8 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
     """`layers` bf16 Mamba layers of one shape in series, forward and backward, their selective scans the
     template's where its selector takes the call (`recurrence_selective.SELECTIVE`, the template chosen),
     lowered for `generation_name` after its launches are settled as the trainer settles a step's
-    (`tuning.tune`)."""
-    from dew.nn.kernels import tuning
+    (`tuning_run.tune`)."""
+    from dew.nn.kernels import tuning_run
     from dew.nn.kernels.generation import chosen
     from dew.nn.mixers.mamba import Mamba
 
@@ -472,7 +472,7 @@ def _mamba1_lowered(generation_name: str, layers: int = 1):
 
     mesh = gpu_mesh(Mesh(np.array(jax.devices()[:1]), ('data',)), generation_name)
     with assumed(generation_name), jax.sharding.use_abstract_mesh(mesh), chosen(selective_scan="mosaic_gpu"):
-        return tuning.tune(lower)
+        return tuning_run.tune(lower)
 
 
 @pytest.mark.parametrize(("step", "kind"), [(lambda rows: _norm_step(rows, 2048), "triton"),

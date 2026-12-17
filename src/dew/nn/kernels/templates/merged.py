@@ -43,7 +43,7 @@ from dew.nn.decode_geometry import ungrouped_rows
 from dew.nn.derivative_kinds import KernelGlue
 from dew.nn.derivatives import Realization, Statement, bind
 from dew.nn.kernels import generation, launches, selection, targets, tuning
-from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, report
+from dew.nn.kernels.templates import attention_algebra as algebra, emission, emitted, merged_mosaic, refusals
 from dew.nn.kernels.templates.attention import Initial, Kind, kept_dtype, kinds_of, output_hooked_rows
 from dew.nn.kernels.templates.axes import whole
 from dew.nn.kernels.templates.hooks import NO_HOOK, Hook, Side
@@ -548,11 +548,11 @@ class MergedPadded(tuning.KernelOp):
     def remaining(self, ba) -> MergeConfig | None:
         target = generation.gpu_target()
         launch, derived = self._planned(ba, target)
-        if not report.refused(self, ba, derived, target):
+        if not refusals.refused(self, ba, derived, target):
             return derived
         for block in _candidate_blocks(self.width, launch.slices, mosaic=True):
             candidate = MergeConfig(block)
-            if not report.refused(self, ba, candidate, target):
+            if not refusals.refused(self, ba, candidate, target):
                 return candidate
         return None
 
