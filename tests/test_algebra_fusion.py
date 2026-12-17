@@ -1675,6 +1675,41 @@ def test_a_hyper_connections_write_and_the_next_sites_statistic_run_as_one_launc
     assert len(statistics) == 1 and statistics[0].arguments.arguments.get("table") is not None, launches
 
 
+def test_a_hyper_connections_write_summed_by_rows_another_row_lays_takes_no_statistic_launch():
+    """A hyper-connection's write (`hyper_connections.mix_streams`) of as many tokens as batches, each token's
+    streams flattened by a reshape that transposes the batch and the token first (`jax.lax.reshape`'s
+    `dimensions`), then squared and summed: each sum is another row's than the streams' own row's at that
+    place, of the same shape, so the pass forms no statistic launch over it (`statistics.written`), and the
+    step through its compile point (`dew.jit`, an H100's launches interpreted) computes as written
+    (`jax.jit`), bit for bit, every row's values distinct."""
+    import dew
+    from dew.nn import hyper_connections
+    from dew.nn.kernels import norm_swiglu, tuning
+
+    bf16, f32 = jnp.bfloat16, jnp.float32
+
+    def step(streams, comb, post, output):
+        written = hyper_connections.mix_streams(post, comb, output, streams)
+        flat = jax.lax.reshape(written, (2, 2, 4 * 128), dimensions=(1, 0, 2, 3))
+        return written, jnp.sum(jnp.square(flat.astype(f32)), axis=-1)
+
+    def quarters(key, shape, low, high):
+        # Quarters: each product, sum and square of the step exact in bf16 or fp32 in any order of its sums.
+        return jax.random.randint(key, shape, low, high).astype(f32) / 4
+
+    streamed = (2, 2, 4, 128)
+    keys = jax.random.split(jax.random.key(17599), 4)
+    # Each row its own offset, so a sum of another row's values is another value.
+    rows = jnp.arange(4, dtype=f32).reshape(2, 2, 1, 1)
+    operands = ((quarters(keys[0], streamed, -8, 8) + rows).astype(bf16),
+                quarters(keys[1], (*streamed[:3], 4), 0, 4), quarters(keys[2], streamed[:3], 0, 8),
+                quarters(keys[3], (*streamed[:2], streamed[3]), -8, 8).astype(bf16))
+    with generation.assumed("sm90", interpreted=True), tuning.seen() as launches:
+        written = dew.jit(step)(*operands)
+    assert_equal(written, jax.jit(step)(*operands))
+    assert not [each for each in launches if isinstance(each.op, norm_swiglu.FormedStatistics)], launches
+
+
 @pytest.mark.mesh(devices=2)
 @pytest.mark.parametrize("placed", ["one device", "tokens split"])
 def test_a_read_norms_reverse_forms_the_streams_a_remat_forms_again_for_it_alone(placed):
