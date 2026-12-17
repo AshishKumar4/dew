@@ -113,8 +113,7 @@ def test_a_hooked_launchs_residency_is_judged_against_the_bare_products_mosaic_t
         (plain,) = bare()[-1:]
         assert plain.kernel == "xla" and plain.mosaic is not None, plain
         # A bare tile of one more program a multiprocessor than the hooked one's, on its bundle.
-        more = dataclasses.replace(plain, mosaic=dataclasses.replace(plain.mosaic,
-                                                                     programs=plain.mosaic.programs + 1))
+        more = plain._replace(mosaic=dataclasses.replace(plain.mosaic, programs=plain.mosaic.programs + 1))
         hooked = [grouped_matmul.Weighed("mosaic", plain.mosaic, plain.tokens)]
         assert not fused_gemm.hooked_resident(hooked, lambda: [more])
         assert fused_gemm.hooked_resident(hooked, bare)
