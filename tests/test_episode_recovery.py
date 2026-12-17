@@ -104,17 +104,21 @@ class _Policy:
 
 def test_a_policy_of_the_protocol_before_counts_draws_a_default_cohort_and_is_refused_a_counted_one():
     """A policy whose draws take no `loop_passes` (the `EpisodeInference` protocol before a looped model's
-    counts) draws a cohort at no count as Dew's own policy draws it, each draw called as the protocol states
-    it, and a cohort asked at a count of passes is refused before any environment opens
+    counts) draws a cohort at no count as Dew's own policy draws it (each episode's draws; its environment's
+    observations are its own process's), each draw called as the protocol states it, and a cohort asked at a
+    count of passes is refused before any environment opens
     (`rollouts.counted`, row 17569: every draw was passed `loop_passes=None` and refused); a count is
     asked of a call that takes it, by name or by its keywords, alone."""
     from dew.inference.rollouts import counted
+
+    def draws(episodes) -> tuple:
+        return tuple(tuple(transition.action for transition in episode.transitions) for episode in episodes)
 
     trainer, collector = build(environment())
     state = trainer.initial_state()
     episodes = collect(collector, state)
     before = replace(collector, policy=_Policy(collector.policy))
-    assert collect(before, state) == episodes
+    assert draws(collect(before, state)) == draws(episodes)
     with pytest.raises(TypeError):
         before.episodes(replace(cohort_snapshot(state), loop_passes=2), [Task("31")], GROUPS)
 
