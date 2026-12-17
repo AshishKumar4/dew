@@ -2000,11 +2000,13 @@ mod tests {
         use crate::egraph::session::{TypedNodeDef, TypedRegionJob, TypedSeed};
         use crate::engine::Saturation;
         use crate::pricing::{
-            ChunkPriceSpec, FormsTable, LeafPriceInfo, ParamPriceInfo, PriceSchedule, PricedTarget,
-            RegionPriceSpec, ShapedParamKind,
+            ChunkPriceSpec, LeafPriceInfo, ParamPriceInfo, PriceSchedule, RegionPriceSpec,
+            ShapedParamKind,
         };
         use crate::scan_rules::ChunkSpec;
-        use rime_facts::target_by_sku;
+        use rime_facts::catalog::target_by_sku;
+        use rime_facts::op_work::FormsTable;
+        use rime_facts::work::PricedTarget;
 
         let h100 = PricedTarget::new(target_by_sku("h100", "sm_90a").expect("H100 present"))
             .expect("valid target");
