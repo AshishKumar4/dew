@@ -751,10 +751,11 @@ class EpisodeCollector:
                                     lambda: described)
             if self.cache is not None:
                 policy = _ServedTurns.over(policy, self, sampling, rows=ids.size * samples)
-            # A count asked of the policy that draws alone where one is set, refused on every process before
-            # any environment opens where one's takes none (`rollouts.counted`, row 17569).
-            counted_by = agreed("episode count admission",
-                                lambda: counted(policy, snapshot.loop_passes, "an episode policy"))
+            # A count asked of the policy that draws alone where one is set (the cohort's, agreed above),
+            # refused on every process before any environment opens where one's takes none
+            # (`rollouts.counted`, row 17569); a default cohort asks none and agrees nothing more.
+            counted_by = {} if snapshot.loop_passes is None else agreed(
+                "episode count admission", lambda: counted(policy, snapshot.loop_passes, "an episode policy"))
         except BaseException:
             # Every process meets a failed or differing preparation or server: none holds a server for a
             # later cohort, which every process then makes alike.
