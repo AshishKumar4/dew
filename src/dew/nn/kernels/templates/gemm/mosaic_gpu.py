@@ -1640,8 +1640,6 @@ def _gmm_shape_refused(lhs, rhs, tiles: Tiles, extents: tuple, interpret, *, dty
     ranged_refused(lhs, tiles.block_k, ranges, prologue is None or None, scales, step_scales, mx_scales,
                    tiles.splits > 1 or None)
     family = family_of(tiles, dtype)
-    if not family.holds_columns(tiles.block_n):
-        raise ValueError(f"{tiles} is wider than the {family.name} family issues a tile (`holds_columns`)")
     plain = all(each is None for each in (scales, step_scales, mx_scales))
     _gmm_refused(rhs, tiles, extents, columns=columns, dense=dense, first=first, paired=paired,
                  partial=partial_runs(tiles, dtype, interpret, transpose_rhs=transpose_rhs, plain=plain,

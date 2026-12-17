@@ -411,8 +411,8 @@ class Issuer[Accumulator](abc.ABC):
     def holds_columns(self, columns: int) -> bool:
         """Whether a tile `columns` wide is one this family issues: any width its products and accumulator
         turns take; a family issuing its whole tile as one product, none past that product
-        (`mosaic_sm100.Tcgen05Rings64`). The one width rule a derived tile, a pinned or stored one and a
-        direct call all meet (`pricing.granular_tile`, `mosaic_gpu._gmm_shape_refused`)."""
+        (`mosaic_sm100.Tcgen05Rings64`). The one width rule every tile meets as it is made
+        (`gemm.tiling.Tiles`): a derived one, a pinned or stored one, and a direct product's or gradient's."""
         del columns
         return True
 

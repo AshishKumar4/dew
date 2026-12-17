@@ -211,29 +211,21 @@ def test_a_grouped_decodes_tiles_read_their_groups_live_rows_and_compute_every_g
 def test_a_64_row_tcgen05_tile_is_at_most_one_product_wide_however_it_is_stated():
     """Row 17329 review: one CTA's 64-row tcgen05 tile issues its whole tile as one product
     (`mosaic_sm100.Tcgen05Rings64.holds_columns`), at most tcgen05's 256 columns (Mosaic GPU lowers none
-    wider but 512; a B200's 64 x 384 tile did not lower): a decode step's grouped launch on a B200 takes no
-    pin of a 64 x 384 tile where it takes a 64 x 256 one, and `gmm` called directly at it refuses it as it
-    traces."""
+    wider but 512; a B200's 64 x 384 tile did not lower): no 64 x 384 tile is made, so neither a derivation,
+    a pin, a stored pick nor a direct product or gradient takes one; a decode step's grouped launch on a B200
+    takes a pin of a 64 x 256 one."""
     experts, depth, width = 8, 256, 768
     sizes = np.full((experts,), 2, np.int32)
     shapes = (jax.ShapeDtypeStruct((2 * experts, depth), jnp.bfloat16),
               jax.ShapeDtypeStruct((experts, depth, width), jnp.bfloat16))
-
-    def half_lane(block_n: int) -> tiling.Tiles:
-        return tiling.Tiles(64, block_n, 64, 2, 1, family="tcgen05.64")
-
+    with pytest.raises(ValueError, match="holds_columns"):
+        tiling.Tiles(64, 384, 64, 2, 1, family="tcgen05.64")
     with generation.assumed("sm100"):
         with tuning.seen() as seen:
             jax.eval_shape(lambda x, w: gemm.gemm(x, w, sizes, out_dtype=jnp.bfloat16), *shapes)
         [launch] = [each for each in seen if isinstance(each.op, grouped_matmul.MosaicGmm)]
-        taken = {block_n: launch.op.pinnable(launch.arguments,
-                                             launch.op.completed(launch.arguments, half_lane(block_n)))
-                 for block_n in (256, 384)}
-        assert taken == {256: True, 384: False}, taken
-        direct = functools.partial(mosaic_gpu.gmm, tiles=half_lane(384), transpose_rhs=False,
-                                   out_dtype=jnp.bfloat16, multiprocessors=148)
-        with pytest.raises(ValueError, match="holds_columns"):
-            jax.eval_shape(direct, *shapes, jax.ShapeDtypeStruct((experts,), jnp.int32))
+        pinned = launch.op.completed(launch.arguments, tiling.Tiles(64, 256, 64, 2, 1, family="tcgen05.64"))
+        assert launch.op.pinnable(launch.arguments, pinned), pinned
 
 
 def _nvfp4_chain_up():
