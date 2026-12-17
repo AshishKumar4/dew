@@ -153,8 +153,7 @@ def _discover(region, inputs):
     made: list = []
     token = _FUSIBLES.set(made)
     try:
-        with (gemm.unbuilt(), generation.routes(alone=True) as routes, _cache.KERNEL_SEEN(None),
-              grouped_matmul.weighed_facts()):
+        with gemm.unbuilt(), generation.routes(alone=True) as routes, _cache.KERNEL_SEEN(None):
             jax.eval_shape(region, *inputs)
     finally:
         _FUSIBLES.reset(token)
@@ -217,8 +216,7 @@ def analysis(region, *inputs) -> Analysis:
         # fusible product needs the fuser's own stage, launch and price decisions.
         made, found = _discover(region, inputs)
         if made:
-            with (generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None),
-                  grouped_matmul.weighed_facts(), gemm.unbuilt()):
+            with generation.routes(alone=True) as found, _cache.KERNEL_SEEN(None), gemm.unbuilt():
                 jax.eval_shape(functools.partial(_fuse, region), inputs)
     except KernelRefused as refusal:
         return Analysis(None, None, None, refused=str(refusal))

@@ -550,8 +550,10 @@ class _Bound:
 
 
 def _weighed(call: base.Call, kernel: str) -> Weighed:
-    """`call`, which selected `kernel`, as a weighing reads it (`Weighed`)."""
-    if (bound := call.bound.get(MosaicGmm.name)) is None:
+    """`call`, which selected `kernel`, as a weighing reads it (`Weighed`): its derived tile where its launch
+    is the Mosaic template's, the one a weighing reads (`fused_gemm._mosaic_launch`), none derived for any
+    other."""
+    if kernel != MosaicGmm.name or (bound := call.bound.get(MosaicGmm.name)) is None:
         return Weighed(kernel, None, None)
     template, ba = bound
     return Weighed(kernel, template.derived(ba, generation.gpu_target()),
