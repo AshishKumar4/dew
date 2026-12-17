@@ -310,13 +310,26 @@ the order its batches are delivered, whole batches each, a short one filled (`de
 those of that order and of the reads that make it."""
 
 
-def delivers(pipeline: Pipeline) -> bool:
-    """Whether a ramped read of `pipeline` deals its balance in its batches' delivery order, whole batches
-    each, a short one filled (`delivered`): a balanced batch some stage after moves (`_MOVES`)."""
+def dealt_after(pipeline: Pipeline, *, ramped: bool) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """The stages written after `pipeline`'s balanced batch, split where its balance deals its rows, each
+    side in its written order (docs/design/data.md, the `balance` rule): those that move the read's
+    batches before it deals them, where a batch ramp's steps, which it deals out of those batches, cut
+    them (`ramped`, `delivered`); and those that run on the batches it deals, at their places in its
+    order, every other one: unramped, every stage after the batch, a stage moving batches moving the
+    dealt ones. One plan, which the indexed read (`delivered`) and the elastic read
+    (`_delivered_stream`, `dew.data.lowering._Build.elastic_batches`) both run."""
     from dew.data.lowering import _MOVES
 
-    return pipeline.fixed_batch.balance is not None and any(
-        isinstance(pipeline.stages[at], _MOVES) for at in pipeline.after_batch)
+    after = pipeline.after_batch
+    moving = tuple(at for at in after if ramped and pipeline.fixed_batch.balance is not None
+                   and isinstance(pipeline.stages[at], _MOVES))
+    return moving, tuple(at for at in after if at not in moving)
+
+
+def delivers(pipeline: Pipeline) -> bool:
+    """Whether a ramped read of `pipeline` deals its balance in its batches' delivery order, whole batches
+    each, a short one filled (`delivered`): a balanced batch some stage after moves (`dealt_after`)."""
+    return bool(dealt_after(pipeline, ramped=True)[0])
 
 
 def _delivered_as(rows: pygrain.MapDataset, *, order: pygrain.MapDataset, size: int) -> pygrain.MapDataset:
@@ -332,16 +345,12 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
     (`Filled`, its repeats as `repeats` says: marked where `counted`, the read's own rows, else kept), each
     rows' counts held where the stage holds
     a batch's (`dew.data.completion`, a row at a time, over the batches a window draws; none where not
-    `counted`); and the stages after the batch left to run, in their order: those that hold no place in it,
-    and those that make each batch's payload (a map), which run on the batches the balance deals. With no
-    ramp, or no stage that moves the batches, `rows` as they are: a balance deals each batch whole wherever
-    it goes."""
-    from dew.data.lowering import _MOVES
-
-    after = pipeline.after_batch
-    if not partition.ramp or not delivers(pipeline):
-        return rows, after
-    placing = [at for at in after if isinstance(pipeline.stages[at], _MOVES)]
+    `counted`); and the stages after the batch left to run on the batches the balance deals, in their
+    written order (`dealt_after`). With no ramp, or no stage that moves the batches, `rows` as they are,
+    every stage after the batch left to run on the dealt batches."""
+    placing, dealt = dealt_after(pipeline, ramped=bool(partition.ramp))
+    if not placing:
+        return rows, dealt
     if len(rows) != sys.maxsize and len(rows) % size:
         # A short last batch dropped where the batch drops it, else filled as the read fills one.
         drop = pipeline.fixed_batch.drop_remainder
@@ -361,7 +370,7 @@ def delivered(build: _Build, rows: pygrain.MapDataset, pipeline: Pipeline, parti
             blocks = evenly(None if window is None else window * size)
             placing_order = functools.partial(_delivered_as, order=order, size=size)
             rows = released_in_place(rows, placing_order, hold, ROWS, blocks=blocks)
-    return rows, tuple(at for at in after if at not in placing)
+    return rows, dealt
 
 
 @dataclasses.dataclass(frozen=True)
@@ -379,12 +388,12 @@ def _delivered_stream(build: _Build, rows: pygrain.IterDataset, pipeline: Pipeli
     """An elastic read's whole order of `rows` as `delivered`'s, a stream: batches of `size` rows, a short
     last one dropped where the batch drops it, else filled as the read fills one, every row marked
     (`_Filled`), each batch kept whole through every stage after the batch that moves its batches
-    (`_MOVES`), in their order, then given row by row; each rows' counts held a row at a time where the last
-    stage that holds a batch's does (`Completed`)."""
-    from dew.data.lowering import _MOVES, _as_iter
+    (`dealt_after`), in their order, then given row by row; each rows' counts held a row at a time where the
+    last stage that holds a batch's does (`Completed`)."""
+    from dew.data.lowering import _as_iter
 
     drop = pipeline.fixed_batch.drop_remainder
-    placing = [at for at in pipeline.after_batch if isinstance(pipeline.stages[at], _MOVES)]
+    placing, _ = dealt_after(pipeline, ramped=True)
     batched = _as_iter(rows, build.loading).batch(size, drop_remainder=drop, batch_fn=list)
     # Whole batches, so the batches the stages move hold their rows, and their marks, wherever they go.
     placed = batched if drop else batched.map(_Filled(size))

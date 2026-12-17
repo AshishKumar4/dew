@@ -597,7 +597,7 @@ def test_a_ramped_balanced_read_delivers_its_batches_through_the_steps_after_the
 
 
 def seen(batch):
-    """`batch` with the field the random step after it reads (`drawn_on_seen`), made by a map written first."""
+    """`batch` with the field a random step after it reads (`drawn_on_seen`): a map written before it."""
     return {**batch, "seen": np.asarray(batch["index"])}
 
 
