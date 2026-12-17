@@ -588,7 +588,7 @@ def test_a_replayed_stream_saved_naming_its_layout_where_it_moved_replays():
     with spelled(now=True):
         then = codec.encode(SegmentBound(4))
         stream = Replayed(batches)
-        next(stream), next(stream)
+        list(itertools.islice(stream, 2))
         state = stream.get_state()
     held = codec.unpack_dict_of_byte_arrays(written)
     assert then == codec.pack_dict_of_byte_arrays(
