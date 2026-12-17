@@ -641,11 +641,17 @@ def _timings(value: Mapping[str, object]) -> set[object]:
     return found
 
 
+SAVED_TIMINGS = {"reader": ("reader", False, False), "writer": ("writer", False, False),
+                 "writer, its step a local copy alone": ("writer", True, False),
+                 "writer over a pretrained decoder, its step a local copy alone": ("writer", True, True)}
+"""Each run the untimed witness saves: its memory's timing, whether its step is a local copy alone, and
+whether its loop is the run's own over a pretrained decoder (`DecoderRunConfig.loop`) or its model's."""
+
+
 @pytest.mark.mesh
-@pytest.mark.parametrize(("timing", "local"), [("reader", False), ("writer", False), ("writer", True)],
-                         ids=["reader", "writer", "writer, its step a local copy alone"])
+@pytest.mark.parametrize("case", list(SAVED_TIMINGS))
 def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_at_the_timing_it_ran(
-        tmp_path, monkeypatch, timing, local):
+        tmp_path, monkeypatch, case):
     """A language model run whose loop memory ran at `timing` (`ResidualReads.memory_timing`), trained by
     Muon and saved as a Dew before the timing was recorded saved it: its `run.json` and its step's inference
     declaration stating none, a writer's tables under the names that Dew gave them (`_earlier`). Every reader
@@ -656,15 +662,16 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     not; a fit in Python of the trainer the run builds, refused at the other timing as another computation
     and resumed at its own (`Checkpoints.artifact`, the one boundary resume and serving share); and a resume
     as `dew train run.json` reads it, whose next Muon step is bit for bit the step of the run trained on
-    without a stop. A run whose step is its local copy alone (its persistent save never landed) loads its
-    record with the timing unresolved, which its resume reads off the local step it selects
-    (`RunConfig._timed_as`). Row 17554: such a run read as the reader's, so a writer's resumed under another
+    without a stop. A run whose step is its local copy alone (its persistent save never landed), its loop its
+    model's or its own over a pretrained decoder, loads its record with the timing unresolved, which its
+    resume reads off the local step it selects (`RunConfig._timed_as`), and a run stating the other timing
+    is refused its step. Row 17554: such a run read as the reader's, so a writer's resumed under another
     recurrence and served another model, a `run.json` loaded by its file read its loop at the reader's
     timing while its resume read the writer's, and a fit compared a declaration stating no timing and
     resumed under any."""
     import shutil
 
-    from test_lm_recipe import run_config, write_token_files
+    from test_lm_recipe import export_tiny_decoder, pretrained_config, run_config, write_token_files
 
     from dew._cli.main import run_named
     from dew.checkpoints import Checkpoints
@@ -673,17 +680,25 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     from dew.optim import Muon, OptimConfig
     from dew.training import MeshSpec
 
+    timing, local, pretrained = SAVED_TIMINGS[case]
     tokens = write_token_files(tmp_path / "tokens", 1280, 256)
     other = "writer" if timing == "reader" else "reader"
+    decoder = export_tiny_decoder(tmp_path / "decoder") if pretrained else None
+    tiers = (("--trainer.local-directory", str(tmp_path / "local"), "--trainer.local-every", "1") if local
+             else ())
 
-    def configured(timing: str, name: str, steps: int, *tiers: str) -> LMRunConfig:
-        # A two-layer decoder whose loop memory runs at `timing`, trained by Muon, under `name`.
-        config = run_config(tokens, "--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens",
-                            "0", "--trainer.eval-every", "None", *tiers,
-                            model='{"emb_features": 16, "num_layers": 2, "num_heads": 2}')
-        rule = ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2, memory_timing=timing)
-        return dataclasses.replace(config, optim=OptimConfig(optimizer=Muon(), lr=5e-2),
-                                   model=config.model.with_fields(loop=Loop(3, step_norm=False, rule=rule)))
+    def configured(timing: str, name: str, steps: int) -> LMRunConfig:
+        # A decoder whose loop memory runs at `timing`, trained by Muon, under `name`: the run's loop over a
+        # pretrained one, or a fresh two-layer one's own.
+        flags = ("--trainer.steps", str(steps), "--trainer.name", name, "--max-new-tokens", "0",
+                 "--trainer.eval-every", "None", *tiers)
+        loop = Loop(3, step_norm=False, rule=ResidualReads(1, TimeReads(3, shortcut=True), memory_lanes=2,
+                                                           memory_timing=timing))
+        optim = OptimConfig(optimizer=Muon(), lr=5e-2)
+        if decoder is not None:
+            return dataclasses.replace(pretrained_config(tokens, decoder, *flags, loop=loop), optim=optim)
+        config = run_config(tokens, *flags, model='{"emb_features": 16, "num_layers": 2, "num_heads": 2}')
+        return dataclasses.replace(config, optim=optim, model=config.model.with_fields(loop=loop))
 
     saving, staging = Checkpoints.save, Checkpoints._stage_item
 
@@ -695,12 +710,10 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     def staged(self, step, state, *args, **kwargs):
         return staging(self, step, _earlier(state) if timing == "writer" else state, *args, **kwargs)
 
-    tiers = (("--trainer.local-directory", str(tmp_path / "local"), "--trainer.local-every", "1") if local
-             else ())
     with monkeypatch.context() as patched:
         patched.setattr(Checkpoints, "save", earlier)
         patched.setattr(Checkpoints, "_stage_item", staged)
-        first = configured(timing, "earlier", 1, *tiers).run()
+        first = configured(timing, "earlier", 1).run()
     directory = tmp_path / "runs" / "earlier"
     record = directory / "run.json"
     record.write_text(json.dumps(_untimed(json.loads(record.read_text()))))
@@ -711,8 +724,10 @@ def test_a_run_saved_before_its_memorys_timing_was_recorded_resumes_and_serves_a
     named = run_named(str(record), ())
     if local:
         # Its record read with the timing unresolved, as no step beside it says one, until its resume
-        # selects its local copy.
+        # selects its local copy; a run stating the other timing is refused that step.
         assert _timings(named.record()) == set()
+        with pytest.raises(ValueError):
+            configured(other, "earlier", 2).run()
     else:
         # Its record, by its directory and by its file.
         assert _timings(LMRunConfig.load(str(directory)).record()) == _timings(named.record()) == {timing}

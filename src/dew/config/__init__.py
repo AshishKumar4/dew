@@ -818,6 +818,11 @@ class RunConfig:
     `--val-summaries '[{"name": "board", "weights": {"val/accuracy": 1, "test/accuracy": 2},
     "better": "higher"}]'`.
     """
+    _untimed: Annotated[JSON, tyro.conf.Suppress] = dataclasses.field(default=None, repr=False, compare=False)
+    """The saved record (its fields but its chains) this run was read from (`load`) where it states memory
+    lanes of no timing and no committed step beside it said one (row 17554: its step a local copy alone): its
+    resume states the timing the step it selects stored its tables at in each field the run still holds as
+    that record reads (`_timed_as`). None otherwise; never recorded, as no field of the run's own."""
 
     def __post_init__(self) -> None:
         # A record carries every sequence as a JSON list and a command line writes one too; the field
@@ -855,7 +860,8 @@ class RunConfig:
         with registry.recording():
             return {field.name: to_record(getattr(self, field.name), declared_type(type(self), field.name))
                     for field in dataclasses.fields(self) if field.name not in CHAINS
-                    and not (field.name.startswith("_") and getattr(self, field.name) == field.default)}
+                    and not (field.name.startswith("_") and (not field.compare
+                                                             or getattr(self, field.name) == field.default))}
 
     @classmethod
     def from_dict(cls, values: Mapping[str, object]) -> Self:
@@ -1090,6 +1096,8 @@ class RunConfig:
         """Read the run a directory's `run.json` records, or the file itself,
         as the class it names, which must be this one or derive from it.
         `trust` names the packages outside Dew the record may import."""
+        from dew.inference.tasks import record_needs_memory_timing
+
         path = epath.Path(directory)
         named_file = str(directory).endswith(".json")
         # The steps beside its record say the timing its memory ran at where it states none (row 17554): a
@@ -1098,7 +1106,11 @@ class RunConfig:
                                functools.partial(_stepped_timing, str(path.parent if named_file else path)))
         # A saved run: a field a class it holds lost since is read without (`_from_saved`).
         run_class, fields = cls._named(record, trust)
-        return run_class._from_saved(fields)
+        run = run_class._from_saved(fields)
+        # A timing no committed step said, which its resume reads off the step it selects (`_timed_as`).
+        held = _records.json_value({name: value for name, value in fields.items() if name not in CHAINS},
+                                   "saved run")
+        return dataclasses.replace(run, _untimed=held) if record_needs_memory_timing(held) else run
 
     def found(self, directory: str) -> Self:
         """This run as `dew train` finds its record in `directory`: where that holds a step the run saved and
@@ -1215,26 +1227,21 @@ class RunConfig:
         return run
 
     def _timed_as(self, read: ResumeRead) -> Self:
-        """This run, each class it binds (`Bound`: its model, its objective) stating a residual read of memory
-        lanes that states no timing (a run read from a record written before the timing was recorded, whose
-        committed steps held none to read it by, `RunConfig.load`: its step a local copy alone) stating the
-        one the step its resume selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`,
-        row 17554); as it is where none states one, a timing it states kept."""
-        from dew.inference.tasks import record_needs_memory_timing, with_record_memory_timing
+        """This run, read from a saved record stating memory lanes of no timing no committed step beside it
+        said (`_untimed`, `load`: its step a local copy alone), each field it still holds as that record reads
+        (its model's loop, its own loop over a pretrained decoder) stating the timing the step its resume
+        selected stored its tables at, on whichever tier (`ResumeRead.memory_timing`, row 17554); a field it
+        states otherwise kept, as a run built stating its own timing is."""
+        from dew.inference.tasks import with_record_memory_timing
 
-        untimed = {field.name: held for field in dataclasses.fields(self)
-                   if isinstance(held := getattr(self, field.name), Bound)
-                   and record_needs_memory_timing(held.field_records)}
-        if not untimed or (timing := read.memory_timing()) is None:
+        if self._untimed is None or (timing := read.memory_timing()) is None:
             return self
-        timed = {}
-        for name, held in untimed.items():
-            records = held.field_records
-            match with_record_memory_timing(records, timing):
-                case dict() as stated:
-                    timed[name] = held.with_fields(**{key: value for key, value in stated.items()
-                                                      if value is not records.get(key)})
-        return dataclasses.replace(self, **timed)
+        untimed, timed = (type(self)._from_saved(_records.record(fields, "saved run"))
+                          for fields in (self._untimed, with_record_memory_timing(self._untimed, timing)))
+        changed = {field.name: getattr(timed, field.name) for field in dataclasses.fields(self)
+                   if getattr(timed, field.name) != getattr(untimed, field.name)
+                   and getattr(self, field.name) == getattr(untimed, field.name)}
+        return dataclasses.replace(self, _untimed=None, **changed)
 
     def _defaulted_as(self, recorded: Self) -> Self:
         """This run with each class it binds (`Bound`: its model, its objective) that `recorded`, the
