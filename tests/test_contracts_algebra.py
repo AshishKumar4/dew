@@ -292,6 +292,39 @@ def test_a_launch_bound_to_its_twin_holds_every_order(realized):
                     plain_fn=launched)
 
 
+def test_a_bound_launch_reads_the_operand_an_engine_states_settled_as_settled():
+    """A launch bound through the binder (`bind`: its custom rule and its marked span, each traced on fresh
+    tracers) reads the operand an engine states settled where its step is traced (`templates.bodies.settled`,
+    a server's weights) as settled within its launch, which reads it ahead of its wait, and the operand it
+    states nothing of as not; its span held by that pattern, a step stating the other operand settled
+    tracing it again."""
+    from dew.nn.derivatives import Realization, Statement, bind
+    from dew.nn.kernels.templates import bodies
+
+    seen = []
+
+    def launched(x, w):
+        seen.append((bodies.is_settled(x), bodies.is_settled(w)))
+        return x * w
+
+    product = bind(Statement("test_a_launch_bound_to_its_twin_holds_every_order", meaning=lambda x, w: x * w),
+                   Realization(launched, launch=True))
+    operands = (jnp.ones(4, jnp.float32), jnp.full(4, 2.0, jnp.float32))
+
+    def stepped(settled: int) -> set:
+        """What the launch saw of its operands where a step traced afresh states the one at `settled`."""
+        seen.clear()
+
+        def step(*values):
+            with bodies.settled(values[settled]):
+                return product(*values)
+
+        jax.jit(step).lower(*operands)
+        return set(seen)
+
+    assert (stepped(1), stepped(0)) == ({(False, True)}, {(True, False)})
+
+
 def test_a_launchs_second_order_is_as_exact_as_its_twins():
     """A launch's second order and its pullback with the gain frozen are as exact as its twin's (check 1)."""
     bound, eager, _ = _launch()
